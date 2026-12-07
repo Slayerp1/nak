@@ -288,7 +288,7 @@ impl Request {
     }
 
     /// Returns the value of the first metadata pair matching `key`.
-    pub fn meta_get(&self, key: &str) -> Option<&[u8]> {
+    pub fn find_meta(&self, key: &str) -> Option<&[u8]> {
         MetaPairs::new(&self.head.meta)
             .map_while(Result::ok)
             .find_map(|(pair_key, value)| (pair_key == key.as_bytes()).then_some(value))

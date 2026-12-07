@@ -25,7 +25,7 @@ use nak_abi::icon;
 /// The bytes of one of the two glyph pages at the start of the atlas.
 pub const GLYPH_PAGE_BYTES: u32 = 4 * 1024 * 1024;
 /// The bytes of both glyph pages, which the atlas holds before the slots of the pictures.
-pub const GLYPH_PAGES_BYTES: usize = 2 * GLYPH_PAGE_BYTES as usize;
+pub const GLYPH_PAGE_PAIR_BYTES: usize = 2 * GLYPH_PAGE_BYTES as usize;
 /// The logo of Discord, an icon of the pages of the Host that `nak_abi::icon` leaves out, after the last icon there.
 pub const DISCORD_ICON: char = '\u{E019}';
 pub const DISCORD_ICON_TEXT: &str = "\u{E019}";
@@ -214,7 +214,7 @@ impl FontMetrics for TextMetrics {
 
     #[inline]
     fn find_size(&mut self, font_size: u16) -> &mut AdvanceTable {
-        let index = find_size_index(font_size);
+        let index = calculate_size_index(font_size);
         if self.sizes[index].is_none() {
             self.keep_new_size();
         }
@@ -227,7 +227,7 @@ impl FontMetrics for TextMetrics {
 
     #[inline]
     fn find_fractional_size(&mut self, font_size: u16, px_26_6: u32) -> &mut AdvanceTable {
-        let index = find_size_index(font_size);
+        let index = calculate_size_index(font_size);
         let slot = (px_26_6 as usize + FRACTIONAL_SIZES / 2) % FRACTIONAL_SIZES;
         if (self.fractional_sizes[index].as_ref()).is_none_or(|sizes| sizes[slot].is_none()) {
             self.keep_new_size();
@@ -351,7 +351,7 @@ impl AdvanceTable {
     #[cold]
     #[inline(never)]
     fn measure_outside_table(&mut self, codepoint: u32) -> i32 {
-        let face = find_face_index(self.font_size);
+        let face = calculate_face_index(self.font_size);
         let block = codepoint >> BLOCK_SHIFT;
         let index = codepoint as usize % BLOCK_CODEPOINTS;
         let face_units = find_face_units(self.font_size, codepoint);
@@ -468,7 +468,7 @@ impl GlyphBitmaps for GlyphCache {
     #[inline]
     fn find_glyph(&mut self, ch: char, font_size: u16, subpixel_phase: u8) -> Option<GlyphBitmap> {
         let phase = quantize_phase(font_size, subpixel_phase);
-        if let Some(table) = &self.sizes[find_size_index(font_size)]
+        if let Some(table) = &self.sizes[calculate_size_index(font_size)]
             && let Some(phases) = table.find(u32::from(ch))
             && phases[usize::from(phase)].atlas_offset != UNBAKED.atlas_offset
         {
@@ -519,7 +519,7 @@ impl GlyphCache {
             self.table_bytes = 0;
         }
         self.table_bytes += calculate_new_table_bytes(&self.sizes, font_size, codepoint);
-        let table = self.sizes[find_size_index(font_size)].get_or_insert_with(|| {
+        let table = self.sizes[calculate_size_index(font_size)].get_or_insert_with(|| {
             Box::new(GlyphTable {
                 ascii: [[UNBAKED; PHASE_COUNT]; BLOCK_CODEPOINTS],
                 blocks: Vec::new(),
@@ -630,7 +630,7 @@ impl FallbackState {
     #[cold]
     #[inline(never)]
     fn ask_system(&mut self, face: usize, at: usize, codepoint: u32) {
-        let answer = (self.find_system_font)(codepoint, find_face_style(face));
+        let answer = (self.find_system_font)(codepoint, build_face_style(face));
         let slot = answer.and_then(|font| self.find_or_add_font(font));
         let face_font = read_face((face as u16) << FACE_SHIFT);
         let face_units_per_em = (face_font.font)
@@ -806,7 +806,7 @@ impl GlyphBaker {
             let placement = render_mask(&mut mask, offset, &mut self.mask);
             return crop_to_ink(&self.mask, placement, &mut self.ink);
         }
-        let face_index = find_face_index(font_size);
+        let face_index = calculate_face_index(font_size);
         let face = self.faces[face_index].get_or_insert_with(|| {
             let face = read_face(font_size);
             FaceBaker::new(face.font, face.location)
@@ -973,7 +973,7 @@ fn create_fractional_sizes() -> Box<FractionalSizes> {
 }
 
 fn read_face(font_size: u16) -> Face {
-    let source = &FACES[find_face_index(font_size)];
+    let source = &FACES[calculate_face_index(font_size)];
     let font = FontRef::new(read_font_file(source.file)).expect("the embedded font parses");
     let location = font.axes().location(source.axes);
     Face { font, location }
@@ -987,17 +987,17 @@ fn read_font_file(file: usize) -> &'static [u8] {
     })
 }
 
-fn find_face_index(font_size: u16) -> usize {
+fn calculate_face_index(font_size: u16) -> usize {
     usize::from((font_size & FONT_FACE_BITS) >> FACE_SHIFT)
 }
 
-fn find_size_index(font_size: u16) -> usize {
+fn calculate_size_index(font_size: u16) -> usize {
     usize::from(font_size & (FONT_FACE_BITS | FONT_PX_MASK))
 }
 
 fn calculate_new_table_bytes(sizes: &[Option<Box<GlyphTable>>], font_size: u16, codepoint: u32) -> usize {
     let is_ascii = codepoint < BLOCK_CODEPOINTS as u32;
-    match &sizes[find_size_index(font_size)] {
+    match &sizes[calculate_size_index(font_size)] {
         None if is_ascii => GLYPH_TABLE_BYTES,
         None => GLYPH_TABLE_BYTES + GLYPH_BLOCK_BYTES,
         Some(table) if table.find(codepoint).is_some() => 0,
@@ -1007,8 +1007,8 @@ fn calculate_new_table_bytes(sizes: &[Option<Box<GlyphTable>>], font_size: u16, 
 
 #[inline]
 fn find_face_units(font_size: u16, codepoint: u32) -> &'static FaceUnits {
-    let blocks =
-        FACE_ADVANCES[find_face_index(font_size)].get_or_init(|| (0..BLOCK_COUNT).map(|_| OnceLock::new()).collect());
+    let blocks = FACE_ADVANCES[calculate_face_index(font_size)]
+        .get_or_init(|| (0..BLOCK_COUNT).map(|_| OnceLock::new()).collect());
     blocks[(codepoint >> BLOCK_SHIFT) as usize]
         .get_or_init(|| measure_face_units(font_size, codepoint & !(BLOCK_CODEPOINTS as u32 - 1)))
 }
@@ -1060,7 +1060,7 @@ fn calculate_advance(
     }
 }
 
-fn find_face_style(face: usize) -> FaceStyle {
+fn build_face_style(face: usize) -> FaceStyle {
     let face_bits = (face as u16) << FACE_SHIFT;
     FaceStyle {
         is_bold: face_bits & FONT_BOLD != 0,
@@ -1525,7 +1525,7 @@ mod tests {
         for face_bits in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
             let size = metrics.find_size(face_bits | 16);
             assert_eq!(size.measure_advance_26_6('\u{10FFFF}'), size.notdef);
-            let block = &FACE_ADVANCES[find_face_index(face_bits)].get().unwrap()[0x10FFFF >> BLOCK_SHIFT];
+            let block = &FACE_ADVANCES[calculate_face_index(face_bits)].get().unwrap()[0x10FFFF >> BLOCK_SHIFT];
             assert_eq!(block.get(), Some(&None));
         }
     }
@@ -1556,7 +1556,7 @@ mod tests {
         assert_eq!(count_blocks(metrics), KEPT_BLOCKS as usize);
         let last = char::from_u32(CJK_FIRST + ((CJK_BLOCKS - 1) << BLOCK_SHIFT) + 1).unwrap();
         let mut fresh = HostFonts::with_system(GLYPH_PAGE_BYTES, create_empty_system()).metrics;
-        let at_the_limit = metrics.sizes[find_size_index(px)].as_mut().unwrap();
+        let at_the_limit = metrics.sizes[calculate_size_index(px)].as_mut().unwrap();
         assert_eq!(
             at_the_limit.measure_advance_26_6(last),
             fresh.find_size(px).measure_advance_26_6(last)

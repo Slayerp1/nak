@@ -30,7 +30,7 @@ const ACTION_BODY_BYTES: usize = 3000;
 #[test]
 fn a_query_reads_the_client_address_and_the_pairs_of_the_client_without_the_pairs_of_the_gateway() {
     let router = Router::new().query("/who/:name", |request| {
-        let pairs = (request.meta_get("nak-client-ip"), request.meta_get("nak-early-data"));
+        let pairs = (request.find_meta("nak-client-ip"), request.find_meta("nak-early-data"));
         assert_eq!(pairs, (None, None), "the pairs of the gateway stay out of the request");
         let text = format!(
             "{} {} {} {} {}",
@@ -38,7 +38,7 @@ fn a_query_reads_the_client_address_and_the_pairs_of_the_client_without_the_pair
             request.peer_ip(),
             request.is_0rtt(),
             request.meta().len(),
-            String::from_utf8_lossy(request.meta_get("lang").unwrap()),
+            String::from_utf8_lossy(request.find_meta("lang").unwrap()),
         );
         Ok(RouteReply::text(text))
     });

@@ -802,7 +802,7 @@ fn an_inline_job_leaves_the_spare_frame_unwritten_and_a_worker_job_leaves_the_la
     for _ in 0..2 {
         view.render(FrameContext::default(), &mut timings);
     }
-    assert!(view.count_elements() > 0);
+    assert!(view.element_count() > 0);
     assert_eq!(count_spare_elements(&mut view), 0);
     let mut job = view
         .dispatch_render(
@@ -815,7 +815,7 @@ fn an_inline_job_leaves_the_spare_frame_unwritten_and_a_worker_job_leaves_the_la
         .expect("a guest View that holds its instance hands out a job");
     job.run();
     view.adopt_render(job, None, &mut timings);
-    assert_eq!(count_spare_elements(&mut view), view.count_elements());
+    assert_eq!(count_spare_elements(&mut view), view.element_count());
 }
 
 // Catches a title of the guest that misses the View, keeps a character a title never holds, loses to the title of the manifest,
@@ -1126,9 +1126,9 @@ fn a_route_change_reaches_the_guest_in_the_next_frame_and_an_older_job_leaves_it
 fn every_network_request_completes_once_without_an_origin_in_the_next_frame() {
     let image = build_requesting_frame_image(b"/q", |path, heap| {
         let network = |op, user_data| Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            recv_ptr: heap,
+            recv_offset: heap,
             ..build_request(op, user_data)
         };
         vec![
@@ -1166,9 +1166,9 @@ fn every_network_request_completes_once_without_an_origin_in_the_next_frame() {
 fn a_completion_body_lands_in_the_heap_in_the_frame_its_cqe_reaches_the_guest() {
     let image = build_requesting_frame_image(b"/q", |path, heap| {
         vec![Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            recv_ptr: heap + 8,
+            recv_offset: heap + 8,
             ..build_request(OP_QUERY, 1)
         }]
     });
@@ -1219,9 +1219,9 @@ fn each_end_of_an_instance_sends_one_cancel_instance() {
     };
     let duplicate = build_requesting_frame_image(b"/q", |path, heap| {
         let request = Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            recv_ptr: heap,
+            recv_offset: heap,
             ..build_request(OP_QUERY, 9)
         };
         vec![request, request]
@@ -1262,9 +1262,9 @@ fn a_call_the_returned_bytes_of_a_frame_let_through_stays_when_that_frame_cancel
     let cancel = build_requesting_frame_image(b"", |_, _| vec![build_request(OP_CANCEL, 3)]);
     let duplicate = build_requesting_frame_image(b"/q", |path, heap| {
         let request = Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            recv_ptr: heap + 3 * RECV_BYTES,
+            recv_offset: heap + 3 * RECV_BYTES,
             recv_len: 1,
             ..build_request(OP_QUERY, 9)
         };
@@ -1278,7 +1278,7 @@ fn a_call_the_returned_bytes_of_a_frame_let_through_stays_when_that_frame_cancel
         let heap = view.read_heap_offset();
         let calls: Vec<Sqe> = (1..=3)
             .map(|user_data| Sqe {
-                recv_ptr: heap + (user_data as u32 - 1) * RECV_BYTES,
+                recv_offset: heap + (user_data as u32 - 1) * RECV_BYTES,
                 recv_len: RECV_BYTES,
                 ..build_request(OP_QUERY, user_data)
             })
@@ -1357,11 +1357,11 @@ fn an_upload_the_view_refused_leaves_no_body_on_the_view_after_its_frame() {
     const SEND_BYTES: u32 = 16 * 1024 * 1024 - 2;
     let mut image = build_requesting_frame_image(b"/q", |path, heap| {
         vec![Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            send_ptr: heap,
+            send_offset: heap,
             send_len: SEND_BYTES,
-            recv_ptr: 0,
+            recv_offset: 0,
             recv_len: 0,
             ..build_request(OP_ACTION, 1)
         }]
@@ -1379,11 +1379,11 @@ fn an_upload_a_hidden_frame_submitted_leaves_no_body_on_the_view_after_its_adopt
     const SEND_BYTES: u32 = 16 * 1024 * 1024 - 2;
     let mut image = build_requesting_frame_image(b"/q", |path, heap| {
         vec![Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            send_ptr: heap,
+            send_offset: heap,
             send_len: SEND_BYTES,
-            recv_ptr: 0,
+            recv_offset: 0,
             recv_len: 0,
             ..build_request(OP_ACTION, 1)
         }]
@@ -1417,7 +1417,7 @@ fn a_cancel_turns_one_waiting_completion_and_an_open_user_data_sent_again_stops_
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let read = Sqe {
         handle: 4,
-        path_ptr: 0,
+        path_offset: 0,
         path_len: 0,
         ..build_request(OP_STREAM_READ, 7)
     };
@@ -1506,7 +1506,7 @@ fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_once_and_one_without_leaves_it
         if has_read {
             let read = Sqe {
                 handle: 1,
-                recv_ptr: 200,
+                recv_offset: 200,
                 ..build_request(OP_STREAM_READ, 2)
             };
             view.apply_test_requests(&[read]);
@@ -1929,7 +1929,7 @@ fn a_request_for_an_element_in_sight_keeps_a_glide_and_the_stick_to_the_bottom()
     write_anchored_page(&mut view, 0, &[40; SCROLLED_ROWS], Style::new().scroll_y());
     solve_list_view(&mut view, rect);
     assert!(view.scroll_target_by_wheel(PAGE_SCROLL_BAR, -200, true));
-    view.step_glides(Duration::from_millis(8));
+    view.advance_glides(Duration::from_millis(8));
     solve_list_view(&mut view, rect);
     let destination = view.input.scrolls.calculate_glide_destination(PAGE_SCROLL_BAR);
     request(&mut view, 15);
@@ -1967,7 +1967,7 @@ fn a_request_for_an_element_is_judged_where_the_glide_lands() {
         solve_list_view(view, rect);
     };
     let step = |view: &mut View| {
-        view.step_glides(Duration::from_millis(8));
+        view.advance_glides(Duration::from_millis(8));
         solve_list_view(view, rect);
     };
     let [mut repeated, mut once] = [open(), open()];
@@ -2878,7 +2878,7 @@ fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one()
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
     let (first_id, first) = find_clickable_center(&view, 0);
     let beside_first = [first[0] + 1, first[1]];
-    assert_eq!(view.hit_test(beside_first[0], beside_first[1]), first_id);
+    assert_eq!(view.find_hot_id(beside_first[0], beside_first[1]), first_id);
     let (second_id, second) = find_clickable_center(&view, first_id);
     view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, first);
@@ -2893,9 +2893,9 @@ fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one()
     solve_idle_frames(&mut view, &mut fonts, wide, second);
     view.input.pressed_id = 0;
     view.scroll_root_to(CACHE_SCROLL_Y);
-    assert_eq!(view.hit_test(second[0], second[1]), second_id);
+    assert_eq!(view.find_hot_id(second[0], second[1]), second_id);
     solve_idle_frames(&mut view, &mut fonts, wide, second);
-    assert_ne!(view.hit_test(second[0], second[1]), second_id);
+    assert_ne!(view.find_hot_id(second[0], second[1]), second_id);
 }
 
 // Catches a kept solve that copies the glyph offsets of the page the cache flipped away from, which draws from a page the
@@ -3049,7 +3049,7 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     let first = view.solver().find_next_focus(0, false).unwrap();
     view.show_keyboard_focus(first);
     view.state = ViewState::Throttled;
-    view.sync_keyboard_focus(false);
+    view.update_keyboard_focus(false);
     assert_eq!([view.focused_id(), view.input.focus_ring_id], [0, 0]);
 
     let mut view = open_showcase("failed-reload-ring");
@@ -3434,14 +3434,14 @@ fn a_glide_toward_the_bottom_of_a_stuck_list_ends_at_the_bottom_a_new_frame_brin
     solve_list_view(&mut view, rect);
     assert!(view.scroll_target_by_wheel(LIST_SCROLL_BAR, 400, false));
     assert!(view.scroll_target_by_wheel(LIST_SCROLL_BAR, -400, true));
-    view.step_glides(Duration::from_millis(8));
+    view.advance_glides(Duration::from_millis(8));
     solve_list_view(&mut view, rect);
     let gliding = read_list_scroll(&view);
     assert!(gliding > 100 && gliding < 20 * 40 - 300);
     capture_list_frame(&mut view, &frame(SCROLLED_ROWS + 5));
     solve_list_view(&mut view, rect);
     assert_eq!(read_list_scroll(&view), gliding);
-    view.step_glides(Duration::from_secs(1));
+    view.advance_glides(Duration::from_secs(1));
     assert!(!view.has_glide());
     assert_eq!(read_list_scroll(&view), 25 * 40 - 300);
 }
@@ -3566,14 +3566,14 @@ fn a_glide_in_flight_moves_with_the_correction_and_lands_past_the_new_rows() {
     write_anchored_page(&mut view, 0, &[40; 30], list);
     solve_list_view(&mut view, rect);
     assert_eq!(read_list_scroll(&view), 600);
-    view.step_glides(Duration::from_millis(8));
+    view.advance_glides(Duration::from_millis(8));
     solve_list_view(&mut view, rect);
     let gliding = read_list_scroll(&view);
     assert!(gliding > 600 && gliding < 900);
     write_anchored_page(&mut view, 0, &[40; 50], list);
     solve_list_view(&mut view, rect);
     assert_eq!(read_list_scroll(&view), gliding + 800);
-    view.step_glides(Duration::from_secs(1));
+    view.advance_glides(Duration::from_secs(1));
     assert!(!view.has_glide());
     assert_eq!(read_list_scroll(&view), 1700);
 }
@@ -3818,7 +3818,7 @@ fn a_body_that_fails_lays_out_at_0_by_0_drops_the_solve_and_does_not_ask_for_a_s
     assert_eq!(solve_and_place(&mut view, 2), ([0, 0], 0));
     view.render(build_picture_context(), &mut FrameTimings::default());
     assert_eq!(solve_and_place(&mut view, 3), ([0, 0], 0));
-    assert_eq!(view.guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
 }
 
 // Catches a decode kept for a generation the frame does not hold, which draws the pixels of bytes that changed, one kept
@@ -3853,7 +3853,7 @@ fn a_decode_of_another_generation_is_dropped_and_a_failure_breaks_the_picture_at
     assert_eq!(solve(&mut view), [0, 0]);
     view.render(build_picture_context(), &mut FrameTimings::default());
     assert_eq!(solve(&mut view), [0, 0]);
-    assert_eq!(view.guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
 }
 
 // Catches a View that keeps the levels it holds once it hides, or takes the levels of a reply while hidden, which stay
@@ -3880,7 +3880,7 @@ fn a_hidden_view_drops_the_levels_it_holds_and_those_of_a_reply_and_still_breaks
     assert_eq!(Arc::strong_count(&counted), 1);
     let broken = Err(BrokenImage::BadBody("cut".to_owned()));
     assert!(view.accept_decode(picture.id, broken));
-    assert_eq!(view.guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
 }
 
 // Catches a screenshot that solves once more after a broken body and leaves undecoded the pictures that solve brings into
@@ -3924,7 +3924,7 @@ fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
         .map(|primitive| primitive.kind_and_offset & 0x00FF_FFFF)
         .collect();
     assert!(slots.len() == 1 && slots[0] != crate::gpu_primitive::IMAGE_SLOT_NONE & 0x00FF_FFFF);
-    assert_eq!(view.guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
 }
 
 // Catches a photo of the Gallery of the showcase that Pass 0 reads as broken, and an EXIF turn left out of the natural
@@ -3941,7 +3941,7 @@ fn the_showcase_gallery_reads_its_nine_pictures_without_a_broken_one_and_turns_t
     let pictures = view.solver.encoded_pictures();
     assert_eq!(pictures.len(), GALLERY_PICTURES);
     assert!(pictures.iter().all(|picture| picture.size_word != 0));
-    assert_eq!(view.guest().unwrap().broken_images(), 0);
+    assert_eq!(view.guest().unwrap().broken_image_count(), 0);
     let turned_len = fs::metadata(Path::new(env!("CARGO_MANIFEST_DIR")).join(TURNED_PHOTO))
         .unwrap()
         .len();
@@ -3997,7 +3997,7 @@ fn a_press_on_a_thumbnail_of_the_showcase_gallery_selects_its_photo_and_moves_th
     view.scroll_root_to_element(fifth);
     frames.solve(&mut view);
     let rect = view.solver.node_rect(find_element(&view.solver, fifth));
-    assert_eq!(view.hit_test(rect.x + rect.w / 2, rect.y + rect.h / 2), fifth);
+    assert_eq!(view.find_hot_id(rect.x + rect.w / 2, rect.y + rect.h / 2), fifth);
     let read_borders = |view: &View| {
         (0..GALLERY_PHOTOS.len() as u32)
             .map(|index| {
@@ -4256,7 +4256,7 @@ fn build_route_list(route: &[u8], flags: u16) -> SqeList {
     let navigation = Sqe {
         op: OP_NAVIGATE_ROUTE,
         flags,
-        path_ptr: 1,
+        path_offset: 1,
         path_len: route.len() as u32,
         ..Sqe::default()
     };
@@ -4430,7 +4430,7 @@ fn find_clickable_center(view: &View, skipped_id: u64) -> (u64, [i32; 2]) {
         .find_map(|index| {
             let clip = solver.node_clip(index);
             let center = [(clip.min_x + clip.max_x) / 2, (clip.min_y + clip.max_y) / 2];
-            let id = solver.hit_test(center[0], center[1]);
+            let id = solver.find_hot_id(center[0], center[1]);
             (!clip.is_empty() && id != 0 && id != skipped_id).then_some((id, center))
         })
         .expect("the showcase shows a clickable element")
@@ -4500,7 +4500,7 @@ fn open_virtual_list(mut guest: VirtualGuest, view_rect: ClipRect) -> (View, Vir
 
 fn settle_virtual_view(view: &mut View, guest: &mut VirtualGuest, view_rect: ClipRect) {
     for _ in 0..VIRTUAL_SETTLE_STEPS {
-        view.step_glides(Duration::from_millis(16));
+        view.advance_glides(Duration::from_millis(16));
         solve_list_view(view, view_rect);
         let has_written = guest.follow(&mut view.solver);
         view.has_unsolved_frame |= has_written;
@@ -4857,7 +4857,7 @@ fn a_catalog_of_20000_apps_writes_only_the_rows_near_its_view() {
     let rect = view.solver().node_rect(last);
     assert!(rect.y >= CATALOG_VIEW.min_y && rect.y + rect.h <= CATALOG_VIEW.max_y);
 
-    view.write_catalog_filter("9999");
+    view.set_catalog_filter("9999");
     assert_eq!(count_catalog_links(&view), 2);
 }
 
@@ -4867,7 +4867,7 @@ fn a_catalog_of_20000_apps_writes_only_the_rows_near_its_view() {
 fn a_change_of_the_filter_finds_its_matches_once_and_shows_them_from_the_top() {
     let mut view = open_catalog_view(CATALOG_ADDRESS, build_catalog_apps(5_000), &mut build_memory_pins());
     let mut fonts = HostFonts::new();
-    view.write_catalog_filter("APP01");
+    view.set_catalog_filter("APP01");
     solve_catalog(&mut view, &mut fonts);
     let matches = view.catalog().unwrap().matches();
     let first_matches = matches.as_ptr();
@@ -4879,7 +4879,7 @@ fn a_change_of_the_filter_finds_its_matches_once_and_shows_them_from_the_top() {
     assert!(catalog.rows().first > 0, "the rows moved");
     assert_eq!(catalog.matches().as_ptr(), first_matches);
 
-    view.write_catalog_filter("app02");
+    view.set_catalog_filter("app02");
     solve_catalog(&mut view, &mut fonts);
     assert_eq!(view.read_root_scroll(), 0);
     assert_eq!(view.catalog().unwrap().rows().first, 0);
@@ -5092,7 +5092,7 @@ fn an_inline_held_frame_keeps_the_solve_of_the_frame_on_screen() {
         run_holding_context(&mut view, context(at_us), false, None);
         assert_eq!(view.solver.count_solved_nodes(), 2, "{at_us}");
         solve_to_copy_state(&mut view);
-        assert_eq!(view.count_elements(), 2, "{at_us}");
+        assert_eq!(view.element_count(), 2, "{at_us}");
         assert_eq!(view.solver.count_solved_nodes(), 2, "{at_us}");
         assert!(view.solver.node_rect(1).w > 0, "{at_us}");
     }
@@ -5302,23 +5302,23 @@ fn a_picture_by_path_that_fails_to_decode_counts_as_broken() {
     let ticket = sent.collect().pictures[0].0;
     view.complete_call(ticket, build_picture_file(PNG.to_vec()));
     let id = view.solver.encoded_pictures()[0].id;
-    assert_eq!(view.guest().unwrap().broken_images(), 0);
+    assert_eq!(view.guest().unwrap().broken_image_count(), 0);
     assert!(view.accept_decode(id, Err(BrokenImage::UnknownFormat)));
-    assert_eq!(view.guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
 }
 
 // Catches a held frame whose check fails that keeps the broken pictures by path of the frame before it counted
 #[test]
 fn a_held_frame_that_fails_its_check_counts_no_broken_picture_by_path() {
     let (mut view, _sent) = open_path_picture_view(&["/bad path.png"]);
-    assert_eq!(view.guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
     view.replace_guest_instance(&counted_output_loop_image(
         1,
         FRAME_OUTPUT_HOLD | 1 << (!FRAME_OUTPUT_ACTIVE_BITS).trailing_zeros(),
     ));
     run_holding_frame(&mut view, HOLD_AT_US, false, None);
     assert!(matches!(view.state, ViewState::Failed(_)));
-    assert_eq!(view.guest().unwrap().broken_images(), 0);
+    assert_eq!(view.guest().unwrap().broken_image_count(), 0);
 }
 
 // Catches a held frame that fails header validation leaving the previous frame visible behind the error banner
@@ -5377,7 +5377,7 @@ fn measure_home_h() -> i32 {
 
 fn solve_catalog(view: &mut View, fonts: &mut HostFonts) {
     view.solve(CATALOG_VIEW, -1, -1, fonts, &mut []);
-    if view.move_catalog_rows() {
+    if view.update_catalog_rows() {
         view.solve(CATALOG_VIEW, -1, -1, fonts, &mut []);
     }
 }

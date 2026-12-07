@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use nak_abi::nak_file::is_forbidden_metadata_char;
-use nak_abi::route::{LinkKind, RouteParts, parse_link_target, split_route};
+use nak_abi::route::{LinkKind, RouteParts, classify_link_target, split_route};
 
 use crate::net::RemoteAddress;
 use crate::view::GuestAddress;
@@ -23,7 +23,7 @@ pub enum ResolvedTarget {
 /// A page of the Host does not have one, so its links name whole addresses.
 pub fn resolve_target(base: Option<(&GuestAddress, &str)>, target: &str) -> Result<ResolvedTarget, String> {
     let refused = |reason: &str| format!("the link target \"{}\" {reason}", escape_target(target));
-    match (parse_link_target(target), base) {
+    match (classify_link_target(target), base) {
         (LinkKind::Route(_) | LinkKind::App(_), None) => Err(refused(
             "names a place inside an app, and this page does not hold an app",
         )),

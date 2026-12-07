@@ -287,7 +287,7 @@ impl PinStore {
     }
 
     /// Renames a damaged file under its lock, so the next load starts an empty store. A file that parses by then stays.
-    pub fn set_damaged_file_aside(&mut self) -> Result<(), String> {
+    pub fn move_damaged_file_aside(&mut self) -> Result<(), String> {
         self.refresh();
         if !matches!(self.error, Some(PinStoreError::Damaged(_))) {
             return Ok(());

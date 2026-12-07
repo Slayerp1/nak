@@ -61,11 +61,11 @@ fn a_zoom_stays_inside_the_range_of_a_scale_and_a_step_moves_one_zoom_and_stops_
     assert_eq!(compose_scale(1250, 110), 1375);
     let last = ZOOM_STEPS.len() - 1;
     for (index, zoom_pct) in ZOOM_STEPS.into_iter().enumerate() {
-        assert_eq!(find_zoom_step(zoom_pct, 0), zoom_pct);
-        assert_eq!(find_zoom_step(zoom_pct, 1), ZOOM_STEPS[(index + 1).min(last)]);
-        assert_eq!(find_zoom_step(zoom_pct, -1), ZOOM_STEPS[index.saturating_sub(1)]);
-        assert_eq!(find_zoom_step(zoom_pct, i32::MAX), ZOOM_STEPS[last]);
-        assert_eq!(find_zoom_step(zoom_pct, i32::MIN), ZOOM_STEPS[0]);
+        assert_eq!(calculate_zoom_step(zoom_pct, 0), zoom_pct);
+        assert_eq!(calculate_zoom_step(zoom_pct, 1), ZOOM_STEPS[(index + 1).min(last)]);
+        assert_eq!(calculate_zoom_step(zoom_pct, -1), ZOOM_STEPS[index.saturating_sub(1)]);
+        assert_eq!(calculate_zoom_step(zoom_pct, i32::MAX), ZOOM_STEPS[last]);
+        assert_eq!(calculate_zoom_step(zoom_pct, i32::MIN), ZOOM_STEPS[0]);
     }
 }
 

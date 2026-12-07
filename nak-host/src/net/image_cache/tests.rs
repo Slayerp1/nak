@@ -11,8 +11,8 @@ fn a_route_finds_the_app_of_its_first_segment_ahead_of_the_root_app_on_its_own_h
     let host = read_host("nak://127.0.0.1:9/");
     let other = read_host("nak://127.0.0.2:9/");
     let mut cache = ImageCache::default();
-    keep(&mut cache, &host, "", b"root");
-    keep(&mut cache, &host, "a", b"app a");
+    insert(&mut cache, &host, "", b"root");
+    insert(&mut cache, &host, "a", b"app a");
     assert_eq!(find_slug(&mut cache, &host, 9, "/a/x").as_deref(), Some("a"));
     assert_eq!(find_slug(&mut cache, &host, 9, "/a?q=1").as_deref(), Some("a"));
     assert_eq!(find_slug(&mut cache, &host, 9, "/").as_deref(), Some(""));
@@ -27,8 +27,8 @@ fn a_route_finds_the_app_of_its_first_segment_ahead_of_the_root_app_on_its_own_h
 fn an_image_that_answers_a_route_of_another_segment_replaces_the_entry_of_that_segment() {
     let host = read_host("nak://127.0.0.1:9/");
     let mut cache = ImageCache::default();
-    keep(&mut cache, &host, "a", b"app a");
-    cache.keep(&host, 9, "/a/x", "", GENESIS, b"root");
+    insert(&mut cache, &host, "a", b"app a");
+    cache.insert(&host, 9, "/a/x", "", GENESIS, b"root");
     assert_eq!(find_slug(&mut cache, &host, 9, "/a/x").as_deref(), Some(""));
     assert_eq!(cache.entries.len(), 1);
 }
@@ -39,7 +39,7 @@ fn an_image_that_answers_a_route_of_another_segment_replaces_the_entry_of_that_s
 fn a_load_that_expects_a_genesis_key_finds_only_an_image_of_that_publisher() {
     let host = read_host("nak://127.0.0.1:9/");
     let mut cache = ImageCache::default();
-    keep(&mut cache, &host, "a", b"app a");
+    insert(&mut cache, &host, "a", b"app a");
     assert!(cache.find(&host, 9, "/a", &[]).is_some());
     assert!(cache.find(&host, 9, "/a", &[Some(GENESIS)]).is_some());
     assert!(
@@ -55,7 +55,7 @@ fn a_load_that_expects_a_genesis_key_finds_only_an_image_of_that_publisher() {
 fn an_entry_holds_the_sha256_of_the_whole_image() {
     let host = read_host("nak://127.0.0.1:9/");
     let mut cache = ImageCache::default();
-    keep(&mut cache, &host, "a", b"whole image");
+    insert(&mut cache, &host, "a", b"whole image");
     let entry = cache.find(&host, 9, "/a", &[]).unwrap();
     assert_eq!(entry.sha256, <[u8; 32]>::from(Sha256::digest(b"whole image")));
     assert_eq!(&entry.image[..], b"whole image");
@@ -70,7 +70,7 @@ fn the_list_evicts_its_least_recently_used_entry_past_its_count_and_at_32_mib() 
         if at == MAX_IMAGES {
             assert!(cache.find(&host, 9, "/s0", &[]).is_some());
         }
-        keep(&mut cache, &host, &format!("s{at}"), b"image");
+        insert(&mut cache, &host, &format!("s{at}"), b"image");
     }
     assert_eq!(cache.entries.len(), MAX_IMAGES);
     assert!(
@@ -81,9 +81,9 @@ fn the_list_evicts_its_least_recently_used_entry_past_its_count_and_at_32_mib() 
 
     let mut cache = ImageCache::default();
     let half = vec![1; MAX_TOTAL_BYTES / 2];
-    keep(&mut cache, &host, "a", &half);
-    keep(&mut cache, &host, "b", &half);
-    keep(
+    insert(&mut cache, &host, "a", &half);
+    insert(&mut cache, &host, "b", &half);
+    insert(
         &mut cache,
         &host,
         "c",
@@ -93,7 +93,7 @@ fn the_list_evicts_its_least_recently_used_entry_past_its_count_and_at_32_mib() 
     assert!(cache.find(&host, 9, "/b", &[]).is_some());
     assert!(cache.find(&host, 9, "/c", &[]).is_some());
 
-    keep(&mut cache, &host, "b", &vec![1; MAX_TOTAL_BYTES + 1]);
+    insert(&mut cache, &host, "b", &vec![1; MAX_TOTAL_BYTES + 1]);
     assert_eq!(
         find_slug(&mut cache, &host, 9, "/b"),
         None,
@@ -107,8 +107,8 @@ fn the_list_evicts_its_least_recently_used_entry_past_its_count_and_at_32_mib() 
 fn a_second_image_of_one_app_replaces_the_first() {
     let host = read_host("nak://127.0.0.1:9/");
     let mut cache = ImageCache::default();
-    keep(&mut cache, &host, "a", b"first");
-    keep(&mut cache, &host, "a", b"second");
+    insert(&mut cache, &host, "a", b"first");
+    insert(&mut cache, &host, "a", b"second");
     assert_eq!(cache.entries.len(), 1);
     assert_eq!(&cache.find(&host, 9, "/a", &[]).unwrap().image[..], b"second");
 }
@@ -117,8 +117,8 @@ fn read_host(link: &str) -> Host {
     RemoteAddress::parse(link).unwrap().host().clone()
 }
 
-fn keep(cache: &mut ImageCache, host: &Host, slug: &str, image: &[u8]) {
-    cache.keep(host, 9, &format!("/{slug}"), slug, GENESIS, image);
+fn insert(cache: &mut ImageCache, host: &Host, slug: &str, image: &[u8]) {
+    cache.insert(host, 9, &format!("/{slug}"), slug, GENESIS, image);
 }
 
 fn find_slug(cache: &mut ImageCache, host: &Host, port: u16, route: &str) -> Option<String> {

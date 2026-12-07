@@ -142,7 +142,7 @@ impl Server {
     ///
     /// Handlers run with the same `Request`, `Reply`, `AppError`, and `StreamWriter` contract as `Server::start`.
     /// `Request::peer_ip()` reads `nak-client-ip`, `Request::is_0rtt()` reads `nak-early-data`, gateway `nak-*` pairs
-    /// are stripped from `Request::meta()` and `Request::meta_get()`, and unmatched routes answer `NotFound`. Each
+    /// are stripped from `Request::meta()` and `Request::find_meta()`, and unmatched routes answer `NotFound`. Each
     /// request binds its per-IP memory limit to `nak-client-ip` (one eighth of `options.max_memory_bytes` unless
     /// `options.max_memory_per_ip_bytes` is set). Gateway sockets bypass the per-IP connection cap, and one client
     /// address can use all free router threads. Contended router threads are shared fairly across client addresses.
@@ -930,14 +930,14 @@ impl IoLoop {
                 Token(index) if index & UPSTREAM_TOKEN_BIT != 0 => {
                     let token = event.token();
                     if self.upstream_links.contains_key(&token) {
-                        self.queue_upstream(token, runs_read, runs_write);
+                        self.enqueue_upstream_events(token, runs_read, runs_write);
                     } else {
                         let registry = self.poll.registry();
                         let shared = self.core.shared();
                         self.idle_upstreams.handle_event(registry, token, shared, now);
                     }
                 }
-                token => self.queue_link(token, runs_read, runs_write, event.is_read_closed()),
+                token => self.enqueue_link_events(token, runs_read, runs_write, event.is_read_closed()),
             }
         }
         // @PERF A router thread that a release freed takes the job of the line walk at once, without the rest of the
@@ -1213,7 +1213,7 @@ impl IoLoop {
         true
     }
 
-    fn queue_link(&mut self, token: Token, runs_read: bool, runs_write: bool, is_read_closed: bool) {
+    fn enqueue_link_events(&mut self, token: Token, runs_read: bool, runs_write: bool, is_read_closed: bool) {
         if let Some(link) = self.links.get_mut(&token) {
             link.is_read_closed |= is_read_closed;
             if runs_write {
@@ -1289,7 +1289,7 @@ impl IoLoop {
         false
     }
 
-    fn queue_upstream(&mut self, token: Token, runs_read: bool, runs_write: bool) {
+    fn enqueue_upstream_events(&mut self, token: Token, runs_read: bool, runs_write: bool) {
         if let Some(link) = self.upstream_links.get_mut(&token) {
             link.wants_read |= runs_read;
             link.wants_write |= runs_write;
@@ -1496,7 +1496,7 @@ impl IoLoop {
                 }
             }
         }
-        self.queue_upstream(token, true, false);
+        self.enqueue_upstream_events(token, true, false);
     }
 
     fn close_upstream(&mut self, token: Token, kind: CloseKind) {

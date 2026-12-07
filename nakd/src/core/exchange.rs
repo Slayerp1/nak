@@ -318,7 +318,13 @@ impl Exchange {
 
     /// Serves the pass of a flow that its walk took out of the line of the server, its ticket defused first. A body
     /// takes the guard that the walk reserved and uploads from the bytes it buffered, with the deadline of an upload.
-    pub(super) fn pass_gate(&mut self, pass: GatePass, target: ExchangeTarget, jobs: &mut JobQueues, now: Instant) {
+    pub(super) fn apply_gate_pass(
+        &mut self,
+        pass: GatePass,
+        target: ExchangeTarget,
+        jobs: &mut JobQueues,
+        now: Instant,
+    ) {
         if let Some(ticket) = self.ticket_mut() {
             ticket.defuse();
         }
@@ -334,7 +340,7 @@ impl Exchange {
                     .push_back(Job::Disk(DiskRequest::Open { target, head, guard }));
             }
             (BodyFlow::PausedStart(start, _), GatePass::Job(slot)) => {
-                self.body_flow = BodyFlow::InRouter(jobs.queue_router_job(*start, target, slot), None);
+                self.body_flow = BodyFlow::InRouter(jobs.enqueue_router_job(*start, target, slot), None);
             }
             (BodyFlow::PausedUpstream { start, .. }, GatePass::Socket(slot)) => {
                 self.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
@@ -1377,7 +1383,7 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
             path,
             is_0rtt,
             cached_sha256,
-        } => match catalog.route(path) {
+        } => match catalog.classify_path(path) {
             Route::App(app) => {
                 let destination = (app.prefetches_route)
                     .then(|| find_route_destination(path, &app.slug, *is_0rtt, backends, peer_ip))

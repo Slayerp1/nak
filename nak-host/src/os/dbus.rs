@@ -122,18 +122,18 @@ pub fn read_message(bus: &mut impl Read) -> io::Result<Vec<u8>> {
         .and_then(|header| header.checked_next_multiple_of(8))
         .and_then(|header| header.checked_add(body_len))
         .filter(|&total| total <= MAX_MESSAGE_BYTES)
-        .ok_or_else(|| create_data_error("a message past the size limit"))?;
+        .ok_or_else(|| build_data_error("a message past the size limit"))?;
     message.resize(total, 0);
     let rest = message
         .get_mut(FIXED_HEADER_BYTES..)
-        .ok_or_else(|| create_data_error("a message shorter than its header"))?;
+        .ok_or_else(|| build_data_error("a message shorter than its header"))?;
     bus.read_exact(rest)?;
     Ok(message)
 }
 
 pub fn parse_header(message: &[u8]) -> io::Result<Header> {
     if message.get(3) != Some(&PROTOCOL_VERSION) {
-        return Err(create_data_error("a message of another protocol version"));
+        return Err(build_data_error("a message of another protocol version"));
     }
     let end = FIXED_HEADER_BYTES.saturating_add(parse_u32(message, 12)? as usize);
     let mut header = Header {
@@ -170,7 +170,7 @@ pub fn parse_header(message: &[u8]) -> io::Result<Header> {
                 next
             }
             b"g" => parse_signature(message, value_at)?.1,
-            _ => return Err(create_data_error("a header field of an unknown type")),
+            _ => return Err(build_data_error("a header field of an unknown type")),
         };
     }
     Ok(header)
@@ -184,7 +184,7 @@ pub fn parse_text(message: &[u8], offset: usize) -> io::Result<(&[u8], usize)> {
     let text_end = text_start.saturating_add(len);
     let text = message
         .get(text_start..text_end)
-        .ok_or_else(|| create_data_error("a string cut short"))?;
+        .ok_or_else(|| build_data_error("a string cut short"))?;
     Ok((text, text_end.saturating_add(1)))
 }
 
@@ -201,11 +201,11 @@ pub fn parse_u32(message: &[u8], offset: usize) -> io::Result<u32> {
     let bytes: [u8; 4] = message
         .get(offset..offset.saturating_add(4))
         .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| create_data_error("a message cut short"))?;
+        .ok_or_else(|| build_data_error("a message cut short"))?;
     match message.first() {
         Some(&LITTLE_ENDIAN) => Ok(u32::from_le_bytes(bytes)),
         Some(&BIG_ENDIAN) => Ok(u32::from_be_bytes(bytes)),
-        _ => Err(create_data_error("a message of an unknown byte order")),
+        _ => Err(build_data_error("a message of an unknown byte order")),
     }
 }
 
@@ -219,7 +219,7 @@ fn authenticate(bus: &mut UnixStream, uid: u32) -> io::Result<()> {
     let hex_uid: String = uid.to_string().bytes().map(|digit| format!("{digit:02x}")).collect();
     bus.write_all(format!("\0AUTH EXTERNAL {hex_uid}\r\n").as_bytes())?;
     if !read_auth_line(bus)?.starts_with(b"OK ") {
-        return Err(create_data_error("the bus refused the EXTERNAL handshake"));
+        return Err(build_data_error("the bus refused the EXTERNAL handshake"));
     }
     bus.write_all(b"BEGIN\r\n")
 }
@@ -230,7 +230,7 @@ fn read_auth_line(bus: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut byte = [0];
     while !line.ends_with(b"\r\n") {
         if line.len() >= MAX_AUTH_LINE_BYTES {
-            return Err(create_data_error("a handshake line past the size limit"));
+            return Err(build_data_error("a handshake line past the size limit"));
         }
         bus.read_exact(&mut byte)?;
         line.extend(byte);
@@ -250,7 +250,7 @@ fn parse_byte(message: &[u8], offset: usize) -> io::Result<u8> {
     message
         .get(offset)
         .copied()
-        .ok_or_else(|| create_data_error("a message cut short"))
+        .ok_or_else(|| build_data_error("a message cut short"))
 }
 
 fn parse_signature(message: &[u8], offset: usize) -> io::Result<(&[u8], usize)> {
@@ -259,17 +259,17 @@ fn parse_signature(message: &[u8], offset: usize) -> io::Result<(&[u8], usize)> 
     let end = start.saturating_add(len);
     let signature = message
         .get(start..end)
-        .ok_or_else(|| create_data_error("a signature cut short"))?;
+        .ok_or_else(|| build_data_error("a signature cut short"))?;
     Ok((signature, end.saturating_add(1)))
 }
 
 fn align(offset: usize, alignment: usize) -> io::Result<usize> {
     offset
         .checked_next_multiple_of(alignment)
-        .ok_or_else(|| create_data_error("a message past the size limit"))
+        .ok_or_else(|| build_data_error("a message past the size limit"))
 }
 
-fn create_data_error(reason: &str) -> io::Error {
+fn build_data_error(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 

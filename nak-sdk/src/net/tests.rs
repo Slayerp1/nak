@@ -88,12 +88,12 @@ fn a_changed_request_cancels_the_old_op_and_queries_over_the_same_block() {
     });
     let b = find_own(&alone.sqes);
     assert_eq!(b.len(), 1);
-    assert_eq!((b[0].op, b[0].recv_ptr), (OP_QUERY, a.recv_ptr));
+    assert_eq!((b[0].op, b[0].recv_offset), (OP_QUERY, a.recv_offset));
     assert!(query.data().is_none());
     let pair = run(3, &[], |ui| query.fetch(ui, "/c")).sqes;
     assert_eq!(pair.len(), 2);
     assert_eq!(pair[0], cancel_of(&b[0]));
-    assert_eq!((pair[1].op, pair[1].recv_ptr), (OP_QUERY, a.recv_ptr));
+    assert_eq!((pair[1].op, pair[1].recv_offset), (OP_QUERY, a.recv_offset));
     run(4, &[complete(&b[0], CQE_OUTCOME_CANCELLED, 0)], |ui| {
         query.fetch(ui, "/c")
     });
@@ -207,7 +207,10 @@ fn a_query_keeps_its_data_through_a_second_send_and_its_block_across_changes() {
     assert_eq!(read_text(query.data()), Some("old"));
     run(4, &[answer(&resend, b"big")], |ui| query.fetch(ui, "/a"));
     let changed = run(5, &[], |ui| query.fetch(ui, "/b")).sqes[0];
-    assert_eq!((changed.recv_ptr, changed.recv_len), (resend.recv_ptr, resend.recv_len));
+    assert_eq!(
+        (changed.recv_offset, changed.recv_len),
+        (resend.recv_offset, resend.recv_len)
+    );
     run(6, &[answer(&changed, b"b")], |ui| query.fetch(ui, "/b"));
     query.set_buffer_bytes(1024);
     let shrunk = run(7, &[], |ui| query.fetch(ui, "/c")).sqes[0];
@@ -215,7 +218,7 @@ fn a_query_keeps_its_data_through_a_second_send_and_its_block_across_changes() {
     let mut other = Query::new();
     let x = run(8, &[], |ui| other.fetch(ui, "/x")).sqes[0];
     let y = run(9, &[oversize(&x, 40_000)], |ui| other.fetch(ui, "/y")).sqes[0];
-    assert_eq!((y.recv_ptr, y.recv_len), (x.recv_ptr, DEFAULT_BYTES));
+    assert_eq!((y.recv_offset, y.recv_len), (x.recv_offset, DEFAULT_BYTES));
     let mut late = Query::new();
     let z = run(10, &[], |ui| late.fetch(ui, "/z")).sqes[0];
     run(11, &[oversize(&z, 40_000)], |ui| {
@@ -252,7 +255,7 @@ fn an_answer_read_in_a_frame_keeps_its_bytes_when_its_block_is_freed_in_that_fra
         assert_eq!(read_raw(data), b"items");
     })
     .sqes;
-    assert_eq!(resent[0].recv_ptr, first[0].recv_ptr);
+    assert_eq!(resent[0].recv_offset, first[0].recv_offset);
     let mut late = Action::new();
     run(3, &[answer(&resent[0], b"saved")], |ui| {
         let taken = find_raw(save.take_completed().unwrap().unwrap().bytes());
@@ -261,7 +264,7 @@ fn an_answer_read_in_a_frame_keeps_its_bytes_when_its_block_is_freed_in_that_fra
     });
     let mut next = Action::new();
     let reused = run(4, &[], |ui| assert!(next.send(ui, "/next", b"4"))).sqes[0];
-    assert_eq!(reused.recv_ptr, resent[0].recv_ptr);
+    assert_eq!(reused.recv_offset, resent[0].recv_offset);
 }
 
 // Catches stale length and UTF-8 flags surviving a cancelled completion writeback, or pending cancels omitting redraw
@@ -383,8 +386,8 @@ fn lines_past_the_limits_of_a_frame_end_in_one_warning_that_counts_them() {
     assert_eq!(next.sqes.len(), 1);
     assert_eq!(crate::log::read_line(&next.sqes[0]), "again");
     assert_eq!(
-        (next.sqes[0].op, next.sqes[0].path_ptr),
-        (OP_LOG_INFO, frame.sqes[0].path_ptr)
+        (next.sqes[0].op, next.sqes[0].path_offset),
+        (OP_LOG_INFO, frame.sqes[0].path_offset)
     );
 
     let crowded = run(2, &[], |_| {
@@ -530,7 +533,7 @@ fn a_smaller_buffer_size_waits_until_the_data_fits_its_class() {
     run(1, &[answer(&a, &vec![b'x'; 40_000])], |ui| query.fetch_swr(ui, "/a"));
     query.set_buffer_bytes(1024);
     let b = run(2, &[], |ui| query.fetch_swr(ui, "/b")).sqes[0];
-    assert_eq!(b.recv_ptr, a.recv_ptr);
+    assert_eq!(b.recv_offset, a.recv_offset);
     run(3, &[answer(&b, b"0123456789")], |ui| query.fetch_swr(ui, "/b"));
     let c = run(4, &[], |ui| query.fetch_swr(ui, "/c")).sqes[0];
     assert_eq!(c.recv_len, 1024);
@@ -716,7 +719,7 @@ fn a_reset_cancels_the_op_and_its_block_goes_back_once_the_cancel_is_written() {
     assert!(save.is_pending() && save.error().is_none());
     let next = run(2, &[], |ui| assert!(other.send(ui, "/other", b"3"))).sqes;
     assert_eq!(next[0], cancel_of(&sent));
-    assert_eq!(next[1].recv_ptr, sent.recv_ptr);
+    assert_eq!(next[1].recv_offset, sent.recv_offset);
     assert!(!save.is_pending());
 }
 
@@ -742,7 +745,7 @@ fn an_action_reads_its_error_and_the_fields_of_its_answer() {
     assert_eq!(save.error(), Some(NetError::Transport(TransportError::InvalidArg)));
     assert!(save.error_body().is_none() && !save.is_degraded());
     let second = run(3, &[], |ui| assert!(other.send(ui, "/other", b"3"))).sqes[0];
-    assert_eq!(second.recv_ptr, first.recv_ptr);
+    assert_eq!(second.recv_offset, first.recv_offset);
     let json = Cqe {
         flags: CQE_DEGRADED,
         content_type: CONTENT_JSON,
@@ -821,7 +824,7 @@ fn an_action_sends_one_request_at_a_time_and_gives_its_result_once() {
         (sent.op, sent.flags, sent.content_type),
         (OP_ACTION, SQE_QUIC_ONLY, CONTENT_JSON)
     );
-    assert_eq!(read_guest(sent.send_ptr, sent.send_len), b"{\"a\":1}");
+    assert_eq!(read_guest(sent.send_offset, sent.send_len), b"{\"a\":1}");
     assert!(save.is_pending());
     run(1, &[answer(&sent, b"saved")], |_| {});
     assert_eq!(
@@ -835,9 +838,9 @@ fn an_action_sends_one_request_at_a_time_and_gives_its_result_once() {
         assert!(save.send_borrowed(ui, request, find_borrowed(3)));
         assert!(unread.send(ui, request, b""));
     });
-    assert_eq!((more.sqes[0].send_ptr, more.sqes[0].send_len), (BORROWED_AT, 3));
+    assert_eq!((more.sqes[0].send_offset, more.sqes[0].send_len), (BORROWED_AT, 3));
     let empty = more.sqes[1];
-    let fields = [empty.send_ptr, empty.send_len, empty.recv_ptr, empty.recv_len];
+    let fields = [empty.send_offset, empty.send_len, empty.recv_offset, empty.recv_len];
     assert_eq!(fields, [0; 4]);
     assert_eq!(empty.content_type, 0);
 }
@@ -853,8 +856,8 @@ fn a_request_writes_its_params_ahead_of_the_fragment_and_its_meta_after_the_path
         .meta("lang", "el")
         .timeout_ms(500);
     let sqe = run(0, &[], |ui| query.fetch(ui, request)).sqes[0];
-    assert_eq!(read_guest(sqe.path_ptr, sqe.path_len), b"/find?x=1&q=a%20b%26c#top");
-    assert_eq!(read_guest(sqe.meta_ptr, sqe.meta_len), b"\x04\x00\x02\x00langel");
+    assert_eq!(read_guest(sqe.path_offset, sqe.path_len), b"/find?x=1&q=a%20b%26c#top");
+    assert_eq!(read_guest(sqe.meta_offset, sqe.meta_len), b"\x04\x00\x02\x00langel");
     assert_eq!(sqe.timeout_ms, 500);
     let encoded = std::format!("/users/{}", encode_percent("ü /"));
     assert_eq!(encoded, "/users/%C3%BC%20%2F");
@@ -895,17 +898,17 @@ fn a_dropped_handle_cancels_its_op_and_frees_its_block_for_the_next_frame() {
     let mut second = Query::new();
     let next = run(2, &[], |ui| second.fetch(ui, "/b")).sqes;
     assert_eq!(next[0], cancel_of(&sent));
-    assert_eq!((next[1].op, next[1].recv_ptr), (OP_QUERY, sent.recv_ptr));
+    assert_eq!((next[1].op, next[1].recv_offset), (OP_QUERY, sent.recv_offset));
     let mut third = Query::new();
     let freed = run(3, &[], |ui| {
         drop(core::mem::take(&mut second));
         third.fetch(ui, "/c");
     });
     assert_eq!(freed.sqes[0], cancel_of(&next[1]));
-    assert_ne!(freed.sqes[1].recv_ptr, next[1].recv_ptr);
+    assert_ne!(freed.sqes[1].recv_offset, next[1].recv_offset);
     let mut fourth = Query::new();
     let reused = run(4, &[], |ui| fourth.fetch(ui, "/d")).sqes[0];
-    assert_eq!(reused.recv_ptr, next[1].recv_ptr);
+    assert_eq!(reused.recv_offset, next[1].recv_offset);
 }
 
 // Catches `Busy` appearing before 150 ms, `Success` ending early or lingering past 1.5 s, or timed transitions omitting
@@ -1109,7 +1112,7 @@ fn an_open_of_the_same_request_writes_one_open_and_a_change_closes_and_opens() {
     assert!(run(1, &[], |ui| stream.open(ui, "/a")).sqes.is_empty());
     let b = run(2, &[], |ui| stream.open(ui, "/b")).sqes;
     assert_eq!(b[0], cancel_of(&a[0]));
-    assert_eq!((b[1].op, b[1].recv_ptr), (OP_STREAM_OPEN, a[0].recv_ptr));
+    assert_eq!((b[1].op, b[1].recv_offset), (OP_STREAM_OPEN, a[0].recv_offset));
     let opened = run(3, &[stream_bytes(&b[1], 7, b"")], |ui| stream.open(ui, "/b"));
     assert!(opened.sqes.is_empty());
     let request = req("/c")
@@ -1119,8 +1122,8 @@ fn an_open_of_the_same_request_writes_one_open_and_a_change_closes_and_opens() {
         .timeout_ms(500);
     let c = run(4, &[], |ui| stream.open(ui, request)).sqes;
     assert_eq!(c[0], close_of(7));
-    let fields = (c[1].flags, c[1].content_type, c[1].timeout_ms, c[1].recv_ptr);
-    assert_eq!(fields, (SQE_QUIC_ONLY, 0, 500, a[0].recv_ptr));
+    let fields = (c[1].flags, c[1].content_type, c[1].timeout_ms, c[1].recv_offset);
+    assert_eq!(fields, (SQE_QUIC_ONLY, 0, 500, a[0].recv_offset));
     let waiting = run(5, &[stream_bytes(&c[1], 8, b"")], |ui| {
         fill_sqe_list(1);
         stream.open(ui, "/d");
@@ -1151,8 +1154,8 @@ fn next_chunk_writes_one_read_at_a_time_and_pauses_while_a_chunk_waits() {
     })
     .sqes;
     assert_eq!(read.len(), 1);
-    let fields = (read[0].op, read[0].handle, read[0].recv_ptr, read[0].recv_len);
-    assert_eq!(fields, (OP_STREAM_READ, 5, open.recv_ptr, STREAM_BYTES));
+    let fields = (read[0].op, read[0].handle, read[0].recv_offset, read[0].recv_len);
+    assert_eq!(fields, (OP_STREAM_READ, 5, open.recv_offset, STREAM_BYTES));
     let idle = run(2, &[], |ui| assert!(stream.next_chunk(ui).is_none()));
     assert!(idle.sqes.is_empty());
     let paused = run(3, &[stream_bytes(&read[0], 5, b"cd")], |ui| stream.open(ui, "/s"));
@@ -1194,15 +1197,15 @@ fn next_message_joins_messages_split_over_chunks_and_packed_in_one_chunk() {
     let long_text = String::from_utf8(long).unwrap();
     assert_eq!(msgs, [Ok(Some(String::from("abc"))), Ok(Some(long_text))]);
     let held = packed.len() as u32;
-    let range = (read.recv_ptr, read.recv_len);
-    assert_eq!(range, (open.recv_ptr + held, STREAM_BYTES - held));
+    let range = (read.recv_offset, read.recv_len);
+    assert_eq!(range, (open.recv_offset + held, STREAM_BYTES - held));
     let rest = [&b"hi"[..], &frame_msgs(&[&[0xFF]])].concat();
     let next = run(2, &[stream_bytes(&read, 3, &rest)], |ui| {
         msgs = read_msgs(&mut stream, ui);
     })
     .sqes[0];
     assert_eq!(msgs, [Ok(Some(String::from("fghi"))), Ok(None)]);
-    assert_eq!(next.recv_ptr, open.recv_ptr + 13);
+    assert_eq!(next.recv_offset, open.recv_offset + 13);
 }
 
 // Catches a full block whose leftover stays in place, a move in the frame whose messages still point into the block, a
@@ -1241,7 +1244,10 @@ fn a_full_block_moves_the_rest_of_its_message_to_the_start_in_the_next_frame() {
         assert!(rest.text().is_none());
     })
     .sqes;
-    assert_eq!((moved[0].recv_ptr, moved[0].recv_len), (opens[0].recv_ptr + 140, 884));
+    assert_eq!(
+        (moved[0].recv_offset, moved[0].recv_len),
+        (opens[0].recv_offset + 140, 884)
+    );
     run(3, &[stream_bytes(&moved[0], 2, &second[136..])], |ui| {
         let message = stream.next_message(ui).unwrap().unwrap();
         assert_eq!(message.bytes(), second.as_slice());
@@ -1480,7 +1486,7 @@ fn a_new_buffer_size_moves_the_block_of_an_open_stream_at_reconnect_or_a_change(
     let small = run(2, &[], |ui| stream.open(ui, "/s")).sqes;
     assert_eq!(small[0], close_of(4));
     assert_eq!((small[1].op, small[1].recv_len), (OP_STREAM_OPEN, 1024));
-    assert_ne!(small[1].recv_ptr, open.recv_ptr);
+    assert_ne!(small[1].recv_offset, open.recv_offset);
     run(3, &[stream_bytes(&small[1], 5, b"")], |ui| stream.open(ui, "/s"));
     stream.set_buffer_bytes(128 * 1024);
     let large = run(4, &[], |ui| stream.open(ui, "/t")).sqes;
@@ -1601,9 +1607,9 @@ fn the_head_of_an_open_gives_its_bytes_once_and_may_end_the_stream() {
         assert_eq!(read_msgs(&mut msgs, ui), [Ok(Some(String::from("m")))]);
     });
     let ops: Vec<(u16, u32, u32)> = (frame.sqes.iter())
-        .map(|sqe| (sqe.op, sqe.handle, sqe.recv_ptr))
+        .map(|sqe| (sqe.op, sqe.handle, sqe.recv_offset))
         .collect();
-    assert_eq!(ops, [(OP_STREAM_READ, 1, opens[0].recv_ptr)]);
+    assert_eq!(ops, [(OP_STREAM_READ, 1, opens[0].recv_offset)]);
     assert!(!empty.is_ended());
     for stream in [&whole, &msgs] {
         assert!(stream.is_ended() && stream.error().is_none());
@@ -1637,10 +1643,12 @@ fn a_read_that_ends_with_more_keeps_its_stream_open() {
         kept(&reads[1], 2, CQE_OUTCOME_CANCELLED, 0),
     ];
     let again = run(2, &ends, |ui| read_both(ui, &mut refused, &mut cancelled)).sqes;
-    let ops: Vec<(u16, u32, u32)> = (again.iter()).map(|sqe| (sqe.op, sqe.handle, sqe.recv_ptr)).collect();
+    let ops: Vec<(u16, u32, u32)> = (again.iter())
+        .map(|sqe| (sqe.op, sqe.handle, sqe.recv_offset))
+        .collect();
     let expected = [
-        (OP_STREAM_READ, 1, opens[0].recv_ptr),
-        (OP_STREAM_READ, 2, opens[1].recv_ptr),
+        (OP_STREAM_READ, 1, opens[0].recv_offset),
+        (OP_STREAM_READ, 2, opens[1].recv_offset),
     ];
     assert_eq!(ops, expected);
     for stream in [&refused, &cancelled] {
@@ -1705,7 +1713,7 @@ fn next_chunk_with_a_read_out_gives_exactly_the_bytes_that_read_lands() {
     })
     .sqes;
     assert_eq!(read.len(), 1);
-    assert_eq!(read[0].recv_ptr, open.recv_ptr + 8);
+    assert_eq!(read[0].recv_offset, open.recv_offset + 8);
     run(2, &[stream_bytes(&read[0], 4, b"zz")], |ui| {
         let chunk = stream.next_chunk(ui).unwrap();
         assert_eq!(chunk.bytes(), b"zz");
@@ -1986,13 +1994,13 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
             OP_CANCEL if sqe.handle != 0 => open.retain(|recv| recv.handle != sqe.handle),
             OP_CANCEL => open.retain(|recv| recv.user_data != sqe.user_data),
             OP_QUERY | OP_ACTION | OP_STREAM_OPEN | OP_STREAM_READ if sqe.recv_len > 0 => {
-                let end = sqe.recv_ptr + sqe.recv_len;
-                let overlaps = (open.iter()).any(|recv| sqe.recv_ptr < recv.end && recv.start < end);
+                let end = sqe.recv_offset + sqe.recv_len;
+                let overlaps = (open.iter()).any(|recv| sqe.recv_offset < recv.end && recv.start < end);
                 assert!(!overlaps, "{sqe:?}");
                 open.push(OpenRecv {
                     user_data: sqe.user_data,
                     handle: sqe.handle,
-                    start: sqe.recv_ptr,
+                    start: sqe.recv_offset,
                     end,
                 });
             }
@@ -2056,7 +2064,7 @@ fn close_of(handle: u32) -> Sqe {
 
 // The head of an open or a read of a stream that stays open, marked UTF-8 only when the bytes of the chunk are valid
 fn stream_bytes(sqe: &Sqe, handle: u32, body: &[u8]) -> Cqe {
-    write_guest(sqe.recv_ptr, body);
+    write_guest(sqe.recv_offset, body);
     let utf8 = if core::str::from_utf8(body).is_ok() {
         CQE_UTF8
     } else {
@@ -2092,7 +2100,7 @@ fn read_msgs(stream: &mut Stream, ui: &mut Ui) -> Vec<Result<Option<String>, Net
 }
 
 fn answer(sqe: &Sqe, body: &[u8]) -> Cqe {
-    write_guest(sqe.recv_ptr, body);
+    write_guest(sqe.recv_offset, body);
     Cqe {
         flags: CQE_UTF8,
         content_type: CONTENT_UTF8,

@@ -214,9 +214,9 @@ impl GuestNet {
         if self.completions.len() >= MAX_WAITING_CQES {
             return Err(RequestError::TooManyCompletions);
         }
-        if self.overlaps_recv(sqe.recv_ptr, sqe.recv_len) {
+        if self.overlaps_recv(sqe.recv_offset, sqe.recv_len) {
             return Err(RequestError::OverlappingRecv {
-                recv_ptr: sqe.recv_ptr,
+                recv_offset: sqe.recv_offset,
                 recv_len: sqe.recv_len,
             });
         }
@@ -235,7 +235,7 @@ impl GuestNet {
             let answer = Answer {
                 user_data: sqe.user_data,
                 op: sqe.op,
-                recv_ptr: sqe.recv_ptr,
+                recv_offset: sqe.recv_offset,
                 request_id,
                 handle: 0,
                 stream_handle: 0,
@@ -297,7 +297,7 @@ impl GuestNet {
             user_data: sqe.user_data,
             ticket,
             op: sqe.op,
-            recv_ptr: sqe.recv_ptr,
+            recv_offset: sqe.recv_offset,
             recv_len: sqe.recv_len,
             held_send,
             request_id,
@@ -504,7 +504,7 @@ impl GuestNet {
         let answer = Answer {
             user_data: read.user_data,
             op: OP_STREAM_READ,
-            recv_ptr: read.recv_ptr,
+            recv_offset: read.recv_offset,
             request_id: stream.request_id,
             handle: if is_more { stream.handle } else { 0 },
             stream_handle: stream.handle,
@@ -519,7 +519,7 @@ impl GuestNet {
         let mut answer = Answer {
             user_data: sqe.user_data,
             op: OP_STREAM_READ,
-            recv_ptr: sqe.recv_ptr,
+            recv_offset: sqe.recv_offset,
             request_id: 0,
             handle: 0,
             stream_handle: 0,
@@ -547,7 +547,7 @@ impl GuestNet {
         let stream = &mut self.streams[at];
         stream.read = Some(StreamRead {
             user_data: sqe.user_data,
-            recv_ptr: sqe.recv_ptr,
+            recv_offset: sqe.recv_offset,
             recv_len: sqe.recv_len,
         });
         if !stream.waiting.is_empty() {
@@ -577,7 +577,7 @@ impl GuestNet {
             let answer = Answer {
                 user_data,
                 op: OP_STREAM_READ,
-                recv_ptr: read.recv_ptr,
+                recv_offset: read.recv_offset,
                 request_id: 0,
                 handle: stream.handle,
                 stream_handle: 0,
@@ -667,7 +667,7 @@ impl GuestNet {
                 let answer = Answer {
                     user_data: read.user_data,
                     op: OP_STREAM_READ,
-                    recv_ptr: read.recv_ptr,
+                    recv_offset: read.recv_offset,
                     request_id: stream.request_id,
                     handle: 0,
                     stream_handle: 0,
@@ -686,7 +686,7 @@ impl GuestNet {
         log.update(answer.request_id, &cqe);
         self.completions.push_back(Completion {
             cqe,
-            recv_ptr: answer.recv_ptr,
+            recv_offset: answer.recv_offset,
             request_id: answer.request_id,
             body: result.body,
             from_stream: matches!(answer.op, OP_STREAM_OPEN | OP_STREAM_READ),
@@ -773,20 +773,23 @@ impl GuestNet {
 
     // Check half-open `u64` intervals across open calls, active stream reads, and queued completions still holding
     // unwritten body bytes
-    fn overlaps_recv(&self, recv_ptr: u32, recv_len: u32) -> bool {
+    fn overlaps_recv(&self, recv_offset: u32, recv_len: u32) -> bool {
         if recv_len == 0 {
             return false;
         }
-        let start = u64::from(recv_ptr);
+        let start = u64::from(recv_offset);
         let end = start + u64::from(recv_len);
         let overlaps = |other_ptr: u32, other_len: u64| {
             let other = u64::from(other_ptr);
             other_len > 0 && start < other + other_len && other < end
         };
-        self.ops.iter().any(|op| overlaps(op.recv_ptr, u64::from(op.recv_len)))
+        self.ops
+            .iter()
+            .any(|op| overlaps(op.recv_offset, u64::from(op.recv_len)))
             || (self.streams.iter().filter_map(|stream| stream.read.as_ref()))
-                .any(|read| overlaps(read.recv_ptr, u64::from(read.recv_len)))
-            || (self.completions.iter()).any(|completion| overlaps(completion.recv_ptr, completion.body.len() as u64))
+                .any(|read| overlaps(read.recv_offset, u64::from(read.recv_len)))
+            || (self.completions.iter())
+                .any(|completion| overlaps(completion.recv_offset, completion.body.len() as u64))
     }
 }
 
@@ -957,7 +960,7 @@ pub struct RequestRow {
 pub enum RequestError {
     DuplicateUserData(u64),
     TooManyCompletions,
-    OverlappingRecv { recv_ptr: u32, recv_len: u32 },
+    OverlappingRecv { recv_offset: u32, recv_len: u32 },
     SecondRead(u32),
 }
 
@@ -973,9 +976,9 @@ impl fmt::Display for RequestError {
                 f,
                 "the guest submitted a request with {MAX_WAITING_CQES} unread completions already queued"
             ),
-            Self::OverlappingRecv { recv_ptr, recv_len } => write!(
+            Self::OverlappingRecv { recv_offset, recv_len } => write!(
                 f,
-                "the guest submitted a recv buffer of {recv_len} bytes at {recv_ptr:#x} that overlaps the buffer of an open request"
+                "the guest submitted a recv buffer of {recv_len} bytes at {recv_offset:#x} that overlaps the buffer of an open request"
             ),
             Self::SecondRead(handle) => write!(
                 f,
@@ -987,20 +990,20 @@ impl fmt::Display for RequestError {
 
 #[rustfmt::skip]
 struct OpenOp {
-    user_data  : u64,
-    ticket     : u64,
-    op         : u16,
-    recv_ptr   : u32,
-    recv_len   : u32,
-    held_send  : u64,
-    request_id : u64,
+    user_data   : u64,
+    ticket      : u64,
+    op          : u16,
+    recv_offset : u32,
+    recv_len    : u32,
+    held_send   : u64,
+    request_id  : u64,
     /// Path of the request, which names it in the Console after its row left the `RequestLog`.
-    path       : Bytes,
+    path        : Bytes,
     /// Queued request payload while waiting in the byte-budget FIFO (`None` once dispatched to the network thread).
-    waiting    : Option<Box<CallRequest>>,
+    waiting     : Option<Box<CallRequest>>,
     /// The request of an op that claimed the reply of its route before that reply came, sent as a fresh call when the
     /// reply took a transport or 0-RTT that its flags refuse.
-    claimed    : Option<Box<CallRequest>>,
+    claimed     : Option<Box<CallRequest>>,
 }
 
 impl OpenOp {
@@ -1008,7 +1011,7 @@ impl OpenOp {
         Answer {
             user_data: self.user_data,
             op: self.op,
-            recv_ptr: self.recv_ptr,
+            recv_offset: self.recv_offset,
             request_id: self.request_id,
             handle: 0,
             stream_handle: 0,
@@ -1031,16 +1034,17 @@ struct OpenStream {
 
 struct StreamRead {
     user_data: u64,
-    recv_ptr: u32,
+    recv_offset: u32,
     recv_len: u32,
 }
 
-/// Destination metadata (`user_data`, opcode, `recv_ptr`, `RequestLog` row id and stream handle) for a queued completion.
+/// Destination metadata (`user_data`, opcode, `recv_offset`, `RequestLog` row id and stream handle) for a queued
+/// completion.
 #[rustfmt::skip]
 struct Answer {
     user_data     : u64,
     op            : u16,
-    recv_ptr      : u32,
+    recv_offset   : u32,
     request_id    : u64,
     handle        : u32,
     /// The stream of a result that a read hands out, also on the last result whose `handle` is `0`.

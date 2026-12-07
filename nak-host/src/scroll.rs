@@ -393,7 +393,7 @@ impl ScrollStates {
         (self.by_id.get(&id)).map_or([0; 2], |state| state.glides.each_ref().map(Glide::calculate_pending_px))
     }
 
-    /// Adds `delta_px` of a touchpad or an auto_scroll to the fraction `bar` keeps, and returns the whole pixels. A
+    /// Adds `delta_px` of a touchpad or an autoscroll to the fraction `bar` keeps, and returns the whole pixels. A
     /// text area keeps its fraction under its own id until the next frame drops it.
     pub fn take_whole_px(&mut self, bar: Scrollbar, delta_px: f64) -> i32 {
         let state = self.by_id.entry(bar.id).or_default();
@@ -404,7 +404,7 @@ impl ScrollStates {
         whole as i32
     }
 
-    pub fn step_glides(&mut self, elapsed: Duration) {
+    pub fn advance_glides(&mut self, elapsed: Duration) {
         let mut has_moved = false;
         for state in self.by_id.values_mut() {
             for axis in 0..2 {

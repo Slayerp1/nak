@@ -210,12 +210,12 @@ impl Action {
             }
             return false;
         }
-        let send_ptr = if body.is_empty() {
+        let send_offset = if body.is_empty() {
             0
         } else if !copies {
             find_address(body.as_ptr())
-        } else if let Some(send_ptr) = sink.write_raw_down(body) {
-            send_ptr
+        } else if let Some(send_offset) = sink.write_raw_down(body) {
+            send_offset
         } else {
             sink.rewind(high);
             fail_send(ui, index, &mut slot, TRANSPORT_ERR_OUT_OF_MEMORY, now);
@@ -241,14 +241,14 @@ impl Action {
             op: OP_ACTION,
             flags: request.flags & SQE_QUIC_ONLY,
             timeout_ms: request.timeout_ms,
-            path_ptr: written.path_ptr,
+            path_offset: written.path_offset,
             path_len: written.path_len,
-            meta_ptr: written.meta_ptr,
+            meta_offset: written.meta_offset,
             meta_len: written.meta_len,
-            send_ptr,
+            send_offset,
             send_len: body.len() as u32,
             content_type: if body.is_empty() { 0 } else { request.content_type },
-            recv_ptr: slot.block,
+            recv_offset: slot.block,
             recv_len: if slot.block == 0 {
                 0
             } else {

@@ -1347,8 +1347,8 @@ impl NetLoop {
                     take(now.checked_add(Duration::from_secs(wait_secs)));
                 }
                 take(conn.expired_at.map(|expired_at| expired_at + ORPHAN_ACTION_WAIT));
-                take(conn.find_probe_deadline());
-                take(conn.find_ping_deadline());
+                take(conn.probe_deadline());
+                take(conn.ping_deadline());
                 match &mut conn.link {
                     Link::Quic(quic) => take(quic.connection.poll_timeout()),
                     Link::Tcp(tcp) => {
@@ -1669,7 +1669,7 @@ impl Origin {
         let mut has_sent = false;
         let is_early = early.is_some();
         let is_tcp = transport == Transport::Tcp;
-        let rtt_us = conn.find_rtt().map(|rtt| rtt.as_micros() as u64);
+        let rtt_us = conn.rtt().map(|rtt| rtt.as_micros() as u64);
         let mut guest_jobs = count_guest_jobs_on(&self.jobs, transport);
         let mut streams = count_streams_on(&self.jobs, transport);
         let mut sent_jobs = count_sent_on(&self.jobs, transport, |_| true);
@@ -1750,7 +1750,7 @@ impl Origin {
     /// does not leave a stale probe armed on QUIC.
     fn clear_idle_probe(&mut self) {
         let is_idle = match &self.phase {
-            Phase::Live { main, .. } => main.find_probe_deadline().is_some() && !self.has_jobs_on(main.transport()),
+            Phase::Live { main, .. } => main.probe_deadline().is_some() && !self.has_jobs_on(main.transport()),
             Phase::Resolving | Phase::Racing(_) => false,
         };
         if is_idle && let Phase::Live { main, .. } = &mut self.phase {
@@ -1960,11 +1960,11 @@ impl Origin {
         }
         let progress = match signal {
             Signal::Bytes { bytes, .. } => job.feed_bytes(&bytes, now),
-            Signal::End { .. } => job.end(),
+            Signal::End { .. } => job.handle_fin(),
             Signal::Reset { code, .. } if code == u64::from(ERR_BUSY) && job.retries_busy_reset() => JobProgress::Busy,
             _ => JobProgress::Failed(LoadError::Truncated),
         };
-        if let Some(rtt) = conn.find_rtt() {
+        if let Some(rtt) = conn.rtt() {
             job.rtt_us = rtt.as_micros() as u64;
         }
         self.apply_progress(index, conn, stream, bytes_len, progress, now, results, wake, draw_wait);

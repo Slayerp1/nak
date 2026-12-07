@@ -166,9 +166,9 @@ impl<'a> Request<'a> {
             hash = hash_bytes(hash, &word.to_le_bytes());
         }
         Ok(Written {
-            path_ptr: sink.high,
+            path_offset: sink.high,
             path_len,
-            meta_ptr: if len == path_len { 0 } else { sink.high + path_len },
+            meta_offset: if len == path_len { 0 } else { sink.high + path_len },
             meta_len: len - path_len,
             hash: hash_bytes(hash, bytes).max(LAST_RESERVED_HASH + 1),
         })
@@ -258,11 +258,11 @@ pub enum Path<'a> {
 /// Arena offsets and non-reserved hash (`> 2`) of a serialized request.
 #[rustfmt::skip]
 pub(super) struct Written {
-    pub(super) path_ptr : u32,
-    pub(super) path_len : u32,
-    pub(super) meta_ptr : u32,
-    pub(super) meta_len : u32,
-    pub(super) hash     : u64,
+    pub(super) path_offset : u32,
+    pub(super) path_len    : u32,
+    pub(super) meta_offset : u32,
+    pub(super) meta_len    : u32,
+    pub(super) hash        : u64,
 }
 
 pub(super) enum WriteError {

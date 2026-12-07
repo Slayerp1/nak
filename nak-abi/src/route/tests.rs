@@ -75,7 +75,7 @@ fn a_link_target_sorts_by_its_start_with_two_slashes_before_one() {
         ("about:x", LinkKind::Other),
     ];
     for (target, expected) in rows {
-        assert_eq!(parse_link_target(target), expected, "{target}");
+        assert_eq!(classify_link_target(target), expected, "{target}");
     }
 }
 

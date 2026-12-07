@@ -32,7 +32,7 @@ pub const WATCH_FLAG_VISIBLE: u32 = 1 << 0;
 
 /// Set by the Host in `FrameContext::input_flags` while the View has the keys and the mouse, with or without a button
 /// held. The pointer is locked and hidden then, `FrameContext::pointer_x` and `pointer_y` hold the point where it was
-/// locked, and its motion arrives in the `delta_x` and `delta_y` of `EVENT_POINTER`.
+/// locked, and its motion arrives in the `delta_x_subpx` and `delta_y_subpx` of `EVENT_POINTER`.
 pub const FRAME_INPUT_HAS_CAPTURE: u32 = 1 << 0;
 /// Set by the Host in `FrameContext::input_flags` when the user edited the text of the field `TextSplice::field_id` since the
 /// previous `render()`. The `TextSplice` of the edit starts the input region, and `FRAME_INPUT_TEXT_SUBMITTED` is never set
@@ -236,7 +236,8 @@ pub struct FrameContext {
     pub cqe_count          : u32,
     /// The guest address of the `WatchEntry` array in the input region, in the order of the elements.
     pub watch_offset       : u32,
-    /// The entries at `watch_offset`, at most `max_watch_entries(frame_arena_size)`, and 0 in the first frame.
+    /// The entries at `watch_offset`, at most `calculate_max_watch_entries(frame_arena_size)`, and 0 in the first
+    /// frame.
     pub watch_count        : u32,
     /// Milliseconds since 1970-01-01 UTC when the Host built this frame. It can go back when the clock of the computer is set.
     pub wall_clock_ms      : u64,
@@ -355,7 +356,7 @@ pub struct WatchEntry {
 
 /// The most elements a frame watches in a Frame Arena of `frame_arena_size` bytes, so their entries take at most half of the
 /// input region. The smallest arena of 64 KB watches 128 elements, and the 16 MB of the largest arena 32,768.
-pub const fn max_watch_entries(frame_arena_size: u32) -> u32 {
+pub const fn calculate_max_watch_entries(frame_arena_size: u32) -> u32 {
     frame_arena_size / (MAX_HOST_INPUT_DIVISOR * 2 * size_of::<WatchEntry>() as u32)
 }
 
@@ -435,7 +436,7 @@ const _: () = {
     assert!(offset_of!(WatchEntry, rendered_height) == 52);
     assert!(offset_of!(WatchEntry, dev_inner_width) == 56 && offset_of!(WatchEntry, dev_inner_height) == 58);
     assert!(offset_of!(WatchEntry, flags) == 60);
-    assert!(max_watch_entries(MIN_FRAME_ARENA_BYTES) == 128);
+    assert!(calculate_max_watch_entries(MIN_FRAME_ARENA_BYTES) == 128);
 
     assert!(
         (size_of::<TextSplice>() as u32).is_multiple_of(HOST_INPUT_ALIGN)

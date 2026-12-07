@@ -115,7 +115,7 @@ impl Catalog {
         self.apps.iter().find(|app| app.slug.as_bytes() == slug)
     }
 
-    pub(crate) fn route(&self, path: &str) -> Route<'_> {
+    pub(crate) fn classify_path(&self, path: &str) -> Route<'_> {
         let path = path.split_once('?').map_or(path, |(path, _)| path);
         let segment = path
             .strip_prefix('/')

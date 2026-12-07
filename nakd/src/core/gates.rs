@@ -229,7 +229,7 @@ impl PeerGates {
             shared.try_acquire_router_job(ip, bound)
         });
         match arrival {
-            Ok(slot) => exchange.body_flow = BodyFlow::InRouter(jobs.queue_router_job(*start, target, slot), None),
+            Ok(slot) => exchange.body_flow = BodyFlow::InRouter(jobs.enqueue_router_job(*start, target, slot), None),
             Err(ticket) => exchange.body_flow = BodyFlow::PausedStart(start, ticket),
         }
     }

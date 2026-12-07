@@ -311,7 +311,7 @@ fn a_second_load_sends_the_hash_of_its_cached_image_and_takes_its_bytes_on_nak_u
         let first = load_app(&mut sim, 1);
         assert!(!first.load.is_cached, "{transport:?}");
         sim.client()
-            .keep_image(sim.remote(), "", first.publisher.genesis, &first.body);
+            .insert_image(sim.remote(), "", first.publisher.genesis, &first.body);
         let cached = load_app(&mut sim, 2);
         assert!(cached.load.is_cached, "{transport:?}");
         assert_eq!(cached.body, first.body, "{transport:?}");
@@ -322,7 +322,7 @@ fn a_second_load_sends_the_hash_of_its_cached_image_and_takes_its_bytes_on_nak_u
         sim.client().load(sim.remote(), None, 4);
         let other = RemoteAddress::parse("nak://127.0.0.1:1/").unwrap();
         for at in 0..MAX_IMAGES {
-            sim.client().keep_image(&other, &format!("s{at}"), [0; 32], IMAGE);
+            sim.client().insert_image(&other, &format!("s{at}"), [0; 32], IMAGE);
         }
         sim.settle();
         let evicted = take_app(&mut sim, 4);
@@ -345,7 +345,7 @@ fn nak_up_to_date_with_the_reply_of_the_route_hands_the_reply_to_its_claim_on_qu
         sim.server().script("/", [Answer::ok(IMAGE), answer]);
         let first = load_app(&mut sim, 1);
         sim.client()
-            .keep_image(sim.remote(), "", first.publisher.genesis, &first.body);
+            .insert_image(sim.remote(), "", first.publisher.genesis, &first.body);
         sim.client().load(sim.remote(), None, 2);
         sim.settle();
         let mut cached = None;

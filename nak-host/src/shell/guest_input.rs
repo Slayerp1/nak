@@ -221,14 +221,14 @@ pub(super) fn calculate_wheel(delta: MouseScrollDelta, scale_permille: u16) -> W
             (WHEEL_UNIT_PIXEL, [position.x, position.y], per_pixel)
         }
     };
-    let [dx_subpx, dy_subpx] = [x, y].map(|axis| {
+    let [delta_x_subpx, delta_y_subpx] = [x, y].map(|axis| {
         (-axis * per_unit * f64::from(SUBPX_PER_UNIT))
             .round()
             .clamp(i32::MIN.into(), i32::MAX.into()) as i32
     });
     WheelEvent {
-        dx_subpx,
-        dy_subpx,
+        delta_x_subpx,
+        delta_y_subpx,
         unit,
         ..WheelEvent::default()
     }

@@ -74,7 +74,7 @@ fn a_path_opens_the_app_of_its_first_segment_then_the_root_app() {
     let publisher = PublisherIdentity::unrotated(derive_pubkey(&PUBLISHER_KEY));
     let load = |dir: &TempDir| Catalog::load_folder(dir.path(), &publisher, &mut Vec::new()).unwrap();
     let (rooted, bare) = (load(&with_root), load(&without_root));
-    let read = |catalog: &Catalog, path: &str| match catalog.route(path) {
+    let read = |catalog: &Catalog, path: &str| match catalog.classify_path(path) {
         Route::App(app) => format!("app {:?}", app.slug),
         Route::Catalog => "catalog".to_owned(),
         Route::NotFound => "not found".to_owned(),

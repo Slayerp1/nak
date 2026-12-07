@@ -103,7 +103,7 @@ pub(crate) fn play_job(data: &[u8]) {
             JobProgress::Failed(_) => return,
         }
     }
-    match job.end() {
+    match job.handle_fin() {
         JobProgress::Waiting if job.is_streaming() => {
             assert!(take_stream_results(&mut job, recv_len, false));
         }

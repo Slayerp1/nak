@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 
 use crate::data_dir::{
     CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, DataDirSignals, FileStamp, copy_data_dir,
-    create_data_dir, format_file_error, is_unused_data_dir, remove_mark_of_web, set_data_dir_aside, update_atomically,
+    create_data_dir, format_file_error, is_unused_data_dir, move_data_dir_aside, remove_mark_of_web, update_atomically,
 };
 use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::open_in_shell;
 use crate::os::install::{InstallChoices, Installation, install, read_installation, uninstall};
-use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, find_nearest_zoom_step};
+use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
 
 const SETTINGS_FILE_NAME: &str = "settings.cfg";
@@ -474,7 +474,7 @@ impl SettingsState {
         let moved = if from.path.exists() {
             copy_data_dir(&from.path, &to.path).and_then(|()| {
                 if from.is_portable() {
-                    set_data_dir_aside(&from.path).map(Some)
+                    move_data_dir_aside(&from.path).map(Some)
                 } else {
                     Ok(None)
                 }
@@ -547,7 +547,7 @@ impl SettingsState {
             let is_home_used = (self.move_target.as_ref()).is_some_and(|home| !is_unused_data_dir(&home.path));
             if is_home_used {
                 let set_aside =
-                    (self.data_dir.as_ref()).map_or(Ok(()), |dir| set_data_dir_aside(&dir.path).map(|_| ()));
+                    (self.data_dir.as_ref()).map_or(Ok(()), |dir| move_data_dir_aside(&dir.path).map(|_| ()));
                 if let Err(error) = set_aside {
                     return self.fail_first_run(error);
                 }
@@ -773,7 +773,7 @@ fn parse_wheel_step(value: &str) -> Option<WheelStep> {
 fn parse_zoom(value: &str) -> Option<u16> {
     let zoom_pct = value.parse().ok()?;
     if FORMER_ZOOM_STEPS.contains(&zoom_pct) {
-        return Some(find_nearest_zoom_step(zoom_pct));
+        return Some(calculate_nearest_zoom_step(zoom_pct));
     }
     ZOOM_STEPS.contains(&zoom_pct).then_some(zoom_pct)
 }
@@ -838,7 +838,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::data_dir::tests::TempDir;
-    use crate::data_dir::{find_data_dir, find_home_data_dir, find_move_target, find_portable_dir};
+    use crate::data_dir::{build_home_data_dir, build_portable_dir, find_data_dir, find_move_target};
     use crate::os::files::FolderOwner;
 
     const OS_DEFAULTS: Settings = Settings {
@@ -1230,8 +1230,8 @@ pub(crate) mod tests {
         let root = TempDir::create("settings-move");
         let program = root.path.join("program");
         let home = root.path.join("home");
-        let portable = find_portable_dir(&program);
-        let home_data = find_home_data_dir(&home);
+        let portable = build_portable_dir(&program);
+        let home_data = build_home_data_dir(&home);
         fs::create_dir_all(&portable).unwrap();
         fs::write(portable.join(SETTINGS_FILE_NAME), "address_bar=always\n").unwrap();
         let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
@@ -1272,7 +1272,7 @@ pub(crate) mod tests {
         state.move_target = find_move_target(&find(), Some(&program), Some(&home));
         state.apply_action(SettingsAction::MoveDataDir);
         assert!(state.banner().is_none());
-        let portable = find_portable_dir(&program);
+        let portable = build_portable_dir(&program);
         assert!(portable.is_dir());
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
         assert_eq!(find().path, portable);
@@ -1281,7 +1281,7 @@ pub(crate) mod tests {
     fn ask_first_run(state: &mut SettingsState, home: &Path) {
         let is_named = state.data_dir.as_ref().unwrap().is_named();
         let install_dir = PathBuf::from("programs").join("nak");
-        state.first_run = Some(FirstRun::new(install_dir, find_home_data_dir(home), is_named));
+        state.first_run = Some(FirstRun::new(install_dir, build_home_data_dir(home), is_named));
     }
 
     // Catches a portable answer saved on the computer and a reset that brings the question back
@@ -1296,13 +1296,13 @@ pub(crate) mod tests {
         assert!(!state.is_first_run_answered());
         ask_first_run(&mut state, &home);
         state.apply_action(SettingsAction::ChoosePortable);
-        let portable = find_portable_dir(&program);
+        let portable = build_portable_dir(&program);
         assert!(state.first_run.is_none());
         assert!(state.banner().is_none());
         let settings_file = portable.join(SETTINGS_FILE_NAME);
         assert_eq!(fs::read_to_string(&settings_file).unwrap(), "first_run_answered=true\n");
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
-        assert_eq!(state.move_target.as_ref().unwrap().path, find_home_data_dir(&home));
+        assert_eq!(state.move_target.as_ref().unwrap().path, build_home_data_dir(&home));
         assert!(!home.exists());
         assert_eq!(find().path, portable);
         state.apply_action(SettingsAction::ToggleTabDots);
@@ -1317,7 +1317,7 @@ pub(crate) mod tests {
         let root = TempDir::create("first-run-to-computer");
         let program = root.path.join("program");
         let home = root.path.join("home");
-        let portable = find_portable_dir(&program);
+        let portable = build_portable_dir(&program);
         fs::create_dir_all(&portable).unwrap();
         fs::write(portable.join(SETTINGS_FILE_NAME), "address_bar=always\n").unwrap();
         let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
@@ -1326,7 +1326,7 @@ pub(crate) mod tests {
         ask_first_run(&mut state, &home);
         state.apply_action(SettingsAction::ToggleSavesBesideExe);
         state.apply_action(SettingsAction::ChoosePortable);
-        let home_data = find_home_data_dir(&home);
+        let home_data = build_home_data_dir(&home);
         assert!(state.first_run.is_none());
         assert!(!portable.exists());
         assert_eq!(
@@ -1345,7 +1345,7 @@ pub(crate) mod tests {
         let program = root.path.join("program");
         let home = root.path.join("home");
         fs::create_dir_all(&program).unwrap();
-        fs::write(find_portable_dir(&program), "a file where the folder goes").unwrap();
+        fs::write(build_portable_dir(&program), "a file where the folder goes").unwrap();
         let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
         let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
         state.move_target = find_move_target(&find(), Some(&program), Some(&home));
@@ -1359,7 +1359,7 @@ pub(crate) mod tests {
             error.is_some_and(|error| error.contains(SAVES_BESIDE_EXE_LABEL)),
             "{error:?}"
         );
-        assert_eq!(state.data_dir.as_ref().unwrap().path, find_home_data_dir(&home));
+        assert_eq!(state.data_dir.as_ref().unwrap().path, build_home_data_dir(&home));
         assert!(!home.exists());
         state.apply_action(SettingsAction::ToggleSavesBesideExe);
         state.apply_action(SettingsAction::ChoosePortable);
@@ -1367,7 +1367,7 @@ pub(crate) mod tests {
         assert!(state.is_first_run_answered());
         assert!(SettingsState::read(OS_DEFAULTS, Some(find())).is_first_run_answered());
 
-        let portable = find_portable_dir(&program);
+        let portable = build_portable_dir(&program);
         fs::remove_file(&portable).unwrap();
         fs::create_dir_all(portable.join(SETTINGS_FILE_NAME)).unwrap();
         let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
@@ -1386,8 +1386,8 @@ pub(crate) mod tests {
         let root = TempDir::create("first-run-used-home");
         let program = root.path.join("program");
         let home = root.path.join("home");
-        let portable = find_portable_dir(&program);
-        let home_data = find_home_data_dir(&home);
+        let portable = build_portable_dir(&program);
+        let home_data = build_home_data_dir(&home);
         for (dir, text) in [(&portable, "address_bar=always\n"), (&home_data, "tab_dots=off\n")] {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join(SETTINGS_FILE_NAME), text).unwrap();
@@ -1416,7 +1416,7 @@ pub(crate) mod tests {
         let root = TempDir::create("first-run-install");
         let program = root.path.join("program");
         let home = root.path.join("home");
-        let portable = find_portable_dir(&program);
+        let portable = build_portable_dir(&program);
         fs::create_dir_all(&portable).unwrap();
         let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
         let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
@@ -1470,13 +1470,13 @@ pub(crate) mod tests {
                 has_mark_of_web,
                 place: None,
             },
-            first_run: Some(FirstRun::new(install_dir, find_home_data_dir(home), false)),
+            first_run: Some(FirstRun::new(install_dir, build_home_data_dir(home), false)),
         });
         state
     }
 
     fn write_planted_folder(program: &Path) -> PathBuf {
-        let portable = find_portable_dir(program);
+        let portable = build_portable_dir(program);
         fs::create_dir_all(portable.join("crashes")).unwrap();
         fs::write(
             portable.join(SETTINGS_FILE_NAME),
@@ -1508,7 +1508,7 @@ pub(crate) mod tests {
         state.apply_action(SettingsAction::UseHeldDataDir);
         assert!(state.held_data_dir.is_none());
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
-        assert_eq!(state.move_target.as_ref().unwrap().path, find_home_data_dir(&home));
+        assert_eq!(state.move_target.as_ref().unwrap().path, build_home_data_dir(&home));
         assert!(!state.values.shows_tab_dots);
         assert!(state.values.search_url.is_some());
         assert!(state.first_run.is_some());

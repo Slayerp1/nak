@@ -561,7 +561,7 @@ impl ServerCore {
                                     reset_in_flight: ResetInFlight::default(),
                                 },
                             );
-                            self.mark_received(handle);
+                            self.enqueue_received(handle);
                         }
                         Err(error) => {
                             drop(guard);
@@ -590,7 +590,7 @@ impl ServerCore {
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                 if let Some(peer) = self.quic.get_mut(&handle) {
                     peer.connection.handle_event(event);
-                    self.mark_received(handle);
+                    self.enqueue_received(handle);
                 }
             }
             Some(DatagramEvent::Response(transmit)) => {
@@ -1399,7 +1399,7 @@ impl ServerCore {
                     return;
                 }
                 if let Some(exchange) = peer.exchanges.get_mut(&stream_id) {
-                    exchange.pass_gate(pass, target, &mut self.jobs, now);
+                    exchange.apply_gate_pass(pass, target, &mut self.jobs, now);
                 }
                 peer.sync_memory();
             }
@@ -1408,7 +1408,7 @@ impl ServerCore {
                     return;
                 };
                 if let Some(exchange) = link.exchanges_mut().get_mut(&stream_id) {
-                    exchange.pass_gate(pass, target, &mut self.jobs, now);
+                    exchange.apply_gate_pass(pass, target, &mut self.jobs, now);
                 }
                 link.sync_memory();
             }
@@ -1913,7 +1913,7 @@ impl ServerCore {
         }
     }
 
-    fn mark_received(&mut self, handle: ConnectionHandle) {
+    fn enqueue_received(&mut self, handle: ConnectionHandle) {
         if let Some(peer) = self.quic.get_mut(&handle)
             && !peer.is_received
         {
@@ -2287,7 +2287,7 @@ impl JobQueues {
         AskId { gate, key, seq }
     }
 
-    fn queue_router_job(
+    fn enqueue_router_job(
         &mut self,
         start: ReadyRouterRequest,
         target: ExchangeTarget,

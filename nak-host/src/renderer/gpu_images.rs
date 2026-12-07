@@ -1624,7 +1624,7 @@ impl ImageStore {
     }
 }
 
-pub(super) fn open_staging_slot(staging: &mut MappedBuffer, frame_slot: usize) -> &mut [u8] {
+pub(super) fn staging_slot_mut(staging: &mut MappedBuffer, frame_slot: usize) -> &mut [u8] {
     let slot_bytes = staging.size / FRAMES_IN_FLIGHT;
     // @SAFETY The staging buffer is mapped coherent memory of FRAMES_IN_FLIGHT slots. The copies of the frame that last
     // read this slot finished before the caller opened it. No other code writes the mapping while the slice lives

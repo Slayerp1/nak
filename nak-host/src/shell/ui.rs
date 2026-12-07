@@ -362,7 +362,7 @@ pub(super) fn write_cut_tooltip(ui: &mut Ui<&mut LayoutSolver>, tooltip: &CutTip
     index
 }
 
-pub(super) fn write_auto_scroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2], scale_permille: u16) {
+pub(super) fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2], scale_permille: u16) {
     let color = ui.theme.text;
     let ring = Style::new()
         .center_main()

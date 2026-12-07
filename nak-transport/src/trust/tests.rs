@@ -2,7 +2,7 @@ use bytemuck::Zeroable;
 use ed25519_dalek::{Signer, SigningKey};
 
 use nak_abi::nak_file::{TLV_TAG_KEY_CHAIN, parse_trailing_tlv};
-use nak_abi::rotation::{MAX_KEY_ROTATIONS, ROTATION_LINK_BYTES, format_rotation_message};
+use nak_abi::rotation::{MAX_KEY_ROTATIONS, ROTATION_LINK_BYTES, build_rotation_message};
 use nak_pack::{build_delegation_with_chain, derive_pubkey};
 
 use super::*;
@@ -152,7 +152,7 @@ fn build_chain(seeds: &[[u8; 32]]) -> Vec<u8> {
     let mut chain = genesis.to_vec();
     for (index, pair) in (1..).zip(seeds.windows(2)) {
         let new_pubkey = derive_pubkey(&pair[1]);
-        let message = format_rotation_message(&genesis, index, &new_pubkey);
+        let message = build_rotation_message(&genesis, index, &new_pubkey);
         chain.extend_from_slice(&new_pubkey);
         chain.extend_from_slice(&SigningKey::from_bytes(&pair[0]).sign(&message).to_bytes());
     }

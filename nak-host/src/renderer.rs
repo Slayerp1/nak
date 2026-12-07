@@ -17,7 +17,7 @@ use winit::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::Window;
 
-use crate::glyphs::GLYPH_PAGES_BYTES;
+use crate::glyphs::GLYPH_PAGE_PAIR_BYTES;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::os::startup::StartupTimer;
 use crate::view::{calculate_elapsed_us, calculate_us_between};
@@ -25,7 +25,7 @@ pub use gpu_images::{
     DecodedImage, FoundImage, ImageKey, ImageNeed, ImageSource, ImageTable, MAX_DRAWN_BYTES, MAX_KEPT_BYTES,
     NEW_IMAGES_PER_FRAME,
 };
-use gpu_images::{ImageStore, open_staging_slot};
+use gpu_images::{ImageStore, staging_slot_mut};
 pub(crate) use gpu_images::{MAX_STALLED_FRAMES, StagedStrips};
 
 use nak_ui::Theme;
@@ -313,7 +313,7 @@ impl VulkanBase {
             create_mapped_buffer(&device, &memory_properties, FRAMES_IN_FLIGHT * RING_SLOT_BYTES)
         })?;
         let atlas = timer.time_call("atlas buffer", || {
-            create_mapped_buffer(&device, &memory_properties, GLYPH_PAGES_BYTES)
+            create_mapped_buffer(&device, &memory_properties, GLYPH_PAGE_PAIR_BYTES)
         })?;
         timer.mark("buffers_mapped");
         // @PERF The glyph pages are written only where the glyph cache places a glyph, so their 8 MB stay unwritten here
@@ -390,7 +390,7 @@ impl VulkanBase {
         Ok(())
     }
 
-    fn open_slot(&mut self, slot: usize, extent: vk::Extent2D) -> FrameSlot<'_> {
+    fn build_frame_slot(&mut self, slot: usize, extent: vk::Extent2D) -> FrameSlot<'_> {
         // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
         // (1) The slot is write-combining memory, behind PCIe when it sits in the BAR. One read from the BAR
         //     costs 1 to 2 µs at Gen1, so the solver never reads the slot back. It only writes and keeps the
@@ -407,11 +407,11 @@ impl VulkanBase {
         // A change that buffers the primitives before the slot or reads the slot back brings the cost back.
         // The one read of the slot is the refusal of an image without memory, which runs cold after `vkAllocateMemory`
         // failed twice and reads each primitive of that one frame.
-        let primitives = open_ring_slot(&mut self.ring, slot);
+        let primitives = ring_slot_mut(&mut self.ring, slot);
         // @SAFETY The glyph pages lie inside mapped, coherent memory apart from the ring, and other code does not write them
         // while the slice lives. The glyph cache writes them only past every byte a frame in flight reads, and rewrites a page
         // only after the frames that read it finished
-        let glyph_pages = unsafe { slice::from_raw_parts_mut(self.atlas.mapped.as_ptr(), GLYPH_PAGES_BYTES) };
+        let glyph_pages = unsafe { slice::from_raw_parts_mut(self.atlas.mapped.as_ptr(), GLYPH_PAGE_PAIR_BYTES) };
         let frame = self.next_submit;
         let ImageStore { table, staging, .. } = &mut self.images;
         table.start_frame(frame);
@@ -419,7 +419,7 @@ impl VulkanBase {
             primitives,
             glyph_pages,
             images: table,
-            staging: open_staging_slot(staging, slot),
+            staging: staging_slot_mut(staging, slot),
             viewport_width: extent.width,
             viewport_height: extent.height,
             frame,
@@ -446,7 +446,7 @@ impl VulkanBase {
         if !self.images.table.has_uploads() {
             return Ok(());
         }
-        let primitives = open_ring_slot(&mut self.ring, slot);
+        let primitives = ring_slot_mut(&mut self.ring, slot);
         let primitives = &mut primitives[..primitive_count.min(RING_SLOT_PRIMITIVES)];
         let has_frame_request = (self.images).create_images(&self.device, self.timeline, primitives)?;
         self.has_frame_request |= has_frame_request;
@@ -730,7 +730,7 @@ impl Renderer {
             let last_submit = base.next_submit - 1;
             (base.images).resize_staging(&base.device, slot_bytes, last_submit, now)?;
         }
-        let frame_slot = self.base.open_slot(slot, self.extent);
+        let frame_slot = self.base.build_frame_slot(slot, self.extent);
         self.slot_is_open = true;
         Ok(FrameStart::Open(frame_slot))
     }
@@ -1099,7 +1099,7 @@ struct PushConstants {
 // @SAFETY The slot lies inside the mapped, coherent memory of the ring, apart from every other slot, and other code does
 // not write it while the slice lives. The GPU reads a slot only after its submit, and every caller waits on the timeline or an
 // idle queue before it opens the slot
-fn open_ring_slot(ring: &mut MappedBuffer, slot: usize) -> &mut [GpuPrimitive] {
+fn ring_slot_mut(ring: &mut MappedBuffer, slot: usize) -> &mut [GpuPrimitive] {
     unsafe {
         slice::from_raw_parts_mut(
             ring.mapped.as_ptr().add(slot * RING_SLOT_BYTES).cast::<GpuPrimitive>(),

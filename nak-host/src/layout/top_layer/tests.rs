@@ -172,10 +172,10 @@ fn top_layers_paint_and_take_presses_above_the_page_in_the_order_of_the_frame() 
         ui.element(page_box.bg(0x3333_33FF).id(PAGE_BOX).takes_pointer());
     });
     let prims = solve(&mut solver, NO_POINTER);
-    assert_eq!(solver.hit_test(100, 120), LAYER);
-    assert_eq!(solver.hit_test(65, 75), LAYER);
-    assert_eq!(solver.hit_test(130, 90), INNER_LAYER);
-    assert_eq!(solver.hit_test(300, 200), PAGE_BOX);
+    assert_eq!(solver.find_hot_id(100, 120), LAYER);
+    assert_eq!(solver.find_hot_id(65, 75), LAYER);
+    assert_eq!(solver.find_hot_id(130, 90), INNER_LAYER);
+    assert_eq!(solver.find_hot_id(300, 200), PAGE_BOX);
     let at = |color: u32| (prims.iter()).position(|prim| prim.bg_color == color).unwrap();
     assert!(at(0x3333_33FF) < at(0x1111_11FF));
     assert!(at(0x1111_11FF) < at(0x2222_22FF));
@@ -187,9 +187,9 @@ fn top_layers_paint_and_take_presses_above_the_page_in_the_order_of_the_frame() 
     });
     solve(&mut solver, NO_POINTER);
     let button = rect_of(&solver, MODAL_BUTTON);
-    assert_eq!(solver.hit_test(5, 5), MODAL_BACKDROP);
+    assert_eq!(solver.find_hot_id(5, 5), MODAL_BACKDROP);
     let first_item = item_id(ITEM_ID_NAME, 0);
-    assert_eq!(solver.hit_test(button.x + 5, button.y + button.h + 10), first_item);
+    assert_eq!(solver.find_hot_id(button.x + 5, button.y + button.h + 10), first_item);
 }
 
 // Catches a popover left in sight while its anchor scrolled out of its container, a context menu on a point hidden with
@@ -232,7 +232,7 @@ fn a_layer_hides_with_an_anchor_out_of_sight_and_a_hover_layer_shows_only_with_i
     let prims = solve(&mut solver, NO_POINTER);
     assert!(prims.iter().any(|prim| prim.bg_color == 0x2222_22FF));
     assert!(prims.iter().any(|prim| prim.bg_color == 0x1111_11FF));
-    assert_eq!(solver.hit_test(260, 55), 0);
+    assert_eq!(solver.find_hot_id(260, 55), 0);
 
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().w_permille(0), |ui| {
@@ -311,7 +311,7 @@ fn a_layer_takes_no_cursor_of_its_anchor_and_a_tooltip_lets_presses_through() {
     show_tooltip_of(&mut solver, PAGE_BOX);
     let prims = solve(&mut solver, NO_POINTER);
     assert!(prims.iter().any(|prim| prim.bg_color == 0x2222_22FF));
-    assert_eq!(solver.hit_test(210, 90), item_id(ITEM_ID_NAME, 0));
+    assert_eq!(solver.find_hot_id(210, 90), item_id(ITEM_ID_NAME, 0));
 }
 
 // Catches a press inside a layer that closes it, an outside press that the page never gets, a press on the anchor that
@@ -448,7 +448,7 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
     let elements = [root, anchor, hover_modal, dialog_of(2), page];
     TestArena::new().capture(&mut solver, &elements, 0).unwrap();
     solve(&mut solver, NO_POINTER);
-    assert_eq!(solver.find_focus_scope(), 0..elements.len());
+    assert_eq!(solver.calculate_focus_scope(), 0..elements.len());
     assert_eq!(press(&solver, [300, 30]), (vec![], true));
 
     let mut ui = solver.begin_host_frame(0);

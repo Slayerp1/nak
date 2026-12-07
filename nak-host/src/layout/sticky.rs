@@ -81,7 +81,7 @@ impl LayoutSolver {
     // containers above it, since a parent comes before its children, so a chain of any depth stays linear
     #[cold]
     #[inline(never)]
-    pub(super) fn find_sticky_scrollers(&mut self) {
+    pub(super) fn assign_sticky_scrollers(&mut self) {
         let elements = self.frame.elements();
         let last = self.frame.stickies.last().map_or(0, |node| node.index as usize);
         let nearest = &mut self.sticky_walk_indices;

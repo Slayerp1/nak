@@ -278,11 +278,11 @@ impl Stream {
             op: OP_STREAM_OPEN,
             flags: request.flags & SQE_QUIC_ONLY,
             timeout_ms: request.timeout_ms,
-            path_ptr: written.path_ptr,
+            path_offset: written.path_offset,
             path_len: written.path_len,
-            meta_ptr: written.meta_ptr,
+            meta_offset: written.meta_offset,
             meta_len: written.meta_len,
-            recv_ptr: slot.block,
+            recv_offset: slot.block,
             recv_len: calculate_class_size(usize::from(slot.class)).min(MAX_STREAM_CHUNK_BYTES),
             ..Sqe::default()
         };
@@ -393,7 +393,7 @@ fn read_more(ui: &mut Ui, index: usize, slot: &mut Slot) {
     let sqe = Sqe {
         op: OP_STREAM_READ,
         handle: slot.handle,
-        recv_ptr: slot.block + held,
+        recv_offset: slot.block + held,
         recv_len: room.min(MAX_STREAM_CHUNK_BYTES),
         ..Sqe::default()
     };

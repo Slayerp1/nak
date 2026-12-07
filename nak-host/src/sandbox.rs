@@ -517,24 +517,25 @@ impl MmuSandbox {
 
     #[inline(always)]
     fn load<const N: usize>(&self, address: u32) -> Result<[u8; N], SandboxTrap> {
-        let ptr = self.check(address, N as u32, false)?;
-        // @SAFETY `check` proved all `N` bytes are committed and readable. An array of `N` bytes has alignment 1,
-        // so the unaligned addresses `rv32im` allows (and LLVM emits) are sound on the Host.
+        let ptr = self.translate_address(address, N as u32, false)?;
+        // @SAFETY `translate_address` proved all `N` bytes are committed and readable. An array of `N` bytes has
+        // alignment 1, so the unaligned addresses `rv32im` allows (and LLVM emits) are sound on the Host.
         Ok(unsafe { ptr.cast::<[u8; N]>().read() })
     }
 
     #[inline(always)]
     fn store<const N: usize>(&mut self, address: u32, bytes: [u8; N]) -> Result<(), SandboxTrap> {
-        let ptr = self.check(address, N as u32, true)?;
-        // @SAFETY `check` proved all `N` bytes are committed and writable, with alignment 1 as in `load`.
+        let ptr = self.translate_address(address, N as u32, true)?;
+        // @SAFETY `translate_address` proved all `N` bytes are committed and writable, with alignment 1 as in `load`.
         unsafe { ptr.cast::<[u8; N]>().write(bytes) };
         Ok(())
     }
 
     fn store_bytes(&mut self, address: u32, bytes: &[u8]) -> Result<(), SandboxTrap> {
         let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        let ptr = self.check(address, size, true)?;
-        // @SAFETY `check` proved all `size` bytes are committed and writable, and `bytes` lives in Host memory outside the Arena
+        let ptr = self.translate_address(address, size, true)?;
+        // @SAFETY `translate_address` proved all `size` bytes are committed and writable, and `bytes` lives in Host
+        // memory outside the Arena
         unsafe { ptr.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         Ok(())
     }
@@ -566,7 +567,7 @@ impl MmuSandbox {
     /// Layer 1 software check. `[address, address + size)` must lie entirely inside ONE section, with
     /// `.rodata` and `.data + .bss` rounded up to whole pages as committed, before any host pointer is formed.
     #[inline(always)]
-    fn check(&self, address: u32, size: u32, is_write: bool) -> Result<*mut u8, SandboxTrap> {
+    fn translate_address(&self, address: u32, size: u32, is_write: bool) -> Result<*mut u8, SandboxTrap> {
         let l = &self.layout;
         let data_bss_pages = l.data_bss_size.next_multiple_of(OS_PAGE_BYTES);
         let rodata_pages = l.rodata_size.next_multiple_of(OS_PAGE_BYTES);

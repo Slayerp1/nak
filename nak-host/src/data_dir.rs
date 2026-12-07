@@ -96,7 +96,7 @@ pub fn find_data_dir(
     if let Some(value) = variable.filter(|value| !value.is_empty()) {
         return build_named_dir(Path::new(value), VARIABLE_SOURCE);
     }
-    let portable = exe_dir.map(find_portable_dir);
+    let portable = exe_dir.map(build_portable_dir);
     if let Some(path) = portable.filter(|path| path.is_dir()) {
         return Some(DataDir {
             path,
@@ -104,7 +104,7 @@ pub fn find_data_dir(
         });
     }
     data_home.map(|home| DataDir {
-        path: find_home_data_dir(home),
+        path: build_home_data_dir(home),
         source: DEFAULT_SOURCE,
     })
 }
@@ -115,22 +115,22 @@ pub fn find_data_dir(
 pub fn find_move_target(data_dir: &DataDir, exe_dir: Option<&Path>, data_home: Option<&Path>) -> Option<DataDir> {
     match data_dir.source {
         PORTABLE_SOURCE => data_home.map(|home| DataDir {
-            path: find_home_data_dir(home),
+            path: build_home_data_dir(home),
             source: DEFAULT_SOURCE,
         }),
         DEFAULT_SOURCE => exe_dir.map(|dir| DataDir {
-            path: find_portable_dir(dir),
+            path: build_portable_dir(dir),
             source: PORTABLE_SOURCE,
         }),
         _ => None,
     }
 }
 
-pub fn find_portable_dir(exe_dir: &Path) -> PathBuf {
+pub fn build_portable_dir(exe_dir: &Path) -> PathBuf {
     exe_dir.join(PORTABLE_DIR_NAME)
 }
 
-pub fn find_home_data_dir(data_home: &Path) -> PathBuf {
+pub fn build_home_data_dir(data_home: &Path) -> PathBuf {
     data_home.join(DATA_HOME_DIR_NAME)
 }
 
@@ -223,7 +223,7 @@ pub fn rename_under_lock(
 
 /// Renames the folder to its name with `.old` at the end and returns that path, which the caller deletes. Windows
 /// refuses the rename while another nak holds one of its files open, so the folder is not half removed.
-pub fn set_data_dir_aside(dir: &Path) -> Result<PathBuf, String> {
+pub fn move_data_dir_aside(dir: &Path) -> Result<PathBuf, String> {
     let mut old = dir.as_os_str().to_owned();
     old.push(OLD_SUFFIX);
     let old = PathBuf::from(old);
@@ -373,7 +373,7 @@ pub(crate) mod tests {
         let exe = Path::new("program");
         let home = Path::new("home");
         let portable = DataDir {
-            path: find_portable_dir(exe),
+            path: build_portable_dir(exe),
             source: PORTABLE_SOURCE,
         };
         let target = find_move_target(&portable, Some(exe), Some(home)).unwrap();

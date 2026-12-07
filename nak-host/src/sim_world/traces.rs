@@ -250,7 +250,7 @@ fn a_route_claim_counts_its_send_bytes_against_the_held_budget() {
         user_data: 1,
         op: OP_QUERY,
         path_len: 2,
-        recv_ptr: 0x100,
+        recv_offset: 0x100,
         recv_len: half,
         ..Sqe::default()
     };
@@ -260,7 +260,7 @@ fn a_route_claim_counts_its_send_bytes_against_the_held_budget() {
         user_data: 2,
         op: OP_QUERY,
         path_len: route.len() as u32,
-        recv_ptr: 0x100 + half,
+        recv_offset: 0x100 + half,
         recv_len: half - 5,
         ..Sqe::default()
     };
@@ -311,15 +311,15 @@ fn run_cancelled_read(chunk_first: bool, last: CallResult) -> Vec<SeenCompletion
     seen
 }
 
-fn build_raw(user_data: u64, op: u16, handle: u32, recv_ptr: u32) -> Sqe {
+fn build_raw(user_data: u64, op: u16, handle: u32, recv_offset: u32) -> Sqe {
     let path_len = if op == OP_STREAM_OPEN { PATH.len() as u32 } else { 0 };
     Sqe {
         user_data,
         op,
         handle,
-        path_ptr: if path_len == 0 { 0 } else { 1 },
+        path_offset: if path_len == 0 { 0 } else { 1 },
         path_len,
-        recv_ptr,
+        recv_offset,
         recv_len: READ_BYTES,
         ..Sqe::default()
     }

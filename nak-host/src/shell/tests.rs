@@ -12,10 +12,10 @@ use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
 use super::*;
 use crate::console::LineKind;
 use crate::data_dir::tests::TempDir;
-use crate::data_dir::{DataDirSignals, find_data_dir, find_home_data_dir, find_move_target, find_portable_dir};
+use crate::data_dir::{DataDirSignals, build_home_data_dir, build_portable_dir, find_data_dir, find_move_target};
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
-use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts, KEYBOARD_ICON_TEXT};
+use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGE_PAIR_BYTES, HostFonts, KEYBOARD_ICON_TEXT};
 use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::input_region::HostEnvironment;
 use crate::layout::tests::{
@@ -303,7 +303,7 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
     shell.render_opening_frame(1280, 800);
     let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
     let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
-    let mut glyph_pages = vec![0u8; GLYPH_PAGES_BYTES];
+    let mut glyph_pages = vec![0u8; GLYPH_PAGE_PAIR_BYTES];
     let mut images = build_image_table();
     let mut staging = vec![0u8; STAGING_BYTES];
     for _ in 0..3 {
@@ -324,7 +324,7 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
         shell.render_frame(&mut slot)
     };
     draw(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(900.0, 600.0));
+    shell.apply_pointer_move(PhysicalPosition::new(900.0, 600.0));
     let frame = draw(&mut shell);
 
     let rects = shell.calculate_view_rects();
@@ -497,9 +497,9 @@ fn a_job_whose_writeback_passes_the_inline_threshold_runs_on_a_worker() {
     let recv_len = 2 * MAX_INLINE_WRITEBACK_BYTES as u32;
     let mut image = build_requesting_frame_image(b"/q", |path, heap| {
         vec![Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            recv_ptr: heap,
+            recv_offset: heap,
             recv_len,
             ..build_request(OP_QUERY, 1)
         }]
@@ -538,9 +538,9 @@ fn a_call_that_waits_in_the_fifo_of_a_view_ends_at_its_deadline_and_wakes_only_a
     const RECV_BYTES: u32 = 16 * 1024 * 1024;
     let image = build_requesting_frame_image(b"/q", |path, heap| {
         vec![Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            recv_ptr: heap,
+            recv_offset: heap,
             ..build_request(OP_QUERY, 1)
         }]
     });
@@ -554,7 +554,7 @@ fn a_call_that_waits_in_the_fifo_of_a_view_ends_at_its_deadline_and_wakes_only_a
         view.attach_test_origin(client);
         let calls: Vec<Sqe> = (11..=13)
             .map(|user_data| Sqe {
-                recv_ptr: (user_data as u32 - 11) * RECV_BYTES,
+                recv_offset: (user_data as u32 - 11) * RECV_BYTES,
                 recv_len: RECV_BYTES,
                 ..build_request(OP_QUERY, user_data)
             })
@@ -562,7 +562,7 @@ fn a_call_that_waits_in_the_fifo_of_a_view_ends_at_its_deadline_and_wakes_only_a
         view.apply_test_requests(&calls);
         let mut shell = Shell::new(view);
         shell.is_window_hidden = is_window_hidden;
-        shell.sync_visibility();
+        shell.update_visibility();
         let deadline = shell.view(0).find_waiting_call_deadline().unwrap();
         assert_eq!(shell.find_next_deadline(), Some(deadline));
         let read_last_code = |shell: &Shell| {
@@ -598,7 +598,7 @@ fn the_frame_that_releases_a_hold_hands_the_guest_an_answer_past_a_mib() {
     view.attach_test_origin(client);
     let header = view.guest().unwrap().read_header();
     let call = Sqe {
-        recv_ptr: SectionLayout::from_header(&header).unwrap().heap_offset,
+        recv_offset: SectionLayout::from_header(&header).unwrap().heap_offset,
         recv_len: body_len as u32,
         ..build_request(OP_QUERY, 1)
     };
@@ -624,9 +624,9 @@ fn the_frame_that_releases_a_hold_hands_the_guest_an_answer_past_a_mib() {
 fn the_answer_of_a_call_asks_for_a_paced_draw_and_a_hidden_view_asks_for_none() {
     let image = build_requesting_frame_image(b"/q", |path, heap| {
         vec![Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            recv_ptr: heap,
+            recv_offset: heap,
             ..build_request(OP_QUERY, 1)
         }]
     });
@@ -643,7 +643,7 @@ fn the_answer_of_a_call_asks_for_a_paced_draw_and_a_hidden_view_asks_for_none() 
         let (answers, held) = mpsc::channel();
         shell.loads = held;
         shell.is_window_hidden = is_window_hidden;
-        shell.sync_visibility();
+        shell.update_visibility();
         let ticket = sent.collect().calls[0].0;
         let payload = LoadPayload::Call(CallResult::default());
         answers.send(LoadResult { ticket, payload }).unwrap();
@@ -684,7 +684,7 @@ fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
     shell.apply_shell_action(DevToolsTab::Elements.id(), 1280, 800);
     let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
     let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
-    let mut glyph_pages = vec![0u8; GLYPH_PAGES_BYTES];
+    let mut glyph_pages = vec![0u8; GLYPH_PAGE_PAIR_BYTES];
     let mut images = build_image_table();
     let mut staging = vec![0u8; STAGING_BYTES];
     let mut slot = FrameSlot {
@@ -697,9 +697,9 @@ fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
         frame: 1,
     };
     shell.render_frame(&mut slot);
-    shell.record_pointer(PhysicalPosition::new(200.0, 700.0));
+    shell.apply_pointer_move(PhysicalPosition::new(200.0, 700.0));
     shell.render_frame(&mut slot);
-    assert_eq!(shell.view(0).hit_test(200, 700), 0);
+    assert_eq!(shell.view(0).find_hot_id(200, 700), 0);
     assert!(shell.devtools.inspected_element.is_some());
     assert!(shell.record_pointer_left());
 }
@@ -854,7 +854,7 @@ fn trust_new_key_replaces_the_pin_of_the_host_and_keeps_the_floor_of_the_old_key
 fn a_fork_offers_to_trust_its_signing_key_and_an_older_signing_key_does_not() {
     let saved = build_rotated_key(1);
     let genesis = build_rotated_key(0);
-    let fork = nak_pack::rotate_key(&genesis, &[0x55; 32]).unwrap();
+    let fork = nak_pack::build_rotated_key_file(&genesis, &[0x55; 32]).unwrap();
     let fork = nak_pack::parse_publisher_key_file(&fork).unwrap();
     let rows = [("an older signing key", genesis, true), ("a fork", fork, false)];
     for (name, shown, is_downgrade) in rows {
@@ -907,9 +907,9 @@ fn a_position_moved_after_a_load_reaches_the_next_call_of_its_open_guest() {
     let twice = build_rotated_key(2);
     let query = |path, heap| {
         vec![Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: 2,
-            recv_ptr: heap,
+            recv_offset: heap,
             ..build_request(OP_QUERY, 1)
         }]
     };
@@ -1084,7 +1084,7 @@ fn the_wheel_scrolls_a_failure_page_in_a_short_view_and_a_press_on_leave_loads_t
         "Leave sits under the edge of the View"
     );
     let [x, y] = [page.x + page.w / 2, page.y + page.h / 2];
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw_at(&mut shell, 1280, short_h);
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now()));
     buffers.draw_at(&mut shell, 1280, short_h);
@@ -1315,7 +1315,7 @@ fn a_link_to_the_address_on_screen_glides_to_the_top_from_the_frame_after_the_ch
     buffers.draw(&mut shell);
     assert_eq!(shell.view(0).read_root_scroll(), 300);
     assert_eq!(shell.view(0).calculate_root_destination(), 0);
-    shell.step_scroll_glides(Instant::now() + GLIDE_FRAME);
+    shell.advance_scroll_glides(Instant::now() + GLIDE_FRAME);
     assert!(shell.view(0).read_root_scroll() < 300);
 }
 
@@ -1340,7 +1340,7 @@ fn a_glide_started_by_a_hit_test_solve_moves_on_the_first_vblank() {
     shell.solve_view_hit_test(0);
     assert_eq!(shell.view(0).read_root_scroll(), 300);
     assert_eq!(shell.view(0).calculate_root_destination(), 0);
-    shell.step_scroll_glides(Instant::now() + GLIDE_FRAME);
+    shell.advance_scroll_glides(Instant::now() + GLIDE_FRAME);
     assert!(shell.view(0).read_root_scroll() < 300);
 }
 
@@ -1474,7 +1474,7 @@ fn a_move_of_the_data_folder_from_settings_takes_the_keys_the_store_still_had_to
     let root = TempDir::create("shell-move-data");
     let program = root.path.join("program");
     let home = root.path.join("home");
-    let portable = find_portable_dir(&program);
+    let portable = build_portable_dir(&program);
     fs::create_dir_all(&portable).unwrap();
     let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
     let mut settings = SettingsState::read(Settings::default(), Some(find()));
@@ -1492,7 +1492,7 @@ fn a_move_of_the_data_folder_from_settings_takes_the_keys_the_store_still_had_to
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     click_view_element(&mut shell, &mut buffers, id("settings_move_data_dir"));
-    let home_data = find_home_data_dir(&home);
+    let home_data = build_home_data_dir(&home);
     assert!(!portable.exists());
     assert_eq!(shell.pins.dir(), Some(home_data.as_path()));
     let mut moved = PinStore::new(Some(home_data), shell.clone_wake());
@@ -1514,7 +1514,7 @@ fn a_click_on_use_portable_closes_the_question_and_the_window_follows_the_nak_da
     let view = shell.view(0);
     let rect = view.solver().node_rect(find_view_element(view, backdrop));
     let [x, y] = [rect.x + 4, rect.y + 4];
-    assert_eq!(view.hit_test(x, y), backdrop);
+    assert_eq!(view.find_hot_id(x, y), backdrop);
     click_at(&mut shell, &mut buffers, x, y);
     buffers.draw(&mut shell);
     assert!(shell.settings.first_run.is_some());
@@ -1538,7 +1538,7 @@ fn a_click_on_use_portable_closes_the_question_and_the_window_follows_the_nak_da
     buffers.draw(&mut shell);
     assert!(shell.settings.first_run.is_none());
     assert!(!has_view_element(shell.view(0), backdrop));
-    assert_eq!(shell.pins.dir(), Some(find_portable_dir(&program).as_path()));
+    assert_eq!(shell.pins.dir(), Some(build_portable_dir(&program).as_path()));
 }
 
 // Catches a held address that loads before the answer or not after it, and a Start clean that takes the folder
@@ -1546,7 +1546,7 @@ fn a_click_on_use_portable_closes_the_question_and_the_window_follows_the_nak_da
 fn the_address_of_the_command_line_waits_for_the_answer_about_a_held_nak_data_folder() {
     let root = TempDir::create("shell-held");
     let program = root.path.join("program");
-    let portable = find_portable_dir(&program);
+    let portable = build_portable_dir(&program);
     fs::create_dir_all(&portable).unwrap();
     let planted = "default_search_url=nak://find.example/s\n";
     fs::write(portable.join("settings.cfg"), planted).unwrap();
@@ -1594,7 +1594,7 @@ fn the_wheel_scrolls_the_question_in_a_short_view_and_its_button_takes_the_press
         .solver()
         .node_rect(find_view_element(view, child_id(id("first_run"), 1)));
     let [x, y] = [panel.x + panel.w / 2, page.y + page.h / 2];
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw_at(&mut shell, 1280, short_h);
     for _ in 0..10 {
         shell.scroll(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now());
@@ -1913,7 +1913,7 @@ fn a_host_link_follows_on_a_release_over_it_and_a_guest_link_keeps_its_press() {
     assert!(shell.view(0).input.selection.is_none());
 }
 
-// Catches a middle press over a link that starts the auto_scroll, a middle release that opens the target in front of
+// Catches a middle press over a link that starts the autoscroll, a middle release that opens the target in front of
 // the tab or in its place, a left release after a middle press that follows the link, and a button inside a card link
 // that loses its press to the card.
 #[test]
@@ -1924,7 +1924,7 @@ fn a_middle_click_on_a_link_opens_it_in_a_background_tab_and_a_button_inside_a_c
     buffers.draw(&mut shell);
 
     press_link_element(&mut shell, &mut buffers, HOST_LINK, MouseButton::Middle);
-    assert!(!matches!(shell.mode, Mode::Dragging(Drag::AutoScroll { .. })));
+    assert!(!matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. })));
     shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
     assert_eq!(read_file_route(&shell), "/");
     shell.apply_mouse_button(MouseButton::Middle, false, Instant::now(), 1280, 800);
@@ -2246,7 +2246,7 @@ fn a_named_child_of_a_card_link_shows_its_address_and_opens_its_target() {
     let view = shell.view(0);
     let rect = (view.solver()).node_rect(find_view_element(view, CARD_LABEL));
     let on_label = [rect.x + rect.w / 2, rect.y + rect.h / 2];
-    assert_eq!(view.hit_test(on_label[0], on_label[1]), CARD_LINK);
+    assert_eq!(view.find_hot_id(on_label[0], on_label[1]), CARD_LINK);
     record_pointer_at(&mut shell, on_label);
     buffers.draw(&mut shell);
     let preview = (shell.shown_address_preview.as_ref()).map(|preview| preview.text.as_str());
@@ -2342,7 +2342,7 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     shell.apply_shell_action(DEVTOOLS, 1280, 800);
     let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
     let mut primitives = vec![GpuPrimitive::default(); ring_primitives];
-    let mut glyph_pages = vec![0u8; GLYPH_PAGES_BYTES];
+    let mut glyph_pages = vec![0u8; GLYPH_PAGE_PAIR_BYTES];
     let mut images = build_image_table();
     let mut staging = vec![0u8; STAGING_BYTES];
     let mut slot = FrameSlot {
@@ -2372,7 +2372,7 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     let drag_across = |shell: &mut Shell, slot: &mut FrameSlot<'_>, rect: NodeRect| {
         let move_to = |shell: &mut Shell, x: i32| {
             let position = PhysicalPosition::new(f64::from(x), f64::from(rect.y + 4));
-            shell.record_pointer(position)
+            shell.apply_pointer_move(position)
         };
         move_to(shell, rect.x);
         press_left(shell);
@@ -2393,7 +2393,7 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     let tab_button = elements.iter().position(|element| element.id == performance_tab);
     let tab_button = shell.shell_solver.node_rect(tab_button.unwrap());
     let on_tab_button = PhysicalPosition::new(f64::from(tab_button.x + 4), f64::from(tab_button.y + 4));
-    shell.record_pointer(on_tab_button);
+    shell.apply_pointer_move(on_tab_button);
     press_left(&mut shell);
     shell.render_frame(&mut slot);
     assert!(!matches!(shell.mode, Mode::Dragging(_)));
@@ -2409,7 +2409,7 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
     assert_eq!(selected_row_text.as_deref(), Some("engine"));
 
     let on_row = PhysicalPosition::new(f64::from(devtools_row.x), f64::from(devtools_row.y + 4));
-    shell.record_pointer(on_row);
+    shell.apply_pointer_move(on_row);
     press_left(&mut shell);
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     assert!(!matches!(shell.mode, Mode::Dragging(_)));
@@ -2483,7 +2483,7 @@ fn double_and_triple_clicks_select_a_word_and_a_line_and_a_drag_extends_by_words
     let y = rect.y + 4;
     let start = Instant::now();
     let press_at = |shell: &mut Shell, x: i32, ms: u64| {
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
         let now = start + Duration::from_millis(ms);
         shell.apply_mouse_button(MouseButton::Left, true, now, 1280, 800);
         shell.collect_text_to_copy()
@@ -2502,7 +2502,7 @@ fn double_and_triple_clicks_select_a_word_and_a_line_and_a_drag_extends_by_words
     release_left(&mut shell);
     let word = press_at(&mut shell, on_project, 900);
     assert_eq!(word.as_deref(), Some("Project"));
-    shell.record_pointer(PhysicalPosition::new(f64::from(on_inter), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(on_inter), f64::from(y)));
     let words = shell.collect_text_to_copy();
     assert_eq!(words.as_deref(), Some("Inter Project"));
 }
@@ -2534,7 +2534,7 @@ fn the_address_selects_by_word_and_line_and_a_drag_or_a_shift_press_extends_by_w
     let y = rect.y + rect.h / 2;
     let start = Instant::now();
     let press_at = |shell: &mut Shell, x: i32, ms: u64| {
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
         let now = start + Duration::from_millis(ms);
         shell.apply_mouse_button(MouseButton::Left, true, now, 1280, 800);
         let edit = shell.address_edit().unwrap();
@@ -2548,7 +2548,7 @@ fn the_address_selects_by_word_and_line_and_a_drag_or_a_shift_press_extends_by_w
     press_at(&mut shell, on_about, 800);
     release_left(&mut shell);
     assert_eq!(press_at(&mut shell, on_about, 900).as_deref(), Some("about"));
-    shell.record_pointer(PhysicalPosition::new(f64::from(on_licenses), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(on_licenses), f64::from(y)));
     let edit = shell.address_edit().unwrap();
     assert_eq!(edit.selected_text(), Some("about:licenses"));
     release_left(&mut shell);
@@ -2572,15 +2572,15 @@ fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line
     let text = solver.element_text(index).trim_end();
     let last_line = text.lines().last().unwrap().to_owned();
     let move_to = |shell: &mut Shell, y: i32| {
-        shell.record_pointer(PhysicalPosition::new(f64::from(rect.x + 10), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(rect.x + 10), f64::from(y)));
     };
     let mut at = Instant::now();
 
     move_to(&mut shell, pane.max_y - 10);
     press_left(&mut shell);
     for _ in 0..2 {
-        at += MAX_AUTO_SCROLL_STEP;
-        shell.step_auto_scroll(at);
+        at += MAX_AUTOSCROLL_STEP;
+        shell.advance_autoscroll(at);
     }
     assert!(!shell.has_redraw_request());
     assert_eq!(shell.view(0).read_root_scroll(), 0);
@@ -2593,8 +2593,8 @@ fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line
     while shell.has_redraw_request() {
         assert!(steps < 100, "the edge scroll never stops");
         steps += 1;
-        at += MAX_AUTO_SCROLL_STEP;
-        shell.step_auto_scroll(at);
+        at += MAX_AUTOSCROLL_STEP;
+        shell.advance_autoscroll(at);
         buffers.draw(&mut shell);
     }
     let view = shell.view(0);
@@ -2603,10 +2603,10 @@ fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line
     assert!(copied.trim_end().ends_with(&last_line), "{copied}");
 }
 
-// Catches a middle press that starts no auto_scroll on a scrollable pane, a release inside the dead zone that ends
+// Catches a middle press that starts no autoscroll on a scrollable pane, a release inside the dead zone that ends
 // it, a pointer past the dead zone that scrolls nothing or keeps the cursor of the dead zone, a left press that
 // ends it and still clicks the page or starts a selection, and a pointer that left the window during a sticky
-// auto_scroll and still hovers the page once it ends.
+// autoscroll and still hovers the page once it ends.
 #[test]
 fn a_middle_press_scrolls_its_pane_past_the_dead_zone_until_the_next_press() {
     let mut shell = open_licenses_panes(0);
@@ -2615,22 +2615,22 @@ fn a_middle_press_scrolls_its_pane_past_the_dead_zone_until_the_next_press() {
     let press_middle = |shell: &mut Shell, is_pressed| {
         shell.apply_mouse_button(MouseButton::Middle, is_pressed, Instant::now(), 1280, 800)
     };
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     assert!(press_middle(&mut shell, true));
     assert!(!press_middle(&mut shell, false));
-    shell.record_pointer(PhysicalPosition::new(640.0, 500.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 500.0));
     let mut at = Instant::now();
     for _ in 0..3 {
-        at += MAX_AUTO_SCROLL_STEP;
-        shell.step_auto_scroll(at);
+        at += MAX_AUTOSCROLL_STEP;
+        shell.advance_autoscroll(at);
         assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::SResize);
     }
     let scroll_y = shell.view(0).read_root_scroll();
     assert!(scroll_y > 0);
 
     press_left(&mut shell);
-    at += MAX_AUTO_SCROLL_STEP;
-    shell.step_auto_scroll(at);
+    at += MAX_AUTOSCROLL_STEP;
+    shell.advance_autoscroll(at);
     assert_eq!(shell.view(0).read_root_scroll(), scroll_y);
     assert!(shell.view(0).input.pending_click.is_none());
     assert!(shell.view(0).input.selection.is_none());
@@ -2703,7 +2703,7 @@ fn a_notch_back_from_the_end_glides_one_whole_notch_from_any_distance() {
                 assert!(frames < 200, "the glide never stops at {hz} Hz");
                 frames += 1;
                 *at += frame;
-                shell.step_scroll_glides(*at);
+                shell.advance_scroll_glides(*at);
             };
             assert!(notch(&mut shell, -1.0, at));
             assert!(!notch(&mut shell, -1.0, at));
@@ -2793,7 +2793,7 @@ fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_point
     let rect = shell.calculate_view_rects()[0];
     let pointer_y = rect.max_y - 40;
     let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
-    shell.record_pointer(PhysicalPosition::new(band_x, f64::from(pointer_y)));
+    shell.apply_pointer_move(PhysicalPosition::new(band_x, f64::from(pointer_y)));
     buffers.draw(&mut shell);
     let view = shell.view(0);
     let page_px = view.calculate_root_page_step();
@@ -2818,7 +2818,7 @@ fn a_shift_press_below_the_thumb_steps_by_pages_until_the_thumb_covers_the_point
             first_repeat_at = Some(at);
             assert!(read_destination(&shell) > page_px);
         }
-        shell.step_scroll_glides(at);
+        shell.advance_scroll_glides(at);
         buffers.draw(&mut shell);
     }
     assert!(first_repeat_at.is_some_and(|repeat_at| repeat_at >= pressed_at + TRACK_REPEAT_DELAY));
@@ -2838,7 +2838,7 @@ fn with_track_pages_a_plain_press_steps_a_page_and_a_shift_press_jumps() {
     let pointer_y = rect.max_y - 40;
     let pointer_in_pane = pointer_y - rect.min_y;
     let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
-    shell.record_pointer(PhysicalPosition::new(band_x, f64::from(pointer_y)));
+    shell.apply_pointer_move(PhysicalPosition::new(band_x, f64::from(pointer_y)));
     buffers.draw(&mut shell);
     let page_px = shell.view(0).calculate_root_page_step();
 
@@ -2989,10 +2989,10 @@ fn an_always_visible_address_bar_moves_every_view_below_it_and_reveals_nothing()
     let address = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     assert!(address.y >= pane.min_y && address.y < pane.min_y + i32::from(BAR_HEIGHT));
 
-    shell.record_pointer(PhysicalPosition::new(300.0, 10.0));
+    shell.apply_pointer_move(PhysicalPosition::new(300.0, 10.0));
     assert_eq!(shell.revealed_view, None);
     shell.settings.values.always_shows_address_bar = false;
-    shell.record_pointer(PhysicalPosition::new(300.0, 12.0));
+    shell.apply_pointer_move(PhysicalPosition::new(300.0, 12.0));
     assert_eq!(shell.revealed_view, Some(0));
 }
 
@@ -3036,7 +3036,7 @@ fn a_settings_file_that_turns_on_the_address_bar_takes_the_pointer_off_the_view(
     buffers.draw(&mut shell);
     let pane = shell.tab().calculate_pane_rects(shell.body_rect)[0];
     let pointer_y = pane.min_y + i32::from(REVEAL_ZONE_PX) + 4;
-    shell.record_pointer(PhysicalPosition::new(300.0, f64::from(pointer_y)));
+    shell.apply_pointer_move(PhysicalPosition::new(300.0, f64::from(pointer_y)));
     buffers.draw(&mut shell);
     assert_eq!(shell.pointer_view, Some(0));
 
@@ -3242,17 +3242,17 @@ fn the_top_of_a_loaded_view_reveals_its_bar_on_entering_the_zone() {
     let top = f64::from(shell.body_rect.min_y);
     let address = item_id(ADDRESS_ID_NAME, 0);
 
-    shell.record_pointer(PhysicalPosition::new(300.0, top + 30.0));
+    shell.apply_pointer_move(PhysicalPosition::new(300.0, top + 30.0));
     assert_eq!(shell.revealed_view, None);
-    assert!(shell.record_pointer(PhysicalPosition::new(300.0, top + 10.0)));
+    assert!(shell.apply_pointer_move(PhysicalPosition::new(300.0, top + 10.0)));
     assert_eq!(shell.revealed_view, Some(0));
     frame.draw(&mut shell);
     assert!(find_shell_rect(&shell, address).is_some());
 
-    shell.record_pointer(PhysicalPosition::new(300.0, top + 31.0));
+    shell.apply_pointer_move(PhysicalPosition::new(300.0, top + 31.0));
     frame.draw(&mut shell);
     assert!(find_shell_rect(&shell, address).is_some());
-    assert!(shell.record_pointer(PhysicalPosition::new(300.0, top + 40.0)));
+    assert!(shell.apply_pointer_move(PhysicalPosition::new(300.0, top + 40.0)));
     frame.draw(&mut shell);
     assert!(find_shell_rect(&shell, address).is_none());
 }
@@ -3269,7 +3269,7 @@ fn a_press_on_the_address_of_another_pane_makes_it_active_and_edits_its_address(
     frame.draw(&mut shell);
     let rect = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     let on_address = PhysicalPosition::new(f64::from(rect.x + 20), f64::from(rect.y + 4));
-    shell.record_pointer(on_address);
+    shell.apply_pointer_move(on_address);
     press_left(&mut shell);
     frame.draw(&mut shell);
     assert_eq!(shell.tab().active_view, 0);
@@ -3290,9 +3290,9 @@ fn a_press_acts_where_it_lands_when_the_pointer_moves_before_the_next_frame() {
     buffers.draw(&mut shell);
     let field = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     let field_y = f64::from(field.y + field.h / 2);
-    shell.record_pointer(PhysicalPosition::new(f64::from(field.x + 40), field_y));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(field.x + 40), field_y));
     press_left(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(f64::from(field.x + 120), field_y));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(field.x + 120), field_y));
     buffers.draw(&mut shell);
     release_left(&mut shell);
     let edit = shell.address_edit().unwrap();
@@ -3303,9 +3303,9 @@ fn a_press_acts_where_it_lands_when_the_pointer_moves_before_the_next_frame() {
         f64::from(new_tab.x + new_tab.w / 2),
         f64::from(new_tab.y + new_tab.h / 2),
     );
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     press_left(&mut shell);
-    shell.record_pointer(on_new_tab);
+    shell.apply_pointer_move(on_new_tab);
     buffers.draw(&mut shell);
     release_left(&mut shell);
     assert_eq!(shell.tabs.len(), 1);
@@ -3332,9 +3332,9 @@ fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_tex
 
     let field = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     let on_field = [field.x + field.w / 2, field.y + field.h / 2].map(f64::from);
-    shell.record_pointer(PhysicalPosition::new(on_field[0], on_field[1]));
+    shell.apply_pointer_move(PhysicalPosition::new(on_field[0], on_field[1]));
     assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::Text);
-    shell.record_pointer(find_view_margin(&shell));
+    shell.apply_pointer_move(find_view_margin(&shell));
     assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::Default);
 }
 
@@ -3932,7 +3932,7 @@ fn a_guest_at_a_scale_reads_its_viewport_its_pointer_and_its_wheel_in_logical_pi
     buffers.draw(&mut shell);
     let rect = shell.calculate_view_rects()[0];
     let pointer = [rect.min_x + 101, rect.min_y + 203];
-    shell.record_pointer(PhysicalPosition::new(pointer[0].into(), pointer[1].into()));
+    shell.apply_pointer_move(PhysicalPosition::new(pointer[0].into(), pointer[1].into()));
     press_left(&mut shell);
     for delta in [
         MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 1.0)),
@@ -3962,11 +3962,11 @@ fn a_guest_at_a_scale_reads_its_viewport_its_pointer_and_its_wheel_in_logical_pi
     assert_eq!([press.x_subpx, press.y_subpx], [1292, 2598]);
     let wheels: Vec<_> = (events.iter())
         .filter_map(|sent| sent.event.wheel())
-        .map(|wheel| [wheel.dy_subpx, i32::from(wheel.unit)])
+        .map(|wheel| [wheel.delta_y_subpx, i32::from(wheel.unit)])
         .collect();
     let [line, pixel] = [WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL].map(i32::from);
     assert_eq!(wheels, [[-13, pixel], [13, pixel], [32, line]]);
-    shell.record_pointer(PhysicalPosition::new(-0.4, 300.0));
+    shell.apply_pointer_move(PhysicalPosition::new(-0.4, 300.0));
     assert_eq!(shell.input.pointer_x, -1);
 }
 
@@ -4056,7 +4056,7 @@ fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_pr
     );
 
     let grab = [0, 1].map(|axis| f64::from(painted.pos[axis] + painted.size[axis] / 2.0));
-    shell.record_pointer(PhysicalPosition::new(grab[0], grab[1]));
+    shell.apply_pointer_move(PhysicalPosition::new(grab[0], grab[1]));
     buffers.draw_at(&mut shell, 1600, 1000);
     press_left(&mut shell);
     assert!(matches!(
@@ -4090,7 +4090,7 @@ fn a_scale_change_keeps_every_scroll_in_place_ends_the_glides_and_reaches_the_vi
     shell.settings.values.scroll = SMOOTH_SCROLL;
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     shell.view_mut(0).scroll_root_to(OFF_GRID_SCROLL_Y);
     buffers.draw(&mut shell);
     shell.address_edit_mut().unwrap().set_scroll([200, 0]);
@@ -4111,7 +4111,7 @@ fn a_scale_change_keeps_every_scroll_in_place_ends_the_glides_and_reaches_the_vi
 }
 
 // Catches a reveal zone of the bar, a bar that holds the pointer, a distance of a double click, a dead zone of the
-// middle button or a belt of the edge scroll left in device pixels, which reach half as far at 2000, and an auto_scroll
+// middle button or a belt of the edge scroll left in device pixels, which reach half as far at 2000, and an autoscroll
 // or an edge scroll that runs faster in logical pixels at a larger scale.
 #[test]
 fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_1000_and_2000() {
@@ -4125,7 +4125,7 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
         let x = pane.min_x + i32::from(pane.width()) / 2;
         let point_at = |shell: &mut Shell, x: i32, below_top: u32| {
             let y = pane.min_y + to_device_px(below_top, scale_permille) as i32;
-            shell.record_pointer(PhysicalPosition::new(x.into(), y.into()));
+            shell.apply_pointer_move(PhysicalPosition::new(x.into(), y.into()));
         };
         point_at(&mut shell, x, 15);
         let reveals = shell.revealed_view == Some(0);
@@ -4152,19 +4152,19 @@ fn the_bar_the_double_click_and_the_scroll_speeds_match_in_logical_pixels_at_100
         assert!(press_middle(&mut shell, true));
         point_at(&mut shell, x, 310);
         press_middle(&mut shell, false);
-        let keeps_auto_scroll = matches!(shell.mode, Mode::Dragging(Drag::AutoScroll { .. }));
+        let keeps_autoscroll = matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. }));
         point_at(&mut shell, x, 340);
         let origin = [x as i16, (pane.min_y + to_device_px(300, scale_permille) as i32) as i16];
         let scale = f64::from(scale_permille) / 1000.0;
         let middle_speed = shell.calculate_middle_scroll_speed(origin)[VERTICAL] / scale;
-        shell.end_auto_scroll();
+        shell.end_autoscroll();
         shell.input.pointer_y = (pane.max_y - to_device_px(10, scale_permille) as i32) as i16;
         let edge_speed = shell
             .find_edge_scroll(0, 0)
             .and_then(|velocity| velocity.axes[VERTICAL])
             .map_or(0.0, |axis| axis.speed)
             / scale;
-        ([reveals, holds, closes, keeps_auto_scroll], middle_speed, edge_speed)
+        ([reveals, holds, closes, keeps_autoscroll], middle_speed, edge_speed)
     };
     let at_1000 = read_reach(1000);
     assert_eq!(at_1000.0, [true; 4]);
@@ -4184,7 +4184,7 @@ fn the_scale_the_window_has_changes_nothing_and_a_new_one_ends_the_thumb_drag_an
     let thumb = read_scroll_thumb(&shell, 0);
     let band_x = f64::from(rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2));
     let grab_y = f64::from(rect.min_y + thumb.offset + thumb.length / 2);
-    shell.record_pointer(PhysicalPosition::new(band_x, grab_y));
+    shell.apply_pointer_move(PhysicalPosition::new(band_x, grab_y));
     buffers.draw(&mut shell);
     press_left(&mut shell);
     assert!(!shell.set_scale(DEFAULT_SCALE_PERMILLE));
@@ -4197,7 +4197,7 @@ fn the_scale_the_window_has_changes_nothing_and_a_new_one_ends_the_thumb_drag_an
     assert!(shell.clicks.is_none() && shell.input.pending_shell_change);
     let scroll_y = shell.view(0).read_root_scroll();
     let dragged_y = grab_y + f64::from(THUMB_DRAG_PX);
-    shell.record_pointer(PhysicalPosition::new(band_x, dragged_y));
+    shell.apply_pointer_move(PhysicalPosition::new(band_x, dragged_y));
     assert_eq!(shell.view(0).read_root_scroll(), scroll_y);
 
     shell.set_scale(DEFAULT_SCALE_PERMILLE);
@@ -4277,7 +4277,7 @@ fn a_showcase_password_draws_bullets_keeps_its_text_from_the_ime_copy_and_devtoo
     assert_eq!(shell.collect_text_to_copy(), None);
 
     let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_PASSWORD, [1280, 800]);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     shell.clicks = None;
     let now = Instant::now();
     for _ in 0..2 {
@@ -4292,7 +4292,7 @@ fn a_showcase_password_draws_bullets_keeps_its_text_from_the_ime_copy_and_devtoo
     shell.apply_shell_action(DevToolsTab::Elements.id(), 1280, 800);
     buffers.draw(&mut shell);
     let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_PASSWORD, [1280, 800]);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     let solver = &shell.shell_solver;
     let rows: Vec<&str> = (0..solver.elements().len())
@@ -4411,17 +4411,17 @@ l";
             [focus.scroll_x, focus.scroll_y][axis]
         };
         let move_to = |shell: &mut Shell, [x, y]: [i32; 2]| {
-            shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+            shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
         };
         let mut at = Instant::now();
         let step = |shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant| {
-            *at += MAX_AUTO_SCROLL_STEP;
-            shell.step_auto_scroll(*at);
+            *at += MAX_AUTOSCROLL_STEP;
+            shell.advance_autoscroll(*at);
             buffers.draw(shell);
         };
         let scroll_to_rest = |shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant| {
             let mut steps = 0;
-            while shell.has_auto_scrolled || shell.has_auto_scroll_room() {
+            while shell.has_autoscrolled || shell.has_autoscroll_room() {
                 assert!(steps < 100, "the field scroll never stops");
                 steps += 1;
                 step(shell, buffers, at);
@@ -4437,10 +4437,10 @@ l";
         move_to(&mut shell, middle);
         press_left(&mut shell);
         move_to(&mut shell, before_start);
-        assert!(shell.has_auto_scroll_room());
+        assert!(shell.has_autoscroll_room());
         step(&mut shell, &mut buffers, &mut at);
         step(&mut shell, &mut buffers, &mut at);
-        let step_px = (EDGE_SCROLL_SPEED_PER_PX * MAX_AUTO_SCROLL_STEP.as_secs_f64()) as i32;
+        let step_px = (EDGE_SCROLL_SPEED_PER_PX * MAX_AUTOSCROLL_STEP.as_secs_f64()) as i32;
         assert_eq!(read_scroll(&shell), max_scroll - step_px);
         before_start[1 - axis] += 1;
         move_to(&mut shell, before_start);
@@ -4478,8 +4478,8 @@ fn a_press_on_a_field_while_another_holds_unsent_text_places_the_caret_under_the
     let view = shell.view(0);
     let notes = view.solver().node_rect(find_view_element(view, NOTES));
     let [x, y] = [notes.x + notes.w / 2, notes.y + 1];
-    assert_eq!(view.hit_test(x, y), NOTES);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    assert_eq!(view.find_hot_id(x, y), NOTES);
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     press_left(&mut shell);
     release_left(&mut shell);
     let edit = read_field_edit(&shell);
@@ -4506,7 +4506,7 @@ fn a_press_before_the_frame_that_follows_an_enter_reaches_the_field_under_the_po
     let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2].map(f64::from);
     shell.apply_ime(&Ime::Commit("y".to_owned()));
     shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
-    shell.record_pointer(PhysicalPosition::new(x, y));
+    shell.apply_pointer_move(PhysicalPosition::new(x, y));
     press_left(&mut shell);
     release_left(&mut shell);
     let focused = shell.view(0).input.field_edit.as_ref();
@@ -4583,8 +4583,8 @@ fn a_press_on_a_disabled_control_clicks_nothing_and_a_press_beside_it_clicks_its
     let view = shell.view(0);
     let [disabled, beside] = [2, 3].map(|index| view.solver().node_rect(index));
     let [x, y] = [disabled.x + disabled.w / 2, disabled.y + disabled.h / 2];
-    assert_eq!(view.hit_test(x, y), DISABLED_ID);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    assert_eq!(view.find_hot_id(x, y), DISABLED_ID);
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     press_left(&mut shell);
     let input = &shell.view(0).input;
@@ -4592,7 +4592,7 @@ fn a_press_on_a_disabled_control_clicks_nothing_and_a_press_beside_it_clicks_its
     assert_eq!(input.field_edit.as_ref().map(|field| field.id), Some(STATIC_FIELD));
     release_left(&mut shell);
     let [x, y] = [beside.x + beside.w / 2, beside.y + beside.h / 2];
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     press_left(&mut shell);
     let input = &shell.view(0).input;
@@ -4601,7 +4601,7 @@ fn a_press_on_a_disabled_control_clicks_nothing_and_a_press_beside_it_clicks_its
     buffers.draw(&mut shell);
     let split = find_shell_rect(&shell, DISABLED_ID).expect("one pane leaves Split disabled");
     let [x, y] = [split.x + split.w / 2, split.y + split.h / 2];
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     press_left(&mut shell);
     assert_eq!(shell.input.pressed_shell_id, 0);
@@ -4622,7 +4622,7 @@ fn the_elements_tab_reads_disabled_for_the_id_of_a_disabled_control() {
     let view = shell.view(0);
     let disabled = view.solver().node_rect(2);
     let [x, y] = [disabled.x + disabled.w / 2, disabled.y + disabled.h / 2];
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     let solver = &shell.shell_solver;
     let key = (0..solver.elements().len())
@@ -4645,7 +4645,7 @@ fn the_elements_tab_reads_whether_the_element_under_the_pointer_takes_it() {
     let [card, disabled, beside, field] = [1, 2, 3, 4].map(|index| solver.node_rect(index));
     let center = |rect: NodeRect| [rect.x + rect.w / 2, rect.y + rect.h / 2];
     let read_pointer_row = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
         buffers.draw(shell);
         let solver = &shell.shell_solver;
         let key = (0..solver.elements().len())
@@ -4727,7 +4727,7 @@ fn the_margin_beside_a_banner_belongs_to_the_view() {
     frame.draw(&mut shell);
     let dismiss = find_shell_rect(&shell, DISMISS_OPEN_ERROR).unwrap();
     let beside_banner = PhysicalPosition::new(4.0, f64::from(dismiss.y + 4));
-    shell.record_pointer(beside_banner);
+    shell.apply_pointer_move(beside_banner);
     assert_eq!(shell.find_pointer_view(shell.find_shell_hot_id()), Some(0));
 }
 
@@ -4753,10 +4753,10 @@ fn the_text_of_a_banner_and_a_point_of_a_view_bar_between_its_controls_keep_the_
     let bar = solver.node_rect(bar_index);
     let on_bar = (bar.x..bar.x + bar.w)
         .map(|x| [x, bar.y + 1])
-        .find(|&[x, y]| solver.hit_test_index(x, y) == Some(bar_index))
+        .find(|&[x, y]| solver.find_topmost_index_at(x, y) == Some(bar_index))
         .expect("the bar has a point between its controls");
     for [x, y] in [[message.x + 4, message.y + message.h / 2], on_bar] {
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
         let shell_hot_id = shell.find_shell_hot_id();
         assert_ne!(shell_hot_id, 0, "{x} {y}");
         assert_eq!(shell.find_pointer_view(shell_hot_id), None, "{x} {y}");
@@ -4771,12 +4771,12 @@ fn the_window_bar_reveals_the_bar_of_the_top_pane_under_the_pointer() {
     let mut frame = FrameBuffers::new();
     frame.draw(&mut shell);
 
-    shell.record_pointer(PhysicalPosition::new(900.0, 10.0));
+    shell.apply_pointer_move(PhysicalPosition::new(900.0, 10.0));
     assert_eq!(shell.revealed_view, Some(1));
     frame.draw(&mut shell);
     assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 1)).is_some());
 
-    assert!(shell.record_pointer(PhysicalPosition::new(300.0, 10.0)));
+    assert!(shell.apply_pointer_move(PhysicalPosition::new(300.0, 10.0)));
     assert_eq!(shell.revealed_view, Some(0));
     frame.draw(&mut shell);
     assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).is_some());
@@ -4791,12 +4791,12 @@ fn a_bar_opened_from_the_window_bar_stays_while_the_pointer_moves_down_into_it()
     let mut frame = FrameBuffers::new();
     frame.draw(&mut shell);
     let top = f64::from(shell.body_rect.min_y);
-    shell.record_pointer(PhysicalPosition::new(300.0, 10.0));
+    shell.apply_pointer_move(PhysicalPosition::new(300.0, 10.0));
     frame.draw(&mut shell);
 
-    shell.record_pointer(PhysicalPosition::new(300.0, top + 30.0));
+    shell.apply_pointer_move(PhysicalPosition::new(300.0, top + 30.0));
     assert_eq!(shell.revealed_view, Some(0));
-    shell.record_pointer(PhysicalPosition::new(300.0, top + 40.0));
+    shell.apply_pointer_move(PhysicalPosition::new(300.0, top + 40.0));
     assert_eq!(shell.revealed_view, None);
 }
 
@@ -4807,7 +4807,7 @@ fn the_window_bar_reveals_only_the_top_row_of_a_grid() {
     let mut frame = FrameBuffers::new();
     frame.draw(&mut shell);
     for (pointer_x, top_pane) in [(300.0, 0), (900.0, 1)] {
-        shell.record_pointer(PhysicalPosition::new(pointer_x, 10.0));
+        shell.apply_pointer_move(PhysicalPosition::new(pointer_x, 10.0));
         assert_eq!(shell.revealed_view, Some(top_pane));
     }
 }
@@ -4819,7 +4819,7 @@ fn the_window_bar_reveals_nothing_while_the_menu_is_open() {
     let mut frame = FrameBuffers::new();
     shell.apply_shell_action(MENU, 1280, 800);
     frame.draw(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(900.0, 10.0));
+    shell.apply_pointer_move(PhysicalPosition::new(900.0, 10.0));
     assert_eq!(shell.revealed_view, None);
 }
 
@@ -4835,7 +4835,7 @@ fn a_middle_click_on_a_tab_closes_that_tab_and_on_a_view_closes_nothing() {
     frame.draw(&mut shell);
     let tab_rect = find_shell_rect(&shell, item_id(TAB_ID_NAME, 0)).unwrap();
     let on_tab = PhysicalPosition::new(f64::from(tab_rect.x + 10), f64::from(tab_rect.y + 10));
-    shell.record_pointer(on_tab);
+    shell.apply_pointer_move(on_tab);
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
     let serials: Vec<u32> = shell.tabs.iter().map(|tab| tab.serial).collect();
     assert_eq!(serials, [1, 2]);
@@ -4843,7 +4843,7 @@ fn a_middle_click_on_a_tab_closes_that_tab_and_on_a_view_closes_nothing() {
 
     shell.close_address_edit();
     frame.draw(&mut shell);
-    shell.record_pointer(find_view_margin(&shell));
+    shell.apply_pointer_move(find_view_margin(&shell));
     shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800);
     assert_eq!(shell.tabs.len(), 2);
 }
@@ -5270,7 +5270,7 @@ fn presses_and_moves_anywhere_in_the_window_stay_with_the_captured_guest() {
     let mut shell = open_captured_keys(&files, &mut buffers);
     let tab_rect = find_shell_rect(&shell, item_id(TAB_ID_NAME, shell.tabs[1].serial)).unwrap();
     let [x, y] = [tab_rect.x + tab_rect.w / 2, tab_rect.y + tab_rect.h / 2];
-    assert!(!shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
+    assert!(!shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y))));
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
     assert!(shell.apply_mouse_button(MouseButton::Middle, false, Instant::now(), 1280, 800));
     click_at(&mut shell, &mut buffers, 960, 400);
@@ -5345,7 +5345,7 @@ fn a_drag_of_a_fluid_handle_wakes_the_guest_on_each_move_and_keeps_the_cursor_of
     let point_at_grip = |shell: &mut Shell| {
         let grip = find_grip(shell);
         let [x, y] = [grip.x + grip.w / 2, grip.y + grip.h / 2];
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
         [x, y]
     };
     let grip = find_grip(&shell);
@@ -5355,7 +5355,7 @@ fn a_drag_of_a_fluid_handle_wakes_the_guest_on_each_move_and_keeps_the_cursor_of
     buffers.draw(&mut shell);
     for step in 1..=3 {
         let moved_x = x + 40 * step;
-        shell.record_pointer(PhysicalPosition::new(f64::from(moved_x), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(moved_x), f64::from(y)));
         assert!(shell.view(0).has_unsent_events());
         assert_eq!(buffers.draw(&mut shell).cursor, CursorIcon::ColResize);
         assert_eq!(find_grip(&shell).x, grip.x + 40 * step);
@@ -5392,9 +5392,9 @@ fn a_press_inside_the_drawer_of_fluid_between_its_controls_keeps_the_drawer_open
         .rev()
         .step_by(4)
         .flat_map(|y| (rect.x..rect.x + rect.w).step_by(4).map(move |x| [x, y]))
-        .find(|&[x, y]| solver.hit_test_index(x, y) == Some(panel))
+        .find(|&[x, y]| solver.find_topmost_index_at(x, y) == Some(panel))
         .expect("the drawer panel has a point between its controls");
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     assert_eq!(shell.find_pointer_view(shell.find_shell_hot_id()), Some(0));
     buffers.draw(&mut shell);
     press_left(&mut shell);
@@ -5420,7 +5420,7 @@ fn every_turn_of_the_wheel_reaches_the_captured_guest_in_sixteenths_of_its_unit(
     buffers.draw(&mut shell);
     let wheels: Vec<_> = (shell.view(0).read_guest_events().iter())
         .filter_map(|sent| sent.event.wheel())
-        .map(|wheel| [wheel.dy_subpx, i32::from(wheel.unit)])
+        .map(|wheel| [wheel.delta_y_subpx, i32::from(wheel.unit)])
         .collect();
     let [line, pixel] = [WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL].map(i32::from);
     assert_eq!(wheels, [[32, line], [-8, line], [-168, pixel]]);
@@ -5508,7 +5508,7 @@ fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() 
     let [x, y] = (0..solver.elements().len())
         .map(|index| solver.node_rect(index))
         .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
-        .find(|&[x, y]| y > 400 && view.hit_test(x, y) != 0)
+        .find(|&[x, y]| y > 400 && view.find_hot_id(x, y) != 0)
         .expect("the showcase shows a target with an id below its banner");
     let view = shell.view_mut(0);
     view.replace_guest_instance(&build_panic_image());
@@ -5518,18 +5518,18 @@ fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() 
     }
     assert!(!shell.view(0).is_running());
     let [x, y] = [x, y].map(f64::from);
-    assert!(shell.record_pointer(PhysicalPosition::new(x, y)));
+    assert!(shell.apply_pointer_move(PhysicalPosition::new(x, y)));
     for _ in 0..CACHE_IDLE_FRAMES {
         buffers.draw(&mut shell);
     }
     assert!(shell.view(0).is_copying_kept_solve());
-    assert!(!shell.record_pointer(PhysicalPosition::new(x + 1.0, y)));
+    assert!(!shell.apply_pointer_move(PhysicalPosition::new(x + 1.0, y)));
 }
 
 // Catches a press that paints no active state, an active paint kept after a drag off the pressed button, a
 // release or a focus loss that keeps the pressed id or asks for no frame, a release that renders the guest
 // again, the same on a button of the chrome, a release with nothing pressed that asks for a frame, and a left
-// release under a middle auto_scroll that keeps the pressed id.
+// release under a middle autoscroll that keeps the pressed id.
 #[test]
 fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_of_the_guest() {
     let files = GuestFiles::write("pressed_paint", 1);
@@ -5556,16 +5556,16 @@ fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_
                 })
                 .map(|prim| [prim.bg_color, prim.border_color, prim.border_width_and_sides])
         };
-        shell.record_pointer(off);
+        shell.apply_pointer_move(off);
         let rest = draw_box(&mut shell);
-        shell.record_pointer(on);
+        shell.apply_pointer_move(on);
         let hovered = draw_box(&mut shell);
         press_left(&mut shell);
         let pressed = draw_box(&mut shell);
         assert!(pressed.is_some() && pressed != hovered && hovered != rest);
-        assert!(shell.record_pointer(off));
+        assert!(shell.apply_pointer_move(off));
         assert_eq!(draw_box(&mut shell), rest);
-        assert!(shell.record_pointer(on));
+        assert!(shell.apply_pointer_move(on));
         assert_eq!(draw_box(&mut shell), pressed);
         assert!(release_left(&mut shell));
         shell.devtools.timings.guest_fuel.instructions = 0;
@@ -5578,7 +5578,7 @@ fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_
         assert_eq!(draw_box(&mut shell), hovered);
     }
     let on_button = [button.x + button.w / 2, button.y + button.h / 2].map(f64::from);
-    shell.record_pointer(PhysicalPosition::new(on_button[0], on_button[1]));
+    shell.apply_pointer_move(PhysicalPosition::new(on_button[0], on_button[1]));
     press_left(&mut shell);
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
     assert!(release_left(&mut shell));
@@ -5609,13 +5609,13 @@ fn a_text_drag_that_leaves_the_hover_card_past_its_text_repaints_the_card_at_res
                     && prim.size == [card.w as f32, card.h as f32]
             })
     };
-    shell.record_pointer(PhysicalPosition::new(f64::from(card.x - 1), y));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(card.x - 1), y));
     let rest = draw_card(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(f64::from(line.x + line.w - 1), y));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(line.x + line.w - 1), y));
     press_left(&mut shell);
     assert!(rest.is_some() && draw_card(&mut shell) != rest);
     let past_card = f64::from(card.x + card.w + 40);
-    assert!(shell.record_pointer(PhysicalPosition::new(past_card, y)));
+    assert!(shell.apply_pointer_move(PhysicalPosition::new(past_card, y)));
     assert!(matches!(shell.mode, Mode::Dragging(Drag::Text { .. })));
     assert_eq!(draw_card(&mut shell), rest);
 }
@@ -5648,7 +5648,7 @@ fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
         .find(|&(hot_index, _)| hot_index != first.0)
         .expect("the showcase shows two elements that take the pointer below its banner");
     for (hot_index, [x, y]) in [first, second] {
-        assert!(shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y))));
+        assert!(shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y))));
         assert!(!buffers.draw_and_detect_render(&mut shell));
         let view = shell.view(0);
         assert_eq!(view.solved_hot_index(), hot_index);
@@ -5665,7 +5665,7 @@ fn a_hover_renders_only_a_guest_whose_last_frame_read_one() {
     let off_line = [on_line[0], f64::from(line.y + line.h + 200)];
     let mut expected = [0; FRAME_HOVER_IDS];
     for (point, hot_id) in [(on_line, input_line), (off_line, 0)] {
-        assert!(shell.record_pointer(PhysicalPosition::new(point[0], point[1])));
+        assert!(shell.apply_pointer_move(PhysicalPosition::new(point[0], point[1])));
         assert!(buffers.draw_and_detect_render(&mut shell));
         expected[0] = hot_id;
         let context = shell.view(0).read_guest_frame_context();
@@ -5701,7 +5701,7 @@ fn a_pane_whose_job_misses_the_deadline_draws_its_last_frame_at_the_new_scroll()
     );
     assert!(wait_for_arrivals(&mut late));
     late_buffers.draw(&mut late);
-    assert_eq!(late.view(0).count_elements(), 0);
+    assert_eq!(late.view(0).element_count(), 0);
 }
 
 // Catches a frame that waits for every View whose job is out, which stalls the shell behind a slow pane and
@@ -5867,7 +5867,7 @@ fn a_hidden_tab_takes_the_job_of_an_animating_view_on_arrival() {
     let redraw = counted_output_loop_image(1, FRAME_OUTPUT_REQUEST_REDRAW);
     shell.view_mut(0).replace_guest_instance(&redraw);
     buffers.draw(&mut shell);
-    assert_eq!(shell.view(0).count_elements(), 0);
+    assert_eq!(shell.view(0).element_count(), 0);
     buffers.draw_past_deadline(&mut shell);
     assert!(shell.paces_redraw() && !shell.has_redraw_request());
 
@@ -5981,7 +5981,7 @@ fn a_view_that_hides_with_its_job_out_or_stored_takes_the_job_and_sends_its_hidd
     wait_for_arrivals(&mut shell);
     send_job(&mut shell);
     while !shell.view(0).has_returned_job() {
-        shell.exchange_worker_jobs();
+        shell.receive_worker_replies();
         thread::yield_now();
     }
     shell.apply_shell_action(NEW_TAB, 1280, 800);
@@ -6011,7 +6011,7 @@ fn a_hidden_window_or_tab_leaves_the_keys_of_the_active_guest_and_runs_no_hover(
     let key = Key::Character("w".into());
     shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, None, false);
     shell.tabs[0].views[0] = View::open_file(&files.paths[0], ROOT_ROUTE).unwrap();
-    shell.sync_visibility();
+    shell.update_visibility();
     assert!(shell.view_mut(0).input.queue.release_all_keys(0));
 
     wait_for_arrivals(&mut shell);
@@ -6020,7 +6020,7 @@ fn a_hidden_window_or_tab_leaves_the_keys_of_the_active_guest_and_runs_no_hover(
     shell.advance_deadlines(Instant::now());
     wait_for_arrivals(&mut shell);
     shell.view_mut(0).raise_hover_wake();
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     buffers.draw(&mut shell);
     wait_for_arrivals(&mut shell);
     assert_eq!(shell.view(0).read_guest_frame_context().hover_ids[0], 0);
@@ -6348,7 +6348,7 @@ fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
     buffers.draw(&mut shell);
     let events = shell.view(0).read_guest_events();
     let pointer = events[0].event.pointer().unwrap();
-    assert_eq!([pointer.delta_x, pointer.delta_y], [80, 48]);
+    assert_eq!([pointer.delta_x_subpx, pointer.delta_y_subpx], [80, 48]);
     assert_eq!(events[2].text, "ab");
 }
 
@@ -6427,7 +6427,7 @@ fn a_press_leaving_an_edited_field_delivers_pointer_down_with_clicked_id() {
     shell.apply_ime(&Ime::Commit("ab".to_owned()));
     let view = shell.view(0);
     let button = view.solver().node_rect(find_view_element(view, primary));
-    shell.record_pointer(PhysicalPosition::new(
+    shell.apply_pointer_move(PhysicalPosition::new(
         f64::from(button.x + button.w / 2),
         f64::from(button.y + button.h / 2),
     ));
@@ -6581,18 +6581,18 @@ fn a_wheel_reaches_the_guest_only_over_a_page_that_cannot_scroll() {
     let mut shell = open_workspace_guest(&files, "keys");
     buffers.draw(&mut shell);
     assert_eq!(shell.view(0).calculate_root_max_scroll(), 0);
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
     buffers.draw(&mut shell);
     let wheels: Vec<_> = (shell.view(0).read_guest_events().iter())
         .filter_map(|sent| sent.event.wheel())
-        .map(|wheel| wheel.dy_subpx)
+        .map(|wheel| wheel.delta_y_subpx)
         .collect();
     assert_eq!(wheels, [16]);
 
     let mut shell = open_workspace_guest(&files, "showcase");
     buffers.draw(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     assert!(shell.view(0).calculate_root_max_scroll() > 0);
     shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now());
     assert!(!shell.view(0).input.queue.has_waking_events());
@@ -6612,8 +6612,8 @@ fn a_wheel_near_the_top_edge_of_a_focused_text_area_stays_out_of_the_guest() {
     let view = shell.view(0);
     let rect = view.solver().node_rect(find_view_element(view, MESSAGE));
     let [x, y] = [rect.x + rect.w / 2, rect.y + 2];
-    assert_eq!(view.hit_test(x, y), MESSAGE);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    assert_eq!(view.find_hot_id(x, y), MESSAGE);
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now());
     assert!(!shell.view(0).input.queue.has_waking_events());
 }
@@ -6763,7 +6763,7 @@ fn an_engine_switch_keeps_the_held_keys_and_a_reload_cancels_the_held_button() {
 
     let rect = shell.calculate_view_rects()[0];
     let [x, y] = [rect.min_x + 40, rect.min_y + 200].map(f64::from);
-    shell.record_pointer(PhysicalPosition::new(x, y));
+    shell.apply_pointer_move(PhysicalPosition::new(x, y));
     buffers.draw(&mut shell);
     press_left(&mut shell);
     assert_eq!(shell.input.pointer_guest_view, Some(0));
@@ -6994,7 +6994,7 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
         track.min_x + (track.max_x - track.min_x) * offset / span
     };
     let move_to =
-        |shell: &mut Shell, x: i32| shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(middle_y)));
+        |shell: &mut Shell, x: i32| shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(middle_y)));
     let find_thumb_x = |shell: &Shell| {
         let view = shell.view(0);
         let slider = find_view_element(view, page_zoom);
@@ -7018,7 +7018,7 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
     let view = shell.view(0);
     let shown_track = (view.solver()).calculate_content_rect(find_view_element(view, page_zoom));
     assert_eq!(shown_track, track);
-    shell.record_pointer(PhysicalPosition::new(f64::from(track.max_x + 40), 0.0));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(track.max_x + 40), 0.0));
     assert_eq!(shell.find_pointer_view(shell.find_shell_hot_id()), Some(0));
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::Default);
     assert_eq!(read_written(), None);
@@ -7059,7 +7059,7 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
         },
     ];
     for end in ends {
-        shell.record_pointer(at_end);
+        shell.apply_pointer_move(at_end);
         press_left(&mut shell);
         assert_eq!(shell.settings.dragged_zoom, set_default_zoom(last));
         end(&mut shell);
@@ -7252,8 +7252,8 @@ fn a_press_gives_its_control_the_keyboard_focus_without_a_ring() {
     click_view_element(&mut shell, &mut buffers, id("primary"));
     let page = shell.view(0).solver().node_rect(0);
     let background = [page.x + 4, page.y + page.h / 2];
-    assert_eq!(shell.view(0).hit_test(background[0], background[1]), 0);
-    shell.record_pointer(PhysicalPosition::new(
+    assert_eq!(shell.view(0).find_hot_id(background[0], background[1]), 0);
+    shell.apply_pointer_move(PhysicalPosition::new(
         f64::from(background[0]),
         f64::from(background[1]),
     ));
@@ -7295,7 +7295,7 @@ fn a_slider_drag_follows_the_pointer_to_the_release_and_frames_carry_the_pressed
     let [track, _] = find_track(&shell);
     let move_to = |shell: &mut Shell, permille: i32| {
         let x = track.x + track.w * permille / 1000;
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     };
     move_to(&mut shell, 250);
     buffers.draw(&mut shell);
@@ -7314,7 +7314,7 @@ fn a_slider_drag_follows_the_pointer_to_the_release_and_frames_carry_the_pressed
     let released = read_permille(&shell);
     assert!((released - 750).abs() <= 5, "{released}");
     let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, id("primary"), [1280, 800]);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     press_left(&mut shell);
     draw_guest_frame(&mut shell, &mut buffers);
     release_left(&mut shell);
@@ -7449,13 +7449,13 @@ fn a_pointer_held_in_a_closed_pane_is_cancelled_before_the_pane_goes() {
     buffers.draw(&mut shell);
     let rect = shell.calculate_view_rects()[1];
     let [x, y] = [rect.min_x + 40, rect.min_y + 200].map(f64::from);
-    shell.record_pointer(PhysicalPosition::new(x, y));
+    shell.apply_pointer_move(PhysicalPosition::new(x, y));
     buffers.draw(&mut shell);
     press_left(&mut shell);
     assert_eq!(shell.input.pointer_guest_view, Some(1));
     shell.close_view(1, 1280, 800);
     assert_eq!(shell.input.pointer_guest_view, None);
-    shell.record_pointer(PhysicalPosition::new(x + 5.0, y));
+    shell.apply_pointer_move(PhysicalPosition::new(x + 5.0, y));
     release_left(&mut shell);
     buffers.draw(&mut shell);
 }
@@ -7647,7 +7647,7 @@ fn a_hover_that_a_scroll_brings_to_a_view_past_the_deadline_leaves_with_no_wait(
     let view = shell.view(0);
     assert!(view.calculate_root_max_scroll() >= HOVER_SCROLL_PX);
     let [x, y] = find_point_a_scroll_moves_onto_another_element(view);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     shell.view_mut(0).input.pending_click = Some(0);
     shell.set_render_deadlines(Some(Duration::ZERO));
@@ -7678,8 +7678,8 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     buffers.draw(&mut shell);
     let picture = find_thumbnail_rect(shell.view(0));
     let [x, y] = [picture.x + picture.w / 2, picture.y - 1];
-    assert_ne!(shell.view(0).hit_test(x, y), SHOWCASE_THUMBNAIL);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    assert_ne!(shell.view(0).find_hot_id(x, y), SHOWCASE_THUMBNAIL);
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     shell.view_mut(0).raise_hover_wake();
     buffers.draw(&mut shell);
     let view = shell.view_mut(0);
@@ -7745,7 +7745,7 @@ fn a_reload_leaves_its_handler_at_once_and_the_next_frame_draws_the_new_content(
     assert!(shell.view(0).is_opening());
     FrameBuffers::new().draw(&mut shell);
     let view = shell.view(0);
-    assert!(!view.is_in_flight() && view.count_elements() > 0);
+    assert!(!view.is_in_flight() && view.element_count() > 0);
 }
 
 // Catches a frame after a handler that neither waits for the opening frame the handler sent nor arms the
@@ -7792,7 +7792,7 @@ fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with
     assert!(shell.has_loading_view());
     FrameBuffers::new().draw(&mut shell);
     assert!(!shell.has_loading_view());
-    assert_eq!(shell.view(0).count_elements(), 0);
+    assert_eq!(shell.view(0).element_count(), 0);
 }
 
 // Catches a deadline taken from a frame that adopted no job, which hands a guest with a heavy solve the long
@@ -8347,7 +8347,7 @@ fn the_key_popover_stays_inside_a_narrow_window_and_inside_the_window_from_the_l
     let mut buffers = FrameBuffers::new();
     buffers.draw_at(&mut shell, 300, 800);
     let target = find_shell_rect(&shell, item_id(KEY_ID_NAME, 0)).unwrap();
-    shell.record_pointer(PhysicalPosition::new(
+    shell.apply_pointer_move(PhysicalPosition::new(
         f64::from(target.x + target.w / 2),
         f64::from(target.y + target.h / 2),
     ));
@@ -8439,12 +8439,12 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     shell.load_into_view(0, Ok(open_loaded_remote()), HistoryWrite::Push, 1280, 800);
     wait_for_opening_frame(&mut shell);
     shell.advance_deadlines(t1);
-    shell.record_pointer(PhysicalPosition::new(640.0, 60.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 60.0));
     assert!(!shell.advance_deadlines(t1 + BAR_REVEAL_DURATION));
     buffers.draw(&mut shell);
     assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
 
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     shell.reload_view(0, 1280, 800);
     shell
         .view_mut(0)
@@ -8464,7 +8464,7 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     buffers.draw_at(&mut home, 1280, fitting_h);
     let home_rect = home.calculate_view_rects()[0];
     let home_band = [home_rect.max_x - 2, home_rect.min_y + 200].map(f64::from);
-    home.record_pointer(PhysicalPosition::new(home_band[0], home_band[1]));
+    home.apply_pointer_move(PhysicalPosition::new(home_band[0], home_band[1]));
     assert_eq!(home.find_pointer_bar(home.find_shell_hot_id()), None);
 
     let mut shell = open_licenses_panes(0);
@@ -8478,15 +8478,15 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     let thumb = read_scroll_thumb(&shell, 0);
     let track = i32::from(rect.height()) - thumb.length;
     let grab_y = f64::from(rect.min_y + thumb.offset + thumb.length / 2);
-    shell.record_pointer(PhysicalPosition::new(band_x, grab_y));
+    shell.apply_pointer_move(PhysicalPosition::new(band_x, grab_y));
     buffers.draw(&mut shell);
     press_left(&mut shell);
     assert_eq!(shell.view(0).read_root_scroll(), OFF_GRID_SCROLL_Y);
-    shell.record_pointer(PhysicalPosition::new(band_x - 1.0, grab_y));
+    shell.apply_pointer_move(PhysicalPosition::new(band_x - 1.0, grab_y));
     assert_eq!(shell.view(0).read_root_scroll(), OFF_GRID_SCROLL_Y);
     let off_band_x = band_x - f64::from(THUMB_DRAG_PX);
     let dragged_y = grab_y + f64::from(THUMB_DRAG_PX);
-    assert!(shell.record_pointer(PhysicalPosition::new(off_band_x, dragged_y)));
+    assert!(shell.apply_pointer_move(PhysicalPosition::new(off_band_x, dragged_y)));
     assert_eq!(
         shell.view(0).read_root_scroll(),
         OFF_GRID_SCROLL_Y + THUMB_DRAG_PX * range / track
@@ -8498,7 +8498,7 @@ fn dragging_the_scroll_thumb_scrolls_its_pane_a_press_below_it_centers_it_and_th
     shell.view_mut(0).scroll_root_to(0);
     buffers.draw(&mut shell);
     let press_y = rect.min_y + i32::from(rect.height()) / 2;
-    shell.record_pointer(PhysicalPosition::new(band_x, f64::from(press_y)));
+    shell.apply_pointer_move(PhysicalPosition::new(band_x, f64::from(press_y)));
     buffers.draw(&mut shell);
     press_left(&mut shell);
     let centered = read_scroll_thumb(&shell, 0);
@@ -8517,15 +8517,18 @@ fn the_divider_wins_where_it_meets_a_scrollbar_and_each_scrollbar_scrolls_its_ow
     let mut shell = open_licenses_panes(1);
     buffers.draw(&mut shell);
     let left = shell.calculate_view_rects()[0];
-    assert_eq!(shell.shell_solver.hit_test(left.max_x - 2, left.min_y + 200), DIVIDER_X);
+    assert_eq!(
+        shell.shell_solver.find_hot_id(left.max_x - 2, left.min_y + 200),
+        DIVIDER_X
+    );
 
     let band_x = f64::from(left.max_x - i32::from(SCROLLBAR_BAND_PX) + 2);
     let thumb = read_scroll_thumb(&shell, 0);
     let grab_y = left.min_y + thumb.offset + thumb.length / 2;
-    shell.record_pointer(PhysicalPosition::new(band_x, f64::from(grab_y)));
+    shell.apply_pointer_move(PhysicalPosition::new(band_x, f64::from(grab_y)));
     buffers.draw(&mut shell);
     press_left(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(band_x, f64::from(grab_y + THUMB_DRAG_PX)));
+    shell.apply_pointer_move(PhysicalPosition::new(band_x, f64::from(grab_y + THUMB_DRAG_PX)));
     assert!(shell.view(0).read_root_scroll() > 0);
     assert_eq!(shell.view(1).read_root_scroll(), 0);
 }
@@ -8547,10 +8550,10 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     let left = shell.calculate_view_rects()[0];
     let thumb = read_scroll_thumb(&shell, 0);
     let grab_y = f64::from(left.min_y + thumb.offset + thumb.length / 2);
-    shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x - 10), grab_y));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(left.max_x - 10), grab_y));
     buffers.draw(&mut shell);
     press_left(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x - 2), grab_y));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(left.max_x - 2), grab_y));
     buffers.draw(&mut shell);
     buffers.draw(&mut shell);
     assert_eq!(shell.shell_hot_id, DIVIDER_X);
@@ -8558,10 +8561,10 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     assert_eq!(read_thumb_width(&shell, &buffers, 0), SCROLLBAR_HOT_THUMB_PX);
     assert!(release_left(&mut shell));
 
-    shell.record_pointer(PhysicalPosition::new(f64::from(left.max_x), grab_y));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(left.max_x), grab_y));
     buffers.draw(&mut shell);
     press_left(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(DIVIDER_PAST_EDGE_X, grab_y));
+    shell.apply_pointer_move(PhysicalPosition::new(DIVIDER_PAST_EDGE_X, grab_y));
     buffers.draw(&mut shell);
     buffers.draw(&mut shell);
     assert_eq!(shell.find_view_under_pointer(), Some(1));
@@ -8576,7 +8579,7 @@ fn the_point_where_two_dividers_of_three_views_meet_moves_both_cuts() {
         [lines[0].unwrap().min_x, lines[1].unwrap().min_y]
     };
     let move_pointer = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
         buffers.draw(shell);
         buffers.draw(shell);
     };
@@ -8585,12 +8588,12 @@ fn the_point_where_two_dividers_of_three_views_meet_moves_both_cuts() {
     for _ in 0..4 {
         buffers.draw(&mut shell);
         let [cut_x, cut_y] = read_cut(&shell);
-        assert_eq!(shell.shell_solver.hit_test(cut_x, cut_y), DIVIDER_CROSS);
+        assert_eq!(shell.shell_solver.find_hot_id(cut_x, cut_y), DIVIDER_CROSS);
         move_pointer(&mut shell, &mut buffers, [cut_x, cut_y]);
         assert_eq!(shell.pick_cursor_icon(false), CursorIcon::Move);
         press_left(&mut shell);
         let pointer = [cut_x + 60, cut_y + 40];
-        shell.record_pointer(PhysicalPosition::new(f64::from(pointer[0]), f64::from(pointer[1])));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(pointer[0]), f64::from(pointer[1])));
         assert_eq!(read_cut(&shell), pointer);
         assert!(release_left(&mut shell));
         shell.clicks = None;
@@ -8615,7 +8618,7 @@ fn the_cross_where_the_dividers_meet_moves_both_cuts() {
         [pane.max_x, pane.max_y]
     };
     let move_pointer = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
-        shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
         buffers.draw(shell);
         buffers.draw(shell);
     };
@@ -8623,7 +8626,7 @@ fn the_cross_where_the_dividers_meet_moves_both_cuts() {
     let mut shell = open_licenses_panes(3);
     buffers.draw(&mut shell);
     let [cut_x, cut_y] = read_cut(&shell);
-    let hit = |shell: &Shell, x, y| shell.shell_solver.hit_test(x, y);
+    let hit = |shell: &Shell, x, y| shell.shell_solver.find_hot_id(x, y);
     assert_eq!(hit(&shell, cut_x, cut_y), DIVIDER_CROSS);
     assert_eq!(hit(&shell, cut_x, cut_y + 40), DIVIDER_X);
     assert_eq!(hit(&shell, cut_x + 40, cut_y), DIVIDER_Y);
@@ -8634,10 +8637,10 @@ fn the_cross_where_the_dividers_meet_moves_both_cuts() {
 
     press_left(&mut shell);
     let pointer = [cut_x + 100, cut_y + 50];
-    shell.record_pointer(PhysicalPosition::new(f64::from(pointer[0]), f64::from(pointer[1])));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(pointer[0]), f64::from(pointer[1])));
     assert_eq!(read_cut(&shell), pointer);
     let body = shell.body_rect;
-    shell.record_pointer(PhysicalPosition::new(f64::from(body.max_x), f64::from(cut_y + 60)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(body.max_x), f64::from(cut_y + 60)));
     let [clamped_x, moved_y] = read_cut(&shell);
     assert!(clamped_x < body.max_x, "{clamped_x}");
     assert_eq!(moved_y, cut_y + 60);
@@ -8692,7 +8695,7 @@ fn a_held_resize_key_steps_once_per_120_ms_every_press_steps_and_a_reset_centers
     apply_keys(&mut shell, &[(KeyCode::ArrowRight, false, 500)]);
     shell.modifiers = ModifiersState::empty();
     buffers.draw(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(f64::from(read_cut(&shell)), 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(read_cut(&shell)), 400.0));
     for _ in 0..2 {
         press_left(&mut shell);
         release_left(&mut shell);
@@ -8733,7 +8736,7 @@ fn a_zoom_step_scales_its_pane_alone_and_keeps_the_top_of_the_page_in_place() {
     }
     assert!(shell.view(0).read_root_scroll().abs_diff(999) <= 1);
 
-    shell.record_pointer(PhysicalPosition::new(300.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(300.0, 400.0));
     buffers.draw(&mut shell);
     press_left(&mut shell);
     release_left(&mut shell);
@@ -8828,7 +8831,7 @@ fn ctrl_with_the_zoom_keys_steps_the_active_pane_and_ctrl_with_the_wheel_the_pan
         shell.apply_shell_action(id, 1280, 800);
         shell.view(1).zoom_pct()
     };
-    let [one_up, two_up] = [1, 2].map(|steps| Some(find_zoom_step(DEFAULT_ZOOM_PCT, steps)));
+    let [one_up, two_up] = [1, 2].map(|steps| Some(calculate_zoom_step(DEFAULT_ZOOM_PCT, steps)));
     assert_eq!(press(&mut shell, "=", KeyCode::Equal), one_up);
     assert_eq!(press(&mut shell, "+", KeyCode::NumpadAdd), two_up);
     assert_eq!(press(&mut shell, "-", KeyCode::Minus), one_up);
@@ -8847,7 +8850,7 @@ fn ctrl_with_the_zoom_keys_steps_the_active_pane_and_ctrl_with_the_wheel_the_pan
     let pane = shell.calculate_view_rects()[0];
     let x = pane.min_x + i32::from(pane.width()) / 2;
     let y = pane.min_y + i32::from(pane.height()) / 2;
-    shell.record_pointer(PhysicalPosition::new(x.into(), y.into()));
+    shell.apply_pointer_move(PhysicalPosition::new(x.into(), y.into()));
     buffers.draw(&mut shell);
     shell.record_modifiers(ModifiersState::CONTROL);
     let now = Instant::now();
@@ -8874,14 +8877,14 @@ fn with_the_wheel_zoom_off_ctrl_with_the_wheel_scrolls_and_the_keys_still_zoom()
     let mut shell = open_licenses_panes(0);
     shell.settings.values.zooms_with_wheel = false;
     let mut buffers = FrameBuffers::new();
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     buffers.draw(&mut shell);
     shell.record_modifiers(ModifiersState::CONTROL);
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now()));
     assert!(shell.view(0).read_root_scroll() > 0);
     assert_eq!(shell.view(0).zoom_pct(), None);
     assert!(shell.apply_shell_action(ZOOM_IN, 1280, 800));
-    let one_up = find_zoom_step(DEFAULT_ZOOM_PCT, 1);
+    let one_up = calculate_zoom_step(DEFAULT_ZOOM_PCT, 1);
     assert_eq!(shell.view(0).zoom_pct(), Some(one_up));
 }
 
@@ -8896,7 +8899,7 @@ fn a_captured_guest_takes_the_ctrl_wheel_and_its_pane_keeps_its_zoom() {
     buffers.draw(&mut shell);
     let wheels: Vec<i32> = (shell.view(0).read_guest_events().iter())
         .filter_map(|sent| sent.event.wheel())
-        .map(|wheel| wheel.dy_subpx)
+        .map(|wheel| wheel.delta_y_subpx)
         .collect();
     assert_eq!(wheels, [-16]);
     assert_eq!(shell.view(0).zoom_pct(), None);
@@ -8945,7 +8948,7 @@ fn the_badge_shows_only_on_a_zoomed_pane_and_its_click_resets_that_pane() {
 fn a_zoom_step_shows_a_hidden_bar_until_its_deadline_and_the_wheel_over_that_bar_steps_on() {
     let mut shell = open_licenses_panes(0);
     let mut buffers = FrameBuffers::new();
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     buffers.draw(&mut shell);
     assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
     assert!(shell.zoom_view(0, 110));
@@ -8960,7 +8963,7 @@ fn a_zoom_step_shows_a_hidden_bar_until_its_deadline_and_the_wheel_over_that_bar
     assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
 
     let below_reveal_zone = shell.body_rect.min_y + i32::from(REVEAL_ZONE_PX + BAR_HEIGHT) / 2;
-    shell.record_pointer(PhysicalPosition::new(640.0, below_reveal_zone.into()));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, below_reveal_zone.into()));
     buffers.draw(&mut shell);
     assert!(find_shell_rect(&shell, VIEW_BAR).is_none());
     shell.record_modifiers(ModifiersState::CONTROL);
@@ -8969,7 +8972,7 @@ fn a_zoom_step_shows_a_hidden_bar_until_its_deadline_and_the_wheel_over_that_bar
     buffers.draw(&mut shell);
     assert!(find_shell_rect(&shell, VIEW_BAR).is_some());
     assert!(shell.scroll(notch, now));
-    assert_eq!(shell.view(0).zoom_pct(), Some(find_zoom_step(110, 2)));
+    assert_eq!(shell.view(0).zoom_pct(), Some(calculate_zoom_step(110, 2)));
 }
 
 // Catches a default zoom that moves a pane zoomed with Ctrl or leaves the other panes behind, an interface zoom that reaches the
@@ -9005,15 +9008,15 @@ fn the_default_zoom_moves_every_pane_but_a_zoomed_one_and_the_interface_zoom_mov
     assert_eq!(read_scales(&shell), [1500, 1250, 1500]);
 }
 
-// Catches a wheel notch, an arrow step, an auto_scroll or the scroll of a selection at the edge of its pane that moves
+// Catches a wheel notch, an arrow step, an autoscroll or the scroll of a selection at the edge of its pane that moves
 // the page by the interface zoom, which at 200 % doubles every turn of the wheel on the page.
 #[test]
-fn the_wheel_the_arrows_and_the_auto_scroll_move_the_page_alike_at_every_interface_zoom() {
+fn the_wheel_the_arrows_and_the_autoscroll_move_the_page_alike_at_every_interface_zoom() {
     #[derive(Debug, PartialEq)]
     struct PageMoves {
         notch_px: f64,
         arrow_px: i32,
-        auto_scroll_speed: f64,
+        autoscroll_speed: f64,
         edge_scroll_speed: f64,
     }
     let read_moves = |ui_zoom_pct: u16| {
@@ -9028,12 +9031,12 @@ fn the_wheel_the_arrows_and_the_auto_scroll_move_the_page_alike_at_every_interfa
         let origin = [640, 400];
         let past_deadzone = 400 + shell.to_device(AUTOSCROLL_DEADZONE_PX) + 40;
         shell.input.pointer_y = past_deadzone as i16;
-        let auto_scroll_speed = shell.calculate_middle_scroll_speed(origin)[VERTICAL];
+        let autoscroll_speed = shell.calculate_middle_scroll_speed(origin)[VERTICAL];
         shell.input.pointer_y = (shell.calculate_view_rects()[0].max_y - 10) as i16;
         PageMoves {
             notch_px,
             arrow_px,
-            auto_scroll_speed,
+            autoscroll_speed,
             edge_scroll_speed: shell
                 .find_edge_scroll(0, 0)
                 .and_then(|velocity| velocity.axes[VERTICAL])
@@ -9042,7 +9045,7 @@ fn the_wheel_the_arrows_and_the_auto_scroll_move_the_page_alike_at_every_interfa
     };
     let at_100 = read_moves(100);
     assert!(at_100.notch_px > 0.0 && at_100.arrow_px > 0);
-    assert!(at_100.auto_scroll_speed > 0.0 && at_100.edge_scroll_speed > 0.0);
+    assert!(at_100.autoscroll_speed > 0.0 && at_100.edge_scroll_speed > 0.0);
     assert_eq!(read_moves(200), at_100);
 }
 
@@ -9296,7 +9299,7 @@ fn the_pointer_on_the_band_of_a_list_widens_its_thumb_and_takes_the_hover_from_t
     assert_eq!(shell.view(0).solved_hot_index(), Some(3));
     let thin = find_painted_thumb(&buffers, ClipRect::from_viewport(list.x, list.y, list.w, list.h));
     assert_eq!(thin.size[0] as u16, SCROLLBAR_THUMB_PX);
-    assert!(shell.record_pointer(PhysicalPosition::new(
+    assert!(shell.apply_pointer_move(PhysicalPosition::new(
         f64::from(list.x + list.w - 3),
         f64::from(list.y + 10)
     )));
@@ -9444,11 +9447,11 @@ fn a_page_down_held_near_the_end_of_a_gliding_list_passes_to_the_page() {
     assert_eq!(shell.view(0).read_root_scroll(), page_destination);
 }
 
-// Catches a middle press that scrolls the page over a list with room, and an auto_scroll that runs on once the list
+// Catches a middle press that scrolls the page over a list with room, and an autoscroll that runs on once the list
 // left the frame.
 #[test]
-fn the_middle_auto_scroll_moves_the_list_under_the_pointer_and_ends_once_the_list_goes() {
-    let files = GuestFiles::write("list_auto_scroll", 2);
+fn the_middle_autoscroll_moves_the_list_under_the_pointer_and_ends_once_the_list_goes() {
+    let files = GuestFiles::write("list_autoscroll", 2);
     let mut buffers = FrameBuffers::new();
     let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
     let mut shell = open_list_page(&files, &elements, &mut buffers);
@@ -9457,8 +9460,8 @@ fn the_middle_auto_scroll_moves_the_list_under_the_pointer_and_ends_once_the_lis
     let now = Instant::now();
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
     shell.input.pointer_y += 100;
-    shell.step_auto_scroll(now);
-    shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
+    shell.advance_autoscroll(now);
+    shell.advance_autoscroll(now + MAX_AUTOSCROLL_STEP);
     assert!(read_list_offset(&shell) > 0);
     assert_eq!(shell.view(0).read_root_scroll(), 0);
 
@@ -9474,7 +9477,7 @@ fn the_middle_auto_scroll_moves_the_list_under_the_pointer_and_ends_once_the_lis
     buffers.draw(&mut shell);
     let view = shell.view(0);
     assert!(view.calculate_max_scroll(view.find_root_bar(VERTICAL).unwrap()) > 0);
-    assert!(!matches!(shell.mode, Mode::Dragging(Drag::AutoScroll { .. })));
+    assert!(!matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. })));
 }
 
 // Catches a selection past the bottom edge of a list that scrolls the page and leaves the list where it was.
@@ -9490,8 +9493,8 @@ fn a_selection_past_the_bottom_edge_of_a_list_scrolls_the_list() {
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + list.h + 30);
     let mut at = Instant::now();
     for _ in 0..3 {
-        at += MAX_AUTO_SCROLL_STEP;
-        shell.step_auto_scroll(at);
+        at += MAX_AUTOSCROLL_STEP;
+        shell.advance_autoscroll(at);
         buffers.draw(&mut shell);
     }
     assert!(read_list_offset(&shell) > 0);
@@ -9590,7 +9593,7 @@ fn a_click_on_a_setting_in_the_middle_of_a_glide_keeps_the_page_where_the_glide_
     let toggle = find_settings_button(shell.view(0), &shell.settings.values, SettingsAction::ToggleWheelZoom);
     let toggle = toggle.unwrap();
     let mut at = Instant::now();
-    shell.record_pointer(PhysicalPosition::new(640.0, 300.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 300.0));
     buffers.draw_at(&mut shell, 1280, 600);
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -2.0), at));
     step_glide_frame(&mut shell, &mut buffers, &mut at, GLIDE_FRAME);
@@ -9601,7 +9604,7 @@ fn a_click_on_a_setting_in_the_middle_of_a_glide_keeps_the_page_where_the_glide_
     let action = find_settings_action(toggle, &shell.settings.values).unwrap();
     shell.settings.apply_action(action);
     shell.rebuild_from_settings();
-    shell.step_scroll_glides(at + GLIDE_FRAME);
+    shell.advance_scroll_glides(at + GLIDE_FRAME);
     assert!(shell.view(0).read_root_scroll() >= gliding);
     glide_to_rest(&mut shell, &mut buffers, &mut at);
     assert_eq!(shell.view(0).read_root_scroll(), destination);
@@ -9716,7 +9719,7 @@ fn a_wheel_on_x_moves_a_list_that_scrolls_on_x_and_shift_turns_a_vertical_wheel_
             let modifiers = i32::from(sent.event.modifiers);
             sent.event
                 .wheel()
-                .map(|wheel| [wheel.dx_subpx, wheel.dy_subpx, modifiers])
+                .map(|wheel| [wheel.delta_x_subpx, wheel.delta_y_subpx, modifiers])
         })
         .collect();
     assert_eq!(wheels, [[0, 16, i32::from(key::MOD_SHIFT)]]);
@@ -9841,7 +9844,7 @@ fn the_bottom_band_widens_its_own_thumb_and_the_corner_belongs_to_the_page() {
         read_thickness(thumb.expect("both thumbs are drawn"))
     });
     assert_eq!([bottom, right], [SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX]);
-    assert!(shell.record_pointer(PhysicalPosition::new(
+    assert!(shell.apply_pointer_move(PhysicalPosition::new(
         f64::from(list.x + list.w - 3),
         f64::from(list.y + 20)
     )));
@@ -9896,8 +9899,8 @@ fn a_selection_past_the_bottom_right_of_a_wide_list_moves_the_list_on_x_and_the_
     move_pointer(&mut shell, &mut buffers, list.x + list.w + 30, rect.max_y + 30);
     let mut at = Instant::now();
     for _ in 0..3 {
-        at += MAX_AUTO_SCROLL_STEP;
-        shell.step_auto_scroll(at);
+        at += MAX_AUTOSCROLL_STEP;
+        shell.advance_autoscroll(at);
         buffers.draw(&mut shell);
     }
     let [list_x, list_y] = read_list_offsets(&shell);
@@ -9909,7 +9912,7 @@ fn a_selection_past_the_bottom_right_of_a_wide_list_moves_the_list_on_x_and_the_
 // Catches a list that scrolls only on y with rows wider than its box that a wheel on x, a middle press moved sideways or a
 // selection past its right edge moves sideways.
 #[test]
-fn a_list_that_scrolls_only_on_y_stays_at_0_on_x_under_a_wheel_an_auto_scroll_and_a_selection_on_x() {
+fn a_list_that_scrolls_only_on_y_stays_at_0_on_x_under_a_wheel_an_autoscroll_and_a_selection_on_x() {
     let files = GuestFiles::write("list_y_only", 1);
     let mut buffers = FrameBuffers::new();
     let elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_Y);
@@ -9921,17 +9924,17 @@ fn a_list_that_scrolls_only_on_y_stays_at_0_on_x_under_a_wheel_an_auto_scroll_an
     let now = Instant::now();
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
     shell.input.pointer_x += 100;
-    shell.step_auto_scroll(now);
-    shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
+    shell.advance_autoscroll(now);
+    shell.advance_autoscroll(now + MAX_AUTOSCROLL_STEP);
     assert_eq!(read_list_offsets(&shell), [0, 0]);
-    shell.end_auto_scroll();
+    shell.end_autoscroll();
     move_pointer(&mut shell, &mut buffers, list.x + 4, list.y + 10);
     press_left(&mut shell);
     move_pointer(&mut shell, &mut buffers, list.x + list.w + 30, list.y + 150);
     let mut at = Instant::now();
     for _ in 0..3 {
-        at += MAX_AUTO_SCROLL_STEP;
-        shell.step_auto_scroll(at);
+        at += MAX_AUTOSCROLL_STEP;
+        shell.advance_autoscroll(at);
         buffers.draw(&mut shell);
     }
     assert_eq!(read_list_offsets(&shell)[HORIZONTAL], 0);
@@ -10026,7 +10029,7 @@ fn a_swipe_goes_to_the_first_target_with_room_the_way_it_points() {
     move_pointer(&mut shell, &mut buffers, list.x + 700, list.y + 150);
     assert!(!shell.scroll(pixels(0.0, -0.7), at(1000)));
     let over_list = PhysicalPosition::new(f64::from(list.x + 100), f64::from(list.y + 150));
-    shell.record_pointer(over_list);
+    shell.apply_pointer_move(over_list);
     assert!(!shell.scroll(pixels(0.0, -0.4), at(1200)));
     assert!(shell.scroll(pixels(0.0, -0.8), at(1210)));
     assert_eq!(read_list_offset(&shell), 101);
@@ -10075,7 +10078,7 @@ fn a_swipe_in_pixels_moves_a_list_on_both_axes_sideways_and_sideways_with_shift(
     assert_eq!(read_list_offsets(&shell), [52, 30]);
 }
 
-// Catches an auto_scroll that goes on in the page a reload brings, and a drag of a thumb that goes on in the page a
+// Catches an autoscroll that goes on in the page a reload brings, and a drag of a thumb that goes on in the page a
 // load brings.
 #[test]
 fn a_reload_or_a_load_ends_the_drag_in_the_page_it_replaces() {
@@ -10086,7 +10089,7 @@ fn a_reload_or_a_load_ends_the_drag_in_the_page_it_replaces() {
     let list = find_list_rect(&shell);
     move_pointer(&mut shell, &mut buffers, list.x + 100, list.y + 100);
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800));
-    assert!(matches!(shell.mode, Mode::Dragging(Drag::AutoScroll { .. })));
+    assert!(matches!(shell.mode, Mode::Dragging(Drag::Autoscroll { .. })));
     shell.reload_view(0, 1280, 800);
     assert!(matches!(shell.mode, Mode::Idle));
 
@@ -10119,7 +10122,7 @@ fn a_new_tab_drops_the_latch_of_the_wheel() {
 // scrolls on both axes with content that fits on x whose cursor shows a move on x.
 #[test]
 fn a_middle_press_moves_one_list_on_every_axis_with_room_and_its_cursor_points_that_way() {
-    let files = GuestFiles::write("list_auto_scroll_xy", 1);
+    let files = GuestFiles::write("list_autoscroll_xy", 1);
     let mut buffers = FrameBuffers::new();
     let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y);
     let mut shell = open_list_page(&files, &elements, &mut buffers);
@@ -10131,12 +10134,12 @@ fn a_middle_press_moves_one_list_on_every_axis_with_room_and_its_cursor_points_t
     shell.input.pointer_x += 100;
     shell.input.pointer_y += 100;
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::SeResize);
-    shell.step_auto_scroll(now);
-    shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
+    shell.advance_autoscroll(now);
+    shell.advance_autoscroll(now + MAX_AUTOSCROLL_STEP);
     let [list_x, list_y] = read_list_offsets(&shell);
     assert!(list_x > 0 && list_y > 0);
     assert_eq!(shell.view(0).read_root_scroll(), 0);
-    shell.end_auto_scroll();
+    shell.end_autoscroll();
 
     let elements = build_wide_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X);
     let mut shell = open_list_page(&files, &elements, &mut buffers);
@@ -10144,7 +10147,7 @@ fn a_middle_press_moves_one_list_on_every_axis_with_room_and_its_cursor_points_t
     assert!(shell.apply_mouse_button(MouseButton::Middle, true, now, 1280, 800));
     shell.input.pointer_y += 100;
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::EwResize);
-    shell.end_auto_scroll();
+    shell.end_autoscroll();
 
     let mut elements = build_list_page(LAYOUT_SCROLL_Y, LAYOUT_SCROLL_X | LAYOUT_SCROLL_Y);
     for row in &mut elements[3..3 + LIST_ROWS] {
@@ -10157,8 +10160,8 @@ fn a_middle_press_moves_one_list_on_every_axis_with_room_and_its_cursor_points_t
     shell.input.pointer_x += 100;
     shell.input.pointer_y += 100;
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::SResize);
-    shell.step_auto_scroll(now);
-    shell.step_auto_scroll(now + MAX_AUTO_SCROLL_STEP);
+    shell.advance_autoscroll(now);
+    shell.advance_autoscroll(now + MAX_AUTOSCROLL_STEP);
     let [list_x, list_y] = read_list_offsets(&shell);
     assert!(list_x == 0 && list_y > 0);
 }
@@ -10759,7 +10762,7 @@ fn end_in_a_long_catalog_draws_its_last_rows_in_the_frame_of_the_key() {
     assert!(shell.apply_scroll_key(&Key::Named(End), Instant::now()));
     buffers.draw(&mut shell);
     let view = shell.view(0);
-    assert_eq!(view.solver().count_solved_nodes(), view.count_elements());
+    assert_eq!(view.solver().count_solved_nodes(), view.element_count());
     let last = find_view_element(view, id("app19999"));
     let rect = view.solver().node_rect(last);
     let view_rect = shell.calculate_view_rects()[0];
@@ -10951,7 +10954,7 @@ fn a_draft_settled_in_a_frame_leaves_the_pages_of_the_host_solved_in_that_frame(
     buffers.draw(&mut shell);
     assert!(shell.settings.search_draft.is_none());
     let view = shell.active_view();
-    assert_eq!(view.solver().count_solved_nodes(), view.count_elements());
+    assert_eq!(view.solver().count_solved_nodes(), view.element_count());
 }
 
 // Catches a change of a setting that builds an open catalog again, which does not read a setting and loses its solve
@@ -10981,7 +10984,7 @@ impl FrameBuffers {
         let ring_primitives = RING_SLOT_BYTES / size_of::<GpuPrimitive>();
         Self {
             primitives: vec![GpuPrimitive::default(); ring_primitives],
-            glyph_pages: vec![0u8; GLYPH_PAGES_BYTES],
+            glyph_pages: vec![0u8; GLYPH_PAGE_PAIR_BYTES],
             images: build_image_table(),
             staging: vec![0u8; STAGING_BYTES],
             frame: 0,
@@ -11102,14 +11105,14 @@ fn open_licenses_panes(added_views: usize) -> Shell {
 fn open_licenses_under_pointer(buffers: &mut FrameBuffers) -> Shell {
     let mut shell = open_licenses_panes(0);
     buffers.draw(&mut shell);
-    shell.record_pointer(PhysicalPosition::new(640.0, 400.0));
+    shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     buffers.draw(&mut shell);
     shell
 }
 
 fn step_glide_frame(shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant, frame: Duration) {
     *at += frame;
-    shell.step_scroll_glides(*at);
+    shell.advance_scroll_glides(*at);
     buffers.draw(shell);
 }
 
@@ -11123,7 +11126,7 @@ fn glide_to_rest(shell: &mut Shell, buffers: &mut FrameBuffers, at: &mut Instant
 }
 
 fn drop_files(shell: &mut Shell, pointer_x: f64, pointer_y: f64, paths: &[PathBuf]) {
-    shell.record_pointer(PhysicalPosition::new(pointer_x, pointer_y));
+    shell.apply_pointer_move(PhysicalPosition::new(pointer_x, pointer_y));
     for path in paths {
         shell.open_dropped_file(path, 1280, 800);
     }
@@ -11268,7 +11271,7 @@ fn open_captured_keys(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
 }
 
 fn click_at(shell: &mut Shell, buffers: &mut FrameBuffers, x: i32, y: i32) {
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(shell);
     press_left(shell);
     buffers.draw(shell);
@@ -11277,7 +11280,7 @@ fn click_at(shell: &mut Shell, buffers: &mut FrameBuffers, x: i32, y: i32) {
 
 fn wait_for_arrivals(shell: &mut Shell) -> bool {
     while shell.workers.has_jobs_in_flight() {
-        if shell.exchange_worker_jobs() {
+        if shell.receive_worker_replies() {
             return true;
         }
         thread::yield_now();
@@ -11311,7 +11314,7 @@ fn find_point_a_scroll_moves_onto_another_element(view: &View) -> [i32; 2] {
         .flat_map(|rect| (rect.y..rect.y + rect.h).map(move |y| [rect.x + rect.w / 2, y]))
         .filter(|&[_, y]| y >= below_bar_y)
         .find_map(|[x, y]| {
-            let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.hit_test(x, y));
+            let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.find_hot_id(x, y));
             (here != 0 && below != 0 && here != below).then_some([x, y])
         })
         .expect("the showcase shows two targets with an id one scroll apart below its bar")
@@ -11325,8 +11328,8 @@ fn press_view_element(shell: &mut Shell, id: u64) {
     let view = shell.view(0);
     let rect = view.solver().node_rect(find_view_element(view, id));
     let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
-    assert_eq!(view.hit_test(x, y), id);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    assert_eq!(view.find_hot_id(x, y), id);
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     press_left(shell);
     release_left(shell);
 }
@@ -11352,8 +11355,8 @@ fn click_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
 fn click_view_element_at(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64, [window_w, window_h]: [u32; 2]) {
     let [x, y] = bring_view_element_into_view(shell, buffers, id, [window_w, window_h]);
     let view = shell.view(0);
-    assert_eq!(view.hit_test(x, y), id);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    assert_eq!(view.find_hot_id(x, y), id);
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw_at(shell, window_w, window_h);
     shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), window_w, window_h);
     buffers.draw_at(shell, window_w, window_h);
@@ -11373,7 +11376,7 @@ fn bring_view_element_into_view(
     };
     let [x, y] = find_center(shell);
     let view = shell.view(0);
-    if view.hit_test(x, y) == id {
+    if view.find_hot_id(x, y) == id {
         return [x, y];
     }
     let page = view.solver().node_rect(0);
@@ -11399,7 +11402,14 @@ fn read_pointer_moves(shell: &Shell) -> Vec<[i32; 4]> {
     (shell.view(0).read_guest_events().iter())
         .filter_map(|sent: &SentEvent| sent.event.pointer())
         .filter(|pointer| pointer.action == POINTER_ACTION_MOVE)
-        .map(|pointer| [pointer.x_subpx, pointer.y_subpx, pointer.delta_x, pointer.delta_y])
+        .map(|pointer| {
+            [
+                pointer.x_subpx,
+                pointer.y_subpx,
+                pointer.delta_x_subpx,
+                pointer.delta_y_subpx,
+            ]
+        })
         .collect()
 }
 
@@ -11708,7 +11718,7 @@ fn measure_shell_frame(name: &str, scale_permille: u16, [window_w, window_h]: [u
         for _ in 0..MEASURED_SHELL_FRAMES {
             frames += 1;
             let pointer_x = f64::from(window_w) * f64::from(1 + frames % 2) / 4.0;
-            shell.record_pointer(PhysicalPosition::new(pointer_x, pointer_y));
+            shell.apply_pointer_move(PhysicalPosition::new(pointer_x, pointer_y));
             buffers.draw_at(&mut shell, window_w, window_h);
         }
         MEASURED_SHELL_FRAMES
@@ -11767,7 +11777,7 @@ fn find_list_rect(shell: &Shell) -> NodeRect {
 }
 
 fn move_pointer(shell: &mut Shell, buffers: &mut FrameBuffers, x: i32, y: i32) {
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(shell);
 }
 
@@ -11980,7 +11990,7 @@ fn a_key_after_a_stop_or_a_failed_reload_leaves_the_held_guest_alone() {
     shell.render_view(0, view_rect, false);
     assert!(!shell.view(0).is_running());
     assert!(!shell.ready_view_for_key(0, &Key::Character("x".into())));
-    assert_eq!(shell.view(0).count_elements(), 2);
+    assert_eq!(shell.view(0).element_count(), 2);
 
     let mut shell = open_holding_shell(&files);
     fs::write(&files.paths[0], b"not a nak").unwrap();
@@ -12004,7 +12014,7 @@ fn a_key_that_waits_for_the_answer_of_a_hold_acts_on_the_solved_new_frame() {
     assert!(shell.ready_view_for_key(0, &Key::Named(NamedKey::ArrowRight)));
     let view = shell.view(0);
     assert_eq!(view.format_title(), "Answered");
-    assert_eq!(view.solver().count_solved_nodes(), view.count_elements());
+    assert_eq!(view.solver().count_solved_nodes(), view.element_count());
 }
 
 // Catches adopting a held frame setting `has_adopted_job` when the on-screen frame stayed unchanged
@@ -12027,10 +12037,10 @@ fn a_hide_and_a_show_before_a_hidden_frame_keep_the_hold_that_runs() {
     let mut shell = open_holding_shell(&files);
     let until_us = shell.view(0).find_hold_until_us().unwrap();
     shell.is_window_hidden = true;
-    shell.sync_visibility();
+    shell.update_visibility();
     assert_eq!(shell.view(0).find_hold_until_us(), None);
     shell.is_window_hidden = false;
-    shell.sync_visibility();
+    shell.update_visibility();
     shell.view_mut(0).input.pending_click = Some(HELD_FIELD);
     FrameBuffers::new().draw(&mut shell);
     wait_for_arrivals(&mut shell);
@@ -12046,9 +12056,9 @@ fn a_frame_that_scrolls_an_element_into_sight_reaches_the_screen_with_its_reques
     let sqes = |path, heap| {
         vec![
             Sqe {
-                path_ptr: path,
+                path_offset: path,
                 path_len: 2,
-                recv_ptr: heap,
+                recv_offset: heap,
                 ..build_request(OP_QUERY, 1)
             },
             Sqe {
@@ -12169,7 +12179,7 @@ impl AnsweredLoads {
                 return applied;
             }
             if views.iter().any(View::is_staged_commit_due) {
-                applied |= shell.exchange_worker_jobs();
+                applied |= shell.receive_worker_replies();
             } else {
                 let job = (shell.workers)
                     .receive_job(false)
@@ -12278,12 +12288,12 @@ fn open_asked_external(shell: &mut Shell) {
 }
 
 fn record_pointer_at(shell: &mut Shell, [x, y]: [i32; 2]) -> bool {
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)))
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)))
 }
 
 fn move_to_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
     let [x, y] = bring_view_element_into_view(shell, buffers, id, [1280, 800]);
-    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(shell);
 }
 
@@ -12430,7 +12440,7 @@ fn open_first_run(program: &Path, home: &Path) -> Shell {
     let mut settings = SettingsState::read(Settings::default(), Some(find()));
     settings.move_target = find_move_target(&find(), Some(program), Some(home));
     let install_dir = PathBuf::from("programs").join("nak");
-    settings.first_run = Some(FirstRun::new(install_dir, find_home_data_dir(home), false));
+    settings.first_run = Some(FirstRun::new(install_dir, build_home_data_dir(home), false));
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     let (results, _) = mpsc::channel();
     shell.net = NetClient::idle(results, shell.clone_wake());

@@ -422,8 +422,8 @@ impl NetClient {
         });
     }
 
-    pub fn keep_image(&self, remote: &RemoteAddress, slug: &str, genesis: [u8; 32], image: &[u8]) {
-        (self.lock_images()).keep(remote.host(), remote.port(), remote.route(), slug, genesis, image);
+    pub fn insert_image(&self, remote: &RemoteAddress, slug: &str, genesis: [u8; 32], image: &[u8]) {
+        (self.lock_images()).insert(remote.host(), remote.port(), remote.route(), slug, genesis, image);
     }
 
     pub fn fetch_symbols(&self, remote: &RemoteAddress, pin: Option<PinExpectation>, slug: &str, ticket: u64) {

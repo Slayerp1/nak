@@ -29,11 +29,11 @@ pub const OP_STREAM_OPEN: u16 = 3;
 pub const OP_STREAM_READ: u16 = 4;
 /// Cancels the in-flight request matching `Sqe::user_data`, or closes the stream in `Sqe::handle`.
 pub const OP_CANCEL: u16 = 5;
-/// Navigates the View to the in-app route (path, query, or fragment) at `Sqe::path_ptr`.
+/// Navigates the View to the in-app route (path, query, or fragment) at `Sqe::path_offset`.
 pub const OP_NAVIGATE_ROUTE: u16 = 6;
 /// Scrolls the element with id `Sqe::user_data` into view.
 pub const OP_SCROLL_INTO_VIEW: u16 = 7;
-/// Writes the UTF-8 line at `Sqe::path_ptr` to the `Console` tab of DevTools as information.
+/// Writes the UTF-8 line at `Sqe::path_offset` to the `Console` tab of DevTools as information.
 pub const OP_LOG_INFO: u16 = 8;
 /// Like `OP_LOG_INFO`, as a warning.
 pub const OP_LOG_WARNING: u16 = 9;
@@ -62,7 +62,7 @@ pub const SQE_SCROLL_START: u16 = 1 << 4;
 pub const CQE_MORE: u16 = 1 << 0;
 /// Indicates that the request was sent in `0-RTT` early data.
 pub const CQE_0RTT_USED: u16 = 1 << 1;
-/// The `bytes_written` bytes at `recv_ptr` are valid UTF-8.
+/// The `bytes_written` bytes at `recv_offset` are valid UTF-8.
 pub const CQE_UTF8: u16 = 1 << 2;
 /// The request ran over the TCP fallback.
 pub const CQE_DEGRADED: u16 = 1 << 3;
@@ -77,19 +77,19 @@ pub const CQE_OUTCOME_TRANSPORT_ERROR: u8 = 2;
 /// The guest cancelled the request (`Cqe::code` is `0`). For `OP_ACTION`, the server may already have executed it.
 pub const CQE_OUTCOME_CANCELLED: u8 = 3;
 
-/// One guest submission entry in the array at `FrameContext::sqe_offset`. Readable slices (`path`, `meta`, `send`) must lie
-/// in `.rodata`, `.data + .bss`, the heap, or the readable tail of the Frame Arena, and `recv_ptr` must lie in the heap.
-/// Any slice with length `0` requires a pointer of `0`, and a non-zero `content_type` requires `send_len > 0`. Pass 0
-/// rejects unknown ops or flags, non-zero unused or reserved fields, and out-of-bounds slices.
+/// One guest submission entry in the array at `FrameContext::sqe_offset`. Readable slices (`path`, `meta`, `send`) must
+/// lie in `.rodata`, `.data + .bss`, the heap, or the readable tail of the Frame Arena, and `recv_offset` must lie in
+/// the heap. Any slice with length `0` requires a pointer of `0`, and a non-zero `content_type` requires `send_len >
+/// 0`. Pass 0 rejects unknown ops or flags, non-zero unused or reserved fields, and out-of-bounds slices.
 ///
 /// `OP_QUERY`, `OP_ACTION`, and `OP_STREAM_OPEN` take a non-zero `user_data` and a non-empty `path`. `OP_QUERY` and
-/// `OP_STREAM_OPEN` also require a non-empty `recv` buffer, while `OP_ACTION` allows `recv_ptr == 0` with `recv_len == 0`.
-/// `OP_STREAM_READ` takes a non-zero `user_data`, an open stream `handle`, a non-empty `recv` buffer, and a `timeout_ms` of
-/// `0`. Each of those four ops completes once with a `Cqe` carrying its `user_data`. `OP_CANCEL` takes either `user_data`
-/// or `handle` (not both). `OP_NAVIGATE_ROUTE` takes a non-empty `path` and optional `SQE_REPLACE_ROUTE`.
-/// `OP_SCROLL_INTO_VIEW` takes an element id (other than `0` and `DISABLED_ID`) in `user_data` and optional
-/// `SQE_SCROLL_START`. The three log ops take a `path` of 1 to `MAX_LOG_BYTES` bytes and leave every other field at 0.
-/// `OP_CANCEL`, `OP_NAVIGATE_ROUTE`, `OP_SCROLL_INTO_VIEW` and the log ops do not emit their own `Cqe`.
+/// `OP_STREAM_OPEN` also require a non-empty `recv` buffer, while `OP_ACTION` allows `recv_offset == 0` with `recv_len
+/// == 0`. `OP_STREAM_READ` takes a non-zero `user_data`, an open stream `handle`, a non-empty `recv` buffer, and a
+/// `timeout_ms` of `0`. Each of those four ops completes once with a `Cqe` carrying its `user_data`. `OP_CANCEL` takes
+/// either `user_data` or `handle` (not both). `OP_NAVIGATE_ROUTE` takes a non-empty `path` and optional
+/// `SQE_REPLACE_ROUTE`. `OP_SCROLL_INTO_VIEW` takes an element id (other than `0` and `DISABLED_ID`) in `user_data` and
+/// optional `SQE_SCROLL_START`. The three log ops take a `path` of 1 to `MAX_LOG_BYTES` bytes and leave every other
+/// field at 0. `OP_CANCEL`, `OP_NAVIGATE_ROUTE`, `OP_SCROLL_INTO_VIEW` and the log ops do not emit their own `Cqe`.
 ///
 /// After a `GuestPanic` the Host reads the log ops of the list at `FrameContext::sqe_offset` from the same sections as
 /// a frame that returned, and skips every other entry, so a panic handler can leave its message in the `Console`.
@@ -110,21 +110,21 @@ pub struct Sqe {
     /// Timeout in milliseconds (`0` uses the Host default, clamped to `MAX_TIMEOUT_MS`), or `0` for ops without a timeout.
     pub timeout_ms   : u32,
     /// Guest address of the UTF-8 request path, route or log line, or `0`.
-    pub path_ptr     : u32,
-    /// Byte length of the path at `path_ptr`, at most `MAX_ROUTE_BYTES`, and at most `MAX_LOG_BYTES` for a log line.
+    pub path_offset  : u32,
+    /// Byte length of the path at `path_offset`, at most `MAX_ROUTE_BYTES`, and at most `MAX_LOG_BYTES` for a log line.
     pub path_len     : u32,
     /// Guest address of the encoded metadata pairs, or `0`.
-    pub meta_ptr     : u32,
-    /// Byte length of the metadata at `meta_ptr`, at most `MAX_SQE_META_BYTES`.
+    pub meta_offset  : u32,
+    /// Byte length of the metadata at `meta_offset`, at most `MAX_SQE_META_BYTES`.
     pub meta_len     : u32,
     /// Guest address of the request body, or `0`.
-    pub send_ptr     : u32,
+    pub send_offset  : u32,
     /// Byte length of the request body. Across one frame, `path_len + meta_len + send_len` sums to at most
     /// `MAX_SQE_SEND_BYTES_PER_FRAME`.
     pub send_len     : u32,
     /// Guest heap address where the Host writes the response payload, or `0` when `recv_len` is `0`.
-    pub recv_ptr     : u32,
-    /// Capacity in bytes at `recv_ptr`, at most `MAX_SQE_RECV_BYTES`.
+    pub recv_offset  : u32,
+    /// Capacity in bytes at `recv_offset`, at most `MAX_SQE_RECV_BYTES`.
     pub recv_len     : u32,
     /// Request body `wire::CONTENT_*` tag up to `255` or a tag of the app from `256` when `send_len > 0`, or `0`.
     pub content_type : u16,
@@ -154,7 +154,8 @@ pub struct Cqe {
     /// Stream handle for subsequent `OP_STREAM_READ` or stream `OP_CANCEL` ops, non-zero whenever `CQE_MORE` is set and
     /// `0` otherwise.
     pub handle        : u32,
-    /// Number of payload bytes written to `recv_ptr`, or `0` on transport failure, cancellation, or dropped error body.
+    /// Number of payload bytes written to `recv_offset`, or `0` on transport failure, cancellation, or dropped error
+    /// body.
     pub bytes_written : u32,
     /// Application status on `CQE_OUTCOME_OK` and `CQE_OUTCOME_APP_ERROR`, `wire::TRANSPORT_ERR_*` on transport failure,
     /// or `0` when cancelled.
@@ -172,13 +173,13 @@ const _: () = {
     assert!(offset_of!(Sqe, flags) == 10);
     assert!(offset_of!(Sqe, handle) == 12);
     assert!(offset_of!(Sqe, timeout_ms) == 16);
-    assert!(offset_of!(Sqe, path_ptr) == 20);
+    assert!(offset_of!(Sqe, path_offset) == 20);
     assert!(offset_of!(Sqe, path_len) == 24);
-    assert!(offset_of!(Sqe, meta_ptr) == 28);
+    assert!(offset_of!(Sqe, meta_offset) == 28);
     assert!(offset_of!(Sqe, meta_len) == 32);
-    assert!(offset_of!(Sqe, send_ptr) == 36);
+    assert!(offset_of!(Sqe, send_offset) == 36);
     assert!(offset_of!(Sqe, send_len) == 40);
-    assert!(offset_of!(Sqe, recv_ptr) == 44);
+    assert!(offset_of!(Sqe, recv_offset) == 44);
     assert!(offset_of!(Sqe, recv_len) == 48);
     assert!(offset_of!(Sqe, content_type) == 52);
     assert!(offset_of!(Sqe, reserved0) == 54);

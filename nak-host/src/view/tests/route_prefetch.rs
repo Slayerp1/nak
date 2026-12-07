@@ -170,9 +170,9 @@ fn a_load_that_keeps_the_instance_claims_in_its_first_frame_told_of_the_route() 
 fn an_app_without_the_record_gets_one_console_line_when_its_first_frame_asks_for_its_route() {
     let image = build_requesting_frame_image(ROUTE, |path, heap| {
         vec![Sqe {
-            path_ptr: path,
+            path_offset: path,
             path_len: ROUTE.len() as u32,
-            recv_ptr: heap,
+            recv_offset: heap,
             ..build_request(OP_QUERY, 1)
         }]
     });
@@ -282,7 +282,7 @@ fn a_waiting_call_of_app2_gives_its_deadline_to_the_view_and_expires_into_a_stag
     };
     let entry = SqeEntry {
         sqe: Sqe {
-            recv_ptr: 1 << 20,
+            recv_offset: 1 << 20,
             ..build_request(OP_QUERY, 7)
         },
         path: b"/a",
@@ -338,9 +338,9 @@ fn build_app_body(image: Vec<u8>, has_route_payload: bool) -> FetchedBody {
 fn build_route_image(path: &[u8], output_flags: u32) -> Vec<u8> {
     let image = build_flagged_requesting_frame_image(path, output_flags, |at, heap| {
         vec![Sqe {
-            path_ptr: at,
+            path_offset: at,
             path_len: path.len() as u32,
-            recv_ptr: heap,
+            recv_offset: heap,
             ..build_request(OP_QUERY, 1)
         }]
     });

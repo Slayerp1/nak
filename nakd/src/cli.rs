@@ -108,7 +108,7 @@ fn run_on<O>(
     console: &mut Console<'_>,
 ) -> ExitCode {
     let mut args = args.into_iter();
-    let name = read_binary_name(args.next());
+    let name = parse_binary_name(args.next());
     let options = match (command.parse)(args.collect()) {
         Ok(Action::Serve(options)) => options,
         Ok(Action::PrintHelp) => {
@@ -170,7 +170,7 @@ fn run_routes(options: &BackendOptions, router: Router, out: &mut dyn Write) -> 
     server.wait()
 }
 
-fn read_binary_name(argv0: Option<OsString>) -> String {
+fn parse_binary_name(argv0: Option<OsString>) -> String {
     argv0
         .as_deref()
         .map(Path::new)

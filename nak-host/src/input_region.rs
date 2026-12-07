@@ -24,11 +24,11 @@ const WATCH_ENTRY_BYTES: u32 = size_of::<WatchEntry>() as u32;
 const MIN_EVENT_ROOM: u32 = 1024;
 const MAX_WRITEBACK_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
 
-/// A queued `Cqe` paired with any response body to copy to `recv_ptr` when delivered to the guest.
+/// A queued `Cqe` paired with any response body to copy to `recv_offset` when delivered to the guest.
 #[rustfmt::skip]
 pub struct Completion {
     pub cqe           : Cqe,
-    pub recv_ptr      : u32,
+    pub recv_offset   : u32,
     /// Monotonic `RequestLog` row id for this call, or `0` when unlogged.
     pub request_id    : u64,
     pub body          : Vec<u8>,
@@ -126,8 +126,8 @@ impl InputQueue {
         {
             joined.x_subpx = pointer.x_subpx;
             joined.y_subpx = pointer.y_subpx;
-            joined.delta_x = joined.delta_x.saturating_add(pointer.delta_x);
-            joined.delta_y = joined.delta_y.saturating_add(pointer.delta_y);
+            joined.delta_x_subpx = joined.delta_x_subpx.saturating_add(pointer.delta_x_subpx);
+            joined.delta_y_subpx = joined.delta_y_subpx.saturating_add(pointer.delta_y_subpx);
             last.event.payload = bytemuck::cast(joined);
             last.wakes |= wakes;
             return;
@@ -396,7 +396,7 @@ mod tests {
     use super::*;
     use crate::view::tests::read_pod_array;
     use nak_abi::event::{POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY};
-    use nak_abi::frame::{MAX_HOST_INPUT_DIVISOR, max_watch_entries};
+    use nak_abi::frame::{MAX_HOST_INPUT_DIVISOR, calculate_max_watch_entries};
     use nak_abi::key;
     use nak_abi::nak_file::MIN_FRAME_ARENA_BYTES;
 
@@ -409,7 +409,7 @@ mod tests {
         let mut queue = InputQueue::default();
         let moving = |delta_x, buttons| PointerEvent {
             x_subpx: delta_x,
-            delta_x,
+            delta_x_subpx: delta_x,
             buttons,
             ..PointerEvent::default()
         };
@@ -425,7 +425,7 @@ mod tests {
         queue.push_pointer(moving(2, POINTER_BUTTON_PRIMARY), 0, false);
         let pointers: Vec<_> = (queue.events.iter())
             .map(|queued| queued.event.pointer().unwrap())
-            .map(|pointer| [pointer.x_subpx, pointer.delta_x, i32::from(pointer.action)])
+            .map(|pointer| [pointer.x_subpx, pointer.delta_x_subpx, i32::from(pointer.action)])
             .collect();
         assert_eq!(pointers, [[5, i32::MAX, 0], [1, 1, 0], [0, 0, 1], [2, 2, 0]]);
         assert!(queue.has_waking_events());
@@ -480,7 +480,7 @@ mod tests {
                 user_data,
                 ..Cqe::default()
             },
-            recv_ptr: 0,
+            recv_offset: 0,
             request_id: 0,
             from_stream: false,
             stream_handle: 0,
@@ -534,7 +534,7 @@ mod tests {
                     user_data,
                     ..Cqe::default()
                 },
-                recv_ptr: 0,
+                recv_offset: 0,
                 request_id: 0,
                 from_stream: false,
                 stream_handle: 0,
@@ -718,7 +718,7 @@ mod tests {
     #[test]
     fn the_largest_splice_on_the_smallest_arena_leaves_room_for_an_event_and_its_text() {
         let budget = MIN_FRAME_ARENA_BYTES / MAX_HOST_INPUT_DIVISOR;
-        let watch_count = max_watch_entries(MIN_FRAME_ARENA_BYTES) as usize;
+        let watch_count = calculate_max_watch_entries(MIN_FRAME_ARENA_BYTES) as usize;
         let watches = vec![WatchEntry::default(); watch_count];
         let route = ["/", &"r".repeat(MAX_ROUTE_BYTES - 1)].concat();
         let max_inserted = calculate_max_inserted(budget, watch_count, route.len());

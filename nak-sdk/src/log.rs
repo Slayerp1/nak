@@ -82,7 +82,7 @@ pub fn write_panic() {
     }
     let panic_line = Sqe {
         op: OP_LOG_ERROR,
-        path_ptr: PANIC_LINE.as_ptr().addr() as u32,
+        path_offset: PANIC_LINE.as_ptr().addr() as u32,
         path_len: PANIC_LINE.len() as u32,
         ..Sqe::default()
     };
@@ -176,7 +176,7 @@ fn write_line(op: u16, write: impl FnOnce(&mut LineWriter)) {
         }
         net::submit(Sqe {
             op,
-            path_ptr: line.start.addr() as u32,
+            path_offset: line.start.addr() as u32,
             path_len: line.len as u32,
             ..Sqe::default()
         });
@@ -207,7 +207,7 @@ fn take_dropped_note() -> Option<Sqe> {
         note.push(" did not fit in this frame");
         Some(Sqe {
             op: OP_LOG_WARNING,
-            path_ptr: note.start.addr() as u32,
+            path_offset: note.start.addr() as u32,
             path_len: note.len as u32,
             ..Sqe::default()
         })
@@ -270,9 +270,9 @@ pub(crate) fn read_line(sqe: &Sqe) -> &'static str {
         (PANIC_LINE.as_ptr(), PANIC_LINE.len()),
     ];
     let (start, len) = (statics.into_iter())
-        .find(|&(start, len)| sqe.path_ptr.wrapping_sub(start.addr() as u32) < len as u32)
+        .find(|&(start, len)| sqe.path_offset.wrapping_sub(start.addr() as u32) < len as u32)
         .expect("the line lies in a static of the log");
-    let at = sqe.path_ptr.wrapping_sub(start.addr() as u32) as usize;
+    let at = sqe.path_offset.wrapping_sub(start.addr() as u32) as usize;
     assert!(at + sqe.path_len as usize <= len);
     // @SAFETY The test holds the lock of the statics, and the line lies inside the static found above
     let bytes = unsafe { core::slice::from_raw_parts(start.add(at), sqe.path_len as usize) };

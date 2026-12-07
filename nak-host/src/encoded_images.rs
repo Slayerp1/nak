@@ -764,7 +764,7 @@ struct JpegMetadata {
 
 impl JpegMetadata {
     // Sorts the segment as `parse_app1` and `parse_app2` of the crate do
-    fn count(&mut self, marker: u8, payload: &[u8]) -> Result<(), String> {
+    fn record_segment(&mut self, marker: u8, payload: &[u8]) -> Result<(), String> {
         match marker {
             JPEG_APP2 if payload.len() > ICC_HEAD.len() + ICC_CHUNK_FIELDS_BYTES && payload.starts_with(ICC_HEAD) => {
                 self.icc_chunks += 1;
@@ -1058,7 +1058,7 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
             )));
         }
         (markers.metadata)
-            .count(marker, payload)
+            .record_segment(marker, payload)
             .map_err(BrokenImage::BadHeader)?;
         match marker {
             JPEG_DHT => {
@@ -1498,7 +1498,7 @@ fn validate_jpeg_metadata(bytes: &[u8], markers: &JpegMarkers) -> Result<(), Bro
             let Some(payload) = bytes.get(len_at + 2..end) else {
                 continue;
             };
-            metadata.count(marker, payload).map_err(BrokenImage::BadBody)?;
+            metadata.record_segment(marker, payload).map_err(BrokenImage::BadBody)?;
         }
     }
     Ok(())

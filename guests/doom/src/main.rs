@@ -482,7 +482,7 @@ fn read_input(game: &mut Game, frame: &Frame, is_naming_save: bool, has_capture:
     for event in frame.events() {
         if let Some(pointer) = event.pointer() {
             game.mouse_buttons = pointer.buttons;
-            motion_x = motion_x.saturating_add(pointer.delta_x);
+            motion_x = motion_x.saturating_add(pointer.delta_x_subpx);
         } else if let Some(wheel) = event.wheel()
             && has_capture
         {
@@ -491,7 +491,7 @@ fn read_input(game: &mut Game, frame: &Frame, is_naming_save: bool, has_capture:
             } else {
                 SUBPX_PER_UNIT
             };
-            game.wheel.add(wheel.dy_subpx, notch_subpx);
+            game.wheel.add(wheel.delta_y_subpx, notch_subpx);
         } else if let Some(text) = event.text_committed()
             && has_capture
             && is_naming_save

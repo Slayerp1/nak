@@ -168,7 +168,7 @@ fn a_damaged_file_is_set_aside_under_the_seconds_of_the_press_and_the_next_load_
     store.read_unix_secs = || LATER_SECS;
     let remote = parse_remote(PUBLIC_ADDRESS);
     assert!(store.validate_load(&remote).is_err());
-    store.set_damaged_file_aside().unwrap();
+    store.move_damaged_file_aside().unwrap();
     let second_name = format!("{DAMAGED_PREFIX}{LATER_SECS}-2{DAMAGED_SUFFIX}");
     assert_eq!(fs::read(dir.path.join(&second_name)).unwrap(), damaged);
     assert!(!path.exists());
@@ -186,7 +186,7 @@ fn a_damaged_file_is_set_aside_under_the_seconds_of_the_press_and_the_next_load_
     let repaired = encode_file(&[(KIND_HOST_PIN, build_host_pin("example.org", 443, KEY_B))]);
     fs::write(&path, &repaired).unwrap();
     let before = read_file_names(&dir);
-    stale.set_damaged_file_aside().unwrap();
+    stale.move_damaged_file_aside().unwrap();
     assert_eq!(read_file_names(&dir), before);
     assert_eq!(read_file(&dir), repaired);
     assert!(stale.validate_load(&remote).unwrap().is_some());
@@ -206,7 +206,7 @@ fn a_file_of_a_newer_reader_version_closes_nak_addresses_and_keeps_its_bytes() {
     assert!(refused.unwrap_err().to_string().contains("newer nak"));
     let recorded = store.record_load(&remote, &build_test_image(KEY_A, 1));
     assert_eq!(recorded, Err(LoadError::PinStore(PinStoreError::Newer)));
-    assert_eq!(store.set_damaged_file_aside(), Ok(()));
+    assert_eq!(store.move_damaged_file_aside(), Ok(()));
     assert_eq!(read_file(&dir), newer);
 
     let dir = TempDir::create("pins-newer-under-the-writer");
@@ -665,14 +665,14 @@ fn a_press_on_a_stale_page_leaves_the_store_and_setting_aside_drops_only_a_damag
     record(&mut store, &remote, KEY_A, 1);
     store.wait_for_writes();
     let names = read_file_names(&dir);
-    assert_eq!(store.set_damaged_file_aside(), Ok(()));
+    assert_eq!(store.move_damaged_file_aside(), Ok(()));
     assert_eq!(read_file_names(&dir), names);
     assert_eq!(store.pending.len(), 2);
 
     fs::write(dir.path.join(PINS_FILE_NAME), &damaged).unwrap();
     trust_server_key(&mut store, &remote, KEY_B);
     assert!(store.validate_load(&remote).is_err());
-    store.set_damaged_file_aside().unwrap();
+    store.move_damaged_file_aside().unwrap();
     assert!(store.pending.is_empty());
     assert_eq!(store.write_error(), None);
 }

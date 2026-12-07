@@ -345,7 +345,7 @@ fn measure_net_cached_load_at_a_round_trip_of_120_ms() {
                 let mut ticket = 1;
                 load(&net, &loads, &path.link, ticket, image.len());
                 if is_cached {
-                    net.keep_image(&path.link, "", derive_pubkey(&TEST_KEY), &image);
+                    net.insert_image(&path.link, "", derive_pubkey(&TEST_KEY), &image);
                 }
                 let source = if is_cached { "from the cache" } else { "whole" };
                 let name = format!(

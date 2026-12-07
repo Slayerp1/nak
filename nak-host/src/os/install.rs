@@ -7,7 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::data_dir::{copy_data_dir, find_home_data_dir, is_unused_data_dir};
+use crate::data_dir::{build_home_data_dir, copy_data_dir, is_unused_data_dir};
 use crate::os::associations::{self, Registration};
 use crate::os::files::find_data_home;
 
@@ -59,7 +59,7 @@ pub fn install(choices: InstallChoices, portable: Option<&Path>) -> Result<(), S
     if !matches!(read_installation(), Installation::ThisCopy { .. }) {
         os::copy_exe(&exe, &installed)?;
     }
-    let installed_text = format_path(&installed)?;
+    let installed_text = to_unicode_path(&installed)?;
     if choices.adds_shortcut {
         os::write_shortcut(installed_text)?;
     } else {
@@ -70,7 +70,7 @@ pub fn install(choices: InstallChoices, portable: Option<&Path>) -> Result<(), S
         associations::register_exe(installed_text)?;
     }
     match portable {
-        Some(portable) => copy_portable_data(portable, &find_home_data_dir(&find_data_home()?)),
+        Some(portable) => copy_portable_data(portable, &build_home_data_dir(&find_data_home()?)),
         None => Ok(()),
     }
 }
@@ -78,7 +78,7 @@ pub fn install(choices: InstallChoices, portable: Option<&Path>) -> Result<(), S
 /// The data folder stays, and a registration of another copy of nak stays too.
 pub fn uninstall() -> Result<(), String> {
     let installed = find_installed_exe()?;
-    let installed_text = format_path(&installed)?;
+    let installed_text = to_unicode_path(&installed)?;
     if associations::read_registration_of(installed_text) == Registration::RegisteredToThisNak {
         associations::unregister_exe(installed_text)?;
     }
@@ -101,7 +101,7 @@ fn copy_portable_data(portable: &Path, home_data: &Path) -> Result<(), String> {
     })
 }
 
-fn format_path(path: &Path) -> Result<&str, String> {
+fn to_unicode_path(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| format!("the path {} is not valid Unicode", path.display()))
 }

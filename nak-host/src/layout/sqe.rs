@@ -100,7 +100,13 @@ pub(crate) fn capture_panic_lines(arena: &GuestArena, context: &FrameContext, li
         .retain(|sqe| is_log_op(sqe.op) && check_sqe(sqe, arena, readable_tail).is_some());
     for sqe in &list.sqes {
         if arena
-            .append_slice(sqe.path_ptr, sqe.path_len, readable_tail, usize::MAX, &mut list.bytes)
+            .append_slice(
+                sqe.path_offset,
+                sqe.path_len,
+                readable_tail,
+                usize::MAX,
+                &mut list.bytes,
+            )
             .is_err()
         {
             list.clear();
@@ -145,9 +151,9 @@ fn read_sqe_list(
         let send_len = if sends_request(sqe) { sqe.send_len } else { 0 };
         let mut body = Vec::new();
         let copies = [
-            (sqe.path_ptr, path_len as u32, false),
-            (sqe.meta_ptr, meta_len as u32, false),
-            (sqe.send_ptr, send_len, true),
+            (sqe.path_offset, path_len as u32, false),
+            (sqe.meta_offset, meta_len as u32, false),
+            (sqe.send_offset, send_len, true),
         ];
         for (ptr, len, is_body) in copies {
             let out = if is_body { &mut body } else { &mut list.bytes };
@@ -180,10 +186,10 @@ fn calculate_copied_lens(sqe: &Sqe) -> [usize; 2] {
 // slices must lie in readable sections, and `recv` must lie in the heap
 fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
     let ranges = [
-        (sqe.path_ptr, sqe.path_len),
-        (sqe.meta_ptr, sqe.meta_len),
-        (sqe.send_ptr, sqe.send_len),
-        (sqe.recv_ptr, sqe.recv_len),
+        (sqe.path_offset, sqe.path_len),
+        (sqe.meta_offset, sqe.meta_len),
+        (sqe.send_offset, sqe.send_len),
+        (sqe.recv_offset, sqe.recv_len),
     ];
     let has_dangling_ptr = ranges.iter().any(|&(ptr, len)| len == 0 && ptr != 0);
     let is_reserved_set = sqe.reserved0 != 0 || sqe.reserved1 != 0;
@@ -191,8 +197,8 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
         return None;
     }
     let are_readable = (ranges[..3].iter()).all(|&(ptr, len)| len == 0 || arena.is_readable(ptr, len, readable_tail));
-    let (recv_ptr, recv_len) = ranges[3];
-    if !are_readable || (recv_len != 0 && !arena.is_heap(recv_ptr, recv_len)) {
+    let (recv_offset, recv_len) = ranges[3];
+    if !are_readable || (recv_len != 0 && !arena.is_heap(recv_offset, recv_len)) {
         return None;
     }
     let has_path = (1..=MAX_ROUTE_BYTES as u32).contains(&sqe.path_len);
@@ -231,7 +237,7 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
             names_element && is_plain && sqe.flags & !SQE_SCROLL_START == 0
         }
         OP_LOG_INFO | OP_LOG_WARNING | OP_LOG_ERROR => {
-            let has_line = sqe.path_ptr != 0 && (1..=MAX_LOG_BYTES as u32).contains(&sqe.path_len);
+            let has_line = sqe.path_offset != 0 && (1..=MAX_LOG_BYTES as u32).contains(&sqe.path_len);
             let only_path = [sqe.meta_len, sqe.send_len, sqe.recv_len] == [0; 3];
             let is_plain = sqe.user_data == 0 && sqe.handle == 0 && sqe.timeout_ms == 0 && sqe.flags == 0;
             has_line && only_path && is_plain

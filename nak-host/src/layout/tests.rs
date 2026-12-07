@@ -29,7 +29,7 @@ use nak_abi::element::{
     PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
     ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_BYTES, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
-use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, max_watch_entries};
+use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, calculate_max_watch_entries};
 use nak_abi::icon;
 use nak_abi::nak_file::{NakHeader, SectionLayout};
 use nak_abi::queue::{
@@ -1122,7 +1122,7 @@ fn find_text_hit(
     [pointer_x, pointer_y]: [i32; 2],
     extends_selection: bool,
 ) -> Option<(&str, usize)> {
-    let hit = solver.hit_test_text_pos(
+    let hit = solver.find_text_pos_at(
         pointer_x,
         pointer_y,
         extends_selection,
@@ -1156,8 +1156,8 @@ fn assert_solves_like_a_new_solver(
             .collect::<Vec<_>>();
         let field = (solver.field_scroll(), solver.field_max_scroll(), solver.caret_rect());
         let hit = (
-            solver.hit_test(pointer_x, pointer_y),
-            solver.hit_test_index(pointer_x, pointer_y),
+            solver.find_hot_id(pointer_x, pointer_y),
+            solver.find_topmost_index_at(pointer_x, pointer_y),
         );
         (nodes, field, hit)
     };
@@ -1338,23 +1338,23 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     let network = |op, user_data| Sqe {
         user_data,
         op,
-        path_ptr: path_at,
+        path_offset: path_at,
         path_len: 2,
-        recv_ptr: recv_at,
+        recv_offset: recv_at,
         recv_len: 64,
         ..Sqe::default()
     };
     let valid = [
         network(OP_QUERY, 1),
         Sqe {
-            recv_ptr: 0,
+            recv_offset: 0,
             recv_len: 0,
             ..network(OP_ACTION, 2)
         },
         Sqe {
-            meta_ptr: path_at,
+            meta_offset: path_at,
             meta_len: 2,
-            send_ptr: path_at,
+            send_offset: path_at,
             send_len: 2,
             ..network(OP_STREAM_OPEN, 3)
         },
@@ -1362,7 +1362,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
             user_data: 4,
             op: OP_STREAM_READ,
             handle: 9,
-            recv_ptr: recv_at,
+            recv_offset: recv_at,
             recv_len: 64,
             ..Sqe::default()
         },
@@ -1374,7 +1374,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         Sqe {
             op: OP_NAVIGATE_ROUTE,
             flags: SQE_REPLACE_ROUTE,
-            path_ptr: path_at,
+            path_offset: path_at,
             path_len: 2,
             ..Sqe::default()
         },
@@ -1391,7 +1391,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         },
         Sqe {
             op: OP_LOG_WARNING,
-            path_ptr: path_at,
+            path_offset: path_at,
             path_len: 2,
             ..Sqe::default()
         },
@@ -1409,14 +1409,14 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     let refused: [(usize, SqeEdit); 32] = [
         (0, |sqe| sqe.user_data = 0),
         (0, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
-        (0, |sqe| sqe.recv_ptr = 8),
-        (0, |sqe| sqe.path_ptr = 8),
-        (0, |sqe| sqe.meta_ptr = 8),
+        (0, |sqe| sqe.recv_offset = 8),
+        (0, |sqe| sqe.path_offset = 8),
+        (0, |sqe| sqe.meta_offset = 8),
         (0, |sqe| sqe.reserved0 = 1),
         (0, |sqe| sqe.reserved1 = 1),
-        (0, |sqe| [sqe.recv_ptr, sqe.recv_len] = [0, 0]),
+        (0, |sqe| [sqe.recv_offset, sqe.recv_len] = [0, 0]),
         (0, |sqe| {
-            sqe.meta_ptr = sqe.path_ptr;
+            sqe.meta_offset = sqe.path_offset;
             sqe.meta_len = MAX_SQE_META_BYTES as u32 + 1;
         }),
         (1, |sqe| sqe.flags = SQE_NO_0RTT),
@@ -1430,17 +1430,17 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         (4, |sqe| sqe.timeout_ms = 1),
         (4, |sqe| sqe.user_data = 0),
         (5, |sqe| sqe.user_data = 1),
-        (5, |sqe| sqe.path_ptr = 0),
-        (5, |sqe| [sqe.path_ptr, sqe.path_len] = [0, 0]),
+        (5, |sqe| sqe.path_offset = 0),
+        (5, |sqe| [sqe.path_offset, sqe.path_len] = [0, 0]),
         (5, |sqe| sqe.path_len = MAX_ROUTE_BYTES as u32 + 1),
-        (5, |sqe| sqe.path_ptr = 8),
+        (5, |sqe| sqe.path_offset = 8),
         (5, |sqe| sqe.flags = SQE_SCROLL_START),
         (6, |sqe| sqe.user_data = DISABLED_ID),
         (6, |sqe| sqe.op = OP_LOG_ERROR + 1),
         (8, |sqe| sqe.user_data = 1),
         (8, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
         (8, |sqe| sqe.timeout_ms = 1),
-        (8, |sqe| [sqe.path_ptr, sqe.path_len] = [0, 0]),
+        (8, |sqe| [sqe.path_offset, sqe.path_len] = [0, 0]),
         (8, |sqe| sqe.path_len = MAX_LOG_BYTES as u32 + 1),
     ];
     for (index, refuse) in refused {
@@ -1459,7 +1459,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     let empty = read_sqe_table(&mut arena, table_at, &[], 0);
     assert_eq!(empty, [list_error(table_at, 0), list_error(table_at, 0)]);
     let large_body = Sqe {
-        send_ptr: layout.rodata_offset,
+        send_offset: layout.rodata_offset,
         send_len: body_section - 2,
         ..network(OP_QUERY, 1)
     };
@@ -1482,13 +1482,13 @@ fn pass0_copies_the_path_the_meta_and_the_body_of_each_call_into_its_entry() {
     let call = |op, user_data, [path, meta, body]: [[u32; 2]; 3]| Sqe {
         user_data,
         op,
-        path_ptr: at + path[0],
+        path_offset: at + path[0],
         path_len: path[1],
-        meta_ptr: if meta[1] == 0 { 0 } else { at + meta[0] },
+        meta_offset: if meta[1] == 0 { 0 } else { at + meta[0] },
         meta_len: meta[1],
-        send_ptr: if body[1] == 0 { 0 } else { at + body[0] },
+        send_offset: if body[1] == 0 { 0 } else { at + body[0] },
         send_len: body[1],
-        recv_ptr: at + 4096,
+        recv_offset: at + 4096,
         recv_len: 64,
         ..Sqe::default()
     };
@@ -1953,7 +1953,7 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
         element(10, 0, ROLE_BUTTON, 0),
     ]);
     arena.capture(&mut solver, &with_modal, 0).unwrap();
-    assert_eq!(solver.find_focus_scope(), 8..11);
+    assert_eq!(solver.calculate_focus_scope(), 8..11);
     assert_eq!(walk(&solver, false), [8, 9, 8, 9]);
     assert_eq!(solver.find_focusable_index(2), None);
     with_modal.truncate(9);
@@ -2334,7 +2334,7 @@ fn pass0_lists_the_watched_elements_and_refuses_one_the_host_cannot_find_by_its_
         assert_eq!(result, Err(error), "{name}");
         assert!(!solver.has_watches(), "{name}");
     }
-    let limit = max_watch_entries(arena.layout.frame_arena_size);
+    let limit = calculate_max_watch_entries(arena.layout.frame_arena_size);
     let mut crowded: Vec<UiElement> = iter::once(root)
         .chain((0..limit).map(|k| watched(item_id("cell", k), WATCH_SIZE_AND_VISIBILITY)))
         .collect();
@@ -3200,12 +3200,12 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    assert_eq!(solver.hit_test_index(500, 10), Some(5001));
+    assert_eq!(solver.find_topmost_index_at(500, 10), Some(5001));
     let card = solver.node_rect(5001);
     assert_eq!([card.y, card.h], [0, 80]);
     assert_eq!(solver.node_clip(5001), ClipRect::from_viewport(0, 0, 1000, 80));
     solver.clear_solve();
-    assert_eq!(solver.hit_test_index(500, 10), None);
+    assert_eq!(solver.find_topmost_index_at(500, 10), None);
     solver.solve(
         viewport,
         &scroll_root(&solver, 400_000),
@@ -3218,13 +3218,13 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
         &mut [],
     );
     solver.swap_frame(&mut CapturedFrame::default());
-    assert_eq!(solver.hit_test_index(500, 10), None);
+    assert_eq!(solver.find_topmost_index_at(500, 10), None);
 
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().pad(10), |ui| {
         ui.element(Style::new().w(100).h(50));
     });
-    assert_eq!(solver.hit_test_index(50, 30), None);
+    assert_eq!(solver.find_topmost_index_at(50, 30), None);
     solver.solve(
         viewport,
         &ScrollStates::default(),
@@ -3236,8 +3236,8 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    assert_eq!(solver.hit_test(50, 30), 0);
-    assert_eq!(solver.hit_test_index(50, 30), Some(1));
+    assert_eq!(solver.find_hot_id(50, 30), 0);
+    assert_eq!(solver.find_topmost_index_at(50, 30), Some(1));
 }
 
 // Catches a short tree that reports the viewport as its content height after Pass 4A stretches the root, while the
@@ -4028,7 +4028,7 @@ fn text_selection_hits_wrapped_lines_skips_buttons_and_highlights_before_the_gly
     );
     let hit = |x, y, extends_selection| {
         let pos = solver
-            .hit_test_text_pos(x, y, extends_selection, false, &mut DeterministicAtlas::default())?
+            .find_text_pos_at(x, y, extends_selection, false, &mut DeterministicAtlas::default())?
             .pos;
         Some([pos.element_index, pos.byte_offset])
     };
@@ -4139,7 +4139,7 @@ fn a_press_on_an_icon_starts_no_selection() {
     );
     for index in 1..=icons.len() {
         let rect = solver.node_rect(index);
-        let hit = solver.hit_test_text_pos(rect.x + 1, rect.y + 1, false, false, &mut DeterministicAtlas::default());
+        let hit = solver.find_text_pos_at(rect.x + 1, rect.y + 1, false, false, &mut DeterministicAtlas::default());
         assert!(hit.is_none(), "the icon of element {index} starts a selection");
     }
 }
@@ -4328,7 +4328,7 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
             .chain([caret])
             .all(|prim| [prim.clip_min_xy, prim.clip_max_xy] == inner_clip)
     );
-    assert_eq!(solver.hit_test(field.x + left / 2, field.y + field.h / 2), FIELD);
+    assert_eq!(solver.find_hot_id(field.x + left / 2, field.y + field.h / 2), FIELD);
     let scroll = solver.field_scroll();
     solver.solve(
         viewport,
@@ -6874,8 +6874,8 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
     let [on_button, beside] = [2, 3].map(|index| calculate_center(&solver, index));
     let [pointer_x, pointer_y] = on_button;
-    assert_eq!(solver.hit_test(pointer_x, pointer_y), DISABLED_ID);
-    assert_eq!(solver.find_hover_ids(pointer_x, pointer_y), [0; FRAME_HOVER_IDS]);
+    assert_eq!(solver.find_hot_id(pointer_x, pointer_y), DISABLED_ID);
+    assert_eq!(solver.collect_hover_ids(pointer_x, pointer_y), [0; FRAME_HOVER_IDS]);
     let [card, button] = rest[..] else {
         panic!("two boxes, {rest:?}");
     };
@@ -7018,7 +7018,7 @@ fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_i
     let square = i32::from(BUTTON_HEIGHT);
     assert_eq!([icon_rect.w, icon_rect.h], [square, square]);
     let [on_passive_button, _] = [2, icon_index].map(|index| calculate_center(&solver, index));
-    assert_eq!(solver.hit_test(on_passive_button[0], on_passive_button[1]), CARD);
+    assert_eq!(solver.find_hot_id(on_passive_button[0], on_passive_button[1]), CARD);
     let hovered = solve_painted(&mut solver, on_passive_button, 0);
     let card_rect = solver.node_rect(1);
     assert_eq!(find_box(&hovered, card_rect).bg_color, PAINT_HOVER_BG);
@@ -7042,10 +7042,10 @@ fn a_disabled_container_hides_itself_and_the_card_past_it_from_the_hover_of_a_co
     });
     let rest = collect_boxes(&solve_painted(&mut solver, NO_POINTER, 0));
     let [pointer_x, pointer_y] = calculate_center(&solver, 3);
-    assert_eq!(solver.hit_test(pointer_x, pointer_y), CARD_BUTTON);
+    assert_eq!(solver.find_hot_id(pointer_x, pointer_y), CARD_BUTTON);
     let mut hover_ids = [0; FRAME_HOVER_IDS];
     hover_ids[0] = CARD_BUTTON;
-    assert_eq!(solver.find_hover_ids(pointer_x, pointer_y), hover_ids);
+    assert_eq!(solver.collect_hover_ids(pointer_x, pointer_y), hover_ids);
     let lit_boxes = collect_boxes(&solve_painted(&mut solver, [pointer_x, pointer_y], 0));
     assert_eq!(lit_boxes.len(), rest.len());
     assert_eq!(lit_boxes[0], rest[0]);
@@ -7072,7 +7072,7 @@ fn a_named_child_inside_a_target_passes_the_pointer_to_the_target_and_lights_wit
         panic!("two boxes, {rest:?}");
     };
     let on_child = calculate_center(&solver, 2);
-    assert_eq!(solver.hit_test(on_child[0], on_child[1]), CARD);
+    assert_eq!(solver.find_hot_id(on_child[0], on_child[1]), CARD);
     let lit_child = GpuPrimitive {
         border_color: PAINT_BORDER,
         border_width_and_sides: 2,
@@ -7121,7 +7121,7 @@ fn a_target_without_an_id_over_a_named_target_takes_the_pointer_and_lights_its_o
     };
     let [pointer_x, pointer_y] = calculate_center(&solver, 2);
     assert_eq!(solver.find_hot_index(pointer_x, pointer_y), Some(2));
-    assert_eq!(solver.hit_test(pointer_x, pointer_y), 0);
+    assert_eq!(solver.find_hot_id(pointer_x, pointer_y), 0);
     let lit_cover = GpuPrimitive {
         border_color: PAINT_BORDER,
         border_width_and_sides: 2,
@@ -7151,11 +7151,11 @@ fn the_hover_ids_leave_out_a_named_box_and_a_target_without_an_id() {
     solve_painted(&mut solver, NO_POINTER, 0);
     let [on_inner, on_unnamed] = [3, 4].map(|index| calculate_center(&solver, index));
     assert_eq!(
-        solver.find_hover_ids(on_inner[0], on_inner[1]),
+        solver.collect_hover_ids(on_inner[0], on_inner[1]),
         [CARD_BUTTON, CARD, 0, 0, 0, 0]
     );
     assert_eq!(
-        solver.find_hover_ids(on_unnamed[0], on_unnamed[1]),
+        solver.collect_hover_ids(on_unnamed[0], on_unnamed[1]),
         [CARD, 0, 0, 0, 0, 0]
     );
 }
@@ -7204,7 +7204,7 @@ fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer
     solve_in_view_at(&mut solver, &ScrollStates::default());
     for (index, id) in [(2, MENU_PANEL), (3, FIELD)] {
         let [x, y] = calculate_center(&solver, index);
-        assert_eq!(solver.hit_test(x, y), id);
+        assert_eq!(solver.find_hot_id(x, y), id);
     }
 
     let elements = [root, card, layer(MENU_PANEL, PLACEMENT_TOP_LAYER_HOVER), field];
@@ -7217,7 +7217,7 @@ fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer
     solve_in_view_at(&mut solver, &ScrollStates::default());
     let on_tooltip = calculate_center(&solver, 2);
     assert!(!solver.node_clip(2).is_empty());
-    assert_eq!(solver.hit_test(on_tooltip[0], on_tooltip[1]), CARD);
+    assert_eq!(solver.find_hot_id(on_tooltip[0], on_tooltip[1]), CARD);
 }
 
 // Catches a builder that resets the parts set before it, a bound or a length written into the other half of its word or
@@ -8561,13 +8561,13 @@ fn the_hover_ids_are_the_target_under_the_pointer_and_the_nearest_five_targets_a
     let innermost = solver.elements().len() - 1;
     let [x, y] = calculate_center(&solver, innermost);
     let nearest_first: [u64; FRAME_HOVER_IDS] = array::from_fn(|slot| ids[7 - slot]);
-    assert_eq!(solver.find_hover_ids(x, y), nearest_first);
+    assert_eq!(solver.collect_hover_ids(x, y), nearest_first);
     let on_second_level = [solver.node_rect(2).x + 1, solver.node_rect(2).y + 1];
     assert_eq!(
-        solver.find_hover_ids(on_second_level[0], on_second_level[1]),
+        solver.collect_hover_ids(on_second_level[0], on_second_level[1]),
         [ids[1], ids[0], 0, 0, 0, 0]
     );
-    assert_eq!(solver.find_hover_ids(-1, -1), [0; FRAME_HOVER_IDS]);
+    assert_eq!(solver.collect_hover_ids(-1, -1), [0; FRAME_HOVER_IDS]);
 }
 
 // Catches a hover walk that climbs from a top layer to the element it opened from, so the button of an open menu takes
@@ -8584,9 +8584,9 @@ fn an_item_of_an_open_menu_hovers_the_item_and_the_menu_and_leaves_the_button_at
     let rest = solve_painted(&mut solver, NO_POINTER, 0);
     let button_rect = solver.node_rect(find_element(&solver, MENU_BUTTON));
     let [pointer_x, pointer_y] = calculate_center(&solver, find_element(&solver, MENU_ITEM));
-    assert_eq!(solver.hit_test(pointer_x, pointer_y), MENU_ITEM);
+    assert_eq!(solver.find_hot_id(pointer_x, pointer_y), MENU_ITEM);
     assert_eq!(
-        solver.find_hover_ids(pointer_x, pointer_y),
+        solver.collect_hover_ids(pointer_x, pointer_y),
         [MENU_ITEM, MENU_PANEL, 0, 0, 0, 0]
     );
     for pressed_id in [0, MENU_ITEM] {
@@ -9069,12 +9069,12 @@ fn the_ellipsis_stands_for_the_hidden_bytes_under_a_press_a_selection_and_a_copy
     ui.container(Style::new(), |ui| ui.text(style.ellipsis(), "abcdefghij"));
     solve_drawn_glyphs(&mut solver, None, None);
     let hit = |x| {
-        let hit = solver.hit_test_text_pos(x, 5, false, false, &mut DeterministicAtlas::default());
+        let hit = solver.find_text_pos_at(x, 5, false, false, &mut DeterministicAtlas::default());
         hit.unwrap().pos.byte_offset
     };
     assert_eq!([hit(2), hit(30), hit(50), hit(59)], [0, 3, 10, 10]);
     let hit_glyph = solver
-        .hit_test_text_pos(50, 5, false, true, &mut DeterministicAtlas::default())
+        .find_text_pos_at(50, 5, false, true, &mut DeterministicAtlas::default())
         .unwrap();
     assert_eq!(hit_glyph.pos.byte_offset, 9);
     let select = |start, end| TextSelection {
@@ -9123,7 +9123,7 @@ fn a_text_without_wrap_cuts_each_paragraph_and_a_double_click_on_the_ellipsis_ta
     assert_eq!(solve_drawn_glyphs(&mut solver, None, None).0, "abcd…klmn…");
     let hit = |y, picks_glyph_cell| {
         let mut atlas = DeterministicAtlas::default();
-        let hit = solver.hit_test_text_pos(50, y, false, picks_glyph_cell, &mut atlas);
+        let hit = solver.find_text_pos_at(50, y, false, picks_glyph_cell, &mut atlas);
         hit.unwrap().pos.byte_offset
     };
     assert_eq!(
@@ -10090,7 +10090,7 @@ fn a_click_in_a_letter_of_a_text_between_two_whole_font_sizes_finds_that_letter(
     let rect = solver.node_rect(2);
     let hit = |x: i32| {
         let mut metrics = DeterministicAtlas::default();
-        let hit = solver.hit_test_text_pos(rect.x + x, rect.y + 4, false, true, &mut metrics);
+        let hit = solver.find_text_pos_at(rect.x + x, rect.y + 4, false, true, &mut metrics);
         hit.map(|hit| hit.pos.byte_offset)
     };
     assert_eq!([108, 112].map(hit), [Some(8), Some(9)]);
@@ -10365,7 +10365,7 @@ fn bounds_cut_a_length_of_the_view_a_scroll_container_scrolls_past_it_and_pixels
         solved.push([bounded.h, scrolled.h, scroller.y - scrolled.y, pixels.h]);
     }
     assert_eq!(solved, [[100, 50, 0, 30], [200, 200, 50, 30], [300, 500, 350, 30]]);
-    let written = [1, 3, 4].map(|index| solver.find_written_element(index).height);
+    let written = [1, 3, 4].map(|index| solver.restore_written_element(index).height);
     assert_eq!(written, [0, 0, 30]);
 }
 
@@ -10446,7 +10446,7 @@ fn a_new_scale_converts_what_the_guest_wrote_under_lengths_of_the_view_and_solve
                 solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
             },
         );
-        let found = (0..written.len()).map(|index| kept.find_written_element(index));
+        let found = (0..written.len()).map(|index| kept.restore_written_element(index));
         assert_eq!(found.collect::<Vec<_>>(), written, "{scale_permille}");
         if scale_permille != DEFAULT_SCALE_PERMILLE {
             assert_eq!(kept.frame.logical_elements(), written, "{scale_permille}");
@@ -12295,7 +12295,7 @@ fn sticky_subtrees_paint_after_their_flow_siblings_under_later_overlays_and_unde
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
         let prims = &prims[..solved.emitted_primitives];
-        let find_top_id = |x, y| (solver.hit_test_index(x, y)).map(|index| solver.elements()[index].id);
+        let find_top_id = |x, y| (solver.find_topmost_index_at(x, y)).map(|index| solver.elements()[index].id);
         let top = if has_modal { BACKDROP } else { STICKY_BAR };
         assert_eq!(find_top_id(5, 5), Some(top));
         if has_modal {
@@ -12344,7 +12344,7 @@ fn a_press_in_a_gap_under_a_stuck_bar_selects_the_line_above_the_pointer() {
     let line = find_element(&solver, item_id(BOARD_LINE_ID_NAME, 7));
     assert_eq!(solver.node_rect(line).y, 40 + 7 * 40 - 200);
     let hit = solver
-        .hit_test_text_pos(400, 150, true, false, &mut DeterministicAtlas::default())
+        .find_text_pos_at(400, 150, true, false, &mut DeterministicAtlas::default())
         .map(|hit| hit.pos.element_index);
     assert_eq!(hit, Some(line));
 }
@@ -13982,7 +13982,7 @@ fn the_written_element_shows_the_optional_bit_where_the_guest_set_it() {
         write_hidden_parts(&mut solver);
         solve_at(&mut solver, 240, 0);
         assert!(solver.node_clip(3).is_empty());
-        let flags = [2, 3].map(|index| solver.find_written_element(index).layout_flags & LAYOUT_OPTIONAL);
+        let flags = [2, 3].map(|index| solver.restore_written_element(index).layout_flags & LAYOUT_OPTIONAL);
         assert_eq!(flags, [LAYOUT_OPTIONAL, 0], "{scale_permille}");
     }
 }

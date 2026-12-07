@@ -220,7 +220,7 @@ pub(crate) fn solve_and_decode_pictures(
     let pointer = NO_POINTER.into();
     loop {
         let mut solved = view.solve(page_rect, pointer, pointer, fonts, primitives);
-        if view.move_catalog_rows() {
+        if view.update_catalog_rows() {
             solved = view.solve(page_rect, pointer, pointer, fonts, primitives);
         }
         view.place_images(images, staging, primitives);

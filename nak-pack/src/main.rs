@@ -17,8 +17,8 @@ use ed25519_dalek::VerifyingKey;
 use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name};
 use nak_abi::rotation::has_chain_key;
 use nak_pack::{
-    PackOptions, PublisherKeyFile, build_delegation_with_chain, derive_pubkey, format_pubkey_hex, generate_seed,
-    pack_with_options, parse_pubkey_hex, parse_publisher_key_file, rotate_key,
+    PackOptions, PublisherKeyFile, build_delegation_with_chain, build_rotated_key_file, derive_pubkey,
+    format_pubkey_hex, generate_seed, pack_with_options, parse_pubkey_hex, parse_publisher_key_file,
 };
 
 const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
@@ -99,7 +99,8 @@ fn write_key(path: &Path) -> Result<String, String> {
 fn write_rotate(key_path: &Path, out_path: &Path) -> Result<String, String> {
     let current = read_publisher_key(key_path)?;
     let new_seed = generate_seed();
-    let file = rotate_key(&current, &new_seed).map_err(|e| format!("cannot rotate {}: {e}", key_path.display()))?;
+    let file = build_rotated_key_file(&current, &new_seed)
+        .map_err(|e| format!("cannot rotate {}: {e}", key_path.display()))?;
     write_key_file(out_path, &file)?;
     Ok(format!(
         "wrote rotated key to {}, public key {}, signing key {} (rotation {})",

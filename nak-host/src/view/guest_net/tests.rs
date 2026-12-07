@@ -73,7 +73,7 @@ fn the_table_answers_too_many_ops_and_busy_and_stops_on_an_overlap_or_a_duplicat
     let (mut net, _sent) = build_net();
     for user_data in 1..=MAX_IN_FLIGHT_OPS as u64 {
         let sqe = Sqe {
-            recv_ptr: user_data as u32,
+            recv_offset: user_data as u32,
             ..build_call(OP_QUERY, user_data, 1)
         };
         submit(&mut net, sqe, PATH, b"", Vec::new()).unwrap();
@@ -90,7 +90,7 @@ fn the_table_answers_too_many_ops_and_busy_and_stops_on_an_overlap_or_a_duplicat
     let (mut net, _sent) = build_net();
     let large = vec![0; 16 * MB as usize];
     let first = Sqe {
-        recv_ptr: 0,
+        recv_offset: 0,
         recv_len: 0,
         ..build_call(OP_ACTION, 1, 0)
     };
@@ -102,23 +102,23 @@ fn the_table_answers_too_many_ops_and_busy_and_stops_on_an_overlap_or_a_duplicat
     let (mut net, _sent) = build_net();
     submit(&mut net, build_call(OP_QUERY, 1, 64), PATH, b"", Vec::new()).unwrap();
     let inside = Sqe {
-        recv_ptr: 1000 + 63,
+        recv_offset: 1000 + 63,
         ..build_call(OP_QUERY, 2, 64)
     };
     assert_eq!(
         submit(&mut net, inside, PATH, b"", Vec::new()),
         Err(RequestError::OverlappingRecv {
-            recv_ptr: 1063,
+            recv_offset: 1063,
             recv_len: 64
         })
     );
     let after = Sqe {
-        recv_ptr: 1000 + 64,
+        recv_offset: 1000 + 64,
         ..build_call(OP_QUERY, 3, 64)
     };
     submit(&mut net, after, PATH, b"", Vec::new()).unwrap();
     let empty = Sqe {
-        recv_ptr: 0,
+        recv_offset: 0,
         recv_len: 0,
         ..build_call(OP_ACTION, 4, 0)
     };
@@ -186,7 +186,7 @@ fn the_fifo_starts_its_head_at_an_admission_a_completion_and_a_return_and_holds_
     let (mut net, sent) = build_net();
     for user_data in 1..=3 {
         let sqe = Sqe {
-            recv_ptr: user_data as u32 * 16 * MB,
+            recv_offset: user_data as u32 * 16 * MB,
             ..build_call(OP_QUERY, user_data, 16 * MB)
         };
         submit(&mut net, sqe, PATH, b"", Vec::new()).unwrap();
@@ -237,7 +237,7 @@ fn a_cancel_frees_the_interval_and_the_user_data_and_a_waiting_body_holds_its_in
         &mut ConsoleLog::default()
     ));
     let overlap = Sqe {
-        recv_ptr: 1000 + 4,
+        recv_offset: 1000 + 4,
         ..build_call(OP_QUERY, 2, 64)
     };
     assert!(submit(&mut net, overlap, PATH, b"", Vec::new()).is_err());
@@ -287,7 +287,7 @@ fn the_call_behind_an_expired_head_of_the_fifo_starts_in_the_same_expiry() {
     let submitted = Instant::now();
     for user_data in 1..=3 {
         let sqe = Sqe {
-            recv_ptr: user_data as u32 * 16 * MB,
+            recv_offset: user_data as u32 * 16 * MB,
             ..build_call(OP_QUERY, user_data, 16 * MB)
         };
         submit_to(&mut net, sqe, &mut log, submitted).unwrap();
@@ -315,7 +315,7 @@ fn the_first_oversized_query_of_known_length_writes_one_console_line() {
     ];
     for (user_data, (op, hint)) in (1..).zip(calls) {
         let sqe = Sqe {
-            recv_ptr: user_data as u32 * 8192,
+            recv_offset: user_data as u32 * 8192,
             ..build_call(op, user_data, 4096)
         };
         submit_to(&mut net, sqe, &mut log, Instant::now()).unwrap();
@@ -389,8 +389,8 @@ fn an_open_gives_a_handle_at_its_head_and_any_other_head_a_unary_answer() {
 fn opens_answer_too_many_ops_at_32_streams_and_reads_at_128_ops() {
     let (mut net, sent) = build_net();
     for user_data in 1..=16 {
-        let recv_ptr = user_data as u32 * 100;
-        submit(&mut net, build_open(user_data, recv_ptr, 64), PATH, b"", Vec::new()).unwrap();
+        let recv_offset = user_data as u32 * 100;
+        submit(&mut net, build_open(user_data, recv_offset, 64), PATH, b"", Vec::new()).unwrap();
     }
     for (ticket, _) in sent.collect().calls {
         assert!(net.complete(
@@ -401,8 +401,8 @@ fn opens_answer_too_many_ops_at_32_streams_and_reads_at_128_ops() {
         ));
     }
     for user_data in 17..=33 {
-        let recv_ptr = user_data as u32 * 100;
-        submit(&mut net, build_open(user_data, recv_ptr, 64), PATH, b"", Vec::new()).unwrap();
+        let recv_offset = user_data as u32 * 100;
+        submit(&mut net, build_open(user_data, recv_offset, 64), PATH, b"", Vec::new()).unwrap();
     }
     let last = net.completions().back().unwrap().cqe;
     assert_eq!((last.user_data, last.code), (33, TRANSPORT_ERR_TOO_MANY_OPS));
@@ -412,7 +412,7 @@ fn opens_answer_too_many_ops_at_32_streams_and_reads_at_128_ops() {
     let ticket = open_stream(&mut net, &sent, 1);
     for user_data in 2..=129 {
         let query = Sqe {
-            recv_ptr: 10_000 + user_data as u32 * 100,
+            recv_offset: 10_000 + user_data as u32 * 100,
             ..build_call(OP_QUERY, user_data, 64)
         };
         submit(&mut net, query, PATH, b"", Vec::new()).unwrap();
@@ -646,7 +646,7 @@ fn the_end_of_a_stream_starts_a_query_that_waits_behind_its_send_bytes() {
     for ends_at_head in [true, false] {
         let (mut net, sent) = build_net();
         let first = Sqe {
-            recv_ptr: 16 * MB,
+            recv_offset: 16 * MB,
             ..build_call(OP_QUERY, 1, 16 * MB)
         };
         submit(&mut net, first, PATH, b"", Vec::new()).unwrap();
@@ -662,7 +662,7 @@ fn the_end_of_a_stream_starts_a_query_that_waits_behind_its_send_bytes() {
         submit(&mut net, build_open(2, 100, 64), PATH, b"", vec![0; 16 * MB as usize]).unwrap();
         let open_ticket = sent.collect().calls[0].0;
         let waiting = Sqe {
-            recv_ptr: 32 * MB,
+            recv_offset: 32 * MB,
             ..build_call(OP_QUERY, 3, 16 * MB)
         };
         submit(&mut net, waiting, PATH, b"", Vec::new()).unwrap();
@@ -688,7 +688,7 @@ fn the_end_of_a_stream_starts_a_query_that_waits_behind_its_send_bytes() {
 fn a_read_that_takes_the_end_of_its_stream_leaves_the_fifo_to_the_end_of_the_frame() {
     let (mut net, sent) = build_net();
     let first = Sqe {
-        recv_ptr: 16 * MB,
+        recv_offset: 16 * MB,
         ..build_call(OP_QUERY, 1, 16 * MB)
     };
     submit(&mut net, first, PATH, b"", Vec::new()).unwrap();
@@ -703,7 +703,7 @@ fn a_read_that_takes_the_end_of_its_stream_leaves_the_fifo_to_the_end_of_the_fra
     net.completions_mut().clear();
     assert!(net.complete(open_ticket, build_chunk(0, false), &mut log, &mut console));
     let waiting = Sqe {
-        recv_ptr: 32 * MB,
+        recv_offset: 32 * MB,
         ..build_call(OP_QUERY, 3, 16 * MB)
     };
     submit(&mut net, waiting, PATH, b"", Vec::new()).unwrap();
@@ -734,7 +734,7 @@ fn an_open_past_the_bytes_the_view_holds_answers_busy() {
     let (mut net, sent) = build_net();
     for user_data in 1..=3 {
         let query = Sqe {
-            recv_ptr: user_data as u32 * 16 * MB,
+            recv_offset: user_data as u32 * 16 * MB,
             ..build_call(OP_QUERY, user_data, 16 * MB - 4096)
         };
         submit(&mut net, query, PATH, b"", Vec::new()).unwrap();
@@ -780,9 +780,9 @@ fn a_read_of_a_waiting_chunk_of_text_ends_at_a_whole_code_point() {
     };
     assert!(net.complete(ticket, text, &mut RequestLog::default(), &mut ConsoleLog::default()));
     let mut lens = Vec::new();
-    for (user_data, recv_ptr) in [(2, 200), (3, 300)] {
+    for (user_data, recv_offset) in [(2, 200), (3, 300)] {
         net.completions_mut().clear();
-        submit(&mut net, build_read(user_data, 1, recv_ptr, 4), b"", b"", Vec::new()).unwrap();
+        submit(&mut net, build_read(user_data, 1, recv_offset, 4), b"", b"", Vec::new()).unwrap();
         let read = net.completions()[0].cqe;
         lens.push((read.bytes_written, read.flags & CQE_UTF8 != 0));
     }
@@ -796,18 +796,18 @@ fn a_read_out_holds_its_buffer_its_user_data_and_a_place_among_the_ops() {
     open_stream(&mut net, &sent, 1);
     submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()).unwrap();
     let overlapping = Sqe {
-        recv_ptr: 230,
+        recv_offset: 230,
         ..build_call(OP_QUERY, 3, 64)
     };
     assert_eq!(
         submit(&mut net, overlapping, PATH, b"", Vec::new()),
         Err(RequestError::OverlappingRecv {
-            recv_ptr: 230,
+            recv_offset: 230,
             recv_len: 64
         })
     );
     let duplicate = Sqe {
-        recv_ptr: 10_000,
+        recv_offset: 10_000,
         ..build_call(OP_QUERY, 2, 64)
     };
     assert_eq!(
@@ -816,7 +816,7 @@ fn a_read_out_holds_its_buffer_its_user_data_and_a_place_among_the_ops() {
     );
     for user_data in 10..=137 {
         let query = Sqe {
-            recv_ptr: 10_000 + user_data as u32 * 100,
+            recv_offset: 10_000 + user_data as u32 * 100,
             ..build_call(OP_QUERY, user_data, 64)
         };
         submit(&mut net, query, PATH, b"", Vec::new()).unwrap();
@@ -952,7 +952,7 @@ fn a_stale_frame_keeps_the_reply_for_the_next_one_and_a_claim_behind_a_plain_cal
             _ => MAX_SQE_RECV_BYTES,
         };
         let sqe = Sqe {
-            recv_ptr: user_data as u32 * MAX_SQE_RECV_BYTES,
+            recv_offset: user_data as u32 * MAX_SQE_RECV_BYTES,
             ..build_call(OP_QUERY, user_data, recv_len)
         };
         submit(&mut net, sqe, b"/a", b"", Vec::new()).unwrap();
@@ -1115,7 +1115,7 @@ fn submit_route_query(
         path_len: path.len() as u32,
         meta_len: meta.len() as u32,
         send_len: body.len() as u32,
-        recv_ptr: 1000 + 100 * user_data as u32,
+        recv_offset: 1000 + 100 * user_data as u32,
         ..build_call(OP_QUERY, user_data, 64)
     };
     let mut body = body;
@@ -1143,9 +1143,9 @@ fn build_call(op: u16, user_data: u64, recv_len: u32) -> Sqe {
     Sqe {
         user_data,
         op,
-        path_ptr: 1,
+        path_offset: 1,
         path_len: PATH.len() as u32,
-        recv_ptr: 1000,
+        recv_offset: 1000,
         recv_len,
         ..Sqe::default()
     }
@@ -1193,19 +1193,19 @@ fn collect_outcomes(net: &GuestNet) -> Vec<u8> {
         .collect()
 }
 
-fn build_open(user_data: u64, recv_ptr: u32, recv_len: u32) -> Sqe {
+fn build_open(user_data: u64, recv_offset: u32, recv_len: u32) -> Sqe {
     Sqe {
-        recv_ptr,
+        recv_offset,
         ..build_call(OP_STREAM_OPEN, user_data, recv_len)
     }
 }
 
-fn build_read(user_data: u64, handle: u32, recv_ptr: u32, recv_len: u32) -> Sqe {
+fn build_read(user_data: u64, handle: u32, recv_offset: u32, recv_len: u32) -> Sqe {
     Sqe {
         user_data,
         op: OP_STREAM_READ,
         handle,
-        recv_ptr,
+        recv_offset,
         recv_len,
         ..Sqe::default()
     }

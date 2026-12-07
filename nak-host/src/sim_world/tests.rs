@@ -95,15 +95,15 @@ fn draw_sqe(rng: &mut SplitMix64, layout: &SectionLayout) -> Sqe {
     };
     match op {
         OP_QUERY | OP_ACTION | OP_STREAM_OPEN => {
-            (sqe.path_ptr, sqe.path_len) = path;
-            (sqe.recv_ptr, sqe.recv_len) = recv;
+            (sqe.path_offset, sqe.path_len) = path;
+            (sqe.recv_offset, sqe.recv_len) = recv;
             if op == OP_ACTION && body.1 > 0 {
-                (sqe.send_ptr, sqe.send_len) = body;
+                (sqe.send_offset, sqe.send_len) = body;
             }
         }
         OP_STREAM_READ => {
             sqe.handle = 1 + rng.pick(32) as u32;
-            (sqe.recv_ptr, sqe.recv_len) = recv;
+            (sqe.recv_offset, sqe.recv_len) = recv;
         }
         OP_CANCEL if rng.chance(50) => {
             sqe.handle = 1 + rng.pick(32) as u32;
@@ -111,16 +111,16 @@ fn draw_sqe(rng: &mut SplitMix64, layout: &SectionLayout) -> Sqe {
         }
         OP_NAVIGATE_ROUTE => {
             sqe.user_data = 0;
-            (sqe.path_ptr, sqe.path_len) = path;
+            (sqe.path_offset, sqe.path_len) = path;
         }
         _ => {}
     }
     if rng.chance(16) {
         let any = rng.next_u64() as u32;
         match rng.pick(6) {
-            0 => sqe.path_ptr = any,
+            0 => sqe.path_offset = any,
             1 => sqe.path_len = any,
-            2 => sqe.recv_ptr = any,
+            2 => sqe.recv_offset = any,
             3 => sqe.send_len = any,
             4 => sqe.flags = any as u16,
             _ => sqe.reserved0 = any as u16,

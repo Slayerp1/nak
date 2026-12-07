@@ -55,7 +55,7 @@ use nak_abi::element::{
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
-    is_in_valid_range, max_watch_entries,
+    calculate_max_watch_entries, is_in_valid_range,
 };
 use nak_abi::icon;
 use nak_abi::nak_file::{MAX_FRAME_ARENA_BYTES, MAX_TITLE_BYTES, is_forbidden_metadata_char};
@@ -186,7 +186,7 @@ const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_BYTES as usize;
 const MAX_PX: i32 = 1 << 29;
 const CARET_WIDTH_PX: u32 = 1;
 const FOCUS_RING_COLOR: u32 = Theme::MOCHA.primary;
-const FOCUS_RING_WIDTH: u32 = 2;
+const FOCUS_RING_WIDTH_PX: u32 = 2;
 const FOCUS_RING_GAP_PX: u32 = 2;
 const FOCUSABLE_ROLES: [u8; 10] = [
     ROLE_BUTTON,
@@ -1261,7 +1261,7 @@ impl CapturedFrame {
                 }
                 self.watched.clear();
                 if largest[WATCH_BYTE] != 0 {
-                    self.collect_watched(max_watch_entries(arena.frame_arena_size()) as usize)?;
+                    self.collect_watched(calculate_max_watch_entries(arena.frame_arena_size()) as usize)?;
                 }
                 if !self.scroll_containers.is_empty() {
                     self.validate_scroll_ids()?;
@@ -1500,7 +1500,7 @@ impl CapturedFrame {
         }
     }
 
-    fn find_block_scale(&self, index: usize) -> u16 {
+    fn calculate_block_scale(&self, index: usize) -> u16 {
         if self.device_px_elements.binary_search(&(index as u32)).is_ok() {
             DEFAULT_SCALE_PERMILLE
         } else {
@@ -1531,7 +1531,7 @@ impl CapturedFrame {
             }
             size_word => size_word,
         };
-        ImageSize::new(size_word, self.find_block_scale(index))
+        ImageSize::new(size_word, self.calculate_block_scale(index))
     }
 
     #[cold]
@@ -1636,7 +1636,7 @@ impl LayoutSolver {
 
     /// The elements of the frame as the guest wrote them, in logical pixels. At the default scale an element that follows a
     /// track holds after a solve the lengths of its last progress, an element with a length of the View holds that length in
-    /// pixels, and `find_written_element` gives both as written.
+    /// pixels, and `restore_written_element` gives both as written.
     pub fn elements(&self) -> &[UiElement] {
         self.frame.logical_elements()
     }
@@ -1697,8 +1697,8 @@ impl LayoutSolver {
 
     /// The elements the keyboard focus moves over, the subtree of the last element with `A11Y_MODAL` when one is open
     /// and the whole frame otherwise.
-    pub fn find_focus_scope(&self) -> Range<usize> {
-        self.find_focus_scope_outside(&self.collect_hidden_spans())
+    pub fn calculate_focus_scope(&self) -> Range<usize> {
+        self.calculate_focus_scope_outside(&self.collect_hidden_spans())
     }
 
     /// The element `Tab` or `Shift+Tab` moves the focus to from `focused_id`, inside the focus scope and with one stop
@@ -1751,7 +1751,7 @@ impl LayoutSolver {
     /// solve hid.
     pub fn find_focusable_index(&self, id: u64) -> Option<usize> {
         let hidden = self.collect_hidden_spans();
-        self.find_focusable_index_in(self.find_focus_scope_outside(&hidden), &hidden, id)
+        self.find_focusable_index_in(self.calculate_focus_scope_outside(&hidden), &hidden, id)
     }
 
     /// The role of the first focusable element `id` inside the focus scope.
@@ -1784,7 +1784,7 @@ impl LayoutSolver {
     fn collect_focusables(&self) -> Vec<FocusableStop> {
         let elements = self.frame.elements();
         let hidden = self.collect_hidden_spans();
-        let scope = self.find_focus_scope_outside(&hidden);
+        let scope = self.calculate_focus_scope_outside(&hidden);
         let mut seen = HashSet::new();
         let mut stops = Vec::new();
         for index in scope.clone() {
@@ -1813,7 +1813,7 @@ impl LayoutSolver {
             x, y, w, h, clip_rect, ..
         } = self.scratch[index];
         let scale_permille = self.frame.scale_permille();
-        let ring_width = to_device_size(FOCUS_RING_WIDTH, scale_permille).min(u8::MAX.into()) as u8;
+        let ring_width = to_device_size(FOCUS_RING_WIDTH_PX, scale_permille).min(u8::MAX.into()) as u8;
         let reach = to_device_size(FOCUS_RING_GAP_PX, scale_permille) as i32 + i32::from(ring_width);
         let [ring_x, ring_y, ring_w, ring_h] = [x - reach, y - reach, w + 2 * reach, h + 2 * reach];
         let ring_rect = ClipRect::from_rect(ring_x, ring_y, ring_w, ring_h);
@@ -1941,7 +1941,7 @@ impl LayoutSolver {
 
     /// The element `index` as the guest or the host sink wrote it, in logical pixels, with the lengths that follow a track
     /// at their full size and 0 in a length that follows the View.
-    pub fn find_written_element(&self, index: usize) -> UiElement {
+    pub fn restore_written_element(&self, index: usize) -> UiElement {
         let mut element = self.elements()[index];
         element.layout_flags &= !HOST_HIDDEN;
         if self.frame.is_optional(index) {
@@ -2132,7 +2132,7 @@ impl LayoutSolver {
                 self.mark_compactable();
             }
             if !self.frame.stickies.is_empty() {
-                self.find_sticky_scrollers();
+                self.assign_sticky_scrollers();
             }
             self.measure_key = None;
         }
@@ -2212,7 +2212,7 @@ impl LayoutSolver {
             )
         };
         if !self.frame.encoded_pictures.is_empty() && !out_primitives.is_empty() {
-            self.find_margin_pictures(view_rect);
+            self.collect_margin_pictures(view_rect);
         }
         let solved = LayoutSolveResult {
             hot_id,
@@ -2367,7 +2367,7 @@ impl LayoutSolver {
         Some((index, self.find_link(index)?))
     }
 
-    pub fn hit_test(&self, pointer_x: i32, pointer_y: i32) -> u64 {
+    pub fn find_hot_id(&self, pointer_x: i32, pointer_y: i32) -> u64 {
         self.find_hot_index(pointer_x, pointer_y)
             .map_or(0, |index| self.frame.elements()[index].id)
     }
@@ -2377,7 +2377,7 @@ impl LayoutSolver {
     /// zeros, and one above the pointer leaves itself and the ancestors past it out.
     /// It also ends at a top layer after taking its id, as `find_cursor_at` does, so the anchor a menu opened from is not
     /// hovered while the pointer is on the menu.
-    pub fn find_hover_ids(&self, pointer_x: i32, pointer_y: i32) -> [u64; FRAME_HOVER_IDS] {
+    pub fn collect_hover_ids(&self, pointer_x: i32, pointer_y: i32) -> [u64; FRAME_HOVER_IDS] {
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         let Some(mut index) = self.find_hot_index(pointer_x, pointer_y) else {
             return hover_ids;
@@ -2399,7 +2399,7 @@ impl LayoutSolver {
         }
     }
 
-    pub fn hit_test_index(&self, pointer_x: i32, pointer_y: i32) -> Option<usize> {
+    pub fn find_topmost_index_at(&self, pointer_x: i32, pointer_y: i32) -> Option<usize> {
         self.find_topmost_visible(|_, node| node.clip_rect.contains(pointer_x, pointer_y))
     }
 
@@ -2414,7 +2414,7 @@ impl LayoutSolver {
         if !self.frame.has_cursor_hints {
             return CURSOR_AUTO;
         }
-        let Some(mut index) = self.hit_test_index(pointer_x, pointer_y) else {
+        let Some(mut index) = self.find_topmost_index_at(pointer_x, pointer_y) else {
             return CURSOR_AUTO;
         };
         let elements = self.frame.elements();
@@ -2445,7 +2445,7 @@ impl LayoutSolver {
         })
     }
 
-    pub fn hit_test_text_pos(
+    pub fn find_text_pos_at(
         &self,
         pointer_x: i32,
         pointer_y: i32,
@@ -2490,7 +2490,7 @@ impl LayoutSolver {
 
     /// The byte of the text input `field_id` nearest to the pointer, or the start of the glyph under it while
     /// `picks_glyph_cell` holds, on the last line that starts above it, with the scroll of the last solve.
-    pub fn hit_test_input_byte(
+    pub fn find_input_byte_at(
         &self,
         field_id: u64,
         pointer_x: i32,
@@ -2616,8 +2616,8 @@ impl LayoutSolver {
         self.solved_caret
     }
 
-    // The scope of `find_focus_scope`, with `hidden` the subtrees of the top layers the last solve hid
-    fn find_focus_scope_outside(&self, hidden: &[Range<usize>]) -> Range<usize> {
+    // The scope of `calculate_focus_scope`, with `hidden` the subtrees of the top layers the last solve hid
+    fn calculate_focus_scope_outside(&self, hidden: &[Range<usize>]) -> Range<usize> {
         let elements = self.frame.elements();
         // A modal inside a top layer the last solve hid traps no focus
         let Some(modal) = (elements.iter().enumerate()).rposition(|(index, element)| {
@@ -3152,7 +3152,7 @@ impl LayoutSolver {
         let content_h = logical_h + to_logical_offset(i64::from(node.inner_h) - view_h, scale_permille);
         let anchor = (self.frame.find_scroll_record(list.scroller as usize))
             .map(|scroller| self.frame.scroll_anchors[scroller])
-            .filter(|anchor| anchor.id != 0 && self.lies_inside(anchor.index as usize, index))
+            .filter(|anchor| anchor.id != 0 && self.is_descendant_of(anchor.index as usize, index))
             .unwrap_or_default();
         let anchor_offset = if anchor.id == 0 {
             0
@@ -3187,7 +3187,7 @@ impl LayoutSolver {
         [port_top - inner_top, (port_bottom - port_top).max(0), port_top]
     }
 
-    fn lies_inside(&self, index: usize, ancestor: usize) -> bool {
+    fn is_descendant_of(&self, index: usize, ancestor: usize) -> bool {
         let elements = self.frame.elements();
         if index <= ancestor || index >= elements.len() {
             return false;
@@ -3516,7 +3516,7 @@ impl LayoutSolver {
             }
             let h = h.min(MAX_PX.into()) as i32;
             self.scratch[i].h = h;
-            self.calculate_inner_height(i);
+            self.update_inner_height(i);
 
             if i > 0 && (flags & OUT_OF_FLOW) == 0 {
                 let p = element.parent_index as usize;
@@ -3530,7 +3530,7 @@ impl LayoutSolver {
 
         if let Some(h) = self.calculate_root_height(&self.frame.elements()[0], viewport_height) {
             self.scratch[0].h = h;
-            self.calculate_inner_height(0);
+            self.update_inner_height(0);
         }
         // @INVARIANT Pass 1 lists every node with `LAYOUT_EXPAND_H` in descending order, so this walk from the end of
         // the list reaches a parent before its expanding children, and a parent without the flag keeps the height
@@ -3571,7 +3571,7 @@ impl LayoutSolver {
             {
                 self.stretch_to_line_heights(p);
             }
-            self.calculate_inner_height(i);
+            self.update_inner_height(i);
         }
     }
 
@@ -3635,7 +3635,7 @@ impl LayoutSolver {
     }
 
     #[inline(always)]
-    fn calculate_inner_height(&mut self, index: usize) {
+    fn update_inner_height(&mut self, index: usize) {
         let element = &self.frame.elements()[index];
         let pad_v = i32::from(element.padding[0]) + i32::from(element.padding[2]);
         let inner_h = (self.scratch[index].h - pad_v).max(0);
@@ -4739,7 +4739,7 @@ impl LayoutSolver {
             }
             node.flags = flags;
             node.full = CqLengths::from_element(element);
-            let scale_permille = frame.find_block_scale(index);
+            let scale_permille = frame.calculate_block_scale(index);
             node.floor = CqLengths::from_floor_block(lengths, node.flags, scale_permille, &node.full);
             node.full_pref_w = self.intrinsic[index].pref_w;
             // @PERF Decided at the capture, as a test in every solve made the solve of 10,000 fluid cards 1.1 to 1.3 % slower
@@ -5295,9 +5295,10 @@ impl LayoutSolver {
     }
 
     // @INVARIANT A row and a column count the children of a spread in their `next_line_start`, which only the line of a wrapping
-    // row reads. `align_wrap_line` keeps the free width, the count and the next child of a spread line in the free width, the
-    // expand count and the free height of the row. After Pass 3 only `find_stack_line` reads one of them in a wrapping row, the
-    // free width of a stack on one line, which Pass 2 stores at 0 or above, the value its line keeps there
+    // row reads. `align_wrap_line` keeps the free width, the count and the next child of a spread line in the free
+    // width, the expand count and the free height of the row. After Pass 3 only `calculate_stack_line` reads one of
+    // them in a wrapping row, the free width of a stack on one line, which Pass 2 stores at 0 or above, the value its
+    // line keeps there
     #[cold]
     #[inline(never)]
     fn place_spread_child<const ALIGNS_BASELINES: bool>(&mut self, index: usize, parent: usize, p_flags: u32) {
@@ -5341,7 +5342,7 @@ impl LayoutSolver {
             let gap = i64::from(row_element.gap);
             self.measure_greedy_line::<ALIGNS_BASELINES>(row, line_start, inner_w, gap)
         } else {
-            find_stack_line(&self.scratch, &self.intrinsic, row, line_start)
+            calculate_stack_line(&self.scratch, &self.intrinsic, row, line_start)
         };
         if !is_first_line {
             let line_gap = read_line_gap(&self.frame.ext_words, &self.frame.elements()[row]);
@@ -5434,7 +5435,7 @@ impl LayoutSolver {
         let mask = ext_words[ext_index - 1];
         let block = ext_index - 1 + count_ext_words_before(mask, EXT_OFFSET);
         let permille_bits = [EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE];
-        let scale_permille = i64::from(self.frame.find_block_scale(index));
+        let scale_permille = i64::from(self.frame.calculate_block_scale(index));
         [HORIZONTAL, VERTICAL].map(|axis| {
             let offset = i64::from(ext_words[block + axis] as i32);
             if (mask & permille_bits[axis]) != 0 {
@@ -5637,7 +5638,7 @@ impl LayoutSolver {
     // a compaction hid takes no slot
     #[cold]
     #[inline(never)]
-    fn find_margin_pictures(&mut self, view_rect: ClipRect) {
+    fn collect_margin_pictures(&mut self, view_rect: ClipRect) {
         let mut margin_pictures = mem::take(&mut self.margin_pictures);
         let mut wanted = mem::take(&mut self.wanted_path_slots);
         let mut kept = mem::take(&mut self.kept_path_slots);
@@ -5799,7 +5800,7 @@ impl LayoutSolver {
             self.is_hot_pressable = true;
         }
         let has_hover = (mask & EXT_HOVER_PAINT) != 0;
-        let scale_permille = self.frame.find_block_scale(index);
+        let scale_permille = self.frame.calculate_block_scale(index);
         // The lengths at rest and at full size, which only an element that follows a track holds apart
         let cq_lengths = if (mask & EXT_CQ_LERP) != 0 {
             let node = self.frame.find_cq_node(index);
@@ -5836,7 +5837,7 @@ impl LayoutSolver {
     }
 
     // @INVARIANT The walk climbs to lower indices, so the chain falls and the paint finds an owner on it by a binary search
-    // It ends at a top layer as `find_hover_ids` does, so the paint of the Host and `ui.is_hovered` of a guest agree
+    // It ends at a top layer as `collect_hover_ids` does, so the paint of the Host and `ui.is_hovered` of a guest agree
     // @PERF Stays out of line, so the branches of `takes_pointer` stay out of `emit_primitives`. With it inlined the two hit test
     // and emit rows of the dashboard were 1 to 2 % slower
     #[inline(never)]
@@ -6370,7 +6371,7 @@ struct ImagePlacement {
 }
 
 // The grown clip of an element for the decode margin and its stop clip for the fetches of paths, with the call of
-// `find_margin_pictures` that wrote them
+// `collect_margin_pictures` that wrote them
 #[derive(Copy, Clone, Default)]
 struct MarginClip {
     clip: ClipRect,
@@ -8294,7 +8295,12 @@ fn measure_wrap_line(
 
 // @INVARIANT Pass 2 decided the lines of the stack, so a child alone on a line ends its line and a stack on one line holds
 // every child, as tall as the tallest of them
-fn find_stack_line(nodes: &[LayoutNodeScratch], intrinsic: &[IntrinsicNode], stack: usize, child: u32) -> WrapLine {
+fn calculate_stack_line(
+    nodes: &[LayoutNodeScratch],
+    intrinsic: &[IntrinsicNode],
+    stack: usize,
+    child: u32,
+) -> WrapLine {
     let node = &nodes[child as usize];
     let stack_node = &nodes[stack];
     if stack_node.is_stacked {

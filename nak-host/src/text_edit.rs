@@ -130,7 +130,7 @@ impl TextEdit {
         is_added
     }
 
-    pub fn step_glide(&mut self, elapsed: Duration, max_scroll: [i32; 2]) {
+    pub fn advance_glide(&mut self, elapsed: Duration, max_scroll: [i32; 2]) {
         let axis = self.scroll_axis();
         self.glide.step(elapsed, &mut self.scroll[axis], max_scroll[axis]);
     }

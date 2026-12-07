@@ -68,10 +68,16 @@ fn an_image_reply_fails_on_a_status_a_slug_or_a_length_off_its_header() {
         partial_image.feed_bytes(&full[..full.len() - 1], Instant::now()),
         JobProgress::Waiting
     ));
-    assert!(matches!(partial_image.end(), JobProgress::Failed(LoadError::Truncated)));
+    assert!(matches!(
+        partial_image.handle_fin(),
+        JobProgress::Failed(LoadError::Truncated)
+    ));
 
     let mut partial_sym = Job::new(2, JobKind::Symbols { slug: String::new() }, "/", Instant::now());
-    assert!(matches!(partial_sym.end(), JobProgress::Done(Reply::Symbols(None))));
+    assert!(matches!(
+        partial_sym.handle_fin(),
+        JobProgress::Done(Reply::Symbols(None))
+    ));
     let rows: [(&str, Vec<u8>); 3] = [
         (
             "an image the request did not cache",

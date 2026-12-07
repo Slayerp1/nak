@@ -51,7 +51,7 @@ const DEVTOOLS_HEIGHT: u16 = 523;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
-const DEVTOOLS_FONT_SIZE: u16 = 14;
+const DEVTOOLS_FONT_PX: u16 = 14;
 const DEVTOOLS_KEY_WIDTH: u16 = 104;
 const CONSOLE_SHOWN_ROWS: usize = 24;
 const CONSOLE_TEXT_WIDTH: u16 = 340;
@@ -468,7 +468,7 @@ fn write_button_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, id: u64, label: &
             .style_button(id, Variant::Secondary)
             .h(PRESENT_BUTTON_HEIGHT)
             .pad_xy(PRESENT_BUTTON_PADDING, 0)
-            .font_size(DEVTOOLS_FONT_SIZE);
+            .font_size(DEVTOOLS_FONT_PX);
         ui.text(button, label);
     });
 }
@@ -500,7 +500,7 @@ fn write_elements_rows(
     };
     let view = &tab.views[inspected.view_index];
     let solver = view.solver();
-    let element = solver.find_written_element(inspected.element_index);
+    let element = solver.restore_written_element(inspected.element_index);
     let rect = solver.node_rect(inspected.element_index);
     let scale_permille = view.scale_permille();
     write_row(
@@ -549,7 +549,7 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         return;
     };
     let header = guest.read_header();
-    let element_count = view.count_elements() as u64;
+    let element_count = view.element_count() as u64;
     let element_bytes = element_count * ELEMENT_BYTES;
     let tail_bytes = u64::from(view.solver().frame_bytes_used());
     write_row(
@@ -628,7 +628,7 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     }
     let image_kb = (guest.image_len() as u64).div_ceil(1024);
     let cached = if guest.is_image_cached() { ", cached" } else { "" };
-    match guest.broken_images() {
+    match guest.broken_image_count() {
         0 => write_row(ui, "image", format_args!("{image_kb} KB{cached}")),
         broken => {
             let label = if broken == 1 { "broken image" } else { "broken images" };
@@ -681,7 +681,7 @@ fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
             let text = Style::new()
                 .expand_w()
                 .tooltip_when_cut()
-                .font_size(DEVTOOLS_FONT_SIZE)
+                .font_size(DEVTOOLS_FONT_PX)
                 .text_color(color);
             ui.text(text, format_args!("{} {status}", row.path));
         });
@@ -741,7 +741,7 @@ fn format_transport_error(code: u32) -> &'static str {
 // a line are counted before the solve and the newest lines that fit `CONSOLE_SHOWN_ROWS` are shown
 fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, metrics: &mut TextMetrics, scale_permille: u16) {
     let lines = view.console().lines();
-    let font_size = to_device_font_size(DEVTOOLS_FONT_SIZE, scale_permille);
+    let font_size = to_device_font_size(DEVTOOLS_FONT_PX, scale_permille);
     let text_w = to_device_px(CONSOLE_TEXT_WIDTH.into(), scale_permille) as i32;
     let mut rows = 0;
     let mut older = lines.len();
@@ -763,7 +763,7 @@ fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, metrics: &mut
                     ui.text(ui.style_badge(Tone::Info).h(0), HOST_MARK);
                 }
                 if line.count > 1 {
-                    let count = Style::new().font_size(DEVTOOLS_FONT_SIZE).text_color(ui.theme.text);
+                    let count = Style::new().font_size(DEVTOOLS_FONT_PX).text_color(ui.theme.text);
                     ui.text(count, (line.count, "x"));
                 }
             });
@@ -775,7 +775,7 @@ fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, metrics: &mut
             let text = Style::new()
                 .w(CONSOLE_TEXT_WIDTH)
                 .wrap()
-                .font_size(DEVTOOLS_FONT_SIZE)
+                .font_size(DEVTOOLS_FONT_PX)
                 .text_color(color);
             let shown = format_console_text(line);
             let is_cut = shown.len() < line.text.len();
@@ -835,7 +835,7 @@ fn write_cut_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: &str) {
         let text = Style::new()
             .expand_w()
             .tooltip_when_cut()
-            .font_size(DEVTOOLS_FONT_SIZE)
+            .font_size(DEVTOOLS_FONT_PX)
             .text_color(ui.theme.text);
         ui.text(text, value);
     });
@@ -846,7 +846,7 @@ fn write_colored_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: impl Text
         let value_style = Style::new()
             .wrap()
             .expand_w()
-            .font_size(DEVTOOLS_FONT_SIZE)
+            .font_size(DEVTOOLS_FONT_PX)
             .text_color(color);
         ui.text(value_style, value);
     });
@@ -859,10 +859,7 @@ fn write_row_with(
     value: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
     ui.row(row.expand_w().gap(8), |ui| {
-        let key_style = ui
-            .style_text_muted()
-            .w(DEVTOOLS_KEY_WIDTH)
-            .font_size(DEVTOOLS_FONT_SIZE);
+        let key_style = ui.style_text_muted().w(DEVTOOLS_KEY_WIDTH).font_size(DEVTOOLS_FONT_PX);
         ui.text(key_style, key);
         value(ui);
     });

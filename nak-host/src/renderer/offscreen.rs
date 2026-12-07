@@ -118,7 +118,7 @@ impl VulkanBase {
             let last_submit = self.next_submit - 1;
             (self.images).resize_staging(&self.device, slot_bytes, last_submit, now)?;
         }
-        let primitive_count = fill(self.open_slot(slot, extent));
+        let primitive_count = fill(self.build_frame_slot(slot, extent));
         self.create_frame_images(slot, primitive_count)?;
         Ok(primitive_count)
     }
@@ -233,7 +233,7 @@ pub(crate) mod test_support {
 
     use crate::gpu_primitive::GpuPrimitive;
     use crate::renderer::vulkan_setup::{VALIDATION_MESSAGES, create_mapped_buffer, fail_in};
-    use crate::renderer::{FrameSlot, RendererError, VulkanBase, open_ring_slot};
+    use crate::renderer::{FrameSlot, RendererError, VulkanBase, ring_slot_mut};
 
     pub(crate) fn read_validation_message_count() -> u32 {
         VALIDATION_MESSAGES.load(Ordering::Relaxed)
@@ -273,7 +273,7 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn read_ring_slot(&mut self, slot: usize, index: usize) -> GpuPrimitive {
-            open_ring_slot(&mut self.ring, slot)[index]
+            ring_slot_mut(&mut self.ring, slot)[index]
         }
 
         pub(crate) fn move_buffers_to_system_memory(&mut self) -> Result<bool, RendererError> {

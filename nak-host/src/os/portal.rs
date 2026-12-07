@@ -191,7 +191,7 @@ pub fn open_uri(bus_path: &Path, uid: u32, url: &str, activation_token: Option<&
             _ => {}
         }
     }
-    let handle = handle.ok_or_else(|| failed(create_timeout_error()))?;
+    let handle = handle.ok_or_else(|| failed(build_timeout_error()))?;
     if handle != request_path {
         bus.write_all(&build_response_match(HANDLE_MATCH_SERIAL, &handle))
             .map_err(failed)?;
@@ -280,7 +280,7 @@ fn read_unique_name(bus: &mut impl Read) -> io::Result<String> {
         let (name, _) = dbus::parse_text(&message, header.body_at)?;
         return Ok(String::from_utf8_lossy(name).into_owned());
     }
-    Err(create_timeout_error())
+    Err(build_timeout_error())
 }
 
 // The portal builds the path of a request from the unique name of the caller without its colon and with each dot as an
@@ -351,7 +351,7 @@ fn wait_for_response(bus: &mut UnixStream, handle: &str) -> io::Result<u32> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(create_timeout_error());
+            return Err(build_timeout_error());
         }
         bus.set_read_timeout(Some(left))?;
         let message = read_portal_message(bus)?;
@@ -365,12 +365,12 @@ fn wait_for_response(bus: &mut UnixStream, handle: &str) -> io::Result<u32> {
 // Console line names the timeout of the portal
 fn read_portal_message(bus: &mut impl Read) -> io::Result<Vec<u8>> {
     dbus::read_message(bus).map_err(|error| match error.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => create_timeout_error(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => build_timeout_error(),
         _ => error,
     })
 }
 
-fn create_timeout_error() -> io::Error {
+fn build_timeout_error() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "the portal did not answer in time")
 }
 

@@ -103,7 +103,7 @@ impl SdkGuest {
         );
         check_writeback(&self.net, &self.writes);
         for write in self.writes.drain(..) {
-            let at = write.recv_ptr as usize;
+            let at = write.recv_offset as usize;
             assert!(
                 at >= self.layout.heap_offset as usize
                     && at + write.body.len() <= (self.layout.heap_offset + self.layout.heap_size) as usize,

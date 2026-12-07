@@ -669,7 +669,7 @@ impl Job {
                 HeadStep::Waiting => return JobProgress::Waiting,
                 HeadStep::Resend => return JobProgress::Resend,
                 HeadStep::Busy => return JobProgress::Busy,
-                HeadStep::Failed(error) => return self.fail(error),
+                HeadStep::Failed(error) => return self.build_failed_progress(error),
                 HeadStep::Done(reply) => return JobProgress::Done(reply),
                 HeadStep::Body(body) => body,
             };
@@ -701,7 +701,7 @@ impl Job {
         };
         if matches!(body.kind, BodyKind::Stream { .. }) {
             if body.bytes.len() + rest.len() > body.len {
-                return self.fail(LoadError::Protocol("stream sent past its window".to_owned()));
+                return self.build_failed_progress(LoadError::Protocol("stream sent past its window".to_owned()));
             }
             body.bytes.extend_from_slice(rest);
             return JobProgress::Waiting;
@@ -710,7 +710,7 @@ impl Job {
             if body.ends_at_fin {
                 return JobProgress::Done(build_oversized_reply());
             }
-            return self.fail(LoadError::Protocol(
+            return self.build_failed_progress(LoadError::Protocol(
                 "response exceeded announced body length".to_owned(),
             ));
         }
@@ -745,7 +745,7 @@ impl Job {
         progress
     }
 
-    pub(super) fn end(&mut self) -> JobProgress {
+    pub(super) fn handle_fin(&mut self) -> JobProgress {
         if let Some(Body {
             kind: BodyKind::Stream { has_fin, .. },
             ..
@@ -757,7 +757,7 @@ impl Job {
         if self.body.as_ref().is_some_and(|body| body.ends_at_fin) {
             return self.finish_body();
         }
-        self.fail(LoadError::Truncated)
+        self.build_failed_progress(LoadError::Truncated)
     }
 
     /// Allows one resend when a connection drops before any response byte arrives. Unsent jobs keep their retry, while a
@@ -841,7 +841,7 @@ impl Job {
         })
     }
 
-    fn fail(&self, error: LoadError) -> JobProgress {
+    fn build_failed_progress(&self, error: LoadError) -> JobProgress {
         match self.kind {
             JobKind::Load | JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) | JobKind::Picture(_) => {
                 JobProgress::Failed(error)
@@ -916,7 +916,7 @@ struct Body {
 }
 
 impl Body {
-    fn reserve(head_len: usize, len: usize, kind: BodyKind) -> HeadStep {
+    fn build_body_step(head_len: usize, len: usize, kind: BodyKind) -> HeadStep {
         HeadStep::Body(Self {
             head_len,
             len,
@@ -994,7 +994,7 @@ fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image
         FLIGHT1_NAK_UP_TO_DATE if has_cached_image => {}
         FLIGHT1_CATALOG_FOLLOWS if is_root => {
             let len = header.nak_len as usize;
-            return Body::reserve(FLIGHT1_RESPONSE_BYTES, len, BodyKind::Catalog);
+            return Body::build_body_step(FLIGHT1_RESPONSE_BYTES, len, BodyKind::Catalog);
         }
         FLIGHT1_CATALOG_FOLLOWS => {
             return HeadStep::Failed(LoadError::Protocol(
@@ -1033,7 +1033,7 @@ fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image
         slug,
         has_route_payload: header.flags & FLIGHT1_HAS_ROUTE_PAYLOAD != 0,
     };
-    Body::reserve(head_len, header.nak_len as usize, kind)
+    Body::build_body_step(head_len, header.nak_len as usize, kind)
 }
 
 fn parse_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
@@ -1048,7 +1048,7 @@ fn parse_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
     match header.outcome {
         OUTCOME_RETRY_1RTT if may_retry => HeadStep::Resend,
         OUTCOME_OK if u64::from(header.body_len_hint) <= MAX_SYM_BYTES => {
-            Body::reserve(RESPONSE_BYTES, header.body_len_hint as usize, BodyKind::Symbols)
+            Body::build_body_step(RESPONSE_BYTES, header.body_len_hint as usize, BodyKind::Symbols)
         }
         _ => refused("symbol table unavailable"),
     }

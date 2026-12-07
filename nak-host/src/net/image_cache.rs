@@ -56,7 +56,7 @@ impl ImageCache {
     }
 
     /// Stores the image for `(host, port, slug)` and also drops any stale entry matching the first segment of `route`.
-    pub(crate) fn keep(&mut self, host: &Host, port: u16, route: &str, slug: &str, genesis: [u8; 32], image: &[u8]) {
+    pub(crate) fn insert(&mut self, host: &Host, port: u16, route: &str, slug: &str, genesis: [u8; 32], image: &[u8]) {
         let segment = read_first_segment(route);
         (self.entries).retain(|entry| {
             let is_replaced = entry.slug == slug || (!segment.is_empty() && entry.slug == segment);

@@ -153,39 +153,39 @@ pub struct TextCommittedEvent {
     pub reserved: [u32; 5],
 }
 
-/// The payload of `EVENT_POINTER`. `x_subpx` and `y_subpx` are in sixteenths of a logical pixel of the View, at the point
-/// where the pointer was locked under the capture. Under the capture `delta_x` and `delta_y` hold the motion in sixteenths
-/// of a count of the mouse, with no DPI and no acceleration, and they are 0 outside it.
+/// The payload of `EVENT_POINTER`. `x_subpx` and `y_subpx` are in sixteenths of a logical pixel of the View, at the
+/// point where the pointer was locked under the capture. Under the capture `delta_x_subpx` and `delta_y_subpx` hold the
+/// motion in sixteenths of a count of the mouse, with no DPI and no acceleration, and they are 0 outside it.
 #[rustfmt::skip]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct PointerEvent {
     /// Pointer X coordinate in sixteenths of a View logical pixel (lock point under capture).
-    pub x_subpx      : i32,
+    pub x_subpx       : i32,
     /// Pointer Y coordinate in sixteenths of a View logical pixel (lock point under capture).
-    pub y_subpx      : i32,
+    pub y_subpx       : i32,
     /// Relative horizontal mouse motion in sixteenths of a count under capture (`0` outside capture).
-    pub delta_x      : i32,
+    pub delta_x_subpx : i32,
     /// Relative vertical mouse motion in sixteenths of a count under capture (`0` outside capture).
-    pub delta_y      : i32,
+    pub delta_y_subpx : i32,
     /// Stable identifier distinguishing simultaneous pointers or touch contacts.
-    pub pointer_id   : u16,
+    pub pointer_id    : u16,
     /// A `POINTER_KIND_*`.
-    pub pointer_kind : u8,
+    pub pointer_kind  : u8,
     /// The `POINTER_BUTTON_*` bits held after this event.
-    pub buttons      : u8,
+    pub buttons       : u8,
     /// Normalized stylus or touch pressure (`0..=65535`), always `0` from the Host of this version.
-    pub pressure     : u16,
+    pub pressure      : u16,
     /// Stylus X tilt angle in degrees (`-90..=90`, `0` when unavailable or from the Host of this version).
-    pub tilt_x       : i8,
+    pub tilt_x        : i8,
     /// Stylus Y tilt angle in degrees (`-90..=90`, `0` when unavailable or from the Host of this version).
-    pub tilt_y       : i8,
+    pub tilt_y        : i8,
     /// A `POINTER_ACTION_*`.
-    pub action       : u8,
+    pub action        : u8,
     /// The button of a press or a release, 1 to 5 for the bits of `POINTER_BUTTON_*` in order, 0 for a move.
-    pub button       : u8,
+    pub button        : u8,
     /// Reserved alignment padding, always `0`.
-    pub reserved0    : u16,
+    pub reserved0     : u16,
 }
 
 /// The payload of `EVENT_WHEEL`, in sixteenths of the `WHEEL_UNIT_*` of `unit`. A positive `dy_subpx` scrolls down toward the end
@@ -198,15 +198,15 @@ pub struct PointerEvent {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct WheelEvent {
     /// Horizontal scroll delta in sixteenths of `unit` (positive scrolls right).
-    pub dx_subpx  : i32,
+    pub delta_x_subpx : i32,
     /// Vertical scroll delta in sixteenths of `unit` (positive scrolls down).
-    pub dy_subpx  : i32,
+    pub delta_y_subpx : i32,
     /// Scroll unit discriminant (`WHEEL_UNIT_PIXEL`, `WHEEL_UNIT_LINE`, or `WHEEL_UNIT_PAGE`).
-    pub unit      : u8,
+    pub unit          : u8,
     /// Reserved alignment padding, always `0`.
-    pub reserved0 : [u8; 3],
+    pub reserved0     : [u8; 3],
     /// Reserved trailing payload words, always `0`.
-    pub reserved  : [u32; 4],
+    pub reserved      : [u32; 4],
 }
 
 /// The payload of `EVENT_ENVIRONMENT`, with the BCP 47 locale of the user at the guest address `locale_offset` in the
@@ -273,8 +273,8 @@ const _: () = {
     assert!(offset_of!(TextCommittedEvent, reserved) == 8);
     assert!(offset_of!(PointerEvent, x_subpx) == 0);
     assert!(offset_of!(PointerEvent, y_subpx) == 4);
-    assert!(offset_of!(PointerEvent, delta_x) == 8);
-    assert!(offset_of!(PointerEvent, delta_y) == 12);
+    assert!(offset_of!(PointerEvent, delta_x_subpx) == 8);
+    assert!(offset_of!(PointerEvent, delta_y_subpx) == 12);
     assert!(offset_of!(PointerEvent, pointer_kind) == 18);
     assert!(offset_of!(PointerEvent, buttons) == 19);
     assert!(offset_of!(PointerEvent, pressure) == 20);
@@ -282,8 +282,8 @@ const _: () = {
     assert!(offset_of!(PointerEvent, tilt_y) == 23);
     assert!(offset_of!(PointerEvent, button) == 25);
     assert!(offset_of!(PointerEvent, reserved0) == 26);
-    assert!(offset_of!(WheelEvent, dx_subpx) == 0);
-    assert!(offset_of!(WheelEvent, dy_subpx) == 4);
+    assert!(offset_of!(WheelEvent, delta_x_subpx) == 0);
+    assert!(offset_of!(WheelEvent, delta_y_subpx) == 4);
     assert!(offset_of!(WheelEvent, unit) == 8);
     assert!(offset_of!(WheelEvent, reserved0) == 9);
     assert!(offset_of!(WheelEvent, reserved) == 12);

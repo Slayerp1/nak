@@ -219,7 +219,7 @@ impl LayoutSolver {
     pub fn find_group_step(&self, focused_id: u64, step: GroupStep) -> Option<u64> {
         let elements = self.frame.elements();
         let hidden = self.collect_hidden_spans();
-        let scope = self.find_focus_scope_outside(&hidden);
+        let scope = self.calculate_focus_scope_outside(&hidden);
         let index = self.find_focusable_index_in(scope.clone(), &hidden, focused_id)?;
         let item_role = elements[index].role;
         let group_role = match item_role {
@@ -269,7 +269,7 @@ impl LayoutSolver {
             return None;
         }
         let elements = self.frame.elements();
-        let mut index = self.hit_test_index(pointer_x, pointer_y)?;
+        let mut index = self.find_topmost_index_at(pointer_x, pointer_y)?;
         loop {
             let element = &elements[index];
             let is_anchor = (self.frame.hover_anchors).binary_search(&(index as u32)).is_ok();

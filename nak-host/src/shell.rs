@@ -42,7 +42,7 @@ use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
 use crate::sandbox;
 use crate::scale::{
-    compose_scale, find_zoom_step, resolve_scale_permille, to_device_font_size, to_device_px, to_logical_size,
+    calculate_zoom_step, compose_scale, resolve_scale_permille, to_device_font_size, to_device_px, to_logical_size,
     to_logical_subpx,
 };
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
@@ -84,7 +84,7 @@ use ui::{
     DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU,
     MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, OPEN_SHORTCUTS,
     RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME,
-    VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_auto_scroll_ring,
+    VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring,
     write_cells, write_cut_tooltip, write_dividers, write_viewport_size, write_window_bar,
 };
 use workers::RenderWorkers;
@@ -110,7 +110,7 @@ const MULTI_CLICK_DISTANCE_PX: u16 = 4;
 const RESIZE_REPEAT_INTERVAL: Duration = Duration::from_millis(120);
 const EDGE_SCROLL_BELT_PX: u16 = 20;
 const EDGE_SCROLL_SPEED_PER_PX: f64 = 20.0;
-const MAX_AUTO_SCROLL_STEP: Duration = Duration::from_millis(50);
+const MAX_AUTOSCROLL_STEP: Duration = Duration::from_millis(50);
 const AUTOSCROLL_DEADZONE_PX: u16 = 15;
 const AUTOSCROLL_EXPONENT: f64 = 2.2;
 const AUTOSCROLL_SPEED_FACTOR: f64 = 0.02;
@@ -235,8 +235,8 @@ pub struct Shell {
     has_drawn_frame        : bool,
     shell_selection        : Option<TextSelection>,
     clicks                 : Option<ClickSeries>,
-    auto_scrolled_at       : Option<Instant>,
-    has_auto_scrolled      : bool,
+    autoscrolled_at        : Option<Instant>,
+    has_autoscrolled       : bool,
     glided_at              : Option<Instant>,
     divider_stepped_at     : Option<Instant>,
     settings               : SettingsState,
@@ -313,8 +313,8 @@ impl Shell {
             has_drawn_frame: false,
             shell_selection: None,
             clicks: None,
-            auto_scrolled_at: None,
-            has_auto_scrolled: false,
+            autoscrolled_at: None,
+            has_autoscrolled: false,
             glided_at: None,
             divider_stepped_at: None,
             settings: SettingsState::default(),
@@ -416,7 +416,7 @@ impl Shell {
     /// Hides every View while the window is minimized or draws no frame, and shows the Views of the active tab again.
     pub fn set_window_hidden(&mut self, is_hidden: bool) {
         self.is_window_hidden = is_hidden;
-        self.sync_visibility();
+        self.update_visibility();
     }
 
     /// Wakes every guest with a timer after the clock of the computer was set or the computer woke from sleep, and returns
@@ -552,7 +552,7 @@ impl Shell {
             self.rebuild_from_settings();
             applied = true;
         }
-        self.sync_visibility();
+        self.update_visibility();
         // winit does not call about_to_wait while Windows runs the modal loop of a move or a resize of the window, so the
         // hidden frame that an answer makes due goes from here
         if has_hidden_answer && self.dispatch_hidden_renders() {
@@ -570,7 +570,7 @@ impl Shell {
     /// Takes the jobs the workers finished and the pictures the decode threads finished, and sends the hidden frames that
     /// are due. Returns whether the window shows a change, a job or a picture of a View on screen, a title of a hidden tab
     /// or a new offset of the local time.
-    pub fn exchange_worker_jobs(&mut self) -> bool {
+    pub fn receive_worker_replies(&mut self) -> bool {
         let mut has_shown_change = false;
         while let Some(job) = self.workers.try_receive_job() {
             has_shown_change |= self.deliver_job(job);
@@ -609,8 +609,8 @@ impl Shell {
 
     pub fn has_redraw_request(&self) -> bool {
         let clock_us = self.calculate_clock_us(Instant::now());
-        self.has_auto_scrolled
-            || self.has_auto_scroll_room()
+        self.has_autoscrolled
+            || self.has_autoscroll_room()
             || self.has_active_glide()
             || self.fonts.glyphs.has_missing_glyphs()
             || self.has_deferred_pictures
@@ -625,8 +625,8 @@ impl Shell {
     // @PERF An animating View paces every frame before its redraw time arrives too, so pointer moves between tics
     // still wait for composition and never present at the mouse polling rate
     pub fn paces_redraw(&self) -> bool {
-        self.has_auto_scrolled
-            || self.has_auto_scroll_room()
+        self.has_autoscrolled
+            || self.has_autoscroll_room()
             || self.has_active_glide()
             || (0..self.tab().views.len()).any(|index| self.view(index).is_animating() || self.has_unsent_input(index))
     }
@@ -683,10 +683,10 @@ impl Shell {
         self.solve_shell(window_w, window_h, &mut primitives);
     }
 
-    pub fn step_auto_scroll(&mut self, now: Instant) {
-        self.has_auto_scrolled = false;
-        let Some(velocity) = self.find_auto_scroll() else {
-            self.auto_scrolled_at = None;
+    pub fn advance_autoscroll(&mut self, now: Instant) {
+        self.has_autoscrolled = false;
+        let Some(velocity) = self.find_autoscroll() else {
+            self.autoscrolled_at = None;
             return;
         };
         if let Mode::Dragging(Drag::Text {
@@ -698,10 +698,10 @@ impl Shell {
         {
             self.select_text_to_pointer(view_index, unit, Some(origin));
         }
-        let elapsed = self.auto_scrolled_at.map_or(Duration::ZERO, |previous| {
-            now.duration_since(previous).min(MAX_AUTO_SCROLL_STEP)
+        let elapsed = self.autoscrolled_at.map_or(Duration::ZERO, |previous| {
+            now.duration_since(previous).min(MAX_AUTOSCROLL_STEP)
         });
-        self.auto_scrolled_at = Some(now);
+        self.autoscrolled_at = Some(now);
         let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let metrics = &mut self.fonts.metrics;
         let Some(view) = self.tabs[self.active].views.get_mut(velocity.view_index) else {
@@ -713,7 +713,7 @@ impl Shell {
         for AxisVelocity { bar, speed } in velocity.axes.into_iter().flatten() {
             let scrolls = &mut view.input.scrolls;
             let delta_px = -scrolls.take_whole_px(bar, speed * elapsed.as_secs_f64());
-            self.has_auto_scrolled |= if velocity.scrolls_field {
+            self.has_autoscrolled |= if velocity.scrolls_field {
                 view.scroll_field_by(delta_px)
             } else {
                 view.input.scrolls.finish_glide(bar);
@@ -724,7 +724,7 @@ impl Shell {
 
     // @INVARIANT A glide that the scroll of a navigation started inside any solve, a hit test or a second solve after a
     // hover render included, starts a stopped clock at the time of that solve, so this step moves it by the time since then
-    pub fn step_scroll_glides(&mut self, now: Instant) {
+    pub fn advance_scroll_glides(&mut self, now: Instant) {
         let target_start = (self.tab_mut().views.iter_mut())
             .filter_map(|view| view.input.scrolls.take_target_glide_start())
             .min();
@@ -734,10 +734,10 @@ impl Shell {
         }
         let started = self.glided_at.or(target_start);
         let elapsed = started.map_or(Duration::ZERO, |previous| {
-            now.duration_since(previous).min(MAX_AUTO_SCROLL_STEP)
+            now.duration_since(previous).min(MAX_AUTOSCROLL_STEP)
         });
         for view in &mut self.tab_mut().views {
-            view.step_glides(elapsed);
+            view.advance_glides(elapsed);
         }
         self.glided_at = Some(now);
     }
@@ -804,7 +804,7 @@ impl Shell {
         self.workers.start_frame();
         self.has_adopted_job = false;
         self.deadline_wait_us = 0.0;
-        self.exchange_worker_jobs();
+        self.receive_worker_replies();
         let rects = self.calculate_view_rects();
         let awaits_opening_frames = mem::take(&mut self.awaits_opening_frames);
         let mut awaited = [false; MAX_VIEWS];
@@ -881,7 +881,7 @@ impl Shell {
         let views = || self.tabs.iter().flat_map(|tab| &tab.views);
         (slot.images).retire_ended_views(|view_serial| views().any(|view| view.serial() == view_serial));
         self.release_lost_capture();
-        self.end_lost_auto_scroll();
+        self.end_lost_autoscroll();
         if let Mode::Dragging(Drag::Guest { view_index, .. } | Drag::ZoomSlider { view_index, .. }) = self.mode
             && view_index >= self.tab().views.len()
         {
@@ -952,7 +952,7 @@ impl Shell {
         self.devtools.driver_info = driver_info.to_owned();
     }
 
-    pub fn record_pointer(&mut self, position: PhysicalPosition<f64>) -> bool {
+    pub fn apply_pointer_move(&mut self, position: PhysicalPosition<f64>) -> bool {
         // Wayland and X11 send a fraction, and a pointer a fraction left of the window lies on the pixel before it
         let pointer_x = position.x.floor().clamp(i16::MIN.into(), i16::MAX.into()) as i16;
         let pointer_y = position.y.floor().clamp(i16::MIN.into(), i16::MAX.into()) as i16;
@@ -990,13 +990,13 @@ impl Shell {
                 }
                 let selected = self.select_text_to_pointer(view_index, unit, Some(origin));
                 let shell_hot_id = self.find_shell_hot_id();
-                return selected || self.has_auto_scroll_room() || self.has_hover_changed(shell_hot_id);
+                return selected || self.has_autoscroll_room() || self.has_hover_changed(shell_hot_id);
             }
-            Mode::Dragging(Drag::AutoScroll { origin, .. }) => {
+            Mode::Dragging(Drag::Autoscroll { origin, .. }) => {
                 let deadzone_px = self.to_device(AUTOSCROLL_DEADZONE_PX);
                 let is_past_deadzone = (origin.iter().zip([pointer_x, pointer_y]))
                     .any(|(&from, to)| i32::from(from.abs_diff(to)) > deadzone_px);
-                if let Mode::Dragging(Drag::AutoScroll {
+                if let Mode::Dragging(Drag::Autoscroll {
                     moved_past_deadzone, ..
                 }) = &mut self.mode
                 {
@@ -1079,15 +1079,15 @@ impl Shell {
         if !is_pressed {
             self.release_guest_button(button);
         }
-        // @INVARIANT A left release drops every pressed id before a drag can take the release, so an auto_scroll
+        // @INVARIANT A left release drops every pressed id before a drag can take the release, so an autoscroll
         // that began under a held button leaves no element painted as pressed
         let was_pressed = button == MouseButton::Left && !is_pressed && self.release_pressed_ids();
-        if let Mode::Dragging(Drag::AutoScroll {
+        if let Mode::Dragging(Drag::Autoscroll {
             moved_past_deadzone, ..
         }) = self.mode
         {
             let ends = is_pressed || (button == MouseButton::Middle && moved_past_deadzone);
-            return (ends && self.end_auto_scroll()) || was_pressed;
+            return (ends && self.end_autoscroll()) || was_pressed;
         }
         if is_pressed && button != MouseButton::Left {
             self.clicks = None;
@@ -1110,7 +1110,7 @@ impl Shell {
                 let dismissed = self.dismiss_on_press(self.find_shell_hot_id());
                 let acted = self.close_tab_under_pointer(window_w, window_h)
                     || self.press_link(button)
-                    || self.start_auto_scroll();
+                    || self.start_autoscroll();
                 acted || dismissed
             }
             (MouseButton::Middle, false) => self.release_link(button, window_w, window_h),
@@ -1172,7 +1172,7 @@ impl Shell {
         if let Some(index) = self.capture().map(|capture| capture.view_index) {
             return self.send_wheel(index, delta);
         }
-        if self.end_auto_scroll() {
+        if self.end_autoscroll() {
             return true;
         }
         let tooltips_hid = self.silence_tooltips();
@@ -1201,7 +1201,7 @@ impl Shell {
                     || released;
             }
         }
-        if event.logical_key == Key::Named(NamedKey::Escape) && self.end_auto_scroll() {
+        if event.logical_key == Key::Named(NamedKey::Escape) && self.end_autoscroll() {
             return true;
         }
         // @INVARIANT A key hides a shown tooltip, and Esc that hid one the last solve drew goes no further, as WCAG 1.4.13 asks
@@ -1286,7 +1286,7 @@ impl Shell {
             }
         }
         let has_woken_picture = self.wake_picture_retries(now);
-        let has_shown_arrival = self.exchange_worker_jobs();
+        let has_shown_arrival = self.receive_worker_replies();
         let has_hidden_title = self.waits_hidden_title && self.take_hidden_title_draw(now);
         let tooltips_shown = self.advance_tooltips(now);
         let mut bar_closed = false;
@@ -1786,7 +1786,7 @@ impl Shell {
     // @INVARIANT A View opened while the window is hidden is hidden before its opening frame, so the frame carries
     // FRAME_INPUT_HIDDEN
     fn send_view_opening_frame(&mut self, index: usize, window_w: u32, window_h: u32) {
-        self.sync_visibility();
+        self.update_visibility();
         if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h, true) {
             self.workers.send_job(job);
             self.awaits_opening_frames = true;
@@ -1845,8 +1845,8 @@ impl Shell {
         has_shown
     }
 
-    // Expire timed-out FIFO calls ahead of `exchange_worker_jobs` so the View's next frame delivers `Timeout`, and return
-    // `true` when a visible View received one
+    // Expire timed-out FIFO calls ahead of `receive_worker_replies` so the View's next frame delivers `Timeout`, and
+    // return `true` when a visible View received one
     fn expire_waiting_calls(&mut self, now: Instant) -> bool {
         let mut has_shown = false;
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
@@ -2185,7 +2185,7 @@ impl Shell {
     // A job stored for a View on screen goes to the View the moment it hides, so its hidden frame follows. Only a View of
     // the active tab that hides lets go of the keys and the buttons, because leave_active_tab lets go for a tab that hides
     // and a View loaded into a tab in the background held none
-    fn sync_visibility(&mut self) {
+    fn update_visibility(&mut self) {
         let mut has_hidden_view = false;
         for tab_index in 0..self.tabs.len() {
             let is_hidden = self.is_window_hidden || tab_index != self.active;
@@ -2348,7 +2348,7 @@ impl Shell {
         let solve_started = Instant::now();
         let mut solved = self.solve_view(index, view_rect, has_pointer, primitives);
         // The rows of a catalog that a scroll brought near its view are written and drawn in the frame of that scroll
-        if self.view_mut(index).move_catalog_rows() {
+        if self.view_mut(index).update_catalog_rows() {
             solved = self.solve_view(index, view_rect, has_pointer, primitives);
         }
         let mut solve_us = calculate_elapsed_us(solve_started);
@@ -2370,7 +2370,7 @@ impl Shell {
         // @INVARIANT The pictures of a View are placed once per frame after its last solve, so each uploads at most once per
         // frame and the next View stages its pixels after them
         solved.dropped_primitives += view.place_images(images, staging, primitives);
-        let elements = view.count_elements();
+        let elements = view.element_count();
         let devtools = &mut self.devtools;
         devtools.timings.views_solve_us += solve_us;
         if is_active {
@@ -2411,8 +2411,8 @@ impl Shell {
             })
     }
 
-    fn has_auto_scroll_room(&self) -> bool {
-        let Some(velocity) = self.find_auto_scroll() else {
+    fn has_autoscroll_room(&self) -> bool {
+        let Some(velocity) = self.find_autoscroll() else {
             return false;
         };
         let view = self.tab().views.get(velocity.view_index);
@@ -2427,7 +2427,7 @@ impl Shell {
         })
     }
 
-    fn find_auto_scroll(&self) -> Option<ScrollVelocity> {
+    fn find_autoscroll(&self) -> Option<ScrollVelocity> {
         let velocity = match self.mode {
             Mode::Dragging(Drag::Text {
                 view_index: Some(view_index),
@@ -2450,7 +2450,7 @@ impl Shell {
                     scrolls_field: true,
                 }
             }
-            Mode::Dragging(Drag::AutoScroll {
+            Mode::Dragging(Drag::Autoscroll {
                 view_index,
                 bars,
                 origin,
@@ -2657,7 +2657,7 @@ impl Shell {
             ZOOM_IN | ZOOM_OUT => {
                 let index = self.tab().active_view;
                 let steps = if id == ZOOM_IN { 1 } else { -1 };
-                let zoom_pct = find_zoom_step(self.view_zoom_pct(index), steps);
+                let zoom_pct = calculate_zoom_step(self.view_zoom_pct(index), steps);
                 self.zoom_view(index, zoom_pct);
             }
             OPEN_LICENSES => {
@@ -2787,7 +2787,7 @@ impl Shell {
     // caret or a selection placed before that frame solves the pane first
     fn solve_view_hit_test(&mut self, index: usize) {
         let view = self.view(index);
-        if view.solver().count_solved_nodes() < view.count_elements() {
+        if view.solver().count_solved_nodes() < view.element_count() {
             let view_rect = self.calculate_view_rects()[index];
             let has_pointer = self.pointer_view == Some(index);
             self.solve_view(index, view_rect, has_pointer, &mut []);
@@ -2889,8 +2889,8 @@ impl Shell {
         let inspected = self
             .find_inspected_element()
             .filter(|_| devtools.is_showing(DevToolsTab::Elements));
-        let auto_scroll_origin = match self.mode {
-            Mode::Dragging(Drag::AutoScroll { origin, .. }) => Some(origin),
+        let autoscroll_origin = match self.mode {
+            Mode::Dragging(Drag::Autoscroll { origin, .. }) => Some(origin),
             _ => None,
         };
 
@@ -2952,8 +2952,8 @@ impl Shell {
             if let Some(size) = &viewport_size {
                 write_viewport_size(ui, size, scale_permille);
             }
-            if let Some(origin) = auto_scroll_origin {
-                write_auto_scroll_ring(ui, origin, scale_permille);
+            if let Some(origin) = autoscroll_origin {
+                write_autoscroll_ring(ui, origin, scale_permille);
             }
             if let Some(tooltip) = &cut_tooltip {
                 *cut_tooltip_anchor = Some(write_cut_tooltip(ui, tooltip, scale_permille));
@@ -2986,7 +2986,7 @@ impl Shell {
         view_rects: &[ClipRect; 4],
         pointer_view: Option<usize>,
     ) -> Option<AddressPreview> {
-        // A drag returns from record_pointer before the hover check, so a preview would freeze or flash during it
+        // A drag returns from apply_pointer_move before the hover check, so a preview would freeze or flash during it
         let is_dragging = self.is_dragging() || matches!(self.mode, Mode::EditingAddress { is_dragging: true, .. });
         if self.has_capture() || is_dragging {
             return None;
@@ -3247,7 +3247,7 @@ impl Shell {
             let view = self.view_mut(index);
             let ids = view.collect_pointer_scroll_ids(pointer_x, pointer_y);
             view.input.key_scroll_id = ids.first().copied();
-            let clicked_id = self.view(index).hit_test(pointer_x, pointer_y);
+            let clicked_id = self.view(index).find_hot_id(pointer_x, pointer_y);
             // A disabled control takes the press once the View is active, so no click, no pressed paint, no
             // change of focus and no new selection follow, as for a press that only closes top layers or
             // that a modal layer takes
@@ -3269,7 +3269,7 @@ impl Shell {
                 self.build_pages();
                 return;
             }
-            if self.view(index).reads_settings()
+            if self.view(index).is_host_page()
                 && let Some(action) = find_settings_action(clicked_id, &self.settings.values)
             {
                 // A press on another control takes the focus from the field of the search app, which saves its draft
@@ -3284,7 +3284,7 @@ impl Shell {
                 self.apply_settings_action(index, action, window_w, window_h);
                 return;
             }
-            if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.view(index).reads_settings() {
+            if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.view(index).is_host_page() {
                 self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h);
                 return;
             }
@@ -3390,7 +3390,7 @@ impl Shell {
         true
     }
 
-    fn start_auto_scroll(&mut self) -> bool {
+    fn start_autoscroll(&mut self) -> bool {
         let Some(index) = self.find_pointer_view(self.find_shell_hot_id()) else {
             return false;
         };
@@ -3406,7 +3406,7 @@ impl Shell {
         let Some(bars) = bars.filter(|_| is_free) else {
             return false;
         };
-        self.mode = Mode::Dragging(Drag::AutoScroll {
+        self.mode = Mode::Dragging(Drag::Autoscroll {
             view_index: index,
             bars,
             origin: [self.input.pointer_x, self.input.pointer_y],
@@ -3419,17 +3419,17 @@ impl Shell {
         true
     }
 
-    fn end_auto_scroll(&mut self) -> bool {
-        let is_auto_scroll = matches!(self.mode, Mode::Dragging(Drag::AutoScroll { .. }));
-        if is_auto_scroll {
+    fn end_autoscroll(&mut self) -> bool {
+        let is_autoscroll = matches!(self.mode, Mode::Dragging(Drag::Autoscroll { .. }));
+        if is_autoscroll {
             self.mode = Mode::Idle;
         }
-        is_auto_scroll
+        is_autoscroll
     }
 
-    // The auto_scroll ends once its container leaves the frame or has no room left on the axes it moves
-    fn end_lost_auto_scroll(&mut self) {
-        if let Mode::Dragging(Drag::AutoScroll { view_index, bars, .. }) = self.mode
+    // The autoscroll ends once its container leaves the frame or has no room left on the axes it moves
+    fn end_lost_autoscroll(&mut self) {
+        if let Mode::Dragging(Drag::Autoscroll { view_index, bars, .. }) = self.mode
             && !self
                 .tab()
                 .views
@@ -3892,7 +3892,7 @@ impl Shell {
             Ok(view) => {
                 self.tabs.insert(self.active + 1, Tab::new(self.next_serial, view));
                 self.next_serial += 1;
-                self.sync_visibility();
+                self.update_visibility();
             }
             Err(message) => self.tab_mut().open_error = Some(message.into()),
         }
@@ -4022,7 +4022,7 @@ impl Shell {
             }
             PinFailureAction::StartNewStore => {
                 if let LoadError::PinStore(PinStoreError::Damaged(_)) = error {
-                    match self.pins.set_damaged_file_aside() {
+                    match self.pins.move_damaged_file_aside() {
                         Ok(()) => self.reload_view(index, window_w, window_h),
                         Err(message) => self.tab_mut().open_error = Some(message.into()),
                     }
@@ -4081,7 +4081,7 @@ impl Shell {
         let settings = &self.settings;
         let metrics = &mut self.fonts.metrics;
         let views = self.tabs.iter_mut().flat_map(|tab| tab.views.iter_mut());
-        for view in views.filter(|view| view.reads_settings()) {
+        for view in views.filter(|view| view.is_host_page()) {
             view.build_page(settings, metrics);
         }
     }
@@ -4170,7 +4170,7 @@ impl Shell {
         if whole == 0.0 {
             return false;
         }
-        let zoom_pct = find_zoom_step(self.view_zoom_pct(index), whole as i32);
+        let zoom_pct = calculate_zoom_step(self.view_zoom_pct(index), whole as i32);
         self.zoom_view(index, zoom_pct)
     }
 
@@ -4225,7 +4225,7 @@ impl Shell {
             };
         }
         self.revealed_view = self.find_reveal_zone_view();
-        self.sync_visibility();
+        self.update_visibility();
     }
 
     fn find_tab_by_id(&self, shell_id: u64) -> Option<usize> {
@@ -4380,7 +4380,7 @@ impl Shell {
         // A page of the Host holds its field text, so an edit reaches the page and a guest frame does not carry it
         if holds_host_page {
             let text = field.edit.text().to_owned();
-            self.write_host_field(index, text);
+            self.set_host_field(index, text);
         } else {
             field.pending_flags |= FRAME_INPUT_TEXT_EDITED;
         }
@@ -4389,12 +4389,12 @@ impl Shell {
 
     // The filter of a catalog takes every edit, and the field of the search app keeps its text as a draft until the field
     // loses the focus or takes Enter
-    fn write_host_field(&mut self, index: usize, text: String) {
+    fn set_host_field(&mut self, index: usize, text: String) {
         if self.view(index).is_settings_page() {
             self.settings.search_draft = Some(SearchDraft { text, refusal: None });
             self.build_pages();
         } else {
-            self.view_mut(index).write_catalog_filter(&text);
+            self.view_mut(index).set_catalog_filter(&text);
         }
     }
 
@@ -4642,13 +4642,13 @@ impl Shell {
         if view.solver().find_focusable_index(id).is_none() {
             return false;
         }
-        if view.reads_settings()
+        if view.is_host_page()
             && let Some(action) = find_settings_action(id, &self.settings.values)
         {
             self.apply_settings_action(index, action, window_w, window_h);
             return true;
         }
-        if id == OPEN_KEYBOARD_SHORTCUTS && view.reads_settings() {
+        if id == OPEN_KEYBOARD_SHORTCUTS && view.is_host_page() {
             self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h);
             return true;
         }
@@ -4798,7 +4798,7 @@ impl Shell {
             return false;
         };
         let unit = pressed_unit.unwrap_or(edit.selection_unit());
-        let Some(byte) = self.shell_solver.hit_test_input_byte(
+        let Some(byte) = self.shell_solver.find_input_byte_at(
             address,
             self.input.pointer_x.into(),
             self.input.pointer_y.into(),
@@ -4828,7 +4828,7 @@ impl Shell {
         let pointer_y = i32::from(self.input.pointer_y);
         let extends_selection = origin.is_some();
         let picks_glyph_cell = unit != TextUnit::Char;
-        let Some(hit) = solver.hit_test_text_pos(
+        let Some(hit) = solver.find_text_pos_at(
             pointer_x,
             pointer_y,
             extends_selection,
@@ -4893,7 +4893,7 @@ impl Shell {
             self.clear_text_selections();
             let index = self.tab().active_view;
             let view = self.view_mut(index);
-            view.input.selection = build_whole_selection(view.count_elements());
+            view.input.selection = build_whole_selection(view.element_count());
         }
     }
 
@@ -5105,7 +5105,7 @@ impl Shell {
 
     fn find_shell_hot_id(&self) -> u64 {
         self.shell_solver
-            .hit_test(self.input.pointer_x.into(), self.input.pointer_y.into())
+            .find_hot_id(self.input.pointer_x.into(), self.input.pointer_y.into())
     }
 
     fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
@@ -5116,7 +5116,7 @@ impl Shell {
             || matches!(
                 self.mode,
                 Mode::Dragging(
-                    Drag::Divider(_) | Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::AutoScroll { .. }
+                    Drag::Divider(_) | Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::Autoscroll { .. }
                 )
             )
         {
@@ -5197,7 +5197,7 @@ impl Shell {
             return [0; FRAME_HOVER_IDS];
         }
         self.view(index)
-            .find_hover_ids(self.input.pointer_x.into(), self.input.pointer_y.into())
+            .collect_hover_ids(self.input.pointer_x.into(), self.input.pointer_y.into())
     }
 
     fn update_inspected_element(&mut self) -> bool {
@@ -5210,7 +5210,7 @@ impl Shell {
         let element_index = self
             .view(view_index)
             .solver()
-            .hit_test_index(self.input.pointer_x.into(), self.input.pointer_y.into());
+            .find_topmost_index_at(self.input.pointer_x.into(), self.input.pointer_y.into());
         let found = element_index.map(|element_index| InspectedElement {
             serial: self.tab().serial,
             view_index,
@@ -5244,9 +5244,9 @@ impl Shell {
             Mode::Dragging(Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::ZoomSlider { .. }) => {
                 return CursorIcon::Default;
             }
-            Mode::Dragging(Drag::AutoScroll { bars, origin, .. }) => {
+            Mode::Dragging(Drag::Autoscroll { bars, origin, .. }) => {
                 let speed = self.calculate_middle_scroll_speed(origin);
-                return pick_auto_scroll_cursor(bars, speed);
+                return pick_autoscroll_cursor(bars, speed);
             }
             _ => self.shell_hot_id,
         };
@@ -5277,7 +5277,7 @@ impl Shell {
         let [pointer_x, pointer_y] = capture.hidden_pointer.map(f64::from);
         self.release_guest_input();
         self.mode = Mode::Idle;
-        self.record_pointer(PhysicalPosition::new(pointer_x, pointer_y));
+        self.apply_pointer_move(PhysicalPosition::new(pointer_x, pointer_y));
         true
     }
 
@@ -5454,8 +5454,8 @@ impl Shell {
         let pointer = PointerEvent {
             x_subpx,
             y_subpx,
-            delta_x: delta[0],
-            delta_y: delta[1],
+            delta_x_subpx: delta[0],
+            delta_y_subpx: delta[1],
             pointer_kind: POINTER_KIND_MOUSE,
             buttons: self.input.pointer_buttons,
             action,
@@ -5473,7 +5473,7 @@ impl Shell {
         let modifiers = calculate_modifiers(self.modifiers);
         let view = self.view_mut(index);
         let wheel = calculate_wheel(delta, view.scale_permille());
-        if !view.accepts_guest_input() || [wheel.dx_subpx, wheel.dy_subpx] == [0, 0] {
+        if !view.accepts_guest_input() || [wheel.delta_x_subpx, wheel.delta_y_subpx] == [0, 0] {
             return false;
         }
         view.input.queue.push_wheel(wheel, modifiers);
@@ -5576,7 +5576,7 @@ enum Drag {
         view_index: usize,
         id: u64,
     },
-    AutoScroll {
+    Autoscroll {
         view_index: usize,
         bars: [Option<Scrollbar>; 2],
         origin: [i16; 2],
@@ -5603,8 +5603,8 @@ fn turn_wheel_sideways(delta: MouseScrollDelta) -> MouseScrollDelta {
     }
 }
 
-// The cursor of an auto_scroll points where the container moves on the axes of `bars`, and at rest shows those axes
-fn pick_auto_scroll_cursor(bars: [Option<Scrollbar>; 2], speed: [f64; 2]) -> CursorIcon {
+// The cursor of an autoscroll points where the container moves on the axes of `bars`, and at rest shows those axes
+fn pick_autoscroll_cursor(bars: [Option<Scrollbar>; 2], speed: [f64; 2]) -> CursorIcon {
     let sign = |axis: usize| match bars[axis] {
         Some(_) if speed[axis] < 0.0 => -1,
         Some(_) if speed[axis] > 0.0 => 1,
@@ -5664,7 +5664,7 @@ impl ClickSeries {
     }
 }
 
-// The speed of an auto_scroll on each axis it moves, with the container it moves there, or the text input with focus
+// The speed of an autoscroll on each axis it moves, with the container it moves there, or the text input with focus
 #[derive(Copy, Clone)]
 struct ScrollVelocity {
     view_index: usize,
@@ -5672,7 +5672,7 @@ struct ScrollVelocity {
     scrolls_field: bool,
 }
 
-// The bar an auto_scroll moves on one axis, and its speed there in device pixels a second
+// The bar an autoscroll moves on one axis, and its speed there in device pixels a second
 #[derive(Copy, Clone)]
 struct AxisVelocity {
     bar: Scrollbar,

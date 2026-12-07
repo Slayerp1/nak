@@ -289,7 +289,7 @@ impl Conn {
     }
 
     /// Returns the connection round-trip estimate once connected (from QUIC's estimator or the TCP handshake).
-    pub(super) fn find_rtt(&self) -> Option<Duration> {
+    pub(super) fn rtt(&self) -> Option<Duration> {
         match &self.link {
             Link::Quic(quic) => self.connected_at.map(|_| quic.connection.rtt()),
             Link::Tcp(tcp) => tcp.connect_rtt,
@@ -336,7 +336,7 @@ impl Conn {
         }
     }
 
-    pub(super) fn find_ping_deadline(&self) -> Option<Instant> {
+    pub(super) fn ping_deadline(&self) -> Option<Instant> {
         match &self.link {
             Link::Quic(quic) => quic.ping.map(|ping| ping.deadline),
             Link::Tcp(_) => None,
@@ -375,7 +375,7 @@ impl Conn {
         now >= probe.deadline
     }
 
-    pub(super) fn find_probe_deadline(&self) -> Option<Instant> {
+    pub(super) fn probe_deadline(&self) -> Option<Instant> {
         match &self.link {
             Link::Quic(quic) => quic.probe.map(|probe| probe.deadline),
             Link::Tcp(_) => None,

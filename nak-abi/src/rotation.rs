@@ -56,7 +56,7 @@ pub enum ChainError {
 }
 
 /// Builds the message of link `index` (from 1), which key `index - 1` of the chain of `genesis` signs.
-pub fn format_rotation_message(genesis: &[u8; 32], index: u32, new_pubkey: &[u8; 32]) -> [u8; ROTATION_MESSAGE_BYTES] {
+pub fn build_rotation_message(genesis: &[u8; 32], index: u32, new_pubkey: &[u8; 32]) -> [u8; ROTATION_MESSAGE_BYTES] {
     let mut message = [0; ROTATION_MESSAGE_BYTES];
     let (domain, rest) = message.split_at_mut(ROTATION_DOMAIN.len());
     let (genesis_bytes, rest) = rest.split_at_mut(32);
@@ -110,11 +110,7 @@ where
     for (link, index) in chain[32..].as_chunks::<ROTATION_LINK_BYTES>().0.iter().zip(1..) {
         let (new_pubkey, signature) = link.split_first_chunk::<32>().expect("a link of 96 bytes");
         let signature = signature.first_chunk::<64>().expect("a link of 96 bytes");
-        verify(
-            &signer,
-            &format_rotation_message(&genesis, index, new_pubkey),
-            signature,
-        )?;
+        verify(&signer, &build_rotation_message(&genesis, index, new_pubkey), signature)?;
         signer = *new_pubkey;
     }
     Ok(PublisherIdentity {

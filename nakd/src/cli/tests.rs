@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use super::{
-    Action, Console, SERVE, USAGE_EXIT_CODE, format_backend_help, format_help, parse_backend_options, parse_options,
-    read_binary_name, run_on,
+    Action, Console, SERVE, USAGE_EXIT_CODE, format_backend_help, format_help, parse_backend_options,
+    parse_binary_name, parse_options, run_on,
 };
 use crate::router::Router;
 use crate::startup::{BackendOptions, KeyFiles, ServeOptions, ServerLimits};
@@ -284,9 +284,9 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
 #[test]
 fn the_name_of_the_binary_comes_from_its_first_argument_into_the_usage_and_the_version() {
     let folder = Path::new("target").join("release");
-    assert_eq!(read_binary_name(Some(folder.join("nakd.exe").into())), "nakd");
-    assert_eq!(read_binary_name(Some(folder.join("my-app").into())), "my-app");
-    assert_eq!(read_binary_name(None), "nakd");
+    assert_eq!(parse_binary_name(Some(folder.join("nakd.exe").into())), "nakd");
+    assert_eq!(parse_binary_name(Some(folder.join("my-app").into())), "my-app");
+    assert_eq!(parse_binary_name(None), "nakd");
 
     let (code, _, err) = run(&[folder.join("nakd.exe").as_os_str(), OsStr::new("--port")]);
     assert_eq!(code, ExitCode::from(USAGE_EXIT_CODE));

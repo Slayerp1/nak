@@ -152,7 +152,7 @@ fn write_route(route: &str, flags: u16) {
     submit(Sqe {
         op: OP_NAVIGATE_ROUTE,
         flags,
-        path_ptr: buf.addr() as u32,
+        path_offset: buf.addr() as u32,
         path_len: route.len() as u32,
         ..Sqe::default()
     });

@@ -25,7 +25,7 @@ use nak_abi::nak_file::{
     TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
 };
 use nak_abi::queue::{OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY, Sqe};
-use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
+use nak_pack::{PublisherKeyFile, build_rotated_key_file, parse_publisher_key_file};
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const DATA_PICTURE: u32 = 1;
@@ -180,7 +180,7 @@ pub(crate) fn build_listed_image(key: &[u8; 32], app_id: u8, title: &str, descri
 pub(crate) fn build_rotated_key(rotations: u8) -> PublisherKeyFile {
     let mut key = parse_publisher_key_file(&TEST_KEY).unwrap();
     for rotation in 0..rotations {
-        key = parse_publisher_key_file(&rotate_key(&key, &[0x40 + rotation; 32]).unwrap()).unwrap();
+        key = parse_publisher_key_file(&build_rotated_key_file(&key, &[0x40 + rotation; 32]).unwrap()).unwrap();
     }
     key
 }
@@ -289,9 +289,9 @@ pub(crate) fn build_panic_lines_image(entries: &[(u16, &str)]) -> Vec<u8> {
             let sqe = Sqe {
                 user_data: if is_log { 0 } else { index as u64 + 1 },
                 op,
-                path_ptr: text_at,
+                path_offset: text_at,
                 path_len: text.len() as u32,
-                recv_ptr: recv[0],
+                recv_offset: recv[0],
                 recv_len: recv[1],
                 ..Sqe::default()
             };
@@ -679,7 +679,7 @@ pub(crate) fn build_navigating_input_image(elements: &[UiElement], edited: &[u8]
     let layout = SectionLayout::from_header(&header).unwrap();
     let navigation = |at: usize, len: usize| Sqe {
         op: OP_NAVIGATE_ROUTE,
-        path_ptr: layout.data_offset + (STATIC_FIELD_BYTES + at) as u32,
+        path_offset: layout.data_offset + (STATIC_FIELD_BYTES + at) as u32,
         path_len: len as u32,
         ..Sqe::default()
     };
@@ -705,9 +705,9 @@ pub(crate) fn build_request(op: u16, user_data: u64) -> Sqe {
         _ => Sqe {
             user_data,
             op,
-            path_ptr: 1,
+            path_offset: 1,
             path_len: 2,
-            recv_ptr: 1,
+            recv_offset: 1,
             recv_len: 64,
             ..Sqe::default()
         },

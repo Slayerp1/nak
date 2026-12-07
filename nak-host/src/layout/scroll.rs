@@ -117,7 +117,7 @@ impl LayoutSolver {
         if !scrolls.draws_scrollbars || self.frame.scroll_containers.is_empty() {
             return None;
         }
-        let top = self.hit_test_index(pointer_x, pointer_y)?;
+        let top = self.find_topmost_index_at(pointer_x, pointer_y)?;
         self.find_scrollbar_around(top, pointer_x, pointer_y, scrolls)
     }
 
@@ -870,7 +870,7 @@ impl LayoutSolver {
         let Some(at) = self.frame.find_virtual_list(index) else {
             return h;
         };
-        let scale_permille = self.frame.find_block_scale(index);
+        let scale_permille = self.frame.calculate_block_scale(index);
         let padding = self.frame.elements()[index].padding;
         let pads = i64::from(padding[0]) + i64::from(padding[2]);
         let list = &mut self.frame.virtual_lists[at];

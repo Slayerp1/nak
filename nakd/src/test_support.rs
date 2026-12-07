@@ -21,7 +21,7 @@ use nak_abi::nak_file::{
     SYM_TAG_PREFIX, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
 };
 use nak_abi::wire::{Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP};
-use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
+use nak_pack::{PublisherKeyFile, build_rotated_key_file, parse_publisher_key_file};
 
 use crate::core::{AcceptedLink, BackendSetup, LinkId, LinkState, ServerConfigs, ServerCore};
 use crate::os::raise_open_file_limit;
@@ -252,7 +252,7 @@ pub(crate) fn build_rotated_image(key: &PublisherKeyFile, title: Option<&str>) -
 
 pub(crate) fn build_rotated_key() -> PublisherKeyFile {
     let genesis = parse_publisher_key_file(&PUBLISHER_KEY).expect("a seed of 32 bytes reads");
-    let file = rotate_key(&genesis, &ROTATED_KEY).expect("the test key rotates");
+    let file = build_rotated_key_file(&genesis, &ROTATED_KEY).expect("the test key rotates");
     parse_publisher_key_file(&file).expect("a rotated key file reads back")
 }
 

@@ -97,7 +97,8 @@ pub const MAX_DATA_BSS_BYTES: u32 = 4 * 1024 * 1024;
 /// Protocol hard upper limit for the Guest Call Stack (4 MB).
 pub const MAX_STACK_BYTES: u32 = 4 * 1024 * 1024;
 /// Protocol lower limit for the Ephemeral Frame Arena (64 KB). The input region takes a quarter of it, which at this
-/// size holds the watches of `max_watch_entries`, a route of `MAX_ROUTE_BYTES` bytes and the room of the events.
+/// size holds the watches of `calculate_max_watch_entries`, a route of `MAX_ROUTE_BYTES` bytes and the room of the
+/// events.
 pub const MIN_FRAME_ARENA_BYTES: u32 = 64 * 1024;
 /// Protocol hard upper limit for the Ephemeral Frame Arena (16 MB).
 pub const MAX_FRAME_ARENA_BYTES: u32 = 16 * 1024 * 1024;

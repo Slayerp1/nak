@@ -77,9 +77,9 @@ pub(crate) fn play_sqes(data: &[u8]) -> bool {
         let [path_len, meta_len] = calculate_copied_lens(&sqe);
         let send_len = if sends_request(&sqe) { sqe.send_len as usize } else { 0 };
         let copies = [
-            (sqe.path_ptr, path_len, entry.path),
-            (sqe.meta_ptr, meta_len, entry.meta),
-            (sqe.send_ptr, send_len, &entry.body[..]),
+            (sqe.path_offset, path_len, entry.path),
+            (sqe.meta_offset, meta_len, entry.meta),
+            (sqe.send_offset, send_len, &entry.body[..]),
         ];
         for (ptr, len, copied) in copies {
             assert_eq!(copied.len(), len, "a copy holds the length its Sqe names");

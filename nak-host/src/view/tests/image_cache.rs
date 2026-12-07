@@ -49,7 +49,7 @@ fn an_answer_that_keeps_the_instance_puts_its_image_back_into_the_cache_and_a_ca
     let serial = view.serial();
     let other = RemoteAddress::parse(OTHER_ADDRESS).unwrap();
     for at in 0..MAX_IMAGES {
-        net.keep_image(&other, &format!("s{at}"), [0; 32], b"image");
+        net.insert_image(&other, &format!("s{at}"), [0; 32], b"image");
     }
     assert!(!view.start_load(build_kept_request(), &net, &mut pins));
     assert_eq!(sent.take_cached_sha256(), None, "the image is evicted");

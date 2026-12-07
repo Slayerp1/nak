@@ -784,7 +784,7 @@ fn measure_image_cache_keep() {
         let name = format!("image cache keep, {file} of {} bytes", image.len());
         measure(&name, "keep", || {
             for _ in 0..MEASURED_CACHE_KEEPS {
-                net.keep_image(&remote, "", [0; 32], black_box(&image));
+                net.insert_image(&remote, "", [0; 32], black_box(&image));
             }
             MEASURED_CACHE_KEEPS
         });
@@ -1329,7 +1329,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
 #[ignore]
 fn measure_dashboard_solve_cache() {
     let mut view = open_dashboard_view();
-    let elements = view.count_elements() as u64;
+    let elements = view.element_count() as u64;
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     let narrower_rect = ClipRect::from_viewport(0, 0, VIEW_W - 1, VIEW_H);
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];

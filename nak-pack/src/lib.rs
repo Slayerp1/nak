@@ -21,8 +21,8 @@ use nak_abi::nak_file::{
     parse_padded_metadata, validate_metadata_str,
 };
 use nak_abi::rotation::{
-    ChainError, MAX_KEY_CHAIN_BYTES, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_BYTES, PublisherIdentity,
-    format_rotation_message, validate_chain_signer, verify_key_chain,
+    ChainError, MAX_KEY_CHAIN_BYTES, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_BYTES, PublisherIdentity, build_rotation_message,
+    validate_chain_signer, verify_key_chain,
 };
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 
@@ -218,7 +218,7 @@ pub fn parse_publisher_key_file(bytes: &[u8]) -> Result<PublisherKeyFile, String
     })
 }
 
-pub fn rotate_key(current: &PublisherKeyFile, new_seed: &[u8; 32]) -> Result<Vec<u8>, String> {
+pub fn build_rotated_key_file(current: &PublisherKeyFile, new_seed: &[u8; 32]) -> Result<Vec<u8>, String> {
     let links = usize::from(current.identity.chain_len);
     if links >= MAX_KEY_ROTATIONS {
         return Err(format!(
@@ -226,7 +226,7 @@ pub fn rotate_key(current: &PublisherKeyFile, new_seed: &[u8; 32]) -> Result<Vec
         ));
     }
     let new_pubkey = derive_pubkey(new_seed);
-    let message = format_rotation_message(&current.identity.genesis, links as u32 + 1, &new_pubkey);
+    let message = build_rotation_message(&current.identity.genesis, links as u32 + 1, &new_pubkey);
     let signature = SigningKey::from_bytes(&current.seed).sign(&message);
     let chain = current.key_chain().unwrap_or(current.identity.genesis.as_slice());
     let file = [new_seed.as_slice(), chain, &new_pubkey, &signature.to_bytes()].concat();
@@ -838,7 +838,7 @@ mod tests {
         build_guests();
         let elf = read_guest_elf("hello");
         let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
-        let rotated = parse_publisher_key_file(&rotate_key(&genesis, &[0x40; 32]).unwrap()).unwrap();
+        let rotated = parse_publisher_key_file(&build_rotated_key_file(&genesis, &[0x40; 32]).unwrap()).unwrap();
         let options = PackOptions {
             key_chain: rotated.key_chain(),
             ..PackOptions::default()
@@ -866,7 +866,7 @@ mod tests {
         let flags_at = manifest as usize + offset_of!(NakManifestSection, flags);
         let description_at = manifest as usize + offset_of!(NakManifestSection, description);
         let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
-        let rotated = parse_publisher_key_file(&rotate_key(&genesis, &[0x40; 32]).unwrap()).unwrap();
+        let rotated = parse_publisher_key_file(&build_rotated_key_file(&genesis, &[0x40; 32]).unwrap()).unwrap();
         let options = PackOptions {
             key_chain: rotated.key_chain(),
             ..PackOptions::default()

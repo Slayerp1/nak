@@ -203,9 +203,9 @@ impl World {
         let sqe = Sqe {
             user_data: self.raw_sends,
             op: OP_QUERY,
-            path_ptr: 1,
+            path_offset: 1,
             path_len: path.len() as u32,
-            recv_ptr: (self.raw_sends as u32) * RAW_RECV_BYTES,
+            recv_offset: (self.raw_sends as u32) * RAW_RECV_BYTES,
             recv_len: RAW_RECV_BYTES,
             ..Sqe::default()
         };

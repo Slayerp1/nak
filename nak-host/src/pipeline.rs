@@ -15,7 +15,7 @@ use ash::vk;
 use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::{FILES, PNG, build_dnl_jpeg, encode_png};
 use crate::encoded_images::{EncodedImages, MAX_ENCODED_BYTES, calculate_level_bytes, decode_levels, parse_header};
-use crate::glyphs::{GLYPH_PAGES_BYTES, HostFonts};
+use crate::glyphs::{GLYPH_PAGE_PAIR_BYTES, HostFonts};
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW};
 use crate::input_region::{InputQueue, write_input_region};
 use crate::layout::tests::{
@@ -583,7 +583,7 @@ fn unpack_rgba(color: u32) -> [u8; 4] {
 }
 
 fn read_glyph_pages(fonts: &mut HostFonts) -> Vec<u8> {
-    let mut glyph_pages = vec![0; GLYPH_PAGES_BYTES];
+    let mut glyph_pages = vec![0; GLYPH_PAGE_PAIR_BYTES];
     fonts.glyphs.write_staged(&mut glyph_pages);
     glyph_pages
 }
@@ -2073,7 +2073,7 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
         &mut primitives,
     );
     assert!(solved.emitted_primitives > 0);
-    assert_eq!(view.count_elements(), 5);
+    assert_eq!(view.element_count(), 5);
     drop(server);
     fs::remove_dir_all(&dir).expect("remove the served directory");
 }
@@ -3030,7 +3030,7 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     assert_eq!(find_modal_backdrop(&solver), None);
     let open_button = find_element_by_text(&instance, &solver, "Open Modal");
     let [x, y] = calculate_node_center(&solver, open_button);
-    let open_modal = solver.hit_test(x, y);
+    let open_modal = solver.find_hot_id(x, y);
     assert_ne!(open_modal, 0);
 
     let open = FrameContext {
@@ -3046,7 +3046,7 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     let title = find_element_by_text(&instance, &solver, "Modal");
     assert_eq!(solver.elements()[title].id, 0);
     let [x, y] = calculate_node_center(&solver, title);
-    let panel_click = solver.hit_test(x, y);
+    let panel_click = solver.find_hot_id(x, y);
     assert_eq!(panel_click, panel_id);
 
     let click_panel = FrameContext {
@@ -3057,7 +3057,7 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     solve_view(&mut solver, view_rect, 0);
     assert_eq!(find_modal_backdrop(&solver), Some(backdrop));
 
-    let backdrop_click = solver.hit_test(4, 4);
+    let backdrop_click = solver.find_hot_id(4, 4);
     assert_eq!(backdrop_click, backdrop_id);
     let click_backdrop = FrameContext {
         clicked_id: backdrop_click,
@@ -3075,12 +3075,12 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     let rect = solver.node_rect(backdrop);
     assert_eq!([rect.x, rect.y, rect.w, rect.h], [0, 0, view_w, view_h]);
     for [x, y] in [[0, 0], [view_w - 1, 0], [0, view_h - 1], [view_w - 1, view_h - 1]] {
-        assert_eq!(solver.hit_test(x, y), backdrop_id);
+        assert_eq!(solver.find_hot_id(x, y), backdrop_id);
     }
     assert_eq!(solver.node_rect(find_sticky_bar(solver.elements())).y, 0);
     let open_button = find_element_by_text(&instance, &solver, "Open Modal");
     let [x, y] = calculate_node_center(&solver, open_button);
-    assert_eq!(solver.hit_test(x, y), backdrop_id);
+    assert_eq!(solver.find_hot_id(x, y), backdrop_id);
 }
 
 // Catches a bar of the showcase that scrolls away with the page, a table that scrolls both ways whose header, corner, first
@@ -3124,7 +3124,7 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
     assert_eq!(totals.y + totals.h, port_bottom);
     let corner_index = find_element(&solver, SHOWCASE_MAP_CORNER);
     let [x, y] = calculate_node_center(&solver, corner_index);
-    assert_eq!(solver.hit_test_index(x, y), Some(corner_index));
+    assert_eq!(solver.find_topmost_index_at(x, y), Some(corner_index));
 
     let scrolls = scroll_root(&solver, table_y + 40).add_offset(SHOWCASE_TABLE, HORIZONTAL, 100);
     solver.solve(view_rect, &scrolls, 0, 0, 0, None, None, fonts, &mut primitives);
@@ -3165,13 +3165,13 @@ fn showcase_bar_takes_the_pointer_from_a_control_that_scrolled_under_it() {
         let ys = under.y.max(bar_now.y)..(under.y + under.h).min(bar_now.y + bar_now.h);
         found = (ys.step_by(2))
             .flat_map(|y| xs.clone().step_by(2).map(move |x| [x, y]))
-            .find(|&[x, y]| solver.hit_test_index(x, y) == Some(bar));
+            .find(|&[x, y]| solver.find_topmost_index_at(x, y) == Some(bar));
         if found.is_some() {
             break;
         }
     }
     let [x, y] = found.expect("a control lies under the bar at a point between the children of the bar");
-    assert_eq!(solver.hit_test(x, y), 0);
+    assert_eq!(solver.find_hot_id(x, y), 0);
     assert_eq!(solver.find_hot_index(x, y), Some(bar));
 }
 
@@ -3197,7 +3197,7 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
     let bar_h = solver.node_rect(find_sticky_bar(solver.elements())).h;
     solve_view(&mut solver, view_rect, label_y - bar_h);
     let [x, y] = calculate_node_center(&solver, label);
-    let animate = solver.hit_test(x, y);
+    let animate = solver.find_hot_id(x, y);
     assert_ne!(animate, 0);
 
     let mut timestamp_us = SHOWCASE_START_US + SHOWCASE_GAP_US;

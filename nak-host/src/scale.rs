@@ -52,7 +52,7 @@ pub fn compose_scale(display_scale_permille: u16, zoom_pct: u16) -> u16 {
     scale.clamp(MIN_SCALE_PERMILLE.into(), MAX_SCALE_PERMILLE.into()) as u16
 }
 
-pub fn find_zoom_step(zoom_pct: u16, steps: i32) -> u16 {
+pub fn calculate_zoom_step(zoom_pct: u16, steps: i32) -> u16 {
     let below = ZOOM_STEPS.partition_point(|&step| step <= zoom_pct);
     let index = below as i64 - 1 + i64::from(steps);
     let index = index.clamp(0, ZOOM_STEPS.len() as i64 - 1) as usize;
@@ -60,7 +60,7 @@ pub fn find_zoom_step(zoom_pct: u16, steps: i32) -> u16 {
 }
 
 /// The step closest to `zoom_pct`, the larger one when two are as close.
-pub fn find_nearest_zoom_step(zoom_pct: u16) -> u16 {
+pub fn calculate_nearest_zoom_step(zoom_pct: u16) -> u16 {
     let above = ZOOM_STEPS.partition_point(|&step| step < zoom_pct);
     let Some(&upper) = ZOOM_STEPS.get(above) else {
         return ZOOM_STEPS[ZOOM_STEPS.len() - 1];

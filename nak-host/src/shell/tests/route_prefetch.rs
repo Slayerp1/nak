@@ -65,7 +65,7 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
             "a frame of app2 delivered inside a wait for jobs keeps app1"
         );
     }
-    assert!(shell.exchange_worker_jobs());
+    assert!(shell.receive_worker_replies());
     assert_eq!(read_route(&shell), "/items/7");
     assert!(has_text(&shell, "page 7"), "app2 commits at the frame with its data");
     let back = shell.view(0).history().peek(-1).map(|entry| entry.address.clone());

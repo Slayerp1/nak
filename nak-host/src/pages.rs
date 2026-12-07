@@ -12,7 +12,7 @@ use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::FolderOwner;
 use crate::os::install::Installation;
 use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date};
-use crate::scale::{ZOOM_STEPS, find_nearest_zoom_step};
+use crate::scale::{ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{
     CloseLastView, FirstRun, HeldDataDir, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction, SettingsState,
@@ -382,7 +382,7 @@ impl CatalogPage {
         page
     }
 
-    pub fn write_filter(&mut self, text: &str) {
+    pub fn set_filter(&mut self, text: &str) {
         self.filter.replace_range(.., text);
         let needle = text.to_lowercase();
         let found = (self.apps.iter().enumerate())
@@ -392,7 +392,7 @@ impl CatalogPage {
         self.restart_rows();
     }
 
-    pub fn move_rows(&mut self, entry: &WatchEntry) -> bool {
+    pub fn update_rows(&mut self, entry: &WatchEntry) -> bool {
         let written = self.rows.range();
         self.rows.update(Some(entry), &self.list());
         self.rows.range() != written
@@ -738,7 +738,7 @@ pub fn find_zoom_slider_key(id: u64, logical_key: u32, values: &Settings) -> Opt
         logical_key,
         ..KeyEvent::default()
     };
-    let index = slider_step_from_key(find_zoom_step_index(zoom_pct), ZOOM_STEPS.len(), &event)?;
+    let index = slider_step_from_key(calculate_zoom_step_index(zoom_pct), ZOOM_STEPS.len(), &event)?;
     build_zoom_action(id, ZOOM_STEPS[index])
 }
 
@@ -1791,7 +1791,7 @@ fn write_zoom_setting(
                     ui.text(note_style, *note);
                 }
             });
-            let index = find_zoom_step_index(zoom_pct);
+            let index = calculate_zoom_step_index(zoom_pct);
             (ui.slider_steps(id, index, &ZOOM_STEPS))
                 .suffix("%")
                 .labels(&ZOOM_LABELS)
@@ -1862,8 +1862,8 @@ fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
     });
 }
 
-fn find_zoom_step_index(zoom_pct: u16) -> usize {
-    let zoom_pct = find_nearest_zoom_step(zoom_pct);
+fn calculate_zoom_step_index(zoom_pct: u16) -> usize {
+    let zoom_pct = calculate_nearest_zoom_step(zoom_pct);
     (ZOOM_STEPS.iter())
         .position(|&step| step == zoom_pct)
         .unwrap_or_default()
@@ -2385,7 +2385,7 @@ mod tests {
             ..Settings::default()
         };
         let step = |id: u64, usage: u8| find_zoom_slider_key(id, key::NAMED_BIT | u32::from(usage), &values);
-        let default_step = find_zoom_step_index(values.default_zoom_pct);
+        let default_step = calculate_zoom_step_index(values.default_zoom_pct);
         assert_eq!(
             step(DEFAULT_ZOOM_SLIDER, key::ARROW_RIGHT),
             Some(SettingsAction::SetDefaultZoom(ZOOM_STEPS[default_step + 1]))
@@ -2730,9 +2730,9 @@ mod tests {
             assert_eq!(read_look(solver.elements()[index]), expected, "element {index}");
             let rect = solver.node_rect(index);
             let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
-            assert_eq!(solver.hit_test(x, y), DISABLED_ID, "element {index}");
+            assert_eq!(solver.find_hot_id(x, y), DISABLED_ID, "element {index}");
             assert_eq!(solver.find_cursor_at(x, y), CURSOR_NOT_ALLOWED, "element {index}");
-            let pressed = solver.hit_test(x, y);
+            let pressed = solver.find_hot_id(x, y);
             assert!(find_settings_action(pressed, &Settings::default()).is_none());
         }
     }

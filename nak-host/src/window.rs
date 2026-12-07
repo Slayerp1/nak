@@ -172,14 +172,14 @@ impl ApplicationHandler for App {
                 } else if self.minimized_poll_at.is_none() {
                     self.set_window_state(false, self.is_stalled);
                 } else {
-                    self.sync_minimized_property(Instant::now(), false);
+                    self.update_minimized_property(Instant::now(), false);
                 }
                 self.apply_resize(event_loop);
             }
             WindowEvent::RedrawRequested => {
                 self.pending_redraw_since = None;
                 let size = self.window_size();
-                if !self.sync_minimized_property(Instant::now(), false) && self.take_paint(size) {
+                if !self.update_minimized_property(Instant::now(), false) && self.take_paint(size) {
                     self.draw(event_loop, FrameKind::Redraw);
                 }
             }
@@ -199,7 +199,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let arrived = Instant::now();
-                if self.shell.record_pointer(position) {
+                if self.shell.apply_pointer_move(position) {
                     self.request_input_frame("move", arrived);
                 }
             }
@@ -215,11 +215,11 @@ impl ApplicationHandler for App {
                 if self.shell.apply_focus_loss() {
                     self.request_redraw();
                 }
-                self.sync_minimized_property(Instant::now(), false);
+                self.update_minimized_property(Instant::now(), false);
             }
             WindowEvent::Focused(true) => {
                 if self.minimized_poll_at.is_some() {
-                    self.sync_minimized_property(Instant::now(), true);
+                    self.update_minimized_property(Instant::now(), true);
                 }
                 if self.shell.refresh_settings() {
                     self.request_redraw();
@@ -275,7 +275,7 @@ impl ApplicationHandler for App {
         let Some(size) = self.window_size() else {
             return;
         };
-        let has_shown_change = self.shell.exchange_worker_jobs();
+        let has_shown_change = self.shell.receive_worker_replies();
         match self.shell.apply_loads(size.width, size.height) {
             AppliedLoads::Change => self.request_immediate_redraw(),
             _ if has_shown_change => self.request_arrival_redraw(),
@@ -296,7 +296,7 @@ impl ApplicationHandler for App {
         }
         self.release_paced_redraw(now);
         let pacer_wake = self.pacer.find_wake_time();
-        let resize_wake = self.step_resize_run(event_loop, now);
+        let resize_wake = self.advance_resize_run(event_loop, now);
         let title_wake = self.update_title(now);
         let resource_wake = self.free_due_resources(event_loop, now);
         self.update_pointer_lock();
@@ -445,8 +445,8 @@ impl App {
         let frame_started = Instant::now();
         let is_on_tick = self.pacer.take_frame_on_tick();
         self.resize_frame_size = None;
-        self.shell.step_auto_scroll(frame_started);
-        self.shell.step_scroll_glides(frame_started);
+        self.shell.advance_autoscroll(frame_started);
+        self.shell.advance_scroll_glides(frame_started);
         // @PERF A window that stalled on the GPU only looks whether the GPU is free again, so a GPU that never frees an image
         // costs no second of the main thread per redraw on X11, where every request brings a RedrawRequested. A window that
         // stalled because the compositor sent no frame waits as long as any frame, since a look of 0 ns may find no image
@@ -606,7 +606,7 @@ impl App {
         }
     }
 
-    fn step_resize_run(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Option<Instant> {
+    fn advance_resize_run(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Option<Instant> {
         let scale_permille = self.shell.scale_permille();
         let run = self.resize_run.as_mut().filter(|_| !event_loop.exiting())?;
         if now >= run.ends_at {
@@ -735,7 +735,7 @@ impl App {
             .ok()
             .and_then(|handle| desktop::read_cursor_position(handle.as_raw()));
         match position {
-            Some(position) => self.shell.record_pointer(position),
+            Some(position) => self.shell.apply_pointer_move(position),
             None => self.shell.record_pointer_left(),
         };
         self.shell.open_dropped_file(path, size.width, size.height);
@@ -851,7 +851,7 @@ impl App {
     // X11 keeps the size and the RedrawRequested of a minimized window, and a frame there waits up to a second for an image,
     // so the window reads the state the window manager wrote before it draws. Windows gives a minimized window the size 0
     // and Wayland reports no state, so neither takes this path
-    fn sync_minimized_property(&mut self, now: Instant, requests_redraw: bool) -> bool {
+    fn update_minimized_property(&mut self, now: Instant, requests_redraw: bool) -> bool {
         let has_size = (self.window_size()).is_some_and(|size| size.width > 0 && size.height > 0);
         if !has_size {
             self.minimized_poll_at = None;
@@ -871,7 +871,7 @@ impl App {
     fn poll_minimized_property(&mut self, now: Instant) -> Option<Instant> {
         let poll_at = self.minimized_poll_at?;
         if now >= poll_at {
-            self.sync_minimized_property(now, true);
+            self.update_minimized_property(now, true);
         }
         self.minimized_poll_at
     }

@@ -189,7 +189,7 @@ impl FieldEdit {
     // @INVARIANT A text the guest wrote into its buffer replaces the copy of a field with focus and drops a departed edit,
     // and a text typed after the job left stays, cut to the capacity of the new frame, so the next splice never reaches
     // past the buffer that frame checked
-    fn sync_with_frame(&mut self, solver: &LayoutSolver, is_departed: bool) -> bool {
+    fn update_with_frame(&mut self, solver: &LayoutSolver, is_departed: bool) -> bool {
         let Some(input) = solver.find_text_input(self.id) else {
             return false;
         };
@@ -678,7 +678,7 @@ impl View {
         matches!(self.source, ViewSource::Page(_) | ViewSource::Catalog(_))
     }
 
-    pub fn reads_settings(&self) -> bool {
+    pub fn is_host_page(&self) -> bool {
         matches!(self.source, ViewSource::Page(_))
     }
 
@@ -791,12 +791,12 @@ impl View {
         }
     }
 
-    pub fn count_elements(&self) -> usize {
+    pub fn element_count(&self) -> usize {
         self.solver.elements().len()
     }
 
-    pub fn hit_test(&self, pointer_x: i32, pointer_y: i32) -> u64 {
-        self.solver.hit_test(pointer_x, pointer_y)
+    pub fn find_hot_id(&self, pointer_x: i32, pointer_y: i32) -> u64 {
+        self.solver.find_hot_id(pointer_x, pointer_y)
     }
 
     pub fn find_hot_index(&self, pointer_x: i32, pointer_y: i32) -> Option<u32> {
@@ -804,8 +804,8 @@ impl View {
         hot_index.map(|index| index as u32)
     }
 
-    pub fn find_hover_ids(&self, pointer_x: i32, pointer_y: i32) -> [u64; FRAME_HOVER_IDS] {
-        self.solver.find_hover_ids(pointer_x, pointer_y)
+    pub fn collect_hover_ids(&self, pointer_x: i32, pointer_y: i32) -> [u64; FRAME_HOVER_IDS] {
+        self.solver.collect_hover_ids(pointer_x, pointer_y)
     }
 
     pub fn find_cursor_at(&self, pointer_x: i32, pointer_y: i32) -> u8 {
@@ -971,7 +971,7 @@ impl View {
 
     /// The ids of the scroll containers around the element under the pointer, the innermost first.
     pub fn collect_pointer_scroll_ids(&self, pointer_x: i32, pointer_y: i32) -> Vec<u64> {
-        let index = self.solver.hit_test_index(pointer_x, pointer_y);
+        let index = self.solver.find_topmost_index_at(pointer_x, pointer_y);
         index.map_or_else(Vec::new, |index| self.collect_scroll_ids(index))
     }
 
@@ -1212,7 +1212,7 @@ impl View {
         let picks_glyph_cell = unit != TextUnit::Char;
         let byte = self
             .solver
-            .hit_test_input_byte(field.id, pointer_x, pointer_y, picks_glyph_cell, metrics);
+            .find_input_byte_at(field.id, pointer_x, pointer_y, picks_glyph_cell, metrics);
         if let Some(byte) = byte {
             field.edit.place_caret_by_unit(byte, pressed_unit);
             if is_past_edge {
@@ -1443,25 +1443,25 @@ impl View {
     // @PERF Stays out of `solve`, since a bool read there made the shell rows 6.5 % and 4.2 % slower at 125 %
     #[cold]
     #[inline(never)]
-    pub fn move_catalog_rows(&mut self) -> bool {
+    pub fn update_catalog_rows(&mut self) -> bool {
         let ViewSource::Catalog(catalog) = &mut self.source else {
             return false;
         };
         let Some(entry) = self.solver.find_list_entry() else {
             return false;
         };
-        if !catalog.move_rows(&entry) {
+        if !catalog.update_rows(&entry) {
             return false;
         }
         self.write_catalog_frame();
         true
     }
 
-    pub fn write_catalog_filter(&mut self, text: &str) {
+    pub fn set_catalog_filter(&mut self, text: &str) {
         let ViewSource::Catalog(catalog) = &mut self.source else {
             return;
         };
-        catalog.write_filter(text);
+        catalog.set_filter(text);
         self.input.scrolls.clear_offsets();
         self.write_catalog_frame();
     }
@@ -1650,8 +1650,8 @@ impl View {
         let held_focus = (self.held_focus.take())
             .filter(|held| held.focused_id == focused_id)
             .map_or(0, |held| held.id);
-        let dropped_field = self.sync_field_edit();
-        self.sync_keyboard_focus(dropped_field);
+        let dropped_field = self.update_field_edit();
+        self.update_keyboard_focus(dropped_field);
         match self.solver.requested_focus() {
             0 => held_focus,
             requested => requested,
@@ -1793,7 +1793,7 @@ impl View {
         // @PERF A copied frame reads the solve before it, so an idle View does not scan the hidden elements
         let focused_id = self.focused_id();
         if !is_copied && focused_id != 0 && self.solver.is_hidden_id(focused_id) {
-            self.sync_keyboard_focus(false);
+            self.update_keyboard_focus(false);
         }
         if let Some(field) = &mut self.input.field_edit
             && field.id == focused_id
@@ -2050,11 +2050,11 @@ impl View {
         }
     }
 
-    pub fn step_glides(&mut self, elapsed: Duration) {
-        self.input.scrolls.step_glides(elapsed);
+    pub fn advance_glides(&mut self, elapsed: Duration) {
+        self.input.scrolls.advance_glides(elapsed);
         let max_scroll = self.solver.field_max_scroll();
         if let Some(field) = &mut self.input.field_edit {
-            field.edit.step_glide(elapsed, max_scroll);
+            field.edit.advance_glide(elapsed, max_scroll);
         }
     }
 
@@ -2294,7 +2294,7 @@ impl View {
         let focus = if staged.is_running() { staged_focus } else { 0 };
         self.replace(*staged, request.write);
         self.arm_pending_scroll();
-        self.console.append(console);
+        self.console.merge(console);
         Some(focus)
     }
 
@@ -2726,7 +2726,7 @@ impl View {
             && !fetched.load.is_cached
         {
             link.net
-                .keep_image(&remote, &fetched.load.slug, fetched.publisher.genesis, &fetched.body);
+                .insert_image(&remote, &fetched.load.slug, fetched.publisher.genesis, &fetched.body);
         }
         let FetchedBody {
             body, load, publisher, ..
@@ -2840,7 +2840,7 @@ impl View {
                 };
                 if !body.load.is_cached {
                     link.net
-                        .keep_image(remote, &body.load.slug, body.publisher.genesis, &body.body);
+                        .insert_image(remote, &body.load.slug, body.publisher.genesis, &body.body);
                 }
                 if let ViewSource::Guest(guest) = &mut self.source {
                     guest.key.status = key_status;
@@ -3044,8 +3044,8 @@ impl View {
             return true;
         }
         self.reset_hold();
-        let dropped_field = self.sync_field_edit();
-        self.sync_keyboard_focus(dropped_field);
+        let dropped_field = self.update_field_edit();
+        self.update_keyboard_focus(dropped_field);
         false
     }
 
@@ -3337,8 +3337,8 @@ impl View {
         let mut ui = self.solver.begin_host_page_frame(focused_id);
         build(&self.source, &mut ui);
         self.arm_pending_scroll();
-        let dropped_field = self.sync_field_edit();
-        self.sync_keyboard_focus(dropped_field);
+        let dropped_field = self.update_field_edit();
+        self.update_keyboard_focus(dropped_field);
     }
 
     fn write_catalog_frame(&mut self) {
@@ -3400,7 +3400,7 @@ impl View {
 
     // @INVARIANT A View that stopped running and a field the guest dropped from its frame lose the focus and their departed edits
     // Returns whether the frame dropped the field with focus of a running guest
-    fn sync_field_edit(&mut self) -> bool {
+    fn update_field_edit(&mut self) -> bool {
         let is_running = self.is_running();
         let input = &mut self.input;
         if !is_running {
@@ -3411,15 +3411,15 @@ impl View {
         let solver = &self.solver;
         let had_field = input.field_edit.is_some();
         input.field_edit =
-            (input.field_edit.take()).and_then(|mut field| field.sync_with_frame(solver, false).then_some(field));
-        (input.departed_edits).retain_mut(|field| field.sync_with_frame(solver, true));
+            (input.field_edit.take()).and_then(|mut field| field.update_with_frame(solver, false).then_some(field));
+        (input.departed_edits).retain_mut(|field| field.update_with_frame(solver, true));
         had_field && input.field_edit.is_none()
     }
 
     // @INVARIANT A focus in a View that stopped running, outside the subtree of an open `A11Y_MODAL`, or on an element the
     // frame dropped or disabled goes, so Enter and Space never press a control behind a modal or in a frozen frame
     // @INVARIANT The focus ring is around the element with the focus or nowhere, so a View with no focus has no ring to move
-    fn sync_keyboard_focus(&mut self, dropped_field: bool) {
+    fn update_keyboard_focus(&mut self, dropped_field: bool) {
         let focused_id = self.focused_id();
         if focused_id == 0 && !dropped_field {
             return;
@@ -3512,7 +3512,7 @@ impl View {
 
     // The text area with focus when it lies under the pointer
     fn find_hot_text_area(&self, pointer_x: i32, pointer_y: i32) -> Option<u64> {
-        let hot_id = self.solver.hit_test(pointer_x, pointer_y);
+        let hot_id = self.solver.find_hot_id(pointer_x, pointer_y);
         let field = self.input.field_edit.as_ref();
         let field = field.filter(|field| field.id == hot_id && field.edit.is_multiline());
         field.map(|field| field.id)
@@ -3629,7 +3629,7 @@ impl Guest {
         self.verify_us
     }
 
-    pub fn broken_images(&self) -> usize {
+    pub fn broken_image_count(&self) -> usize {
         self.broken_images + self.paths.broken_slots()
     }
 
@@ -3855,7 +3855,7 @@ impl RenderJob {
     // Drain each `Completion` buffer immediately after copying to avoid holding duplicate copies across `render()`
     fn store_completion_bodies(&mut self) -> Result<(), GuestFault> {
         for write in self.completion_writes.drain(..) {
-            self.instance.store_heap_bytes(write.recv_ptr, &write.body)?;
+            self.instance.store_heap_bytes(write.recv_offset, &write.body)?;
         }
         Ok(())
     }

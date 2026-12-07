@@ -107,7 +107,7 @@ pub fn write_app_route(out: &mut impl fmt::Write, slug: &str, route: &str) -> fm
 }
 
 /// Sorts `target` by its start. The `nak` scheme is read in any ASCII case, two slashes after it before one.
-pub fn parse_link_target(target: &str) -> LinkKind<'_> {
+pub fn classify_link_target(target: &str) -> LinkKind<'_> {
     if target.starts_with(['/', '?', '#']) {
         return LinkKind::Route(split_route(target));
     }

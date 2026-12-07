@@ -212,11 +212,11 @@ impl Query {
             op: OP_QUERY,
             flags,
             timeout_ms: request.timeout_ms,
-            path_ptr: written.path_ptr,
+            path_offset: written.path_offset,
             path_len: written.path_len,
-            meta_ptr: written.meta_ptr,
+            meta_offset: written.meta_offset,
             meta_len: written.meta_len,
-            recv_ptr: slot.block,
+            recv_offset: slot.block,
             recv_len: calculate_class_size(usize::from(slot.class)),
             ..Sqe::default()
         };

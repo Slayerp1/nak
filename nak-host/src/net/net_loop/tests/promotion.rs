@@ -267,7 +267,7 @@ fn a_cancelled_quic_job_clears_its_probe_while_a_job_drains_on_tcp() {
     rig.take_over_on_quic(2);
     let deadline = rig
         .find_live_conn(Transport::Quic)
-        .find_probe_deadline()
+        .probe_deadline()
         .expect("a job on a reused connection arms the probe");
     rig.net_loop.cancel_job(2);
     rig.now = deadline;
@@ -577,7 +577,7 @@ fn a_quic_connection_pings_at_its_keep_alive_time_while_a_long_call_is_out() {
     rig.race(vec![rig.create_job(1)], rig.build_quic_client());
     rig.win_on_tcp();
     rig.take_over_on_quic(2);
-    assert_eq!(rig.find_live_conn(Transport::Quic).find_ping_deadline(), None);
+    assert_eq!(rig.find_live_conn(Transport::Quic).ping_deadline(), None);
     let mut long = build_call_job(3, WIRE_OP_QUERY, 1, rig.now);
     long.deadline = Some(rig.now + Duration::from_secs(60));
     if let JobKind::Query(call) = &mut long.kind {
@@ -592,11 +592,11 @@ fn a_quic_connection_pings_at_its_keep_alive_time_while_a_long_call_is_out() {
         let conn = rig.find_live_conn(Transport::Quic).quic_mut().unwrap();
         conn.connection.stats().frame_tx.ping
     };
-    let deadline = (rig.find_live_conn(Transport::Quic).find_ping_deadline()).unwrap();
+    let deadline = (rig.find_live_conn(Transport::Quic).ping_deadline()).unwrap();
     let pings = count_pings(&mut rig);
     rig.now = deadline;
     rig.turn();
-    let next = rig.find_live_conn(Transport::Quic).find_ping_deadline();
+    let next = rig.find_live_conn(Transport::Quic).ping_deadline();
     assert_eq!(next, Some(deadline + KEEP_ALIVE_INTERVAL));
     rig.exchange_quic();
     assert!(count_pings(&mut rig) > pings);
@@ -619,11 +619,11 @@ fn a_silent_server_after_a_quic_keep_alive_ping_fails_at_the_probe_deadline() {
     assert_eq!(rig.calls[0].0, 3);
     assert_eq!(rig.calls[0].1.code, 0);
 
-    let ping_at = (rig.find_live_conn(Transport::Quic).find_ping_deadline()).unwrap();
+    let ping_at = (rig.find_live_conn(Transport::Quic).ping_deadline()).unwrap();
     rig.now = ping_at;
     rig.turn();
     let probe_at =
-        (rig.find_live_conn(Transport::Quic).find_probe_deadline()).expect("a keep-alive PING arms the liveness probe");
+        (rig.find_live_conn(Transport::Quic).probe_deadline()).expect("a keep-alive PING arms the liveness probe");
     assert_eq!(probe_at, ping_at + HANDSHAKE_TIMEOUT);
 
     // A 500 ms ACK gap past the old 250 ms idle-reuse floor must leave the open stream live and clear the probe once a
@@ -634,14 +634,14 @@ fn a_silent_server_after_a_quic_keep_alive_ping_fails_at_the_probe_deadline() {
     rig.quic.write_streams(b"ok");
     rig.exchange_quic();
     rig.turn();
-    assert_eq!(rig.find_live_conn(Transport::Quic).find_probe_deadline(), None);
+    assert_eq!(rig.find_live_conn(Transport::Quic).probe_deadline(), None);
 
     // On the next silent interval, the server drops every datagram after the PING, so the open stream must end at
     // `next_ping_at + HANDSHAKE_TIMEOUT` rather than waiting for the full 60 s idle timeout
-    let next_ping_at = (rig.find_live_conn(Transport::Quic).find_ping_deadline()).unwrap();
+    let next_ping_at = (rig.find_live_conn(Transport::Quic).ping_deadline()).unwrap();
     rig.now = next_ping_at;
     rig.turn();
-    let next_probe_at = (rig.find_live_conn(Transport::Quic).find_probe_deadline())
+    let next_probe_at = (rig.find_live_conn(Transport::Quic).probe_deadline())
         .expect("the next keep-alive PING arms the liveness probe");
     assert_eq!(next_probe_at, next_ping_at + HANDSHAKE_TIMEOUT);
 
@@ -861,7 +861,7 @@ fn a_quic_read_of_0_bytes_hands_on_nothing_and_a_closed_stream_stops_the_pings()
     rig.exchange_quic();
     rig.turn();
     assert_eq!(rig.calls.len(), 1);
-    assert!(rig.find_live_conn(Transport::Quic).find_ping_deadline().is_some());
+    assert!(rig.find_live_conn(Transport::Quic).ping_deadline().is_some());
     rig.commands
         .send(Command::ReadStream { ticket: 3, max_len: 0 })
         .unwrap();
@@ -869,7 +869,7 @@ fn a_quic_read_of_0_bytes_hands_on_nothing_and_a_closed_stream_stops_the_pings()
     assert_eq!(rig.calls.len(), 1);
     rig.commands.send(Command::Cancel { ticket: 3 }).unwrap();
     rig.turn();
-    assert_eq!(rig.find_live_conn(Transport::Quic).find_ping_deadline(), None);
+    assert_eq!(rig.find_live_conn(Transport::Quic).ping_deadline(), None);
 }
 
 // Catches a held picture on the TCP side that waits for the next event of that connection once the admitted picture on

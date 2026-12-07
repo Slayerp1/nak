@@ -36,6 +36,10 @@ impl DataDir {
     pub fn is_portable(&self) -> bool {
         self.source == PORTABLE_SOURCE
     }
+
+    pub fn is_named(&self) -> bool {
+        self.source == FLAG_SOURCE || self.source == VARIABLE_SOURCE
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

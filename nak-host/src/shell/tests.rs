@@ -50,7 +50,7 @@ use crate::scroll::{
     ScrollTarget, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
 };
 use crate::settings::tests::read_temp_settings;
-use crate::settings::{Settings, SettingsAction, SettingsState};
+use crate::settings::{FirstRun, Settings, SettingsAction, SettingsState};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
     PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched_app, build_fetched_body, build_fetched_image,
@@ -79,7 +79,9 @@ use nak_abi::key;
 use nak_abi::queue::{OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{TRANSPORT_ERR_BUSY, TRANSPORT_ERR_TIMEOUT};
-use nak_ui::{CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width};
+use nak_ui::{
+    CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width, child_id,
+};
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
 
@@ -1501,6 +1503,79 @@ fn a_move_of_the_data_folder_from_settings_takes_the_keys_the_store_still_had_to
     for remote in &remotes {
         assert_eq!(moved.read_key_status(remote), KeyStatus::Pinned);
     }
+}
+
+// Catches a backdrop press or an Esc that changes the question, and a store of saved keys left on the old folder
+#[test]
+fn a_click_on_use_portable_closes_the_question_and_the_window_follows_the_nak_data_folder() {
+    let root = TempDir::create("shell-first-run");
+    let program = root.path.join("program");
+    let mut shell = open_first_run(&program, &root.path.join("home"));
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let backdrop = id("first_run");
+    let view = shell.get_view(0);
+    let rect = view.get_solver().get_node_rect(find_view_element(view, backdrop));
+    let [x, y] = [rect.x + 4, rect.y + 4];
+    assert_eq!(view.hit_test(x, y), backdrop);
+    click_at(&mut shell, &mut buffers, x, y);
+    buffers.draw(&mut shell);
+    assert!(shell.settings.first_run.is_some());
+    assert!(has_view_element(shell.get_view(0), backdrop));
+    let switch = id("first_run_portable_registers");
+    shell.get_view_mut(0).set_keyboard_focus(switch);
+    buffers.draw(&mut shell);
+    assert!(!shell.apply_escape());
+    assert_eq!(shell.get_view(0).focused_id(), switch);
+    assert!(shell.press_keyboard_focus(1280, 800));
+    assert!(
+        shell
+            .settings
+            .first_run
+            .as_ref()
+            .is_some_and(|first_run| first_run.registers_portable)
+    );
+    assert!(shell.press_keyboard_focus(1280, 800));
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, id("first_run_portable"));
+    buffers.draw(&mut shell);
+    assert!(shell.settings.first_run.is_none());
+    assert!(!has_view_element(shell.get_view(0), backdrop));
+    assert_eq!(shell.pins.dir(), Some(find_portable_dir(&program).as_path()));
+}
+
+// Catches a question whose buttons a short View hides below its edge, and a wheel that scrolls the home page under it
+#[test]
+fn the_wheel_scrolls_the_question_in_a_short_view_and_its_button_takes_the_press() {
+    let root = TempDir::create("shell-first-run-short");
+    let mut shell = open_first_run(&root.path.join("program"), &root.path.join("home"));
+    shell.settings.values.scroll.is_smooth = false;
+    let short_h = 360;
+    shell.render_opening_frame(1280, short_h);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw_at(&mut shell, 1280, short_h);
+    let button = id("first_run_portable");
+    let view = shell.get_view(0);
+    let page = view.get_solver().get_node_rect(0);
+    let rect = view.get_solver().get_node_rect(find_view_element(view, button));
+    assert!(
+        rect.y + rect.h > page.y + page.h,
+        "Use portable sits under the edge of the View"
+    );
+    let panel = view
+        .get_solver()
+        .get_node_rect(find_view_element(view, child_id(id("first_run"), 1)));
+    let [x, y] = [panel.x + panel.w / 2, page.y + page.h / 2];
+    shell.record_pointer(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    buffers.draw_at(&mut shell, 1280, short_h);
+    for _ in 0..10 {
+        shell.scroll(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now());
+        buffers.draw_at(&mut shell, 1280, short_h);
+    }
+    assert_eq!(shell.get_view(0).read_root_scroll(), 0);
+    click_view_element_at(&mut shell, &mut buffers, button, [1280, short_h]);
+    assert!(shell.settings.first_run.is_none());
 }
 
 // Catches a Settings link on the home page that opens the settings at their top, in another tab, or without a way back to
@@ -12336,6 +12411,19 @@ fn build_held_field_frame() -> [UiElement; 2] {
         ..UiElement::default()
     };
     [root, field]
+}
+
+fn open_first_run(program: &Path, home: &Path) -> Shell {
+    let find = || find_data_dir(None, None, Some(program), Some(home)).unwrap();
+    let mut settings = SettingsState::read(Settings::default(), Some(find()));
+    settings.move_target = find_move_target(&find(), Some(program), Some(home));
+    let install_dir = PathBuf::from("programs").join("nak");
+    settings.first_run = Some(FirstRun::new(install_dir, find_home_data_dir(home), false));
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    let (results, _) = mpsc::channel();
+    shell.net = NetClient::idle(results, shell.clone_wake());
+    shell.set_settings(settings);
+    shell
 }
 
 mod route_prefetch;

@@ -4028,7 +4028,14 @@ impl Shell {
     // The store of saved keys writes what it holds before a move, so a late write does not land in the old folder and
     // make a nak-data folder there again
     fn apply_settings_action(&mut self, action: SettingsAction) {
-        if matches!(action, SettingsAction::MoveDataDir | SettingsAction::Install) {
+        let needs_store_written_first = matches!(
+            action,
+            SettingsAction::MoveDataDir
+                | SettingsAction::Install
+                | SettingsAction::ChooseInstall
+                | SettingsAction::ChoosePortable
+        );
+        if needs_store_written_first {
             self.pins = PinStore::new(None, Arc::clone(&self.wake));
         }
         self.settings.apply_action(action);
@@ -4494,7 +4501,8 @@ impl Shell {
     // Esc closes the innermost top layer of the active View and gives the focus to its anchor when the anchor takes it
     fn dismiss_innermost_layer(&mut self) -> bool {
         let index = self.get_tab().active_view;
-        if !self.get_view(index).is_running() {
+        // A page of the Host keeps its layers, since only a guest reads the dismissal
+        if !self.get_view(index).accepts_guest_input() {
             return false;
         }
         self.wait_for_job_out(index);

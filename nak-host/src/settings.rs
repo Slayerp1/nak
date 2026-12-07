@@ -4,11 +4,12 @@
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
+use std::mem;
 use std::path::{Path, PathBuf};
 
 use crate::data_dir::{
     CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, FileStamp, copy_data_dir, create_data_dir,
-    format_file_error, set_data_dir_aside, update_atomically,
+    format_file_error, is_unused_data_dir, set_data_dir_aside, update_atomically,
 };
 use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
@@ -43,6 +44,9 @@ const KNOWN_KEYS: [&str; 11] = [
     TAB_DOTS_KEY,
     DEFAULT_SEARCH_URL_KEY,
 ];
+/// Outside `KNOWN_KEYS`, so a reset to the defaults does not bring the question of the first start back.
+const FIRST_RUN_KEY: &str = "first_run_answered";
+const ANSWERED: &str = "true";
 const ON: &str = "on";
 const OFF: &str = "off";
 const PAGE: &str = "page";
@@ -63,6 +67,10 @@ const KEY_END: char = '=';
 const REPORT_SECONDS_END: char = '-';
 const NO_DATA_DIR_ERROR: &str = "cannot save the change: nak found no data folder";
 const INVALID_VALUE_WARNING: &str = "Invalid value in settings.cfg, default used for";
+#[cfg(windows)]
+pub const SAVES_BESIDE_EXE_LABEL: &str = "Save settings next to nak.exe";
+#[cfg(target_os = "linux")]
+pub const SAVES_BESIDE_EXE_LABEL: &str = "Save settings next to nak";
 
 #[rustfmt::skip]
 #[derive(Clone)]
@@ -131,6 +139,12 @@ pub enum SettingsAction {
     Unregister,
     Install,
     MoveDataDir,
+    ToggleInstallShortcut,
+    ToggleInstallRegisters,
+    ToggleSavesBesideExe,
+    TogglePortableRegisters,
+    ChooseInstall,
+    ChoosePortable,
     OpenLatestCrashReport,
     OpenCrashReports,
     OpenDataDir,
@@ -141,6 +155,42 @@ pub enum SettingsAction {
 pub struct SearchDraft {
     pub text: String,
     pub refusal: Option<String>,
+}
+
+#[rustfmt::skip]
+pub struct FirstRun {
+    pub install_dir         : PathBuf,
+    pub install_data_dir    : PathBuf,
+    pub adds_shortcut       : bool,
+    pub registers_installed : bool,
+    /// `None` when `--data-dir` or `NAK_DATA_DIR` names the data folder, which then keeps the answer.
+    pub saves_beside_exe    : Option<bool>,
+    pub registers_portable  : bool,
+    pub error               : Option<String>,
+}
+
+impl FirstRun {
+    pub fn new(install_dir: PathBuf, install_data_dir: PathBuf, is_data_dir_named: bool) -> Self {
+        Self {
+            install_dir,
+            install_data_dir,
+            adds_shortcut: false,
+            registers_installed: true,
+            saves_beside_exe: (!is_data_dir_named).then_some(true),
+            registers_portable: false,
+            error: None,
+        }
+    }
+
+    fn flip_switch(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::ToggleInstallShortcut => self.adds_shortcut = !self.adds_shortcut,
+            SettingsAction::ToggleInstallRegisters => self.registers_installed = !self.registers_installed,
+            SettingsAction::ToggleSavesBesideExe => self.saves_beside_exe = self.saves_beside_exe.map(|saves| !saves),
+            SettingsAction::TogglePortableRegisters => self.registers_portable = !self.registers_portable,
+            _ => {}
+        }
+    }
 }
 
 #[rustfmt::skip]
@@ -159,6 +209,7 @@ pub struct SettingsState {
     /// The zoom a drag on a zoom slider of the settings page shows until the release applies it.
     pub dragged_zoom    : Option<SettingsAction>,
     pub search_draft    : Option<SearchDraft>,
+    pub first_run       : Option<FirstRun>,
     os_defaults    : Settings,
     seen_file      : SeenFile,
     text           : String,
@@ -233,6 +284,16 @@ impl SettingsState {
                 }
             }
             SettingsAction::MoveDataDir => self.move_data_dir(),
+            SettingsAction::ToggleInstallShortcut
+            | SettingsAction::ToggleInstallRegisters
+            | SettingsAction::ToggleSavesBesideExe
+            | SettingsAction::TogglePortableRegisters => {
+                if let Some(first_run) = &mut self.first_run {
+                    first_run.flip_switch(action);
+                }
+            }
+            SettingsAction::ChooseInstall => self.choose_install(),
+            SettingsAction::ChoosePortable => self.choose_portable(),
             SettingsAction::OpenLatestCrashReport => {
                 if let Some(crashes) = &self.crashes {
                     self.error = open_in_shell(&crashes.latest).err();
@@ -280,6 +341,9 @@ impl SettingsState {
         self.error = self.read_file().err();
         // A draft that was refused gives way to the value the file holds now, and a draft that waits for its verdict stays
         self.search_draft.take_if(|draft| draft.refusal.is_some());
+        if self.is_first_run_answered() {
+            self.first_run = None;
+        }
         true
     }
 
@@ -300,6 +364,10 @@ impl SettingsState {
         self.registration = registration;
         self.installation = installation;
         has_changed
+    }
+
+    pub fn is_first_run_answered(&self) -> bool {
+        find_value(&split_lines(&self.text), FIRST_RUN_KEY) == Some(ANSWERED)
     }
 
     pub fn has_known_keys(&self) -> bool {
@@ -423,6 +491,108 @@ impl SettingsState {
         }
     }
 
+    // The key goes after the copy of the nak-data folder, which skips a folder that holds settings.cfg
+    fn choose_install(&mut self) {
+        let Some(first_run) = &self.first_run else {
+            return;
+        };
+        let choices = InstallChoices {
+            adds_shortcut: first_run.adds_shortcut,
+            registers: first_run.registers_installed,
+        };
+        let dir = match &self.data_dir {
+            Some(data_dir) if data_dir.is_named() => data_dir.path.clone(),
+            _ => first_run.install_data_dir.clone(),
+        };
+        let mut installed = Ok(());
+        if self.uses_system {
+            installed = install(choices);
+            self.refresh_system();
+        }
+        match installed.and_then(|()| write_first_run_answer(&dir)) {
+            Ok(()) => self.finish_first_run(&dir),
+            Err(error) => self.fail_first_run(error),
+        }
+    }
+
+    fn choose_portable(&mut self) {
+        let Some(first_run) = &self.first_run else {
+            return;
+        };
+        let saves_beside_exe = first_run.saves_beside_exe;
+        if first_run.registers_portable && self.uses_system {
+            let registered = register();
+            self.refresh_system();
+            if let Err(error) = registered {
+                return self.fail_first_run(error);
+            }
+        }
+        let is_portable = self.data_dir.as_ref().is_some_and(DataDir::is_portable);
+        if saves_beside_exe == Some(false) && is_portable {
+            // A folder of the computer that holds data keeps its files, as on Install
+            let is_home_used = (self.move_target.as_ref()).is_some_and(|home| !is_unused_data_dir(&home.path));
+            if is_home_used {
+                let set_aside =
+                    (self.data_dir.as_ref()).map_or(Ok(()), |dir| set_data_dir_aside(&dir.path).map(|_| ()));
+                if let Err(error) = set_aside {
+                    return self.fail_first_run(error);
+                }
+                self.move_target = mem::replace(&mut self.data_dir, self.move_target.take());
+                self.scan_crash_reports();
+            } else {
+                self.move_data_dir();
+            }
+            if self.data_dir.as_ref().is_some_and(DataDir::is_portable) {
+                let error = self.error.take().unwrap_or_default();
+                return self.fail_first_run(error);
+            }
+        }
+        let takes_portable_dir = saves_beside_exe == Some(true) && !is_portable;
+        let dir = if takes_portable_dir {
+            self.move_target.as_ref()
+        } else {
+            self.data_dir.as_ref()
+        };
+        let Some(dir) = dir.map(|dir| dir.path.clone()) else {
+            return;
+        };
+        // A nak-data folder left without the answer would be the folder the next start finds first
+        let is_new_dir = !dir.exists();
+        if let Err(error) = write_first_run_answer(&dir) {
+            if takes_portable_dir && is_new_dir {
+                let _ = fs::remove_dir_all(&dir);
+            }
+            let error = if takes_portable_dir {
+                format!("{error}. Turn off “{SAVES_BESIDE_EXE_LABEL}” to save settings on this computer.")
+            } else {
+                error
+            };
+            return self.fail_first_run(error);
+        }
+        if takes_portable_dir {
+            self.move_target = mem::replace(&mut self.data_dir, self.move_target.take());
+            self.scan_crash_reports();
+        }
+        self.finish_first_run(&dir);
+    }
+
+    fn finish_first_run(&mut self, answered_dir: &Path) {
+        if self
+            .data_dir
+            .as_ref()
+            .is_some_and(|data_dir| data_dir.path == answered_dir)
+        {
+            self.error = self.read_file().err().or(self.error.take());
+        }
+        self.first_run = None;
+    }
+
+    fn fail_first_run(&mut self, error: String) {
+        if let Some(first_run) = &mut self.first_run {
+            first_run.error = Some(error);
+        }
+    }
+
     fn set_text(&mut self, text: String) {
         self.values = self.os_defaults.clone();
         self.invalid_values = apply_known_keys(&mut self.values, &split_lines(&text));
@@ -433,6 +603,19 @@ impl SettingsState {
         let data_dir = self.data_dir.as_ref()?;
         Some(data_dir.path.join(CRASHES_DIR_NAME))
     }
+}
+
+pub fn write_first_run_answer(dir: &Path) -> Result<(), String> {
+    let path = dir.join(SETTINGS_FILE_NAME);
+    let change = KeyChange {
+        key: FIRST_RUN_KEY,
+        value: Some(ANSWERED),
+    };
+    update_atomically(dir, SETTINGS_FILE_NAME, false, |current| {
+        let text = decode_text(current.unwrap_or_default(), &path)?;
+        Ok(format_lines(&split_lines(text), &[change]).into_bytes())
+    })
+    .map(|_| ())
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1060,5 +1243,184 @@ pub(crate) mod tests {
         assert!(portable.is_dir());
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
         assert_eq!(find().path, portable);
+    }
+
+    fn ask_first_run(state: &mut SettingsState, home: &Path) {
+        let is_named = state.data_dir.as_ref().unwrap().is_named();
+        let install_dir = PathBuf::from("programs").join("nak");
+        state.first_run = Some(FirstRun::new(install_dir, find_home_data_dir(home), is_named));
+    }
+
+    // Catches a portable answer saved on the computer and a reset that brings the question back
+    #[test]
+    fn use_portable_makes_the_nak_data_folder_and_its_answer_stays_through_a_reset() {
+        let root = TempDir::create("first-run-portable");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+        state.move_target = find_move_target(&find(), Some(&program), Some(&home));
+        assert!(!state.is_first_run_answered());
+        ask_first_run(&mut state, &home);
+        state.apply_action(SettingsAction::ChoosePortable);
+        let portable = find_portable_dir(&program);
+        assert!(state.first_run.is_none());
+        assert!(state.get_banner().is_none());
+        let settings_file = portable.join(SETTINGS_FILE_NAME);
+        assert_eq!(fs::read_to_string(&settings_file).unwrap(), "first_run_answered=true\n");
+        assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
+        assert_eq!(state.move_target.as_ref().unwrap().path, find_home_data_dir(&home));
+        assert!(!home.exists());
+        assert_eq!(find().path, portable);
+        state.apply_action(SettingsAction::ToggleTabDots);
+        state.apply_action(SettingsAction::ResetToDefaults);
+        assert_eq!(fs::read_to_string(&settings_file).unwrap(), "first_run_answered=true\n");
+        assert!(SettingsState::read(OS_DEFAULTS, Some(find())).is_first_run_answered());
+    }
+
+    // Catches a nak-data folder left beside the program and an answer the copy overwrites
+    #[test]
+    fn a_portable_answer_with_the_settings_on_the_computer_moves_the_nak_data_folder_there() {
+        let root = TempDir::create("first-run-to-computer");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        let portable = find_portable_dir(&program);
+        fs::create_dir_all(&portable).unwrap();
+        fs::write(portable.join(SETTINGS_FILE_NAME), "address_bar=always\n").unwrap();
+        let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+        state.move_target = find_move_target(&find(), Some(&program), Some(&home));
+        ask_first_run(&mut state, &home);
+        state.apply_action(SettingsAction::ToggleSavesBesideExe);
+        state.apply_action(SettingsAction::ChoosePortable);
+        let home_data = find_home_data_dir(&home);
+        assert!(state.first_run.is_none());
+        assert!(!portable.exists());
+        assert_eq!(
+            fs::read_to_string(home_data.join(SETTINGS_FILE_NAME)).unwrap(),
+            "address_bar=always\nfirst_run_answered=true\n"
+        );
+        assert_eq!(state.data_dir.as_ref().unwrap().path, home_data);
+        assert!(state.values.always_shows_address_bar);
+        assert!(SettingsState::read(OS_DEFAULTS, Some(find())).is_first_run_answered());
+    }
+
+    // Catches a question that closes without a saved answer and an error without the way out
+    #[test]
+    fn a_nak_data_folder_that_cannot_be_made_keeps_the_question_open_with_the_way_out() {
+        let root = TempDir::create("first-run-unwritable");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        fs::create_dir_all(&program).unwrap();
+        fs::write(find_portable_dir(&program), "a file where the folder goes").unwrap();
+        let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+        state.move_target = find_move_target(&find(), Some(&program), Some(&home));
+        ask_first_run(&mut state, &home);
+        state.apply_action(SettingsAction::ChoosePortable);
+        let error = state
+            .first_run
+            .as_ref()
+            .and_then(|first_run| first_run.error.as_deref());
+        assert!(
+            error.is_some_and(|error| error.contains(SAVES_BESIDE_EXE_LABEL)),
+            "{error:?}"
+        );
+        assert_eq!(state.data_dir.as_ref().unwrap().path, find_home_data_dir(&home));
+        assert!(!home.exists());
+        state.apply_action(SettingsAction::ToggleSavesBesideExe);
+        state.apply_action(SettingsAction::ChoosePortable);
+        assert!(state.first_run.is_none());
+        assert!(state.is_first_run_answered());
+        assert!(SettingsState::read(OS_DEFAULTS, Some(find())).is_first_run_answered());
+
+        let portable = find_portable_dir(&program);
+        fs::remove_file(&portable).unwrap();
+        fs::create_dir_all(portable.join(SETTINGS_FILE_NAME)).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+        ask_first_run(&mut state, &home);
+        state.apply_action(SettingsAction::ChoosePortable);
+        let error = (state.first_run.as_ref()).and_then(|first_run| first_run.error.as_deref());
+        assert!(
+            error.is_some_and(|error| !error.contains(SAVES_BESIDE_EXE_LABEL)),
+            "{error:?}"
+        );
+    }
+
+    // Catches a nak-data folder that replaces the data of the computer, and one that is lost
+    #[test]
+    fn a_portable_answer_on_the_computer_keeps_the_data_there_and_sets_the_nak_data_folder_aside() {
+        let root = TempDir::create("first-run-used-home");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        let portable = find_portable_dir(&program);
+        let home_data = find_home_data_dir(&home);
+        for (dir, text) in [(&portable, "address_bar=always\n"), (&home_data, "tab_dots=off\n")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(SETTINGS_FILE_NAME), text).unwrap();
+        }
+        let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+        state.move_target = find_move_target(&find(), Some(&program), Some(&home));
+        ask_first_run(&mut state, &home);
+        state.apply_action(SettingsAction::ToggleSavesBesideExe);
+        state.apply_action(SettingsAction::ChoosePortable);
+        assert!(state.first_run.is_none());
+        assert_eq!(
+            fs::read_to_string(home_data.join(SETTINGS_FILE_NAME)).unwrap(),
+            "tab_dots=off\nfirst_run_answered=true\n"
+        );
+        assert!(!portable.exists());
+        let set_aside = program.join("nak-data.old").join(SETTINGS_FILE_NAME);
+        assert_eq!(fs::read_to_string(set_aside).unwrap(), "address_bar=always\n");
+        assert_eq!(state.data_dir.as_ref().unwrap().path, home_data);
+        assert!(!state.values.shows_tab_dots);
+    }
+
+    // Catches an Install answer saved in a nak-data folder that travels to other computers
+    #[test]
+    fn install_saves_its_answer_in_the_folder_of_the_installed_copy() {
+        let root = TempDir::create("first-run-install");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        let portable = find_portable_dir(&program);
+        fs::create_dir_all(&portable).unwrap();
+        let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+        ask_first_run(&mut state, &home);
+        state.apply_action(SettingsAction::ChooseInstall);
+        assert!(state.first_run.is_none());
+        assert!(!portable.join(SETTINGS_FILE_NAME).exists());
+        assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
+        let installed = find_data_dir(None, None, None, Some(&home)).unwrap();
+        assert!(SettingsState::read(OS_DEFAULTS, Some(installed)).is_first_run_answered());
+    }
+
+    // Catches an answer outside a folder named by --data-dir and a second window that keeps asking
+    #[test]
+    fn a_named_folder_keeps_the_answer_and_a_second_window_stops_asking() {
+        let root = TempDir::create("first-run-named");
+        let program = root.path.join("program");
+        let home = root.path.join("home");
+        let profile = root.path.join("profile");
+        let find = || find_data_dir(Some(&profile), None, Some(&program), Some(&home)).unwrap();
+        let [mut first, mut second] = [(); 2].map(|()| {
+            let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+            ask_first_run(&mut state, &home);
+            state
+        });
+        first.apply_action(SettingsAction::ToggleSavesBesideExe);
+        assert!(
+            first
+                .first_run
+                .as_ref()
+                .is_some_and(|first_run| first_run.saves_beside_exe.is_none())
+        );
+        first.apply_action(SettingsAction::ChooseInstall);
+        assert!(first.first_run.is_none());
+        assert!(!program.exists() && !home.exists());
+        assert!(second.first_run.is_some());
+        assert!(second.read_changed_file());
+        assert!(second.first_run.is_none());
     }
 }

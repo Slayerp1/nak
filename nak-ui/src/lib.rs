@@ -191,6 +191,7 @@ const ICON_TEXTS: [&str; icon::COUNT as usize] = [
 const BANNER_PANEL: u64 = id("nak_ui::banner");
 const MODAL_BACKDROP_ALPHA: u8 = 0xB0;
 const MODAL_PANEL: u64 = 1;
+const MODAL_MARGIN: u16 = 16;
 const PROGRESS_BAR_HEIGHT: u16 = 8;
 const PROGRESS_BAR_RADIUS: u16 = 4;
 const TAB_PADDING: u16 = 6;
@@ -759,7 +760,8 @@ impl<S: ElementSink> Ui<S> {
 
     /// Emits a top-layer backdrop (`backdrop_id`) covering its parent's border box with a centered dialog panel of `width`
     /// logical pixels for `children`. Emit directly under the root so the backdrop covers the View above the page and any
-    /// earlier top layers.
+    /// earlier top layers. A panel taller or wider than the View starts at the top left of the backdrop, which then
+    /// scrolls.
     ///
     /// Clicking the backdrop triggers `clicked_id() == backdrop_id`, and pressing `Esc` emits `EVENT_DISMISSED` for
     /// `backdrop_id` (checked with `Frame::dismissed`). The panel uses `child_id(backdrop_id, 1)`, so clicks inside it
@@ -770,13 +772,16 @@ impl<S: ElementSink> Ui<S> {
             .layer_inside()
             .expand_w()
             .expand_h()
+            .scroll_y()
+            .scroll_x()
+            .center_main()
+            .center_cross()
+            .pad(MODAL_MARGIN)
             .no_select()
             .bg(with_alpha(self.theme.bg, MODAL_BACKDROP_ALPHA))
             .id(backdrop_id);
         let panel = self
             .style_panel()
-            .overlay()
-            .anchor_center()
             .w(width)
             .pad(16)
             .gap(12)

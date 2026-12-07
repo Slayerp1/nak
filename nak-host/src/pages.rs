@@ -11,14 +11,14 @@ use crate::os::install::Installation;
 use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date};
 use crate::scale::{ZOOM_STEPS, find_nearest_zoom_step};
 use crate::scroll::WheelStep;
-use crate::settings::{CloseLastView, Settings, SettingsAction, SettingsState};
+use crate::settings::{CloseLastView, FirstRun, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction, SettingsState};
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_MONO};
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
 use nak_abi::route::decode_percent;
 use nak_abi::{RELEASE_DATE, encode_pubkey_hex, icon};
 use nak_ui::{
-    Ext, Paint, Style, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id, slider_step_from_key,
+    Ext, Paint, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id, slider_step_from_key,
     slider_step_from_pointer,
 };
 
@@ -171,6 +171,30 @@ const UNINSTALL_NOTE: &str = "Remove it with nak --uninstall";
 const MOVE_BESIDE_PROGRAM_LABEL: &str = "Move next to nak.exe";
 #[cfg(target_os = "linux")]
 const MOVE_BESIDE_PROGRAM_LABEL: &str = "Move next to nak";
+const FIRST_RUN_BACKDROP: u64 = id("first_run");
+const FIRST_RUN_INSTALL_SHORTCUT: u64 = id("first_run_install_shortcut");
+const FIRST_RUN_INSTALL_REGISTERS: u64 = id("first_run_install_registers");
+const FIRST_RUN_SAVES_BESIDE_EXE: u64 = id("first_run_saves_beside_exe");
+const FIRST_RUN_PORTABLE_REGISTERS: u64 = id("first_run_portable_registers");
+const FIRST_RUN_INSTALL: u64 = id("first_run_install");
+const FIRST_RUN_PORTABLE: u64 = id("first_run_portable");
+const FIRST_RUN_WIDTH: u16 = 2 * (MODAL_PADDING + FIRST_RUN_PADDING + FIRST_RUN_CARD_WIDTH) + FIRST_RUN_GAP;
+/// The padding `ui.modal` gives its panel.
+const MODAL_PADDING: u16 = 16;
+const FIRST_RUN_PADDING: u16 = 12;
+const FIRST_RUN_CARD_WIDTH: u16 = 460;
+const FIRST_RUN_CARD_PADDING: u16 = 20;
+const FIRST_RUN_GAP: u16 = 20;
+const FIRST_RUN_TEXT_PX: u16 = 16;
+const FIRST_RUN_NOTE_INDENT: u16 = TOGGLE_WIDTH + CONTROL_GAP;
+#[cfg(windows)]
+const PROGRAM_NAME: &str = "nak.exe";
+#[cfg(target_os = "linux")]
+const PROGRAM_NAME: &str = "nak";
+#[cfg(windows)]
+const SHORTCUT_LABEL: &str = "Add a Start Menu shortcut";
+#[cfg(target_os = "linux")]
+const SHORTCUT_LABEL: &str = "Add nak to the applications menu";
 const PIN_LEAVE: u64 = id("pin_failure_leave");
 const PIN_RELOAD: u64 = id("pin_failure_reload");
 const PIN_TRUST_NEW_KEY: u64 = id("pin_failure_trust_new_key");
@@ -616,6 +640,12 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         UNREGISTER => SettingsAction::Unregister,
         INSTALL => SettingsAction::Install,
         MOVE_DATA_DIR => SettingsAction::MoveDataDir,
+        FIRST_RUN_INSTALL_SHORTCUT => SettingsAction::ToggleInstallShortcut,
+        FIRST_RUN_INSTALL_REGISTERS => SettingsAction::ToggleInstallRegisters,
+        FIRST_RUN_SAVES_BESIDE_EXE => SettingsAction::ToggleSavesBesideExe,
+        FIRST_RUN_PORTABLE_REGISTERS => SettingsAction::TogglePortableRegisters,
+        FIRST_RUN_INSTALL => SettingsAction::ChooseInstall,
+        FIRST_RUN_PORTABLE => SettingsAction::ChoosePortable,
         OPEN_LATEST_CRASH_REPORT => SettingsAction::OpenLatestCrashReport,
         OPEN_CRASH_REPORTS => SettingsAction::OpenCrashReports,
         OPEN_DATA_DIR => SettingsAction::OpenDataDir,
@@ -818,6 +848,134 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
                 write_home_hints(ui);
             });
         });
+        if let Some(first_run) = &settings.first_run {
+            write_first_run(ui, first_run);
+        }
+    });
+}
+
+// The question closes only with an answer, so a press on the backdrop and Esc leave it open
+fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun) {
+    ui.modal(FIRST_RUN_BACKDROP, FIRST_RUN_WIDTH, |ui| {
+        let muted = Style::new()
+            .wrap()
+            .font_size(DETAIL_FONT_PX)
+            .text_color(ui.theme.text_muted);
+        let body = Style::new().expand_w().pad(FIRST_RUN_PADDING).gap(FIRST_RUN_GAP);
+        ui.container(body, |ui| {
+            ui.container(Style::new().gap(HEADER_GAP), |ui| {
+                ui.text(Style::new().bold().font_size(TITLE_FONT_PX), "Welcome to nak");
+                let intro = Style::new().wrap().font_size(FIRST_RUN_TEXT_PX);
+                ui.text(intro, "Choose how nak runs on this computer.");
+            });
+            if let Some(error) = &first_run.error {
+                ui.banner(Tone::Danger, error.as_str(), |_| {});
+            }
+            ui.container(Style::new().row().gap(FIRST_RUN_GAP), |ui| {
+                write_first_run_portable(ui, first_run, muted);
+                write_first_run_install(ui, first_run, muted);
+            });
+            let footer = Style::new().expand_w().center_cross();
+            ui.container(footer, |ui| {
+                ui.text(muted, "You can change all of this later in Settings.");
+            });
+        });
+    });
+}
+
+fn write_first_run_install(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, muted: Style) {
+    let install_dir = first_run.install_dir.display();
+    let summary = format!("Copies {PROGRAM_NAME} to {install_dir}.");
+    let button = (FIRST_RUN_INSTALL, "Install", Variant::Primary);
+    write_first_run_card(ui, "Install", &summary, button, |ui| {
+        let shortcut = first_run.adds_shortcut;
+        write_first_run_toggle(ui, muted, FIRST_RUN_INSTALL_SHORTCUT, SHORTCUT_LABEL, shortcut, &[]);
+        let label = "Open .nak files and nak:// links with nak";
+        let registers = first_run.registers_installed;
+        write_first_run_toggle(ui, muted, FIRST_RUN_INSTALL_REGISTERS, label, registers, &[]);
+        let data_dir = first_run.install_data_dir.display();
+        ui.text(muted, format_args!("Settings are saved in {data_dir}."));
+    });
+}
+
+fn write_first_run_portable(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, muted: Style) {
+    let summary = format!("Runs {PROGRAM_NAME} from its current folder.");
+    let button = (FIRST_RUN_PORTABLE, "Use portable", Variant::Secondary);
+    write_first_run_card(ui, "Portable", &summary, button, |ui| {
+        if let Some(saves_beside_exe) = first_run.saves_beside_exe {
+            let home = first_run.install_data_dir.display();
+            let notes = [
+                format!("Settings are saved in a nak-data folder beside {PROGRAM_NAME}."),
+                format!("Turn it off to save settings on this computer, in {home}."),
+            ];
+            let id = FIRST_RUN_SAVES_BESIDE_EXE;
+            write_first_run_toggle(ui, muted, id, SAVES_BESIDE_EXE_LABEL, saves_beside_exe, &notes);
+        }
+        let label = format!("Open .nak files and nak:// links with this {PROGRAM_NAME}");
+        let notes = [
+            format!("If you move or delete {PROGRAM_NAME}, these files and links no longer open."),
+            "The home page then shows the old path and a Register button.".to_owned(),
+        ];
+        let registers = first_run.registers_portable;
+        write_first_run_toggle(ui, muted, FIRST_RUN_PORTABLE_REGISTERS, &label, registers, &notes);
+    });
+}
+
+fn write_first_run_card(
+    ui: &mut Ui<&mut LayoutSolver>,
+    title: &str,
+    summary: &str,
+    (button_id, button_label, variant): (u64, &str, Variant),
+    options: impl FnOnce(&mut Ui<&mut LayoutSolver>),
+) {
+    let theme = ui.theme;
+    let card = Style::new()
+        .w(FIRST_RUN_CARD_WIDTH)
+        .expand_h()
+        .pad(FIRST_RUN_CARD_PADDING)
+        .gap(FIRST_RUN_GAP)
+        .radius(CARD_RADIUS)
+        .bg(theme.card)
+        .border(theme.surface_hover, 1);
+    ui.container(card, |ui| {
+        ui.container(Style::new().gap(HEADER_GAP), |ui| {
+            ui.text(Style::new().bold().font_size(HEADING_FONT_PX), title);
+            ui.text(Style::new().wrap().font_size(FIRST_RUN_TEXT_PX), summary);
+        });
+        options(ui);
+        ui.element(Style::new().expand_h());
+        ui.button(button_id, button_label, variant);
+    });
+}
+
+fn write_first_run_toggle(
+    ui: &mut Ui<&mut LayoutSolver>,
+    note_style: Style,
+    id: u64,
+    label: &str,
+    on: bool,
+    notes: &[String],
+) {
+    ui.container(Style::new().gap(LABEL_GAP), |ui| {
+        // The label sits outside the switch so it can be bold, and takes the press of the switch
+        let row = Style::new()
+            .row()
+            .w(FIRST_RUN_CARD_WIDTH - 2 * FIRST_RUN_CARD_PADDING)
+            .center_cross()
+            .gap(CONTROL_GAP)
+            .id(id)
+            .takes_pointer();
+        ui.container(row, |ui| {
+            ui.toggle(id, "", on);
+            ui.text(
+                Style::new().wrap().expand_w().bold().font_size(FIRST_RUN_TEXT_PX),
+                label,
+            );
+        });
+        let note_style = note_style.pad_left(FIRST_RUN_NOTE_INDENT);
+        for note in notes {
+            ui.text(note_style, note.as_str());
+        }
     });
 }
 
@@ -1791,6 +1949,52 @@ mod tests {
             assert!(actions.is_empty());
             assert!(!texts.iter().any(|text| text.contains("no longer exists")));
         }
+    }
+
+    // Catches a missing answer or switch, the nak-data switch beside a named folder, and a hidden error
+    #[test]
+    fn the_first_start_asks_on_the_home_page_with_the_switches_of_each_answer() {
+        let collect_home = |settings: &SettingsState| {
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0);
+            HostPage::Home.build(&mut ui, settings, &mut DeterministicAtlas::default());
+            let mut actions: Vec<SettingsAction> = (solver.elements().iter())
+                .filter_map(|element| find_settings_action(element.id, &settings.values))
+                .collect();
+            actions.dedup();
+            let texts: Vec<String> = (0..solver.elements().len())
+                .map(|index| solver.get_element_text(index).to_owned())
+                .collect();
+            (actions, texts)
+        };
+        let install_dir = PathBuf::from("programs").join("nak");
+        let install_data_dir = PathBuf::from("home").join("nak");
+        let mut settings = SettingsState::default();
+        settings.first_run = Some(FirstRun::new(install_dir.clone(), install_data_dir.clone(), false));
+        let (actions, texts) = collect_home(&settings);
+        assert_eq!(
+            actions,
+            [
+                SettingsAction::ToggleSavesBesideExe,
+                SettingsAction::TogglePortableRegisters,
+                SettingsAction::ChoosePortable,
+                SettingsAction::ToggleInstallShortcut,
+                SettingsAction::ToggleInstallRegisters,
+                SettingsAction::ChooseInstall,
+            ]
+        );
+        for dir in [&install_dir, &install_data_dir] {
+            let dir = dir.display().to_string();
+            assert!(texts.iter().any(|text| text.contains(&dir)), "{dir}");
+        }
+
+        let mut named = FirstRun::new(install_dir, install_data_dir, true);
+        named.error = Some("cannot create the folder".to_owned());
+        settings.first_run = Some(named);
+        let (actions, texts) = collect_home(&settings);
+        assert!(!actions.contains(&SettingsAction::ToggleSavesBesideExe));
+        assert!(actions.contains(&SettingsAction::ChoosePortable));
+        assert!(texts.iter().any(|text| text == "cannot create the folder"));
     }
 
     // Catches a settings button that keeps its action while the action can change nothing, a disabled button the

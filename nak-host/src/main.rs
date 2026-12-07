@@ -52,14 +52,14 @@ use winit::event_loop::EventLoop;
 use crate::data_dir::{CRASHES_DIR_NAME, DATA_DIR_VARIABLE, DataDir, find_data_dir, find_move_target};
 use crate::frame_log::format_frame_log;
 use crate::net::{NetClient, WakeProxy};
-use crate::os::install::{InstallChoices, Installation, read_installation};
+use crate::os::install::{InstallChoices, Installation, find_installed_exe, read_installation};
 use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::pins::PinStore;
 use crate::renderer::{RendererError, VulkanBase};
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE};
 use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screenshot};
-use crate::settings::{Settings, SettingsState};
+use crate::settings::{FirstRun, Settings, SettingsState, write_first_run_answer};
 use crate::shell::Shell;
 use crate::typed_address::{make_absolute, parse_command_line_address};
 use crate::view::history::ViewAddress;
@@ -122,12 +122,16 @@ fn main() -> ExitCode {
             print_text(|_| format_version() + "\n");
             return ExitCode::SUCCESS;
         }
-        Ok(Action::Register) => os::associations::register(),
+        Ok(Action::Register) => os::associations::register().and_then(|()| {
+            let exe = env::current_exe().ok();
+            answer_first_run_for(exe.as_deref().and_then(Path::parent))
+        }),
         Ok(Action::Unregister) => os::associations::unregister(),
         Ok(Action::Install) => os::install::install(InstallChoices {
             adds_shortcut: true,
             registers: true,
-        }),
+        })
+        .and_then(|()| answer_first_run_for(None)),
         Ok(Action::Uninstall) => os::install::uninstall(),
         Ok(Action::Open(options)) => {
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
@@ -203,17 +207,25 @@ fn run(mut options: Options, has_display_filter: bool, mut timer: StartupTimer) 
         }
     };
     let data_dir = resolved_dir.unwrap_or_else(|| resolve_data_dir(options.data_dir.as_deref()));
-    let move_target = (data_dir.as_ref()).and_then(|dir| {
-        let exe = env::current_exe().ok();
-        let data_home = os::files::find_data_home().ok();
-        // An uninstall removes the folder of the installed copy, so its data does not move there
-        let is_installed = matches!(read_installation(), Installation::ThisCopy { .. });
-        let exe_dir = exe.as_deref().and_then(Path::parent).filter(|_| !is_installed);
-        find_move_target(dir, exe_dir, data_home.as_deref())
-    });
+    let exe = env::current_exe().ok();
+    let data_home = os::files::find_data_home().ok();
+    let is_installed = matches!(read_installation(), Installation::ThisCopy { .. });
+    // An uninstall removes the folder of the installed copy, so its data does not move there
+    let exe_dir = exe.as_deref().and_then(Path::parent).filter(|_| !is_installed);
+    let move_target = (data_dir.as_ref()).and_then(|dir| find_move_target(dir, exe_dir, data_home.as_deref()));
     let mut settings = read_settings(data_dir);
     settings.uses_system = true;
     settings.move_target = move_target;
+    // The installed copy is the answer, and a run that measures itself stays comparable with the runs before the question
+    let measures = options.measure_startup || options.measure_resize;
+    if !is_installed && !measures && !settings.is_first_run_answered() {
+        let is_named = (settings.data_dir.as_ref()).map(DataDir::is_named);
+        settings.first_run = is_named.and_then(|is_named| {
+            let install_dir = find_installed_exe().ok()?.parent()?.to_path_buf();
+            let install_data_dir = find_install_data_dir(data_home.as_deref())?;
+            Some(FirstRun::new(install_dir, install_data_dir, is_named))
+        });
+    }
     shell.set_settings(settings);
     shell.install_wake(event_loop.create_proxy());
     if options.frame_log.is_some() {
@@ -299,6 +311,18 @@ fn resolve_data_dir(flag: Option<&Path>) -> Option<DataDir> {
         sandbox::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
     }
     data_dir
+}
+
+fn find_install_data_dir(data_home: Option<&Path>) -> Option<PathBuf> {
+    let variable = env::var_os(DATA_DIR_VARIABLE);
+    find_data_dir(None, variable.as_deref(), None, data_home).map(|dir| dir.path)
+}
+
+fn answer_first_run_for(exe_dir: Option<&Path>) -> Result<(), String> {
+    let data_home = os::files::find_data_home().ok();
+    let variable = env::var_os(DATA_DIR_VARIABLE);
+    let data_dir = find_data_dir(None, variable.as_deref(), exe_dir, data_home.as_deref());
+    data_dir.map_or(Ok(()), |dir| write_first_run_answer(&dir.path))
 }
 
 fn read_settings(data_dir: Option<DataDir>) -> SettingsState {

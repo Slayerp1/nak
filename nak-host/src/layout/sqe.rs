@@ -14,8 +14,6 @@ use nak_abi::queue::{
 };
 use nak_abi::wire::{MAX_ROUTE_LEN, MAX_SQE_META_LEN, MAX_SQE_RECV_LEN, MAX_SQE_SEND_BYTES_PER_FRAME};
 
-const REFUSED_ROUTE_LENS: [u32; 2] = [0, MAX_ROUTE_LEN as u32 + 1];
-
 /// Validated `Sqe` submissions for one frame in submission order. `bytes` packs `OP_NAVIGATE_ROUTE` paths along with
 /// `OP_QUERY`, `OP_ACTION`, and `OP_STREAM_OPEN` paths and metadata, while `bodies` stores each request body in a
 /// dedicated `Vec<u8>` moved to the network thread without copying.
@@ -169,7 +167,7 @@ fn sends_request(sqe: &Sqe) -> bool {
 fn calculate_copied_lens(sqe: &Sqe) -> [usize; 2] {
     if sends_request(sqe) {
         [sqe.path_len as usize, sqe.meta_len as usize]
-    } else if (sqe.op == OP_NAVIGATE_ROUTE && sqe.path_ptr != 0) || is_log_op(sqe.op) {
+    } else if sqe.op == OP_NAVIGATE_ROUTE || is_log_op(sqe.op) {
         [sqe.path_len as usize, 0]
     } else {
         [0, 0]
@@ -178,8 +176,7 @@ fn calculate_copied_lens(sqe: &Sqe) -> [usize; 2] {
 
 // Validates per-opcode fields and returns the request's outgoing byte count (`path + meta + send`). Unused and reserved
 // fields must be `0`, non-zero pointers require a non-zero length, `content_type` requires a body, `path`/`meta`/`send`
-// slices must lie in readable sections, and `recv` must lie in the heap. Navigation sentinels (`path_ptr == 0` with
-// `path_len` in `REFUSED_ROUTE_LENS`) pass through so the View can log SDK-rejected empty or overlong routes in the Console
+// slices must lie in readable sections, and `recv` must lie in the heap
 fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
     let ranges = [
         (sqe.path_ptr, sqe.path_len),
@@ -192,11 +189,7 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
     if has_dangling_ptr || is_reserved_set || (sqe.content_type != 0 && sqe.send_len == 0) {
         return None;
     }
-    let is_navigation = sqe.op == OP_NAVIGATE_ROUTE;
-    let is_refused_route = is_navigation && sqe.path_ptr == 0 && REFUSED_ROUTE_LENS.contains(&sqe.path_len);
-    let first_read = usize::from(is_refused_route);
-    let are_readable =
-        (ranges[first_read..3].iter()).all(|&(ptr, len)| len == 0 || arena.is_readable(ptr, len, readable_tail));
+    let are_readable = (ranges[..3].iter()).all(|&(ptr, len)| len == 0 || arena.is_readable(ptr, len, readable_tail));
     let (recv_ptr, recv_len) = ranges[3];
     if !are_readable || (recv_len != 0 && !arena.is_heap(recv_ptr, recv_len)) {
         return None;
@@ -227,10 +220,9 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
             names_one && sqe.flags == 0 && sqe.timeout_ms == 0 && moves_no_bytes
         }
         OP_NAVIGATE_ROUTE => {
-            let names_route = (has_path && sqe.path_ptr != 0) || is_refused_route;
             let only_path = [sqe.meta_len, sqe.send_len, sqe.recv_len] == [0; 3];
             let is_plain = sqe.user_data == 0 && sqe.handle == 0 && sqe.timeout_ms == 0;
-            is_plain && names_route && only_path && sqe.flags & !SQE_REPLACE_ROUTE == 0
+            is_plain && has_path && sqe.path_ptr != 0 && only_path && sqe.flags & !SQE_REPLACE_ROUTE == 0
         }
         OP_SCROLL_INTO_VIEW => {
             let names_element = sqe.user_data != 0 && sqe.user_data != DISABLED_ID;
@@ -245,8 +237,7 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
         }
         _ => false,
     };
-    let path_len = if is_refused_route { 0 } else { sqe.path_len };
-    fits_op.then(|| [path_len, sqe.meta_len, sqe.send_len].map(u64::from).iter().sum())
+    fits_op.then(|| [sqe.path_len, sqe.meta_len, sqe.send_len].map(u64::from).iter().sum())
 }
 
 #[cfg(test)]

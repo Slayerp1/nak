@@ -54,7 +54,6 @@ use nak_abi::nak_file::{MAX_IMAGE_SIZE, NAK_FILE_SUFFIX, NakHeader};
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
-use nak_abi::wire::MAX_ROUTE_LEN;
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 use path_images::{HeaderJob, PathImages, is_path_id};
 
@@ -3173,20 +3172,14 @@ impl View {
         let ViewSource::Guest(guest) = &self.source else {
             return;
         };
-        let resolved = if sqe.path_ptr == 0 && sqe.path_len == 0 {
-            Err("an empty route".to_owned())
-        } else if sqe.path_ptr == 0 {
-            Err(format!("a route longer than {MAX_ROUTE_LEN} bytes"))
-        } else {
-            match str::from_utf8(path) {
-                Err(_) => Err("a route that is not valid UTF-8".to_owned()),
-                Ok(text) if !text.starts_with(['/', '?', '#']) => Err(format!(
-                    "route \"{}\", which does not start with /, ?, or #",
-                    escape_target(text)
-                )),
-                Ok(text) => resolve_route((guest.address(), guest.slug()), split_route(text))
-                    .ok_or_else(|| format!("route \"{}\", which is not a valid route", escape_target(text))),
-            }
+        let resolved = match str::from_utf8(path) {
+            Err(_) => Err("a route that is not valid UTF-8".to_owned()),
+            Ok(text) if !text.starts_with(['/', '?', '#']) => Err(format!(
+                "route \"{}\", which does not start with /, ?, or #",
+                escape_target(text)
+            )),
+            Ok(text) => resolve_route((guest.address(), guest.slug()), split_route(text))
+                .ok_or_else(|| format!("route \"{}\", which is not a valid route", escape_target(text))),
         };
         let address = match resolved {
             Ok(address) if address.format_guest_route(guest.slug()) == guest.route => return,

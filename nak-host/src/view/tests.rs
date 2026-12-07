@@ -1551,8 +1551,6 @@ fn a_route_request_pushes_once_for_each_activation_and_writes_a_refused_route_in
         build_route_list(b"nak://example.org/other", 0),
         build_route_list(b"/a/../b", 0),
         build_route_list(b"/\xFF", 0),
-        build_refused_route_list(0),
-        build_refused_route_list(MAX_ROUTE_LEN as u32 + 1),
     ];
     for list in &mut refused {
         view.apply_sqes(list, false, false);
@@ -4263,15 +4261,6 @@ fn build_route_list(route: &[u8], flags: u16) -> SqeList {
     let mut list = SqeList::default();
     list.push(navigation, route);
     list
-}
-
-fn build_refused_route_list(path_len: u32) -> SqeList {
-    let refused = Sqe {
-        op: OP_NAVIGATE_ROUTE,
-        path_len,
-        ..Sqe::default()
-    };
-    build_sqe_list(&[refused])
 }
 
 // A guest of a local file, whose calls complete at once without an origin

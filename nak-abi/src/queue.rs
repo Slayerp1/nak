@@ -86,8 +86,7 @@ pub const CQE_OUTCOME_CANCELLED: u8 = 3;
 /// `OP_STREAM_OPEN` also require a non-empty `recv` buffer, while `OP_ACTION` allows `recv_ptr == 0` with `recv_len == 0`.
 /// `OP_STREAM_READ` takes a non-zero `user_data`, an open stream `handle`, a non-empty `recv` buffer, and a `timeout_ms` of
 /// `0`. Each of those four ops completes once with a `Cqe` carrying its `user_data`. `OP_CANCEL` takes either `user_data`
-/// or `handle` (not both). `OP_NAVIGATE_ROUTE` takes a `path` and optional `SQE_REPLACE_ROUTE`, plus the sentinel
-/// `path_ptr == 0` with `path_len` of `0` or `MAX_ROUTE_LEN + 1` for routes rejected by the SDK as empty or overlong.
+/// or `handle` (not both). `OP_NAVIGATE_ROUTE` takes a non-empty `path` and optional `SQE_REPLACE_ROUTE`.
 /// `OP_SCROLL_INTO_VIEW` takes an element id (other than `0` and `DISABLED_ID`) in `user_data` and optional
 /// `SQE_SCROLL_START`. The three log ops take a `path` of 1 to `MAX_LOG_LEN` bytes and leave every other field at 0.
 /// `OP_CANCEL`, `OP_NAVIGATE_ROUTE`, `OP_SCROLL_INTO_VIEW` and the log ops do not emit their own `Cqe`.
@@ -112,8 +111,7 @@ pub struct Sqe {
     pub timeout_ms   : u32,
     /// Guest address of the UTF-8 request path, route or log line, or `0`.
     pub path_ptr     : u32,
-    /// Byte length of the path at `path_ptr`, at most `MAX_ROUTE_LEN` (or `MAX_ROUTE_LEN + 1` with `path_ptr == 0`), and
-    /// at most `MAX_LOG_LEN` for a log line.
+    /// Byte length of the path at `path_ptr`, at most `MAX_ROUTE_LEN`, and at most `MAX_LOG_LEN` for a log line.
     pub path_len     : u32,
     /// Guest address of the encoded metadata pairs, or `0`.
     pub meta_ptr     : u32,

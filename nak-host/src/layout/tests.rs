@@ -1326,8 +1326,8 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
 
 // Catches per-opcode `Sqe` violations accepted by visible Pass 0 or hidden-frame validation, oversized, unaligned, or
 // empty-at-nonzero-offset tables accepted by either path, valid lists of every opcode rejected or reordered, failed reads
-// leaving stale `SqeList` entries behind, truncated navigation paths, rejected-route sentinels failing the frame, and
-// per-frame outgoing bytes exceeding `MAX_SQE_SEND_BYTES_PER_FRAME`
+// leaving stale `SqeList` entries behind, truncated navigation paths, a navigation without a route passing, and per-frame
+// outgoing bytes exceeding `MAX_SQE_SEND_BYTES_PER_FRAME`
 #[test]
 fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op() {
     // 16 requests whose body fills the section with a path of 2 bytes beside it reach the limit of a frame
@@ -1409,7 +1409,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     let read = read_sqe_table(&mut arena, table_at, &valid, valid.len() as u16);
     assert_eq!(read, [Ok(expected.clone()), Ok(expected)]);
 
-    let refused: [(usize, SqeEdit); 30] = [
+    let refused: [(usize, SqeEdit); 32] = [
         (0, |sqe| sqe.user_data = 0),
         (0, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
         (0, |sqe| sqe.recv_ptr = 8),
@@ -1434,6 +1434,8 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         (4, |sqe| sqe.user_data = 0),
         (5, |sqe| sqe.user_data = 1),
         (5, |sqe| sqe.path_ptr = 0),
+        (5, |sqe| [sqe.path_ptr, sqe.path_len] = [0, 0]),
+        (5, |sqe| [sqe.path_ptr, sqe.path_len] = [0, MAX_ROUTE_LEN as u32 + 1]),
         (5, |sqe| sqe.path_ptr = 8),
         (5, |sqe| sqe.flags = SQE_SCROLL_START),
         (6, |sqe| sqe.user_data = DISABLED_ID),
@@ -1459,17 +1461,6 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     assert_eq!(unaligned, [list_error(table_at + 4, 1), list_error(table_at + 4, 1)]);
     let empty = read_sqe_table(&mut arena, table_at, &[], 0);
     assert_eq!(empty, [list_error(table_at, 0), list_error(table_at, 0)]);
-
-    for path_len in [0, MAX_ROUTE_LEN as u32 + 1] {
-        let refused_route = Sqe {
-            op: OP_NAVIGATE_ROUTE,
-            path_len,
-            ..Sqe::default()
-        };
-        let read = read_sqe_table(&mut arena, table_at, &[refused_route], 1);
-        let expected = vec![(refused_route, Vec::new())];
-        assert_eq!(read, [Ok(expected.clone()), Ok(expected)]);
-    }
     let large_body = Sqe {
         send_ptr: layout.rodata_offset,
         send_len: body_section - 2,

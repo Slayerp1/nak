@@ -4,6 +4,7 @@ use core::fmt;
 use core::ptr;
 use core::sync::atomic::Ordering;
 use std::boxed::Box;
+use std::format;
 use std::string::String;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::vec;
@@ -303,6 +304,27 @@ fn calls_leave_two_places_of_the_list_for_the_view() {
     });
     assert_eq!(full.sqes.len(), 1);
     assert_eq!(save.error(), Some(NetError::Transport(TransportError::InvalidArg)));
+}
+
+// Catches a refused route that reaches the Host, leaves an earlier navigation of the frame in place or ends without a
+// warning in the Console
+#[test]
+fn an_empty_or_overlong_route_takes_back_the_navigation_of_the_frame_and_logs_a_warning() {
+    let _guest = start_guest();
+    let too_long = String::from("/") + &"a".repeat(MAX_ROUTE_LEN);
+    for (index, route) in ["", too_long.as_str()].into_iter().enumerate() {
+        let frame = run(index as u64, &[], |_| {
+            crate::log::info("before");
+            navigate("/next");
+            crate::log::info("after");
+            navigate(route);
+        });
+        let ops: Vec<u16> = frame.sqes.iter().map(|sqe| sqe.op).collect();
+        assert_eq!(ops, [OP_LOG_INFO, OP_LOG_INFO, OP_LOG_WARNING]);
+        assert_eq!(crate::log::read_line(&frame.sqes[1]), "after");
+        let warning = format!("skipped a route of {} bytes, outside 1 to {MAX_ROUTE_LEN}", route.len());
+        assert_eq!(crate::log::read_line(&frame.sqes[2]), warning);
+    }
 }
 
 // Catches a line that a later line or a change of its source overwrites before the Host reads it, a long line cut inside
@@ -1949,7 +1971,7 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
     let mut sent = 0;
     for sqe in &sqes {
         match sqe.op {
-            OP_NAVIGATE_ROUTE if sqe.path_ptr != 0 => sent += u64::from(sqe.path_len),
+            OP_NAVIGATE_ROUTE => sent += u64::from(sqe.path_len),
             OP_LOG_INFO | OP_LOG_WARNING | OP_LOG_ERROR => sent += u64::from(sqe.path_len),
             OP_CANCEL if sqe.handle != 0 => open.retain(|recv| recv.handle != sqe.handle),
             OP_CANCEL => open.retain(|recv| recv.user_data != sqe.user_data),

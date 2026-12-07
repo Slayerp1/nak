@@ -39,7 +39,7 @@ use core::mem;
 use core::ptr;
 
 use nak_abi::frame::{FRAME_OUTPUT_HOLD, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext};
-use nak_abi::queue::{MAX_SQES, OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, Sqe};
+use nak_abi::queue::{MAX_SQES, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, Sqe};
 use nak_abi::wire::MAX_ROUTE_LEN;
 
 pub use nak_abi::wire::{CONTENT_BYTES, CONTENT_JSON, CONTENT_POD, CONTENT_POSTCARD, CONTENT_UTF8};
@@ -141,24 +141,38 @@ pub(crate) fn count_log_places() -> u32 {
 }
 
 fn write_route(route: &str, flags: u16) {
-    let [path_ptr, path_len] = if route.is_empty() {
-        [0, 0]
-    } else if route.len() > MAX_ROUTE_LEN {
-        [0, MAX_ROUTE_LEN as u32 + 1]
-    } else {
-        let buf = (&raw mut ROUTE_BUF).cast::<u8>();
-        // @SAFETY `route` holds at most `MAX_ROUTE_LEN` bytes, the size of `ROUTE_BUF`, a guest runs on one thread, and
-        // `route` cannot point into `ROUTE_BUF`, which a reference does not reach
-        unsafe { ptr::copy_nonoverlapping(route.as_ptr(), buf, route.len()) };
-        [buf.addr() as u32, route.len() as u32]
-    };
+    if route.is_empty() || route.len() > MAX_ROUTE_LEN {
+        withdraw(OP_NAVIGATE_ROUTE);
+        let len = route.len();
+        let args = format_args!("skipped a route of {len} bytes, outside 1 to {MAX_ROUTE_LEN}");
+        return crate::log::write_args(OP_LOG_WARNING, args);
+    }
+    let buf = (&raw mut ROUTE_BUF).cast::<u8>();
+    // @SAFETY `route` holds at most `MAX_ROUTE_LEN` bytes, the size of `ROUTE_BUF`, a guest runs on one thread, and
+    // `route` cannot point into `ROUTE_BUF`, which a reference does not reach
+    unsafe { ptr::copy_nonoverlapping(route.as_ptr(), buf, route.len()) };
     submit(Sqe {
         op: OP_NAVIGATE_ROUTE,
         flags,
-        path_ptr,
-        path_len,
+        path_ptr: buf.addr() as u32,
+        path_len: route.len() as u32,
         ..Sqe::default()
     });
+}
+
+// Takes the submission of `op` out of this frame's list, so a refused call is the last call of the frame
+fn withdraw(op: u16) {
+    // @SAFETY A guest runs on one thread, `len` stays at most `MAX_SQES`, and every slot read or written lies below it
+    // inside `SQE_BUF`
+    unsafe {
+        let buf = (&raw mut SQE_BUF).cast::<Sqe>();
+        let len = (&raw const SQE_LEN).read();
+        if let Some(at) = (0..len).find(|&at| (*buf.add(at as usize)).op == op) {
+            let after = at as usize + 1;
+            ptr::copy(buf.add(after), buf.add(at as usize), len as usize - after);
+            (&raw mut SQE_LEN).write(len - 1);
+        }
+    }
 }
 
 // Publishes this frame's `Sqe` slice and its hold, redraw and wake requests in `FrameContext` for Host Pass 0 and resets

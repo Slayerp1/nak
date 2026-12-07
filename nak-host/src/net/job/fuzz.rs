@@ -4,19 +4,19 @@ use nak_abi::nak_file::MAX_IMAGE_BYTES;
 use nak_abi::queue::SQE_DROP_ERROR_BODY;
 use nak_abi::wire::{MAX_CATALOG_BYTES, WIRE_OP_QUERY};
 
-use crate::net::{MAX_UTF8_LEN, RemoteAddress, find_whole_len};
+use crate::net::{MAX_UTF8_BYTES, RemoteAddress, find_whole_len};
 
 use super::*;
 
-const MAX_PIECE_LEN: u8 = 97;
-const MAX_FUZZ_RECV_LEN: u32 = 4096;
+const MAX_PIECE_BYTES: u8 = 97;
+const MAX_FUZZ_RECV_BYTES: u32 = 4096;
 
 pub(crate) fn play_job(data: &[u8]) {
     let [mode, chunk_seed, reply @ ..] = data else {
         return;
     };
     let is_early = mode & 2 != 0;
-    let recv_len = u32::from(*chunk_seed) * MAX_FUZZ_RECV_LEN / u32::from(u8::MAX);
+    let recv_len = u32::from(*chunk_seed) * MAX_FUZZ_RECV_BYTES / u32::from(u8::MAX);
     let recv_len = if mode & 0b10_0000 == 0 {
         recv_len
     } else {
@@ -50,8 +50,8 @@ pub(crate) fn play_job(data: &[u8]) {
     }
     let stream = StreamKey::Tcp(1);
     job.mark_sent(Sent { stream, is_early }, 10, Instant::now());
-    let step = usize::from(chunk_seed % MAX_PIECE_LEN) + 1;
-    let is_valid_text = (reply.get(RESPONSE_SIZE..)).is_some_and(|body| str::from_utf8(body).is_ok());
+    let step = usize::from(chunk_seed % MAX_PIECE_BYTES) + 1;
+    let is_valid_text = (reply.get(RESPONSE_BYTES..)).is_some_and(|body| str::from_utf8(body).is_ok());
     let mut fed = 0;
     for chunk in reply.chunks(step) {
         fed += chunk.len();
@@ -80,19 +80,19 @@ pub(crate) fn play_job(data: &[u8]) {
                 assert!(body.len() as u64 <= MAX_IMAGE_BYTES);
                 assert!(has_cached_image || !body.is_empty());
                 let route_len = route.map_or(0, |route| route.len());
-                assert_eq!(FLIGHT1_RESPONSE_SIZE + slug.len() + body.len() + route_len, fed);
+                assert_eq!(FLIGHT1_RESPONSE_BYTES + slug.len() + body.len() + route_len, fed);
                 return;
             }
             JobProgress::Done(Reply::Catalog { body }) => {
                 assert_eq!(route, ROOT_PATH);
                 assert!(body.len() <= MAX_CATALOG_BYTES);
-                assert_eq!(FLIGHT1_RESPONSE_SIZE + body.len(), fed);
+                assert_eq!(FLIGHT1_RESPONSE_BYTES + body.len(), fed);
                 return;
             }
             JobProgress::Done(Reply::Symbols(table)) => {
                 if let Some(table) = table {
                     assert!(table.len() as u64 <= MAX_SYM_BYTES);
-                    assert_eq!(RESPONSE_SIZE + table.len(), fed);
+                    assert_eq!(RESPONSE_BYTES + table.len(), fed);
                 }
                 return;
             }
@@ -147,7 +147,7 @@ fn build_fuzz_request(wire_op: u8, flags: u16, recv_len: u32) -> CallRequest {
 fn take_stream_results(job: &mut Job, recv_len: u32, checks_code_points: bool) -> bool {
     while let Some(result) = job.take_stream_result() {
         assert!(result.body.len() <= recv_len as usize);
-        let is_text = result.content_type == CONTENT_UTF8 && recv_len >= MAX_UTF8_LEN;
+        let is_text = result.content_type == CONTENT_UTF8 && recv_len >= MAX_UTF8_BYTES;
         if is_text && checks_code_points {
             assert_eq!(find_whole_len(&result.body), result.body.len());
         }
@@ -162,7 +162,7 @@ fn take_stream_results(job: &mut Job, recv_len: u32, checks_code_points: bool) -
 // Response bodies stay within `recv_len`, and transport errors do not carry body bytes
 fn check_call_result(result: &CallResult, recv_len: u32, fed: usize) {
     assert!(result.body.len() <= recv_len as usize);
-    assert!(RESPONSE_SIZE + result.body.len() <= fed);
+    assert!(RESPONSE_BYTES + result.body.len() <= fed);
     if result.outcome == CQE_OUTCOME_TRANSPORT_ERROR {
         assert!(result.body.is_empty());
     }

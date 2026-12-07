@@ -535,7 +535,7 @@ fn a_job_whose_writeback_passes_the_inline_threshold_runs_on_a_worker() {
 // Catches FIFO calls missing a window wake at their deadline, expiring early, or triggering a redraw while hidden
 #[test]
 fn a_call_that_waits_in_the_fifo_of_a_view_ends_at_its_deadline_and_wakes_only_a_shown_window() {
-    const RECV_LEN: u32 = 16 * 1024 * 1024;
+    const RECV_BYTES: u32 = 16 * 1024 * 1024;
     let image = build_requesting_frame_image(b"/q", |path, heap| {
         vec![Sqe {
             path_ptr: path,
@@ -554,8 +554,8 @@ fn a_call_that_waits_in_the_fifo_of_a_view_ends_at_its_deadline_and_wakes_only_a
         view.attach_test_origin(client);
         let calls: Vec<Sqe> = (11..=13)
             .map(|user_data| Sqe {
-                recv_ptr: (user_data as u32 - 11) * RECV_LEN,
-                recv_len: RECV_LEN,
+                recv_ptr: (user_data as u32 - 11) * RECV_BYTES,
+                recv_len: RECV_BYTES,
                 ..build_request(OP_QUERY, user_data)
             })
             .collect();
@@ -5945,7 +5945,7 @@ fn the_clock_guest_names_its_hidden_tab_with_the_time_and_keeps_its_timer() {
     let hidden = &shell.tabs[0].views[0];
     assert_eq!(hidden.read_guest_frame_context().input_flags, FRAME_INPUT_HIDDEN);
     assert!(is_time(&hidden.format_title()));
-    assert!(hidden.calculate_hidden_due_us(0).is_some());
+    assert!(hidden.calculate_hidden_due_at_us(0).is_some());
     assert!(shell.find_next_deadline().is_some());
 }
 
@@ -6048,7 +6048,7 @@ fn a_spent_budget_holds_hidden_wakes_back_and_lets_the_first_hidden_frame_throug
     budget.charge(1.0, 240_000_000);
     assert_eq!(budget.budget_us, HIDDEN_BUDGET_US - MIN_HIDDEN_WAKE_CHARGE_US);
     budget.charge(f64::MAX, 240_000_000);
-    assert_eq!(budget.calculate_refilled_us(), 270_000_000);
+    assert_eq!(budget.calculate_refilled_at_us(), 270_000_000);
     budget.charge(0.0, 270_000_000);
     assert_eq!(budget.budget_us, -MIN_HIDDEN_WAKE_CHARGE_US);
     budget.charge(f64::MAX, 270_000_000);
@@ -6060,7 +6060,7 @@ fn a_spent_budget_holds_hidden_wakes_back_and_lets_the_first_hidden_frame_throug
     let pubkey = shell.view(0).publisher_key().unwrap().genesis;
     let spent = HiddenBudget {
         budget_us: -MAX_HIDDEN_DEBT_US / 2,
-        updated_us: 0,
+        updated_at_us: 0,
     };
     shell.hidden_budgets.insert(pubkey, spent);
     shell.apply_shell_action(NEW_TAB, 1280, 800);
@@ -6068,19 +6068,22 @@ fn a_spent_budget_holds_hidden_wakes_back_and_lets_the_first_hidden_frame_throug
     assert!(shell.tabs[0].views[0].is_in_flight());
     wait_for_arrivals(&mut shell);
     let budget = &shell.hidden_budgets[&pubkey];
-    let refilled_us = budget.calculate_refilled_us();
-    let added_wait_us = refilled_us - 15_000_000;
-    assert!(added_wait_us >= 60 * MIN_HIDDEN_WAKE_CHARGE_US as u64, "{refilled_us}");
-    assert!(refilled_us <= budget.updated_us + 30_000_000, "{refilled_us}");
-    assert_eq!(
-        shell.calculate_hidden_due_us(&shell.tabs[0].views[0]),
-        Some(refilled_us)
+    let refilled_at_us = budget.calculate_refilled_at_us();
+    let added_wait_us = refilled_at_us - 15_000_000;
+    assert!(
+        added_wait_us >= 60 * MIN_HIDDEN_WAKE_CHARGE_US as u64,
+        "{refilled_at_us}"
     );
-    let wake = shell.started + Duration::from_millis(refilled_us.div_ceil(1000));
+    assert!(refilled_at_us <= budget.updated_at_us + 30_000_000, "{refilled_at_us}");
+    assert_eq!(
+        shell.calculate_hidden_due_at_us(&shell.tabs[0].views[0]),
+        Some(refilled_at_us)
+    );
+    let wake = shell.started + Duration::from_millis(refilled_at_us.div_ceil(1000));
     assert_eq!(shell.find_next_deadline(), Some(wake));
     shell.tabs[0].views[0].apply_test_requests(&[build_request(OP_QUERY, 1)]);
-    let due_us = shell.calculate_hidden_due_us(&shell.tabs[0].views[0]);
-    assert_eq!(due_us, Some(refilled_us));
+    let due_at_us = shell.calculate_hidden_due_at_us(&shell.tabs[0].views[0]);
+    assert_eq!(due_at_us, Some(refilled_at_us));
 }
 
 // Catches a hidden tab whose title follows each message of its stream with a frame of the window each time, and a change
@@ -6110,11 +6113,11 @@ fn a_hidden_wake_between_two_milliseconds_waits_for_the_later_one() {
     wait_for_arrivals(&mut shell);
     let spent = HiddenBudget {
         budget_us: -1,
-        updated_us: 0,
+        updated_at_us: 0,
     };
     shell.hidden_budgets.insert(pubkey, spent);
     shell.tabs[0].views[0].apply_test_requests(&[build_request(OP_QUERY, 1)]);
-    assert_eq!(shell.calculate_hidden_due_us(&shell.tabs[0].views[0]), Some(60));
+    assert_eq!(shell.calculate_hidden_due_at_us(&shell.tabs[0].views[0]), Some(60));
     assert_eq!(
         shell.find_next_deadline(),
         Some(shell.started + Duration::from_millis(1))

@@ -12,13 +12,13 @@ use bytes::Bytes;
 
 use nak_abi::wire::MAX_STREAM_CHUNK_BYTES;
 
-use crate::core::{Completion, CompletionSender, ExchangeTarget, RESPONSE_CHUNK_SIZE};
+use crate::core::{Completion, CompletionSender, ExchangeTarget, RESPONSE_CHUNK_BYTES};
 use crate::limits::MemoryGuard;
 
 const MAX_QUEUE_BYTES: usize = MAX_STREAM_CHUNK_BYTES as usize;
-const MESSAGE_PREFIX_SIZE: usize = size_of::<u32>();
+const MESSAGE_PREFIX_BYTES: usize = size_of::<u32>();
 const COPY_LIMIT: usize = 4 * 1024;
-const MAX_TAIL_LEN: usize = RESPONSE_CHUNK_SIZE;
+const MAX_TAIL_BYTES: usize = RESPONSE_CHUNK_BYTES;
 
 /// The sending end of a stream, owned by the app and both `Send` and `Sync` so a shared hub can store and write to it
 /// through `&self` from any thread. Every send returns at once, and dropping the writer finishes the stream with a
@@ -166,7 +166,7 @@ impl StreamQueue {
     }
 
     fn push(&self, payload: Bytes, is_message: bool) -> Result<(), SendError> {
-        let len = payload.len() + if is_message { MESSAGE_PREFIX_SIZE } else { 0 };
+        let len = payload.len() + if is_message { MESSAGE_PREFIX_BYTES } else { 0 };
         let mut state = self.lock();
         if state.is_cancelled {
             return Err(SendError::Closed);
@@ -217,15 +217,15 @@ struct QueueState {
 }
 
 impl QueueState {
-    // The tail grows by exact steps up to `MAX_TAIL_LEN` and moves into `chunks` before it would pass it, so a rolled
-    // part fits one response chunk and its allocation stays within `MAX_TAIL_LEN`
+    // The tail grows by exact steps up to `MAX_TAIL_BYTES` and moves into `chunks` before it would pass it, so a rolled
+    // part fits one response chunk and its allocation stays within `MAX_TAIL_BYTES`
     fn append_tail(&mut self, bytes: &[u8]) {
-        if self.tail.len() + bytes.len() > MAX_TAIL_LEN {
+        if self.tail.len() + bytes.len() > MAX_TAIL_BYTES {
             self.roll_tail();
         }
         let needed = self.tail.len() + bytes.len();
         if needed > self.tail.capacity() {
-            let target = needed.max(self.tail.capacity() * 2).min(MAX_TAIL_LEN);
+            let target = needed.max(self.tail.capacity() * 2).min(MAX_TAIL_BYTES);
             self.tail.reserve_exact(target - self.tail.len());
         }
         self.tail.extend_from_slice(bytes);

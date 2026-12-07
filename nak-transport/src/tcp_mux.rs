@@ -16,10 +16,10 @@ use nak_abi::wire::{
 use crate::{IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL};
 
 /// Minimum `poll_write` buffer capacity (fits a maximum-size opening `HEADERS` plus its trailing control frames).
-pub const MIN_WRITE_ROOM: usize = FRAME_HEADER_SIZE + MAX_REQUEST_HEADERS_BYTES as usize + OPENING_TAIL_SIZE;
-const FRAME_HEADER_SIZE: usize = size_of::<MuxFrameHeader>();
+pub const MIN_WRITE_ROOM: usize = FRAME_HEADER_BYTES + MAX_REQUEST_HEADERS_BYTES as usize + OPENING_TAIL_BYTES;
+const FRAME_HEADER_BYTES: usize = size_of::<MuxFrameHeader>();
 /// Space reserved after a client's opening `HEADERS` for its initial `CREDIT` and optional `STOP` frames.
-const OPENING_TAIL_SIZE: usize = 2 * FRAME_HEADER_SIZE;
+const OPENING_TAIL_BYTES: usize = 2 * FRAME_HEADER_BYTES;
 const MAX_RESPONSE_HEADERS: u8 = 2;
 const MAX_CONTROL_FRAMES: usize = 16 * MUX_MAX_STREAMS;
 /// The time after the last grant of a stream when a grant is due at one payload, below half of its window.
@@ -336,14 +336,14 @@ impl TcpMux {
         inbound.extend_from_slice(bytes);
         let mut events = Vec::new();
         let mut at = 0;
-        while let Some((header_bytes, rest)) = inbound[at..].split_first_chunk::<FRAME_HEADER_SIZE>() {
+        while let Some((header_bytes, rest)) = inbound[at..].split_first_chunk::<FRAME_HEADER_BYTES>() {
             let header = MuxFrameHeader::from_le_bytes(header_bytes);
             let payload_len = self.validate_frame_header(&header)?;
             let Some(payload) = rest.get(..payload_len) else {
                 break;
             };
             self.handle_frame(header, payload, &mut events)?;
-            at += FRAME_HEADER_SIZE + payload_len;
+            at += FRAME_HEADER_BYTES + payload_len;
         }
         inbound.drain(..at);
         if inbound.is_empty() {
@@ -425,18 +425,18 @@ impl TcpMux {
             (&mut self.pending_pong, MUX_KIND_PONG),
             (&mut self.pending_ping, MUX_KIND_PING),
         ] {
-            if *is_pending && out.len() - written >= FRAME_HEADER_SIZE {
+            if *is_pending && out.len() - written >= FRAME_HEADER_BYTES {
                 written += write_frame(&mut out[written..], build_frame(0, kind, 0), &[]);
                 *is_pending = false;
             }
         }
-        if self.conn_credit.pending > 0 && out.len() - written >= FRAME_HEADER_SIZE {
+        if self.conn_credit.pending > 0 && out.len() - written >= FRAME_HEADER_BYTES {
             let frame = build_frame(0, MUX_KIND_CREDIT, self.conn_credit.pending);
             written += write_frame(&mut out[written..], frame, &[]);
             self.conn_credit.pending = 0;
         }
         while let Some(&frame) = self.control.front() {
-            if out.len() - written < FRAME_HEADER_SIZE {
+            if out.len() - written < FRAME_HEADER_BYTES {
                 return written;
             }
             written += write_frame(&mut out[written..], frame, &[]);
@@ -742,8 +742,8 @@ impl TcpMux {
             match item {
                 Outgoing::Headers(headers) => {
                     let len = headers.len();
-                    let tail = if stream.is_opening_sent { 0 } else { OPENING_TAIL_SIZE };
-                    if written + FRAME_HEADER_SIZE + len + tail > out.len() {
+                    let tail = if stream.is_opening_sent { 0 } else { OPENING_TAIL_BYTES };
+                    if written + FRAME_HEADER_BYTES + len + tail > out.len() {
                         return Slice::new(written, SliceEnd::OutOfRoom);
                     }
                     if is_client && (len as u32 > conn_credit || len as u32 > stream.send_credit) {
@@ -773,7 +773,7 @@ impl TcpMux {
                     }
                 }
                 Outgoing::Data { bytes, sent } => {
-                    let room = budget.saturating_sub(written + FRAME_HEADER_SIZE);
+                    let room = budget.saturating_sub(written + FRAME_HEADER_BYTES);
                     let allowed = (bytes.len() - *sent)
                         .min(room)
                         .min(MUX_MAX_DATA_PAYLOAD as usize)
@@ -820,7 +820,7 @@ impl TcpMux {
             return Slice::new(written, SliceEnd::MoreReady);
         }
         if stream.is_fin_queued {
-            if out.len() - written < FRAME_HEADER_SIZE {
+            if out.len() - written < FRAME_HEADER_BYTES {
                 return Slice::new(written, SliceEnd::OutOfRoom);
             }
             written += write_frame(&mut out[written..], build_frame(stream_id, MUX_KIND_FIN, 0), &[]);
@@ -1029,9 +1029,9 @@ fn build_frame(stream_id: u32, kind: u8, field: u32) -> MuxFrameHeader {
 }
 
 fn write_frame(out: &mut [u8], header: MuxFrameHeader, payload: &[u8]) -> usize {
-    out[..FRAME_HEADER_SIZE].copy_from_slice(&header.to_le_bytes());
-    out[FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + payload.len()].copy_from_slice(payload);
-    FRAME_HEADER_SIZE + payload.len()
+    out[..FRAME_HEADER_BYTES].copy_from_slice(&header.to_le_bytes());
+    out[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + payload.len()].copy_from_slice(payload);
+    FRAME_HEADER_BYTES + payload.len()
 }
 
 /// Looks up an opened stream by id, returning `None` if closed or `Err` if not yet opened.

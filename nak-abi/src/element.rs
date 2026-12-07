@@ -7,7 +7,7 @@ use core::hint::cold_path;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::CPU_CACHE_LINE_SIZE;
+use crate::CPU_CACHE_LINE_BYTES;
 use crate::nak_file::MAX_FRAME_ARENA_BYTES;
 
 /// The `CONTAINER_*` values are numbered in the order Hosts implement them, so the modes one Host lays out run from 0 to
@@ -584,7 +584,7 @@ pub const TEXT_INPUT_HEADER_BYTES: usize = size_of::<u32>();
 pub const DISABLED_ID: u64 = u64::MAX;
 
 // Byte boundary separating Hot layout fields (`0..40B`) from Cold paint fields (`40..56B`) and the extension (`56..64B`)
-const UI_ELEMENT_HOT_SIZE: usize = 40;
+const UI_ELEMENT_HOT_BYTES: usize = 40;
 
 const EXT_LAYOUT_COMPONENTS: u32 = EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_CQ_TRACK | EXT_VIRTUAL_LIST | EXT_IMAGE;
 const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();
@@ -796,7 +796,7 @@ const _: () = {
 
     // UiElement is one cache line, 8B-aligned, with the Hot and Cold split at 40B and the extension at 56B. The named
     // fields of layout_flags cover every bit apart from the reserved ones, and no two of them share a bit
-    assert!(size_of::<UiElement>() == CPU_CACHE_LINE_SIZE);
+    assert!(size_of::<UiElement>() == CPU_CACHE_LINE_BYTES);
     assert!(align_of::<UiElement>() == 8);
     assert!(offset_of!(UiElement, id) == 0);
     assert!(offset_of!(UiElement, parent_index) == 8);
@@ -808,7 +808,7 @@ const _: () = {
     assert!(offset_of!(UiElement, padding) == 28);
     assert!(offset_of!(UiElement, font_size) == 36);
     assert!(offset_of!(UiElement, gap) == 38);
-    assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_SIZE);
+    assert!(offset_of!(UiElement, bg_color) == UI_ELEMENT_HOT_BYTES);
     assert!(offset_of!(UiElement, border_color) == 44);
     assert!(offset_of!(UiElement, text_color) == 48);
     assert!(offset_of!(UiElement, corner_radius) == 52);

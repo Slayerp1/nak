@@ -9,7 +9,7 @@ use super::*;
 use crate::router::Reply as RouteReply;
 use crate::test_support::{build_cached_open, build_rotated_image, build_rotated_key};
 
-const SHOP_CODE_LEN: usize = 4096;
+const SHOP_CODE_BYTES: usize = 4096;
 
 // Catches a hash compared with an app other than the one the path routes to, a zero hash that matches, and an answer of
 // `NakUpToDate` that carries bytes past its slug
@@ -100,7 +100,7 @@ fn an_image_signed_again_with_a_new_key_chain_over_the_same_payload_is_sent_whol
 fn nak_up_to_date_of_an_app_with_the_record_carries_the_flag_and_the_reply_of_its_route_on_quic_and_tcp() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let shop = Router::new().query("/items", |_| Ok(RouteReply::text("items")));
-        let (mut harness, image) = build_shop_harness(Router::new().app("shop", shop), &[], SHOP_CODE_LEN);
+        let (mut harness, image) = build_shop_harness(Router::new().app("shop", shop), &[], SHOP_CODE_BYTES);
         harness.hold_jobs = true;
         let mut client = Client::connect(&mut harness, transport);
         let key = send_flight1(

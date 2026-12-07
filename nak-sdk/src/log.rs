@@ -23,19 +23,19 @@ use nak_ui::U32_DIGITS;
 
 use crate::net;
 
-pub(crate) const MAX_LOG_BYTES_PER_FRAME: u32 = (LOG_TEXT_LEN + DROPPED_NOTE_LEN) as u32;
+pub(crate) const MAX_LOG_BYTES_PER_FRAME: u32 = (LOG_TEXT_BYTES + DROPPED_NOTE_BYTES) as u32;
 const MAX_LOG_LINES: u32 = 32;
-const LOG_TEXT_LEN: usize = 8 * 1024;
-const DROPPED_NOTE_LEN: usize = 64;
+const LOG_TEXT_BYTES: usize = 8 * 1024;
+const DROPPED_NOTE_BYTES: usize = 64;
 const PANIC_LINE: &str = "the app panicked";
 
 // @SAFETY A guest runs on one thread, and every access goes through a raw pointer without a reference to the static
-static mut LOG_TEXT: [u8; LOG_TEXT_LEN] = [0; LOG_TEXT_LEN];
+static mut LOG_TEXT: [u8; LOG_TEXT_BYTES] = [0; LOG_TEXT_BYTES];
 static mut LOG_TEXT_USED: u32 = 0;
 static mut LOG_LINES: u32 = 0;
 static mut LOG_DROPPED: u32 = 0;
 static mut IS_WRITING: bool = false;
-static mut DROPPED_NOTE: [u8; DROPPED_NOTE_LEN] = [0; DROPPED_NOTE_LEN];
+static mut DROPPED_NOTE: [u8; DROPPED_NOTE_BYTES] = [0; DROPPED_NOTE_BYTES];
 // @SAFETY Any bytes make a valid `Sqe`, zeros included
 static mut PANIC_SQE: Sqe = unsafe { mem::zeroed() };
 pub(crate) static mut FRAME_CONTEXT: *mut FrameContext = ptr::null_mut();
@@ -149,7 +149,7 @@ fn write_line(op: u16, write: impl FnOnce(&mut LineWriter)) {
         let is_nested = (&raw const IS_WRITING).read();
         let has_place = !is_nested && lines < MAX_LOG_LINES && net::count_log_places() > 0;
         let cap = if has_place {
-            MAX_LOG_BYTES.min(LOG_TEXT_LEN - used)
+            MAX_LOG_BYTES.min(LOG_TEXT_BYTES - used)
         } else {
             0
         };
@@ -196,7 +196,7 @@ fn take_dropped_note() -> Option<Sqe> {
         let mut note = LineWriter {
             start: (&raw mut DROPPED_NOTE).cast::<u8>(),
             len: 0,
-            cap: DROPPED_NOTE_LEN,
+            cap: DROPPED_NOTE_BYTES,
             is_cut: false,
         };
         note.push_u32(dropped);
@@ -265,8 +265,8 @@ impl fmt::Write for LineWriter {
 #[cfg(test)]
 pub(crate) fn read_line(sqe: &Sqe) -> &'static str {
     let statics = [
-        ((&raw const LOG_TEXT).cast::<u8>(), LOG_TEXT_LEN),
-        ((&raw const DROPPED_NOTE).cast::<u8>(), DROPPED_NOTE_LEN),
+        ((&raw const LOG_TEXT).cast::<u8>(), LOG_TEXT_BYTES),
+        ((&raw const DROPPED_NOTE).cast::<u8>(), DROPPED_NOTE_BYTES),
         (PANIC_LINE.as_ptr(), PANIC_LINE.len()),
     ];
     let (start, len) = (statics.into_iter())

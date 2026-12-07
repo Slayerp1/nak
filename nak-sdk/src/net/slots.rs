@@ -451,7 +451,7 @@ fn end_flight(slot: &mut Slot, cqe: &Cqe, now: u64) {
         end_stream_flight(slot, cqe);
         return;
     }
-    let sent_us = slot.time_us;
+    let sent_at_us = slot.time_us;
     slot.state = STATE_ENDED;
     slot.outcome = cqe.outcome;
     slot.error_code = cqe.code;
@@ -477,7 +477,7 @@ fn end_flight(slot: &mut Slot, cqe: &Cqe, now: u64) {
         slot.resend_class = find_class(hint).unwrap_or(0) as u8;
         slot.marks |= MARK_RESEND;
         slot.state = STATE_WAITING;
-        slot.time_us = sent_us;
+        slot.time_us = sent_at_us;
     }
 }
 

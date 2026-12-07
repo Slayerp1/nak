@@ -111,6 +111,7 @@ mod os {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     use super::FolderOwner;
+    use crate::os::registry::encode_wide;
 
     const DATA_HOME_VARIABLE: &str = "LOCALAPPDATA";
     const SHELL_OPEN_OPERATION: &str = "open";
@@ -372,10 +373,6 @@ mod os {
         }
     }
 
-    fn encode_wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain([0]).collect()
-    }
-
     #[cfg(test)]
     pub(in super::super) fn parse_sid(text: &str) -> Sid {
         use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
@@ -413,7 +410,7 @@ mod os {
     const USER_DIRS_FILE: &str = "user-dirs.dirs";
     const DOWNLOAD_DIR_VARIABLE: &str = "XDG_DOWNLOAD_DIR";
     const HOME_IN_USER_DIRS: &str = "$HOME";
-    const PASSWD_BUFFER_LEN: usize = 16384;
+    const PASSWD_BUFFER_BYTES: usize = 16384;
     const FILE_OPENER: &str = "xdg-open";
     const MAIL_LAUNCHER: &str = "xdg-email";
     const ACTIVATION_TOKEN_VARIABLE: &str = "XDG_ACTIVATION_TOKEN";
@@ -544,7 +541,7 @@ mod os {
     }
 
     fn find_account_name(uid: u32) -> Option<String> {
-        let mut buffer = vec![0; PASSWD_BUFFER_LEN];
+        let mut buffer = vec![0; PASSWD_BUFFER_BYTES];
         // @SAFETY A passwd of null pointers and zero numbers is valid, and the call below fills it
         let mut entry: libc::passwd = unsafe { mem::zeroed() };
         let mut found = ptr::null_mut();

@@ -27,7 +27,7 @@ use mio::{Events, Interest, Poll, Registry, Token};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use nak_transport::{
-    Clock, SystemClock, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, is_read_event, is_write_event, rearm_writable,
+    Clock, SystemClock, UDP_RECV_BUFFER_BYTES, UdpPort, UdpRecvOutcome, is_read_event, is_write_event, rearm_writable,
 };
 
 use crate::catalog::Catalog;
@@ -54,10 +54,10 @@ const LISTEN_BACKLOG: i32 = 1024;
 const BIND_ATTEMPTS: usize = 64;
 // Windows hands out TCP ports in order, and its excluded UDP ranges can cover hundreds of ports in a row
 const ALTERNATES_BIND_ORDER: bool = cfg!(windows);
-const STREAM_READ_BUFFER_SIZE: usize = 64 * 1024;
-const STREAM_READ_BUDGET: usize = STREAM_READ_BUFFER_SIZE;
+const STREAM_READ_BUFFER_BYTES: usize = 64 * 1024;
+const STREAM_READ_BUDGET: usize = STREAM_READ_BUFFER_BYTES;
 const LINK_ACCEPT_BUDGET: usize = 64;
-const UPSTREAM_BUFFER_SIZE: usize = 64 * 1024;
+const UPSTREAM_BUFFER_BYTES: usize = 64 * 1024;
 const IDLE_UPSTREAM_TTL: Duration = Duration::from_secs(25);
 const UDP_RECV_BATCH_BUDGET: usize = 64;
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
@@ -878,9 +878,9 @@ impl IoLoop {
             upstream_events: VecDeque::new(),
             idle_upstreams: IdlePool::new(idle_upstream_sockets),
             core,
-            recv_buffer: vec![0; UDP_RECV_BUFFER_SIZE],
+            recv_buffer: vec![0; UDP_RECV_BUFFER_BYTES],
             send_buffer: Vec::new(),
-            stream_buffer: vec![0; STREAM_READ_BUFFER_SIZE],
+            stream_buffer: vec![0; STREAM_READ_BUFFER_BYTES],
             accept_paused_until: None,
             udp_paused_until: None,
             is_primary: worker == 0,
@@ -954,9 +954,9 @@ impl IoLoop {
         self.idle_upstreams.expire(self.poll.registry(), now);
         self.serve_ready_upstreams(now, read_budget);
         if self.is_primary
-            && let Some(now_secs) = SystemClock.unix_secs()
+            && let Some(unix_secs) = SystemClock.unix_secs()
         {
-            for line in self.core.shared().run_housekeeping(now, now_secs) {
+            for line in self.core.shared().run_housekeeping(now, unix_secs) {
                 println!("{LOG_PREFIX} {line}");
             }
         }
@@ -1046,7 +1046,7 @@ impl IoLoop {
         let housekeeping = self.is_primary.then(|| {
             SystemClock
                 .unix_secs()
-                .and_then(|now_secs| self.core.shared().find_next_housekeeping_at(now, now_secs))
+                .and_then(|unix_secs| self.core.shared().find_next_housekeeping_at(now, unix_secs))
         });
         [
             self.core.poll_timeout(),
@@ -1217,7 +1217,7 @@ impl IoLoop {
         if let Some(link) = self.links.get_mut(&token) {
             link.is_read_closed |= is_read_closed;
             if runs_write {
-                self.core.schedule_link_flush(link.id);
+                self.core.enqueue_link(link.id);
             }
         }
         if runs_read {
@@ -1577,15 +1577,15 @@ fn calculate_average(average: Duration, sample: Duration) -> Duration {
     (average * 7 + sample.min(MAX_AVERAGE_SAMPLE)) / 8
 }
 
-/// Locks both kernel buffers of a TCP socket at `UPSTREAM_BUFFER_SIZE` before a byte moves, which also turns the
+/// Locks both kernel buffers of a TCP socket at `UPSTREAM_BUFFER_BYTES` before a byte moves, which also turns the
 /// autotuning of Linux off.
 fn dial_socket(address: &UpstreamAddress) -> io::Result<StreamSocket> {
     match address {
         UpstreamAddress::Ip(address) => {
             let socket = TcpStream::connect(*address)?;
             let socket_ref = SockRef::from(&socket);
-            let _ = socket_ref.set_recv_buffer_size(UPSTREAM_BUFFER_SIZE);
-            let _ = socket_ref.set_send_buffer_size(UPSTREAM_BUFFER_SIZE);
+            let _ = socket_ref.set_recv_buffer_size(UPSTREAM_BUFFER_BYTES);
+            let _ = socket_ref.set_send_buffer_size(UPSTREAM_BUFFER_BYTES);
             Ok(StreamSocket::Tcp(socket))
         }
         #[cfg(unix)]

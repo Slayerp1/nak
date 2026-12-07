@@ -11,7 +11,7 @@ mod net {
 
     use bytes::Bytes;
 
-    pub(crate) use utf8::{MAX_UTF8_LEN, find_whole_len};
+    pub(crate) use utf8::{MAX_UTF8_BYTES, find_whole_len};
 
     pub(crate) mod connection {
         #[derive(Copy, Clone, Debug, PartialEq, Eq)]

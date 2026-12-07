@@ -12,11 +12,11 @@ use super::*;
 
 pub(super) const SERVER_KEY: [u8; 32] = [0x44; 32];
 pub(super) const SECS_PER_DAY: u64 = 86_400;
-pub(super) const RESPONSE_HEAD_LEN: usize = size_of::<Flight1ResponseHeader>() + SLUG.len();
+pub(super) const RESPONSE_HEAD_BYTES: usize = size_of::<Flight1ResponseHeader>() + SLUG.len();
 pub(super) const WAIT_TURNS: usize = 1000;
 pub(super) const POLL_WAIT: Duration = Duration::from_millis(10);
 const SLUG: &str = "app";
-const IMAGE_LEN: usize = size_of::<NakHeader>();
+const IMAGE_BYTES: usize = size_of::<NakHeader>();
 
 #[rustfmt::skip]
 pub(super) struct TcpPeer {
@@ -116,7 +116,7 @@ impl TcpPeer {
 
     pub(super) fn answer_heads(&mut self) {
         self.answer(ResponsePart::Head {
-            nak_len: IMAGE_LEN as u32,
+            nak_len: IMAGE_BYTES as u32,
         });
     }
 
@@ -144,10 +144,10 @@ impl TcpPeer {
         for session in &mut self.sessions {
             let mux = session.link.mux_mut();
             for request in &mut session.held {
-                let mut head = build_response_head(IMAGE_LEN as u32);
+                let mut head = build_response_head(IMAGE_BYTES as u32);
                 head[1] = FLIGHT1_HAS_ROUTE_PAYLOAD;
                 mux.send_headers(request.stream, head);
-                mux.send_data(request.stream, Bytes::from(vec![0; IMAGE_LEN]), false);
+                mux.send_data(request.stream, Bytes::from(vec![0; IMAGE_BYTES]), false);
                 mux.send_headers(request.stream, header.to_le_bytes().to_vec());
                 mux.send_data(request.stream, Bytes::copy_from_slice(body), is_fin);
                 request.has_head = true;
@@ -172,7 +172,7 @@ impl TcpPeer {
         self.sessions.clear();
     }
 
-    /// A request without its head gets the head of an image of `IMAGE_LEN` before a body.
+    /// A request without its head gets the head of an image of `IMAGE_BYTES` before a body.
     pub(super) fn answer(&mut self, part: ResponsePart) {
         for session in &mut self.sessions {
             session.answer_held(part);
@@ -189,11 +189,11 @@ pub(super) enum ResponsePart {
 
 impl ResponsePart {
     pub(super) const WHOLE_WITHOUT_FIN: Self = Self::Body {
-        len: IMAGE_LEN,
+        len: IMAGE_BYTES,
         is_fin: false,
     };
     const WHOLE: Self = Self::Body {
-        len: IMAGE_LEN,
+        len: IMAGE_BYTES,
         is_fin: true,
     };
 }
@@ -263,8 +263,8 @@ impl ClientRig {
     }
 
     pub(super) fn find_next_deadline(&mut self) -> Option<Instant> {
-        let now_secs = SystemClock.unix_secs().unwrap();
-        self.net_loop.find_next_deadline(self.now, now_secs)
+        let unix_secs = SystemClock.unix_secs().unwrap();
+        self.net_loop.find_next_deadline(self.now, unix_secs)
     }
 
     pub(super) fn run_until(&mut self, is_done: impl Fn(&Self) -> bool) {
@@ -339,12 +339,12 @@ impl ClientRig {
 }
 
 pub(super) fn build_test_delegation(publisher_key: &[u8; 32]) -> Vec<u8> {
-    let now_secs = SystemClock.unix_secs().unwrap();
+    let unix_secs = SystemClock.unix_secs().unwrap();
     build_delegation(
         publisher_key,
         9,
-        now_secs - 60,
-        now_secs + SECS_PER_DAY,
+        unix_secs - 60,
+        unix_secs + SECS_PER_DAY,
         derive_pubkey(&SERVER_KEY),
         &[DelegationSan::Ipv4([127, 0, 0, 1])],
     )
@@ -360,7 +360,7 @@ struct TcpSession {
 
 impl TcpSession {
     fn read(&mut self) {
-        let mut buffer = vec![0; TCP_READ_BUFFER_SIZE];
+        let mut buffer = vec![0; TCP_READ_BUFFER_BYTES];
         let mut events = Vec::new();
         while let Ok(len) = self.socket.read(&mut buffer) {
             if len == 0 || self.link.feed_tls(&buffer[..len], Instant::now(), &mut events).is_err() {
@@ -386,7 +386,7 @@ impl TcpSession {
             if !request.has_head {
                 let nak_len = match part {
                     ResponsePart::Head { nak_len } => nak_len,
-                    ResponsePart::Body { .. } => IMAGE_LEN as u32,
+                    ResponsePart::Body { .. } => IMAGE_BYTES as u32,
                 };
                 mux.send_headers(request.stream, build_response_head(nak_len));
                 request.has_head = true;
@@ -401,7 +401,7 @@ impl TcpSession {
     }
 
     fn write(&mut self) {
-        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+        let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
         let _ = self.link.write_tls(&mut scratch, &mut self.socket);
         let _ = self.socket.flush();
     }

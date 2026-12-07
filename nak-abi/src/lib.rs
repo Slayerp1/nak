@@ -48,7 +48,7 @@ pub const ABI_VERSION: u16 = 1;
 pub const PUBKEY_HEX_LEN: usize = 64;
 
 /// Hardware L1 data cache line size (x86-64 / ARM64 / RISC-V).
-pub(crate) const CPU_CACHE_LINE_SIZE: usize = 64;
+pub(crate) const CPU_CACHE_LINE_BYTES: usize = 64;
 
 /// Failure returned by `decode_pubkey_hex` when parsing a hex-encoded Ed25519 public key.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

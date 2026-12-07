@@ -58,7 +58,8 @@ fn a_delegation_reads_back_every_field_and_matches_an_independent_encoding() {
             assert!(texts.iter().all(|text| contains(&cert, text)));
         }
     }
-    let longest = "a".repeat(MAX_DNS_LABEL_LEN) + "." + &"b".repeat(63) + "." + &"c".repeat(63) + "." + &"d".repeat(61);
+    let longest =
+        "a".repeat(MAX_DNS_LABEL_BYTES) + "." + &"b".repeat(63) + "." + &"c".repeat(63) + "." + &"d".repeat(61);
     let longest = [DelegationSan::Dns(&longest); MAX_DELEGATION_SANS];
     let mut longest_chain = vec![0; MAX_KEY_CHAIN_BYTES];
     longest_chain[..32].fill(1);

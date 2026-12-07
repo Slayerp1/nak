@@ -17,8 +17,8 @@ use nak_transport::{FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, Transport};
 const SEEDS: Range<u64> = 0..20;
 const STEPS: usize = 24;
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_BODY_LEN: u64 = 3000;
-const MAX_RECV_LEN: u64 = 4096;
+const MAX_BODY_BYTES: u64 = 3000;
+const MAX_RECV_BYTES: u64 = 4096;
 const MAX_WAIT_MS: u64 = 2000;
 /// The longest delay of the datagrams of the server, inside the wait of the probe of a lost server.
 const MAX_DELAY_MS: u64 = 150;
@@ -38,7 +38,7 @@ const GATEWAY_CODES: [u32; 8] = [
 const HINTS: [u32; 3] = [0, 100, u32::MAX];
 const TEXT: &str = "a\u{e9}\u{20ac}\u{1f600}";
 const BURST_CALLS: u64 = 121;
-const FINAL_READ_LEN: u32 = 64 * 1024;
+const FINAL_READ_BYTES: u32 = 64 * 1024;
 const FINAL_READ_WAIT: Duration = Duration::from_millis(100);
 /// Longer than every deadline a scenario sets, the 30 s of a Load included.
 const FINAL_WAIT: Duration = Duration::from_secs(60);
@@ -117,7 +117,7 @@ impl Scenario {
         self.sim.server().script(&name, [answer]);
         let mut request = build_call(&self.sim, wire_op, &name, CALL_TIMEOUT);
         request.instance = self.tickets.last().expect("added above").instance;
-        request.recv_len = 1 + self.draws.below(MAX_RECV_LEN) as u32;
+        request.recv_len = 1 + self.draws.below(MAX_RECV_BYTES) as u32;
         request.body = Bytes::from(self.draw_body());
         self.sim.client().call(self.sim.remote(), None, request, ticket);
     }
@@ -305,7 +305,7 @@ impl Scenario {
                 .map(|ticket| ticket.ticket)
                 .collect();
             for ticket in open {
-                self.sim.client().read_stream(ticket, FINAL_READ_LEN);
+                self.sim.client().read_stream(ticket, FINAL_READ_BYTES);
             }
             self.sim.advance(FINAL_READ_WAIT);
             self.collect();
@@ -415,13 +415,13 @@ impl Scenario {
         if self.draws.below(2) == 0 {
             return self.draw_text();
         }
-        let len = self.draws.below(MAX_BODY_LEN);
+        let len = self.draws.below(MAX_BODY_BYTES);
         (0..len).map(|_| self.draws.next_u64() as u8).collect()
     }
 
     /// Text of one to four bytes a character, so a split of the body can fall inside a character.
     fn draw_text(&mut self) -> Vec<u8> {
-        let repeats = self.draws.below(MAX_BODY_LEN / TEXT.len() as u64) as usize;
+        let repeats = self.draws.below(MAX_BODY_BYTES / TEXT.len() as u64) as usize;
         TEXT.repeat(repeats).into_bytes()
     }
 

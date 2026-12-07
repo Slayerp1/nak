@@ -20,7 +20,7 @@ use crate::{SinkKey, Ui};
 
 const DEFAULT_STREAM_BYTES: u32 = 64 * 1024;
 const MIN_STREAM_BYTES: u32 = 1024;
-const MESSAGE_PREFIX_LEN: u32 = size_of::<u32>() as u32;
+const MESSAGE_PREFIX_BYTES: u32 = size_of::<u32>() as u32;
 
 /// Declarative server stream handle stored in the `App` state of `nak_main!`. Call [`Stream::open`] in every `render`
 /// that displays the stream, and read incoming data with [`Stream::next_chunk`] for raw byte chunks or
@@ -327,21 +327,26 @@ fn take_message<'a>(ui: &mut Ui, index: usize, slot: &mut Slot) -> Option<Result
     } else {
         slot.payload.len() - at
     };
-    if ready >= MESSAGE_PREFIX_LEN {
-        let prefix = slot.payload.read_bytes(slot.block, at, MESSAGE_PREFIX_LEN, false).bytes;
+    if ready >= MESSAGE_PREFIX_BYTES {
+        let prefix = slot
+            .payload
+            .read_bytes(slot.block, at, MESSAGE_PREFIX_BYTES, false)
+            .bytes;
         let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
-        if len > calculate_class_size(usize::from(slot.class)) - MESSAGE_PREFIX_LEN {
+        if len > calculate_class_size(usize::from(slot.class)) - MESSAGE_PREFIX_BYTES {
             cancel_op(slot);
             end_locally(slot, TRANSPORT_ERR_OVERSIZED);
             slot.marks |= MARK_TAKEN;
             write_slot(index, *slot);
             return Some(Err(NetError::Transport(TransportError::Oversized)));
         }
-        if len <= ready - MESSAGE_PREFIX_LEN {
-            slot.read_pos = at + MESSAGE_PREFIX_LEN + len;
+        if len <= ready - MESSAGE_PREFIX_BYTES {
+            slot.read_pos = at + MESSAGE_PREFIX_BYTES + len;
             mark_for_slot_pass(slot, MARK_DRAINING);
             write_slot(index, *slot);
-            let message = slot.payload.read_bytes(slot.block, at + MESSAGE_PREFIX_LEN, len, false);
+            let message = slot
+                .payload
+                .read_bytes(slot.block, at + MESSAGE_PREFIX_BYTES, len, false);
             let is_utf8 = core::str::from_utf8(message.bytes).is_ok();
             return Some(Ok(Payload { is_utf8, ..message }));
         }

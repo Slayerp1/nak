@@ -22,11 +22,11 @@ const RESET_CODE: u32 = 55;
 const KIB64: usize = 64 * 1024;
 const MIB1: usize = 1 << 20;
 const MIB16: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
-const PUSH_LEN: usize = 300 * 1024;
-const PARKED_BODY_LEN: usize = 1024;
-const BIG_PART_LEN: usize = 200_000;
-const HEAD_PREFIX_LEN: usize = 12;
-const ACT_LABEL_LEN: usize = 40;
+const PUSH_BYTES: usize = 300 * 1024;
+const PARKED_BODY_BYTES: usize = 1024;
+const BIG_PART_BYTES: usize = 200_000;
+const HEAD_PREFIX_BYTES: usize = 12;
+const ACT_LABEL_BYTES: usize = 40;
 const MAX_READ_ROUNDS: usize = 2048;
 const MAX_READ_STALLS: usize = 8;
 const READ_STALL_STEP: Duration = Duration::from_millis(30);
@@ -37,7 +37,7 @@ const MAX_QUIC_BLOCKED_ROUNDS: usize = 4;
 const MAX_CLOSE_TIMERS: usize = 64;
 const MAX_TIMER_STEPS: usize = 64;
 /// The bytes one direction of a socket between the gateway and the backend holds, as the kernel buffers of loopback do.
-const PIPE_LEN: usize = 64 * 1024;
+const PIPE_BYTES: usize = 64 * 1024;
 const MAX_BRIDGE_ROUNDS: usize = 4096;
 const ROUTER_PATHS: [&[u8]; 5] = [b"/q", b"/err", b"/missing", b"/a", b"/s"];
 
@@ -162,15 +162,15 @@ impl UpstreamBytes {
         let reply = |body: &[u8]| build_reply(OUTCOME_OK, CONTENT_BYTES, 0, body);
         let big = || reply(&(0..MIB1).map(|index| (index % 249) as u8).collect::<Vec<u8>>());
         let mut stream_head = reply(b"");
-        stream_head[offset_of!(ResponseHeader, body_len_hint)..RESPONSE_SIZE].copy_from_slice(&u32::MAX.to_le_bytes());
+        stream_head[offset_of!(ResponseHeader, body_len_hint)..RESPONSE_BYTES].copy_from_slice(&u32::MAX.to_le_bytes());
         match self {
             Self::Small => reply(b"ok"),
             Self::Early => reply(b"early"),
-            Self::HelloHead => reply(b"hello")[..RESPONSE_SIZE + 2].to_vec(),
+            Self::HelloHead => reply(b"hello")[..RESPONSE_BYTES + 2].to_vec(),
             Self::HelloFirstFive => reply(b"hello")[..5].to_vec(),
             Self::HelloAndByte => [reply(b"hello"), b"!".to_vec()].concat(),
             Self::Big => big(),
-            Self::BigPart => big()[..BIG_PART_LEN].to_vec(),
+            Self::BigPart => big()[..BIG_PART_BYTES].to_vec(),
             Self::StreamHead => stream_head,
             Self::StreamOpen => [stream_head, b"abc".to_vec()].concat(),
         }
@@ -249,7 +249,7 @@ impl Digest {
         Self {
             len: bytes.len(),
             hash: hasher.finish(),
-            head: bytes[..bytes.len().min(HEAD_PREFIX_LEN)].to_vec(),
+            head: bytes[..bytes.len().min(HEAD_PREFIX_BYTES)].to_vec(),
         }
     }
 }
@@ -398,7 +398,7 @@ impl Run {
                 self.pump();
             }
             Act::Push(bytes) => self.push(bytes),
-            Act::PushFill(byte) => self.push(&[byte; PUSH_LEN]),
+            Act::PushFill(byte) => self.push(&[byte; PUSH_BYTES]),
             Act::DropWriters => {
                 self.writers.lock().unwrap().clear();
                 self.pump();
@@ -419,7 +419,7 @@ impl Run {
                 self.pump();
             }
             Act::ParkTwoBodies => {
-                let upload = build_body_request(WIRE_OP_ACTION, b"", b"/a", PARKED_BODY_LEN);
+                let upload = build_body_request(WIRE_OP_ACTION, b"", b"/a", PARKED_BODY_BYTES);
                 for _ in 0..2 {
                     self.send_beside(&upload);
                 }
@@ -438,7 +438,7 @@ impl Run {
             Act::HoldJobSlots => {
                 let shared = self.find_router_shared();
                 self.held.jobs.extend(std::iter::from_fn(|| {
-                    shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok()
+                    shared.try_acquire_router_job(None, STATIC_CHUNK_BYTES).ok()
                 }));
             }
             Act::HoldSockets => self.hold_sockets(false),
@@ -807,7 +807,7 @@ impl Run {
             act.is_some_and(|act| matches!(act, Act::Read | Act::Advance(_) | Act::AdvanceQuiet(_))) && !self.has_left;
         Step {
             act: act.map_or("End".to_owned(), |act| {
-                format!("{act:?}").chars().take(ACT_LABEL_LEN).collect()
+                format!("{act:?}").chars().take(ACT_LABEL_BYTES).collect()
             }),
             received: if reads { self.summarize() } else { Sum::None },
             closed: self.is_closed(),
@@ -995,11 +995,11 @@ fn build_router(writers: &Writers) -> Router {
 }
 
 fn is_router_request(request: &[u8]) -> bool {
-    let Some(head) = request.first_chunk::<REQUEST_SIZE>() else {
+    let Some(head) = request.first_chunk::<REQUEST_BYTES>() else {
         return false;
     };
     let header = RequestHeader::from_le_bytes(head);
-    let path_start = REQUEST_SIZE + usize::from(header.slug_len);
+    let path_start = REQUEST_BYTES + usize::from(header.slug_len);
     let path = request
         .get(path_start..path_start + usize::from(header.path_len))
         .unwrap_or_default();
@@ -1012,7 +1012,7 @@ fn calculate_head_len(request: &[u8]) -> usize {
         return request.len();
     };
     let header = RequestHeader::from_le_bytes(head);
-    (REQUEST_SIZE + usize::from(header.slug_len) + usize::from(header.path_len) + usize::from(header.meta_len))
+    (REQUEST_BYTES + usize::from(header.slug_len) + usize::from(header.path_len) + usize::from(header.meta_len))
         .min(request.len())
 }
 
@@ -1445,7 +1445,7 @@ impl GatewayBridge {
             return false;
         };
         let mut written = Vec::new();
-        let room = PIPE_LEN - pipe.socket.unread_len();
+        let room = PIPE_BYTES - pipe.socket.unread_len();
         let state = front.poll_upstream_bytes(id, &mut CappedWriter::new(&mut written, room), now);
         let mut moved = !written.is_empty();
         pipe.socket.deliver(&written);
@@ -1473,7 +1473,7 @@ impl GatewayBridge {
                 return;
             };
             let mut out = Vec::new();
-            let room = PIPE_LEN - pipe.down.len();
+            let room = PIPE_BYTES - pipe.down.len();
             let state = pipe.socket.flush(backend, &mut CappedWriter::new(&mut out, room), now);
             moved |= !out.is_empty();
             pipe.down.extend(out);

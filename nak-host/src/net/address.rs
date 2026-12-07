@@ -15,7 +15,7 @@ const NAK_SCHEME: &str = "nak://";
 const KEY_PARAMETER: &str = "nak-key";
 const SEARCH_QUERY_PARAMETER: &str = "q";
 const SEARCH_TOO_LONG: &str = "the search text is too long";
-const KEY_SIZE: usize = 32;
+const KEY_BYTES: usize = 32;
 const LOCALHOST: &str = "localhost";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -50,7 +50,7 @@ pub struct RemoteAddress {
     port     : u16,
     /// Normalized `/path?query` sent on the wire, stripped of `nak-key` and any `#fragment`.
     route    : String,
-    key      : Option<[u8; KEY_SIZE]>,
+    key      : Option<[u8; KEY_BYTES]>,
     /// `Some("")` keeps an address that ends in `#` apart from one without it.
     fragment : Option<String>,
 }
@@ -107,7 +107,7 @@ impl RemoteAddress {
         &self.route
     }
 
-    pub fn key(&self) -> Option<&[u8; KEY_SIZE]> {
+    pub fn key(&self) -> Option<&[u8; KEY_BYTES]> {
         self.key.as_ref()
     }
 
@@ -216,7 +216,7 @@ impl RemoteAddress {
         host: Host,
         port: u16,
         parts: RouteParts<'_>,
-        key: Option<[u8; KEY_SIZE]>,
+        key: Option<[u8; KEY_BYTES]>,
         text: &str,
     ) -> Result<Self, String> {
         parts.validate().map_err(|error| format_route_error(error, text))?;
@@ -488,7 +488,7 @@ fn parse_host(host: &str, full: &str) -> Result<Host, String> {
 }
 
 /// Extracts at most one `nak-key` query parameter (64 hex digits), omitting `?` when the remaining query is empty.
-fn cut_key(query: &str, full: &str) -> Result<(Option<String>, Option<[u8; KEY_SIZE]>), String> {
+fn cut_key(query: &str, full: &str) -> Result<(Option<String>, Option<[u8; KEY_BYTES]>), String> {
     let mut kept = Vec::new();
     let mut key = None;
     for parameter in query.split('&') {

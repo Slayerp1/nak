@@ -38,7 +38,7 @@ const SHF_ALLOC: u32 = 0x2;
 const STT_FUNC: u8 = 2;
 const STB_LOCAL: u8 = 0;
 const ALLOC_SECTIONS: [&[u8]; 4] = [b".text", b".rodata", b".data", b".bss"];
-const SEED_SIZE: usize = 32;
+const SEED_BYTES: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Symbol {
@@ -196,12 +196,12 @@ pub fn parse_pubkey_hex(text: &str) -> Result<[u8; 32], String> {
 pub fn parse_publisher_key_file(bytes: &[u8]) -> Result<PublisherKeyFile, String> {
     let length_error = || {
         format!(
-            "expected {SEED_SIZE} bytes, or {SEED_SIZE} bytes followed by a key chain of {MIN_KEY_CHAIN_BYTES} to \
+            "expected {SEED_BYTES} bytes, or {SEED_BYTES} bytes followed by a key chain of {MIN_KEY_CHAIN_BYTES} to \
              {MAX_KEY_CHAIN_BYTES} bytes, got {}",
             bytes.len()
         )
     };
-    let (seed, chain) = bytes.split_first_chunk::<SEED_SIZE>().ok_or_else(length_error)?;
+    let (seed, chain) = bytes.split_first_chunk::<SEED_BYTES>().ok_or_else(length_error)?;
     let active = derive_pubkey(seed);
     let identity = if chain.is_empty() {
         PublisherIdentity::unrotated(active)

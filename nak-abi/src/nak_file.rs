@@ -8,7 +8,7 @@ use core::ops::RangeInclusive;
 use bytemuck::{Pod, Zeroable};
 
 use crate::rotation::{ChainError, validate_chain_shape};
-use crate::{ABI_VERSION, CPU_CACHE_LINE_SIZE, MIN_ABI_VERSION, encode_hex_nibble};
+use crate::{ABI_VERSION, CPU_CACHE_LINE_BYTES, MIN_ABI_VERSION, encode_hex_nibble};
 
 /// Magic bytes: 0x15 (ASCII 'NAK': Negative Acknowledge) followed by "NAK".
 pub const NAK_MAGIC: [u8; 4] = [0x15, b'N', b'A', b'K'];
@@ -755,7 +755,7 @@ const _: () = {
     assert!(offset_of!(NakHeader, stack_size) == 52);
     assert!(offset_of!(NakHeader, frame_arena_size) == 56);
     assert!(offset_of!(NakHeader, heap_size) == 60);
-    assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_SIZE);
+    assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_BYTES);
     assert!(offset_of!(NakHeader, signature) == SIGNED_HEADER_BYTES);
 
     // NakManifestSection is the 684 byte ELF metadata section that nak-pack reads unaligned

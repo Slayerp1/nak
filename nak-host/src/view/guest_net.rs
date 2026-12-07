@@ -11,7 +11,7 @@ use crate::console::ConsoleLog;
 use crate::input_region::Completion;
 use crate::layout::SqeEntry;
 use crate::net::{
-    CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, MAX_UTF8_LEN, NetClient, RemoteAddress, RouteClaim,
+    CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, MAX_UTF8_BYTES, NetClient, RemoteAddress, RouteClaim,
     find_whole_len,
 };
 use crate::pins::PinExpectation;
@@ -1102,7 +1102,7 @@ fn take_waiting(waiting: &mut VecDeque<CallResult>, recv_len: u32) -> CallResult
     if result.body.len() <= len {
         return result;
     }
-    let is_text = result.content_type == CONTENT_UTF8 && recv_len >= MAX_UTF8_LEN;
+    let is_text = result.content_type == CONTENT_UTF8 && recv_len >= MAX_UTF8_BYTES;
     let cut = if is_text {
         find_whole_len(&result.body[..len])
     } else {

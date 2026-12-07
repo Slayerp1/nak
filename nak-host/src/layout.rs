@@ -1961,11 +1961,6 @@ impl LayoutSolver {
         element
     }
 
-    /// Whether the element `index` takes the pointer, by `A11Y_TAKES_POINTER`, by `DISABLED_ID` or by its kind.
-    pub fn is_pointer_target(&self, index: usize) -> bool {
-        takes_pointer(&self.frame.elements()[index])
-    }
-
     /// The progress in 16.16 of the track that the last solve gave the lengths of the element `index`.
     pub fn find_cq_progress(&self, index: usize) -> Option<u32> {
         if !self.frame.holds_cq_lengths {
@@ -6214,6 +6209,21 @@ pub fn resolve_font_size(font_size: u16) -> u16 {
     (font_size & FONT_FACE_BITS) | px
 }
 
+// @INVARIANT A text input and a top layer of the placement 5 have an id other than 0, which Pass 0 checks for a guest
+// and the shell keeps for its frames, so an element with the id 0 takes the pointer only by its bit. `collect_owners`
+// asks this for every element of the frame, so the two cheap tests come first
+#[inline(always)]
+pub(crate) const fn takes_pointer(element: &UiElement) -> bool {
+    if (element.a11y_flags & A11Y_TAKES_POINTER) != 0 {
+        return true;
+    }
+    if element.id == 0 {
+        return false;
+    }
+    let flags = element.layout_flags;
+    element.id == DISABLED_ID || is_text_input(flags) || (flags & PLACEMENT_MASK) == TOP_LAYER
+}
+
 fn find_nearest_char_boundary(size: &mut impl SizeMetrics, text: &str, x: i32, picks_glyph_cell: bool) -> usize {
     let target_26_6 = i64::from(x) * 64;
     let mut pen_x_26_6 = 0i64;
@@ -7608,21 +7618,6 @@ fn is_host_link(element: &UiElement) -> bool {
         && element.id != 0
         && element.id != DISABLED_ID
         && (element.a11y_flags & A11Y_TAKES_POINTER) != 0
-}
-
-// @INVARIANT A text input and a top layer of the placement 5 have an id other than 0, which Pass 0 checks for a guest and the
-// shell keeps for its frames, so an element with the id 0 takes the pointer only by its bit. `collect_owners` asks this for
-// every element of the frame, so the two cheap tests come first
-#[inline(always)]
-const fn takes_pointer(element: &UiElement) -> bool {
-    if (element.a11y_flags & A11Y_TAKES_POINTER) != 0 {
-        return true;
-    }
-    if element.id == 0 {
-        return false;
-    }
-    let flags = element.layout_flags;
-    element.id == DISABLED_ID || is_text_input(flags) || (flags & PLACEMENT_MASK) == TOP_LAYER
 }
 
 fn find_invalid_target_len(len: u32) -> Option<InvalidTarget> {

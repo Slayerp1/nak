@@ -21,7 +21,7 @@ pub const DELEGATION_ISSUER_CN: &[u8] = b"nak-delegation-v1";
 /// It is also the highest timestamp a delegation accepts. Higher values fail with `DelegationError::TimeOutOfRange`.
 pub const NO_EXPIRATION_SECS: u64 = 253_402_300_799;
 
-const MAX_DNS_LABEL_LEN: usize = 63;
+const MAX_DNS_LABEL_BYTES: usize = 63;
 const FIRST_GENERALIZED_TIME_YEAR: u64 = 2050;
 const SECS_PER_DAY: u64 = 86_400;
 const TAG_INTEGER: u8 = 0x02;
@@ -164,9 +164,9 @@ impl<'a> ParsedDelegation<'a> {
         &self.sans[..self.san_count]
     }
 
-    /// Returns `true` when `now_secs` (Unix seconds UTC) lies in `[not_before, not_after)`.
-    pub const fn is_valid_at(&self, now_secs: u64) -> bool {
-        self.not_before <= now_secs && now_secs < self.not_after
+    /// Returns `true` when `unix_secs` (Unix seconds UTC) lies in `[not_before, not_after)`.
+    pub const fn is_valid_at(&self, unix_secs: u64) -> bool {
+        self.not_before <= unix_secs && unix_secs < self.not_after
     }
 }
 
@@ -211,7 +211,7 @@ pub fn validate_dns_name(name: &str) -> Result<(), DelegationError> {
             .iter()
             .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
         let is_dash_at_edge = label.first() == Some(&b'-') || label.last() == Some(&b'-');
-        if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN || !is_ldh || is_dash_at_edge {
+        if label.is_empty() || label.len() > MAX_DNS_LABEL_BYTES || !is_ldh || is_dash_at_edge {
             return Err(DelegationError::InvalidDnsName);
         }
         last_label = label;

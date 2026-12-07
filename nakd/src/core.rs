@@ -31,7 +31,7 @@ use nak_abi::wire::{
     TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 use nak_transport::{
-    Clock, IDLE_TIMEOUT, MIN_SERVER_SEND_WINDOW, MuxError, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_SIZE, TlsMux,
+    Clock, IDLE_TIMEOUT, MIN_SERVER_SEND_WINDOW, MuxError, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_BYTES, TlsMux,
     TlsMuxError, build_server_quic_config, build_server_tls_config,
 };
 
@@ -61,12 +61,12 @@ use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, Upst
 #[cfg(any(test, fuzzing))]
 pub use exchange::fuzz::check_request_head;
 
-pub(crate) const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
+pub(crate) const RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 pub(crate) const GATE_COUNT: usize = 5;
 const LINK_WRITE_BUDGET: usize = 256 * 1024;
 const MAX_ENDPOINT_REPLIES: usize = 512;
 const TIMER_FLOOR: Duration = Duration::from_millis(1);
-const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
+const RESPONSE_BYTES: usize = size_of::<ResponseHeader>();
 /// The allocation of `Bytes::from_owner` and the slot that `quinn-proto` or `TcpMux` keeps for each tracked chunk.
 const TRACKED_CHUNK_OVERHEAD: usize = 128;
 const MAX_DIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -477,7 +477,7 @@ impl ServerCore {
             timers: BTreeSet::new(),
             endpoint_replies: VecDeque::new(),
             next_from_endpoint: true,
-            scratch: vec![0; TLS_MUX_SCRATCH_SIZE].into_boxed_slice(),
+            scratch: vec![0; TLS_MUX_SCRATCH_BYTES].into_boxed_slice(),
             #[cfg(test)]
             quic_drives: 0,
         }
@@ -503,8 +503,13 @@ impl ServerCore {
         !self.ready_links.is_empty()
     }
 
-    pub(crate) fn schedule_link_flush(&mut self, id: LinkId) {
-        self.enqueue_link(id);
+    pub(crate) fn enqueue_link(&mut self, id: LinkId) {
+        if let Some(link) = self.links.get_mut(&id)
+            && !link.queued_flush
+        {
+            link.queued_flush = true;
+            self.ready_links.push_back(id);
+        }
     }
 
     /// Asserts after a flush that each link a loop holds keeps its peer here or its id on the ready queue, so the loop
@@ -1917,15 +1922,6 @@ impl ServerCore {
         }
     }
 
-    fn enqueue_link(&mut self, id: LinkId) {
-        if let Some(link) = self.links.get_mut(&id)
-            && !link.queued_flush
-        {
-            link.queued_flush = true;
-            self.ready_links.push_back(id);
-        }
-    }
-
     /// Closes a link that has no bytes left to write, outside the flush. Its peer goes at once and its id joins the
     /// ready queue, so the loop flushes it, reads `LinkState::Closed` and deregisters its socket.
     fn close_link(&mut self, id: LinkId) {
@@ -1978,7 +1974,7 @@ impl ServerCore {
                 let Some(peer) = self.links.get_mut(&id).and_then(LinkPeer::mux_mut) else {
                     return Some(Park::Client);
                 };
-                if peer.link.is_closing() || peer.link.mux().queued_send_len(stream_id) > RESPONSE_SIZE {
+                if peer.link.is_closing() || peer.link.mux().queued_send_len(stream_id) > RESPONSE_BYTES {
                     return Some(Park::Client);
                 }
                 let exchange = peer.exchanges.get(&stream_id);
@@ -3640,7 +3636,7 @@ impl MuxPeer {
                 // A stream chunk leaves the queue once the mux holds at most the head of the stream, so a stream without
                 // credit keeps its pushes in its queue, and the drain of the mux runs this refill again. An upstream
                 // read resumes under the same guard.
-                if mux.queued_send_len(stream_id) <= RESPONSE_SIZE {
+                if mux.queued_send_len(stream_id) <= RESPONSE_BYTES {
                     if let Some(mut part) = exchange.take_stream_chunk() {
                         self.guard.absorb(&mut part);
                         parts.push(part);
@@ -3664,7 +3660,7 @@ impl MuxPeer {
                     mux.send_headers(stream_id, head.to_vec());
                     has_queued = true;
                 }
-                while mux.queued_send_len(stream_id) < RESPONSE_CHUNK_SIZE {
+                while mux.queued_send_len(stream_id) < RESPONSE_CHUNK_BYTES {
                     let chunk = response.split_chunk(&self.tracked_send, None);
                     let send_fin = response.body.is_empty() && response.is_fin;
                     if !chunk.is_empty() || send_fin {

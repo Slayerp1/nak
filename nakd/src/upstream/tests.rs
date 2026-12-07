@@ -231,14 +231,14 @@ fn a_forwarded_head_carries_the_gateway_pairs_after_the_pairs_of_the_client() {
             peer_ip,
             is_early,
         });
-        let header = RequestHeader::from_le_bytes(bytes[..REQUEST_SIZE].try_into().unwrap());
+        let header = RequestHeader::from_le_bytes(bytes[..REQUEST_BYTES].try_into().unwrap());
         assert_eq!(validate_upstream_request_header(&header), Ok(()));
         assert_eq!(
             (header.slug_len, header.flags, header.content_type, header.body_len),
             (0, 0, 3, 7)
         );
-        let path_end = REQUEST_SIZE + usize::from(header.path_len);
-        assert_eq!(&bytes[REQUEST_SIZE..path_end], b"/api/feed?x=1");
+        let path_end = REQUEST_BYTES + usize::from(header.path_len);
+        assert_eq!(&bytes[REQUEST_BYTES..path_end], b"/api/feed?x=1");
         let meta = &bytes[path_end..];
         assert_eq!(meta.len(), usize::from(header.meta_len));
         let mut expected = client_meta.clone();
@@ -270,7 +270,7 @@ fn a_forwarded_head_carries_the_gateway_pairs_after_the_pairs_of_the_client() {
         peer_ip: widest,
         is_early: true,
     });
-    let meta = &bytes[REQUEST_SIZE + 1..];
+    let meta = &bytes[REQUEST_BYTES + 1..];
     assert!(meta.len() - full_meta.len() <= 75, "{}", meta.len() - full_meta.len());
     assert!(meta.len() <= MAX_UPSTREAM_META_BYTES);
     assert_eq!(
@@ -292,9 +292,9 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
         .to_le_bytes()
     };
     let mut finite = ResponseReader::new(MAX_RESPONSE_BYTES);
-    assert_eq!(finite.read_len(), RESPONSE_SIZE);
+    assert_eq!(finite.read_len(), RESPONSE_BYTES);
     assert!(finite.feed_head(&head(5)[..4]).is_none());
-    assert_eq!(finite.read_len(), RESPONSE_SIZE - 4);
+    assert_eq!(finite.read_len(), RESPONSE_BYTES - 4);
     assert!(matches!(finite.feed_head(&head(5)[4..]), Some(Ok(_))));
     assert_eq!(finite.read_len(), 6);
     assert!(matches!(finite.feed_body(3), BodyStep::Chunk { len: 3, is_end: false }));
@@ -303,7 +303,7 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
 
     let mut capped = ResponseReader::new(MAX_RESPONSE_BYTES);
     assert!(matches!(capped.feed_head(&head(u32::MAX)), Some(Ok(_))));
-    assert_eq!(capped.read_len(), MAX_READ_LEN);
+    assert_eq!(capped.read_len(), MAX_READ_BYTES);
     let cap = MAX_RESPONSE_BYTES as usize;
     assert!(matches!(
         capped.feed_body(cap - 1),
@@ -318,7 +318,7 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     assert!(matches!(live.feed_head(&head(u32::MAX)), Some(Ok(_))));
     live.lift_cap();
     assert!(matches!(live.feed_body(cap + 1), BodyStep::Chunk { .. }));
-    assert_eq!(live.read_len(), MAX_READ_LEN);
+    assert_eq!(live.read_len(), MAX_READ_BYTES);
     assert!(live.ends_on_eof());
 
     let mut reserved = head(0);

@@ -5,7 +5,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::CPU_CACHE_LINE_SIZE;
+use crate::CPU_CACHE_LINE_BYTES;
 use crate::event::InputEvent;
 use crate::nak_file::MIN_FRAME_ARENA_BYTES;
 
@@ -370,8 +370,8 @@ const _: () = {
 
     // FrameContext is four L1 cache lines at frame_arena_offset (passed in a0), input in lines 0, 1 and 3 and output
     // in line 2, every offset inside the 12-bit lw immediate
-    assert!(size_of::<FrameContext>() == 4 * CPU_CACHE_LINE_SIZE);
-    assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_SIZE);
+    assert!(size_of::<FrameContext>() == 4 * CPU_CACHE_LINE_BYTES);
+    assert!(align_of::<FrameContext>() == CPU_CACHE_LINE_BYTES);
     assert!(FRAME_CONTEXT_BYTES as usize == size_of::<FrameContext>());
     assert!(FRAME_ELEMENTS_OFFSET == FRAME_CONTEXT_BYTES);
     assert!(offset_of!(FrameContext, viewport_width) == 0);

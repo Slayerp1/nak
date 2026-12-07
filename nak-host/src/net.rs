@@ -38,7 +38,7 @@ pub(crate) use image_cache::MAX_IMAGES;
 pub(crate) use job::PICTURE_BYTES_BUDGET;
 #[cfg(test)]
 pub(crate) use net_loop::{NetLoop, PictureProbe};
-pub(crate) use utf8::{MAX_UTF8_LEN, find_whole_len};
+pub(crate) use utf8::{MAX_UTF8_BYTES, find_whole_len};
 
 mod address;
 mod catalog;

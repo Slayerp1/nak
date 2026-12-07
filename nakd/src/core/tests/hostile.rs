@@ -17,7 +17,7 @@ use super::*;
 use crate::limits::{HANDSHAKE_TIMEOUT, HANDSHAKE_WINDOW, HEADER_TIMEOUT, REJECTION_SUMMARY_INTERVAL, RETRY_THRESHOLD};
 use crate::router::Reply as RouteReply;
 use crate::startup::{SECS_PER_DAY, first_expiry_warning_secs};
-use crate::static_files::{STATIC_CHUNK_SIZE, StaticOpenError};
+use crate::static_files::{STATIC_CHUNK_BYTES, StaticOpenError};
 use crate::stream::StreamWriter;
 use crate::test_support::{NOW, SERVER_KEY, build_test_sizing, mark_early};
 
@@ -147,20 +147,20 @@ fn unread_128_stream_request_stall_stays_within_the_stream_windows_while_honest_
 #[test]
 fn catalog_responses_count_only_their_packet_records_while_static_chunks_count_in_flight_and_release_on_ack() {
     let mut harness = Harness::new();
-    harness.dir.write("chunk.bin", &vec![0x77u8; STATIC_CHUNK_SIZE]);
+    harness.dir.write("chunk.bin", &vec![0x77u8; STATIC_CHUNK_BYTES]);
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
 
-    // Static QUERY reserves STATIC_CHUNK_SIZE while InFlight and keeps the chunk counted until ACKed
+    // Static QUERY reserves STATIC_CHUNK_BYTES while InFlight and keeps the chunk counted until ACKed
     harness.hold_jobs = true;
     let mut static_quic = harness.connect_quic_at(config.clone(), ipv4_client(18, 52_800));
     let chunk_stream = static_quic.write(&build_request(WIRE_OP_QUERY, b"", b"/chunk.bin", b"", 0), true);
     send_client_flight(&mut harness.core, &mut static_quic, harness.now);
-    assert!(harness.core.shared().memory_used() >= STATIC_CHUNK_SIZE);
+    assert!(harness.core.shared().memory_used() >= STATIC_CHUNK_BYTES);
 
     harness.hold_jobs = false;
     assert!(harness.drain_jobs());
     let static_packets = drain_server_flight(&mut harness.core, harness.now);
-    assert!(harness.core.shared().memory_used() >= STATIC_CHUNK_SIZE);
+    assert!(harness.core.shared().memory_used() >= STATIC_CHUNK_BYTES);
     feed_client_packets(&mut static_quic, &static_packets, harness.now);
     harness.pump_quic(&mut static_quic);
     assert!(matches!(static_quic.read(chunk_stream), Reply::Bytes(_)));
@@ -221,7 +221,7 @@ fn closed_quic_peers_count_their_unacked_chunks_until_drained_and_a_request_they
         let mut harness = Harness::with_router(limits, router);
         harness
             .dir
-            .write("two_chunks.bin", &vec![0x42u8; 2 * STATIC_CHUNK_SIZE]);
+            .write("two_chunks.bin", &vec![0x42u8; 2 * STATIC_CHUNK_BYTES]);
         let start = harness.now;
         let mut waiting = harness.connect_tcp_at(ipv4_client(40, 53_200)).unwrap();
         waiting.link.mux_mut().set_keep_alive(true, start);
@@ -302,7 +302,7 @@ fn global_memory_cap_pauses_the_tcp_credit_and_recovers_without_deadlock() {
         max_memory_bytes: 96 * 1024,
         ..ServerLimits::default()
     };
-    let big_file = vec![0x42u8; 4 * STATIC_CHUNK_SIZE];
+    let big_file = vec![0x42u8; 4 * STATIC_CHUNK_BYTES];
     let query_big = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
 
     // QUIC pause and recovery on heap-backed static chunks
@@ -327,7 +327,7 @@ fn global_memory_cap_pauses_the_tcp_credit_and_recovers_without_deadlock() {
     else {
         panic!("a request without memory answers over the cap");
     };
-    assert_eq!(&listed[RESPONSE_SIZE..], &harness.catalog.body()[..]);
+    assert_eq!(&listed[RESPONSE_BYTES..], &harness.catalog.body()[..]);
 
     // Outbound writes and ACKs drain unhindered on slow_client, freeing memory and waking waiting_client
     feed_client_packets(&mut slow_client, &initial_packets, harness.now);
@@ -1225,7 +1225,7 @@ fn concurrent_static_file_truncation_resets_stream_and_releases_file_slot() {
     let mut harness = Harness::new();
     harness.dir.write("public.txt", b"public-ok");
     let trunc_path = harness.dir.path().join("trunc.bin");
-    std::fs::write(&trunc_path, vec![0x5Au8; 2 * STATIC_CHUNK_SIZE]).unwrap();
+    std::fs::write(&trunc_path, vec![0x5Au8; 2 * STATIC_CHUNK_BYTES]).unwrap();
     let mut tcp = harness.connect_tcp_at(ipv4_client(60, 58_000)).unwrap();
     let trunc_stream = tcp
         .link
@@ -1239,7 +1239,7 @@ fn concurrent_static_file_truncation_resets_stream_and_releases_file_slot() {
         .write(true)
         .open(&trunc_path)
         .unwrap()
-        .set_len((STATIC_CHUNK_SIZE / 2) as u64)
+        .set_len((STATIC_CHUNK_BYTES / 2) as u64)
         .unwrap();
     tcp.link.mux_mut().grant_credit(trunc_stream, MUX_FILE_INITIAL_CREDIT);
     let mut saw_reset = false;
@@ -1284,7 +1284,7 @@ fn concurrent_static_file_truncation_resets_stream_and_releases_file_slot() {
 #[test]
 fn a_tcp_send_stalled_for_the_idle_timeout_is_reset_busy_and_its_connection_serves_on() {
     let mut harness = Harness::new();
-    harness.dir.write("big.bin", &vec![0xA5u8; 4 * STATIC_CHUNK_SIZE]);
+    harness.dir.write("big.bin", &vec![0xA5u8; 4 * STATIC_CHUNK_BYTES]);
     let query_big = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
 
     // 0-credit streams stall beside an active cycling stream and keep-alive PINGs
@@ -1347,8 +1347,8 @@ fn a_tcp_send_stalled_for_the_idle_timeout_is_reset_busy_and_its_connection_serv
 #[test]
 fn a_quic_send_stalled_for_the_idle_timeout_is_reset_busy_and_its_connection_serves_on() {
     let mut harness = Harness::new();
-    harness.dir.write("big.bin", &vec![0xA5u8; 4 * STATIC_CHUNK_SIZE]);
-    harness.dir.write("one_mb.bin", &vec![0x55u8; 16 * STATIC_CHUNK_SIZE]);
+    harness.dir.write("big.bin", &vec![0xA5u8; 4 * STATIC_CHUNK_BYTES]);
+    harness.dir.write("one_mb.bin", &vec![0x55u8; 16 * STATIC_CHUNK_BYTES]);
     harness.dir.write("small.txt", b"small-ok");
     let query_small = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
 
@@ -1391,7 +1391,7 @@ fn a_quic_send_stalled_for_the_idle_timeout_is_reset_busy_and_its_connection_ser
     send_client_flight(&mut harness.core, &mut unacked, t1);
     while harness.drain_jobs() {}
     let _ = drain_server_flight(&mut harness.core, t1);
-    assert!(harness.core.shared().memory_used() >= 4 * STATIC_CHUNK_SIZE);
+    assert!(harness.core.shared().memory_used() >= 4 * STATIC_CHUNK_BYTES);
 
     for step in [20u64, 40] {
         harness.now = t1 + Duration::from_secs(step);
@@ -1436,15 +1436,15 @@ fn a_router_stream_stalled_past_its_queue_is_reset_busy_at_the_idle_timeout_and_
         let Seen::Open(head) = client.read(&mut harness, flood) else {
             panic!("{transport:?} the stream opens");
         };
-        assert_eq!(head.len(), RESPONSE_SIZE, "{transport:?}");
+        assert_eq!(head.len(), RESPONSE_BYTES, "{transport:?}");
         let writer = hub.lock().unwrap().pop().unwrap();
 
         // The client does not read past the head, so its window and then the queue of the stream fill
         let mut pushed = 0;
         loop {
             let before = pushed;
-            while writer.try_send_chunk(vec![0x5Au8; RESPONSE_CHUNK_SIZE]).is_ok() {
-                pushed += RESPONSE_CHUNK_SIZE;
+            while writer.try_send_chunk(vec![0x5Au8; RESPONSE_CHUNK_BYTES]).is_ok() {
+                pushed += RESPONSE_CHUNK_BYTES;
             }
             match &mut client.link {
                 Link::Quic(quic) => harness.pump_quic(quic),
@@ -1498,7 +1498,7 @@ fn a_router_stream_stalled_past_its_queue_is_reset_busy_at_the_idle_timeout_and_
 #[test]
 fn a_socket_stalled_for_the_idle_timeout_closes_its_connection_while_slow_progress_survives() {
     let mut harness = Harness::new();
-    harness.dir.write("big.bin", &vec![0xA5u8; 4 * STATIC_CHUNK_SIZE]);
+    harness.dir.write("big.bin", &vec![0xA5u8; 4 * STATIC_CHUNK_BYTES]);
     let ten_kb = vec![0x33u8; 10 * 1024];
     harness.dir.write("ten_kb.bin", &ten_kb);
     let query_big = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
@@ -1599,8 +1599,10 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         max_memory_bytes: 144 * 1024 * 1024,
         ..ServerLimits::default()
     });
-    harness.dir.write("big.bin", &vec![0xA5u8; 2 * STATIC_CHUNK_SIZE]);
-    harness.dir.write("three_mb.bin", &vec![0x66u8; 48 * STATIC_CHUNK_SIZE]);
+    harness.dir.write("big.bin", &vec![0xA5u8; 2 * STATIC_CHUNK_BYTES]);
+    harness
+        .dir
+        .write("three_mb.bin", &vec![0x66u8; 48 * STATIC_CHUNK_BYTES]);
     harness.dir.write("small.txt", b"small-ok");
     let query_big = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
     let query_small = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
@@ -1717,7 +1719,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     for step in [25u64, 50] {
         let tick = harness.now + Duration::from_secs(step);
         hog_b.link.mux_mut().handle_timeout(tick).unwrap();
-        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+        let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
         let mut ping_bytes = Vec::new();
         hog_b.link.write_tls(&mut scratch, &mut ping_bytes).unwrap();
         harness.core.handle_link_bytes(hog_b.id, &ping_bytes, tick);
@@ -1908,7 +1910,7 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
         max_memory_bytes: 96 * 1024,
         ..ServerLimits::default()
     });
-    let two_chunks = vec![0x3Cu8; 2 * STATIC_CHUNK_SIZE];
+    let two_chunks = vec![0x3Cu8; 2 * STATIC_CHUNK_BYTES];
     mem_harness.dir.write("two.bin", &two_chunks);
     mem_harness.dir.write("small.txt", b"small-ok");
     let query_two = build_request(WIRE_OP_QUERY, b"", b"/two.bin", b"", 0);
@@ -2242,7 +2244,7 @@ fn a_new_ip_connects_at_a_full_memory_counter_and_an_ip_at_its_share_stays_out_o
         let mut at_share = shared.admit_tcp(IpKey::from_ip(ip_at_share.ip()), harness.now).unwrap();
         at_share.sync_memory(shared.rules().ip_cap, 0);
         let mut first_of_holder = shared.admit_tcp(IpKey::from_ip(holder.ip()), harness.now).unwrap();
-        first_of_holder.sync_memory(STATIC_CHUNK_SIZE, 0);
+        first_of_holder.sync_memory(STATIC_CHUNK_BYTES, 0);
         assert!(shared.is_over_memory_cap(), "{transport:?}");
 
         for addr in [new_ip, holder] {
@@ -2264,7 +2266,7 @@ fn a_new_ip_connects_at_a_full_memory_counter_and_an_ip_at_its_share_stays_out_o
             let Reply::Bytes(listed) = reply else {
                 panic!("{transport:?} {addr} connects and lists the apps at a full counter");
             };
-            assert_eq!(&listed[RESPONSE_SIZE..], &harness.catalog.body()[..]);
+            assert_eq!(&listed[RESPONSE_BYTES..], &harness.catalog.body()[..]);
         }
 
         let refused = SocketAddr::new(ip_at_share.ip(), 54_003);
@@ -2308,7 +2310,7 @@ fn a_refused_head_with_a_short_fin_keeps_the_tcp_connection_split_or_coalesced()
         let mut harness = Harness::new();
         harness.dir.write("page.bin", b"page");
         let mut client = harness.connect_tcp();
-        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+        let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
         let mut batch = Vec::new();
         let mux = client.link.mux_mut();
         let refused = mux
@@ -2373,7 +2375,7 @@ fn a_head_with_its_fin_and_stop_sending_in_one_quic_packet_starts_no_work_as_on_
     let mut tcp = tcp_harness.connect_tcp();
     let mut tcp_counts = Vec::new();
     for path in [b"/page.bin".as_slice(), b"/feed"] {
-        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+        let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
         let mut batch = Vec::new();
         let mux = tcp.link.mux_mut();
         let stream = mux
@@ -2409,7 +2411,7 @@ fn a_tcp_head_that_data_completes_in_the_batch_of_its_stop_starts_no_work() {
     harness.hold_jobs = true;
     let mut client = harness.connect_tcp();
     let request = build_request(WIRE_OP_QUERY, b"", b"/page.bin", b"", 0);
-    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
     let mut batch = Vec::new();
     let stream = client
         .link
@@ -2952,7 +2954,7 @@ fn an_early_burst_without_a_client_finished_buffers_the_minimum_send_window() {
     let window = MIN_SERVER_SEND_WINDOW as usize;
     let handed = calculate_handed_bytes(&peer.exchanges);
     assert!(
-        handed <= window && window - handed < RESPONSE_CHUNK_SIZE,
+        handed <= window && window - handed < RESPONSE_CHUNK_BYTES,
         "{handed} of {window}"
     );
 }
@@ -2976,7 +2978,7 @@ fn a_quic_peer_that_stops_acknowledging_holds_twice_its_congestion_window_up_to_
         let doubled = 2 * read_congestion_window(&harness, handle);
         assert_eq!(doubled > max, is_capped, "{doubled} of {max}");
 
-        let streams: Vec<StreamId> = (0..max as usize / LARGE_IMAGE_CODE_LEN + 2)
+        let streams: Vec<StreamId> = (0..max as usize / LARGE_IMAGE_CODE_BYTES + 2)
             .map(|_| write_large_load(&mut client))
             .collect();
         let now = harness.now;
@@ -2989,7 +2991,7 @@ fn a_quic_peer_that_stops_acknowledging_holds_twice_its_congestion_window_up_to_
         let window = doubled.min(max) as usize;
         let handed = calculate_handed_bytes(exchanges);
         assert!(
-            handed <= window && window - handed < RESPONSE_CHUNK_SIZE,
+            handed <= window && window - handed < RESPONSE_CHUNK_BYTES,
             "{handed} of {window}"
         );
     }
@@ -3014,7 +3016,7 @@ fn a_peer_that_stops_acknowledging_catalog_replies_past_2_mib_is_charged_their_p
         let step = if raises_with_stop {
             MAX_STREAM_CHUNK_BYTES as usize
         } else {
-            LARGE_IMAGE_CODE_LEN
+            LARGE_IMAGE_CODE_BYTES
         };
         let streams: Vec<StreamId> = (0..2 * cwnd / step + 2)
             .map(|_| {
@@ -3032,7 +3034,7 @@ fn a_peer_that_stops_acknowledging_catalog_replies_past_2_mib_is_charged_their_p
         assert_eq!(harness.core.shared().memory_used(), records);
 
         if raises_with_stop {
-            let raised = VarInt::from_u32(2 * LARGE_IMAGE_CODE_LEN as u32);
+            let raised = VarInt::from_u32(2 * LARGE_IMAGE_CODE_BYTES as u32);
             for &stream in &streams {
                 (client.connection.recv_stream(stream)).set_window(raised).unwrap();
             }
@@ -3078,7 +3080,7 @@ fn a_connection_whose_address_is_over_its_share_keeps_its_send_window_at_the_flo
 
     let now = harness.now;
     let share = fill_share_of_address(harness.core.shared(), IpKey::from_ip(client.addr.ip()), now);
-    for _ in 0..window / LARGE_IMAGE_CODE_LEN + 2 {
+    for _ in 0..window / LARGE_IMAGE_CODE_BYTES + 2 {
         write_large_load(&mut client);
     }
     send_client_flight(&mut harness.core, &mut client, now);
@@ -3086,7 +3088,7 @@ fn a_connection_whose_address_is_over_its_share_keeps_its_send_window_at_the_flo
     let _ = drain_server_flight(&mut harness.core, now);
     let handed = calculate_handed_bytes(&harness.core.quic[&handle].exchanges);
     assert!(
-        handed <= window && window - handed < RESPONSE_CHUNK_SIZE,
+        handed <= window && window - handed < RESPONSE_CHUNK_BYTES,
         "{handed} of {window}"
     );
     drop(share);
@@ -3176,7 +3178,7 @@ pub(super) fn feed_client_packets(client: &mut QuicClient, packets: &[(Transmit,
 /// Sends the `HEADERS` of `request`, then its `RESET` and on `stops` its `STOP`, as one run of TLS bytes, so the
 /// server reads every frame in one batch of mux events. Returns the stream and whether the connection stays open.
 fn send_in_one_batch(harness: &mut Harness, client: &mut TcpClient, request: &[u8], stops: bool) -> (u32, bool) {
-    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
     let mut batch = Vec::new();
     let stream = client
         .link
@@ -3402,7 +3404,7 @@ fn read_congestion_window(harness: &Harness, handle: ConnectionHandle) -> u64 {
 /// Opens `/large` with a stream window of twice its length, so the client reads the whole reply.
 fn write_large_load(client: &mut QuicClient) -> StreamId {
     let stream = client.write(&build_open(b"/large", 0), true);
-    let window = VarInt::from_u32(2 * LARGE_IMAGE_CODE_LEN as u32);
+    let window = VarInt::from_u32(2 * LARGE_IMAGE_CODE_BYTES as u32);
     client.connection.recv_stream(stream).set_window(window).unwrap();
     stream
 }

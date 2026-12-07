@@ -4,19 +4,19 @@ use super::*;
 
 #[test]
 fn a_link_carries_its_key_in_one_nak_key_parameter_cut_out_of_the_route() {
-    let key = "ab".repeat(KEY_SIZE);
+    let key = "ab".repeat(KEY_BYTES);
     let rows = [
         ("nak://host", "/", None),
-        ("nak://host?nak-key=KEY", "/", Some([0xAB; KEY_SIZE])),
+        ("nak://host?nak-key=KEY", "/", Some([0xAB; KEY_BYTES])),
         ("NAK://Host.Example./docs/page#top", "/docs/page", None),
         (
             "nak://host/feed?a=1&nak-key=KEY&b=2",
             "/feed?a=1&b=2",
-            Some([0xAB; KEY_SIZE]),
+            Some([0xAB; KEY_BYTES]),
         ),
-        ("nak://host/feed?nak-key=KEY", "/feed", Some([0xAB; KEY_SIZE])),
+        ("nak://host/feed?nak-key=KEY", "/feed", Some([0xAB; KEY_BYTES])),
         ("nak://host/feed?", "/feed?", None),
-        ("nak://[::1]:9100/hello?nak-key=KEY", "/hello", Some([0xAB; KEY_SIZE])),
+        ("nak://[::1]:9100/hello?nak-key=KEY", "/hello", Some([0xAB; KEY_BYTES])),
     ];
     for (link, route, expected_key) in rows {
         let link = link.replace("KEY", &key);
@@ -37,11 +37,11 @@ fn a_link_carries_its_key_in_one_nak_key_parameter_cut_out_of_the_route() {
 
 #[test]
 fn a_fragment_stays_out_of_the_wire_route_and_shares_its_budget_and_its_check() {
-    let key = "ab".repeat(KEY_SIZE);
+    let key = "ab".repeat(KEY_BYTES);
     let link = format!("nak://example.org/doom/level?x=1&nak-key={key}#y");
     let remote = RemoteAddress::parse(&link).unwrap();
     assert_eq!(remote.route(), "/doom/level?x=1");
-    assert_eq!(remote.key(), Some(&[0xAB; KEY_SIZE]));
+    assert_eq!(remote.key(), Some(&[0xAB; KEY_BYTES]));
     assert_eq!(remote.fragment.as_deref(), Some("y"));
     assert_eq!(RemoteAddress::parse(&remote.to_string()), Ok(remote.clone()));
     assert_eq!(remote.format_without_key(), "nak://example.org/doom/level?x=1#y");
@@ -76,7 +76,7 @@ fn the_guest_route_is_the_path_after_the_slug_with_the_query_and_the_fragment() 
 
 #[test]
 fn a_guest_route_keeps_the_host_the_port_and_the_key_and_a_route_past_the_budget_or_with_a_key_fails() {
-    let key = "ab".repeat(KEY_SIZE);
+    let key = "ab".repeat(KEY_BYTES);
     let link = format!("nak://example.org:9000/doom?nak-key={key}#top");
     let remote = RemoteAddress::parse(&link).unwrap();
     let level = remote.with_guest_route("doom", "/level?x=1#y").unwrap();
@@ -96,11 +96,11 @@ fn a_guest_route_keeps_the_host_the_port_and_the_key_and_a_route_past_the_budget
 // past the route budget, and an engine whose own q or fragment would reach the request
 #[test]
 fn a_search_adds_its_text_as_one_encoded_q_and_keeps_the_key_and_the_parameters_of_the_engine() {
-    let key = "ab".repeat(KEY_SIZE);
+    let key = "ab".repeat(KEY_BYTES);
     let engine = RemoteAddress::parse_search_engine(&format!("nak://find.example/s?lang=en&nak-key={key}")).unwrap();
     let search = engine.with_search_query(&format!("a&nak-key={key}")).unwrap();
     assert_eq!(search.route(), format!("/s?lang=en&q=a%26nak-key%3D{key}"));
-    assert_eq!(search.key(), Some(&[0xAB; KEY_SIZE]));
+    assert_eq!(search.key(), Some(&[0xAB; KEY_BYTES]));
     assert_eq!(RemoteAddress::parse(&search.to_string()), Ok(search));
     let bare = RemoteAddress::parse_search_engine("nak://find.example").unwrap();
     assert_eq!(bare.with_search_query("rust").unwrap().route(), "/?q=rust");
@@ -115,7 +115,7 @@ fn a_search_adds_its_text_as_one_encoded_q_and_keeps_the_key_and_the_parameters_
 
 #[test]
 fn a_link_off_the_rules_of_the_host_the_port_the_key_or_the_route_does_not_parse() {
-    let key = "ab".repeat(KEY_SIZE);
+    let key = "ab".repeat(KEY_BYTES);
     let rejected = [
         format!("nak://host/?nak-key={}", &key[1..]),
         format!("nak://host/?nak-key={key}0"),

@@ -220,7 +220,7 @@ fn the_query_of_a_route_reads_one_chunk_until_its_claim_and_then_the_window_of_t
         job.start_route_query(slug, None, Instant::now());
         job
     };
-    let unclaimed = RESPONSE_SIZE + MAX_STREAM_CHUNK_BYTES as usize + 1;
+    let unclaimed = RESPONSE_BYTES + MAX_STREAM_CHUNK_BYTES as usize + 1;
     let mut job = start();
     assert_eq!(job.read_window(0, Instant::now()) as usize, unclaimed);
     assert_eq!(job.calculate_quic_window(), MAX_STREAM_CHUNK_BYTES);
@@ -231,7 +231,7 @@ fn the_query_of_a_route_reads_one_chunk_until_its_claim_and_then_the_window_of_t
     }
     .to_le_bytes();
     assert!(matches!(job.feed_bytes(&head, Instant::now()), JobProgress::Waiting));
-    assert_eq!(job.read_window(0, Instant::now()) as usize, unclaimed - RESPONSE_SIZE);
+    assert_eq!(job.read_window(0, Instant::now()) as usize, unclaimed - RESPONSE_BYTES);
     let reserved = |job: &Job| job.body.as_ref().map_or(0, |body| body.bytes.capacity());
     assert!(reserved(&job) <= MAX_STREAM_CHUNK_BYTES as usize);
     let claim = |recv_len: u32| RouteClaim {
@@ -400,7 +400,7 @@ fn the_quic_window_of_a_call_holds_its_header_its_whole_answer_and_the_byte_past
             ..ResponseHeader::default()
         };
         let mut window = vec![0; job.calculate_quic_window() as usize];
-        window[..RESPONSE_SIZE].copy_from_slice(&header.to_le_bytes());
+        window[..RESPONSE_BYTES].copy_from_slice(&header.to_le_bytes());
         let (answer, past) = window.split_at(window.len() - 1);
         assert!(matches!(job.feed_bytes(answer, Instant::now()), JobProgress::Waiting));
         let JobProgress::Done(Reply::Call { result, .. }) = job.feed_bytes(past, Instant::now()) else {
@@ -464,8 +464,8 @@ fn a_load_doubles_its_window_on_a_round_trip_of_10_ms_at_least_and_stops_at_the_
         call.feed_bytes(&header.to_le_bytes(), start),
         JobProgress::Waiting
     ));
-    let open_window = call.calculate_quic_window() - RESPONSE_SIZE as u32;
-    assert_eq!(call.read_window(RESPONSE_SIZE, start), open_window);
+    let open_window = call.calculate_quic_window() - RESPONSE_BYTES as u32;
+    assert_eq!(call.read_window(RESPONSE_BYTES, start), open_window);
 }
 
 // Catches a TCP job that measures its window only on the RTT of its connect, which a proxy that answers the connect

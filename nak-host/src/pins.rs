@@ -33,16 +33,16 @@ const DAMAGED_SUFFIX: &str = ".bin";
 const MAGIC: [u8; 8] = [0x15, b'N', b'A', b'K', b'P', b'I', b'N', b'S'];
 const READER_VERSION: u16 = 1;
 const WRITER_VERSION: u16 = 1;
-const HEADER_LEN: usize = 16;
-const TRAILER_LEN: usize = 32;
-const RECORD_HEAD_LEN: usize = 4;
-const MAX_FILE_LEN: usize = 16 * 1024 * 1024;
+const HEADER_BYTES: usize = 16;
+const TRAILER_BYTES: usize = 32;
+const RECORD_HEAD_BYTES: usize = 4;
+const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const KIND_HOST_PIN: u16 = 1;
 const KIND_APP_FLOOR: u16 = 2;
 const KIND_KEY_POSITION: u16 = 3;
-const HOST_PIN_FIELDS_LEN: usize = 32 + 2 + 8 + 1;
-const APP_FLOOR_FIELDS_LEN: usize = 32 + 16 + 4;
-const KEY_POSITION_FIELDS_LEN: usize = 32 + 32 + 2;
+const HOST_PIN_FIELDS_BYTES: usize = 32 + 2 + 8 + 1;
+const APP_FLOOR_FIELDS_BYTES: usize = 32 + 16 + 4;
+const KEY_POSITION_FIELDS_BYTES: usize = 32 + 32 + 2;
 const SECS_PER_DAY: u64 = 86_400;
 const WRITER_THREAD_NAME: &str = "nak-pins";
 const VERIFIED_STATUS: &str = "Verified";
@@ -183,7 +183,7 @@ impl PinStore {
             moved: Vec::new(),
             write_error: None,
             writer: None,
-            read_unix_secs: read_system_secs,
+            read_unix_secs,
         }
     }
 
@@ -295,13 +295,13 @@ impl PinStore {
         let Some(dir) = self.dir.clone() else {
             return Ok(());
         };
-        let now_secs = (self.read_unix_secs)();
+        let unix_secs = (self.read_unix_secs)();
         rename_under_lock(&dir, PINS_FILE_NAME, |path| {
             let is_damaged = match read_capped(path) {
                 Ok(bytes) => matches!(Pins::parse(&bytes), Err(PinStoreError::Damaged(_))),
                 Err(error) => error.kind() != ErrorKind::NotFound,
             };
-            is_damaged.then(|| find_free_damaged_name(&dir, now_secs))
+            is_damaged.then(|| find_free_damaged_name(&dir, unix_secs))
         })?;
         self.pins = Pins::empty();
         self.error = None;
@@ -560,9 +560,9 @@ impl Drop for PinStore {
     }
 }
 
-/// The UTC date of a pin, left out for a time of 0 and for one more than a day ahead of `now_secs`.
-pub fn format_pinned_date(pinned_at: u64, now_secs: u64) -> Option<String> {
-    if pinned_at == 0 || pinned_at > now_secs.saturating_add(SECS_PER_DAY) {
+/// The UTC date of a pin, left out for a time of 0 and for one more than a day ahead of `unix_secs`.
+pub fn format_pinned_date(pinned_at: u64, unix_secs: u64) -> Option<String> {
+    if pinned_at == 0 || pinned_at > unix_secs.saturating_add(SECS_PER_DAY) {
         return None;
     }
     let days = (pinned_at / SECS_PER_DAY) as i64;
@@ -604,10 +604,10 @@ impl Pins {
         if bytes.is_empty() {
             return damaged("the file is empty");
         }
-        if bytes.len() < HEADER_LEN {
+        if bytes.len() < HEADER_BYTES {
             return damaged("the file is shorter than its header");
         }
-        if bytes.len() > MAX_FILE_LEN {
+        if bytes.len() > MAX_FILE_BYTES {
             return damaged("the file is larger than 16 MiB");
         }
         if bytes[..8] != MAGIC {
@@ -621,13 +621,13 @@ impl Pins {
         if min_reader_version > READER_VERSION {
             return Err(PinStoreError::Newer);
         }
-        if bytes.len() < HEADER_LEN + TRAILER_LEN {
+        if bytes.len() < HEADER_BYTES + TRAILER_BYTES {
             return damaged("the file is shorter than its header and checksum");
         }
         if writer_version < min_reader_version {
             return damaged("the writer version of the file is below its reader version");
         }
-        let end = bytes.len() - TRAILER_LEN;
+        let end = bytes.len() - TRAILER_BYTES;
         let checksum: [u8; 32] = Sha256::digest(&bytes[..end]).into();
         if checksum[..] != bytes[end..] {
             return damaged("the checksum of the file does not match its bytes");
@@ -637,14 +637,14 @@ impl Pins {
             reserved: bytes[12..16].try_into().expect("4 bytes"),
             ..Self::empty()
         };
-        let mut at = HEADER_LEN;
+        let mut at = HEADER_BYTES;
         while at < end {
-            if end - at < RECORD_HEAD_LEN {
+            if end - at < RECORD_HEAD_BYTES {
                 return damaged("a record runs past the checksum");
             }
             let kind = read_u16(bytes, at);
             let len = usize::from(read_u16(bytes, at + 2));
-            let payload_at = at + RECORD_HEAD_LEN;
+            let payload_at = at + RECORD_HEAD_BYTES;
             if end - payload_at < len {
                 return damaged("a record runs past the checksum");
             }
@@ -663,15 +663,15 @@ impl Pins {
 
     fn parse_host_pin(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
         let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
-        if payload.len() < HOST_PIN_FIELDS_LEN {
+        if payload.len() < HOST_PIN_FIELDS_BYTES {
             return damaged("a host pin is shorter than its fields");
         }
-        let host_len = usize::from(payload[HOST_PIN_FIELDS_LEN - 1]);
-        let host_end = HOST_PIN_FIELDS_LEN + host_len;
+        let host_len = usize::from(payload[HOST_PIN_FIELDS_BYTES - 1]);
+        let host_end = HOST_PIN_FIELDS_BYTES + host_len;
         if payload.len() < host_end {
             return damaged("a host pin is shorter than its fields");
         }
-        let Some(host) = std::str::from_utf8(&payload[HOST_PIN_FIELDS_LEN..host_end])
+        let Some(host) = std::str::from_utf8(&payload[HOST_PIN_FIELDS_BYTES..host_end])
             .ok()
             .filter(|host| is_canonical_host(host))
         else {
@@ -700,7 +700,7 @@ impl Pins {
 
     fn parse_app_floor(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
         let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
-        if payload.len() < APP_FLOOR_FIELDS_LEN {
+        if payload.len() < APP_FLOOR_FIELDS_BYTES {
             return damaged("an app floor is shorter than its fields");
         }
         let version = u32::from_le_bytes(payload[48..52].try_into().expect("4 bytes"));
@@ -713,7 +713,7 @@ impl Pins {
         };
         let saved = Saved {
             value: version,
-            extra: payload[APP_FLOOR_FIELDS_LEN..].to_vec(),
+            extra: payload[APP_FLOOR_FIELDS_BYTES..].to_vec(),
         };
         if self.floors.insert(key, saved).is_some() {
             return damaged("two app floors name one app");
@@ -724,7 +724,7 @@ impl Pins {
     // A count of links above the limit of this build parses, so a later nak that allows more keeps this store readable
     fn parse_key_position(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
         let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
-        if payload.len() < KEY_POSITION_FIELDS_LEN {
+        if payload.len() < KEY_POSITION_FIELDS_BYTES {
             return damaged("a key position is shorter than its fields");
         }
         let position = PublisherIdentity {
@@ -740,7 +740,7 @@ impl Pins {
         }
         let saved = Saved {
             value: position,
-            extra: payload[KEY_POSITION_FIELDS_LEN..].to_vec(),
+            extra: payload[KEY_POSITION_FIELDS_BYTES..].to_vec(),
         };
         if self.positions.insert(position.genesis, saved).is_some() {
             return damaged("two key positions name one genesis key");
@@ -961,7 +961,7 @@ fn write_batch(dir: &Path, batch: &[PinChange]) -> Result<Written, WriteError> {
             pins.apply(change);
         }
         let bytes = pins.encode();
-        if bytes.len() > MAX_FILE_LEN {
+        if bytes.len() > MAX_FILE_BYTES {
             return Err("the saved keys reached 16 MiB".to_owned());
         }
         let trailer = find_trailer(&bytes).expect("an encoded file holds its checksum");
@@ -978,12 +978,12 @@ fn write_batch(dir: &Path, batch: &[PinChange]) -> Result<Written, WriteError> {
 fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_FILE_LEN as u64 + 1)
+        .take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-fn read_system_secs() -> u64 {
+fn read_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
@@ -999,26 +999,26 @@ fn read_trailer(path: &Path) -> Option<Seen> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let at = file.seek(SeekFrom::End(-(TRAILER_LEN as i64))).ok()?;
-    if at < (HEADER_LEN as u64) {
+    let at = file.seek(SeekFrom::End(-(TRAILER_BYTES as i64))).ok()?;
+    if at < (HEADER_BYTES as u64) {
         return None;
     }
-    let mut trailer = [0; TRAILER_LEN];
+    let mut trailer = [0; TRAILER_BYTES];
     file.read_exact(&mut trailer).ok()?;
     Some(Seen::Present(trailer))
 }
 
 fn find_trailer(bytes: &[u8]) -> Option<[u8; 32]> {
-    let at = bytes.len().checked_sub(TRAILER_LEN)?;
-    (at >= HEADER_LEN).then(|| bytes[at..].try_into().expect("32 bytes"))
+    let at = bytes.len().checked_sub(TRAILER_BYTES)?;
+    (at >= HEADER_BYTES).then(|| bytes[at..].try_into().expect("32 bytes"))
 }
 
-fn find_free_damaged_name(dir: &Path, now_secs: u64) -> String {
-    let mut name = format!("{DAMAGED_PREFIX}{now_secs}{DAMAGED_SUFFIX}");
+fn find_free_damaged_name(dir: &Path, unix_secs: u64) -> String {
+    let mut name = format!("{DAMAGED_PREFIX}{unix_secs}{DAMAGED_SUFFIX}");
     let mut count = 1;
     while dir.join(&name).symlink_metadata().is_ok() {
         count += 1;
-        name = format!("{DAMAGED_PREFIX}{now_secs}-{count}{DAMAGED_SUFFIX}");
+        name = format!("{DAMAGED_PREFIX}{unix_secs}-{count}{DAMAGED_SUFFIX}");
     }
     name
 }

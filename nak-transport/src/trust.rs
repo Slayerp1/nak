@@ -13,10 +13,10 @@ use nak_abi::nak_file::{
 };
 use nak_abi::rotation::{ChainError, PublisherIdentity, verify_key_chain};
 
-const SIGNED_MESSAGE_STACK_SIZE: usize = 1024;
+const SIGNED_MESSAGE_STACK_BYTES: usize = 1024;
 
 const _: () = assert!(
-    SIGNED_PREFIX_BYTES + 2 * TLV_HEADER_BYTES + MAX_TITLE_BYTES + MAX_DESCRIPTION_BYTES <= SIGNED_MESSAGE_STACK_SIZE,
+    SIGNED_PREFIX_BYTES + 2 * TLV_HEADER_BYTES + MAX_TITLE_BYTES + MAX_DESCRIPTION_BYTES <= SIGNED_MESSAGE_STACK_BYTES,
     "the signed message of an app with the longest title and description fits the stack buffer"
 );
 
@@ -43,7 +43,7 @@ pub struct VerifiedDelegation<'a> {
     pub identity: PublisherIdentity,
 }
 
-pub fn verify_delegation(der: &[u8], now_secs: u64) -> Result<VerifiedDelegation<'_>, DelegationCheckError> {
+pub fn verify_delegation(der: &[u8], unix_secs: u64) -> Result<VerifiedDelegation<'_>, DelegationCheckError> {
     let delegation = parse_delegation_cert(der).map_err(DelegationCheckError::Malformed)?;
     let publisher = VerifyingKey::from_bytes(&delegation.publisher_pubkey)
         .map_err(|_| DelegationCheckError::InvalidPublisherKey)?;
@@ -51,12 +51,12 @@ pub fn verify_delegation(der: &[u8], now_secs: u64) -> Result<VerifiedDelegation
     publisher
         .verify_strict(delegation.tbs_der, &signature)
         .map_err(|_| DelegationCheckError::BadSignature)?;
-    if now_secs < delegation.not_before {
+    if unix_secs < delegation.not_before {
         return Err(DelegationCheckError::NotYetValid {
             not_before: delegation.not_before,
         });
     }
-    if now_secs >= delegation.not_after {
+    if unix_secs >= delegation.not_after {
         return Err(DelegationCheckError::Expired {
             not_after: delegation.not_after,
         });
@@ -76,7 +76,7 @@ pub fn verify_signed_manifest(
     let key = VerifyingKey::from_bytes(&header.pubkey).map_err(|_| ManifestCheckError::InvalidPublisherKey)?;
     let signature = Signature::from_bytes(&header.signature);
     // @PERF Verify manifests with max-length titles and descriptions on the stack, allocating only for larger custom TLVs
-    let mut on_stack = [0; SIGNED_MESSAGE_STACK_SIZE];
+    let mut on_stack = [0; SIGNED_MESSAGE_STACK_BYTES];
     let mut on_heap = Vec::new();
     let message_len = SIGNED_PREFIX_BYTES + trailing_tlv.len();
     let message = match on_stack.get_mut(..message_len) {

@@ -30,8 +30,8 @@ const CLIENT_PORT: u16 = 50_000;
 const SERVER_NAME: &str = "127.0.0.1";
 const MAX_HANDSHAKE_ROUNDS: usize = 20;
 const MAX_PUMP_ROUNDS: usize = 64;
-const PLAINTEXT_READ_SIZE: usize = 64 * 1024;
-const LARGE_FILE_LEN: usize = 300_000;
+const PLAINTEXT_READ_BYTES: usize = 64 * 1024;
+const LARGE_FILE_BYTES: usize = 300_000;
 const CLOSE_AFTER: Duration = Duration::from_secs(120);
 const GATEWAY_PATHS: [&str; 5] = ["/feed", "/pay/7", "/live", "/absent", "/feed?n=1"];
 const GATEWAY_OPS: [u8; 3] = [WIRE_OP_QUERY, WIRE_OP_ACTION, WIRE_OP_STREAM];
@@ -67,7 +67,7 @@ impl TcpCore {
         dir.write("a.txt", b"static file");
         dir.write("secret.key", b"k");
         std::fs::create_dir_all(dir.path().join("hello")).unwrap();
-        dir.write("hello/b.txt", &[7; LARGE_FILE_LEN]);
+        dir.write("hello/b.txt", &[7; LARGE_FILE_BYTES]);
         let keys = TempDir::create("fuzz-keys");
         let options = ServeOptions {
             target: dir.path().to_owned(),
@@ -284,7 +284,7 @@ impl CoreRun {
             socket.read(&mut self.core, self.now);
             let ran_before = self.drain_jobs();
             let mut to_client = Vec::new();
-            self.core.schedule_link_flush(socket.id());
+            self.core.enqueue_link(socket.id());
             self.flush_links(socket, &mut to_client);
             let ran_after = self.drain_jobs();
             let mut reader = &to_client[..];
@@ -293,7 +293,7 @@ impl CoreRun {
                     return true;
                 }
             }
-            let mut plaintext = [0; PLAINTEXT_READ_SIZE];
+            let mut plaintext = [0; PLAINTEXT_READ_BYTES];
             while tls.reader().read(&mut plaintext).is_ok_and(|len| len > 0) {}
             if !socket.is_held() {
                 return true;

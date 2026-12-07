@@ -1,11 +1,11 @@
 use super::*;
 
-const IPV6_LEN: usize = 16;
+const IPV6_BYTES: usize = 16;
 const RESOLVED_NAME: &str = "nak.example";
 const NAME_DELIMITERS: [char; 8] = ['/', '?', '#', '@', ':', '[', ']', '%'];
 
 pub(crate) fn check_address(data: &[u8]) {
-    if let Some(octets) = data.first_chunk::<IPV6_LEN>() {
+    if let Some(octets) = data.first_chunk::<IPV6_BYTES>() {
         let [a, b, c, d, ..] = *octets;
         check_reachability(Ipv6Addr::from(*octets), Ipv4Addr::new(a, b, c, d));
     }

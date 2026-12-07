@@ -18,8 +18,8 @@ pub(super) const SLUG: &str = "app";
 const LOAD_WAIT: Duration = Duration::from_secs(30);
 const SLOW_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-const STREAM_RECV_LEN: u32 = 64 * 1024;
-const CALL_RECV_LEN: u32 = 4096;
+const STREAM_RECV_BYTES: u32 = 64 * 1024;
+const CALL_RECV_BYTES: u32 = 4096;
 const MUX_SLOTS: u64 = 128;
 const BUSY_STORM_CALLS: u64 = 16;
 const BUSY_STORM_WAIT: Duration = Duration::from_secs(10);
@@ -30,9 +30,9 @@ const EXPIRY_DRAIN_WAIT: Duration = Duration::from_secs(5);
 const EARLY_HANDSHAKE_HOLD: Duration = Duration::from_millis(10);
 /// One query more than the 512 KiB window of a QUIC connection of `nakd` takes, each within the 16 KiB of 0-RTT.
 const EARLY_QUERIES: u64 = 33;
-const EARLY_BODY_LEN: usize = 16_000;
+const EARLY_BODY_BYTES: usize = 16_000;
 /// The size of the first datagram of a QUIC client. A client with early data sends more before its handshake ends.
-const MIN_DATAGRAM_LEN: u64 = 1200;
+const MIN_DATAGRAM_BYTES: u64 = 1200;
 /// More orphans than `MAX_ORPHAN_ACTIONS` keeps, past the guest share of a connection.
 const ORPHAN_ACTIONS: u64 = 128;
 const ANSWER_WAIT: Duration = Duration::from_secs(1);
@@ -200,7 +200,7 @@ fn a_rejected_0rtt_leaves_no_request_bytes_or_read_allowance_of_its_early_stream
     sim.settle();
     sim.server().reject_next_early_data();
     sim.server().hold_datagrams(EARLY_HANDSHAKE_HOLD);
-    let body = Bytes::from(vec![b'q'; EARLY_BODY_LEN]);
+    let body = Bytes::from(vec![b'q'; EARLY_BODY_BYTES]);
     let tickets = 10..10 + EARLY_QUERIES;
     let received = sim.server().count_received_bytes();
     for ticket in tickets.clone() {
@@ -211,7 +211,7 @@ fn a_rejected_0rtt_leaves_no_request_bytes_or_read_allowance_of_its_early_stream
     }
     sim.settle();
     let early = sim.server().count_received_bytes() - received;
-    assert!(early > 2 * MIN_DATAGRAM_LEN, "the queries leave in 0-RTT");
+    assert!(early > 2 * MIN_DATAGRAM_BYTES, "the queries leave in 0-RTT");
     sim.client().cancel(tickets.start);
     sim.settle();
     sim.advance(EARLY_HANDSHAKE_HOLD);
@@ -387,9 +387,9 @@ fn nak_up_to_date_with_the_reply_of_the_route_hands_the_reply_to_its_claim_on_qu
 /// A guest request of `wire_op` to `path` of the instance 1, with a deadline `timeout` from now.
 pub(super) fn build_call(sim: &SimNet, wire_op: u8, path: &str, timeout: Duration) -> CallRequest {
     let recv_len = if wire_op == WIRE_OP_STREAM {
-        STREAM_RECV_LEN
+        STREAM_RECV_BYTES
     } else {
-        CALL_RECV_LEN
+        CALL_RECV_BYTES
     };
     CallRequest {
         wire_op,

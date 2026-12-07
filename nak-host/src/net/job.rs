@@ -25,18 +25,18 @@ use nak_transport::Transport;
 
 use super::connection::{Conn, StreamKey};
 use super::image_cache::CachedImage;
-use super::{CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, LoadError, MAX_UTF8_LEN, RouteClaim, find_whole_len};
+use super::{CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, LoadError, MAX_UTF8_BYTES, RouteClaim, find_whole_len};
 use crate::pins::PinExpectation;
 
 /// Maximum combined announced body bytes for concurrent admitted pictures of one instance (a single larger picture is
 /// admitted alone).
 pub(crate) const PICTURE_BYTES_BUDGET: u64 = 16 << 20;
 pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
+pub(super) const RESPONSE_BYTES: usize = size_of::<ResponseHeader>();
 pub(super) const SEND_TIERS: u8 = 4;
-const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
-const REQUEST_SIZE: usize = size_of::<RequestHeader>();
-const HEAD_CAPACITY: usize = FLIGHT1_RESPONSE_SIZE + MAX_SLUG_BYTES;
+const FLIGHT1_RESPONSE_BYTES: usize = size_of::<Flight1ResponseHeader>();
+const REQUEST_BYTES: usize = size_of::<RequestHeader>();
+const HEAD_CAPACITY: usize = FLIGHT1_RESPONSE_BYTES + MAX_SLUG_BYTES;
 const ROOT_PATH: &str = "/";
 const LONG_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The floor of the round trip a response window is measured on, so a loopback or LAN path, where a scheduling slice
@@ -46,11 +46,11 @@ const MIN_GROWTH_RTT: Duration = Duration::from_millis(10);
 const PICTURE_PREFIX_BYTES: usize = 64 * 1024;
 /// The QUIC window of a held picture past its head and its first prefix, so its stream holds the 512 KiB of the transport
 /// parameters from byte 0 while the reader keeps the rest unread.
-const HELD_PICTURE_WINDOW: u32 = MAX_STREAM_CHUNK_BYTES - RESPONSE_SIZE as u32 - PICTURE_PREFIX_BYTES as u32;
+const HELD_PICTURE_WINDOW: u32 = MAX_STREAM_CHUNK_BYTES - RESPONSE_BYTES as u32 - PICTURE_PREFIX_BYTES as u32;
 const PICTURE_PREFIX_STEPS: [usize; 2] = [PICTURE_PREFIX_BYTES, MAX_STREAM_CHUNK_BYTES as usize];
 /// The window of the reply of a route that came behind its image until a guest claims it, its head, one chunk and the
 /// byte past them.
-const UNCLAIMED_ROUTE_WINDOW: usize = RESPONSE_SIZE + MAX_STREAM_CHUNK_BYTES as usize + 1;
+const UNCLAIMED_ROUTE_WINDOW: usize = RESPONSE_BYTES + MAX_STREAM_CHUNK_BYTES as usize + 1;
 
 #[derive(Clone, Debug)]
 pub(super) enum JobKind {
@@ -208,7 +208,7 @@ impl Job {
     /// the credit of a load, which its admission refills.
     pub(super) fn calculate_response_credit(&self) -> u32 {
         match &self.kind {
-            JobKind::Query(call) | JobKind::Action(call) => (self.calculate_call_window(call) - RESPONSE_SIZE) as u32,
+            JobKind::Query(call) | JobKind::Action(call) => (self.calculate_call_window(call) - RESPONSE_BYTES) as u32,
             JobKind::Stream(_) => MAX_STREAM_CHUNK_BYTES,
             JobKind::Load | JobKind::Symbols { .. } | JobKind::Picture(_) => MUX_FILE_INITIAL_CREDIT,
         }
@@ -606,7 +606,7 @@ impl Job {
         let mut len = bytes.len().min(*demand as usize);
         let is_text = header.content_type == CONTENT_UTF8;
         let takes_last_bytes = *has_fin && len == bytes.len();
-        if is_text && *demand >= MAX_UTF8_LEN && !takes_last_bytes {
+        if is_text && *demand >= MAX_UTF8_BYTES && !takes_last_bytes {
             len = find_whole_len(&bytes[..len]);
         }
         if *has_handed_head && (len == 0 || *demand == 0) {
@@ -785,8 +785,8 @@ impl Job {
     /// its head, its first chunk and the byte past it. The other jobs read their bytes as they come.
     fn calculate_open_demand(&self) -> Option<usize> {
         match &self.kind {
-            JobKind::Picture(_) => Some(RESPONSE_SIZE + PICTURE_PREFIX_BYTES),
-            JobKind::Stream(call) => Some(RESPONSE_SIZE + call.recv_len.min(MAX_STREAM_CHUNK_BYTES) as usize + 1),
+            JobKind::Picture(_) => Some(RESPONSE_BYTES + PICTURE_PREFIX_BYTES),
+            JobKind::Stream(call) => Some(RESPONSE_BYTES + call.recv_len.min(MAX_STREAM_CHUNK_BYTES) as usize + 1),
             JobKind::Load | JobKind::Symbols { .. } | JobKind::Query(_) | JobKind::Action(_) => None,
         }
     }
@@ -795,7 +795,7 @@ impl Job {
         if self.is_prefetch {
             return UNCLAIMED_ROUTE_WINDOW;
         }
-        RESPONSE_SIZE + call.recv_len as usize + 1
+        RESPONSE_BYTES + call.recv_len as usize + 1
     }
 
     fn finish_body(&mut self) -> JobProgress {
@@ -982,7 +982,7 @@ impl ReadGrowth {
 
 // `nakd` answers a catalog only for the path `/`, so a catalog for any other path fails before its body is read
 fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image: bool) -> HeadStep {
-    let Some(header) = head.first_chunk::<FLIGHT1_RESPONSE_SIZE>() else {
+    let Some(header) = head.first_chunk::<FLIGHT1_RESPONSE_BYTES>() else {
         return HeadStep::Waiting;
     };
     let header = Flight1ResponseHeader::from_le_bytes(header);
@@ -994,7 +994,7 @@ fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image
         FLIGHT1_NAK_UP_TO_DATE if has_cached_image => {}
         FLIGHT1_CATALOG_FOLLOWS if is_root => {
             let len = header.nak_len as usize;
-            return Body::reserve(FLIGHT1_RESPONSE_SIZE, len, BodyKind::Catalog);
+            return Body::reserve(FLIGHT1_RESPONSE_BYTES, len, BodyKind::Catalog);
         }
         FLIGHT1_CATALOG_FOLLOWS => {
             return HeadStep::Failed(LoadError::Protocol(
@@ -1017,11 +1017,11 @@ fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image
             return HeadStep::Failed(LoadError::Protocol(format!("unknown Flight 1 status {status}")));
         }
     }
-    let head_len = FLIGHT1_RESPONSE_SIZE + usize::from(header.slug_len);
+    let head_len = FLIGHT1_RESPONSE_BYTES + usize::from(header.slug_len);
     if head_len > HEAD_CAPACITY {
         return HeadStep::Failed(LoadError::Protocol(format!("slug exceeds {MAX_SLUG_BYTES} bytes")));
     }
-    let Some(slug) = head.get(FLIGHT1_RESPONSE_SIZE..head_len) else {
+    let Some(slug) = head.get(FLIGHT1_RESPONSE_BYTES..head_len) else {
         return HeadStep::Waiting;
     };
     // @SECURITY Validate the slug before reading the body since it feeds tab titles and `FETCH_SYM` requests
@@ -1037,7 +1037,7 @@ fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image
 }
 
 fn parse_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
-    let Some(header) = head.first_chunk::<RESPONSE_SIZE>() else {
+    let Some(header) = head.first_chunk::<RESPONSE_BYTES>() else {
         return HeadStep::Waiting;
     };
     let header = ResponseHeader::from_le_bytes(header);
@@ -1048,7 +1048,7 @@ fn parse_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
     match header.outcome {
         OUTCOME_RETRY_1RTT if may_retry => HeadStep::Resend,
         OUTCOME_OK if u64::from(header.body_len_hint) <= MAX_SYM_BYTES => {
-            Body::reserve(RESPONSE_SIZE, header.body_len_hint as usize, BodyKind::Symbols)
+            Body::reserve(RESPONSE_BYTES, header.body_len_hint as usize, BodyKind::Symbols)
         }
         _ => refused("symbol table unavailable"),
     }
@@ -1067,7 +1067,7 @@ fn parse_call_head(
     is_picture: bool,
     max_reserved: usize,
 ) -> HeadStep {
-    let Some(header) = head.first_chunk::<RESPONSE_SIZE>() else {
+    let Some(header) = head.first_chunk::<RESPONSE_BYTES>() else {
         return HeadStep::Waiting;
     };
     let header = ResponseHeader::from_le_bytes(header);
@@ -1109,7 +1109,7 @@ fn parse_call_head(
             has_fin: false,
         };
         return HeadStep::Body(Body {
-            head_len: RESPONSE_SIZE,
+            head_len: RESPONSE_BYTES,
             len: MAX_STREAM_CHUNK_BYTES as usize,
             ends_at_fin: false,
             kind,
@@ -1122,7 +1122,7 @@ fn parse_call_head(
     if is_picture {
         let len = if hint == u32::MAX { recv_len } else { hint };
         return HeadStep::Body(Body {
-            head_len: RESPONSE_SIZE,
+            head_len: RESPONSE_BYTES,
             len: len as usize,
             ends_at_fin: hint == u32::MAX,
             kind: BodyKind::Picture {
@@ -1135,7 +1135,7 @@ fn parse_call_head(
     let kind = BodyKind::Call { header };
     if hint != u32::MAX {
         return HeadStep::Body(Body {
-            head_len: RESPONSE_SIZE,
+            head_len: RESPONSE_BYTES,
             len: hint as usize,
             ends_at_fin: false,
             kind,
@@ -1143,7 +1143,7 @@ fn parse_call_head(
         });
     }
     HeadStep::Body(Body {
-        head_len: RESPONSE_SIZE,
+        head_len: RESPONSE_BYTES,
         len: recv_len as usize,
         ends_at_fin: true,
         kind,
@@ -1192,7 +1192,7 @@ fn build_call_head(call: &CallRequest, flags: u16) -> Vec<u8> {
 }
 
 fn can_send_early(call: &CallRequest) -> bool {
-    let len = REQUEST_SIZE + call.slug.len() + call.path.len() + call.body.len();
+    let len = REQUEST_BYTES + call.slug.len() + call.path.len() + call.body.len();
     call.meta.is_empty() && call.flags & SQE_NO_0RTT == 0 && len <= MAX_0RTT_REPLAY_BYTES
 }
 

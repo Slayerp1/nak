@@ -12,10 +12,10 @@ use quinn_udp::{BATCH_SIZE, RecvMeta, UdpSockRef, UdpSocketState};
 
 pub use quinn_udp::BATCH_SIZE as UDP_RECV_BATCH_SIZE;
 
-pub const UDP_RECV_BUFFER_SIZE: usize = UDP_RECV_SLICE_SIZE * BATCH_SIZE;
+pub const UDP_RECV_BUFFER_BYTES: usize = UDP_RECV_SLICE_BYTES * BATCH_SIZE;
 pub const MAX_TRANSMIT_SEGMENTS: usize = 10;
-const UDP_RECV_SLICE_SIZE: usize = 64 * 1024;
-const UDP_SOCKET_BUFFER_SIZE: usize = 2 << 20;
+const UDP_RECV_SLICE_BYTES: usize = 64 * 1024;
+const UDP_SOCKET_BUFFER_BYTES: usize = 2 << 20;
 const DATAGRAM_SLOTS: usize = 256;
 const WSAENETRESET: i32 = 10052;
 #[cfg(windows)]
@@ -51,8 +51,8 @@ impl UdpPort {
     pub fn new(mut socket: UdpSocket, registry: &Registry, token: Token) -> io::Result<Self> {
         let state = UdpSocketState::new(UdpSockRef::from(&socket))?;
         // Raise OS UDP buffers from the 64 KiB Windows default to hold the datagrams between two reads of the thread
-        let _ = state.set_send_buffer_size(UdpSockRef::from(&socket), UDP_SOCKET_BUFFER_SIZE);
-        let _ = state.set_recv_buffer_size(UdpSockRef::from(&socket), UDP_SOCKET_BUFFER_SIZE);
+        let _ = state.set_send_buffer_size(UdpSockRef::from(&socket), UDP_SOCKET_BUFFER_BYTES);
+        let _ = state.set_recv_buffer_size(UdpSockRef::from(&socket), UDP_SOCKET_BUFFER_BYTES);
         let local = socket.local_addr()?;
         let gso_segments = state.max_gso_segments();
         registry.register(&mut socket, token, Interest::READABLE)?;
@@ -93,7 +93,7 @@ impl UdpPort {
         mut on_datagram: impl FnMut(SocketAddr, Option<IpAddr>, Option<quinn_proto::EcnCodepoint>, BytesMut),
     ) -> UdpRecvOutcome {
         let mut slices: Vec<IoSliceMut<'_>> = recv_buffer
-            .chunks_mut(UDP_RECV_SLICE_SIZE)
+            .chunks_mut(UDP_RECV_SLICE_BYTES)
             .map(IoSliceMut::new)
             .collect();
         let mut metas = [RecvMeta::default(); BATCH_SIZE];

@@ -1,11 +1,11 @@
 use nak_abi::wire::{MAX_RESPONSE_BYTES, OUTCOME_OK, is_valid_slug};
 
-use super::{BodyStep, MAX_READ_LEN, RESPONSE_SIZE, ResponseReader, parse_upstream};
+use super::{BodyStep, MAX_READ_BYTES, RESPONSE_BYTES, ResponseReader, parse_upstream};
 
 const MAX_READS: usize = 100_000;
 
-/// A response that arrives in pieces of any size asks for 1 to `MAX_READ_LEN` bytes at each read, ends its body at the
-/// length of its hint, and a capped stream stops past `MAX_RESPONSE_BYTES`.
+/// A response that arrives in pieces of any size asks for 1 to `MAX_READ_BYTES` bytes at each read, ends its body at
+/// the length of its hint, and a capped stream stops past `MAX_RESPONSE_BYTES`.
 pub fn play_upstream_response(data: &[u8]) {
     let Some((&mode, rest)) = data.split_first() else {
         return;
@@ -19,7 +19,7 @@ pub fn play_upstream_response(data: &[u8]) {
     let mut received: u64 = 0;
     for _ in 0..MAX_READS {
         let want = reader.read_len();
-        assert!(want > 0 && want <= MAX_READ_LEN);
+        assert!(want > 0 && want <= MAX_READ_BYTES);
         if !reader.has_head() {
             let Some(byte) = input.next() else {
                 return;
@@ -28,7 +28,7 @@ pub fn play_upstream_response(data: &[u8]) {
             let bytes: Vec<u8> = (0..len).map(|_| input.next().unwrap_or(0)).collect();
             head_len += len;
             match reader.feed_head(&bytes) {
-                None => assert!(head_len < RESPONSE_SIZE),
+                None => assert!(head_len < RESPONSE_BYTES),
                 Some(Err(_)) => return,
                 Some(Ok(header)) => {
                     hint = header.body_len_hint;

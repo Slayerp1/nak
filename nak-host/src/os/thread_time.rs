@@ -34,16 +34,16 @@ mod os {
         // with the time its thread waited behind other work.
         #[test]
         fn the_thread_clock_leaves_out_the_cpu_time_another_thread_spends() {
-            let started_us = read_thread_cpu_us().expect("the thread clock");
+            let started_at_us = read_thread_cpu_us().expect("the thread clock");
             thread::spawn(|| {
-                let spin_started_us = read_thread_cpu_us().expect("the thread clock");
-                while read_thread_cpu_us().expect("the thread clock") - spin_started_us < SPIN_US {
+                let spin_started_at_us = read_thread_cpu_us().expect("the thread clock");
+                while read_thread_cpu_us().expect("the thread clock") - spin_started_at_us < SPIN_US {
                     hint::spin_loop();
                 }
             })
             .join()
             .expect("the spinning thread finishes");
-            let spent_us = read_thread_cpu_us().expect("the thread clock") - started_us;
+            let spent_us = read_thread_cpu_us().expect("the thread clock") - started_at_us;
             assert!(spent_us < SPIN_US / 4.0, "{spent_us} us");
         }
     }

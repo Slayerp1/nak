@@ -24,7 +24,7 @@ use crate::core::{Ask, ExchangeTarget, GATE_COUNT, Gate};
 use crate::startup::{
     SECS_PER_DAY, ServerLimits, ServerSizing, first_expiry_warning_secs, format_count, format_expiry_warning,
 };
-use crate::static_files::STATIC_CHUNK_SIZE;
+use crate::static_files::STATIC_CHUNK_BYTES;
 use crate::sync::Waker;
 
 use clock::Clock;
@@ -37,7 +37,7 @@ pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REJECTION_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
-pub(crate) const MIN_IP_MEMORY: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE;
+pub(crate) const MIN_IP_MEMORY: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_BYTES;
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
 const REJECTION_COUNT: usize = 8;
 const BUSY_COUNT: usize = 3;
@@ -179,18 +179,16 @@ pub(crate) enum Refusal {
 
 #[rustfmt::skip]
 pub(crate) struct IpCounters {
-    pub(crate) key   : IpKey,
-    request_windows  : AtomicUsize,
-    memory           : AtomicUsize,
-    waiting          : AtomicUsize,
-    files            : AtomicUsize,
-    router_jobs      : AtomicUsize,
-    upstream_sockets : AtomicUsize,
-    waiting_workers  : AtomicU64,
-    parked_asks      : AtomicUsize,
-    flagged_gates    : AtomicU8,
-    idle_waiters     : AtomicUsize,
-    clock            : Clock,
+    pub(crate) key : IpKey,
+    request_windows : AtomicUsize,
+    memory          : AtomicUsize,
+    waiting         : AtomicUsize,
+    slots           : SlotCounts,
+    waiting_workers : AtomicU64,
+    parked_asks     : AtomicUsize,
+    flagged_gates   : AtomicU8,
+    idle_waiters    : AtomicUsize,
+    clock           : Clock,
 }
 
 impl IpCounters {
@@ -200,9 +198,7 @@ impl IpCounters {
             request_windows: AtomicUsize::new(0),
             memory: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
-            files: AtomicUsize::new(0),
-            router_jobs: AtomicUsize::new(0),
-            upstream_sockets: AtomicUsize::new(0),
+            slots: SlotCounts::default(),
             waiting_workers: AtomicU64::new(0),
             parked_asks: AtomicUsize::new(0),
             flagged_gates: AtomicU8::new(0),
@@ -210,8 +206,19 @@ impl IpCounters {
             clock: Clock::new(),
         }
     }
+}
 
-    fn find_slot_count(&self, gate: Gate) -> Option<&AtomicUsize> {
+/// The counts of the gates that hold a slot, the router jobs, the open files and the upstream sockets, of one address
+/// or of the server.
+#[derive(Default)]
+struct SlotCounts {
+    router_jobs: AtomicUsize,
+    files: AtomicUsize,
+    upstream_sockets: AtomicUsize,
+}
+
+impl SlotCounts {
+    fn find_count(&self, gate: Gate) -> Option<&AtomicUsize> {
         match gate {
             Gate::Start => Some(&self.router_jobs),
             Gate::Open => Some(&self.files),
@@ -313,10 +320,8 @@ pub(crate) struct SharedLimits {
     active_connections     : AtomicUsize,
     active_links           : AtomicUsize,
     half_open_quic         : AtomicUsize,
-    open_files             : AtomicUsize,
-    router_jobs            : AtomicUsize,
+    slots                  : SlotCounts,
     router_reserved_bytes  : AtomicUsize,
-    upstream_sockets       : AtomicUsize,
     request_windows        : AtomicUsize,
     lines                  : [CacheAligned<ServerLine>; GATE_COUNT],
     active_heads           : AtomicU8,
@@ -399,10 +404,8 @@ impl SharedLimits {
             active_connections: AtomicUsize::new(0),
             active_links: AtomicUsize::new(0),
             half_open_quic: AtomicUsize::new(0),
-            open_files: AtomicUsize::new(0),
-            router_jobs: AtomicUsize::new(0),
+            slots: SlotCounts::default(),
             router_reserved_bytes: AtomicUsize::new(0),
-            upstream_sockets: AtomicUsize::new(0),
             request_windows: AtomicUsize::new(0),
             lines: std::array::from_fn(|_| CacheAligned(ServerLine::new(tracked_ips))),
             active_heads: AtomicU8::new(0),
@@ -536,13 +539,13 @@ impl SharedLimits {
     /// eighth of the upstream sockets available for unary ops.
     pub(crate) fn is_stream_share_full(&self, ip_counters: Option<&Arc<IpCounters>>) -> bool {
         let cap = self.max_upstream_sockets;
-        if self.upstream_sockets.load(Ordering::SeqCst) >= cap - cap / STREAM_SHARE_DIVISOR {
+        if self.slots.upstream_sockets.load(Ordering::SeqCst) >= cap - cap / STREAM_SHARE_DIVISOR {
             return true;
         }
         ip_counters.is_some_and(|ip| {
             let ip_cap = self.ip_upstream_cap;
             let share = (ip_cap - ip_cap / STREAM_SHARE_DIVISOR).max(MUX_MAX_STREAMS.min(ip_cap));
-            ip.upstream_sockets.load(Ordering::SeqCst) >= share
+            ip.slots.upstream_sockets.load(Ordering::SeqCst) >= share
         })
     }
 
@@ -569,13 +572,13 @@ impl SharedLimits {
             return Err(refusal);
         }
         if let Some(ip) = ip_counters
-            && !try_increment_bounded(&ip.upstream_sockets, self.ip_upstream_cap)
+            && !try_increment_bounded(&ip.slots.upstream_sockets, self.ip_upstream_cap)
         {
             return Err(Refusal::Address);
         }
-        if !try_increment_bounded(&self.upstream_sockets, self.max_upstream_sockets) {
+        if !try_increment_bounded(&self.slots.upstream_sockets, self.max_upstream_sockets) {
             if let Some(ip) = ip_counters {
-                self.restore_ip_count(&ip.upstream_sockets, ip);
+                self.restore_ip_count(&ip.slots.upstream_sockets, ip);
             }
             return Err(Refusal::Server);
         }
@@ -596,13 +599,13 @@ impl SharedLimits {
             return Err(refusal);
         }
         if let Some(ip) = ip_counters
-            && !try_increment_bounded(&ip.files, self.ip_file_cap)
+            && !try_increment_bounded(&ip.slots.files, self.ip_file_cap)
         {
             return Err(Refusal::Address);
         }
-        if !try_increment_bounded(&self.open_files, self.max_open_files) {
+        if !try_increment_bounded(&self.slots.files, self.max_open_files) {
             if let Some(ip) = ip_counters {
-                self.restore_ip_count(&ip.files, ip);
+                self.restore_ip_count(&ip.slots.files, ip);
             }
             return Err(Refusal::Server);
         }
@@ -717,7 +720,7 @@ impl SharedLimits {
     /// with running work. The bit of the gate goes up before the count is read again, so a release that drops the count
     /// to 0 after that read finds the bit and clears the flag, and a release before it leaves the read at 0.
     pub(crate) fn tag_in_flight(&self, gate: Gate, ip: &IpCounters) -> bool {
-        let Some(count) = ip.find_slot_count(gate) else {
+        let Some(count) = ip.slots.find_count(gate) else {
             return false;
         };
         if count.load(Ordering::SeqCst) == 0 {
@@ -740,7 +743,8 @@ impl SharedLimits {
             return false;
         }
         if ip
-            .find_slot_count(gate)
+            .slots
+            .find_count(gate)
             .is_some_and(|count| count.load(Ordering::SeqCst) > 0)
         {
             return false;
@@ -911,7 +915,7 @@ impl SharedLimits {
         if !is_aged {
             return false;
         }
-        let jobs = ip.router_jobs.load(order);
+        let jobs = ip.slots.router_jobs.load(order);
         let ip_cap = self.rules.ip_cap;
         let (limit, demand) = if gate == Gate::Body {
             (ip_cap.saturating_add(1), need)
@@ -1141,17 +1145,17 @@ impl SharedLimits {
         self.arm_summary(now);
     }
 
-    pub(crate) fn find_next_housekeeping_at(&self, now: Instant, now_secs: u64) -> Option<Instant> {
+    pub(crate) fn find_next_housekeeping_at(&self, now: Instant, unix_secs: u64) -> Option<Instant> {
         let state = self.housekeeping.lock().expect("housekeeping poisoned");
         let wait_secs = state
             .next_expiry_warning_secs
-            .saturating_sub(now_secs)
+            .saturating_sub(unix_secs)
             .min(MAX_EXPIRY_POLL_SECS);
         let expiry_at = now.checked_add(Duration::from_secs(wait_secs));
         [state.next_summary_at, expiry_at].into_iter().flatten().min()
     }
 
-    pub(crate) fn run_housekeeping(&self, now: Instant, now_secs: u64) -> Vec<String> {
+    pub(crate) fn run_housekeeping(&self, now: Instant, unix_secs: u64) -> Vec<String> {
         let mut lines = Vec::new();
         let should_sweep_ips = {
             let mut state = self.housekeeping.lock().expect("housekeeping poisoned");
@@ -1176,9 +1180,9 @@ impl SharedLimits {
                     state.last_summary_at = Some(now);
                 }
             }
-            if now_secs >= state.next_expiry_warning_secs {
-                lines.push(format_expiry_warning(self.not_after, now_secs));
-                state.next_expiry_warning_secs = now_secs.saturating_add(SECS_PER_DAY);
+            if unix_secs >= state.next_expiry_warning_secs {
+                lines.push(format_expiry_warning(self.not_after, unix_secs));
+                state.next_expiry_warning_secs = unix_secs.saturating_add(SECS_PER_DAY);
             }
             let due = state
                 .last_ip_sweep_at
@@ -1353,7 +1357,7 @@ impl SharedLimits {
         if let Some(ip) = ip_counters {
             // @SECURITY An address takes every free router slot, and each job reserves the bound of its route on the
             // share of its IP, which holds the replies of the IP once that bound is learned
-            ip.router_jobs.fetch_add(1, Ordering::SeqCst);
+            ip.slots.router_jobs.fetch_add(1, Ordering::SeqCst);
             // @INVARIANT A large ask held at the address raises `idle_waiters` before it reads the count, and a small
             // attempt adds to the count before it reads `idle_waiters`, so one of the two sees the other
             let waits_behind_idle = !self.needs_idle_address(Gate::Start, bound) && self.has_idle_waiters(ip);
@@ -1362,27 +1366,27 @@ impl SharedLimits {
                     let waiting = ip.waiting.load(Ordering::SeqCst);
                     // @INVARIANT Every attempt adds to the count before it reserves, so a count of 1 is this attempt
                     // with no job running and no other attempt between its add and its reservation
-                    let is_idle = ip.router_jobs.load(Ordering::SeqCst) == 1;
+                    let is_idle = ip.slots.router_jobs.load(Ordering::SeqCst) == 1;
                     job_passes(used, waiting, rules.ip_cap, bound, is_idle)
                 })
             {
-                self.restore_ip_count(&ip.router_jobs, ip);
+                self.restore_ip_count(&ip.slots.router_jobs, ip);
                 return Err(Refusal::Address);
             }
         }
         let take_back = |jobs: usize, reserved: usize| {
             self.router_reserved_bytes.fetch_sub(reserved, Ordering::SeqCst);
-            self.router_jobs.fetch_sub(jobs, Ordering::SeqCst);
+            self.slots.router_jobs.fetch_sub(jobs, Ordering::SeqCst);
             if jobs > 0 {
                 self.wake_head_if_active(Gate::Start);
             }
             self.release_scope_memory(0, bound, ip_counters);
             if let Some(ip) = ip_counters {
-                self.restore_ip_count(&ip.router_jobs, ip);
+                self.restore_ip_count(&ip.slots.router_jobs, ip);
             }
             Refusal::Server
         };
-        if !try_add_within(&self.router_jobs, 1, |jobs| jobs < self.max_router_jobs) {
+        if !try_add_within(&self.slots.router_jobs, 1, |jobs| jobs < self.max_router_jobs) {
             return Err(take_back(0, 0));
         }
         // @INVARIANT Every slot reserves its bound with its count, so `router_reserved_bytes == 0` before the add is the
@@ -1595,11 +1599,11 @@ impl SharedLimits {
     /// address drops before that wake, and a flag that its front keeps from the slot clears, so the wake reaches the
     /// head that the clear makes.
     fn release_slot(&self, gate: Gate, ip_counters: Option<&Arc<IpCounters>>) {
-        if let Some(count) = self.find_slot_count(gate) {
+        if let Some(count) = self.slots.find_count(gate) {
             count.fetch_sub(1, Ordering::SeqCst);
         }
         if let Some(ip) = ip_counters {
-            if let Some(count) = ip.find_slot_count(gate) {
+            if let Some(count) = ip.slots.find_count(gate) {
                 count.fetch_sub(1, Ordering::SeqCst);
             }
             self.settle_in_flight(gate, Some(ip));
@@ -1607,15 +1611,6 @@ impl SharedLimits {
         self.wake_head_if_active(gate);
         if let Some(ip) = ip_counters {
             self.wake_address(ip);
-        }
-    }
-
-    fn find_slot_count(&self, gate: Gate) -> Option<&AtomicUsize> {
-        match gate {
-            Gate::Start => Some(&self.router_jobs),
-            Gate::Open => Some(&self.open_files),
-            Gate::Upstream => Some(&self.upstream_sockets),
-            Gate::Read | Gate::Body => None,
         }
     }
 
@@ -1718,7 +1713,7 @@ impl SharedLimits {
             Gate::Read | Gate::Open | Gate::Upstream => is_gate_open(used, waiting, rules.ip_cap),
             Gate::Start if need < rules.ip_cap / 2 && ip.idle_waiters.load(order) > 0 => false,
             Gate::Start => {
-                let is_idle = ip.router_jobs.load(order) == 0;
+                let is_idle = ip.slots.router_jobs.load(order) == 0;
                 job_passes(used, waiting, rules.ip_cap, need, is_idle)
             }
             Gate::Body => rules.fits_ip(used, need),
@@ -1727,8 +1722,8 @@ impl SharedLimits {
 
     fn has_ip_slot(&self, gate: Gate, ip: &IpCounters, order: Ordering) -> bool {
         match gate {
-            Gate::Open => ip.files.load(order) < self.ip_file_cap,
-            Gate::Upstream => ip.upstream_sockets.load(order) < self.ip_upstream_cap,
+            Gate::Open => ip.slots.files.load(order) < self.ip_file_cap,
+            Gate::Upstream => ip.slots.upstream_sockets.load(order) < self.ip_upstream_cap,
             Gate::Start | Gate::Read | Gate::Body => true,
         }
     }
@@ -1736,10 +1731,10 @@ impl SharedLimits {
     /// The part of the test of the server at `gate` that a drop of a slot or a fall of the reservations opens.
     fn has_server_slot(&self, gate: Gate, need: usize, order: Ordering) -> bool {
         match gate {
-            Gate::Open => self.open_files.load(order) < self.max_open_files,
-            Gate::Upstream => self.upstream_sockets.load(order) < self.max_upstream_sockets,
+            Gate::Open => self.slots.files.load(order) < self.max_open_files,
+            Gate::Upstream => self.slots.upstream_sockets.load(order) < self.max_upstream_sockets,
             Gate::Start => {
-                self.router_jobs.load(order) < self.max_router_jobs
+                self.slots.router_jobs.load(order) < self.max_router_jobs
                     && fits_router_reserved(self.router_reserved_bytes.load(order), need, self.rules.cap)
             }
             Gate::Read | Gate::Body => true,
@@ -2573,7 +2568,7 @@ impl SharedLimits {
     }
 
     pub(crate) fn open_files(&self) -> usize {
-        self.open_files.load(Ordering::SeqCst)
+        self.slots.files.load(Ordering::SeqCst)
     }
 
     pub(crate) fn max_open_files(&self) -> usize {
@@ -2589,7 +2584,7 @@ impl SharedLimits {
     }
 
     pub(crate) fn router_jobs(&self) -> usize {
-        self.router_jobs.load(Ordering::SeqCst)
+        self.slots.router_jobs.load(Ordering::SeqCst)
     }
 
     pub(crate) fn max_router_jobs(&self) -> usize {
@@ -2601,7 +2596,7 @@ impl SharedLimits {
     }
 
     pub(crate) fn upstream_sockets(&self) -> usize {
-        self.upstream_sockets.load(Ordering::SeqCst)
+        self.slots.upstream_sockets.load(Ordering::SeqCst)
     }
 
     pub(crate) fn max_upstream_sockets(&self) -> usize {
@@ -2616,10 +2611,10 @@ impl SharedLimits {
         let mut snapshot = CounterSnapshot {
             memory_used: self.memory_used.load(Ordering::SeqCst),
             waiting_request_bytes: self.waiting_request_bytes.load(Ordering::SeqCst),
-            open_files: self.open_files.load(Ordering::SeqCst),
-            router_jobs: self.router_jobs.load(Ordering::SeqCst),
+            open_files: self.slots.files.load(Ordering::SeqCst),
+            router_jobs: self.slots.router_jobs.load(Ordering::SeqCst),
             router_reserved_bytes: self.router_reserved_bytes.load(Ordering::SeqCst),
-            upstream_sockets: self.upstream_sockets.load(Ordering::SeqCst),
+            upstream_sockets: self.slots.upstream_sockets.load(Ordering::SeqCst),
             active_connections: self.active_connections.load(Ordering::SeqCst),
             active_links: self.active_links.load(Ordering::SeqCst),
             half_open_quic: self.half_open_quic.load(Ordering::SeqCst),
@@ -2661,9 +2656,9 @@ impl CounterSnapshot {
         self.ip_connections += entry.connections;
         self.ip_memory += entry.counters.memory.load(Ordering::SeqCst);
         self.ip_waiting += entry.counters.waiting.load(Ordering::SeqCst);
-        self.ip_files += entry.counters.files.load(Ordering::SeqCst);
-        self.ip_router_jobs += entry.counters.router_jobs.load(Ordering::SeqCst);
-        self.ip_upstream_sockets += entry.counters.upstream_sockets.load(Ordering::SeqCst);
+        self.ip_files += entry.counters.slots.files.load(Ordering::SeqCst);
+        self.ip_router_jobs += entry.counters.slots.router_jobs.load(Ordering::SeqCst);
+        self.ip_upstream_sockets += entry.counters.slots.upstream_sockets.load(Ordering::SeqCst);
     }
 }
 

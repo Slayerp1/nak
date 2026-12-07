@@ -25,7 +25,7 @@ use nak_abi::wire::{
 use crate::catalog::Catalog;
 use crate::core::{BodyOutcome, CallOp, Completion, CompletionSender, ExchangeTarget, RequestHead};
 use crate::limits::{MemoryGuard, RouterJobSlot};
-use crate::static_files::STATIC_CHUNK_SIZE;
+use crate::static_files::STATIC_CHUNK_BYTES;
 use crate::stream::{StreamWriter, open_stream};
 
 const MIN_ROUTER_WORKERS: usize = 2;
@@ -210,7 +210,7 @@ impl Router {
                 route_bound: Arc::new(RouteBound {
                     op,
                     pattern: pattern.into(),
-                    bytes: AtomicUsize::new(STATIC_CHUNK_SIZE),
+                    bytes: AtomicUsize::new(STATIC_CHUNK_BYTES),
                 }),
             }),
             Err(error) => self.errors.push(error),
@@ -412,7 +412,7 @@ impl RouteBound {
     pub(crate) fn raise(&self, len: usize) -> Option<usize> {
         let bucket = len
             .next_power_of_two()
-            .clamp(STATIC_CHUNK_SIZE, MAX_SQE_RECV_BYTES as usize);
+            .clamp(STATIC_CHUNK_BYTES, MAX_SQE_RECV_BYTES as usize);
         (self.bytes.fetch_max(bucket, Ordering::SeqCst) < bucket).then_some(bucket)
     }
 }

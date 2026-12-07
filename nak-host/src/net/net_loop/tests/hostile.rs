@@ -1,7 +1,7 @@
 use nak_abi::nak_file::MAX_IMAGE_BYTES;
 use nak_abi::wire::MUX_MAX_STREAMS;
 
-use super::tcp_peer::{ClientRig, RESPONSE_HEAD_LEN, ResponsePart};
+use super::tcp_peer::{ClientRig, RESPONSE_HEAD_BYTES, ResponsePart};
 use super::*;
 
 const TRICKLE_STEP: Duration = Duration::from_millis(200);
@@ -15,11 +15,11 @@ fn a_lying_length_with_a_trickling_body_ends_at_the_load_timeout_and_the_origin_
     rig.tcp.answer(ResponsePart::Head {
         nak_len: MAX_IMAGE_BYTES as u32,
     });
-    rig.run_until(|rig| rig.find_job(1).rx_bytes == RESPONSE_HEAD_LEN);
+    rig.run_until(|rig| rig.find_job(1).rx_bytes == RESPONSE_HEAD_BYTES);
     for arrived in 1..=TRICKLE_BYTES {
         rig.now = started + TRICKLE_STEP * arrived as u32;
         rig.tcp.answer(ResponsePart::Body { len: 1, is_fin: false });
-        rig.run_until(|rig| rig.find_job(1).rx_bytes == RESPONSE_HEAD_LEN + arrived);
+        rig.run_until(|rig| rig.find_job(1).rx_bytes == RESPONSE_HEAD_BYTES + arrived);
     }
     rig.now = started + LOAD_TIMEOUT - Duration::from_millis(1);
     rig.turn();

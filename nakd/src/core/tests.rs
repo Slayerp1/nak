@@ -26,12 +26,12 @@ use nak_transport::{
     IDLE_TIMEOUT, MAX_TRANSMIT_SEGMENTS, MuxEvent, SystemClock, build_client_quic_config, build_client_tls_config,
 };
 
-use super::exchange::{FLIGHT1_REQUEST_SIZE, REQUEST_SIZE};
+use super::exchange::{FLIGHT1_REQUEST_BYTES, REQUEST_BYTES};
 use super::*;
 use crate::limits::{CounterSnapshot, UpstreamSlot};
 use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
-use crate::static_files::{STATIC_CHUNK_SIZE, StaticFiles};
+use crate::static_files::{STATIC_CHUNK_BYTES, StaticFiles};
 use crate::test_support::{
     PUBLISHER_KEY, TEST_IO_WORKERS, TempDir, build_image, build_large_image, build_open, build_request, build_symbols,
     build_test_sizing, build_test_sizing_for, mark_early,
@@ -46,8 +46,8 @@ const MUX_OPEN: LinkState = LinkState::Open(MUX_READ);
 const MUX_BLOCKED: LinkState = LinkState::Blocked(MUX_READ);
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 const SERVER_NAME: &str = "127.0.0.1";
-const LARGE_IMAGE_CODE_LEN: usize = 1100 * 1024;
-const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
+const LARGE_IMAGE_CODE_BYTES: usize = 1100 * 1024;
+const FLIGHT1_RESPONSE_BYTES: usize = size_of::<Flight1ResponseHeader>();
 const INITIAL_MTU: u16 = 1200;
 
 static NEXT_ASK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -66,14 +66,14 @@ fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transport
         let Reply::Bytes(hello) = harness.ask(transport, &build_open(b"/hello?x=1", 0)) else {
             panic!("{transport:?} answers /hello");
         };
-        let header = Flight1ResponseHeader::from_le_bytes(hello[..FLIGHT1_RESPONSE_SIZE].try_into().unwrap());
+        let header = Flight1ResponseHeader::from_le_bytes(hello[..FLIGHT1_RESPONSE_BYTES].try_into().unwrap());
         assert_eq!((header.status, header.slug_len), (FLIGHT1_NAK_FOLLOWS, 5));
-        assert_eq!(&hello[FLIGHT1_RESPONSE_SIZE..FLIGHT1_RESPONSE_SIZE + 5], b"hello");
+        assert_eq!(&hello[FLIGHT1_RESPONSE_BYTES..FLIGHT1_RESPONSE_BYTES + 5], b"hello");
 
         let Reply::Bytes(listed) = harness.ask(transport, &build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0)) else {
             panic!("{transport:?} lists the apps");
         };
-        assert_eq!(&listed[RESPONSE_SIZE..], &harness.catalog.body()[..]);
+        assert_eq!(&listed[RESPONSE_BYTES..], &harness.catalog.body()[..]);
 
         let symbols = harness.ask(transport, &build_request(WIRE_OP_FETCH_SYM, b"", b"", b"", 0));
         let mut expected = ResponseHeader {
@@ -148,7 +148,7 @@ fn a_violation_of_the_framing_or_the_header_rules_closes_the_connection() {
         ),
         (
             "a request cut before its route",
-            build_open(b"/hello", 0)[..FLIGHT1_REQUEST_SIZE + 4].to_vec(),
+            build_open(b"/hello", 0)[..FLIGHT1_REQUEST_BYTES + 4].to_vec(),
             &[Transport::Quic, Transport::Tcp],
         ),
         (
@@ -374,7 +374,10 @@ fn a_tcp_client_that_does_not_read_holds_the_server_to_two_chunks_of_its_respons
         .unwrap();
     harness.pump_tcp(&mut client);
     let queued = harness.core.mux_peer(client.id).link.mux().queued_send_len(stream);
-    assert!(queued > 0 && queued <= 2 * RESPONSE_CHUNK_SIZE, "{queued} bytes queued");
+    assert!(
+        queued > 0 && queued <= 2 * RESPONSE_CHUNK_BYTES,
+        "{queued} bytes queued"
+    );
 }
 
 #[test]
@@ -399,7 +402,7 @@ fn the_server_stops_an_unread_body_and_resets_a_response_its_client_stopped() {
     harness.pump_quic(&mut client);
     let mut recv = client.connection.recv_stream(stream);
     let mut chunks = recv.read(true).unwrap();
-    assert!(chunks.next(RESPONSE_CHUNK_SIZE).unwrap().is_some());
+    assert!(chunks.next(RESPONSE_CHUNK_BYTES).unwrap().is_some());
     let _ = chunks.finalize();
     let frames = client.connection.stats().frame_rx;
     client
@@ -467,11 +470,11 @@ fn concurrent_large_quic_responses_drain_past_the_connection_send_window() {
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let mut client = harness.connect_quic(config);
     let request = build_open(b"/large", 0);
-    let count = harness.core.shared().max_send_window() as usize / LARGE_IMAGE_CODE_LEN + 2;
+    let count = harness.core.shared().max_send_window() as usize / LARGE_IMAGE_CODE_BYTES + 2;
     let streams: Vec<StreamId> = (0..count).map(|_| client.write(&request, true)).collect();
     harness.pump_quic(&mut client);
 
-    let expected_len = FLIGHT1_RESPONSE_SIZE + "large".len() + harness.catalog.find_app(b"large").unwrap().image.len();
+    let expected_len = FLIGHT1_RESPONSE_BYTES + "large".len() + harness.catalog.find_app(b"large").unwrap().image.len();
     let mut replies = vec![Vec::new(); streams.len()];
     let mut done = vec![false; streams.len()];
     for _ in 0..1024 {
@@ -574,8 +577,8 @@ fn ready_quic_rotates_active_transmitters_one_batch_each_and_omits_idle_connecti
     }
     assert!(first_done && second_done);
     assert!(harness.core.ready_quic.is_empty());
-    assert!(first_reply.len() > LARGE_IMAGE_CODE_LEN);
-    assert!(second_reply.len() > LARGE_IMAGE_CODE_LEN);
+    assert!(first_reply.len() > LARGE_IMAGE_CODE_BYTES);
+    assert!(second_reply.len() > LARGE_IMAGE_CODE_BYTES);
 }
 
 #[test]
@@ -781,7 +784,7 @@ fn large_tcp_writes_yield_at_write_budget_and_requeue_until_drained() {
         }
     }
     assert!(saw_fin);
-    assert!(received.len() > LARGE_IMAGE_CODE_LEN);
+    assert!(received.len() > LARGE_IMAGE_CODE_BYTES);
 }
 
 #[test]
@@ -1077,7 +1080,7 @@ impl Harness {
         dir.write("index.nak", &index);
         dir.write("index.sym", &build_symbols(&index));
         dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
-        dir.write("large.nak", &build_large_image(&PUBLISHER_KEY, LARGE_IMAGE_CODE_LEN));
+        dir.write("large.nak", &build_large_image(&PUBLISHER_KEY, LARGE_IMAGE_CODE_BYTES));
         let keys = TempDir::create("core-keys");
         let options = ServeOptions {
             target: dir.path().to_owned(),
@@ -1103,8 +1106,8 @@ impl Harness {
         router: Router,
         io_workers: usize,
     ) -> Self {
-        let now_secs = SystemClock.unix_secs().unwrap();
-        let site = Site::prepare(options, now_secs).unwrap();
+        let unix_secs = SystemClock.unix_secs().unwrap();
+        let site = Site::prepare(options, unix_secs).unwrap();
         let sizing = build_test_sizing_for(&site.limits, io_workers);
         if router.has_routes() {
             install_panic_hook();
@@ -1280,7 +1283,7 @@ impl Harness {
             id,
             link: TlsMux::new(ClientConnection::new(config, name).unwrap(), self.now),
             is_closed: false,
-            scratch: vec![0; TLS_MUX_SCRATCH_SIZE],
+            scratch: vec![0; TLS_MUX_SCRATCH_BYTES],
             to_server: Vec::new(),
         };
         self.pump_tcp(&mut client);

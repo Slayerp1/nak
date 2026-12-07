@@ -9,7 +9,7 @@ use super::ui::write_box_at;
 use crate::console::{ConsoleLine, LineKind};
 use crate::glyphs::TextMetrics;
 use crate::gpu_primitive::GpuPrimitive;
-use crate::layout::{ClipRect, LayoutSolver, count_wrapped_lines};
+use crate::layout::{ClipRect, LayoutSolver, count_wrapped_lines, takes_pointer};
 use crate::renderer::RING_SLOT_BYTES;
 use crate::sandbox::RenderFuel;
 use crate::scale::{CQ_PROGRESS_ONE, to_device_font_size, to_device_px, to_logical_offset, to_logical_size};
@@ -531,7 +531,7 @@ fn write_elements_rows(
     write_row(ui, "gap", format_args!("{}", element.gap));
     write_row(ui, "font", &format_font(element.font_size));
     write_row(ui, "text", format_args!("{} B", element.text_len));
-    if solver.is_pointer_target(inspected.element_index) {
+    if takes_pointer(&solver.elements()[inspected.element_index]) {
         write_row(ui, "pointer", "target");
     } else {
         write_row(ui, "pointer", "passes through");

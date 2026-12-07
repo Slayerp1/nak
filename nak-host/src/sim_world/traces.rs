@@ -21,7 +21,7 @@ use crate::net::CallResult;
 use crate::view::RoutePayload;
 
 const PATH: &[u8] = b"/feed";
-const READ_LEN: u32 = 4096;
+const READ_BYTES: u32 = 4096;
 const OPEN_RECV_AT: u32 = 0x1000;
 const READ_RECV_AT: u32 = 0x2000;
 const FRAME_US: u64 = 16_000;
@@ -320,7 +320,7 @@ fn build_raw(user_data: u64, op: u16, handle: u32, recv_ptr: u32) -> Sqe {
         path_ptr: if path_len == 0 { 0 } else { 1 },
         path_len,
         recv_ptr,
-        recv_len: READ_LEN,
+        recv_len: READ_BYTES,
         ..Sqe::default()
     }
 }

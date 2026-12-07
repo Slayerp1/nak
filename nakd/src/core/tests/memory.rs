@@ -273,7 +273,7 @@ fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_the_wait
     let fresh = shared.admit_tcp(IpKey::V4(2), now).unwrap();
     let held: Vec<_> = std::iter::from_fn(|| {
         (shared.router_jobs() < slots)
-            .then(|| shared.try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE))
+            .then(|| shared.try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_BYTES))
             .and_then(Result::ok)
     })
     .collect();
@@ -283,13 +283,13 @@ fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_the_wait
         &shared,
         1,
         IpKey::V4(3),
-        AskTest::Start(RouteBound::new(STATIC_CHUNK_SIZE)),
+        AskTest::Start(RouteBound::new(STATIC_CHUNK_BYTES)),
     );
     for poll in &mut polls {
         has_woken(poll);
     }
     let before = shared.collect_counters();
-    let refused = shared.try_acquire_router_job(fresh.ip_counters(), STATIC_CHUNK_SIZE);
+    let refused = shared.try_acquire_router_job(fresh.ip_counters(), STATIC_CHUNK_BYTES);
     assert!(refused.is_err());
     assert_eq!(shared.collect_counters(), before);
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
@@ -309,18 +309,18 @@ fn a_reply_moves_out_of_the_reservation_of_its_slot_and_only_its_excess_is_charg
     };
 
     let mut small = shared
-        .try_acquire_router_job(small_peer.ip_counters(), STATIC_CHUNK_SIZE)
+        .try_acquire_router_job(small_peer.ip_counters(), STATIC_CHUNK_BYTES)
         .unwrap();
     let reserved = read(&small_peer);
     let small_reply = small.take_reply(1000);
     assert_eq!(read(&small_peer), reserved);
 
     let mut large = shared
-        .try_acquire_router_job(large_peer.ip_counters(), STATIC_CHUNK_SIZE)
+        .try_acquire_router_job(large_peer.ip_counters(), STATIC_CHUNK_BYTES)
         .unwrap();
     let (used, ip_used) = read(&large_peer);
     let large_reply = large.take_reply(1 << 20);
-    let excess = (1 << 20) - STATIC_CHUNK_SIZE;
+    let excess = (1 << 20) - STATIC_CHUNK_BYTES;
     assert_eq!(read(&large_peer), (used + excess, ip_used + excess));
 
     drop((small_reply, small, large_reply, large));
@@ -336,9 +336,9 @@ fn a_job_of_16_mib_held_while_its_ip_runs_a_job_wakes_the_thread_on_the_mask_of_
     let bound = MAX_SQE_RECV_BYTES as usize;
     let busy = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     let mut held = shared
-        .try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE)
+        .try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_BYTES)
         .unwrap();
-    let reply = held.take_reply(STATIC_CHUNK_SIZE);
+    let reply = held.take_reply(STATIC_CHUNK_BYTES);
     assert_eq!(
         shared.try_acquire_router_job(busy.ip_counters(), bound).err(),
         Some(Refusal::Address)
@@ -379,11 +379,11 @@ fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_besi
     });
     let peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     let ip_cap = shared.rules().ip_cap;
-    assert_eq!(ip_cap, MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE);
+    assert_eq!(ip_cap, MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_BYTES);
 
     // A 16 MB upload beside two static chunks at the floor of the share waits for them, and passes once they drop
     let mut chunks = shared.admit_tcp(IpKey::V4(1), now).unwrap();
-    chunks.sync_memory(2 * STATIC_CHUNK_SIZE, 0);
+    chunks.sync_memory(2 * STATIC_CHUNK_BYTES, 0);
     let need = 24 + MAX_SQE_SEND_BYTES_PER_FRAME as usize;
     assert_eq!(peer.try_acquire_body(need).err(), Some(Refusal::Address));
     shared.arm_address_wait(peer.ip_counters().unwrap(), 0);
@@ -400,7 +400,7 @@ fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_besi
 
     // The upload of an IP that fills its share passes its gate on the bytes it brought
     assert!(shared.passes_memory_gates(peer.ip_counters()).is_ok());
-    let slot = shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE);
+    let slot = shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_BYTES);
     assert!(slot.is_ok());
     drop((upload, second, slot));
     assert_eq!(
@@ -429,7 +429,7 @@ fn a_16_mib_body_with_its_head_fits_an_idle_server_of_17_mib_and_a_body_past_the
     let honest = peer.try_acquire_body(MAX_REQUEST_HEADERS_BYTES as usize + MAX_SQE_SEND_BYTES_PER_FRAME as usize);
     assert!(honest.is_ok());
     let other = shared.admit_tcp(IpKey::V4(2), Instant::now()).unwrap();
-    assert!(other.try_acquire_body(24 + STATIC_CHUNK_SIZE).is_err());
+    assert!(other.try_acquire_body(24 + STATIC_CHUNK_BYTES).is_err());
     assert_eq!(shared.waiting_request_bytes(), shared.memory_used());
     drop(honest);
     assert_eq!(shared.waiting_request_bytes(), 0);
@@ -445,7 +445,7 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
     let now = Instant::now();
     let rules = shared.rules();
     let body_len = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
-    assert_eq!(rules.ip_cap, body_len + STATIC_CHUNK_SIZE);
+    assert_eq!(rules.ip_cap, body_len + STATIC_CHUNK_BYTES);
     let mut full = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     full.sync_memory(rules.ip_cap, 0);
     let mut others = shared.admit_tcp(IpKey::V4(3), now).unwrap();
@@ -462,7 +462,7 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
     }
 
     let before = shared.collect_counters();
-    assert!(full.try_acquire_body(24 + STATIC_CHUNK_SIZE).is_err());
+    assert!(full.try_acquire_body(24 + STATIC_CHUNK_BYTES).is_err());
     assert_eq!(shared.collect_counters(), before, "the share of the IP refuses");
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
 
@@ -481,7 +481,7 @@ fn the_next_chunk_of_a_large_file_reads_while_waiting_opens_hold_the_counter_at_
         ..ServerLimits::default()
     };
     let mut harness = Harness::with_limits(limits);
-    let big = vec![0x5Au8; 4 * STATIC_CHUNK_SIZE];
+    let big = vec![0x5Au8; 4 * STATIC_CHUNK_BYTES];
     harness.dir.write("big.bin", &big);
     let mut client = harness.connect_tcp();
     let downloads: Vec<u32> = (0..2)
@@ -530,7 +530,7 @@ fn a_small_query_at_the_cap_waits_at_the_router_gate_on_tcp_and_runs_once_the_me
         },
         router,
     );
-    harness.dir.write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_SIZE]);
+    harness.dir.write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_BYTES]);
     let mut client = harness.connect_tcp_at(SocketAddr::new(CLIENT.ip(), 50_001)).unwrap();
     let mut slow = harness.connect_tcp_at(SocketAddr::new(CLIENT.ip(), 50_002)).unwrap();
     let query_big = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
@@ -591,7 +591,7 @@ fn a_reply_is_counted_before_the_reservation_of_its_request_goes() {
     let Reply::Bytes(reply) = client.read(stream) else {
         panic!("the reply arrives");
     };
-    assert_eq!(reply.len(), RESPONSE_SIZE + reply_len);
+    assert_eq!(reply.len(), RESPONSE_BYTES + reply_len);
 }
 
 #[test]
@@ -623,7 +623,7 @@ fn a_router_reply_passes_to_its_peer_without_a_second_count_on_the_share_of_its_
 
 #[test]
 fn a_router_reply_past_one_chunk_stays_counted_whole_while_its_client_reads_it_on_both_transports() {
-    for reply_len in [RESPONSE_CHUNK_SIZE, 1 << 20] {
+    for reply_len in [RESPONSE_CHUNK_BYTES, 1 << 20] {
         let router = Router::new().query("/big", move |_| Ok(RouteReply::bytes(vec![7u8; reply_len])));
         let mut harness = Harness::with_router(ServerLimits::default(), router);
         let request = build_request(WIRE_OP_QUERY, b"", b"/big", b"", 0);

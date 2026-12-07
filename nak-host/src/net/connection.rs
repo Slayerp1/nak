@@ -107,8 +107,8 @@ impl Conn {
         }
     }
 
-    pub(super) fn is_expired(&self, now_secs: u64) -> bool {
-        self.not_after.is_some_and(|not_after| now_secs >= not_after)
+    pub(super) fn is_expired(&self, unix_secs: u64) -> bool {
+        self.not_after.is_some_and(|not_after| unix_secs >= not_after)
     }
 
     pub(super) fn transport(&self) -> Transport {
@@ -382,13 +382,13 @@ impl Conn {
         }
     }
 
-    pub(super) fn take_signals(&mut self, now: Instant, now_secs: u64) -> Vec<Signal> {
+    pub(super) fn take_signals(&mut self, now: Instant, unix_secs: u64) -> Vec<Signal> {
         let mut signals = Vec::new();
         match &mut self.link {
             Link::Quic(quic) => {
                 while let Some(event) = quic.connection.poll() {
                     match event {
-                        Event::Connected => match read_quic_delegation(&quic.connection, now_secs) {
+                        Event::Connected => match read_quic_delegation(&quic.connection, unix_secs) {
                             Ok((publisher, not_after)) => {
                                 self.publisher = Some(publisher);
                                 self.not_after = Some(not_after);
@@ -415,7 +415,7 @@ impl Conn {
             Link::Tcp(tcp) => {
                 while let Some(input) = tcp.inbox.pop_front() {
                     match input {
-                        TcpInput::HandshakeDone => match read_tcp_delegation(tcp.link.tls(), now_secs) {
+                        TcpInput::HandshakeDone => match read_tcp_delegation(tcp.link.tls(), unix_secs) {
                             Ok((publisher, not_after)) => {
                                 self.publisher = Some(publisher);
                                 self.not_after = Some(not_after);
@@ -896,24 +896,24 @@ fn read_quic_stream(
 }
 
 // @SECURITY Resumed QUIC sessions carry the ticket's leaf certificate, so re-check delegation expiry on every connect
-fn read_quic_delegation(connection: &Connection, now_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
+fn read_quic_delegation(connection: &Connection, unix_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
     let certs = connection
         .crypto_session()
         .peer_identity()
         .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
         .ok_or_else(|| AttemptError::Tls("BadCertificate".to_owned()))?;
-    parse_delegation_keys(&certs, now_secs)
+    parse_delegation_keys(&certs, unix_secs)
 }
 
-fn read_tcp_delegation(tls: &rustls::Connection, now_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
+fn read_tcp_delegation(tls: &rustls::Connection, unix_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
     let certs = tls
         .peer_certificates()
         .ok_or_else(|| AttemptError::Tls("BadCertificate".to_owned()))?;
-    parse_delegation_keys(certs, now_secs)
+    parse_delegation_keys(certs, unix_secs)
 }
 
-fn parse_delegation_keys(certs: &[CertificateDer<'_>], now_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
-    let delegation = parse_peer_delegation(certs, now_secs).map_err(|error| match error {
+fn parse_delegation_keys(certs: &[CertificateDer<'_>], unix_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
+    let delegation = parse_peer_delegation(certs, unix_secs).map_err(|error| match error {
         PeerDelegationError::NotValidAt(_) => AttemptError::Tls("CertificateExpired".to_owned()),
         _ => AttemptError::Tls("BadCertificate".to_owned()),
     })?;

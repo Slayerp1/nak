@@ -21,9 +21,9 @@ use crate::router::Router;
 use crate::static_files::{StaticFolder, is_safe_segment};
 
 pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response body";
-const REQUEST_SIZE: usize = size_of::<RequestHeader>();
-const RESPONSE_SIZE: usize = size_of::<ResponseHeader>();
-const MAX_READ_LEN: usize = 64 * 1024;
+const REQUEST_BYTES: usize = size_of::<RequestHeader>();
+const RESPONSE_BYTES: usize = size_of::<ResponseHeader>();
+const MAX_READ_BYTES: usize = 64 * 1024;
 const CLIENT_IP_KEY: &[u8] = b"nak-client-ip";
 const EARLY_DATA_KEY: &[u8] = b"nak-early-data";
 const UNIX_SCHEME: &str = "unix:";
@@ -235,7 +235,7 @@ pub(crate) fn encode_request(head: &ForwardedHead<'_>) -> Bytes {
         meta_len: meta_len as u16,
         body_len: head.body_len,
     };
-    let mut bytes = BytesMut::with_capacity(REQUEST_SIZE + head.path.len() + meta_len);
+    let mut bytes = BytesMut::with_capacity(REQUEST_BYTES + head.path.len() + meta_len);
     bytes.put_slice(&header.to_le_bytes());
     bytes.put_slice(head.path.as_bytes());
     bytes.put_slice(head.meta);
@@ -306,7 +306,7 @@ pub(crate) fn parse_listen_address(text: &str) -> Result<UpstreamAddress, String
 
 #[rustfmt::skip]
 pub(crate) struct ResponseReader {
-    head          : [u8; RESPONSE_SIZE],
+    head          : [u8; RESPONSE_BYTES],
     head_len      : usize,
     body_len_hint : u32,
     received      : usize,
@@ -317,7 +317,7 @@ pub(crate) struct ResponseReader {
 impl ResponseReader {
     pub(crate) fn new(max_body_len: u32) -> Self {
         Self {
-            head: [0; RESPONSE_SIZE],
+            head: [0; RESPONSE_BYTES],
             head_len: 0,
             body_len_hint: 0,
             received: 0,
@@ -327,14 +327,14 @@ impl ResponseReader {
     }
 
     pub(crate) fn has_head(&self) -> bool {
-        self.head_len == RESPONSE_SIZE
+        self.head_len == RESPONSE_BYTES
     }
 
     pub(crate) fn has_bytes(&self) -> bool {
         self.head_len > 0
     }
 
-    pub(crate) fn head_bytes(&self) -> &[u8; RESPONSE_SIZE] {
+    pub(crate) fn head_bytes(&self) -> &[u8; RESPONSE_BYTES] {
         &self.head
     }
 
@@ -342,11 +342,11 @@ impl ResponseReader {
     /// the read that would pass its end finds the byte.
     pub(crate) fn read_len(&self) -> usize {
         if !self.has_head() {
-            return RESPONSE_SIZE - self.head_len;
+            return RESPONSE_BYTES - self.head_len;
         }
         match self.find_remaining() {
-            Some(remaining) => (remaining + 1).min(MAX_READ_LEN),
-            None => MAX_READ_LEN,
+            Some(remaining) => (remaining + 1).min(MAX_READ_BYTES),
+            None => MAX_READ_BYTES,
         }
     }
 

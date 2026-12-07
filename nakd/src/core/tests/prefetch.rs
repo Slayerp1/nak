@@ -7,8 +7,8 @@ use super::*;
 use crate::router::Reply as RouteReply;
 use crate::test_support::build_prefetch_image;
 
-const SHOP_CODE_LEN: usize = 4096;
-const LARGE_SHOP_CODE_LEN: usize = 1100 * 1024;
+const SHOP_CODE_BYTES: usize = 4096;
+const LARGE_SHOP_CODE_BYTES: usize = 1100 * 1024;
 
 // Catches an image that waits on the handler of its route, a reply that leaves ahead of the image, and a head without the
 // flag or with a `FIN` that ends the stream before the reply
@@ -24,7 +24,7 @@ fn a_load_of_an_app_with_the_record_sends_the_image_and_then_the_reply_of_its_ro
             }
         });
         let router = Router::new().app("shop", shop);
-        let (mut harness, image) = build_shop_harness(router, &[], SHOP_CODE_LEN);
+        let (mut harness, image) = build_shop_harness(router, &[], SHOP_CODE_BYTES);
         harness.hold_jobs = true;
         let mut client = Client::connect(&mut harness, transport);
         let key = open_app(&mut harness, &mut client, b"/shop/items?page=2", 0);
@@ -56,12 +56,12 @@ fn a_load_of_an_app_with_the_record_sends_the_image_and_then_the_reply_of_its_ro
 fn an_upstream_reply_whose_head_comes_before_the_end_of_the_image_leaves_after_it() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let upstreams = ["shop:/items=127.0.0.1:9001"];
-        let (mut harness, image) = build_shop_harness(Router::new(), &upstreams, LARGE_SHOP_CODE_LEN);
+        let (mut harness, image) = build_shop_harness(Router::new(), &upstreams, LARGE_SHOP_CODE_BYTES);
         let mut client = Client::connect(&mut harness, transport);
         let key = open_app(&mut harness, &mut client, b"/shop/items", 0);
         let id = harness.dial_upstream();
         let forwarded = harness.write_upstream(id);
-        let header = RequestHeader::from_le_bytes(forwarded[..REQUEST_SIZE].try_into().unwrap());
+        let header = RequestHeader::from_le_bytes(forwarded[..REQUEST_BYTES].try_into().unwrap());
         assert_eq!(header.wire_op, WIRE_OP_QUERY, "{transport:?}");
         let reply = build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"from upstream");
         let lead = build_lead(FLIGHT1_HAS_ROUTE_PAYLOAD, &image);
@@ -90,7 +90,7 @@ fn the_flag_stays_off_for_an_app_without_the_record_and_for_a_route_that_a_backe
         let shop = Router::new().query("/items", |_| Ok(RouteReply::text("items")));
         let hello = Router::new().query("/items", |_| Ok(RouteReply::text("items")));
         let router = Router::new().app("shop", shop).app("hello", hello);
-        let (mut harness, image) = build_shop_harness(router, &[], SHOP_CODE_LEN);
+        let (mut harness, image) = build_shop_harness(router, &[], SHOP_CODE_BYTES);
         let hello_image = build_image(&PUBLISHER_KEY, Some("hello"));
         let rows: [(&str, &[u8], &[u8]); 2] = [
             ("an app without the record", b"/hello/items", &hello_image),
@@ -117,7 +117,7 @@ fn a_flight1_in_0rtt_tells_its_route_handler_and_its_retry_reaches_the_client_as
             RouteReply::text("me")
         })
     });
-    let (mut harness, image) = build_shop_harness(Router::new().app("shop", shop), &[], SHOP_CODE_LEN);
+    let (mut harness, image) = build_shop_harness(Router::new().app("shop", shop), &[], SHOP_CODE_BYTES);
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let mut warm = harness.connect_quic(config.clone());
     assert!(matches!(
@@ -150,7 +150,7 @@ fn a_stop_with_prefetch_unused_cancels_a_queued_route_job_and_takes_a_parked_one
     };
     let shop = Router::new().query("/items", counted.clone());
     let router = Router::new().query("/slow", counted).app("shop", shop);
-    let (mut harness, _) = build_shop_harness(router, &[], SHOP_CODE_LEN);
+    let (mut harness, _) = build_shop_harness(router, &[], SHOP_CODE_BYTES);
     harness.hold_jobs = true;
     let mut client = Client::connect(&mut harness, Transport::Quic);
     let queued = open_app(&mut harness, &mut client, b"/shop/items", 0);

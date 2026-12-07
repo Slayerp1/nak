@@ -18,8 +18,8 @@ use nak_transport::TcpMux;
 pub(super) const KILL_REASON: &[u8] = b"the simulated server closes the connection";
 const SLUG: &str = "app";
 const APP_ERROR_CODE: u32 = 500;
-const FLIGHT1_REQUEST_LEN: usize = size_of::<Flight1RequestHeader>();
-const REQUEST_HEAD_LEN: usize = size_of::<RequestHeader>();
+const FLIGHT1_REQUEST_BYTES: usize = size_of::<Flight1RequestHeader>();
+const REQUEST_HEAD_BYTES: usize = size_of::<RequestHeader>();
 
 /// What the server does with a request once its handler runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,8 +378,8 @@ fn parse_request_head(bytes: &[u8]) -> Option<RequestHead> {
     };
     if wire_op == WIRE_OP_OPEN_APP {
         let header = Flight1RequestHeader::from_le_bytes(bytes.first_chunk()?);
-        let len = FLIGHT1_REQUEST_LEN + usize::from(header.path_len);
-        let name = read_text(FLIGHT1_REQUEST_LEN..len)?;
+        let len = FLIGHT1_REQUEST_BYTES + usize::from(header.path_len);
+        let name = read_text(FLIGHT1_REQUEST_BYTES..len)?;
         let kind = RequestKind::Load;
         let cached_sha256 = header.cached_nak_sha256;
         return Some(RequestHead {
@@ -390,13 +390,13 @@ fn parse_request_head(bytes: &[u8]) -> Option<RequestHead> {
         });
     }
     let header = RequestHeader::from_le_bytes(bytes.first_chunk()?);
-    let slug_end = REQUEST_HEAD_LEN + usize::from(header.slug_len);
+    let slug_end = REQUEST_HEAD_BYTES + usize::from(header.slug_len);
     let path_end = slug_end + usize::from(header.path_len);
     let meta_end = path_end + usize::from(header.meta_len);
     bytes.get(..meta_end)?;
     let (name, kind) = match wire_op {
         WIRE_OP_FETCH_SYM => {
-            let slug = read_text(REQUEST_HEAD_LEN..slug_end)?;
+            let slug = read_text(REQUEST_HEAD_BYTES..slug_end)?;
             (format!("symbols/{slug}"), RequestKind::Symbols)
         }
         WIRE_OP_STREAM => (read_text(slug_end..path_end)?, RequestKind::Stream),

@@ -20,7 +20,7 @@ use winit::window::Window;
 use crate::glyphs::GLYPH_PAGES_BYTES;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::os::startup::StartupTimer;
-use crate::view::calculate_elapsed_us;
+use crate::view::{calculate_elapsed_us, calculate_us_between};
 pub use gpu_images::{
     DecodedImage, FoundImage, ImageKey, ImageNeed, ImageSource, ImageTable, MAX_DRAWN_BYTES, MAX_KEPT_BYTES,
     NEW_IMAGES_PER_FRAME,
@@ -1106,10 +1106,6 @@ fn open_ring_slot(ring: &mut MappedBuffer, slot: usize) -> &mut [GpuPrimitive] {
             RING_SLOT_PRIMITIVES,
         )
     }
-}
-
-fn calculate_us_between(started: Instant, ended: Instant) -> f64 {
-    ended.duration_since(started).as_secs_f64() * 1e6
 }
 
 #[cfg(windows)]

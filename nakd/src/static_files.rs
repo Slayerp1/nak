@@ -17,7 +17,7 @@ use crate::core::{BodyOutcome, Completion, ExchangeTarget, RequestHead};
 use crate::limits::OpenFileGuard;
 use crate::upstream::is_under_prefix;
 
-pub(crate) const STATIC_CHUNK_SIZE: usize = 64 * 1024;
+pub(crate) const STATIC_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StaticOpenError {
@@ -48,7 +48,7 @@ pub(crate) struct StaticReader {
 
 impl StaticReader {
     fn read_next_chunk(mut self) -> BodyOutcome {
-        let target = self.remaining.min(STATIC_CHUNK_SIZE);
+        let target = self.remaining.min(STATIC_CHUNK_BYTES);
         let Ok(chunk) = read_full_chunk(&mut self.file, target) else {
             return BodyOutcome::Aborted;
         };
@@ -217,7 +217,7 @@ impl StaticFiles {
         }
 
         let total_usize = total_len as usize;
-        let first_target = total_usize.min(STATIC_CHUNK_SIZE);
+        let first_target = total_usize.min(STATIC_CHUNK_BYTES);
         let first_chunk = read_full_chunk(&mut file, first_target).map_err(|_| StaticOpenError::NotFound)?;
         if first_chunk.len() < first_target {
             return Ok(OpenedStatic {

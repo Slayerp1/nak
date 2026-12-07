@@ -21,9 +21,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IN_FLIGHT: usize = 160;
 const RESULT_WAIT: Duration = Duration::from_millis(5);
 const STREAM_PIECES: usize = 24;
-const PIECE_LEN: usize = 16 * 1024;
+const PIECE_BYTES: usize = 16 * 1024;
 const READ_LENS: [u32; 4] = [1, 7, 4096, 64 * 1024];
-const RECV_LEN: u32 = 64;
+const RECV_BYTES: u32 = 64;
 const ORPHANS: u64 = 8;
 const ORPHAN_HANDLER_TIME: Duration = Duration::from_millis(300);
 const ORPHAN_INSTANCE: u64 = u64::MAX;
@@ -144,9 +144,9 @@ impl Soak {
             body: Bytes::copy_from_slice(&ticket.to_le_bytes()),
             content_type: 0,
             recv_len: if wire_op == WIRE_OP_STREAM {
-                PIECE_LEN as u32
+                PIECE_BYTES as u32
             } else {
-                RECV_LEN
+                RECV_BYTES
             },
             timeout: CALL_TIMEOUT,
             deadline: Instant::now() + CALL_TIMEOUT,
@@ -248,7 +248,7 @@ fn build_router(runs: &Arc<Mutex<HashMap<Bytes, u32>>>, started_orphans: &Arc<At
         })
         .stream("/s", CONTENT_BYTES, |_, writer| {
             thread::spawn(move || {
-                let piece = Bytes::from(vec![7u8; PIECE_LEN]);
+                let piece = Bytes::from(vec![7u8; PIECE_BYTES]);
                 for _ in 0..STREAM_PIECES {
                     loop {
                         match writer.try_send_chunk(piece.clone()) {

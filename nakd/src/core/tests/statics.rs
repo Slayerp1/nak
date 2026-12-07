@@ -47,8 +47,8 @@ fn a_static_prefix_beside_an_upstream_serves_its_files_and_the_rest_of_the_app_g
             let id = harness.dial_upstream();
             let forwarded = harness.write_upstream(id);
             let header = read_forwarded_header(&forwarded);
-            let path_end = REQUEST_SIZE + usize::from(header.path_len);
-            assert_eq!(&forwarded[REQUEST_SIZE..path_end], path, "{row}");
+            let path_end = REQUEST_BYTES + usize::from(header.path_len);
+            assert_eq!(&forwarded[REQUEST_BYTES..path_end], path, "{row}");
             assert_eq!(
                 client.relay(&mut harness, key, id, &up),
                 Seen::Done(up.clone()),

@@ -194,9 +194,9 @@ pub const MUX_WRITE_SLICE_BYTES: usize = 16_384;
 pub const MUX_MAX_FIELD: u32 = (1 << MUX_FIELD_BITS) - 1;
 
 const MUX_FIELD_BITS: u32 = 28;
-const CATALOG_COUNTS_SIZE: usize = 2 * size_of::<u32>();
-const CATALOG_ENTRY_PREFIX_SIZE: usize = 2 * size_of::<u16>() + size_of::<u32>();
-const CATALOG_PEER_PREFIX_SIZE: usize = size_of::<u16>();
+const CATALOG_COUNTS_BYTES: usize = 2 * size_of::<u32>();
+const CATALOG_ENTRY_PREFIX_BYTES: usize = 2 * size_of::<u16>() + size_of::<u32>();
+const CATALOG_PEER_PREFIX_BYTES: usize = size_of::<u16>();
 
 /// Fixed little-endian request header followed by the slug, route, metadata pairs, and request body.
 /// Forwarded gateway requests from `nakd` follow the upstream hop contract on `validate_upstream_request_header`.
@@ -742,7 +742,7 @@ pub fn validate_flight1_response_header(header: &Flight1ResponseHeader) -> Resul
                 return Err(WireError::UnknownFlags(u16::from(header.flags)));
             }
             if header.status == FLIGHT1_CATALOG_FOLLOWS {
-                CATALOG_COUNTS_SIZE as u64..=MAX_CATALOG_BYTES as u64
+                CATALOG_COUNTS_BYTES as u64..=MAX_CATALOG_BYTES as u64
             } else {
                 0..=0
             }
@@ -788,7 +788,7 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(CatalogError::TooLarge(bytes.len()));
     }
-    let Some((counts, mut rest)) = bytes.split_first_chunk::<CATALOG_COUNTS_SIZE>() else {
+    let Some((counts, mut rest)) = bytes.split_first_chunk::<CATALOG_COUNTS_BYTES>() else {
         return Err(CatalogError::Truncated);
     };
     let app_count = read_u32(counts, 0);
@@ -887,7 +887,7 @@ fn validate_header_fields(header: &RequestHeader, max_meta_len: usize) -> Result
 }
 
 fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
-    let Some((prefix, rest)) = bytes.split_first_chunk::<CATALOG_ENTRY_PREFIX_SIZE>() else {
+    let Some((prefix, rest)) = bytes.split_first_chunk::<CATALOG_ENTRY_PREFIX_BYTES>() else {
         return Err(CatalogError::Truncated);
     };
     let slug_len = usize::from(read_u16(prefix, 0));
@@ -935,7 +935,7 @@ fn parse_metadata<'a>(header: &NakHeader, trailing_tlv: &'a [u8]) -> Option<TlvM
 }
 
 fn split_catalog_peer(bytes: &[u8]) -> Result<SplitPeer<'_>, CatalogError> {
-    let Some((prefix, rest)) = bytes.split_first_chunk::<CATALOG_PEER_PREFIX_SIZE>() else {
+    let Some((prefix, rest)) = bytes.split_first_chunk::<CATALOG_PEER_PREFIX_BYTES>() else {
         return Err(CatalogError::Truncated);
     };
     let url_len = usize::from(read_u16(prefix, 0));

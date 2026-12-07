@@ -17,15 +17,15 @@ use crate::upstream::{ForwardedHead, encode_request};
 
 const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 const OTHER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
-const STREAM_QUEUE_CHUNKS: usize = MAX_STREAM_CHUNK_BYTES as usize / RESPONSE_CHUNK_SIZE;
+const STREAM_QUEUE_CHUNKS: usize = MAX_STREAM_CHUNK_BYTES as usize / RESPONSE_CHUNK_BYTES;
 const STALLED_REPLY: usize = 16 << 20;
 const STALLED_UPLOAD: usize = 8 << 20;
 const HONEST_UPLOAD: usize = 16 << 20;
 const UPLOAD_MEMORY: usize = 32 << 20;
 const SENT_PART: usize = 1024;
 const OPEN_FILE_LIMIT: u64 = 256;
-const PIECE_LEN: usize = 7;
-const ACTION_BODY_LEN: usize = 3000;
+const PIECE_BYTES: usize = 7;
+const ACTION_BODY_BYTES: usize = 3000;
 
 #[test]
 fn a_query_reads_the_client_address_and_the_pairs_of_the_client_without_the_pairs_of_the_gateway() {
@@ -130,9 +130,9 @@ fn an_upload_answered_after_its_head_drops_the_rest_of_its_body_and_reads_the_ne
     let router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
     let mut harness = GatewayHarness::new(router);
     let id = harness.accept();
-    let body = build_body(ACTION_BODY_LEN);
+    let body = build_body(ACTION_BODY_BYTES);
     let action = build_forwarded(WIRE_OP_ACTION, "/absent", b"", &body, CLIENT_IP, false);
-    let first = action.len() - body.len() + PIECE_LEN;
+    let first = action.len() - body.len() + PIECE_BYTES;
     assert!(harness.send(id, &action[..first]));
     let next = build_forwarded(WIRE_OP_QUERY, "/feed", b"", b"", CLIENT_IP, false);
     let rest = [&action[first..], &next[..]].concat();
@@ -185,7 +185,7 @@ fn a_stream_holds_its_writer_to_its_queue_while_the_gateway_does_not_read_and_en
     assert_eq!((head, state), (build_stream_head(), Flush::Open));
     let writer = writers.lock().unwrap().pop().unwrap();
 
-    let chunk = Bytes::from(vec![9u8; RESPONSE_CHUNK_SIZE]);
+    let chunk = Bytes::from(vec![9u8; RESPONSE_CHUNK_BYTES]);
     for _ in 0..STREAM_QUEUE_CHUNKS {
         assert_eq!(writer.try_send_chunk(chunk.clone()), Ok(()));
     }
@@ -205,12 +205,12 @@ fn a_stream_holds_its_writer_to_its_queue_while_the_gateway_does_not_read_and_en
     assert_eq!(harness.read(id, 0), (Vec::new(), Flush::Blocked));
 
     let mut pushed = Vec::new();
-    while pushed.len() < RESPONSE_CHUNK_SIZE * (STREAM_QUEUE_CHUNKS + 1) {
+    while pushed.len() < RESPONSE_CHUNK_BYTES * (STREAM_QUEUE_CHUNKS + 1) {
         let (bytes, state) = harness.read(id, usize::MAX);
         assert_eq!(state, Flush::Open);
         pushed.extend(bytes);
     }
-    assert_eq!(pushed, vec![9u8; RESPONSE_CHUNK_SIZE * (STREAM_QUEUE_CHUNKS + 1)]);
+    assert_eq!(pushed, vec![9u8; RESPONSE_CHUNK_BYTES * (STREAM_QUEUE_CHUNKS + 1)]);
     assert_eq!(writer.try_send_message(&b"end"[..]), Ok(()));
     drop(writer);
     let (tail, state) = harness.read(id, usize::MAX);
@@ -246,7 +246,7 @@ fn a_reply_past_the_write_budget_leaves_the_socket_and_queues_it_again() {
         "a socket that ran out of budget waits for the next turn of the loop"
     );
     let mut reply = first;
-    while reply.len() < RESPONSE_SIZE + reply_len {
+    while reply.len() < RESPONSE_BYTES + reply_len {
         reply.extend(harness.read_all(id));
     }
     assert_eq!(reply, build_reply(OUTCOME_OK, CONTENT_BYTES, 0, &vec![5u8; reply_len]));
@@ -255,7 +255,7 @@ fn a_reply_past_the_write_budget_leaves_the_socket_and_queues_it_again() {
 
 #[test]
 fn a_reply_that_ends_on_the_last_byte_of_the_write_budget_ends_its_request_and_the_socket_answers_the_next() {
-    let body = vec![5u8; 2 * LINK_WRITE_BUDGET - RESPONSE_SIZE];
+    let body = vec![5u8; 2 * LINK_WRITE_BUDGET - RESPONSE_BYTES];
     let expected = build_reply(OUTCOME_OK, CONTENT_BYTES, 0, &body);
     let router = Router::new().query("/big", move |_| Ok(RouteReply::bytes(body.clone())));
     let mut harness = GatewayHarness::new(router);
@@ -314,7 +314,7 @@ fn an_early_query_that_its_handler_sends_back_to_1_rtt_answers_retry_1rtt() {
     let id = harness.accept();
     let early = build_forwarded(WIRE_OP_QUERY, "/pay", b"", b"", CLIENT_IP, true);
     let reply = harness.ask(id, &early);
-    let header = ResponseHeader::from_le_bytes(reply[..RESPONSE_SIZE].try_into().unwrap());
+    let header = ResponseHeader::from_le_bytes(reply[..RESPONSE_BYTES].try_into().unwrap());
     assert_eq!(header.outcome, OUTCOME_RETRY_1RTT);
     let late = build_forwarded(WIRE_OP_QUERY, "/pay", b"", b"", CLIENT_IP, false);
     assert_eq!(
@@ -444,7 +444,7 @@ fn two_requests_of_two_addresses_on_one_socket_leave_the_counters_of_each_addres
         expected
     );
     let next = build_forwarded(WIRE_OP_QUERY, "/feed", b"", b"", OTHER_IP, false);
-    for piece in next.chunks(PIECE_LEN) {
+    for piece in next.chunks(PIECE_BYTES) {
         assert!(harness.send(id, piece));
         assert_eq!(
             shared.collect_ip_counters(first),
@@ -471,9 +471,9 @@ fn an_action_of_another_address_in_pieces_after_a_reply_leaves_the_first_address
         harness.ask(id, &build_forwarded(WIRE_OP_QUERY, "/feed", b"", b"", CLIENT_IP, false)),
         build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"feed")
     );
-    let body = build_body(ACTION_BODY_LEN);
+    let body = build_body(ACTION_BODY_BYTES);
     let action = build_forwarded(WIRE_OP_ACTION, "/echo", b"", &body, OTHER_IP, false);
-    for piece in action.chunks(PIECE_LEN) {
+    for piece in action.chunks(PIECE_BYTES) {
         assert!(harness.send(id, piece));
         assert_eq!(
             (
@@ -739,7 +739,7 @@ impl GatewayHarness {
         };
         for other in ready.into_iter().filter(|&other| other != id) {
             if self.core.links.contains_key(&other) {
-                self.core.schedule_link_flush(other);
+                self.core.enqueue_link(other);
             } else {
                 self.links.remove(&other);
             }

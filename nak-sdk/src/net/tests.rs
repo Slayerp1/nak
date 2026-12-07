@@ -31,9 +31,9 @@ use crate::{HEAP_USED, Ui, find_address, locate, run_frame};
 const MEMORY_BYTES: u32 = 48 * MIB;
 const MIB: u32 = 1024 * 1024;
 const ARENA_AT: u32 = 0x1000;
-const ARENA_SIZE: u32 = 0x2F_F000;
+const ARENA_BYTES: u32 = 0x2F_F000;
 const INPUT_BYTES: u32 = 0x10_0000;
-const INPUT_AT: u32 = ARENA_AT + ARENA_SIZE - INPUT_BYTES;
+const INPUT_AT: u32 = ARENA_AT + ARENA_BYTES - INPUT_BYTES;
 const HEAP_AT: u32 = 0x30_0000;
 const HEAP_BYTES: u32 = 0x20_0000;
 const BORROWED_AT: u32 = 0x60_0000;
@@ -1957,7 +1957,7 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
     }
     let mut context = FrameContext {
         frame_arena_offset: ARENA_AT,
-        frame_arena_size: ARENA_SIZE,
+        frame_arena_size: ARENA_BYTES,
         host_input_bytes: INPUT_BYTES,
         heap_offset: HEAP_AT,
         heap_size: HEAP_BYTES,

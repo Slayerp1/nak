@@ -11,7 +11,7 @@ use nak_abi::wire::{
     OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_ACTION,
     WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
-use nak_transport::{Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_SIZE, TlsMux, build_client_tls_config};
+use nak_transport::{Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_BYTES, TlsMux, build_client_tls_config};
 
 use crate::core::{ExchangeTarget, Gate};
 use crate::counting_allocator::read_live_bytes;
@@ -29,7 +29,7 @@ const ACCEPT_ERROR_CODE: i32 = 24;
 const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 const POLL_ROUNDS: usize = 10;
 const WAIT_BOUND: Duration = Duration::from_secs(30);
-const PROMOTED_BODY_LEN: usize = 3 * MUX_INITIAL_REQ_STREAM_CREDIT as usize;
+const PROMOTED_BODY_BYTES: usize = 3 * MUX_INITIAL_REQ_STREAM_CREDIT as usize;
 
 #[test]
 fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_at_expiry() {
@@ -47,11 +47,11 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
     });
     assert_eq!(io_loop.accept_paused_until, Some(started + RETRY_PAUSE));
     assert_eq!(io_loop.find_next_deadline(started), Some(started));
-    let now_secs = SystemClock.unix_secs().unwrap();
+    let unix_secs = SystemClock.unix_secs().unwrap();
     let lines = io_loop
         .core
         .shared()
-        .run_housekeeping(started + REJECTION_SUMMARY_INTERVAL, now_secs);
+        .run_housekeeping(started + REJECTION_SUMMARY_INTERVAL, unix_secs);
     let os_text = io::Error::from_raw_os_error(ACCEPT_ERROR_CODE).to_string();
     assert!(
         lines
@@ -101,7 +101,7 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
     let now = Instant::now();
 
     let (mut client_socket, mut client) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, now);
-    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
     let mut rx_buf = [0u8; 16 * 1024];
     assert_eq!(io_loop.links.len(), 1);
     assert!(io_loop.ready_reads.is_empty());
@@ -503,7 +503,7 @@ fn a_gateway_socket_reads_the_rest_of_a_body_promoted_from_its_gate_and_then_its
     let shared = io_loop.core.shared().clone();
     let mut full = shared.charge_waiting(None, shared.rules().cap);
     full.pass_gate();
-    let body: Vec<u8> = (0..PROMOTED_BODY_LEN).map(|index| index as u8).collect();
+    let body: Vec<u8> = (0..PROMOTED_BODY_BYTES).map(|index| index as u8).collect();
     let head = encode_request(&ForwardedHead {
         wire_op: WIRE_OP_ACTION,
         content_type: CONTENT_BYTES,
@@ -674,7 +674,7 @@ fn the_idle_pool_hands_out_its_newest_socket_and_resets_its_oldest_when_it_is_fu
 #[test]
 fn an_idle_socket_holds_the_same_heap_whatever_its_upstream_writes_to_it() {
     let mut left = Vec::new();
-    for size in [1, UPSTREAM_BUFFER_SIZE] {
+    for size in [1, UPSTREAM_BUFFER_BYTES] {
         let stray = vec![0x21u8; size];
         let mut bench = PoolBench::new();
         let mut pool = IdlePool::new(8);
@@ -789,7 +789,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
     let mut events = Events::with_capacity(16);
     let now = Instant::now();
     let (mut client_socket, mut client) = connect_handshaked_tcp(&mut io_loop, &mut events, addr, now);
-    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
     let reply = ResponseHeader {
         outcome: nak_abi::wire::OUTCOME_OK,
         reserved: 0,
@@ -1124,7 +1124,7 @@ impl RealClient {
             ClientConnection::new(tls_config, ServerName::try_from("127.0.0.1").unwrap()).unwrap(),
             Instant::now(),
         );
-        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+        let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
         let mut rx_buf = [0u8; 32 * 1024];
         while !link.is_ready() || link.has_unsent() {
             if link.has_unsent() {
@@ -1466,7 +1466,7 @@ fn connect_handshaked_tcp(
         ClientConnection::new(tls_config, ServerName::try_from("127.0.0.1").unwrap()).unwrap(),
         now,
     );
-    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
     let mut rx_buf = [0u8; 16 * 1024];
     while !client.is_ready() || client.has_unsent() {
         let _ = client.write_tls(&mut scratch, &mut socket);

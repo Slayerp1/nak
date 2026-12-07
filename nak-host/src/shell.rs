@@ -175,14 +175,14 @@ pub enum AppliedLoads {
 /// refills back to zero.
 pub(crate) struct HiddenBudget {
     budget_us: i64,
-    updated_us: u64,
+    updated_at_us: u64,
 }
 
 impl HiddenBudget {
     pub(crate) fn new(now_us: u64) -> Self {
         Self {
             budget_us: HIDDEN_BUDGET_US,
-            updated_us: now_us,
+            updated_at_us: now_us,
         }
     }
 
@@ -191,20 +191,20 @@ impl HiddenBudget {
     // @INVARIANT The debt stops at half a budget, so a wake waits 30 s at most after a charge and an open stream of the
     // guest is read again before nakd resets it for its IDLE_TIMEOUT of 60 s
     pub(crate) fn charge(&mut self, spent_us: f64, now_us: u64) -> i64 {
-        let elapsed_us = now_us.saturating_sub(self.updated_us).min(MAX_HIDDEN_REFILL_US);
+        let elapsed_us = now_us.saturating_sub(self.updated_at_us).min(MAX_HIDDEN_REFILL_US);
         let refill = elapsed_us as i64 * HIDDEN_BUDGET_US / HIDDEN_BUDGET_REFILL_US as i64;
         let refilled = (self.budget_us + refill).min(HIDDEN_BUDGET_US);
         let spent_us = (spent_us.ceil() as i64).clamp(MIN_HIDDEN_WAKE_CHARGE_US, HIDDEN_BUDGET_US + MAX_HIDDEN_DEBT_US);
         self.budget_us = (refilled - spent_us).max(-MAX_HIDDEN_DEBT_US);
-        self.updated_us = now_us;
+        self.updated_at_us = now_us;
         spent_us
     }
 
     // The time the budget is back at 0
-    pub(crate) fn calculate_refilled_us(&self) -> u64 {
+    pub(crate) fn calculate_refilled_at_us(&self) -> u64 {
         let missing_us = self.budget_us.min(0).unsigned_abs();
         let wait_us = (missing_us * HIDDEN_BUDGET_REFILL_US).div_ceil(HIDDEN_BUDGET_US as u64);
-        self.updated_us.saturating_add(wait_us)
+        self.updated_at_us.saturating_add(wait_us)
     }
 }
 
@@ -259,7 +259,7 @@ pub struct Shell {
     awaits_opening_frames  : bool,
     has_adopted_job        : bool,
     deadline_wait_us       : f64,
-    advanced_us            : u64,
+    advanced_at_us         : u64,
     frame_log              : Option<Vec<FrameRecord>>,
     environment            : HostEnvironment,
     utc_offset_read_at     : Option<Instant>,
@@ -337,7 +337,7 @@ impl Shell {
             awaits_opening_frames: false,
             has_adopted_job: false,
             deadline_wait_us: 0.0,
-            advanced_us: 0,
+            advanced_at_us: 0,
             frame_log: None,
             environment: HostEnvironment::default(),
             utc_offset_read_at: None,
@@ -1265,12 +1265,12 @@ impl Shell {
 
     pub fn advance_deadlines(&mut self, now: Instant) -> bool {
         let now_us = self.calculate_clock_us(now);
-        let advanced_us = mem::replace(&mut self.advanced_us, now_us);
+        let advanced_at_us = mem::replace(&mut self.advanced_at_us, now_us);
         // @INVARIANT A timed redraw fires once when the clock crosses it, because a minimized window draws no frame
         // to clear a due redraw and a level check here would spin the event loop
         let redraw_passed = self
             .collect_redraw_times()
-            .any(|redraw_at_us| advanced_us < redraw_at_us && redraw_at_us <= now_us);
+            .any(|redraw_at_us| advanced_at_us < redraw_at_us && redraw_at_us <= now_us);
         let escape_deadline = self.capture().and_then(|capture| capture.escape_deadline);
         let released = escape_deadline.is_some_and(|deadline| now >= deadline) && self.release_capture();
         let track_stepped = self.advance_scrollbar_track(now);
@@ -1331,15 +1331,18 @@ impl Shell {
         // @SECURITY A guest time near the end of the u64 range gives no wake and no overflow panic
         let redraw_wakes = self
             .collect_redraw_times()
-            .filter(|&redraw_at_us| redraw_at_us > self.advanced_us)
+            .filter(|&redraw_at_us| redraw_at_us > self.advanced_at_us)
             .filter_map(|redraw_at_us| {
                 self.started
                     .checked_add(Duration::from_millis(redraw_at_us.div_ceil(1000)))
             });
         let hidden_wakes = (self.tabs.iter())
             .flat_map(|tab| &tab.views)
-            .filter_map(|view| self.calculate_hidden_due_us(view))
-            .filter_map(|due_us| self.started.checked_add(Duration::from_millis(due_us.div_ceil(1000))));
+            .filter_map(|view| self.calculate_hidden_due_at_us(view))
+            .filter_map(|due_at_us| {
+                self.started
+                    .checked_add(Duration::from_millis(due_at_us.div_ceil(1000)))
+            });
         let tooltip_deadlines = (self.tab().views.iter())
             .filter_map(|view| view.input.tooltips.deadline())
             .chain(self.shell_tooltips.deadline());
@@ -2155,8 +2158,8 @@ impl Shell {
         let mut has_new_offset = false;
         for tab_index in 0..self.tabs.len() {
             for index in 0..self.tabs[tab_index].views.len() {
-                let due_us = self.calculate_hidden_due_us(&self.tabs[tab_index].views[index]);
-                if due_us.is_none_or(|due_us| due_us > now_us) {
+                let due_at_us = self.calculate_hidden_due_at_us(&self.tabs[tab_index].views[index]);
+                if due_at_us.is_none_or(|due_at_us| due_at_us > now_us) {
                     continue;
                 }
                 let wall_clock_ms = *wall_clock_ms.get_or_insert_with(|| {
@@ -2172,9 +2175,9 @@ impl Shell {
         has_new_offset
     }
 
-    fn calculate_hidden_due_us(&self, view: &View) -> Option<u64> {
+    fn calculate_hidden_due_at_us(&self, view: &View) -> Option<u64> {
         let budget = (view.publisher_key()).and_then(|key| self.hidden_budgets.get(&key.genesis));
-        view.calculate_hidden_due_us(budget.map_or(0, HiddenBudget::calculate_refilled_us))
+        view.calculate_hidden_due_at_us(budget.map_or(0, HiddenBudget::calculate_refilled_at_us))
     }
 
     // @INVARIANT A View hides when its tab leaves the screen or the window hides, and the guests let go of their keys and

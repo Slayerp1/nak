@@ -12,9 +12,9 @@ use super::*;
 use crate::net::test_support::LOAD_WAIT;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-const SENT_LEN: usize = 300 * 1024;
-const PIECE_LEN: usize = 64 * 1024;
-const FLOOD_LEN: usize = 4 * 1024 * 1024;
+const SENT_BYTES: usize = 300 * 1024;
+const PIECE_BYTES: usize = 64 * 1024;
+const FLOOD_BYTES: usize = 4 * 1024 * 1024;
 
 // Catches a stream that reads past a read of the guest on either transport, a paused stream that a read does not wake,
 // a chunk of text that splits a code point, and bytes lost or reordered between the server and the guest
@@ -22,7 +22,7 @@ const FLOOD_LEN: usize = 4 * 1024 * 1024;
 fn a_stream_hands_on_only_what_each_read_asks_on_each_transport() {
     let image = counted_loop_image(1);
     let folder = create_folder("streams", &[("index.nak", &image)]);
-    let bytes: Bytes = (0..SENT_LEN).map(|at| at as u8).collect();
+    let bytes: Bytes = (0..SENT_BYTES).map(|at| at as u8).collect();
     let text = Bytes::from("\u{e9}".repeat(2000));
     let sent_bytes = bytes.clone();
     let sent_text = text.clone();
@@ -69,7 +69,7 @@ fn a_stream_hands_on_only_what_each_read_asks_on_each_transport() {
                 .collect::<Vec<_>>(),
             bytes
         );
-        assert!(chunks.len() > SENT_LEN / (64 * 1024));
+        assert!(chunks.len() > SENT_BYTES / (64 * 1024));
         let chunks = read_all("/text", 5, 5);
         assert!(
             chunks
@@ -97,12 +97,12 @@ fn a_stream_of_4_mib_arrives_whole_through_its_window_on_each_transport() {
     let router = Router::new().stream("/flood", CONTENT_BYTES, move |_, writer| {
         let told = told.lock().unwrap().clone();
         thread::spawn(move || {
-            let piece = Bytes::from(vec![7u8; PIECE_LEN]);
+            let piece = Bytes::from(vec![7u8; PIECE_BYTES]);
             let mut pushed = 0;
             let mut has_told = false;
-            while pushed < FLOOD_LEN {
+            while pushed < FLOOD_BYTES {
                 match writer.try_send_chunk(piece.clone()) {
-                    Ok(()) => pushed += PIECE_LEN,
+                    Ok(()) => pushed += PIECE_BYTES,
                     Err(SendError::Full(_)) if !has_told => {
                         has_told = true;
                         let _ = told.send(true);
@@ -140,7 +140,7 @@ fn a_stream_of_4_mib_arrives_whole_through_its_window_on_each_transport() {
                 net.read_stream(1, 64 * 1024);
             }
         }
-        assert_eq!(read, FLOOD_LEN);
+        assert_eq!(read, FLOOD_BYTES);
     }
 }
 

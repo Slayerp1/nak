@@ -24,7 +24,7 @@ use crate::layout::tests::{
 };
 use crate::layout::{
     ClipRect, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver, NodeRect, OVERLAY,
-    PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF,
+    PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF, takes_pointer,
 };
 use crate::link::{ResolvedTarget, resolve_target};
 use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_result};
@@ -100,7 +100,7 @@ const E_SHNUM: usize = 48;
 const E_SHSTRNDX: usize = 50;
 const SECTION_HEADER_BYTES: usize = 40;
 const SH_OFFSET: usize = 16;
-const SH_SIZE: usize = 20;
+const SH_BYTES: usize = 20;
 const GREETING_ORIGIN_PX: i32 = 16;
 const GREETING_FONT_PX: u16 = 20;
 const OFFSCREEN_EXTENT: vk::Extent2D = vk::Extent2D {
@@ -277,7 +277,7 @@ const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
 const OFF_CURVE_PUBKEY: [u8; 32] = [0x02; 32];
 const UNKNOWN_CRITICAL_TAG: u16 = 0x8001;
 const UNKNOWN_INFORMATIONAL_TAG: u16 = 0x007F;
-const PASS0_FRAME_ARENA_SIZE: u32 = 256 * 1024;
+const PASS0_FRAME_ARENA_BYTES: u32 = 256 * 1024;
 const PASS0_DATA_BYTES: usize = 64;
 const SCREENSHOT_SIZE: PageSize = PageSize {
     width: 640,
@@ -518,13 +518,13 @@ fn find_section_header(elf: &[u8], name: &str) -> usize {
 }
 
 fn read_section_size(elf: &[u8], name: &str) -> u32 {
-    read_u32(elf, find_section_header(elf, name) + SH_SIZE)
+    read_u32(elf, find_section_header(elf, name) + SH_BYTES)
 }
 
 fn read_section_bytes<'a>(elf: &'a [u8], name: &str) -> &'a [u8] {
     let at = find_section_header(elf, name);
     let offset = read_u32(elf, at + SH_OFFSET) as usize;
-    &elf[offset..offset + read_u32(elf, at + SH_SIZE) as usize]
+    &elf[offset..offset + read_u32(elf, at + SH_BYTES) as usize]
 }
 
 fn read_u32(elf: &[u8], at: usize) -> u32 {
@@ -958,11 +958,11 @@ fn build_execution_rows() -> Vec<HostileImage> {
 }
 
 fn build_pass0_rows() -> Vec<HostileImage> {
-    let mut header = test_header(0, PASS0_FRAME_ARENA_SIZE, PASS0_DATA_BYTES as u32);
-    header.frame_arena_size = PASS0_FRAME_ARENA_SIZE;
+    let mut header = test_header(0, PASS0_FRAME_ARENA_BYTES, PASS0_DATA_BYTES as u32);
+    header.frame_arena_size = PASS0_FRAME_ARENA_BYTES;
     let assemble = |rodata_offset: u32| {
         let [rodata_upper, rodata_lower] = li(T0, rodata_offset);
-        let [words_upper, words_lower] = li(T1, PASS0_FRAME_ARENA_SIZE / 4);
+        let [words_upper, words_lower] = li(T1, PASS0_FRAME_ARENA_BYTES / 4);
         [
             rodata_upper,
             rodata_lower,
@@ -1842,7 +1842,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
 }
 
 fn build_frame(context: FrameContext, elements: &[UiElement]) -> Vec<u8> {
-    let mut frame = vec![0; PASS0_FRAME_ARENA_SIZE as usize];
+    let mut frame = vec![0; PASS0_FRAME_ARENA_BYTES as usize];
     let elements: &[u8] = bytemuck::cast_slice(elements);
     frame[..FRAME_ELEMENTS_OFFSET as usize].copy_from_slice(bytemuck::bytes_of(&context));
     frame[FRAME_ELEMENTS_OFFSET as usize..][..elements.len()].copy_from_slice(elements);
@@ -2367,19 +2367,19 @@ fn measure_hidden_views_with_a_stream() {
         view.set_hidden(true);
     }
     let started = Instant::now();
-    let end_us = u64::from(HIDDEN_STREAM_SECONDS) * 1_000_000;
+    let end_at_us = u64::from(HIDDEN_STREAM_SECONDS) * 1_000_000;
     let mut budget = HiddenBudget::new(0);
     let mut renders: Vec<Vec<HiddenRender>> = (0..views.len()).map(|_| Vec::new()).collect();
     loop {
         let now_us = started.elapsed().as_micros() as u64;
-        if now_us >= end_us {
+        if now_us >= end_at_us {
             break;
         }
-        let refilled_us = budget.calculate_refilled_us();
+        let refilled_at_us = budget.calculate_refilled_at_us();
         for (view, renders) in views.iter_mut().zip(&mut renders) {
             if view
-                .calculate_hidden_due_us(refilled_us)
-                .is_none_or(|due_us| due_us > now_us)
+                .calculate_hidden_due_at_us(refilled_at_us)
+                .is_none_or(|due_at_us| due_at_us > now_us)
             {
                 continue;
             }
@@ -2395,13 +2395,13 @@ fn measure_hidden_views_with_a_stream() {
             });
             view.adopt_hidden_render(job, now_us);
         }
-        let refilled_us = budget.calculate_refilled_us();
-        let due_us = (views.iter())
-            .filter_map(|view| view.calculate_hidden_due_us(refilled_us))
+        let refilled_at_us = budget.calculate_refilled_at_us();
+        let due_at_us = (views.iter())
+            .filter_map(|view| view.calculate_hidden_due_at_us(refilled_at_us))
             .min();
-        let wait_us = due_us
-            .unwrap_or(end_us)
-            .min(end_us)
+        let wait_us = due_at_us
+            .unwrap_or(end_at_us)
+            .min(end_at_us)
             .saturating_sub(started.elapsed().as_micros() as u64);
         let Ok(first) = loads.recv_timeout(Duration::from_micros(wait_us)) else {
             continue;
@@ -3153,7 +3153,7 @@ fn showcase_bar_takes_the_pointer_from_a_control_that_scrolled_under_it() {
     let bar = find_sticky_bar(solver.elements());
     let bar_rect = solver.node_rect(bar);
     let controls: Vec<(usize, i32)> = (0..solver.elements().len())
-        .filter(|&index| solver.is_pointer_target(index) && solver.elements()[index].id != 0)
+        .filter(|&index| takes_pointer(&solver.elements()[index]) && solver.elements()[index].id != 0)
         .map(|index| (index, solver.node_rect(index).y))
         .filter(|&(_, y)| y >= bar_rect.y + bar_rect.h)
         .collect();

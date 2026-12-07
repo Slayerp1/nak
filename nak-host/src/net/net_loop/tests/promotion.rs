@@ -24,7 +24,7 @@ const QUIC_SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST),
 const QUIC_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 const OTHER_PUBLISHER_KEY: [u8; 32] = [0x2a; 32];
 const DEADLINE_TURNS: usize = 100;
-const SMALL_PICTURE_LEN: usize = 4;
+const SMALL_PICTURE_BYTES: usize = 4;
 
 #[test]
 fn a_tcp_win_keeps_an_unanswered_quic_attempt_until_its_handshake_timeout_and_loads_on_tcp() {
@@ -719,8 +719,8 @@ fn a_tcp_side_past_its_delegation_ends_its_streams_and_the_expiry_wakes_the_loop
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer_calls(build_head(0), b"", false);
     rig.run_until(|rig| rig.calls.len() == 1);
-    let now_secs = SystemClock.unix_secs().unwrap();
-    let not_after = rig.find_live_conn(Transport::Tcp).not_after.replace(now_secs);
+    let unix_secs = SystemClock.unix_secs().unwrap();
+    let not_after = rig.find_live_conn(Transport::Tcp).not_after.replace(unix_secs);
     assert_eq!(rig.find_next_deadline(), Some(rig.now));
     rig.find_live_conn(Transport::Tcp).not_after = not_after;
     rig.take_over_on_quic(2);
@@ -888,7 +888,7 @@ fn a_held_picture_on_the_tcp_side_is_admitted_in_the_turn_the_admitted_picture_o
         rig.turn();
         assert_eq!(rig.find_sent_transport(2), Some(Transport::Quic));
         rig.exchange_quic();
-        let head = build_picture_head(SMALL_PICTURE_LEN as u32);
+        let head = build_picture_head(SMALL_PICTURE_BYTES as u32);
         rig.quic.write_streams(&head.to_le_bytes());
         rig.exchange_quic();
         rig.turn();
@@ -900,7 +900,7 @@ fn a_held_picture_on_the_tcp_side_is_admitted_in_the_turn_the_admitted_picture_o
             let now = rig.now;
             rig.quic.close_all(now);
         } else {
-            rig.quic.write_streams(&[7; SMALL_PICTURE_LEN]);
+            rig.quic.write_streams(&[7; SMALL_PICTURE_BYTES]);
         }
         rig.exchange_quic();
         rig.turn();
@@ -1004,8 +1004,8 @@ impl Rig {
     }
 
     fn find_cached_quic_config(&mut self) -> ClientConfig {
-        let now_secs = SystemClock.unix_secs().unwrap();
-        let configs = self.client.net_loop.configs.find_or_build(&self.key, now_secs);
+        let unix_secs = SystemClock.unix_secs().unwrap();
+        let configs = self.client.net_loop.configs.find_or_build(&self.key, unix_secs);
         configs.unwrap().quic
     }
 
@@ -1090,7 +1090,7 @@ impl Rig {
 
     /// Reads the flight outside a turn, so the next turn takes `Connected` and `Failed` from one `take_signals`.
     fn fail_tcp_after_its_handshake(&mut self) {
-        let mut buffer = vec![0; TCP_READ_BUFFER_SIZE];
+        let mut buffer = vec![0; TCP_READ_BUFFER_BYTES];
         let mut events = Events::with_capacity(EVENT_CAPACITY);
         let now = self.now;
         for _ in 0..WAIT_TURNS {

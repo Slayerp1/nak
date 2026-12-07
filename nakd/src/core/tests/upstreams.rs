@@ -49,8 +49,8 @@ fn a_prefix_sends_its_requests_upstream_and_the_rest_of_its_app_reads_files_or_a
             let forwarded = harness.write_upstream(id);
             let header = read_forwarded_header(&forwarded);
             assert_eq!((header.wire_op, header.slug_len), (op, 0), "{row}");
-            let path_end = REQUEST_SIZE + usize::from(header.path_len);
-            assert_eq!(&forwarded[REQUEST_SIZE..path_end], path, "{row}");
+            let path_end = REQUEST_BYTES + usize::from(header.path_len);
+            assert_eq!(&forwarded[REQUEST_BYTES..path_end], path, "{row}");
             assert_eq!(
                 client.relay(&mut harness, key, id, &up),
                 Seen::Done(up.clone()),
@@ -184,14 +184,14 @@ fn the_forwarded_request_carries_the_path_verbatim_the_client_ip_and_the_early_m
         let forwarded = harness.write_upstream(id);
         let header = read_forwarded_header(&forwarded);
         assert_eq!(validate_upstream_request_header(&header), Ok(()));
-        let client_header = RequestHeader::from_le_bytes(head[..REQUEST_SIZE].try_into().unwrap());
-        let path_end = REQUEST_SIZE + usize::from(header.path_len);
+        let client_header = RequestHeader::from_le_bytes(head[..REQUEST_BYTES].try_into().unwrap());
+        let path_end = REQUEST_BYTES + usize::from(header.path_len);
         let meta_end = path_end + usize::from(header.meta_len);
         assert_eq!(
-            &forwarded[REQUEST_SIZE..path_end],
-            &head[REQUEST_SIZE..REQUEST_SIZE + usize::from(client_header.path_len)]
+            &forwarded[REQUEST_BYTES..path_end],
+            &head[REQUEST_BYTES..REQUEST_BYTES + usize::from(client_header.path_len)]
         );
-        let client_meta = &head[REQUEST_SIZE + usize::from(client_header.path_len)..];
+        let client_meta = &head[REQUEST_BYTES + usize::from(client_header.path_len)..];
         let gateway = [
             &13u16.to_le_bytes()[..],
             &9u16.to_le_bytes(),
@@ -424,16 +424,16 @@ fn a_response_that_completes_while_the_body_still_writes_stops_the_write_and_an_
         assert_eq!(state, UpstreamState::Blocked);
         let unwritten = request.len() - taken.len();
         let head = build_reply(OUTCOME_OK, 0, 0, b"done");
-        assert_eq!(harness.feed_upstream(id, &head[..RESPONSE_SIZE]), RESPONSE_SIZE);
+        assert_eq!(harness.feed_upstream(id, &head[..RESPONSE_BYTES]), RESPONSE_BYTES);
         assert!(
             harness.core.shared().memory_used() >= unwritten,
             "{transport:?} the unwritten part of the body stays counted"
         );
         assert!(matches!(
             client.read(&mut harness, key),
-            Seen::Open(bytes) if bytes == head[..RESPONSE_SIZE]
+            Seen::Open(bytes) if bytes == head[..RESPONSE_BYTES]
         ));
-        let rest = &head[RESPONSE_SIZE..];
+        let rest = &head[RESPONSE_BYTES..];
         assert_eq!(harness.feed_upstream(id, rest), rest.len());
         assert!(
             !harness.core.jobs.upstreams.conns.contains_key(&id),
@@ -495,7 +495,7 @@ fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_a
         let key = client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_SIZE]), RESPONSE_SIZE);
+        assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_BYTES]), RESPONSE_BYTES);
 
         let mut filler = harness
             .core
@@ -523,7 +523,7 @@ fn a_parked_upstream_read_counts_as_a_reply_read_and_resumes_on_its_client_and_a
         assert_eq!(harness.next_ready_upstream(), id, "{transport:?} the gate");
         drop(filler);
 
-        let mut fed = RESPONSE_SIZE;
+        let mut fed = RESPONSE_BYTES;
         fed += harness.feed_upstream(id, &reply[fed..]);
         let parked = fed;
         if transport == Transport::Tcp {
@@ -555,7 +555,7 @@ fn a_chunk_counts_before_the_next_socket_of_the_turn_reads_so_the_second_socket_
         let reply = build_reply(OUTCOME_OK, 0, 0, &vec![1u8; 4 * 64 * 1024]);
         for id in [first_id, second_id] {
             harness.write_upstream(id);
-            assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_SIZE]), RESPONSE_SIZE);
+            assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_BYTES]), RESPONSE_BYTES);
         }
         first.read(&mut harness, first_key);
         second.read(&mut harness, second_key);
@@ -568,7 +568,7 @@ fn a_chunk_counts_before_the_next_socket_of_the_turn_reads_so_the_second_socket_
         let chunk = harness.core.poll_upstream_read(first_id, harness.now);
         harness
             .core
-            .handle_upstream_bytes(first_id, &reply[RESPONSE_SIZE..RESPONSE_SIZE + chunk], harness.now);
+            .handle_upstream_bytes(first_id, &reply[RESPONSE_BYTES..RESPONSE_BYTES + chunk], harness.now);
         assert_eq!(
             harness.core.poll_upstream_read(second_id, harness.now),
             0,
@@ -590,7 +590,7 @@ fn an_upstream_socket_that_passed_read_reads_its_chunk_beside_an_ask_of_another_
         let key = client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_SIZE]), RESPONSE_SIZE);
+        assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_BYTES]), RESPONSE_BYTES);
         client.read(&mut harness, key);
         let mut filler = fill_memory_of_another_ip(&harness, 0);
         assert_eq!(harness.core.poll_upstream_read(id, harness.now), 0, "{transport:?}");
@@ -608,7 +608,7 @@ fn an_upstream_socket_that_passed_read_reads_its_chunk_beside_an_ask_of_another_
         assert!(chunk > 0, "{transport:?} the pass covers one chunk");
         harness
             .core
-            .handle_upstream_bytes(id, &reply[RESPONSE_SIZE..RESPONSE_SIZE + chunk], harness.now);
+            .handle_upstream_bytes(id, &reply[RESPONSE_BYTES..RESPONSE_BYTES + chunk], harness.now);
         client.read(&mut harness, key);
         assert_eq!(
             harness.core.poll_upstream_read(id, harness.now),
@@ -685,7 +685,7 @@ fn an_upstream_of_single_bytes_to_a_tcp_stream_without_credit_leaves_the_mux_que
         }
         events.extend(harness.pump_tcp(&mut client));
         let queued = harness.core.mux_peer(client.id).link.mux().queued_send_len(stream);
-        assert!(queued <= RESPONSE_SIZE + 1, "{queued}");
+        assert!(queued <= RESPONSE_BYTES + 1, "{queued}");
     }
     assert!(
         fed < reply.len(),
@@ -960,10 +960,10 @@ fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_request_too_lar
         let router = Router::new().action("/r", |request| Ok(RouteReply::text(request.body().len().to_string())));
         let mut harness = Harness::with_backends(limits, router, &[PREFIXED]);
         let cap = harness.core.shared().rules().cap;
-        assert!(cap < MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE);
+        assert!(cap < MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_BYTES);
         let mut client = Client::connect(&mut harness, transport);
 
-        let router_charged = build_request(WIRE_OP_ACTION, b"", b"/r", b"", 0).len() - REQUEST_SIZE;
+        let router_charged = build_request(WIRE_OP_ACTION, b"", b"/r", b"", 0).len() - REQUEST_BYTES;
         let past = build_request(WIRE_OP_ACTION, b"", b"/r", b"", (cap - router_charged + 1) as u32);
         let key = client.send_open(&mut harness, &past);
         assert_eq!(client.read(&mut harness, key), too_large, "{transport:?} router");
@@ -1105,8 +1105,8 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
     while let Some(id) = dialed.pop() {
         harness.write_upstream(id);
         assert_eq!(
-            harness.feed_upstream(id, &reply[..RESPONSE_SIZE]),
-            RESPONSE_SIZE,
+            harness.feed_upstream(id, &reply[..RESPONSE_BYTES]),
+            RESPONSE_BYTES,
             "the head reads past the closed gate"
         );
         answered.push(id);
@@ -1131,7 +1131,7 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
             unreachable!("a TCP client");
         };
         assert_eq!(
-            client.relay(&mut harness, Key::Tcp(stream_id), id, &reply[RESPONSE_SIZE..]),
+            client.relay(&mut harness, Key::Tcp(stream_id), id, &reply[RESPONSE_BYTES..]),
             Seen::Done(reply.clone())
         );
     }
@@ -1169,7 +1169,7 @@ fn a_stop_frees_an_unsent_or_answered_socket_at_once_and_a_sent_one_at_the_head_
             1,
             "{transport:?} the sent phase holds its slot"
         );
-        assert_eq!(harness.feed_upstream(id, &head), RESPONSE_SIZE);
+        assert_eq!(harness.feed_upstream(id, &head), RESPONSE_BYTES);
         assert_eq!(
             client.read(&mut harness, key),
             Seen::Reset(Vec::new(), ERR_VIEW_CLOSED),
@@ -1181,7 +1181,7 @@ fn a_stop_frees_an_unsent_or_answered_socket_at_once_and_a_sent_one_at_the_head_
         let key = client.send(&mut harness, &query);
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        assert_eq!(harness.feed_upstream(id, &head[..RESPONSE_SIZE]), RESPONSE_SIZE);
+        assert_eq!(harness.feed_upstream(id, &head[..RESPONSE_BYTES]), RESPONSE_BYTES);
         client.read(&mut harness, key);
         client.stop(&mut harness, key, ERR_VIEW_CLOSED);
         assert!(matches!(
@@ -1239,7 +1239,7 @@ fn a_client_that_leaves_in_the_sent_phase_keeps_its_socket_slot_until_the_head_o
             let row = format!("{transport:?} a head {has_head}");
             assert_eq!(shared.upstream_sockets(), 1, "{row} the slot stays without its client");
             if has_head {
-                assert_eq!(harness.feed_upstream(id, &head), RESPONSE_SIZE, "{row}");
+                assert_eq!(harness.feed_upstream(id, &head), RESPONSE_BYTES, "{row}");
                 assert!(harness.take_summary().is_empty(), "{row}");
             } else {
                 assert_eq!(
@@ -1549,7 +1549,7 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
         let key = client.send(&mut harness, &query);
         let id = harness.dial_upstream();
         harness.write_upstream(id);
-        client.relay(&mut harness, key, id, &[9; RESPONSE_SIZE]);
+        client.relay(&mut harness, key, id, &[9; RESPONSE_BYTES]);
         assert_eq!(
             harness.find_end(id),
             UpstreamReady::Close(id),
@@ -1584,7 +1584,7 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
         let mut forwarded = Vec::new();
         let mut writer = CappedWriter::new(&mut forwarded, 1024);
         harness.core.poll_upstream_bytes(id, &mut writer, harness.now);
-        assert_eq!(harness.feed_upstream(id, &finite[..RESPONSE_SIZE]), RESPONSE_SIZE);
+        assert_eq!(harness.feed_upstream(id, &finite[..RESPONSE_BYTES]), RESPONSE_BYTES);
         let mut rest = Vec::new();
         assert_eq!(
             harness.core.poll_upstream_bytes(id, &mut rest, harness.now),
@@ -1594,7 +1594,7 @@ fn a_socket_out_of_step_closes_at_the_end_of_its_exchange() {
             harness.core.jobs.upstreams.conns[&id].request.is_none(),
             "{transport:?} the rest of the request is written"
         );
-        client.relay(&mut harness, key, id, &finite[RESPONSE_SIZE..]);
+        client.relay(&mut harness, key, id, &finite[RESPONSE_BYTES..]);
         assert_eq!(
             harness.find_end(id),
             UpstreamReady::Close(id),
@@ -1638,13 +1638,13 @@ fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_fai
         let id = harness.reuse_upstream();
         let mut broken = FailingWriter(Some(ErrorKind::BrokenPipe));
         harness.core.poll_upstream_bytes(id, &mut broken, harness.now);
-        assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_SIZE]), RESPONSE_SIZE);
+        assert_eq!(harness.feed_upstream(id, &reply[..RESPONSE_BYTES]), RESPONSE_BYTES);
         assert!(
             harness.core.jobs.upstreams.conns[&id].request.is_none(),
             "{transport:?} a response after a failed write frees the request"
         );
         assert_eq!(
-            client.relay(&mut harness, key, id, &reply[RESPONSE_SIZE..]),
+            client.relay(&mut harness, key, id, &reply[RESPONSE_BYTES..]),
             Seen::Done(reply.clone())
         );
         harness.collect_ready();
@@ -2139,7 +2139,7 @@ fn a_static_read_a_file_open_a_router_job_and_an_upstream_socket_that_wait_count
         router,
         &["hello=127.0.0.1:9001"],
     );
-    harness.dir.write("big.bin", &vec![0x5Au8; 4 * STATIC_CHUNK_SIZE]);
+    harness.dir.write("big.bin", &vec![0x5Au8; 4 * STATIC_CHUNK_BYTES]);
     harness.dir.write("small.txt", b"small");
     let shared = harness.core.shared().clone();
     let mut client = harness.connect_tcp();
@@ -2465,8 +2465,8 @@ impl Client {
 }
 
 pub(super) fn find_head_len(request: &[u8]) -> usize {
-    let header = RequestHeader::from_le_bytes(request[..REQUEST_SIZE].try_into().unwrap());
-    REQUEST_SIZE + usize::from(header.slug_len) + usize::from(header.path_len) + usize::from(header.meta_len)
+    let header = RequestHeader::from_le_bytes(request[..REQUEST_BYTES].try_into().unwrap());
+    REQUEST_BYTES + usize::from(header.slug_len) + usize::from(header.path_len) + usize::from(header.meta_len)
 }
 
 impl Harness {
@@ -2694,7 +2694,7 @@ fn hold_ip_sockets(
 }
 
 pub(super) fn read_forwarded_header(forwarded: &[u8]) -> RequestHeader {
-    RequestHeader::from_le_bytes(forwarded[..REQUEST_SIZE].try_into().unwrap())
+    RequestHeader::from_le_bytes(forwarded[..REQUEST_BYTES].try_into().unwrap())
 }
 
 fn build_quic_config() -> ClientConfig {

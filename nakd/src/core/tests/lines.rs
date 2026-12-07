@@ -130,7 +130,7 @@ fn the_wake_values_of_a_head_equal_its_test_on_random_states_of_the_cap_the_need
         };
         let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
         let cap = limits.max_memory_bytes;
-        let need = draw(MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_SIZE);
+        let need = draw(MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_BYTES);
         let kind = state % WAKE_KINDS;
         let test = match kind {
             0 => AskTest::Read,
@@ -414,7 +414,7 @@ fn with_12_mib_free_a_head_of_16_mib_whose_peer_leaves_hands_the_line_to_an_ask_
     let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
     let filler = fill_memory_of_another_ip(&harness, 12 << 20);
     let large = build_request(WIRE_OP_ACTION, b"", b"/up", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
-    let small = build_upload(WIRE_OP_ACTION, b"/up", &vec![2u8; STATIC_CHUNK_SIZE]);
+    let small = build_upload(WIRE_OP_ACTION, b"/up", &vec![2u8; STATIC_CHUNK_BYTES]);
 
     mem::swap(&mut harness.core, &mut other);
     let mut leaving = Client::connect_at(&mut harness, Transport::Tcp, ipv4_client(50, 55_000));
@@ -894,15 +894,15 @@ fn a_job_that_raises_the_bound_of_a_route_past_half_the_cap_and_drops_its_slot_b
         ..ServerLimits::default()
     });
     let cap = shared.rules().cap;
-    let jobs: Vec<_> = std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok()).collect();
+    let jobs: Vec<_> = std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_BYTES).ok()).collect();
     let mut holder = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     holder.sync_memory(cap - (32 << 10), 0);
-    let bound = RouteBound::new(STATIC_CHUNK_SIZE);
+    let bound = RouteBound::new(STATIC_CHUNK_BYTES);
     let key = IpKey::V4(9);
     let ask = build_ask(0, key, AskTest::Start(bound.clone()), None);
     let (seq, passing) = {
         let mut line = shared.lock_line(Gate::Start);
-        let seq = line.enter(key, STATIC_CHUNK_SIZE, |_| false, ask);
+        let seq = line.enter(key, STATIC_CHUNK_BYTES, |_| false, ask);
         let passing = shared.install_head_around(Gate::Start, &line, || {
             bound.raise(16 << 20);
             drop(jobs);
@@ -964,7 +964,7 @@ fn the_map_of_a_line_holds_its_bound_of_addresses_ahead_of_vtime_and_an_empty_li
     let held = 1 << 40;
     line.enter(IpKey::V4(0), held, |_| false, ask(held));
     for host in 1..=u32::try_from(3 * bound).unwrap() {
-        line.enter(IpKey::V4(host), STATIC_CHUNK_SIZE, |_| false, ask(STATIC_CHUNK_SIZE));
+        line.enter(IpKey::V4(host), STATIC_CHUNK_BYTES, |_| false, ask(STATIC_CHUNK_BYTES));
         assert!(line.pass_head(|_| false).is_some());
         assert!(line.entry_count() <= bound);
     }
@@ -1190,12 +1190,12 @@ fn a_front_flagged_by_the_last_job_of_its_address_orders_as_idle_once_that_job_e
     let (busy, idle, late) = (IpKey::V4(1), IpKey::V4(2), IpKey::V4(3));
     let guard = shared.admit_tcp(busy, Instant::now()).unwrap();
     let ip = guard.ip_counters().unwrap();
-    let job = shared.try_acquire_router_job(Some(ip), STATIC_CHUNK_SIZE).unwrap();
+    let job = shared.try_acquire_router_job(Some(ip), STATIC_CHUNK_BYTES).unwrap();
     let enter = |worker: usize, key: IpKey, ip: Option<&Arc<IpCounters>>| {
         shared.enter_line(build_ask(
             worker,
             key,
-            AskTest::Start(RouteBound::new(STATIC_CHUNK_SIZE)),
+            AskTest::Start(RouteBound::new(STATIC_CHUNK_BYTES)),
             ip,
         ));
     };
@@ -1310,7 +1310,7 @@ fn a_small_ask_that_the_walk_holds_ahead_of_a_large_ask_of_its_address_lets_the_
     let mut running = Client::connect_at(&mut harness, Transport::Quic, ipv4_client(41, 50_000));
     running.send(&mut harness, &small_query);
     assert_eq!(harness.core.jobs.pending.len(), 1);
-    let fillers: Vec<_> = std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok()).collect();
+    let fillers: Vec<_> = std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_BYTES).ok()).collect();
     let mut small = Client::connect_at(&mut harness, Transport::Quic, ipv4_client(41, 50_001));
     small.send(&mut harness, &small_query);
     assert_eq!(shared.line_count(Gate::Start), 1, "the small ask waits for a slot");
@@ -1353,7 +1353,7 @@ fn a_walk_that_refuses_a_large_head_of_its_thread_at_its_address_leaves_a_small_
     let mut other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
     harness.hold_jobs = true;
     let mut fillers: Vec<_> =
-        std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok()).collect();
+        std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_BYTES).ok()).collect();
     let mut large = Client::connect_at(&mut harness, Transport::Quic, ipv4_client(41, 50_000));
     large.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/large", b"", 0));
     mem::swap(&mut harness.core, &mut other);
@@ -1365,7 +1365,7 @@ fn a_walk_that_refuses_a_large_head_of_its_thread_at_its_address_leaves_a_small_
     let address = shared
         .admit_tcp(IpKey::from_ip(ipv4_client(41, 0).ip()), harness.now)
         .unwrap();
-    let running = shared.try_acquire_router_job(address.ip_counters(), STATIC_CHUNK_SIZE);
+    let running = shared.try_acquire_router_job(address.ip_counters(), STATIC_CHUNK_BYTES);
     assert!(running.is_ok(), "a job of the address takes the freed slot");
     fillers.pop();
 

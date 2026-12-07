@@ -10,12 +10,12 @@ use nak_abi::wire::ALPN_NAK_1;
 
 use crate::{IDLE_TIMEOUT, MIN_WRITE_ROOM, MuxError, MuxEvent, MuxRole, TcpMux};
 
-pub const TLS_MUX_SCRATCH_SIZE: usize = 64 * 1024;
-const TLS_RECORD_HEADER_SIZE: usize = 5;
+pub const TLS_MUX_SCRATCH_BYTES: usize = 64 * 1024;
+const TLS_RECORD_HEADER_BYTES: usize = 5;
 
 const _: () = assert!(
-    TLS_MUX_SCRATCH_SIZE >= MIN_WRITE_ROOM,
-    "TLS_MUX_SCRATCH_SIZE must be at least MIN_WRITE_ROOM"
+    TLS_MUX_SCRATCH_BYTES >= MIN_WRITE_ROOM,
+    "TLS_MUX_SCRATCH_BYTES must be at least MIN_WRITE_ROOM"
 );
 
 #[derive(Debug)]
@@ -230,7 +230,7 @@ impl TlsMux {
 
 #[derive(Default)]
 struct RecordFramer {
-    header: [u8; TLS_RECORD_HEADER_SIZE],
+    header: [u8; TLS_RECORD_HEADER_BYTES],
     header_len: u8,
     body_len: usize,
     body_read: usize,
@@ -244,12 +244,12 @@ impl RecordFramer {
     fn advance(&mut self, mut bytes: &[u8]) -> bool {
         let mut completed_record = false;
         while !bytes.is_empty() {
-            if (self.header_len as usize) < TLS_RECORD_HEADER_SIZE {
+            if (self.header_len as usize) < TLS_RECORD_HEADER_BYTES {
                 let index = self.header_len as usize;
                 self.header[index] = bytes[0];
                 self.header_len += 1;
                 bytes = &bytes[1..];
-                if (self.header_len as usize) == TLS_RECORD_HEADER_SIZE {
+                if (self.header_len as usize) == TLS_RECORD_HEADER_BYTES {
                     self.body_len = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
                     self.body_read = 0;
                     if self.body_len == 0 {

@@ -12,10 +12,10 @@ use nak_abi::wire::{
 use nak_transport::Transport;
 
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
-const PHOTO_LEN: usize = 2 << 20;
-const OPEN_BODY_LEN: usize = 1024;
-const PAST_BUDGET_LEN: usize = PICTURE_BYTES_BUDGET as usize + (64 << 10);
-const PAST_WINDOW_LEN: usize = 2 * HELD_WINDOW;
+const PHOTO_BYTES: usize = 2 << 20;
+const OPEN_BODY_BYTES: usize = 1024;
+const PAST_BUDGET_BYTES: usize = PICTURE_BYTES_BUDGET as usize + (64 << 10);
+const PAST_WINDOW_BYTES: usize = 2 * HELD_WINDOW;
 /// A held picture reads its head and at most the credit of a load, the most a TCP stream opens with.
 const HELD_WINDOW: usize = size_of::<ResponseHeader>() + MUX_FILE_INITIAL_CREDIT as usize;
 const PICTURES_OF_A_GALLERY: u64 = 120;
@@ -23,7 +23,7 @@ const PICTURES_ON_A_CONNECTION: usize = 112;
 const LOAD_TICKET: u64 = 500;
 const CALL_TICKET: u64 = 501;
 const LONG_CALL: Duration = Duration::from_secs(300);
-const BUDGET_PHOTO_LEN: usize = 10 << 20;
+const BUDGET_PHOTO_BYTES: usize = 10 << 20;
 
 // Catches a picture that the budget of its instance does not fit and that reads its whole body anyway, a held picture
 // that does not take its body once the admitted one ends, and the body of a picture that passes the UTF-8 check of an
@@ -32,10 +32,10 @@ const BUDGET_PHOTO_LEN: usize = 10 << 20;
 fn a_picture_past_the_budget_of_its_instance_holds_one_window_until_the_admitted_one_ends() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut sim = SimNet::new(11, transport);
-        let photo = vec![b'7'; PHOTO_LEN];
+        let photo = vec![b'7'; PHOTO_BYTES];
         let open = Answer::Open {
-            body: vec![1; OPEN_BODY_LEN],
-            split: OPEN_BODY_LEN,
+            body: vec![1; OPEN_BODY_BYTES],
+            split: OPEN_BODY_BYTES,
         };
         sim.server().script("/open.jpg", [open]);
         sim.server().script("/photo.jpg", [Answer::ok(&photo)]);
@@ -73,10 +73,10 @@ fn a_picture_past_the_budget_of_its_instance_holds_one_window_until_the_admitted
 fn a_held_picture_goes_back_unsent_after_30_s_and_opens_again_once_the_admitted_one_timed_out() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut sim = SimNet::new(12, transport);
-        let photo = vec![b'7'; PHOTO_LEN];
+        let photo = vec![b'7'; PHOTO_BYTES];
         let open = Answer::Open {
-            body: vec![1; OPEN_BODY_LEN],
-            split: OPEN_BODY_LEN,
+            body: vec![1; OPEN_BODY_BYTES],
+            split: OPEN_BODY_BYTES,
         };
         sim.server().script("/open.jpg", [open]);
         sim.server()
@@ -162,11 +162,11 @@ fn pictures_leave_sixteen_streams_of_a_connection_to_the_calls_and_loads_that_co
 fn a_picture_past_the_budget_reads_its_whole_body_before_the_next_held_one_opens() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut sim = SimNet::new(14, transport);
-        let large = vec![b'7'; PAST_BUDGET_LEN];
-        let small = vec![b'2'; PAST_WINDOW_LEN];
+        let large = vec![b'7'; PAST_BUDGET_BYTES];
+        let small = vec![b'2'; PAST_WINDOW_BYTES];
         let open = Answer::Open {
-            body: vec![1; OPEN_BODY_LEN],
-            split: OPEN_BODY_LEN,
+            body: vec![1; OPEN_BODY_BYTES],
+            split: OPEN_BODY_BYTES,
         };
         sim.server().script("/open.jpg", [open]);
         sim.server().script("/large.jpg", [Answer::ok(&large)]);
@@ -214,11 +214,12 @@ fn a_picture_sent_back_after_its_hold_times_out_when_it_cannot_open_again() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut sim = SimNet::new(15, transport);
         let open = Answer::Open {
-            body: vec![1; OPEN_BODY_LEN],
-            split: OPEN_BODY_LEN,
+            body: vec![1; OPEN_BODY_BYTES],
+            split: OPEN_BODY_BYTES,
         };
         sim.server().script("/open.jpg", [open]);
-        sim.server().script("/photo.jpg", [Answer::ok(&vec![b'7'; PHOTO_LEN])]);
+        sim.server()
+            .script("/photo.jpg", [Answer::ok(&vec![b'7'; PHOTO_BYTES])]);
         sim.server().answer_unscripted(Answer::Hold);
         fetch_picture(&sim, "/open.jpg", 1);
         sim.settle();
@@ -256,10 +257,10 @@ fn a_picture_sent_back_after_its_hold_times_out_when_it_cannot_open_again() {
 fn pictures_of_a_known_length_open_one_alone_and_the_rest_within_the_budget() {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut sim = SimNet::new(16, transport);
-        let photo = vec![b'7'; BUDGET_PHOTO_LEN];
+        let photo = vec![b'7'; BUDGET_PHOTO_BYTES];
         let open = Answer::Open {
-            body: vec![1; OPEN_BODY_LEN],
-            split: OPEN_BODY_LEN,
+            body: vec![1; OPEN_BODY_BYTES],
+            split: OPEN_BODY_BYTES,
         };
         sim.server().script("/open.jpg", [open]);
         sim.server().script("/a.jpg", [Answer::ok(&photo), Answer::Hold]);

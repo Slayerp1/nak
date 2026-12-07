@@ -96,11 +96,11 @@ fn a_queue_full_of_one_byte_chunks_or_empty_messages_holds_a_few_items_and_frees
         {
             let state = writer.0.lock();
             assert!(
-                state.chunks.len() <= MAX_QUEUE_BYTES / MAX_TAIL_LEN,
+                state.chunks.len() <= MAX_QUEUE_BYTES / MAX_TAIL_BYTES,
                 "{}",
                 state.chunks.len()
             );
-            assert!(state.tail.capacity() <= MAX_TAIL_LEN, "{}", state.tail.capacity());
+            assert!(state.tail.capacity() <= MAX_TAIL_BYTES, "{}", state.tail.capacity());
         }
         while feed.take_chunk().is_some() {}
         assert_eq!(writer.0.lock().tail.capacity(), 0);

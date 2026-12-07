@@ -32,19 +32,19 @@ use crate::limits::{
     RequestWindowSlot, SharedLimits,
 };
 use crate::router::{LeaseHandle, ReadyRouterRequest, RouteMatch};
-use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
+use crate::static_files::{DiskRequest, STATIC_CHUNK_BYTES, StaticReader};
 use crate::stream::StreamFeed;
 use crate::upstream::{ForwardedHead, encode_request, parse_gateway_pairs};
 
 use super::gates::{AskTest, PeerGates};
 use super::upstream_table::{UpstreamHandle, UpstreamTable};
 use super::{
-    Backends, BodyOutcome, CallOp, ExchangeTarget, Job, JobQueues, RESPONSE_CHUNK_SIZE, RequestHead, track_bytes,
+    Backends, BodyOutcome, CallOp, ExchangeTarget, Job, JobQueues, RESPONSE_CHUNK_BYTES, RequestHead, track_bytes,
 };
 
-pub(super) const FLIGHT1_REQUEST_SIZE: usize = size_of::<Flight1RequestHeader>();
-pub(super) const REQUEST_SIZE: usize = size_of::<RequestHeader>();
-const MAX_GATEWAY_HEAD_LEN: usize = REQUEST_SIZE + MAX_ROUTE_BYTES + MAX_UPSTREAM_META_BYTES;
+pub(super) const FLIGHT1_REQUEST_BYTES: usize = size_of::<Flight1RequestHeader>();
+pub(super) const REQUEST_BYTES: usize = size_of::<RequestHeader>();
+const MAX_GATEWAY_HEAD_BYTES: usize = REQUEST_BYTES + MAX_ROUTE_BYTES + MAX_UPSTREAM_META_BYTES;
 const PARKED_BODIES_PER_PEER: usize = 2;
 const ID_HASH_FACTOR: u64 = 0x517c_c1b7_2722_0a95;
 
@@ -91,7 +91,7 @@ pub(super) enum Origin {
 impl Origin {
     fn max_head_len(self) -> usize {
         match self {
-            Self::Gateway => MAX_GATEWAY_HEAD_LEN,
+            Self::Gateway => MAX_GATEWAY_HEAD_BYTES,
             Self::Quic(_) | Self::Tcp(_) => MAX_REQUEST_HEADERS_BYTES as usize,
         }
     }
@@ -695,7 +695,7 @@ impl Exchange {
     // it, and the slots of `RequestWindowSlot` bound the windows granted
     fn heap_bytes(&self) -> usize {
         let flow = match &self.body_flow {
-            BodyFlow::InFlight(_) => STATIC_CHUNK_SIZE,
+            BodyFlow::InFlight(_) => STATIC_CHUNK_BYTES,
             BodyFlow::PausedOpen(head, _) => head.heap_len(),
             _ => 0,
         };
@@ -897,17 +897,17 @@ impl Response {
     /// Wraps a counted body past one chunk in one owner on `tracked_send` before its first slice. Every slice shares
     /// the allocation of the whole body, so the whole length stays counted until the last slice drops.
     pub(super) fn track_whole_body(&mut self, tracked_send: &Arc<AtomicUsize>) {
-        if self.needs_count && self.body.len() > RESPONSE_CHUNK_SIZE {
+        if self.needs_count && self.body.len() > RESPONSE_CHUNK_BYTES {
             self.body = track_bytes(mem::take(&mut self.body), Some(tracked_send), None);
             self.needs_count = false;
         }
     }
 
-    /// Splits the next slice of at most `RESPONSE_CHUNK_SIZE` off the body. The slice counts on `tracked_send` while the
-    /// exchange counts the body, and on `unacked` for a transport that holds it until an acknowledgement.
+    /// Splits the next slice of at most `RESPONSE_CHUNK_BYTES` off the body. The slice counts on `tracked_send` while
+    /// the exchange counts the body, and on `unacked` for a transport that holds it until an acknowledgement.
     pub(super) fn split_chunk(&mut self, tracked_send: &Arc<AtomicUsize>, unacked: Option<&Arc<AtomicUsize>>) -> Bytes {
         self.track_whole_body(tracked_send);
-        let chunk = self.body.split_to(self.body.len().min(RESPONSE_CHUNK_SIZE));
+        let chunk = self.body.split_to(self.body.len().min(RESPONSE_CHUNK_BYTES));
         track_bytes(chunk, self.needs_count.then_some(tracked_send), unacked)
     }
 
@@ -1092,7 +1092,7 @@ impl<K: Copy + Eq + Hash> PaceJudge<K> {
         let held: usize = backlogs.iter().map(|backlog| backlog.held).sum();
         Some(Self {
             backlogs: backlogs.into_iter(),
-            is_under_floor: held < RESPONSE_CHUNK_SIZE,
+            is_under_floor: held < RESPONSE_CHUNK_BYTES,
             ip,
             now,
             is_fresh,
@@ -1219,15 +1219,15 @@ struct Call<'a> {
 fn calculate_head_len(bytes: &[u8]) -> usize {
     if bytes.get(1) == Some(&WIRE_OP_OPEN_APP) {
         return bytes
-            .first_chunk::<FLIGHT1_REQUEST_SIZE>()
-            .map_or(FLIGHT1_REQUEST_SIZE, |head| {
+            .first_chunk::<FLIGHT1_REQUEST_BYTES>()
+            .map_or(FLIGHT1_REQUEST_BYTES, |head| {
                 let header = Flight1RequestHeader::from_le_bytes(head);
-                FLIGHT1_REQUEST_SIZE + usize::from(header.path_len)
+                FLIGHT1_REQUEST_BYTES + usize::from(header.path_len)
             });
     }
-    bytes.first_chunk::<REQUEST_SIZE>().map_or(REQUEST_SIZE, |head| {
+    bytes.first_chunk::<REQUEST_BYTES>().map_or(REQUEST_BYTES, |head| {
         let header = RequestHeader::from_le_bytes(head);
-        REQUEST_SIZE + usize::from(header.slug_len) + usize::from(header.path_len) + usize::from(header.meta_len)
+        REQUEST_BYTES + usize::from(header.slug_len) + usize::from(header.path_len) + usize::from(header.meta_len)
     })
 }
 
@@ -1237,14 +1237,14 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
         return Ok(None);
     };
     if op == WIRE_OP_OPEN_APP {
-        let Some(head) = bytes.first_chunk::<FLIGHT1_REQUEST_SIZE>() else {
+        let Some(head) = bytes.first_chunk::<FLIGHT1_REQUEST_BYTES>() else {
             return Ok(None);
         };
         let header = Flight1RequestHeader::from_le_bytes(head);
         validate_early_flag(header.flags, is_early, origin)?;
         validate_flight1_request_header(&header).map_err(|_| Violation)?;
-        let head_len = FLIGHT1_REQUEST_SIZE + usize::from(header.path_len);
-        let Some(path) = bytes.get(FLIGHT1_REQUEST_SIZE..head_len) else {
+        let head_len = FLIGHT1_REQUEST_BYTES + usize::from(header.path_len);
+        let Some(path) = bytes.get(FLIGHT1_REQUEST_BYTES..head_len) else {
             return Ok(None);
         };
         return Ok(Some(Request {
@@ -1257,19 +1257,19 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
             },
         }));
     }
-    let Some(head) = bytes.first_chunk::<REQUEST_SIZE>() else {
+    let Some(head) = bytes.first_chunk::<REQUEST_BYTES>() else {
         return Ok(None);
     };
     let header = RequestHeader::from_le_bytes(head);
     validate_early_flag(header.flags, is_early, origin)?;
     validate_request_header(&header).map_err(|_| Violation)?;
-    let slug_end = REQUEST_SIZE + usize::from(header.slug_len);
+    let slug_end = REQUEST_BYTES + usize::from(header.slug_len);
     let path_end = slug_end + usize::from(header.path_len);
     let head_len = path_end + usize::from(header.meta_len);
     if bytes.len() < head_len {
         return Ok(None);
     }
-    let slug = &bytes[REQUEST_SIZE..slug_end];
+    let slug = &bytes[REQUEST_BYTES..slug_end];
     if !is_valid_slug(slug) {
         return Err(Violation);
     }
@@ -1310,17 +1310,17 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
 }
 
 fn parse_gateway_request(bytes: &[u8]) -> Result<Option<GatewayRequest<'_>>, Violation> {
-    let Some(head) = bytes.first_chunk::<REQUEST_SIZE>() else {
+    let Some(head) = bytes.first_chunk::<REQUEST_BYTES>() else {
         return Ok(None);
     };
     let header = RequestHeader::from_le_bytes(head);
     validate_upstream_request_header(&header).map_err(|_| Violation)?;
-    let path_end = REQUEST_SIZE + usize::from(header.path_len);
+    let path_end = REQUEST_BYTES + usize::from(header.path_len);
     let head_len = path_end + usize::from(header.meta_len);
     if bytes.len() < head_len {
         return Ok(None);
     }
-    let path = parse_path(&bytes[REQUEST_SIZE..path_end])?;
+    let path = parse_path(&bytes[REQUEST_BYTES..path_end])?;
     let meta = &bytes[path_end..head_len];
     validate_meta_bytes(meta, MAX_UPSTREAM_META_PAIRS, false).map_err(|_| Violation)?;
     let pairs = parse_gateway_pairs(meta).ok_or(Violation)?;

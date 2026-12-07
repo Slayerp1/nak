@@ -197,7 +197,7 @@ fn partial_bodies_at_the_global_cap_leave_an_honest_upload_able_to_finish() {
         },
         build_counted_post(&calls),
     );
-    harness.dir.write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_SIZE]);
+    harness.dir.write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_BYTES]);
     let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
     let mut partial = harness.connect_quic_at(config.clone(), ipv4_client(1, 51_100));
     let partial_head = build_request(WIRE_OP_ACTION, b"", b"/post", b"", 1 << 20);
@@ -275,7 +275,7 @@ fn a_reset_in_the_middle_of_a_body_frees_its_reservation_and_its_stream_slot_wit
     harness.pump_quic(&mut quic);
     assert!(!harness.core.quic[&quic.handle].exchanges.contains_key(&stream));
     assert_eq!(harness.core.shared().waiting_request_bytes(), 0);
-    assert!(harness.core.shared().memory_used() < STATIC_CHUNK_SIZE);
+    assert!(harness.core.shared().memory_used() < STATIC_CHUNK_BYTES);
     assert_eq!(
         harness.ask_quic(&mut quic, &build_upload(WIRE_OP_ACTION, b"/post", b"abc")),
         ok
@@ -330,7 +330,7 @@ fn a_stop_in_the_middle_of_a_body_stops_its_receive_half_and_frees_its_reservati
         Ok(Some(VarInt::from_u32(ERR_BODY_IGNORED)))
     );
     assert_eq!(harness.core.shared().waiting_request_bytes(), 0);
-    assert!(harness.core.shared().memory_used() < STATIC_CHUNK_SIZE);
+    assert!(harness.core.shared().memory_used() < STATIC_CHUNK_BYTES);
 
     let mut tcp = harness.connect_tcp();
     let stream = tcp
@@ -734,7 +734,7 @@ fn an_ip_that_does_not_read_runs_one_job_per_router_slot_and_the_next_ones_wait_
         }
         let replies = harness.read_tcp_replies(client, streams);
         for stream in streams {
-            assert_eq!(replies[stream].len(), RESPONSE_SIZE + reply_len);
+            assert_eq!(replies[stream].len(), RESPONSE_BYTES + reply_len);
         }
     }
 }
@@ -757,13 +757,13 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
     assert!(query.is_ok(), "a query of 0 B beside 15 MiB in transit");
     assert!(
         shared
-            .try_acquire_router_job(uploader.ip_counters(), STATIC_CHUNK_SIZE)
+            .try_acquire_router_job(uploader.ip_counters(), STATIC_CHUNK_BYTES)
             .is_err()
     );
     drop(query);
     assert!(
         shared
-            .try_acquire_router_job(uploader.ip_counters(), STATIC_CHUNK_SIZE)
+            .try_acquire_router_job(uploader.ip_counters(), STATIC_CHUNK_BYTES)
             .is_ok()
     );
 
@@ -804,11 +804,11 @@ fn the_first_large_reply_of_a_route_passes_the_cap_by_its_excess_once_and_the_ne
     let Some(Job::Router(job)) = harness.core.poll_job() else {
         panic!("the first query passes at the smallest bound");
     };
-    assert_eq!(shared.router_reserved_bytes(), STATIC_CHUNK_SIZE);
+    assert_eq!(shared.router_reserved_bytes(), STATIC_CHUNK_BYTES);
     let completion = job.start().unwrap().run(harness.now, &harness.ready);
     let used = shared.memory_used();
     assert!(
-        used > cap && used < cap + reply_len - STATIC_CHUNK_SIZE,
+        used > cap && used < cap + reply_len - STATIC_CHUNK_BYTES,
         "{used} B beside a cap of {cap} B"
     );
     harness.core.handle_completion(completion, harness.now);
@@ -816,7 +816,7 @@ fn the_first_large_reply_of_a_route_passes_the_cap_by_its_excess_once_and_the_ne
     let Reply::Bytes(reply) = harness.read_tcp_reply(&mut client, first) else {
         panic!("the first reply is sent");
     };
-    assert_eq!(reply.len(), RESPONSE_SIZE + reply_len);
+    assert_eq!(reply.len(), RESPONSE_BYTES + reply_len);
 
     harness.hold_jobs = true;
     let second = open_held_stream(&mut harness, &mut client, &query);
@@ -839,7 +839,7 @@ fn the_first_large_reply_of_a_route_passes_the_cap_by_its_excess_once_and_the_ne
     let Reply::Bytes(reply) = harness.read_tcp_reply(&mut client, second) else {
         panic!("the second reply is sent");
     };
-    assert_eq!(reply.len(), RESPONSE_SIZE + reply_len);
+    assert_eq!(reply.len(), RESPONSE_BYTES + reply_len);
 }
 
 #[test]
@@ -856,7 +856,7 @@ fn an_action_whose_reply_passes_its_reservation_runs_once() {
     let Reply::Bytes(reply) = harness.ask(Transport::Tcp, &upload) else {
         panic!("the action is answered");
     };
-    assert_eq!(reply.len(), RESPONSE_SIZE + reply_len);
+    assert_eq!(reply.len(), RESPONSE_BYTES + reply_len);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -885,7 +885,7 @@ fn a_stream_route_frees_its_reservation_when_its_closure_returns_and_an_app_erro
     let Some(Job::Router(job)) = harness.core.poll_job() else {
         panic!("the stream route passes its gate");
     };
-    assert_eq!(shared.router_reserved_bytes(), STATIC_CHUNK_SIZE);
+    assert_eq!(shared.router_reserved_bytes(), STATIC_CHUNK_BYTES);
     let completion = job.start().unwrap().run(harness.now, &harness.ready);
     assert_eq!(writers.lock().unwrap().len(), 1);
     assert_eq!((shared.router_reserved_bytes(), shared.router_jobs()), (0, 0));
@@ -920,7 +920,7 @@ fn a_stream_route_frees_its_reservation_when_its_closure_returns_and_an_app_erro
 
     harness.hold_jobs = true;
     let small = open_held_stream(&mut harness, &mut client, &denied);
-    assert_eq!(shared.router_reserved_bytes(), STATIC_CHUNK_SIZE);
+    assert_eq!(shared.router_reserved_bytes(), STATIC_CHUNK_BYTES);
     harness.hold_jobs = false;
     assert!(matches!(harness.read_tcp_reply(&mut client, small), Reply::Bytes(_)));
     harness.hold_jobs = true;
@@ -1000,7 +1000,7 @@ fn the_jobs_at_the_first_large_reply_of_a_route_follow_the_router_slots() {
         .collect();
     let used = shared.memory_used();
     assert!(
-        used > cap && used <= cap + slots * (reply_len - STATIC_CHUNK_SIZE),
+        used > cap && used <= cap + slots * (reply_len - STATIC_CHUNK_BYTES),
         "{used} B beside a cap of {cap} B"
     );
     for completion in completions {
@@ -1011,7 +1011,7 @@ fn the_jobs_at_the_first_large_reply_of_a_route_follow_the_router_slots() {
     for (client, stream) in &mut clients[..slots] {
         let stream = *stream;
         let replies = harness.read_tcp_replies(client, &[stream]);
-        assert_eq!(replies[&stream].len(), RESPONSE_SIZE + reply_len);
+        assert_eq!(replies[&stream].len(), RESPONSE_BYTES + reply_len);
     }
     harness.core.resume_memory_paused(harness.now);
     let waiting = harness.core.jobs.pending.len();
@@ -1021,7 +1021,7 @@ fn the_jobs_at_the_first_large_reply_of_a_route_follow_the_router_slots() {
     for (client, stream) in &mut clients[slots..] {
         let stream = *stream;
         let replies = harness.read_tcp_replies(client, &[stream]);
-        assert_eq!(replies[&stream].len(), RESPONSE_SIZE + reply_len);
+        assert_eq!(replies[&stream].len(), RESPONSE_BYTES + reply_len);
     }
 }
 
@@ -1037,7 +1037,7 @@ fn a_reply_past_the_bound_of_its_route_puts_one_line_in_the_next_summary_and_a_s
         let Reply::Bytes(reply) = harness.ask(Transport::Tcp, &query) else {
             panic!("the query is answered");
         };
-        assert_eq!(reply.len(), RESPONSE_SIZE + reply_len);
+        assert_eq!(reply.len(), RESPONSE_BYTES + reply_len);
     }
     assert_eq!(
         shared.run_housekeeping(harness.now, 0),
@@ -1055,7 +1055,7 @@ fn a_reply_past_the_bound_of_its_route_puts_one_line_in_the_next_summary_and_a_s
     let Reply::Bytes(reply) = harness.read_tcp_reply(&mut client, stream) else {
         panic!("the third query is answered");
     };
-    assert_eq!(reply.len(), RESPONSE_SIZE + reply_len);
+    assert_eq!(reply.len(), RESPONSE_BYTES + reply_len);
     assert!(
         shared
             .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, 0)
@@ -1082,7 +1082,7 @@ fn small_handlers_run_on_every_router_thread_at_once_beside_a_file_and_an_upload
             .iter()
             .filter_map(|peer| {
                 shared
-                    .try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE)
+                    .try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_BYTES)
                     .ok()
             })
             .collect();
@@ -1157,11 +1157,11 @@ fn a_panicking_handler_answers_upstream_unavailable_and_counts_once_in_the_summa
         ask(&mut harness, b"/ok"),
         Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"ok"))
     );
-    let now_secs = SystemClock.unix_secs().unwrap();
+    let unix_secs = SystemClock.unix_secs().unwrap();
     let lines = harness
         .core
         .shared()
-        .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, now_secs);
+        .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, unix_secs);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].starts_with("handler panicked 1 time, last: boom on purpose at "),

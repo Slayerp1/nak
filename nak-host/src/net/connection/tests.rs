@@ -17,7 +17,7 @@ use nak_transport::{Clock, ServerSessionStore, SystemClock, build_client_quic_co
 
 use super::*;
 use crate::net::CallRequest;
-use crate::net::job::{Job, JobKind, LOAD_TIMEOUT, PictureFetch, RESPONSE_SIZE};
+use crate::net::job::{Job, JobKind, LOAD_TIMEOUT, PictureFetch, RESPONSE_BYTES};
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
@@ -151,7 +151,7 @@ fn a_quic_stream_at_a_demand_of_0_keeps_the_server_within_its_window_and_a_deman
 #[test]
 fn a_quic_call_opens_with_the_window_of_its_whole_answer_and_a_smaller_one_keeps_the_default() {
     let mut pair = QuicPair::connect();
-    let largest_call = MAX_SQE_RECV_BYTES + 1 + RESPONSE_SIZE as u32;
+    let largest_call = MAX_SQE_RECV_BYTES + 1 + RESPONSE_BYTES as u32;
     let rows = [
         ((1 << 20) + 1, (1 << 20) + 1),
         (largest_call, largest_call),
@@ -360,7 +360,7 @@ fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_
         sent
     });
     let chunk = u64::from(MAX_STREAM_CHUNK_BYTES);
-    let largest = u64::from(MAX_SQE_RECV_BYTES) + 1 + RESPONSE_SIZE as u64;
+    let largest = u64::from(MAX_SQE_RECV_BYTES) + 1 + RESPONSE_BYTES as u64;
     let grown = u64::from(CLIENT_MAX_STREAM_WINDOW);
     assert_eq!(held, [largest, chunk, chunk, chunk, grown]);
     let view = 3 * held[0] + 117 * held[1] + 32 * held[2] + 15 * held[3] + held[4];
@@ -382,12 +382,12 @@ struct QuicPair {
 impl QuicPair {
     fn connect() -> Self {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let now_secs = clock.unix_secs().unwrap();
-        let not_after = now_secs + SECS_PER_DAY;
+        let unix_secs = clock.unix_secs().unwrap();
+        let not_after = unix_secs + SECS_PER_DAY;
         let cert = build_delegation(
             &PUBLISHER_KEY,
             9,
-            now_secs - 60,
+            unix_secs - 60,
             not_after,
             derive_pubkey(&SERVER_KEY),
             &[DelegationSan::Ipv4([127, 0, 0, 1])],
@@ -425,7 +425,7 @@ impl QuicPair {
     /// loop delivers a batch of signals before it flushes the connection.
     fn pump_reading(&mut self, mut on_signal: impl FnMut(&mut Conn, &Signal)) {
         let now = self.now;
-        let now_secs = SystemClock.unix_secs().unwrap();
+        let unix_secs = SystemClock.unix_secs().unwrap();
         let mut buffer = Vec::new();
         loop {
             let mut has_moved = false;
@@ -477,7 +477,7 @@ impl QuicPair {
                     }
                 }
             }
-            for signal in self.client.take_signals(now, now_secs) {
+            for signal in self.client.take_signals(now, unix_secs) {
                 assert!(!matches!(signal, Signal::Failed(_)), "the connection fails");
                 on_signal(&mut self.client, &signal);
                 self.signals.push(signal);

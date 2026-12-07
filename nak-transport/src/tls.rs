@@ -162,14 +162,14 @@ pub fn build_client_tls_config(
 // @SECURITY Resumed sessions reuse the certificate from their ticket, so re-checking bounds resumptions by `not_after`
 pub fn parse_peer_delegation<'a>(
     certs: &'a [CertificateDer<'_>],
-    now_secs: u64,
+    unix_secs: u64,
 ) -> Result<ParsedDelegation<'a>, PeerDelegationError> {
     let [leaf] = certs else {
         return Err(PeerDelegationError::CertificateCount(certs.len()));
     };
     let delegation = parse_delegation_cert(leaf).map_err(PeerDelegationError::Delegation)?;
-    if !delegation.is_valid_at(now_secs) {
-        return Err(PeerDelegationError::NotValidAt(now_secs));
+    if !delegation.is_valid_at(unix_secs) {
+        return Err(PeerDelegationError::NotValidAt(unix_secs));
     }
     Ok(delegation)
 }

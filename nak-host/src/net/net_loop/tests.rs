@@ -33,7 +33,7 @@ const TEST_BUDGET: TurnBudget = TurnBudget {
     udp_datagrams: 1,
 };
 const FLOOD_BUDGETS: usize = 8;
-const FLOOD_LEN: usize = FLOOD_BUDGETS * TEST_BUDGET.tcp_bytes;
+const FLOOD_BYTES: usize = FLOOD_BUDGETS * TEST_BUDGET.tcp_bytes;
 const JUNK_DATAGRAMS: usize = 100;
 const OTHER_KEY: [u8; 32] = [0x5c; 32];
 
@@ -185,7 +185,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
     let Phase::Live { main: conn, .. } = &mut origin.phase else {
         unreachable!("the phase stays live");
     };
-    let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+    let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
     assert_eq!(conn.tcp_mut().unwrap().mux_mut().poll_write(&mut scratch), 0);
 }
 
@@ -267,7 +267,7 @@ fn a_loop_that_stops_on_a_poll_error_fails_what_did_not_leave_as_a_connect_failu
 #[test]
 fn a_flooded_socket_reads_one_budget_a_turn_and_the_other_connection_reads_in_between() {
     let (mut net_loop, _commands, _loads) = build_loop();
-    let peers = [spawn_flooding_peer(FLOOD_LEN), spawn_flooding_peer(FLOOD_LEN)];
+    let peers = [spawn_flooding_peer(FLOOD_BYTES), spawn_flooding_peer(FLOOD_BYTES)];
     let tokens: Vec<Token> = peers
         .iter()
         .map(|peer| connect_live(&mut net_loop, peer.address, Vec::new()))
@@ -277,7 +277,7 @@ fn a_flooded_socket_reads_one_budget_a_turn_and_the_other_connection_reads_in_be
         peer.flood();
     }
     for &token in &tokens {
-        wait_unread(&mut net_loop, token, FLOOD_LEN);
+        wait_unread(&mut net_loop, token, FLOOD_BYTES);
         net_loop.serve_tcp(token, true, false, Instant::now());
     }
     let events = Events::with_capacity(1);
@@ -296,13 +296,13 @@ fn a_flooded_socket_reads_one_budget_a_turn_and_the_other_connection_reads_in_be
 #[test]
 fn a_load_times_out_at_its_bound_while_its_socket_stays_readable() {
     let (mut net_loop, _commands, loads) = build_loop();
-    let peer = spawn_flooding_peer(FLOOD_LEN);
+    let peer = spawn_flooding_peer(FLOOD_BYTES);
     let started = Instant::now();
     let job = Job::new(1, JobKind::Load, "/", started);
     let token = connect_live(&mut net_loop, peer.address, vec![job]);
     complete_handshakes(&mut net_loop);
     peer.flood();
-    wait_unread(&mut net_loop, token, FLOOD_LEN);
+    wait_unread(&mut net_loop, token, FLOOD_BYTES);
     net_loop.serve_tcp(token, true, false, Instant::now());
     let events = Events::with_capacity(1);
     assert!(net_loop.run_turn(&events, started + LOAD_TIMEOUT, TEST_BUDGET));
@@ -481,8 +481,8 @@ fn a_pinned_job_retires_a_race_on_a_config_of_another_key_and_joins_a_resolving_
     let mut rig = ClientRig::start(Instant::now());
     let remote = format_peer_remote(rig.tcp.address);
     let key = build_peer_key(rig.tcp.address);
-    let now_secs = SystemClock.unix_secs().unwrap();
-    rig.net_loop.configs.find_or_build(&key, now_secs).unwrap();
+    let unix_secs = SystemClock.unix_secs().unwrap();
+    rig.net_loop.configs.find_or_build(&key, unix_secs).unwrap();
     rig.set_cached_identity(&key, Some(OTHER_KEY));
     let origin = Origin {
         jobs: vec![rig.create_job(1)],
@@ -573,12 +573,12 @@ fn build_loop() -> (NetLoop, Sender<Command>, Receiver<LoadResult>) {
 
 fn spawn_flooding_peer(flood: usize) -> FloodingPeer {
     let server_key = [0x44; 32];
-    let now_secs = SystemClock.unix_secs().unwrap();
+    let unix_secs = SystemClock.unix_secs().unwrap();
     let cert = build_delegation(
         &TEST_KEY,
         9,
-        now_secs - 60,
-        now_secs + 86_400,
+        unix_secs - 60,
+        unix_secs + 86_400,
         derive_pubkey(&server_key),
         &[DelegationSan::Ipv4([127, 0, 0, 1])],
     )

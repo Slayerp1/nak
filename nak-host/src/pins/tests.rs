@@ -13,7 +13,7 @@ const APP_ID: [u8; 16] = [0x07; 16];
 const OTHER_APP_ID: [u8; 16] = [0x08; 16];
 const EXTRA: [u8; 5] = [1, 2, 3, 4, 5];
 const UNKNOWN_KIND: u16 = 9;
-const UNKNOWN_PAYLOAD_LEN: usize = u16::MAX as usize;
+const UNKNOWN_PAYLOAD_BYTES: usize = u16::MAX as usize;
 const CAP_MARGIN: usize = 64;
 const PUBLIC_ADDRESS: &str = "nak://example.org/app";
 const APP_A: AppKey = AppKey {
@@ -110,7 +110,7 @@ fn every_damaged_form_of_the_file_fails_every_nak_address() {
             "an IPv4 host in its mapped IPv6 spelling",
             encode_file(&[(KIND_HOST_PIN, build_host_pin("::ffff:1.1.1.1", 443, KEY_A))]),
         ),
-        ("a file past 16 MiB", vec![0; MAX_FILE_LEN + 1]),
+        ("a file past 16 MiB", vec![0; MAX_FILE_BYTES + 1]),
         (
             "a key position shorter than its fields",
             encode_file(&[(KIND_KEY_POSITION, build_key_position(KEY_A, KEY_B, 1)[..65].to_vec())]),
@@ -235,7 +235,7 @@ fn unknown_records_and_the_bytes_after_known_fields_survive_a_write_of_this_buil
         (KIND_HOST_PIN, private_pin),
     ]);
     file[12..16].copy_from_slice(&[9, 8, 7, 6]);
-    let end = file.len() - TRAILER_LEN;
+    let end = file.len() - TRAILER_BYTES;
     let checksum: [u8; 32] = Sha256::digest(&file[..end]).into();
     file[end..].copy_from_slice(&checksum);
     fs::write(dir.path.join(PINS_FILE_NAME), &file).unwrap();
@@ -251,7 +251,7 @@ fn unknown_records_and_the_bytes_after_known_fields_survive_a_write_of_this_buil
     store.wait_for_writes();
     let written = read_file(&dir);
     assert_eq!(written[12..16], [9, 8, 7, 6]);
-    let records_end = written.len() - TRAILER_LEN;
+    let records_end = written.len() - TRAILER_BYTES;
     assert!(written[..records_end].ends_with(&encode_record(UNKNOWN_KIND, &unknown)));
     for longer_run in [
         encode_record(KIND_HOST_PIN, &longer_pin),
@@ -390,16 +390,16 @@ fn a_change_whose_write_failed_reaches_the_file_when_the_store_drops() {
 #[test]
 fn a_store_past_16_mib_keeps_the_file_it_has_and_reports_the_write() {
     let dir = TempDir::create("pins-past-cap");
-    let record_len = RECORD_HEAD_LEN + UNKNOWN_PAYLOAD_LEN;
-    let room = MAX_FILE_LEN - HEADER_LEN - TRAILER_LEN - CAP_MARGIN;
-    let last_len = room % record_len - RECORD_HEAD_LEN;
+    let record_len = RECORD_HEAD_BYTES + UNKNOWN_PAYLOAD_BYTES;
+    let room = MAX_FILE_BYTES - HEADER_BYTES - TRAILER_BYTES - CAP_MARGIN;
+    let last_len = room % record_len - RECORD_HEAD_BYTES;
     let unknown = [
-        encode_record(UNKNOWN_KIND, &[0xee; UNKNOWN_PAYLOAD_LEN]).repeat(room / record_len),
+        encode_record(UNKNOWN_KIND, &[0xee; UNKNOWN_PAYLOAD_BYTES]).repeat(room / record_len),
         encode_record(UNKNOWN_KIND, &vec![0xee; last_len]),
     ]
     .concat();
     let file = encode_file_with(READER_VERSION, WRITER_VERSION, &unknown);
-    assert_eq!(file.len(), MAX_FILE_LEN - CAP_MARGIN);
+    assert_eq!(file.len(), MAX_FILE_BYTES - CAP_MARGIN);
     fs::write(dir.path.join(PINS_FILE_NAME), &file).unwrap();
     let mut store = open_store(&dir);
     let remote = parse_remote(PUBLIC_ADDRESS);
@@ -416,7 +416,7 @@ fn a_valid_file_put_back_over_a_damaged_one_reads_again() {
     let dir = TempDir::create("pins-put-back");
     let valid = encode_file(&[(KIND_HOST_PIN, build_host_pin("example.org", 443, KEY_A))]);
     let mut damaged_record = valid.clone();
-    damaged_record[HEADER_LEN + RECORD_HEAD_LEN] ^= 1;
+    damaged_record[HEADER_BYTES + RECORD_HEAD_BYTES] ^= 1;
     let mut damaged_trailer = valid.clone();
     *damaged_trailer.last_mut().unwrap() ^= 1;
     let path = dir.path.join(PINS_FILE_NAME);

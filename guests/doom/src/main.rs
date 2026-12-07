@@ -175,7 +175,7 @@ static GAME: Global<Game> = Global::new(Game {
     pending_keyups: EMPTY_KEY_RING,
     due_keyups: EMPTY_KEY_RING,
     draw_rate: DrawRate {
-        started_us: None,
+        started_at_us: None,
         drawn_at_start: 0,
         draws_per_second: 0,
     },
@@ -454,7 +454,7 @@ unsafe fn switch_timedemo(game: &mut Game, now_us: u64) {
         singletics = 1;
         G_DeferedPlayDemo(FIRST_DEMO.as_ptr().cast_mut());
         game.timedemo = Some(TimedemoRun {
-            started_us: now_us,
+            started_at_us: now_us,
             first_tic: gametic,
         });
     }
@@ -467,7 +467,7 @@ unsafe fn end_timedemo(game: &mut Game, now_us: u64) {
     };
     unsafe { singletics = 0 };
     let tics = unsafe { gametic }.saturating_sub(run.first_tic);
-    let elapsed_us = now_us.saturating_sub(run.started_us);
+    let elapsed_us = now_us.saturating_sub(run.started_at_us);
     if tics >= MIN_BENCH_TICS && elapsed_us > 0 {
         let fps = tics as u64 * MICROSECONDS_PER_SECOND / elapsed_us;
         game.bench_fps = Some(fps as u32);
@@ -758,7 +758,7 @@ struct Game {
 }
 
 struct TimedemoRun {
-    started_us: u64,
+    started_at_us: u64,
     first_tic: c_int,
 }
 
@@ -784,22 +784,22 @@ enum Stop {
 }
 
 struct DrawRate {
-    started_us: Option<u64>,
+    started_at_us: Option<u64>,
     drawn_at_start: u32,
     draws_per_second: u32,
 }
 
 impl DrawRate {
     fn record_frames(&mut self, now_us: u64, drawn_frames: u32) {
-        if let Some(started_us) = self.started_us {
-            let elapsed_us = now_us.saturating_sub(started_us);
+        if let Some(started_at_us) = self.started_at_us {
+            let elapsed_us = now_us.saturating_sub(started_at_us);
             if elapsed_us < RATE_WINDOW_US {
                 return;
             }
             let drawn = u64::from(drawn_frames.wrapping_sub(self.drawn_at_start));
             self.draws_per_second = (drawn * MICROSECONDS_PER_SECOND / elapsed_us) as u32;
         }
-        self.started_us = Some(now_us);
+        self.started_at_us = Some(now_us);
         self.drawn_at_start = drawn_frames;
     }
 }

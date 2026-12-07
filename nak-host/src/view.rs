@@ -111,6 +111,10 @@ pub(crate) fn calculate_elapsed_us(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1e6
 }
 
+pub(crate) fn calculate_us_between(started: Instant, ended: Instant) -> f64 {
+    ended.saturating_duration_since(started).as_secs_f64() * 1e6
+}
+
 pub(crate) const fn calculate_hot_frame_instructions(instruction_limit: u32) -> u32 {
     9 * (instruction_limit / 10)
 }
@@ -230,54 +234,54 @@ pub struct LoadBanner {
 pub struct View {
     pub input      : InputState,
     pub bar_reveal : BarReveal,
-    source               : ViewSource,
-    solver               : LayoutSolver,
-    state                : ViewState,
-    has_unsolved_frame   : bool,
-    slow_jobs            : u8,
-    avg_job_us           : f64,
-    solved_hot_index     : Option<u32>,
-    solve_cache          : SolveCache,
-    input_bytes          : Vec<u8>,
-    sqes                 : SqeList,
-    focus_ring_index     : Option<usize>,
-    watches              : Vec<WatchEntry>,
-    sent_watches         : Vec<WatchEntry>,
-    has_unsent_watch     : bool,
-    sent_viewport        : [u16; 2],
-    sent_scale           : u16,
-    wake_at_us           : u64,
-    has_due_wake         : bool,
-    redraw_at_us         : u64,
-    output_flags         : u32,
-    is_hidden            : bool,
+    source                : ViewSource,
+    solver                : LayoutSolver,
+    state                 : ViewState,
+    has_unsolved_frame    : bool,
+    slow_jobs             : u8,
+    avg_job_us            : f64,
+    solved_hot_index      : Option<u32>,
+    solve_cache           : SolveCache,
+    input_bytes           : Vec<u8>,
+    sqes                  : SqeList,
+    focus_ring_index      : Option<usize>,
+    watches               : Vec<WatchEntry>,
+    sent_watches          : Vec<WatchEntry>,
+    has_unsent_watch      : bool,
+    sent_viewport         : [u16; 2],
+    sent_scale            : u16,
+    wake_at_us            : u64,
+    has_due_wake          : bool,
+    redraw_at_us          : u64,
+    output_flags          : u32,
+    is_hidden             : bool,
     /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
-    guest_sees_hidden    : bool,
-    last_hidden_run_us   : u64,
+    guest_sees_hidden     : bool,
+    last_hidden_run_at_us : u64,
     /// The zoom the user gave this pane in percent, or `None` while it follows the default zoom of the settings.
-    zoom_pct             : Option<u16>,
+    zoom_pct              : Option<u16>,
     /// Whether a press, a key or another input of the user came since the last job, so the job that answers it draws at
     /// once when it comes back past the deadline.
-    has_immediate_input  : bool,
-    serial               : u64,
-    frame_serial         : u64,
-    image_decodes        : ImageDecodes,
-    history              : History,
-    pending_load         : Option<PendingLoad>,
-    load_banner          : Option<LoadBanner>,
-    route_changes        : u32,
-    told_route_changes   : u32,
-    console              : ConsoleLog,
-    pending_scroll       : Option<PendingScroll>,
-    held_scroll          : Option<ScrollTarget>,
-    held_focus           : Option<HeldFocus>,
+    has_immediate_input   : bool,
+    serial                : u64,
+    frame_serial          : u64,
+    image_decodes         : ImageDecodes,
+    history               : History,
+    pending_load          : Option<PendingLoad>,
+    load_banner           : Option<LoadBanner>,
+    route_changes         : u32,
+    told_route_changes    : u32,
+    console               : ConsoleLog,
+    pending_scroll        : Option<PendingScroll>,
+    held_scroll           : Option<ScrollTarget>,
+    held_focus            : Option<HeldFocus>,
     /// The frames on screen that may start a hold, two from a frame with an input of the person and one after a navigation
     /// of the guest.
-    hold_trigger_frames  : u8,
+    hold_trigger_frames   : u8,
     /// True for app2 behind app1 in the pending load of a View, until its commit.
-    is_staged            : bool,
+    is_staged             : bool,
     /// Whether the last adopted frame told of the route of the guest dropped the reply of that route without a claim.
-    has_left_route_reply : bool,
+    has_left_route_reply  : bool,
 }
 
 impl View {
@@ -523,12 +527,13 @@ impl View {
     }
 
     /// Returns the Host timestamp at which a hidden View is due to render, or `None` if no hidden frame is pending. The
-    /// first hidden frame after hiding is due immediately. Queued completions are due at `refilled_us` (when the publisher
-    /// key's budget refills to zero), even if `wake_at_us` is further ahead. Otherwise, `wake_at_us` is due at the next
-    /// whole second at or after `wake_at_us` and strictly after `last_hidden_run_us`, or at `refilled_us` if later.
+    /// first hidden frame after hiding is due immediately. Queued completions are due at `refilled_at_us` (when the
+    /// publisher key's budget refills to zero), even if `wake_at_us` is further ahead. Otherwise, `wake_at_us` is due
+    /// at the next whole second at or after `wake_at_us` and strictly after `last_hidden_run_at_us`, or at
+    /// `refilled_at_us` if later.
     // @INVARIANT A timer waits for the budget after its whole second, so it goes out in the same pass as the completions
     // of its key and a stream of another View of the key does not push it to a later second each time
-    pub fn calculate_hidden_due_us(&self, refilled_us: u64) -> Option<u64> {
+    pub fn calculate_hidden_due_at_us(&self, refilled_at_us: u64) -> Option<u64> {
         if self.needs_first_hidden_frame() {
             return Some(0);
         }
@@ -536,11 +541,11 @@ impl View {
             return None;
         }
         if self.has_unsent_completions() {
-            return Some(refilled_us);
+            return Some(refilled_at_us);
         }
         (self.wake_at_us != 0).then(|| {
-            let earliest_us = self.wake_at_us.max(self.last_hidden_run_us.saturating_add(1));
-            (earliest_us.div_ceil(US_PER_SECOND).saturating_mul(US_PER_SECOND)).max(refilled_us)
+            let earliest_at_us = self.wake_at_us.max(self.last_hidden_run_at_us.saturating_add(1));
+            (earliest_at_us.div_ceil(US_PER_SECOND).saturating_mul(US_PER_SECOND)).max(refilled_at_us)
         })
     }
 
@@ -1245,8 +1250,8 @@ impl View {
                     (ViewState::Failed(ViewError::Load(error)), GuestAddress::Remote(remote))
                         if error.is_pin_failure() =>
                     {
-                        let now_secs = context.wall_clock_ms / 1000;
-                        build_pin_failure_page(&mut ui, remote, error, now_secs);
+                        let unix_secs = context.wall_clock_ms / 1000;
+                        build_pin_failure_page(&mut ui, remote, error, unix_secs);
                     }
                     (state, address) => {
                         let status = if matches!(state, ViewState::Loading { .. }) {
@@ -1472,10 +1477,10 @@ impl View {
         // @PERF An inline job costs the CPU time of the main thread where the OS has a fine clock, because one preemption
         // inside a fast job would mark an animating View slow for SLOW_REDRAW_JOBS jobs and send its next jobs to a worker.
         // A worker job keeps the wall time, since the frame waits for the moment it arrives.
-        let thread_started_us = read_thread_cpu_us();
+        let thread_started_at_us = read_thread_cpu_us();
         job.run();
-        if let Some((started_us, ended_us)) = thread_started_us.zip(read_thread_cpu_us()) {
-            job.cost_us = ended_us - started_us;
+        if let Some((started_at_us, ended_at_us)) = thread_started_at_us.zip(read_thread_cpu_us()) {
+            job.cost_us = ended_at_us - started_at_us;
         }
         if lends_frame && (job.result.is_err() || job.is_held) {
             self.solver.swap_frame(&mut job.frame);
@@ -1568,7 +1573,7 @@ impl View {
         // @PERF An animating View is held to the rest of the next refresh, so a job that would push its frame past that
         // refresh runs on a worker beside the solve. Held to the rest of two refreshes, the job stays in front of the solve
         // and the View draws at half the rate of the screen
-        let deadline_us = deadlines
+        let deadline_at_us = deadlines
             .filter(|_| !is_opening)
             .map(|deadlines| {
                 if is_animating {
@@ -1581,16 +1586,18 @@ impl View {
         // @PERF A job past the deadline keeps an animating View slow for SLOW_REDRAW_JOBS jobs under three quarters
         // of it and any other View for one, because a guest whose slow jobs come between cheap ones loses a frame of
         // the screen each time it crosses back
-        self.slow_jobs = match deadline_us {
+        self.slow_jobs = match deadline_at_us {
             None => 0,
-            Some(deadline_us) if cost_us >= deadline_us => {
+            Some(deadline_at_us) if cost_us >= deadline_at_us => {
                 if is_animating {
                     SLOW_REDRAW_JOBS
                 } else {
                     1
                 }
             }
-            Some(deadline_us) if cost_us < deadline_us * BACK_UNDER_DEADLINE_RATIO => self.slow_jobs.saturating_sub(1),
+            Some(deadline_at_us) if cost_us < deadline_at_us * BACK_UNDER_DEADLINE_RATIO => {
+                self.slow_jobs.saturating_sub(1)
+            }
             Some(_) => self.slow_jobs,
         };
         let inline_levels = job.images.take_inline_levels();
@@ -1672,7 +1679,7 @@ impl View {
                 Err(error) => self.state = ViewState::Failed(ViewError::Layout(error.clone())),
             }
         }
-        self.last_hidden_run_us = now_us;
+        self.last_hidden_run_at_us = now_us;
         let has_push_activation = job.has_push_activation;
         let mut sqes = self.return_adopted_job(job);
         // A scroll of a hidden frame names an element outside the frame of the solver, so it is dropped
@@ -2626,7 +2633,7 @@ impl View {
             output_flags: 0,
             is_hidden: false,
             guest_sees_hidden: false,
-            last_hidden_run_us: 0,
+            last_hidden_run_at_us: 0,
             zoom_pct: None,
             has_immediate_input: false,
             serial: NEXT_VIEW_SERIAL.fetch_add(1, Ordering::Relaxed),
@@ -3796,7 +3803,7 @@ impl RenderJob {
 
     pub fn run(&mut self) {
         let started = Instant::now();
-        let thread_started_us = if self.is_hidden { read_thread_cpu_us() } else { None };
+        let thread_started_at_us = if self.is_hidden { read_thread_cpu_us() } else { None };
         self.result = match self.store_completion_bodies() {
             Ok(()) => self.instance.run_render(self.context, &self.input),
             Err(fault) => Err(fault),
@@ -3840,7 +3847,8 @@ impl RenderJob {
             }
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
-        let thread_spent_us = thread_started_us.and_then(|started_us| Some(read_thread_cpu_us()? - started_us));
+        let thread_spent_us =
+            thread_started_at_us.and_then(|started_at_us| Some(read_thread_cpu_us()? - started_at_us));
         self.cost_us = thread_spent_us.unwrap_or(self.guest_us + self.pass0_us);
     }
 

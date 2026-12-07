@@ -19,7 +19,7 @@ use crate::layout::tests::{
     VIRTUAL_ROW_ESTIMATE, VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame, build_path_picture, capture_host_frame,
     collect_dot_colors, find_anchor, find_element, find_last_row_gap, has_cut_line,
 };
-use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos};
+use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos, takes_pointer};
 use crate::net::test_support::{
     LocalServer, SentCommands, build_idle_client, build_recording_client, connect_client, wait_for_result,
 };
@@ -1258,28 +1258,28 @@ fn each_end_of_an_instance_sends_one_cancel_instance() {
 // Catches `return_written` dispatching a queued FIFO call before `apply_sqes` cancels it or fails the instance
 #[test]
 fn a_call_the_returned_bytes_of_a_frame_let_through_stays_when_that_frame_cancels_it_or_fails() {
-    const RECV_LEN: u32 = 16 * 1024 * 1024;
+    const RECV_BYTES: u32 = 16 * 1024 * 1024;
     let cancel = build_requesting_frame_image(b"", |_, _| vec![build_request(OP_CANCEL, 3)]);
     let duplicate = build_requesting_frame_image(b"/q", |path, heap| {
         let request = Sqe {
             path_ptr: path,
             path_len: 2,
-            recv_ptr: heap + 3 * RECV_LEN,
+            recv_ptr: heap + 3 * RECV_BYTES,
             recv_len: 1,
             ..build_request(OP_QUERY, 9)
         };
         vec![request, request]
     });
     for (name, mut image) in [("a cancel", cancel), ("a failed frame", duplicate)] {
-        set_heap_size(&mut image, 4 * RECV_LEN);
+        set_heap_size(&mut image, 4 * RECV_BYTES);
         let mut view = open_image(image);
         let (client, sent) = build_recording_client();
         view.attach_test_origin(client);
         let heap = view.read_heap_offset();
         let calls: Vec<Sqe> = (1..=3)
             .map(|user_data| Sqe {
-                recv_ptr: heap + (user_data as u32 - 1) * RECV_LEN,
-                recv_len: RECV_LEN,
+                recv_ptr: heap + (user_data as u32 - 1) * RECV_BYTES,
+                recv_len: RECV_BYTES,
                 ..build_request(OP_QUERY, user_data)
             })
             .collect();
@@ -1287,8 +1287,8 @@ fn a_call_the_returned_bytes_of_a_frame_let_through_stays_when_that_frame_cancel
         let started: Vec<u64> = sent.collect().calls.iter().map(|call| call.0).collect();
         assert_eq!(started.len(), 2, "{name}");
         let answer = CallResult {
-            body: vec![7; RECV_LEN as usize],
-            body_len_hint: RECV_LEN,
+            body: vec![7; RECV_BYTES as usize],
+            body_len_hint: RECV_BYTES,
             ..CallResult::default()
         };
         assert!(view.complete_call(started[0], answer), "{name}");
@@ -1354,19 +1354,19 @@ fn the_end_of_an_instance_marks_its_open_calls_as_cancelled_in_the_log() {
 // Catches a refused upload body retained in `view.sqes` across visible frame adoption
 #[test]
 fn an_upload_the_view_refused_leaves_no_body_on_the_view_after_its_frame() {
-    const SEND_LEN: u32 = 16 * 1024 * 1024 - 2;
+    const SEND_BYTES: u32 = 16 * 1024 * 1024 - 2;
     let mut image = build_requesting_frame_image(b"/q", |path, heap| {
         vec![Sqe {
             path_ptr: path,
             path_len: 2,
             send_ptr: heap,
-            send_len: SEND_LEN,
+            send_len: SEND_BYTES,
             recv_ptr: 0,
             recv_len: 0,
             ..build_request(OP_ACTION, 1)
         }]
     });
-    set_heap_size(&mut image, 2 * SEND_LEN);
+    set_heap_size(&mut image, 2 * SEND_BYTES);
     let mut view = open_image(image);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     assert!(view.is_running());
@@ -1376,19 +1376,19 @@ fn an_upload_the_view_refused_leaves_no_body_on_the_view_after_its_frame() {
 // Catches a refused upload body retained in `view.sqes` across hidden frame adoption
 #[test]
 fn an_upload_a_hidden_frame_submitted_leaves_no_body_on_the_view_after_its_adoption() {
-    const SEND_LEN: u32 = 16 * 1024 * 1024 - 2;
+    const SEND_BYTES: u32 = 16 * 1024 * 1024 - 2;
     let mut image = build_requesting_frame_image(b"/q", |path, heap| {
         vec![Sqe {
             path_ptr: path,
             path_len: 2,
             send_ptr: heap,
-            send_len: SEND_LEN,
+            send_len: SEND_BYTES,
             recv_ptr: 0,
             recv_len: 0,
             ..build_request(OP_ACTION, 1)
         }]
     });
-    set_heap_size(&mut image, 2 * SEND_LEN);
+    set_heap_size(&mut image, 2 * SEND_BYTES);
     let mut view = open_image(image);
     let mut job = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
     job.run();
@@ -1470,9 +1470,9 @@ fn a_waiting_completion_wakes_a_shown_view_and_a_hidden_view_at_once() {
     job.run();
     view.adopt_hidden_render(job, HIDDEN_RUN_US);
     assert!(!view.has_unsent_completions());
-    assert_eq!(view.calculate_hidden_due_us(0), Some(far_wake_us));
+    assert_eq!(view.calculate_hidden_due_at_us(0), Some(far_wake_us));
     view.apply_sqes(&mut build_sqe_list(&[build_request(OP_QUERY, 2)]), false, false);
-    assert_eq!(view.calculate_hidden_due_us(0), Some(0));
+    assert_eq!(view.calculate_hidden_due_at_us(0), Some(0));
 }
 
 // Catches a chunk of a stream that leaves a hidden View asleep while a read of its guest waits for it, and a chunk with no
@@ -1511,10 +1511,10 @@ fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_once_and_one_without_leaves_it
             };
             view.apply_test_requests(&[read]);
         }
-        assert_eq!(view.calculate_hidden_due_us(0), Some(far_wake_us), "{has_read}");
+        assert_eq!(view.calculate_hidden_due_at_us(0), Some(far_wake_us), "{has_read}");
         assert!(view.complete_call(ticket, build_chunk(8)), "{has_read}");
         let expected = if has_read { 0 } else { far_wake_us };
-        assert_eq!(view.calculate_hidden_due_us(0), Some(expected), "{has_read}");
+        assert_eq!(view.calculate_hidden_due_at_us(0), Some(expected), "{has_read}");
     }
 }
 
@@ -3164,7 +3164,7 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
         };
         assert_eq!(matches!(error, ViewError::Guest(_)), is_guest_fault);
         assert!(is_guest_fault || *error == ViewError::Layout(LayoutError::InvalidFrameOutput));
-        assert!(view.calculate_hidden_due_us(0).is_none());
+        assert!(view.calculate_hidden_due_at_us(0).is_none());
         assert_eq!(view.focused_id(), 0);
     }
 }
@@ -3216,7 +3216,7 @@ fn a_timer_wakes_a_view_on_screen_at_its_time_and_a_hidden_one_at_its_next_whole
     view.render(FrameContext::default(), &mut FrameTimings::default());
     assert!(!view.is_animating());
     assert!(!view.is_redraw_due(FIRST_WAKE_US - 1) && view.is_redraw_due(FIRST_WAKE_US));
-    assert_eq!(view.calculate_hidden_due_us(0), None);
+    assert_eq!(view.calculate_hidden_due_at_us(0), None);
     let late = FrameContext {
         timestamp_us: FIRST_WAKE_US,
         ..FrameContext::default()
@@ -3230,15 +3230,15 @@ fn a_timer_wakes_a_view_on_screen_at_its_time_and_a_hidden_one_at_its_next_whole
     let mut job = view.dispatch_hidden_render(HIDDEN_RUN_US, 0).unwrap();
     job.run();
     view.adopt_hidden_render(job, HIDDEN_RUN_US);
-    assert_eq!(view.calculate_hidden_due_us(0), Some(3_000_000));
+    assert_eq!(view.calculate_hidden_due_at_us(0), Some(3_000_000));
     view.wake_at_us = HIDDEN_WAKE_US;
-    assert_eq!(view.calculate_hidden_due_us(0), Some(8_000_000));
-    assert_eq!(view.calculate_hidden_due_us(8_500_000), Some(8_500_000));
-    view.last_hidden_run_us = 3_000_000;
+    assert_eq!(view.calculate_hidden_due_at_us(0), Some(8_000_000));
+    assert_eq!(view.calculate_hidden_due_at_us(8_500_000), Some(8_500_000));
+    view.last_hidden_run_at_us = 3_000_000;
     view.wake_at_us = 3_000_000;
-    assert_eq!(view.calculate_hidden_due_us(0), Some(4_000_000));
+    assert_eq!(view.calculate_hidden_due_at_us(0), Some(4_000_000));
     view.wake_at_us = 0;
-    assert_eq!(view.calculate_hidden_due_us(0), None);
+    assert_eq!(view.calculate_hidden_due_at_us(0), None);
 
     view.set_hidden(false);
     assert!(view.needs_shown_frame());
@@ -4426,7 +4426,7 @@ fn collect_solved_nodes(solver: &LayoutSolver) -> Vec<(NodeRect, ClipRect)> {
 fn find_clickable_center(view: &View, skipped_id: u64) -> (u64, [i32; 2]) {
     let solver = &view.solver;
     (1..solver.count_solved_nodes())
-        .filter(|&index| solver.is_pointer_target(index))
+        .filter(|&index| takes_pointer(&solver.elements()[index]))
         .find_map(|index| {
             let clip = solver.node_clip(index);
             let center = [(clip.min_x + clip.max_x) / 2, (clip.min_y + clip.max_y) / 2];

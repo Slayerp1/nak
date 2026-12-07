@@ -14,8 +14,8 @@ use super::offscreen::choose_image_memory_type;
 use super::vulkan_setup::{MappedBuffer, create_image_view, create_staging_buffer, fail_in, find_memory_type};
 use super::{FRAMES_IN_FLIGHT, RendererError};
 use crate::encoded_images::{
-    DecodedLevels, EncodedId, IMAGE_CLOCK, MAX_UNSEEN_ENTRIES, calculate_chain_bytes, calculate_level_bytes,
-    calculate_level_size, count_levels,
+    DecodedLevels, EncodedId, IMAGE_CLOCK, MAX_UNSEEN_ENTRIES, RGBA_BYTES, calculate_chain_bytes,
+    calculate_level_bytes, calculate_level_size, count_levels,
 };
 use crate::gpu_primitive::{GpuPrimitive, IMAGE_SLOT_NONE, PRIM_KIND_IMAGE};
 use crate::shell::MAX_VIEWS;
@@ -32,7 +32,6 @@ const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
 const DEDICATED_BYTES: u64 = 16 * 1024 * 1024;
 const IMAGE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const IMAGE_BINDING: u32 = 2;
-const RGBA_BYTES: usize = 4;
 pub const MAX_KEPT_BYTES: u64 = 512 << 20;
 const VRAM_PER_KEPT_BYTE: u64 = 4;
 pub const MAX_DRAWN_BYTES: u64 = 2 << 30;

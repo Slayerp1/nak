@@ -11,8 +11,8 @@ const NUMBERS: u32 = 800;
 const PAINT_FILLER_NODES: u32 = 300;
 const PAINTS: u32 = 200;
 const PAINT_MIN_W: u16 = 8;
-const FRAME_ARENA_SIZE: u32 = 64 * 1024;
-const OVERSIZED_PART_LEN: usize = FRAME_ARENA_SIZE as usize + 1;
+const FRAME_ARENA_BYTES: u32 = 64 * 1024;
+const OVERSIZED_PART_BYTES: usize = FRAME_ARENA_BYTES as usize + 1;
 const OVERSIZED_PARTS_PERIOD: u32 = 3;
 const PAINTS_PERIOD: u32 = 4;
 
@@ -68,10 +68,10 @@ fn write_paints(ui: &mut Ui) {
 }
 
 fn write_oversized_parts(ui: &mut Ui, frames: u32) {
-    let oversized = [b' '; OVERSIZED_PART_LEN];
+    let oversized = [b' '; OVERSIZED_PART_BYTES];
     let text = core::str::from_utf8(&oversized).unwrap_or_default();
     ui.label((text, frames));
     ui.element(Style::new().w(8).h(8));
 }
 
-nak_main!(render, frame_arena_size = FRAME_ARENA_SIZE, title = "Stress");
+nak_main!(render, frame_arena_size = FRAME_ARENA_BYTES, title = "Stress");

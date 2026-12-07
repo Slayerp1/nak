@@ -12,11 +12,11 @@ const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const DEFAULT_SAMPLES: usize = 10;
 const TRANSPORTS: [(&str, Transport); 2] = [("QUIC", Transport::Quic), ("TCP", Transport::Tcp)];
 const SMALL_QUERIES: usize = 10_000;
-const STATIC_FILE_LEN: usize = 64 * 1024;
+const STATIC_FILE_BYTES: usize = 64 * 1024;
 const STATIC_QUERIES: usize = 1_000;
-const ACTION_BODY_LEN: usize = 1 << 20;
+const ACTION_BODY_BYTES: usize = 1 << 20;
 const ACTIONS: usize = 100;
-const LARGE_REPLY_LEN: usize = MAX_SQE_RECV_BYTES as usize;
+const LARGE_REPLY_BYTES: usize = MAX_SQE_RECV_BYTES as usize;
 const LARGE_REPLIES: usize = 10;
 const NEW_CONNECTIONS: usize = 1_000;
 const CLIENT_IPS: usize = 250;
@@ -44,7 +44,7 @@ fn measure_net_nakd_small_queries_to_a_route() {
 #[test]
 #[ignore]
 fn measure_net_nakd_queries_of_a_64_kib_static_file() {
-    let file: Vec<u8> = (0..STATIC_FILE_LEN).map(|index| index as u8).collect();
+    let file: Vec<u8> = (0..STATIC_FILE_BYTES).map(|index| index as u8).collect();
     let query = build_request(WIRE_OP_QUERY, b"", b"/asset.bin", b"", 0);
     let reply_len = build_unary_ok(&file).len();
     let mut harness = Harness::new();
@@ -65,8 +65,8 @@ fn measure_net_nakd_queries_of_a_64_kib_static_file() {
 #[ignore]
 fn measure_net_nakd_actions_with_a_1_mib_body() {
     let router = Router::new().action("/upload", |_| Ok(RouteReply::text("stored")));
-    let head = build_request(WIRE_OP_ACTION, b"", b"/upload", b"", ACTION_BODY_LEN as u32);
-    let body = Bytes::from(vec![7u8; ACTION_BODY_LEN]);
+    let head = build_request(WIRE_OP_ACTION, b"", b"/upload", b"", ACTION_BODY_BYTES as u32);
+    let body = Bytes::from(vec![7u8; ACTION_BODY_BYTES]);
     let reply_len = build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"stored").len();
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     for (transport, kind) in TRANSPORTS {
@@ -84,10 +84,10 @@ fn measure_net_nakd_actions_with_a_1_mib_body() {
 #[test]
 #[ignore]
 fn measure_net_nakd_router_replies_of_16_mib() {
-    let large = Bytes::from(vec![7u8; LARGE_REPLY_LEN]);
+    let large = Bytes::from(vec![7u8; LARGE_REPLY_BYTES]);
     let router = Router::new().query("/large", move |_| Ok(RouteReply::bytes(large.clone())));
     let query = build_request(WIRE_OP_QUERY, b"", b"/large", b"", 0);
-    let reply_len = RESPONSE_SIZE + LARGE_REPLY_LEN;
+    let reply_len = RESPONSE_BYTES + LARGE_REPLY_BYTES;
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     for (transport, kind) in TRANSPORTS {
         let mut conn = Conn::connect(&mut harness, kind, CLIENT);

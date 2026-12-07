@@ -35,7 +35,7 @@ const INLINE_MAX_ENCODED_BYTES: u32 = 64 << 10;
 const INLINE_MAX_SIDE: u16 = 4096;
 // @PERF The slowest of the three decoders, lossy WebP, takes 8.4 to 10 ns per pixel with its levels, so 2 ms hold 200,000
 const INLINE_PIXELS_PER_JOB: u64 = 200_000;
-const RGBA_BYTES: usize = 4;
+pub(crate) const RGBA_BYTES: usize = 4;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_SIGNATURE: &[u8] = b"\xFF\xD8\xFF";
 const ORIENTATION_TAG: u16 = 0x0112;
@@ -77,7 +77,7 @@ const MAX_JPEG_EXTENDED_XMP_SEGMENTS: usize = 1024;
 const MAX_JPEG_EXTENDED_XMP_BYTES: usize = 32 << 20;
 const MAX_JPEG_GAIN_MAPS: usize = 8;
 const PNG_CHUNK_FRAME_BYTES: usize = 12;
-const PNG_IHDR_LEN: usize = 13;
+const PNG_IHDR_BYTES: usize = 13;
 const MAX_PNG_CHUNKS: usize = 4096;
 const MAX_PNG_EXIF_BYTES: usize = 1 << 20;
 const MAX_CHECKED_IHDR_PLTE_BYTES: usize = 768;
@@ -937,7 +937,7 @@ fn walk_png_chunks(bytes: &[u8]) -> Result<PngChunks, BrokenImage> {
                     let kind = String::from_utf8_lossy(&kind);
                     return Err(BrokenImage::BadHeader(format!("invalid CRC in {kind} chunk")));
                 }
-                let is_first_ihdr = at == PNG_SIGNATURE.len() && &kind == b"IHDR" && len == PNG_IHDR_LEN;
+                let is_first_ihdr = at == PNG_SIGNATURE.len() && &kind == b"IHDR" && len == PNG_IHDR_BYTES;
                 let data = at + CHUNK_HEADER_BYTES;
                 if let (true, Some(true), Some(&[w0, w1, w2, w3, h0, h1, h2, h3])) =
                     (is_first_ihdr, has_crc, bytes.get(data..data + 8))
@@ -1218,7 +1218,7 @@ fn parse_png_prefix_size(bytes: &[u8]) -> PrefixSize {
     let Some(first) = parse_png_chunk(bytes, PNG_SIGNATURE.len()) else {
         return PrefixSize::MoreBytes;
     };
-    if &first.kind != b"IHDR" || first.len != PNG_IHDR_LEN {
+    if &first.kind != b"IHDR" || first.len != PNG_IHDR_BYTES {
         return PrefixSize::Refused(BrokenImage::BadHeader("first chunk is not a 13 B IHDR".to_owned()));
     }
     let chunks = match walk_png_chunks(bytes) {

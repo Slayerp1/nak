@@ -29,7 +29,7 @@ mod prefetch;
 mod soak;
 mod streams;
 
-const RELAY_DATAGRAM_SIZE: usize = 65_536;
+const RELAY_DATAGRAM_BYTES: usize = 65_536;
 const CORPUS_VARIABLE: &str = "NAK_FUZZ_CORPUS";
 
 type FuzzTarget<'a> = (&'a str, &'a dyn Fn(&[u8]));
@@ -48,7 +48,7 @@ impl Relay {
         let (relayed, shared_target, stopped) = (Arc::clone(&socket), Arc::clone(&target), Arc::clone(&is_stopped));
         thread::spawn(move || {
             let mut client = None;
-            let mut datagram = vec![0; RELAY_DATAGRAM_SIZE];
+            let mut datagram = vec![0; RELAY_DATAGRAM_BYTES];
             loop {
                 let (len, from) = match relayed.recv_from(&mut datagram) {
                     Ok(received) => received,

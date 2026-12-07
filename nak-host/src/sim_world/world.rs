@@ -25,7 +25,7 @@ const FRAMES: usize = 60;
 const QUERIES: usize = 4;
 const ACTIONS: usize = 2;
 const FRAME: Duration = Duration::from_millis(16);
-const RAW_RECV_LEN: u32 = 4096;
+const RAW_RECV_BYTES: u32 = 4096;
 const SPLITS: [usize; 4] = [1, 3, 1000, 64 * 1024];
 const TEXTS: [&str; 4] = ["", "a", "héllo 日本語", "🦀 crab and plain text"];
 const GATEWAY_CODES: [u32; 6] = [
@@ -205,8 +205,8 @@ impl World {
             op: OP_QUERY,
             path_ptr: 1,
             path_len: path.len() as u32,
-            recv_ptr: (self.raw_sends as u32) * RAW_RECV_LEN,
-            recv_len: RAW_RECV_LEN,
+            recv_ptr: (self.raw_sends as u32) * RAW_RECV_BYTES,
+            recv_len: RAW_RECV_BYTES,
             ..Sqe::default()
         };
         self.raw.submit(sqe, path.as_bytes(), &[], Vec::new(), self.sim.now());

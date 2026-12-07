@@ -551,7 +551,7 @@ pub fn build_pin_failure_page(
     ui: &mut Ui<&mut LayoutSolver>,
     remote: &RemoteAddress,
     error: &LoadError,
-    now_secs: u64,
+    unix_secs: u64,
 ) {
     let theme = ui.theme;
     let page = Style::new()
@@ -570,7 +570,7 @@ pub fn build_pin_failure_page(
                 source: KeySource::Server,
             } => {
                 write_line(ui, &format!("{host} answered with a different key from the one saved for it"));
-                write_saved_key(ui, saved, now_secs);
+                write_saved_key(ui, saved, unix_secs);
                 write_key(ui, "New key from the server", shown);
                 write_buttons(
                     ui,
@@ -619,7 +619,7 @@ pub fn build_pin_failure_page(
                 source: KeySource::Link,
             } => {
                 write_line(ui, &format!("This link asks for a different key from the one saved for {host}"));
-                write_saved_key(ui, saved, now_secs);
+                write_saved_key(ui, saved, unix_secs);
                 write_key(ui, "Key in this link", shown);
                 write_buttons(
                     ui,
@@ -830,8 +830,8 @@ fn format_key_groups(key: &[u8; 32]) -> String {
     groups.join(" ")
 }
 
-fn write_saved_key(ui: &mut Ui<&mut LayoutSolver>, saved: &HostPin, now_secs: u64) {
-    let label = format_pinned_date(saved.pinned_at, now_secs)
+fn write_saved_key(ui: &mut Ui<&mut LayoutSolver>, saved: &HostPin, unix_secs: u64) {
+    let label = format_pinned_date(saved.pinned_at, unix_secs)
         .map_or_else(|| "Saved key".to_owned(), |date| format!("Saved key (since {date})"));
     write_key(ui, &label, &saved.genesis);
 }

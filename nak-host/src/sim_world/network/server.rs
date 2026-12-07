@@ -18,7 +18,7 @@ use crate::net::MemorySocket;
 use nak_abi::delegation::DelegationSan;
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{
-    Clock, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_SIZE, TlsMux, build_server_quic_config,
+    Clock, MuxEvent, ServerSessionStore, TLS_MUX_SCRATCH_BYTES, TlsMux, build_server_quic_config,
     build_server_tls_config,
 };
 
@@ -31,7 +31,7 @@ const DELEGATION_SECS: u64 = 86_400;
 const DELEGATION_LEAD_SECS: u64 = 60;
 const TICKET_CAPACITY: usize = 1024;
 const TOKEN_USES: u64 = 1000;
-const READ_BUFFER_SIZE: usize = 64 * 1024;
+const READ_BUFFER_BYTES: usize = 64 * 1024;
 const SEED_SALTS: [u64; 2] = [0x0c11_e47e_d9e5_eed0, 0x05e7_7e75_eed0_0001];
 
 /// A scripted `nak/1` server in memory, which answers each request by its script and counts the runs of its handlers.
@@ -359,7 +359,7 @@ impl SimServer {
             ..
         } = self;
         let mut moved = 0;
-        let mut buffer = vec![0; READ_BUFFER_SIZE];
+        let mut buffer = vec![0; READ_BUFFER_BYTES];
         for session in tcp.iter_mut() {
             let Some(socket) = &mut session.socket else {
                 continue;
@@ -597,7 +597,7 @@ impl TcpSession {
         let Some(socket) = &mut self.socket else {
             return true;
         };
-        let mut scratch = vec![0; TLS_MUX_SCRATCH_SIZE];
+        let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
         let is_written = self.link.write_tls(&mut scratch, socket).is_ok();
         is_written && socket.flush().is_ok()
     }

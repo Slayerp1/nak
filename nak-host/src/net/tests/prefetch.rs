@@ -13,7 +13,7 @@ use crate::net::RouteClaim;
 use crate::sandbox::test_support::add_prefetch_record;
 
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(10);
-const BIG_REPLY_LEN: usize = 1 << 20;
+const BIG_REPLY_BYTES: usize = 1 << 20;
 
 // Catches a reply of a route that does not reach the main thread as the result of a call for the ticket of its load,
 // a handler that runs twice for one load, and a load that tells the wrong transport
@@ -44,7 +44,7 @@ fn a_reply_of_1_mib_to_a_guest_that_reserves_2_mib_arrives_in_one_run_of_the_han
     let image = add_prefetch_record(&counted_loop_image(1));
     let folder = create_folder("prefetch-big", &[("index.nak", &image)]);
     let calls = Arc::new(AtomicUsize::new(0));
-    let big: Bytes = (0..BIG_REPLY_LEN).map(|at| at as u8).collect::<Vec<_>>().into();
+    let big: Bytes = (0..BIG_REPLY_BYTES).map(|at| at as u8).collect::<Vec<_>>().into();
     let router = Router::new().query("/big", count_calls(&calls, big.clone()));
     let server = LocalServer::start_with_router(&folder.path, &TEST_KEY, ServerLimits::default(), router);
     let remote = server.parse_link("/big");

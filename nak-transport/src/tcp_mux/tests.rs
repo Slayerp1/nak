@@ -6,7 +6,7 @@ use super::*;
 
 const REQUEST: [u8; 64] = [b'q'; 64];
 const RESPONSE: [u8; 12] = [b'r'; 12];
-const LARGE_HEADERS_LEN: usize = 5000;
+const LARGE_HEADERS_BYTES: usize = 5000;
 const CREDIT_FLOOD_FRAMES: usize = 4096;
 const REPLY_BURST: u32 = 100 << 10;
 const TEST_CONN_WINDOW: u32 = 512 * 1024;
@@ -553,8 +553,8 @@ fn the_owed_credit_leaves_once_arrivals_leave_the_window_under_one_headers() {
         client.send_data(unread, vec![2; 65_472].into(), false);
     }
     send_all(&mut client, &mut server, now);
-    let large = client.open_stream(vec![b'h'; LARGE_HEADERS_LEN], 0, true).unwrap();
-    assert!(client.conn_credit.send < LARGE_HEADERS_LEN as u32);
+    let large = client.open_stream(vec![b'h'; LARGE_HEADERS_BYTES], 0, true).unwrap();
+    assert!(client.conn_credit.send < LARGE_HEADERS_BYTES as u32);
     send_all(&mut server, &mut client, now);
     let events = send_all(&mut client, &mut server, now);
     assert!(
@@ -977,7 +977,7 @@ fn control_frames_go_first_and_streams_take_turns() {
     assert_eq!(turns[..4], [first, second, first, second]);
     let mut turn = (0, 0);
     for frame in &frames[2..] {
-        let size = FRAME_HEADER_SIZE + frame.field as usize;
+        let size = FRAME_HEADER_BYTES + frame.field as usize;
         turn = if frame.stream_id == turn.0 {
             (turn.0, turn.1 + size)
         } else {
@@ -1080,7 +1080,7 @@ impl WaitingOpening {
         let upload = client.open_stream(REQUEST.to_vec(), 0, false).unwrap();
         client.send_data(upload, vec![5; 1_000_000].into(), true);
         send_all(&mut client, &mut server, now);
-        let request = client.open_stream(vec![b'h'; LARGE_HEADERS_LEN], 0, true).unwrap();
+        let request = client.open_stream(vec![b'h'; LARGE_HEADERS_BYTES], 0, true).unwrap();
         assert_eq!(client.poll_write(&mut [0; MIN_WRITE_ROOM]), 0);
         Self {
             client,
@@ -1211,7 +1211,7 @@ fn build_frame_bytes(stream_id: u32, kind: u8, field: u32, payload: &[u8]) -> Ve
 
 fn decode_frames(mut bytes: &[u8]) -> Vec<Frame> {
     let mut frames = Vec::new();
-    while let Some((header, rest)) = bytes.split_first_chunk::<FRAME_HEADER_SIZE>() {
+    while let Some((header, rest)) = bytes.split_first_chunk::<FRAME_HEADER_BYTES>() {
         let header = MuxFrameHeader::from_le_bytes(header);
         let payload = if matches!(header.kind(), MUX_KIND_DATA | MUX_KIND_HEADERS) {
             header.field() as usize

@@ -31,7 +31,7 @@ pub(crate) const LOAD_WAIT: Duration = Duration::from_secs(20);
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
 const EXPIRED_SERVER_KEY: [u8; 32] = [0x5A; 32];
 const PROXY_ONE_WAY: Duration = Duration::from_millis(60);
-const PROXY_READ_SIZE: usize = 64 * 1024;
+const PROXY_READ_BYTES: usize = 64 * 1024;
 const PROXY_SOCKET_BUFFER: usize = 8 << 20;
 const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const DYNAMIC_PORT_START: u16 = 49_152;
@@ -156,11 +156,11 @@ impl LocalServer {
         let keys = Self::create_key_dir();
         let key_path = keys.path.join("publisher.key");
         fs::write(&key_path, [&key.seed[..], &key.chain].concat()).expect("write the key file");
-        let now_secs = SystemClock.unix_secs().unwrap();
+        let unix_secs = SystemClock.unix_secs().unwrap();
         let files = KeyFiles::Publisher(key_path);
         let limits = ServerLimits::default();
         let router = nakd::Router::new();
-        let mut server = Self::launch(target, &key.seed, keys, files, now_secs, limits, router, Vec::new());
+        let mut server = Self::launch(target, &key.seed, keys, files, unix_secs, limits, router, Vec::new());
         server.publisher = key.identity.genesis;
         server
     }
@@ -233,9 +233,9 @@ impl LocalServer {
         let keys = Self::create_key_dir();
         let key_path = keys.path.join("publisher.key");
         fs::write(&key_path, key).expect("write the publisher key");
-        let now_secs = SystemClock.unix_secs().unwrap();
+        let unix_secs = SystemClock.unix_secs().unwrap();
         let files = KeyFiles::Publisher(key_path);
-        Self::launch(target, key, keys, files, now_secs, limits, router, upstreams)
+        Self::launch(target, key, keys, files, unix_secs, limits, router, upstreams)
     }
 
     fn launch(
@@ -243,7 +243,7 @@ impl LocalServer {
         key: &[u8; 32],
         keys: TempDir,
         files: KeyFiles,
-        now_secs: u64,
+        unix_secs: u64,
         limits: ServerLimits,
         router: nakd::Router,
         upstreams: Vec<String>,
@@ -257,7 +257,7 @@ impl LocalServer {
             upstreams,
             statics: Vec::new(),
         };
-        let site = Site::prepare(&options, now_secs).expect("nakd accepts the test folder");
+        let site = Site::prepare(&options, unix_secs).expect("nakd accepts the test folder");
         let server = Server::start(&site, router).expect("nakd binds a loopback port");
         Self {
             server: Some(server),
@@ -471,7 +471,7 @@ fn relay_datagrams(front: UdpSocket, server: SocketAddr, is_stopped: &Arc<Atomic
         let _ = forward.upstream.send(&forward.bytes);
     });
     let mut upstreams: HashMap<SocketAddr, Upstream> = HashMap::new();
-    let mut datagram = vec![0; PROXY_READ_SIZE];
+    let mut datagram = vec![0; PROXY_READ_BYTES];
     loop {
         let (len, client) = match front.recv_from(&mut datagram) {
             Ok(received) => received,
@@ -513,7 +513,7 @@ fn open_upstream(
     upstream.set_read_timeout(Some(PROXY_READ_TIMEOUT)).unwrap();
     let received = Arc::clone(&upstream);
     thread::spawn(move || {
-        let mut datagram = vec![0; PROXY_READ_SIZE];
+        let mut datagram = vec![0; PROXY_READ_BYTES];
         while !is_stopped.load(Ordering::Relaxed) && Arc::strong_count(&received) > 1 {
             let len = match received.recv(&mut datagram) {
                 Ok(len) => len,
@@ -567,7 +567,7 @@ fn pump_bytes(from: &TcpStream, to: &TcpStream, earliest: Instant, is_stopped: A
         };
     });
     thread::spawn(move || {
-        let mut buffer = vec![0; PROXY_READ_SIZE];
+        let mut buffer = vec![0; PROXY_READ_BYTES];
         loop {
             let len = match from.read(&mut buffer) {
                 _ if is_stopped.load(Ordering::Relaxed) => 0,

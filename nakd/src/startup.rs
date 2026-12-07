@@ -32,7 +32,7 @@ pub(crate) const SECS_PER_DAY: u64 = 86_400;
 pub(crate) const BASE_UPSTREAM_SOCKETS: usize = 1024;
 const EXPIRY_WARNING_DAYS: u64 = 14;
 const MIB: usize = 1 << 20;
-const KEY_SIZE: usize = 32;
+const KEY_BYTES: usize = 32;
 const LOOPBACK_SANS: [DelegationSan<'static>; 3] = [
     DelegationSan::Dns("localhost"),
     DelegationSan::Ipv4([127, 0, 0, 1]),
@@ -228,7 +228,7 @@ pub struct Site {
     pub(crate) catalog      : Arc<Catalog>,
     pub(crate) static_files : Arc<StaticFiles>,
     pub(crate) cert_der     : Vec<u8>,
-    pub(crate) server_seed  : [u8; KEY_SIZE],
+    pub(crate) server_seed  : [u8; KEY_BYTES],
     pub(crate) not_after    : u64,
     pub(crate) startup_secs : u64,
     pub(crate) binds        : Vec<IpAddr>,
@@ -244,8 +244,8 @@ pub struct Site {
 
 impl Site {
     /// Validates `options`, loads the delegation and `.nak` catalog, and checks `--upstream` and `--static` specs
-    /// against `now_secs` (Unix epoch seconds).
-    pub fn prepare(options: &ServeOptions, now_secs: u64) -> Result<Self, String> {
+    /// against `unix_secs` (Unix epoch seconds).
+    pub fn prepare(options: &ServeOptions, unix_secs: u64) -> Result<Self, String> {
         let _ = raise_open_file_limit();
         options.limits.validate()?;
         let Some(&first_bind) = options.binds.first() else {
@@ -322,7 +322,7 @@ impl Site {
         let VerifiedDelegation {
             delegation,
             identity: publisher,
-        } = verify_delegation(&cert_der, now_secs).map_err(|error| describe_delegation_error(error, &options.keys))?;
+        } = verify_delegation(&cert_der, unix_secs).map_err(|error| describe_delegation_error(error, &options.keys))?;
         let is_publisher_key = match delegation.key_chain {
             Some(chain) => has_chain_key(chain, &delegation.server_pubkey),
             None => delegation.server_pubkey == delegation.publisher_pubkey,
@@ -336,8 +336,8 @@ impl Site {
         if derive_pubkey(&server_seed) != delegation.server_pubkey {
             return Err("--server-key does not match the public key in the delegation certificate".to_owned());
         }
-        if now_secs >= first_expiry_warning_secs(delegation.not_after) {
-            notices.push(format_expiry_warning(delegation.not_after, now_secs));
+        if unix_secs >= first_expiry_warning_secs(delegation.not_after) {
+            notices.push(format_expiry_warning(delegation.not_after, unix_secs));
         }
         let link_host = if is_dev {
             format_host(first_bind)
@@ -374,7 +374,7 @@ impl Site {
             cert_der,
             server_seed,
             not_after,
-            startup_secs: now_secs,
+            startup_secs: unix_secs,
             binds: options.binds.clone(),
             port,
             limits: options.limits,
@@ -687,14 +687,14 @@ pub(crate) fn first_expiry_warning_secs(not_after: u64) -> u64 {
     not_after.saturating_sub(EXPIRY_WARNING_DAYS * SECS_PER_DAY - 1)
 }
 
-pub(crate) fn format_expiry_warning(not_after: u64, now_secs: u64) -> String {
-    if now_secs >= not_after {
+pub(crate) fn format_expiry_warning(not_after: u64, unix_secs: u64) -> String {
+    if unix_secs >= not_after {
         return format!(
             "warning: delegation expired at {}, renew it with '{DELEGATE_COMMAND}'",
             format_utc(not_after)
         );
     }
-    let time_left = match (not_after - now_secs) / SECS_PER_DAY {
+    let time_left = match (not_after - unix_secs) / SECS_PER_DAY {
         0 => "under a day".to_owned(),
         days => format_count(days as usize, "day"),
     };
@@ -795,11 +795,11 @@ fn describe_delegation_error(error: DelegationCheckError, keys: &KeyFiles) -> St
     }
 }
 
-fn read_key(path: &Path) -> Result<[u8; KEY_SIZE], String> {
+fn read_key(path: &Path) -> Result<[u8; KEY_BYTES], String> {
     let bytes = fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     bytes.as_slice().try_into().map_err(|_| {
         format!(
-            "invalid key {}: expected {KEY_SIZE} bytes, got {}",
+            "invalid key {}: expected {KEY_BYTES} bytes, got {}",
             path.display(),
             bytes.len()
         )

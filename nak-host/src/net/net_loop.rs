@@ -24,8 +24,8 @@ use nak_abi::wire::{
     MUX_MAX_STREAMS, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_transport::{
-    Clock, ConnectRacer, FALLBACK_DELAY, RacerAction, SystemClock, TLS_MUX_SCRATCH_SIZE, TlsMux, Transport,
-    UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_SIZE, UdpPort, UdpRecvOutcome, build_client_quic_config,
+    Clock, ConnectRacer, FALLBACK_DELAY, RacerAction, SystemClock, TLS_MUX_SCRATCH_BYTES, TlsMux, Transport,
+    UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_BYTES, UdpPort, UdpRecvOutcome, build_client_quic_config,
     build_client_tls_config, is_read_event, is_write_event,
 };
 
@@ -44,6 +44,7 @@ use super::{
 };
 use crate::os::socket::connect_tcp_socket;
 use crate::pins::PinExpectation;
+use crate::view::calculate_us_between;
 use nak_abi::rotation::PublisherIdentity;
 
 const WAKER: Token = Token(0);
@@ -52,13 +53,12 @@ const FIRST_TCP: usize = 16;
 const EVENT_CAPACITY: usize = 64;
 const UDP_RETRY_PAUSE: Duration = Duration::from_millis(100);
 const MAX_CACHED_ORIGINS: usize = 64;
-const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
+const TCP_READ_BUFFER_BYTES: usize = 64 * 1024;
 const UDP_DATAGRAMS_PER_TURN: usize = 64;
 const TURN_BUDGET: TurnBudget = TurnBudget {
-    tcp_bytes: TCP_READ_BUFFER_SIZE,
+    tcp_bytes: TCP_READ_BUFFER_BYTES,
     udp_datagrams: UDP_DATAGRAMS_PER_TURN,
 };
-const MICROS_PER_SEC: f64 = 1e6;
 const BUSY_BUCKET_HALVES: u32 = 64;
 const BUSY_RETRY_FLOOR_HALVES: u32 = 32;
 const BUSY_TOKEN_HALVES: u32 = 2;
@@ -173,10 +173,10 @@ impl NetLoop {
             closing: Vec::new(),
             next_token: FIRST_TCP,
             buffers: Buffers {
-                recv: vec![0; UDP_RECV_BUFFER_SIZE],
+                recv: vec![0; UDP_RECV_BUFFER_BYTES],
                 send: Vec::new(),
-                tcp_read: vec![0; TCP_READ_BUFFER_SIZE],
-                scratch: vec![0; TLS_MUX_SCRATCH_SIZE],
+                tcp_read: vec![0; TCP_READ_BUFFER_BYTES],
+                scratch: vec![0; TLS_MUX_SCRATCH_BYTES],
             },
             ready_reads: VecDeque::new(),
             ready_udp: VecDeque::new(),
@@ -198,8 +198,8 @@ impl NetLoop {
             let timeout = if self.has_ready_reads() {
                 Some(Duration::ZERO)
             } else {
-                let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
-                self.find_next_deadline(now, now_secs)
+                let unix_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
+                self.find_next_deadline(now, unix_secs)
                     .map(|at| at.saturating_duration_since(now))
             };
             if let Err(error) = self.poll.poll(&mut events, timeout)
@@ -457,9 +457,9 @@ impl NetLoop {
             let Some(sent) = job.sent else {
                 return;
             };
-            let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
+            let unix_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
             let mut phase = mem::replace(&mut origin.phase, Phase::Resolving);
-            if let Some(conn) = (phase.find_conn_mut(sent.stream)).filter(|conn| !conn.is_expired(now_secs)) {
+            if let Some(conn) = (phase.find_conn_mut(sent.stream)).filter(|conn| !conn.is_expired(unix_secs)) {
                 for signal in conn.set_read_demand(sent.stream, room) {
                     origin.apply_signal(conn, signal, now, &self.results, &self.wake, self.draw_wait);
                 }
@@ -569,8 +569,8 @@ impl NetLoop {
         last_error: Option<LoadError>,
         now: Instant,
     ) -> Result<Box<Race>, LoadError> {
-        let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
-        let configs = self.configs.find_or_build(key, now_secs)?;
+        let unix_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
+        let configs = self.configs.find_or_build(key, unix_secs)?;
         let mut race = Box::new(Race {
             address,
             remaining,
@@ -801,16 +801,16 @@ impl NetLoop {
     }
 
     fn step_origin(&mut self, key: &OriginKey, origin: &mut Origin, now: Instant) -> bool {
-        let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
+        let unix_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
         origin.expire_jobs(now, &self.results, &self.wake);
         let phase = match mem::replace(&mut origin.phase, Phase::Resolving) {
             Phase::Resolving => Some(Phase::Resolving),
-            Phase::Racing(race) => match self.step_race(key, origin, race, now, now_secs) {
+            Phase::Racing(race) => match self.step_race(key, origin, race, now, unix_secs) {
                 RaceStep::Racing(race) => Some(Phase::Racing(race)),
                 RaceStep::Won { main, side } => Some(Phase::Live { main, side }),
                 RaceStep::Lost(race) => self.race_next_address(key, origin, *race, now),
             },
-            Phase::Live { main, side } => self.step_live(key, origin, main, side, now, now_secs),
+            Phase::Live { main, side } => self.step_live(key, origin, main, side, now, unix_secs),
         };
         let Some(phase) = phase else {
             return false;
@@ -823,11 +823,11 @@ impl NetLoop {
         );
         origin.quic_lost_at = is_without_quic.then(|| origin.quic_lost_at.unwrap_or(now));
         origin.fail_other_key_calls(&self.results, &self.wake);
-        if self.transports.quic && origin.needs_quic_side(now, now_secs) {
-            self.start_quic_side(key, origin, now, now_secs);
+        if self.transports.quic && origin.needs_quic_side(now, unix_secs) {
+            self.start_quic_side(key, origin, now, unix_secs);
         }
         origin.fail_quic_only_jobs(self.transports.quic, &self.results, &self.wake);
-        origin.fail_crowded_streams(now_secs, &self.results, &self.wake);
+        origin.fail_crowded_streams(unix_secs, &self.results, &self.wake);
         origin.update_keep_alive(now);
         origin.clear_idle_probe();
         self.retire_idle_tcp_side(key, origin, now);
@@ -845,7 +845,7 @@ impl NetLoop {
         origin: &mut Origin,
         mut race: Box<Race>,
         now: Instant,
-        now_secs: u64,
+        unix_secs: u64,
     ) -> RaceStep {
         if race.racer.poll_timeout().is_some_and(|at| at <= now) {
             let action = race.racer.handle_timeout(now);
@@ -868,7 +868,7 @@ impl NetLoop {
             let mut failure = None;
             // @SECURITY The key is judged and recorded where its signal stands in the batch, so a server that connects and
             // closes in one batch of datagrams cannot leave the ticket of an unjudged key in the config of the origin
-            for signal in conn.take_signals(now, now_secs) {
+            for signal in conn.take_signals(now, unix_secs) {
                 match signal {
                     Signal::Connected { not_after } => {
                         let shown = (conn.publisher.as_ref()).expect("a connection reads its key before it signals");
@@ -993,16 +993,16 @@ impl NetLoop {
         mut main: Conn,
         mut side: Option<Conn>,
         now: Instant,
-        now_secs: u64,
+        unix_secs: u64,
     ) -> Option<Phase> {
         if let Some(quic) = side.take_if(|conn| conn.transport() == Transport::Quic) {
-            side = self.step_quic_side(key, origin, &mut main, quic, now, now_secs);
+            side = self.step_quic_side(key, origin, &mut main, quic, now, unix_secs);
         }
         if let Some(tcp) = side.take_if(|conn| conn.transport() == Transport::Tcp) {
-            side = self.step_tcp_side(key, origin, tcp, now, now_secs);
+            side = self.step_tcp_side(key, origin, tcp, now, unix_secs);
         }
         let mut failure = None;
-        for signal in main.take_signals(now, now_secs) {
+        for signal in main.take_signals(now, unix_secs) {
             match signal {
                 Signal::Failed(error) => {
                     failure = Some(error);
@@ -1011,7 +1011,7 @@ impl NetLoop {
                 signal => origin.apply_signal(&mut main, signal, now, &self.results, &self.wake, self.draw_wait),
             }
         }
-        self.hand_off_streams(origin, &mut main, now, now_secs);
+        self.hand_off_streams(origin, &mut main, now, unix_secs);
         // A picture that ended on `main` in this turn frees the budget for a held picture of the side, whose admission
         // ran before it
         if let Some(side) = side.as_mut() {
@@ -1028,13 +1028,13 @@ impl NetLoop {
             None => None,
         };
         let Some(error) = lost else {
-            return self.keep_live(key, origin, main, side, now, now_secs);
+            return self.keep_live(key, origin, main, side, now, unix_secs);
         };
         self.retire_conn(key, main, now);
         if let Some(mut tcp) = side.take_if(|conn| conn.transport() == Transport::Tcp) {
             origin.keep_jobs_sent_on(Transport::Quic, &error, &self.results, &self.wake);
             origin.admit_pictures(&mut tcp, now, &self.results, &self.wake, self.draw_wait);
-            return self.keep_live(key, origin, tcp, None, now, now_secs);
+            return self.keep_live(key, origin, tcp, None, now, unix_secs);
         }
         if let Some(quic) = side {
             self.retire_conn(key, quic, now);
@@ -1053,14 +1053,14 @@ impl NetLoop {
         main: &mut Conn,
         mut side: Conn,
         now: Instant,
-        now_secs: u64,
+        unix_secs: u64,
     ) -> Option<Conn> {
         if side.started + HANDSHAKE_TIMEOUT <= now {
             self.retire_conn(key, side, now);
             return None;
         }
         let mut is_connected = false;
-        for signal in side.take_signals(now, now_secs) {
+        for signal in side.take_signals(now, unix_secs) {
             match signal {
                 Signal::Connected { not_after } => {
                     let Some(shown) = (side.publisher.as_ref())
@@ -1092,13 +1092,13 @@ impl NetLoop {
 
     /// Starts a QUIC side attempt toward the live TCP peer, or records a loss at `now` so waiting `quic_only` jobs fail
     /// in this turn.
-    fn start_quic_side(&mut self, key: &OriginKey, origin: &mut Origin, now: Instant, now_secs: u64) {
+    fn start_quic_side(&mut self, key: &OriginKey, origin: &mut Origin, now: Instant, unix_secs: u64) {
         let address = match &mut origin.phase {
             Phase::Live { main, .. } => main.tcp_mut().and_then(|tcp| tcp.find_peer_address()),
             Phase::Resolving | Phase::Racing(_) => None,
         };
         let attempt = address.and_then(|address| {
-            let configs = self.configs.find_or_build(key, now_secs).ok()?;
+            let configs = self.configs.find_or_build(key, unix_secs).ok()?;
             let server_name = key.host.format_server_name();
             self.connect_quic(address, configs.quic, &server_name, now).ok()
         });
@@ -1114,10 +1114,10 @@ impl NetLoop {
         origin: &mut Origin,
         mut side: Conn,
         now: Instant,
-        now_secs: u64,
+        unix_secs: u64,
     ) -> Option<Conn> {
         let mut failure = None;
-        for signal in side.take_signals(now, now_secs) {
+        for signal in side.take_signals(now, unix_secs) {
             match signal {
                 Signal::Failed(error) => {
                     failure = Some(error);
@@ -1126,7 +1126,7 @@ impl NetLoop {
                 signal => origin.apply_signal(&mut side, signal, now, &self.results, &self.wake, self.draw_wait),
             }
         }
-        self.hand_off_streams(origin, &mut side, now, now_secs);
+        self.hand_off_streams(origin, &mut side, now, unix_secs);
         let Some(error) = failure else {
             return Some(side);
         };
@@ -1138,8 +1138,8 @@ impl NetLoop {
 
     // The expiry ends the streams after the signals of a turn and ahead of their hand-off, so a head or bytes that came in
     // the turn of the expiry reach the guest only as the end of the stream
-    fn hand_off_streams(&self, origin: &mut Origin, conn: &mut Conn, now: Instant, now_secs: u64) {
-        if conn.is_expired(now_secs) {
+    fn hand_off_streams(&self, origin: &mut Origin, conn: &mut Conn, now: Instant, unix_secs: u64) {
+        if conn.is_expired(unix_secs) {
             origin.end_streams(conn, &self.results, &self.wake);
         }
         origin.hand_off_streams(conn, now, &self.results, &self.wake, self.draw_wait);
@@ -1152,11 +1152,11 @@ impl NetLoop {
         mut main: Conn,
         mut side: Option<Conn>,
         now: Instant,
-        now_secs: u64,
+        unix_secs: u64,
     ) -> Option<Phase> {
         // @INVARIANT An expired connection sends no new job and drains its sent jobs for `ORPHAN_ACTION_WAIT` at most, so
         // a slow call does not hold the loads of the origin. A job it still carries then races again or ends
-        if main.is_expired(now_secs) {
+        if main.is_expired(unix_secs) {
             for conn in [Some(&mut main), side.as_mut()].into_iter().flatten() {
                 origin.end_streams(conn, &self.results, &self.wake);
             }
@@ -1314,7 +1314,7 @@ impl NetLoop {
         }
     }
 
-    fn find_next_deadline(&mut self, now: Instant, now_secs: u64) -> Option<Instant> {
+    fn find_next_deadline(&mut self, now: Instant, unix_secs: u64) -> Option<Instant> {
         let mut next: Option<Instant> = None;
         let mut take = |at: Option<Instant>| {
             if let Some(at) = at {
@@ -1343,7 +1343,7 @@ impl NetLoop {
                     .iter()
                     .any(|job| job.is_streaming() && job.sent.is_some_and(|sent| sent.stream.transport() == transport));
                 if carries_stream && let Some(not_after) = conn.not_after {
-                    let wait_secs = not_after.saturating_sub(now_secs).min(MAX_EXPIRY_POLL_SECS);
+                    let wait_secs = not_after.saturating_sub(unix_secs).min(MAX_EXPIRY_POLL_SECS);
                     take(now.checked_add(Duration::from_secs(wait_secs)));
                 }
                 take(conn.expired_at.map(|expired_at| expired_at + ORPHAN_ACTION_WAIT));
@@ -1453,10 +1453,6 @@ fn copy_shown_chain(conn: &Conn) -> PublisherChain {
     (conn.publisher.clone()).unwrap_or_else(|| PublisherChain::from_chain([0; 32], None))
 }
 
-fn calculate_us(from: Instant, to: Instant) -> f64 {
-    to.saturating_duration_since(from).as_secs_f64() * MICROS_PER_SEC
-}
-
 fn draw_random_wait(cap: Duration) -> Duration {
     let cap_ns = cap.as_nanos() as u64;
     let random = getrandom::u64().unwrap_or(cap_ns / 2);
@@ -1555,9 +1551,9 @@ fn build_image_payload(
             tx_bytes: job.tx_bytes,
             rx_bytes: job.rx_bytes,
             timings: LoadTimings {
-                connect_us: calculate_us(job.started, conn.connected_at.unwrap_or(now)),
-                first_byte_us: calculate_us(job.started, job.first_byte_at.unwrap_or(now)),
-                total_us: calculate_us(job.started, now),
+                connect_us: calculate_us_between(job.started, conn.connected_at.unwrap_or(now)),
+                first_byte_us: calculate_us_between(job.started, job.first_byte_at.unwrap_or(now)),
+                total_us: calculate_us_between(job.started, now),
             },
             rtt_us: job.rtt_us,
             is_cached,
@@ -1775,12 +1771,12 @@ impl Origin {
 
     /// Fails the streams that wait while the live connection carries `MAX_STREAM_JOBS` streams, so the calls and loads of
     /// every View on the origin keep the other slots of the connection.
-    fn fail_crowded_streams(&mut self, now_secs: u64, results: &Sender<LoadResult>, wake: &WakeProxy) {
+    fn fail_crowded_streams(&mut self, unix_secs: u64, results: &Sender<LoadResult>, wake: &WakeProxy) {
         let Phase::Live { main, .. } = &self.phase else {
             return;
         };
         let transport = main.transport();
-        if main.is_expired(now_secs) || count_streams_on(&self.jobs, transport) < MAX_STREAM_JOBS {
+        if main.is_expired(unix_secs) || count_streams_on(&self.jobs, transport) < MAX_STREAM_JOBS {
             return;
         }
         self.jobs.retain(|job| {
@@ -1803,12 +1799,12 @@ impl Origin {
         });
     }
 
-    fn needs_quic_side(&self, now: Instant, now_secs: u64) -> bool {
+    fn needs_quic_side(&self, now: Instant, unix_secs: u64) -> bool {
         let Phase::Live { main, side: None } = &self.phase else {
             return false;
         };
         main.transport() == Transport::Tcp
-            && !main.is_expired(now_secs)
+            && !main.is_expired(unix_secs)
             && self
                 .quic_lost_at
                 .is_some_and(|lost_at| now >= lost_at + QUIC_RETRY_PAUSE)
@@ -2366,10 +2362,10 @@ impl ConfigCache {
         }
     }
 
-    fn find_or_build(&mut self, key: &OriginKey, now_secs: u64) -> Result<Configs, LoadError> {
+    fn find_or_build(&mut self, key: &OriginKey, unix_secs: u64) -> Result<Configs, LoadError> {
         // @SECURITY Evict configs once their last seen delegation expires so expired tickets cannot send 0-RTT data
         self.entries
-            .retain(|_, entry| entry.not_after.is_none_or(|not_after| now_secs < not_after));
+            .retain(|_, entry| entry.not_after.is_none_or(|not_after| unix_secs < not_after));
         self.uses += 1;
         if !self.entries.contains_key(key) {
             if self.entries.len() >= MAX_CACHED_ORIGINS
@@ -2477,8 +2473,8 @@ impl NetLoop {
 
     /// The QUIC client config the origin of `remote` keeps, whose tickets a later connection resumes with.
     pub(crate) fn find_quic_config(&mut self, remote: &RemoteAddress) -> ClientConfig {
-        let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
-        let configs = self.configs.find_or_build(&build_origin_key(remote), now_secs);
+        let unix_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
+        let configs = self.configs.find_or_build(&build_origin_key(remote), unix_secs);
         configs.expect("a simulated origin builds its configs").quic
     }
 
@@ -2524,8 +2520,8 @@ impl NetLoop {
 
     /// The next time the loop has work, with its wall-clock time read on the clock of the simulation.
     pub(crate) fn find_simulated_deadline(&mut self, now: Instant) -> Option<Instant> {
-        let now_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
-        self.find_next_deadline(now, now_secs)
+        let unix_secs = self.clock.unix_secs().unwrap_or(u64::MAX);
+        self.find_next_deadline(now, unix_secs)
     }
 
     /// The QUIC connections of the loop, racing, live and closing, which a server in memory trades datagrams with.

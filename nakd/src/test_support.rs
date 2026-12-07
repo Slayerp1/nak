@@ -197,7 +197,7 @@ impl LoopSocket {
     /// Fires the writable readiness of a socket whose last flush blocked, which queues its flush.
     pub(crate) fn wake_writable(&mut self, core: &mut ServerCore) {
         if mem::take(&mut self.is_write_armed) && self.is_held {
-            core.schedule_link_flush(self.id);
+            core.enqueue_link(self.id);
         }
     }
 }

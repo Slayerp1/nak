@@ -48,7 +48,7 @@ fn an_upload_held_for_its_handler_leaves_an_uncounted_part_flat_in_the_size_of_t
 #[test]
 fn a_reply_read_to_its_last_byte_but_one_stays_counted_whole_up_to_64_kib_and_past_it() {
     for transport in [Transport::Quic, Transport::Tcp] {
-        for sizes in [[16 << 10, RESPONSE_CHUNK_SIZE], [1 << 20, 4 << 20]] {
+        for sizes in [[16 << 10, RESPONSE_CHUNK_BYTES], [1 << 20, 4 << 20]] {
             assert_flat(&format!("reply {transport:?}"), sizes, 1, |size, stop| {
                 run_reply(transport, size, stop)
             });
@@ -148,7 +148,7 @@ fn a_client_that_stops_or_leaves_a_reply_leaves_an_uncounted_part_flat() {
 fn a_closed_quic_peer_keeps_its_unacked_chunks_counted_until_drained() {
     assert_flat(
         "closed QUIC peer",
-        [2 * STATIC_CHUNK_SIZE, 8 * STATIC_CHUNK_SIZE],
+        [2 * STATIC_CHUNK_BYTES, 8 * STATIC_CHUNK_BYTES],
         1,
         run_closed_peer,
     );
@@ -234,9 +234,11 @@ impl Link {
         match self {
             Self::Quic(client) => Key::Quic(harness.send_quic(client, request, true)),
             Self::Tcp(client, ended) => {
-                let head = RequestHeader::from_le_bytes(request[..REQUEST_SIZE].try_into().unwrap());
-                let head_len =
-                    REQUEST_SIZE + usize::from(head.slug_len) + usize::from(head.path_len) + usize::from(head.meta_len);
+                let head = RequestHeader::from_le_bytes(request[..REQUEST_BYTES].try_into().unwrap());
+                let head_len = REQUEST_BYTES
+                    + usize::from(head.slug_len)
+                    + usize::from(head.path_len)
+                    + usize::from(head.meta_len);
                 let is_head_only = head_len == request.len();
                 let mux = client.link.mux_mut();
                 let stream = mux
@@ -414,7 +416,7 @@ fn run_reply(transport: Transport, size: usize, stop: Stop) -> Option<isize> {
             let mut client = harness.connect_quic(build_quic_config());
             let meter = HeapMeter::start(&harness);
             let stream = client.write(&request, true);
-            let target = (RESPONSE_SIZE + size).saturating_sub(1 + QUIC_WINDOW);
+            let target = (RESPONSE_BYTES + size).saturating_sub(1 + QUIC_WINDOW);
             read_quic_up_to(&mut harness, &mut client, stream, target);
             if stop == Stop::At(0) {
                 return Some(meter.read_uncounted(&harness, client));
@@ -452,7 +454,7 @@ fn run_stream_chunk(transport: Transport, size: usize, stop: Stop) -> Option<isi
             let writer = hub.lock().unwrap().pop().unwrap();
             assert_eq!(writer.try_send_chunk(vec![6u8; size]), Ok(()));
             deliver_stream_ready(&mut harness);
-            let target = (RESPONSE_SIZE + size).saturating_sub(1 + QUIC_WINDOW);
+            let target = (RESPONSE_BYTES + size).saturating_sub(1 + QUIC_WINDOW);
             read_quic_up_to(&mut harness, &mut client, stream, target);
             if stop == Stop::At(0) {
                 return Some(meter.read_uncounted(&harness, (client, writer)));
@@ -592,7 +594,7 @@ fn run_start_gate(transport: Transport, size: usize, stop: Stop) -> Option<isize
         harness
             .core
             .shared()
-            .try_acquire_router_job(None, STATIC_CHUNK_SIZE)
+            .try_acquire_router_job(None, STATIC_CHUNK_BYTES)
             .ok()
     })
     .collect();
@@ -697,7 +699,7 @@ fn run_upstream_answer(transport: Transport, size: usize, stop: Stop) -> Option<
         link.settle(&mut harness);
         return Some(meter.read_uncounted(&harness, link));
     }
-    let mut fed = harness.feed_upstream(id, &reply[..RESPONSE_SIZE]);
+    let mut fed = harness.feed_upstream(id, &reply[..RESPONSE_BYTES]);
     if stop == Stop::At(2) {
         link.settle(&mut harness);
         return Some(meter.read_uncounted(&harness, link));
@@ -811,7 +813,7 @@ fn measure_connection(transport: Transport) -> ConnectionCost {
         harness
             .core
             .shared()
-            .try_acquire_router_job(None, STATIC_CHUNK_SIZE)
+            .try_acquire_router_job(None, STATIC_CHUNK_BYTES)
             .ok()
     })
     .collect();

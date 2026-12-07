@@ -510,14 +510,14 @@ fn a_static_file_held_at_byte_65_535_of_its_chunk_is_past_the_floor_and_reset_at
  {
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut scene = StarvedScene::new(transport);
-        let file = vec![4u8; STATIC_CHUNK_SIZE];
+        let file = vec![4u8; STATIC_CHUNK_BYTES];
         std::fs::write(scene.harness.dir.path().join("chunk.bin"), file).unwrap();
         let mut holder = Holder::stall_at_last_byte(
             &mut scene.harness,
             transport,
             ipv4_client(20, 50_000),
             b"/chunk.bin",
-            STATIC_CHUNK_SIZE,
+            STATIC_CHUNK_BYTES,
         );
         assert!(
             holder
@@ -544,7 +544,7 @@ fn a_stream_held_at_byte_65_535_of_its_chunk_of_64_kib_keeps_that_chunk_counted_
  {
     for transport in [Transport::Quic, Transport::Tcp] {
         let router = build_stall_router().stream("/feed", CONTENT_BYTES, |_, writer| {
-            writer.try_send_chunk(vec![4u8; RESPONSE_CHUNK_SIZE]).unwrap();
+            writer.try_send_chunk(vec![4u8; RESPONSE_CHUNK_BYTES]).unwrap();
             writer.try_send_chunk(vec![4u8; STREAM_TAIL]).unwrap();
             Ok(())
         });
@@ -555,7 +555,7 @@ fn a_stream_held_at_byte_65_535_of_its_chunk_of_64_kib_keeps_that_chunk_counted_
             transport,
             ipv4_client(20, 50_000),
             &open,
-            RESPONSE_CHUNK_SIZE,
+            RESPONSE_CHUNK_BYTES,
         );
         assert!(
             holder
@@ -956,18 +956,18 @@ fn a_head_that_waits_for_a_router_thread_on_free_memory_or_for_router_reserved_b
         ..ServerLimits::default()
     });
     let cap = shared.rules().cap;
-    let jobs: Vec<_> = std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).ok()).collect();
+    let jobs: Vec<_> = std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_BYTES).ok()).collect();
     let head = park_in_server_line(
         &shared,
         0,
         IpKey::V4(9),
-        AskTest::Start(RouteBound::new(STATIC_CHUNK_SIZE)),
+        AskTest::Start(RouteBound::new(STATIC_CHUNK_BYTES)),
     );
     assert_eq!(shared.check_head(Gate::Start, 2, Some(0)), None);
     assert!(!shared.has_running_clock(), "a head that waits for a router thread");
     drop((head, jobs));
 
-    let job = shared.try_acquire_router_job(None, STATIC_CHUNK_SIZE).unwrap();
+    let job = shared.try_acquire_router_job(None, STATIC_CHUNK_BYTES).unwrap();
     let mut full = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     full.sync_memory(cap, 0);
     let head = park_in_server_line(&shared, 0, IpKey::V4(9), AskTest::Start(RouteBound::new(cap / 2)));
@@ -1103,7 +1103,7 @@ fn a_job_at_an_address_that_runs_one_asserts_its_address_with_the_room_past_its_
     let (_polls, shared) = build_shared_with_polls(build_job_limits());
     let guard = shared.admit_tcp(IpKey::V4(77), Instant::now()).unwrap();
     let ip = guard.ip_counters().unwrap().clone();
-    let job = shared.try_acquire_router_job(Some(&ip), STATIC_CHUNK_SIZE).unwrap();
+    let job = shared.try_acquire_router_job(Some(&ip), STATIC_CHUNK_BYTES).unwrap();
     shared.assert_address(Gate::Start, shared.rules().ip_cap, &ip, 1, true);
     assert!(!ip.clock().is_running(), "a bound of the share beside a running job");
     drop((job, guard));
@@ -1117,11 +1117,11 @@ fn an_ask_held_at_its_address_asserts_the_share_lifted_by_the_waiting_bytes_of_t
     let waiting = ip_cap / 2 + SENT_PART;
     guard.sync_memory(ip_cap, waiting);
     let ip = guard.ip_counters().unwrap().clone();
-    assert!(!shared.assert_address(Gate::Start, STATIC_CHUNK_SIZE, &ip, 1, true));
+    assert!(!shared.assert_address(Gate::Start, STATIC_CHUNK_BYTES, &ip, 1, true));
     shared.step_clocks(2);
     assert_eq!(
         ip.clock().pass_below(),
-        ip_cap + (waiting - ip_cap / 2) - STATIC_CHUNK_SIZE
+        ip_cap + (waiting - ip_cap / 2) - STATIC_CHUNK_BYTES
     );
 }
 
@@ -1453,7 +1453,10 @@ fn an_upload_whose_handler_answers_inside_the_window_and_whose_client_reads_the_
 fn a_static_reply_that_a_pass_resets_while_its_next_chunk_is_read_stays_counted_until_the_read_lands_and_ends_there_on_quic()
  {
     let mut scene = StarvedScene::new(Transport::Quic);
-    scene.harness.dir.write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_SIZE]);
+    scene
+        .harness
+        .dir
+        .write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_BYTES]);
     scene.harness.hold_jobs = true;
     let mut holder = Holder::stall(
         &mut scene.harness,
@@ -1486,10 +1489,10 @@ fn a_static_reply_that_a_pass_resets_while_its_next_chunk_is_read_stays_counted_
             .is_some_and(|exchange| matches!(exchange.body_flow, BodyFlow::InFlight(Some(_)))),
         "the reset keeps the exchange while its read is in flight"
     );
-    assert!(ip.memory() >= STATIC_CHUNK_SIZE, "the chunk in flight stays counted");
+    assert!(ip.memory() >= STATIC_CHUNK_BYTES, "the chunk in flight stays counted");
     run_next_disk_job(harness);
     assert!(holder.find_exchange(harness).is_none(), "the read that lands ends it");
-    assert!(ip.memory() < STATIC_CHUNK_SIZE);
+    assert!(ip.memory() < STATIC_CHUNK_BYTES);
     assert!(matches!(holder.read(harness), Seen::Reset(_, ERR_BUSY)));
 }
 
@@ -1574,7 +1577,7 @@ impl Holder {
     ) -> Self {
         let mut client = match transport {
             Transport::Quic => {
-                let config = build_window_config(RESPONSE_SIZE + reply_len - 1);
+                let config = build_window_config(RESPONSE_BYTES + reply_len - 1);
                 Client::from_link(Link::Quic(harness.connect_quic_at(config, addr)))
             }
             Transport::Tcp => Client::connect_at(harness, transport, addr),

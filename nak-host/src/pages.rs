@@ -164,6 +164,7 @@ const SEARCH_URL_INFO: u64 = id("settings_default_search_url_info");
 const REGISTER: u64 = id("settings_register");
 const UNREGISTER: u64 = id("settings_unregister");
 const INSTALL: u64 = id("settings_install");
+const UNINSTALL: u64 = id("settings_uninstall");
 const MOVE_DATA_DIR: u64 = id("settings_move_data_dir");
 const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
@@ -657,6 +658,7 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         REGISTER => SettingsAction::Register,
         UNREGISTER => SettingsAction::Unregister,
         INSTALL => SettingsAction::Install,
+        UNINSTALL => SettingsAction::Uninstall,
         MOVE_DATA_DIR => SettingsAction::MoveDataDir,
         FIRST_RUN_INSTALL_SHORTCUT => SettingsAction::ToggleInstallShortcut,
         FIRST_RUN_INSTALL_REGISTERS => SettingsAction::ToggleInstallRegisters,
@@ -1666,27 +1668,27 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
 
 // Returns whether the row is on the page, which a system without the folder of the installed copy leaves out
 fn write_install_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, installation: &Installation) -> bool {
-    let (exe, can_install) = match installation {
+    let exe = match installation {
         Installation::Unavailable => return false,
-        Installation::NotInstalled { exe } | Installation::AnotherCopy { exe } => (exe, true),
-        Installation::ThisCopy { exe } => (exe, false),
+        Installation::NotInstalled { exe } | Installation::AnotherCopy { exe } | Installation::ThisCopy { exe } => exe,
     };
     let dir = exe.parent().unwrap_or(exe).display().to_string();
     let notes = match installation {
         Installation::ThisCopy { .. } => [format!("This copy runs from {dir}"), UNINSTALL_NOTE.to_owned()],
         Installation::AnotherCopy { .. } => [
             format!("A copy is installed in {dir}"),
-            "Install replaces that copy with this one".to_owned(),
+            "Uninstall removes that copy, and the settings stay".to_owned(),
         ],
-        _ => [
-            format!("Copies nak to {dir}. No admin rights needed."),
-            INSTALL_NOTE.to_owned(),
-        ],
+        _ => [format!("Copies nak to {dir}"), INSTALL_NOTE.to_owned()],
     };
     let notes = notes.each_ref().map(String::as_str);
     write_setting(ui, styles, "Install nak on this computer", &notes, |ui| {
-        if can_install {
-            write_button(ui, INSTALL, "Install", true);
+        // The installed copy leaves its own removal to the system, since a window whose exe moved away would register or
+        // install a path that is gone
+        match installation {
+            Installation::NotInstalled { .. } => write_button(ui, INSTALL, "Install", true),
+            Installation::AnotherCopy { .. } => write_button(ui, UNINSTALL, "Uninstall", true),
+            _ => {}
         }
     });
     true
@@ -2004,9 +2006,9 @@ mod tests {
         }
     }
 
-    // Catches an Install button on the installed copy or on a system without the folder of the installed copy, a row
-    // that does not name that folder, a move button for a folder named by --data-dir, and a move button that names the
-    // other direction
+    // Catches an Install or Uninstall button on the installed copy, an Install button once a copy is installed, a row that
+    // does not name that folder, a move button for a folder named by --data-dir, and a move button that names the other
+    // direction
     #[test]
     fn the_install_row_and_the_move_button_show_only_where_they_can_act() {
         let collect = |settings: &SettingsState| {
@@ -2015,7 +2017,12 @@ mod tests {
             HostPage::Settings.build(&mut ui, settings, &mut DeterministicAtlas::default());
             let actions: Vec<SettingsAction> = (solver.elements().iter())
                 .filter_map(|element| find_settings_action(element.id, &settings.values))
-                .filter(|action| matches!(action, SettingsAction::Install | SettingsAction::MoveDataDir))
+                .filter(|action| {
+                    matches!(
+                        action,
+                        SettingsAction::Install | SettingsAction::Uninstall | SettingsAction::MoveDataDir
+                    )
+                })
                 .collect();
             let texts: Vec<String> = (0..solver.elements().len())
                 .map(|index| solver.get_element_text(index).to_owned())
@@ -2026,14 +2033,20 @@ mod tests {
         let dir = exe.parent().unwrap().display().to_string();
         let mut settings = SettingsState::default();
         assert_eq!(collect(&settings).0, []);
-        for (installation, can_install) in [
-            (Installation::NotInstalled { exe: exe.clone() }, true),
-            (Installation::AnotherCopy { exe: exe.clone() }, true),
-            (Installation::ThisCopy { exe: exe.clone() }, false),
+        for (installation, buttons) in [
+            (
+                Installation::NotInstalled { exe: exe.clone() },
+                &[SettingsAction::Install][..],
+            ),
+            (
+                Installation::AnotherCopy { exe: exe.clone() },
+                &[SettingsAction::Uninstall],
+            ),
+            (Installation::ThisCopy { exe: exe.clone() }, &[]),
         ] {
             settings.installation = installation;
             let (actions, texts) = collect(&settings);
-            assert_eq!(actions.contains(&SettingsAction::Install), can_install);
+            assert_eq!(actions, buttons);
             assert!(texts.iter().any(|text| text.contains(&dir)));
         }
 

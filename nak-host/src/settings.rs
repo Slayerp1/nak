@@ -15,7 +15,7 @@ use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::open_in_shell;
-use crate::os::install::{InstallChoices, Installation, install, read_installation};
+use crate::os::install::{InstallChoices, Installation, install, read_installation, uninstall};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, find_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
 
@@ -138,6 +138,7 @@ pub enum SettingsAction {
     Register,
     Unregister,
     Install,
+    Uninstall,
     MoveDataDir,
     ToggleInstallShortcut,
     ToggleInstallRegisters,
@@ -281,8 +282,8 @@ impl SettingsState {
                 let value = if self.values.shows_tab_dots { OFF } else { ON };
                 self.write_key(TAB_DOTS_KEY, value);
             }
-            SettingsAction::Register => self.change_registration(register),
-            SettingsAction::Unregister => self.change_registration(unregister),
+            SettingsAction::Register => self.change_system(register),
+            SettingsAction::Unregister => self.change_system(unregister),
             SettingsAction::Install => {
                 if self.uses_system {
                     let choices = InstallChoices {
@@ -293,6 +294,7 @@ impl SettingsState {
                     self.refresh_system();
                 }
             }
+            SettingsAction::Uninstall => self.change_system(uninstall),
             SettingsAction::MoveDataDir => self.move_data_dir(),
             SettingsAction::ToggleInstallShortcut
             | SettingsAction::ToggleInstallRegisters
@@ -454,7 +456,7 @@ impl SettingsState {
         self.set_text(text);
     }
 
-    fn change_registration(&mut self, change: fn() -> Result<(), String>) {
+    fn change_system(&mut self, change: fn() -> Result<(), String>) {
         if self.uses_system {
             self.error = change().err();
             self.refresh_system();

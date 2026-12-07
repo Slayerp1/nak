@@ -28,8 +28,8 @@ pub use anchor::Anchor;
 use anchor::find_subtree_end;
 use bytemuck::{Pod, Zeroable};
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_TAKES_POINTER, A11Y_TIP_WHEN_CUT, A11Y_TOGGLED,
-    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
+    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER, A11Y_TIP_WHEN_CUT,
+    A11Y_TOGGLED, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
     ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS,
     CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
     CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
@@ -116,6 +116,9 @@ const COMPACT_BOUNDARY_BITS: u32 =
 // The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
 // reserved bits
 const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
+// The bits of `a11y_flags` this Host refuses, the reserved bits and `A11Y_READ_ONLY`, since a text input of this Host
+// takes edits
+const UNSUPPORTED_A11Y_BITS: u16 = !A11Y_KNOWN_BITS | A11Y_READ_ONLY;
 // The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind, a scroll, the stick to the bottom,
 // a sticky axis, which a top layer sets too, and `LAYOUT_OPTIONAL`
 const MARKED_ELEMENT_BITS: u32 = LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM | STICKY_BITS | LAYOUT_OPTIONAL;
@@ -133,7 +136,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         0,
         0,
         UNSUPPORTED_DIR_AND_LEVEL_BITS,
-        !A11Y_KNOWN_BITS,
+        UNSUPPORTED_A11Y_BITS,
     ),
     element_bytes(
         CONTAINER_MODE_MASK | CROSS_ALIGN_MASK | WATCH_MASK | LEAF_KIND_MASK,
@@ -7946,7 +7949,7 @@ fn has_unsupported_semantics(elem: &UiElement) -> bool {
     (elem.role > MAX_ROLE)
         | ((elem.dir_and_level & UNSUPPORTED_DIR_AND_LEVEL_BITS) != 0)
         | ((elem.dir_and_level & HEADING_LEVEL_MASK) > MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT)
-        | ((elem.a11y_flags & !A11Y_KNOWN_BITS) != 0)
+        | ((elem.a11y_flags & UNSUPPORTED_A11Y_BITS) != 0)
 }
 
 // @INVARIANT No field has `DISABLED_ID`, so the focused field never has the id that every disabled control answers for

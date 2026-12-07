@@ -294,7 +294,8 @@ pub const A11Y_SELECTED: u16 = 1 << 2;
 pub const A11Y_EXPANDED: u16 = 1 << 3;
 /// Marks an input or form control as failing validation (`1 << 4`).
 pub const A11Y_INVALID: u16 = 1 << 4;
-/// Marks a text input as focusable and selectable while blocking edits (`1 << 5`).
+/// Held for a text input that is focusable and selectable while blocking edits (`1 << 5`). Pass 0 of this version
+/// refuses it.
 pub const A11Y_READ_ONLY: u16 = 1 << 5;
 /// Masks a single-line text input as a password: renders `•` per character, blocks copy, cut, and IME access, and moves
 /// or selects across the value as one word. Pass 0 rejects this flag on a `LAYOUT_TEXT_WRAP` text input. Other elements

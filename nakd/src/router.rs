@@ -427,7 +427,13 @@ pub(crate) struct RouterStart {
 
 impl RouterStart {
     /// Hands the start to the router threads once it passed its gate, which takes its bytes out of the waiting bytes.
-    pub(crate) fn into_job(mut self, target: ExchangeTarget, slot: RouterJobSlot) -> (RouterJob, LeaseHandle) {
+    /// The job counts in `jobs_out` until its completion is handled or a cancel takes it before a router thread does.
+    pub(crate) fn into_job(
+        mut self,
+        target: ExchangeTarget,
+        slot: RouterJobSlot,
+        jobs_out: &Arc<AtomicUsize>,
+    ) -> (RouterJob, LeaseHandle) {
         self.guard.pass_gate();
         let lease = Arc::new(JobLease(AtomicU8::new(JOB_QUEUED)));
         let job = RouterJob {
@@ -443,7 +449,12 @@ impl RouterStart {
             route_bound: self.route.route_bound,
             slot,
         };
-        (job, LeaseHandle(lease))
+        jobs_out.fetch_add(1, Ordering::Relaxed);
+        let handle = LeaseHandle {
+            lease,
+            jobs_out: jobs_out.clone(),
+        };
+        (job, handle)
     }
 }
 
@@ -522,13 +533,22 @@ impl StartedJob {
 }
 
 /// The hold of the I/O thread on a job it handed to the router threads. Dropping it cancels a job still queued.
-pub(crate) struct LeaseHandle(Arc<JobLease>);
+pub(crate) struct LeaseHandle {
+    lease: Arc<JobLease>,
+    jobs_out: Arc<AtomicUsize>,
+}
 
 impl LeaseHandle {
-    /// Moves a queued job to cancelled, so the router thread drops it without running its handler. Returns `false`
-    /// when the handler already runs and the stream waits for its completion.
+    /// Moves a queued job to cancelled, so the router thread drops it without running its handler and without a
+    /// completion, and takes it out of the jobs out of its I/O thread. Returns `false` when the handler already runs
+    /// and the stream waits for its completion.
     pub(crate) fn try_cancel(&self) -> bool {
-        self.0.try_move(JOB_QUEUED, JOB_CANCELLED)
+        let is_cancelled = self.lease.try_move(JOB_QUEUED, JOB_CANCELLED);
+        if is_cancelled {
+            let out = self.jobs_out.fetch_sub(1, Ordering::Relaxed);
+            debug_assert!(out > 0, "a cancel without a job out");
+        }
+        is_cancelled
     }
 }
 

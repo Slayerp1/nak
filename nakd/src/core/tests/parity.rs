@@ -13,6 +13,7 @@ use super::upstreams::{Client, Key, Link, PREFIXED, Seen, UPSTREAM};
 use super::*;
 use crate::limits::{OpenFileGuard, RouterJobSlot};
 use crate::router::{AppError, Reply as RouteReply};
+use crate::startup::BackendOptions;
 use crate::stream::StreamWriter;
 use crate::test_support::{LoopSocket, build_test_backend, flush_ready_links};
 
@@ -576,7 +577,7 @@ impl Run {
 
     fn hold_sockets(&mut self, is_stream: bool) {
         let shared = self.harness.core.shared().clone();
-        while let SocketAcquire::Acquired(slot) = shared.try_acquire_upstream_socket(None, is_stream) {
+        while let Ok(Some(slot)) = shared.try_acquire_upstream_socket(None, is_stream) {
             self.held.sockets.push(slot);
         }
     }
@@ -1329,7 +1330,12 @@ pub(super) struct GatewayBridge {
 
 impl GatewayBridge {
     fn new(limits: ServerLimits, router: Router) -> Self {
-        let configs = build_test_backend(limits, None, router).configs;
+        let options = BackendOptions {
+            max_memory_bytes: limits.max_memory_bytes,
+            max_connections: limits.max_connections,
+            ..BackendOptions::new("127.0.0.1:0")
+        };
+        let configs = build_test_backend(&options, None, router).configs;
         let backend = ServerCore::new(Arc::default(), &configs, 0, true);
         let poll = Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());

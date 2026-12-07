@@ -461,8 +461,9 @@ fn measure_net_router_queries_embedded_and_behind_an_upstream() {
     let folder = create_folder("measure-upstream", &[("index.nak", &image)]);
     let build_router = || Router::new().query("/items", |_| Ok(Reply::bytes(Bytes::from(vec![7; ROUTE_REPLY_BYTES]))));
     let embedded = LocalServer::start_with_router(&folder.path, &TEST_KEY, build_loopback_limits(), build_router());
-    let backend = Server::start_backend(&BackendOptions::new("127.0.0.1:0"), build_router())
-        .expect("a Router served as a backend");
+    let mut options = BackendOptions::new("127.0.0.1:0");
+    options.max_memory_per_ip_bytes = Some(options.max_memory_bytes);
+    let backend = Server::start_backend(&options, build_router()).expect("a Router served as a backend");
     let backend_address = SocketAddr::from((Ipv4Addr::LOCALHOST, backend.port()));
     let gateway = LocalServer::start_with_upstream(&folder.path, &TEST_KEY, build_loopback_limits(), backend_address);
     for (place, server) in [("embedded", &embedded), ("behind nakd --upstream", &gateway)] {

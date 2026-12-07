@@ -594,7 +594,9 @@ fn an_upstream_socket_that_passed_read_reads_its_chunk_beside_an_ask_of_another_
         client.read(&mut harness, key);
         let mut filler = fill_memory_of_another_ip(&harness, 0);
         assert_eq!(harness.core.poll_upstream_read(id, harness.now), 0, "{transport:?}");
-        let other = park_in_server_line(&shared, 1, IpKey::V4(10), AskTest::Read);
+        let mut full = shared.admit_tcp(IpKey::V4(10), harness.now).unwrap();
+        full.sync_memory(shared.rules().ip_cap, 0);
+        let other = park_ask_in_server_line(&shared, build_ask(1, IpKey::V4(10), AskTest::Read, full.ip_counters()));
         filler.sync_memory(0, 0);
         harness.core.resume_memory_paused(harness.now);
         assert_eq!(
@@ -615,7 +617,7 @@ fn an_upstream_socket_that_passed_read_reads_its_chunk_beside_an_ask_of_another_
         );
         assert!(harness.core.jobs.upstreams.conns[&id].is_parked_at_gate());
         assert_eq!(shared.line_count(Gate::Read), 2, "{transport:?}");
-        drop((other, filler));
+        drop((other, filler, full));
     }
 }
 
@@ -1038,7 +1040,7 @@ fn a_freed_socket_slot_wakes_the_thread_of_the_head_of_upstream() {
     let mut held = hold_sockets(&shared, cap);
     assert!(matches!(
         shared.try_acquire_upstream_socket(None, false),
-        SocketAcquire::Blocked(Refusal::Server)
+        Err(Refusal::Server)
     ));
     let head = park_in_server_line(&shared, 1, IpKey::V4(9), AskTest::Upstream { is_stream: false });
     held.pop();
@@ -2685,7 +2687,7 @@ fn hold_ip_sockets(
 ) -> Vec<UpstreamSlot> {
     (0..count)
         .map(|_| match shared.try_acquire_upstream_socket(ip_counters, false) {
-            SocketAcquire::Acquired(slot) => slot,
+            Ok(Some(slot)) => slot,
             _ => panic!("a free socket slot"),
         })
         .collect()

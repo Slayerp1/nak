@@ -1235,8 +1235,7 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
 }
 
 fn start_backend_loop(router: Router, router_pool: Arc<WorkerPool<RouterJob>>) -> (IoLoop, SocketAddr) {
-    let limits = BackendOptions::new("127.0.0.1:0").build_limits().unwrap();
-    let configs = build_test_backend(limits, None, router).configs;
+    let configs = build_test_backend(&BackendOptions::new("127.0.0.1:0"), None, router).configs;
     let listen = parse_listen_address("127.0.0.1:0").unwrap();
     let (mut workers, port) = bind_gateway_listeners(&listen, 1).unwrap();
     let poll = Poll::new().unwrap();

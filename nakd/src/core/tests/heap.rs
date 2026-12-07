@@ -617,7 +617,7 @@ fn run_socket_gate(transport: Transport, size: usize, stop: Stop) -> Option<isiz
     let slots: Vec<UpstreamSlot> =
         std::iter::from_fn(
             || match harness.core.shared().try_acquire_upstream_socket(None, false) {
-                SocketAcquire::Acquired(slot) => Some(slot),
+                Ok(Some(slot)) => Some(slot),
                 _ => None,
             },
         )

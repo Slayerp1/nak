@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::IpKey;
 
-/// The asks that wait at one gate. The head is the front ask with the smallest `(finish, seq)` among the front asks of
-/// the addresses, and `vtime` follows the smallest start among them.
+/// The asks that wait at one gate. The head is the front ask with the smallest `(finish, in_flight, seq)` among the
+/// front asks of the addresses, and `vtime` follows the smallest start among them.
 #[rustfmt::skip]
 pub(crate) struct GateLine<T> {
     entries          : HashMap<IpKey, LineEntry<T>>,
@@ -32,7 +32,15 @@ impl<T> GateLine<T> {
         }
     }
 
-    pub(crate) fn enter(&mut self, key: IpKey, need: usize, payload: T) -> u64 {
+    /// Enters an ask of `key`. An address without a waiting ask takes the flag that `read_in_flight` reads from the
+    /// ask, whether it runs work at the gate, and an address with one keeps its flag without a read.
+    pub(crate) fn enter(
+        &mut self,
+        key: IpKey,
+        need: usize,
+        read_in_flight: impl FnOnce(&T) -> bool,
+        payload: T,
+    ) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
         if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
@@ -48,6 +56,7 @@ impl<T> GateLine<T> {
                 last_finish: entry.last_finish,
                 key,
             });
+            entry.in_flight = read_in_flight(&payload);
         }
         entry.asks.insert(
             seq,
@@ -70,12 +79,17 @@ impl<T> GateLine<T> {
         self.entries.get(key)?.asks.get(&order.seq)
     }
 
-    pub(crate) fn pass_head(&mut self) -> Option<T> {
+    /// Takes the head out. The next ask of its address takes the flag that `read_in_flight` reads from the passed ask
+    /// after the pass and only when such an ask waits, since the line does not know its gate.
+    pub(crate) fn pass_head(&mut self, read_in_flight: impl FnOnce(&T) -> bool) -> Option<T> {
         let key = *self.by_finish.first_key_value()?.1;
         self.untag_front(key);
         let entry = self.entries.get_mut(&key)?;
         let (_, ask) = entry.asks.pop_first()?;
         entry.last_finish = entry.finish;
+        if !entry.asks.is_empty() {
+            entry.in_flight = read_in_flight(&ask.payload);
+        }
         self.len -= 1;
         if !self.clear_if_empty() {
             self.tag_next_or_idle(key);
@@ -141,6 +155,25 @@ impl<T> GateLine<T> {
         self.len
     }
 
+    /// Orders the front ask of `key` as an address without running work, with its tags kept, once the work that set
+    /// its flag ended. Returns whether the head changed.
+    pub(crate) fn clear_in_flight(&mut self, key: IpKey) -> bool {
+        if !self.entries.get(&key).is_some_and(|entry| entry.in_flight) {
+            return false;
+        }
+        let head = self.head_seq();
+        self.untag_front(key);
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        entry.in_flight = false;
+        if let Some(&seq) = entry.asks.keys().next() {
+            self.by_finish.insert(entry.order_key(entry.finish, seq), key);
+            self.by_start.insert(entry.order_key(entry.start, seq), key);
+        }
+        self.head_seq() != head
+    }
+
     fn head_seq(&self) -> Option<u64> {
         self.by_finish.first_key_value().map(|(order, _)| order.seq)
     }
@@ -158,8 +191,8 @@ impl<T> GateLine<T> {
         };
         entry.start = self.vtime.max(entry.last_finish);
         entry.finish = entry.start + ask.need.max(1) as u64;
-        self.by_finish.insert(OrderKey { tag: entry.finish, seq }, key);
-        self.by_start.insert(OrderKey { tag: entry.start, seq }, key);
+        self.by_finish.insert(entry.order_key(entry.finish, seq), key);
+        self.by_start.insert(entry.order_key(entry.start, seq), key);
     }
 
     fn untag_front(&mut self, key: IpKey) {
@@ -169,8 +202,8 @@ impl<T> GateLine<T> {
         let Some(&seq) = entry.asks.keys().next() else {
             return;
         };
-        self.by_finish.remove(&OrderKey { tag: entry.finish, seq });
-        self.by_start.remove(&OrderKey { tag: entry.start, seq });
+        self.by_finish.remove(&entry.order_key(entry.finish, seq));
+        self.by_start.remove(&entry.order_key(entry.start, seq));
     }
 
     fn tag_next_or_idle(&mut self, key: IpKey) {
@@ -228,11 +261,16 @@ pub(crate) struct RemovedAsk<T> {
     pub(crate) changes_head: bool,
 }
 
+/// The asks of one address. `in_flight` holds whether the address ran work at the gate when it entered the line or when
+/// its last ask passed, until the end of that work clears it, so at an equal finish an address without running work goes
+/// first.
+#[rustfmt::skip]
 struct LineEntry<T> {
-    last_finish: u64,
-    start: u64,
-    finish: u64,
-    asks: BTreeMap<u64, LineAsk<T>>,
+    last_finish : u64,
+    start       : u64,
+    finish      : u64,
+    in_flight   : bool,
+    asks        : BTreeMap<u64, LineAsk<T>>,
 }
 
 impl<T> LineEntry<T> {
@@ -241,7 +279,16 @@ impl<T> LineEntry<T> {
             last_finish,
             start: 0,
             finish: 0,
+            in_flight: false,
             asks: BTreeMap::new(),
+        }
+    }
+
+    fn order_key(&self, tag: u64, seq: u64) -> OrderKey {
+        OrderKey {
+            tag,
+            in_flight: self.in_flight,
+            seq,
         }
     }
 }
@@ -249,6 +296,7 @@ impl<T> LineEntry<T> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct OrderKey {
     tag: u64,
+    in_flight: bool,
     seq: u64,
 }
 

@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use super::{
-    Action, Console, SERVE, USAGE_EXIT_CODE, format_help, parse_backend_options, parse_options, read_binary_name,
-    run_on,
+    Action, Console, SERVE, USAGE_EXIT_CODE, format_backend_help, format_help, parse_backend_options, parse_options,
+    read_binary_name, run_on,
 };
 use crate::router::Router;
 use crate::startup::{BackendOptions, KeyFiles, ServeOptions, ServerLimits};
@@ -31,7 +31,14 @@ fn help_and_version_win_over_any_error_and_a_flag_counts_once() {
 #[test]
 fn a_router_served_as_a_backend_takes_its_listener_and_its_caps_from_flags() {
     let parse = |args: &[&str]| parse_backend_options(args.iter().map(OsString::from).collect());
-    let Ok(Action::Serve(options)) = parse(&["--listen", "127.0.0.1:9701", "--max-memory", "64"]) else {
+    let Ok(Action::Serve(options)) = parse(&[
+        "--listen",
+        "127.0.0.1:9701",
+        "--max-memory",
+        "64",
+        "--max-memory-per-ip",
+        "32",
+    ]) else {
         panic!("a listener with a memory cap serves");
     };
     let defaults = BackendOptions::new("127.0.0.1:9701");
@@ -39,10 +46,16 @@ fn a_router_served_as_a_backend_takes_its_listener_and_its_caps_from_flags() {
         options,
         BackendOptions {
             max_memory_bytes: 64 << 20,
-            ..defaults
+            max_memory_per_ip_bytes: Some(32 << 20),
+            ..defaults.clone()
         }
     );
+    let Ok(Action::Serve(options)) = parse(&["--listen", "127.0.0.1:9701"]) else {
+        panic!("a listener without other flags serves");
+    };
+    assert_eq!(options, defaults);
     assert!(matches!(parse(&["studio.nak", "--help"]), Ok(Action::PrintHelp)));
+    let past_memory = usize::MAX.to_string();
     for (args, fragment) in [
         (&[][..], "missing --listen <addr>"),
         (
@@ -57,10 +70,58 @@ fn a_router_served_as_a_backend_takes_its_listener_and_its_caps_from_flags() {
             &["--listen", "127.0.0.1:9701", "--max-connections", "0"],
             "must be greater than 0",
         ),
+        (
+            &["--listen", "127.0.0.1:9701", "--max-memory-per-ip", "0"],
+            "--max-memory-per-ip must be greater than 0",
+        ),
+        (
+            &[
+                "--listen",
+                "127.0.0.1:9701",
+                "--max-memory-per-ip",
+                "8",
+                "--max-memory-per-ip",
+                "9",
+            ],
+            "cannot pass --max-memory-per-ip more than once",
+        ),
+        (
+            &["--listen", "127.0.0.1:9701", "--max-memory-per-ip", &past_memory],
+            "--max-memory-per-ip exceeds maximum addressable memory",
+        ),
     ] {
         let error = parse(args).err().unwrap_or_else(|| panic!("{args:?}"));
         assert!(error.contains(fragment), "{args:?} {error}");
     }
+}
+
+#[test]
+fn every_description_of_the_backend_help_starts_at_one_column() {
+    let help = format_backend_help("nakd-backend", false);
+    let flags = [
+        "--listen ",
+        "-h, ",
+        "-V, ",
+        "--max-memory ",
+        "--max-memory-per-ip ",
+        "--max-connections ",
+    ];
+    let columns: Vec<usize> = flags
+        .iter()
+        .map(|flag| {
+            let line = help
+                .lines()
+                .find(|line| line.trim_start().starts_with(flag))
+                .unwrap_or_else(|| panic!("missing {flag} in {help}"));
+            let start = line.find(flag).unwrap();
+            let gap = start + line[start..].find("  ").unwrap();
+            line.len() - line[gap..].trim_start().len()
+        })
+        .collect();
+    assert!(
+        columns.iter().all(|&column| column == columns[0]),
+        "{flags:?} {columns:?}"
+    );
 }
 
 #[test]

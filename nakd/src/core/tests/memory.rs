@@ -268,27 +268,21 @@ fn a_head_of_start_wakes_its_thread_when_a_job_ends_and_when_memory_frees_past_t
 fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_the_waiter_of_its_ip_or_the_head_of_start() {
     let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
     let now = Instant::now();
-    let depth = build_test_sizing(&ServerLimits::default()).max_router_jobs;
-    let peers: Vec<_> = (0..=depth as u32 + 1)
-        .map(|host| shared.admit_tcp(IpKey::V4(host), now).unwrap())
-        .collect();
-    let (fresh, others) = peers.split_last().unwrap();
-    let take = |peer: &PeerGuard| {
-        (shared.router_jobs() < depth)
-            .then(|| shared.try_acquire_router_job(peer.ip_counters(), STATIC_CHUNK_SIZE))
+    let slots = build_test_sizing(&ServerLimits::default()).max_router_jobs;
+    let busy = shared.admit_tcp(IpKey::V4(1), now).unwrap();
+    let fresh = shared.admit_tcp(IpKey::V4(2), now).unwrap();
+    let held: Vec<_> = std::iter::from_fn(|| {
+        (shared.router_jobs() < slots)
+            .then(|| shared.try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE))
             .and_then(Result::ok)
-    };
-    let mut held: Vec<_> = std::iter::from_fn(|| take(&others[0])).collect();
-    assert!(shared.router_jobs() < depth, "the IP refuses before the server");
-    for peer in &others[1..] {
-        held.extend(std::iter::from_fn(|| take(peer)));
-    }
-    assert_eq!(shared.router_jobs(), depth);
+    })
+    .collect();
+    assert_eq!(shared.router_jobs(), slots, "one IP takes every router slot");
     shared.arm_address_wait(fresh.ip_counters().unwrap(), 0);
     let head = park_in_server_line(
         &shared,
         1,
-        IpKey::V4(depth as u32 + 2),
+        IpKey::V4(3),
         AskTest::Start(RouteBound::new(STATIC_CHUNK_SIZE)),
     );
     for poll in &mut polls {
@@ -334,16 +328,19 @@ fn a_reply_moves_out_of_the_reservation_of_its_slot_and_only_its_excess_is_charg
 }
 
 #[test]
-fn a_job_at_the_cap_of_its_ip_wakes_the_thread_on_the_mask_of_its_ip_when_its_ip_frees_a_slot() {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
+fn a_job_of_16_mib_held_while_its_ip_runs_a_job_wakes_the_thread_on_the_mask_of_its_ip_when_that_job_ends() {
+    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
+        max_memory_bytes: 128 << 20,
+        ..ServerLimits::default()
+    });
+    let bound = MAX_SQE_RECV_LEN as usize;
     let busy = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
-    let held = shared
+    let mut held = shared
         .try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE)
         .unwrap();
+    let reply = held.take_reply(STATIC_CHUNK_SIZE);
     assert_eq!(
-        shared
-            .try_acquire_router_job(busy.ip_counters(), STATIC_CHUNK_SIZE)
-            .err(),
+        shared.try_acquire_router_job(busy.ip_counters(), bound).err(),
         Some(Refusal::Address)
     );
     shared.arm_address_wait(busy.ip_counters().unwrap(), 1);
@@ -351,6 +348,8 @@ fn a_job_at_the_cap_of_its_ip_wakes_the_thread_on_the_mask_of_its_ip_when_its_ip
     drop(held);
     assert_eq!(read_wakes(&mut polls), [false, true]);
     assert_eq!(shared.take_ready_addresses(1), [IpKey::V4(1)]);
+    assert!(shared.try_acquire_router_job(busy.ip_counters(), bound).is_ok());
+    drop(reply);
 }
 
 #[test]

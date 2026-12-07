@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use nak_abi::delegation::{DelegationSan, parse_delegation_cert};
 use nak_abi::nak_file::NakHeader;
+use nak_abi::wire::MAX_SQE_RECV_LEN;
 use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 
 use super::*;
-use crate::limits::{SharedLimits, SocketAcquire};
+use crate::limits::{IpKey, SharedLimits};
 use crate::test_support::{
     NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_rotated_image, build_rotated_key,
     build_test_sizing,
@@ -443,11 +444,6 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         let sizing = calculate(open_file_limit).unwrap_or_else(|error| panic!("{row} {error}"));
         let unbounded = calculate(None).unwrap();
         assert_eq!(
-            (sizing.router_workers, sizing.max_router_jobs),
-            (router_workers, router_workers * ROUTER_JOBS_PER_WORKER),
-            "{row}"
-        );
-        assert_eq!(
             sizing.format_notices()[0].contains("router thread"),
             router_workers > 0,
             "{row}"
@@ -571,6 +567,24 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
 }
 
 #[test]
+fn the_router_slots_are_the_router_threads_and_half_as_many_more_with_one_at_least() {
+    let limits = ServerLimits::default();
+    for (router_workers, slots) in [(0, 0), (1, 2), (2, 3), (3, 4), (4, 6), (12, 18), (16, 24)] {
+        let sizing = ServerSizing::calculate(&limits, 1, 2, 2, None, router_workers, 0).unwrap();
+        assert_eq!(sizing.max_router_jobs, slots, "{router_workers} router threads");
+        let backend = BackendLimits {
+            server: limits,
+            ip_memory_bytes: limits.max_memory_bytes,
+        };
+        let sizing = ServerSizing::calculate_backend(&backend, 2, None, router_workers).unwrap();
+        assert_eq!(
+            sizing.max_router_jobs, slots,
+            "{router_workers} router threads of a backend"
+        );
+    }
+}
+
+#[test]
 fn the_upstream_socket_flag_needs_an_upstream_and_a_count_of_at_least_16() {
     let fixture = Fixture::new("upstream-sockets");
     let prepare = |count: usize, upstreams: &[&str]| {
@@ -688,15 +702,12 @@ fn the_upstream_socket_count_sets_the_stream_share_and_the_share_of_an_ip() {
         "a count without an open file limit to fit it keeps the share of an IP"
     );
     let mut streams = Vec::new();
-    while let SocketAcquire::Acquired(slot) = named.try_acquire_upstream_socket(None, true) {
+    while let Ok(Some(slot)) = named.try_acquire_upstream_socket(None, true) {
         streams.push(slot);
     }
     assert_eq!(streams.len(), 8192 - 8192 / 8, "the streams stop at seven eighths");
     assert!(
-        matches!(
-            named.try_acquire_upstream_socket(None, false),
-            SocketAcquire::Acquired(_)
-        ),
+        matches!(named.try_acquire_upstream_socket(None, false), Ok(Some(_))),
         "a unary op takes the eighth kept for it"
     );
 }
@@ -710,9 +721,88 @@ fn an_address_holds_an_eighth_of_the_memory_of_a_backend_at_100_and_at_16_socket
         };
         let limits = options.build_limits().unwrap();
         let sizing = ServerSizing::calculate_backend(&limits, 1, None, 16).unwrap();
-        SharedLimits::new(limits, &sizing, NOW + 3600, NOW).rules().ip_cap
+        SharedLimits::new(limits.server, &sizing, NOW + 3600, NOW)
+            .rules()
+            .ip_cap
     });
     assert_eq!(shares, [(DEFAULT_MAX_MEMORY_MIB << 20) / 8; 2]);
+}
+
+#[test]
+fn the_memory_per_ip_of_a_backend_refuses_0_a_value_past_its_cap_and_one_under_a_request_body_and_a_chunk() {
+    let floor_mib = MIN_IP_MEMORY.div_ceil(1 << 20);
+    let at_least = |mib: usize| Err(format!("--max-memory-per-ip must be at least {mib} MiB"));
+    let rows = [
+        (512, None, Ok(64)),
+        (512, Some(floor_mib), Ok(floor_mib)),
+        (512, Some(512), Ok(512)),
+        (16, Some(16), Ok(16)),
+        (8, Some(8), Ok(8)),
+        (
+            512,
+            Some(0),
+            Err("--max-memory-per-ip must be greater than 0".to_owned()),
+        ),
+        (
+            512,
+            Some(513),
+            Err("--max-memory-per-ip must be at most --max-memory".to_owned()),
+        ),
+        (512, Some(floor_mib - 1), at_least(floor_mib)),
+        (16, Some(15), at_least(16)),
+        (8, Some(7), at_least(8)),
+    ];
+    for (memory_mib, per_ip_mib, expected) in rows {
+        let options = BackendOptions {
+            max_memory_bytes: memory_mib << 20,
+            max_memory_per_ip_bytes: per_ip_mib.map(|mib: usize| mib << 20),
+            ..BackendOptions::new("127.0.0.1:0")
+        };
+        let built = options.build_limits().map(|limits| limits.ip_memory_bytes >> 20);
+        assert_eq!(built, expected, "{memory_mib} {per_ip_mib:?}");
+    }
+
+    let cap = 10_000_000;
+    let built = [cap, cap - 1].map(|bytes| {
+        let options = BackendOptions {
+            max_memory_bytes: cap,
+            max_memory_per_ip_bytes: Some(bytes),
+            ..BackendOptions::new("127.0.0.1:0")
+        };
+        options.build_limits().map(|limits| limits.ip_memory_bytes)
+    });
+    let refused = Err(format!("--max-memory-per-ip must be at least {cap} bytes"));
+    assert_eq!(
+        built,
+        [Ok(cap), refused],
+        "a cap in bytes names its floor within the cap"
+    );
+}
+
+#[test]
+fn an_address_of_a_backend_at_1_of_1_runs_as_many_jobs_of_16_mib_as_the_server_where_its_eighth_runs_one() {
+    let jobs = [None, Some(64 << 20)].map(|max_memory_per_ip_bytes| {
+        let options = BackendOptions {
+            max_memory_bytes: 64 << 20,
+            max_memory_per_ip_bytes,
+            ..BackendOptions::new("127.0.0.1:0")
+        };
+        let limits = options.build_limits().unwrap();
+        let sizing = ServerSizing::calculate_backend(&limits, 1, None, 16).unwrap();
+        let shared = SharedLimits::new(limits.server, &sizing, NOW + 3600, NOW);
+        let peer = shared.admit_tcp(IpKey::V4(7), Instant::now()).unwrap();
+        let held: Vec<_> = std::iter::from_fn(|| {
+            shared
+                .try_acquire_router_job(peer.ip_counters(), MAX_SQE_RECV_LEN as usize)
+                .ok()
+        })
+        .collect();
+        (shared.rules().ip_cap >> 20, held.len())
+    });
+    let bound = MAX_SQE_RECV_LEN as usize;
+    let floor_jobs = MIN_IP_MEMORY / bound;
+    let server_jobs = (64 << 20) / 2 / bound;
+    assert_eq!(jobs, [(MIN_IP_MEMORY >> 20, floor_jobs), (64, server_jobs)]);
 }
 
 #[test]
@@ -724,7 +814,7 @@ fn a_backend_names_the_sockets_of_the_gateway_in_its_notice_its_warning_and_its_
     assert!(notices[0].contains(&sockets), "{notices:?}");
     let cut = format!(
         "{} of the {} sockets of the gateway",
-        sizing.max_links, limits.max_connections
+        sizing.max_links, limits.server.max_connections
     );
     assert!(notices[1].contains(&cut), "{notices:?}");
     assert!(notices.iter().all(|notice| !notice.contains("TCP")), "{notices:?}");

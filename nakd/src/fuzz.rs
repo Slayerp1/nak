@@ -173,8 +173,7 @@ impl GatewayCore {
                 let _ = writer.try_send_chunk(&b"open"[..]);
                 Ok(())
             });
-        let limits = BackendOptions::new("127.0.0.1:0").build_limits().unwrap();
-        let configs = build_test_backend(limits, None, router).configs;
+        let configs = build_test_backend(&BackendOptions::new("127.0.0.1:0"), None, router).configs;
         let mut run = CoreRun::from_configs(configs, Arc::default(), None);
         let mut socket = run.accept_gateway_socket();
         let mut sent = Vec::new();

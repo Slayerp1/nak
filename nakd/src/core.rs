@@ -38,11 +38,11 @@ use nak_transport::{
 use crate::catalog::Catalog;
 use crate::limits::clock::{WINDOW_LEN, calculate_boundary, calculate_window};
 use crate::limits::{
-    AskId, BusyReason, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpCounters, IpKey, LineTicket, MemoryGuard, PeerGuard,
-    QuicDecision, Refusal, RejectionReason, SharedLimits, TicketPlace, UPSTREAM_TIMEOUT,
+    AskId, BusyReason, GatePass, Grant, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpCounters, IpKey, LineTicket, MemoryGuard,
+    PeerGuard, QuicDecision, Refusal, RejectionReason, RouterJobSlot, SharedLimits, TicketPlace, UPSTREAM_TIMEOUT,
 };
-use crate::router::{Router, RouterJob};
-use crate::startup::{ServerLimits, ServerSizing, Site};
+use crate::router::{LeaseHandle, Router, RouterJob, RouterStart};
+use crate::startup::{BackendLimits, ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticReader};
 use crate::stream::StreamFeed;
 use crate::sync::{AtomicBool, Receiver, Sender, TryRecvError, Waker};
@@ -54,7 +54,7 @@ use exchange::{
     find_send_deadline, forget_if_done,
 };
 pub(crate) use gates::{Ask, Gate};
-use gates::{AskTest, GatePass, PeerGates, try_pass};
+use gates::{AskTest, PeerGates, try_pass, try_take_grant};
 use gateway::GatewayPeer;
 use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, UpstreamTable};
 
@@ -369,7 +369,7 @@ impl ServerConfigs {
     /// The configs of a `Router` served as a backend, whose limits do not expire with a delegation, with the sizing
     /// that `ServerSizing::calculate_backend` gives its counts.
     pub(crate) fn build_backend(
-        limits: ServerLimits,
+        limits: BackendLimits,
         io_workers: usize,
         open_file_limit: Option<u64>,
         router_workers: usize,
@@ -383,7 +383,7 @@ impl ServerConfigs {
             kind: ServerKind::Backend,
             router: Arc::new(router),
             upstreams: Arc::default(),
-            shared: SharedLimits::new(limits, &sizing, NO_EXPIRATION_SECS, startup_secs),
+            shared: SharedLimits::new(limits.server, &sizing, NO_EXPIRATION_SECS, startup_secs),
         };
         Ok(BackendSetup { configs, sizing })
     }
@@ -453,6 +453,7 @@ impl ServerCore {
                 last_tick_window: 0,
                 last_look_window: 0,
                 last_look_epoch: 0,
+                router_jobs_out: Arc::new(AtomicUsize::new(0)),
                 #[cfg(test)]
                 tries: 0,
             },
@@ -488,6 +489,10 @@ impl ServerCore {
 
     pub(crate) fn poll_job(&mut self) -> Option<Job> {
         self.jobs.pending.pop_front()
+    }
+
+    pub(crate) fn has_router_jobs_out(&self) -> bool {
+        self.jobs.router_jobs_out.load(Ordering::Relaxed) > 0
     }
 
     pub(crate) fn ready_links_len(&self) -> usize {
@@ -777,7 +782,11 @@ impl ServerCore {
     pub(crate) fn handle_completion(&mut self, completion: Completion, now: Instant) {
         match completion {
             Completion::Disk { target, outcome } => self.finish_body(target, outcome, None, now),
-            Completion::Router { target, outcome, reply } => self.finish_body(target, outcome, Some(reply), now),
+            Completion::Router { target, outcome, reply } => {
+                let out = self.jobs.router_jobs_out.fetch_sub(1, Ordering::Relaxed);
+                debug_assert!(out > 0, "a router completion without a job out");
+                self.finish_body(target, outcome, Some(reply), now)
+            }
             Completion::StreamReady(target) => self.resume_stream(target, now),
         }
     }
@@ -1096,6 +1105,10 @@ impl ServerCore {
         self.resume_memory_paused_with_floor(now, None);
     }
 
+    pub(crate) fn serve_grants(&mut self, now: Instant) {
+        self.serve_grants_with_floor(now, None);
+    }
+
     fn handle_link_timeout(&mut self, id: LinkId, now: Instant) {
         let Some(link) = self.links.get_mut(&id) else {
             return;
@@ -1215,16 +1228,17 @@ impl ServerCore {
         }
     }
 
-    /// Drains the asks that left the lines of their addresses and the addresses that a release let go, then walks
-    /// the lines of the gates whose head belongs to this thread, again while a walk serves an ask, since a pass can
-    /// start an ask at a gate walked before it.
+    /// Drains the passes that walks of other threads took for this thread, the asks that left the lines of their
+    /// addresses and the addresses that a release let go, then walks the lines of the gates whose head belongs to this
+    /// thread, again while a walk serves an ask, since a pass can start an ask at a gate walked before it.
     fn resume_memory_paused_with_floor(&mut self, now: Instant, floor: Option<Instant>) {
         loop {
+            let has_granted = self.serve_grants_with_floor(now, floor);
             self.jobs.upstreams.drain_dropped(now);
             self.resume_addresses(now, floor);
             // @INVARIANT The next static chunk reads the rule of the gates, since a read on the whole counter closes a
             // cycle with the waiting opens that hold the counter at the cap while the open files wait for it
-            let mut has_served = self.walk_line(Gate::Read, now, floor);
+            let mut has_served = has_granted | self.walk_line(Gate::Read, now, floor);
             self.resume_credit_paused();
             for gate in [Gate::Open, Gate::Start, Gate::Upstream, Gate::Body] {
                 has_served |= self.walk_line(gate, now, floor);
@@ -1235,9 +1249,10 @@ impl ServerCore {
         }
     }
 
-    /// Serves the heads of the line at `gate` that belong to this thread while they pass. The walk collects what it
-    /// serves and what its address holds under the lock and acts on them after it, and it installs the head it leaves.
-    /// Returns whether it served an ask.
+    /// Serves the heads of the line at `gate` while they pass, whatever their thread, from a head of this thread. A head
+    /// of another thread passes into the mailbox of its thread, which is woken once after the walk. The walk collects
+    /// what it serves and what its address holds under the lock and acts on them after it, and it installs the head it
+    /// leaves. A head of another thread that its address refuses stays for its thread. Returns whether it served an ask.
     fn walk_line(&mut self, gate: Gate, now: Instant, floor: Option<Instant>) -> bool {
         let worker = self.jobs.worker;
         if self.jobs.shared.head_worker(gate) != worker {
@@ -1245,39 +1260,64 @@ impl ServerCore {
         }
         let shared = self.jobs.shared.clone();
         let mut passes = Vec::new();
-        let mut held: Vec<ParkedAsk> = Vec::new();
+        let mut held: Vec<Ask> = Vec::new();
+        let mut owners: Vec<usize> = Vec::new();
+        // @INVARIANT A large ask that this walk holds raises `idle_waiters` only after the lock drops, so the small asks
+        // of its address on other threads stay in the line for their threads until then
+        let mut idle_keys: Vec<IpKey> = Vec::new();
         let passing = {
             let mut line = shared.lock_line(gate);
             loop {
                 let Some(head) = line.head() else {
                     break shared.install_head(gate, &line);
                 };
-                if head.payload.worker != worker {
+                let ask = &head.payload;
+                let (key, owner, id, target) = (head.key, ask.worker, ask.id, ask.target);
+                if owner != worker && idle_keys.contains(&key) {
                     break shared.install_head(gate, &line);
                 }
-                let (key, seq, target) = (head.key, head.seq, head.payload.target);
                 self.jobs.count_try();
-                let Some(parked) = self.find_parked_ask(target, gate) else {
-                    line.remove(key, seq);
-                    continue;
-                };
                 debug_assert!(
-                    !self.jobs.has_older_address_ask(key, gate, parked.id.seq),
+                    owner != worker || !self.jobs.has_older_address_ask(key, gate, id.seq),
                     "a head of the line behind an older ask of its thread at its address"
                 );
-                match try_pass(&shared, &parked.test, parked.ip.as_ref()) {
-                    Ok(pass) => {
-                        line.pass_head();
-                        passes.push((target, pass));
+                let is_idle_ask = shared.needs_idle_address(gate, ask.test.read_need());
+                let result = try_take_grant(&shared, &ask.test, ask.ip_counters.as_ref());
+                if result.is_err()
+                    && let Some(ip) = ask.ip_counters.clone()
+                {
+                    // A refused acquire took its count back without the lock, which the walk holds
+                    shared.clear_stale_flag(&mut line, gate, &ip);
+                }
+                match result {
+                    Ok(kind) => {
+                        let ask = line
+                            .pass_head(|ask| shared.read_in_flight(gate, ask))
+                            .expect("a head that passed");
+                        let ip_counters = ask.ip_counters;
+                        let grant = Grant {
+                            id,
+                            target,
+                            kind,
+                            ip_counters,
+                        };
+                        if owner == worker {
+                            passes.push(grant);
+                            continue;
+                        }
+                        shared.post_grant(owner, grant);
+                        if !owners.contains(&owner) {
+                            owners.push(owner);
+                        }
                     }
+                    Err(Refusal::Address) if owner != worker => break shared.install_head(gate, &line),
                     Err(Refusal::Address) => {
+                        if is_idle_ask {
+                            idle_keys.push(key);
+                        }
                         // Every ask of this thread at the address goes there with the head, in the order of arrival,
                         // so a younger one left in the line does not pass ahead of it once the address frees
-                        let mut asks: Vec<ParkedAsk> = line
-                            .remove_asks(key, |ask| ask.worker == worker)
-                            .iter()
-                            .filter_map(|ask| self.find_parked_ask(ask.target, gate))
-                            .collect();
+                        let mut asks = line.remove_asks(key, |ask| ask.worker == worker);
                         asks.sort_by_key(|ask| ask.id.seq);
                         held.extend(asks);
                     }
@@ -1290,17 +1330,48 @@ impl ServerCore {
         };
         if let Some(passing) = passing
             && passing != worker
+            && !owners.contains(&passing)
         {
             shared.wake_worker(passing);
         }
-        let has_served = !passes.is_empty();
-        for (target, pass) in passes {
-            self.serve_pass(target, pass, now, floor);
+        for owner in owners {
+            shared.wake_worker(owner);
         }
-        for parked in held {
-            self.hold_at_address(parked);
+        let has_served = !passes.is_empty();
+        for grant in passes {
+            self.serve_grant(grant, now, floor);
+        }
+        for ask in held {
+            self.hold_at_address(ask);
         }
         has_served
+    }
+
+    fn serve_grants_with_floor(&mut self, now: Instant, floor: Option<Instant>) -> bool {
+        let grants = self.jobs.shared.take_grants(self.jobs.worker);
+        let has_served = !grants.is_empty();
+        for grant in grants {
+            self.serve_grant(grant, now, floor);
+        }
+        has_served
+    }
+
+    /// Serves a pass of the ask of `grant` when the ticket of its exchange still carries that ask, and releases its
+    /// counts otherwise.
+    fn serve_grant(&mut self, grant: Grant, now: Instant, floor: Option<Instant>) {
+        let Grant {
+            id,
+            target,
+            kind,
+            ip_counters,
+        } = grant;
+        let pass = self.jobs.shared.create_pass(kind, ip_counters);
+        if self
+            .find_ticket_mut(target, id.gate)
+            .is_some_and(|ticket| ticket.id() == id)
+        {
+            self.serve_pass(target, pass, now, floor);
+        }
     }
 
     /// Applies a pass to the flow of its exchange, which defuses its ticket, and sends an answer or reads a promoted
@@ -1344,13 +1415,24 @@ impl ServerCore {
 
     /// Moves an ask of the head of the line of the server that its address refused, or that waits behind an older ask
     /// of its address, to the line of its address, with its `last_finish` kept, or back into the line of the server
-    /// when the address lets it go on the second read.
-    fn hold_at_address(&mut self, parked: ParkedAsk) {
-        let ParkedAsk { id, target, test, ip } = parked;
-        if self.find_ticket_mut(target, id.gate).is_none() {
+    /// when the address lets it go on the second read. The `AskId` of an ask in the line is the id of its ticket.
+    fn hold_at_address(&mut self, ask: Ask) {
+        let Ask {
+            id,
+            target,
+            test,
+            ip_counters,
+            ..
+        } = ask;
+        if self
+            .find_ticket_mut(target, id.gate)
+            .is_none_or(|ticket| ticket.id() != id)
+        {
             return;
         }
-        let place = self.jobs.place_ask(id, target, test, ip.as_deref(), Refusal::Address);
+        let place = self
+            .jobs
+            .place_ask(id, target, test, ip_counters.as_ref(), Refusal::Address);
         if let Some(ticket) = self.find_ticket_mut(target, id.gate) {
             ticket.move_to(place);
         }
@@ -1375,52 +1457,27 @@ impl ServerCore {
     }
 
     /// Tries the asks of one address per gate in order of arrival until the first that the address refuses again,
-    /// with the bit of this thread set before that last read, and steps its paused TCP connections. An ask that the
-    /// address lets go passes, or enters the line of the server.
+    /// with the bit of this thread set before that last read, and steps its paused TCP connections.
     fn drain_address(&mut self, key: IpKey, now: Instant, floor: Option<Instant>) {
-        let worker = self.jobs.worker;
-        let shared = self.jobs.shared.clone();
         for gate in Gate::ALL {
-            while let Some((seq, target)) = self
-                .jobs
-                .addresses
-                .get(&key)
-                .and_then(|entry| entry.asks[gate as usize].first_key_value())
-                .map(|(&seq, &target)| (seq, target))
-            {
-                let Some(ParkedAsk {
-                    id, test, ip: Some(ip), ..
-                }) = self.find_parked_ask(target, gate)
+            while let Some((seq, target)) = self.jobs.find_front_address_ask(key, gate) {
+                let AddressTry::Held { is_behind_idle_waiter } =
+                    self.try_address_ask(key, gate, seq, target, now, floor)
                 else {
-                    self.jobs.remove_address_ask(key, gate, seq);
                     continue;
                 };
-                self.jobs.count_try();
-                let need = test.read_need();
-                if !shared.has_ip_room(gate, need, &ip, Ordering::Relaxed) {
-                    shared.arm_address_wait(&ip, worker);
-                    if !shared.has_ip_room(gate, need, &ip, Ordering::SeqCst) {
-                        break;
-                    }
-                }
-                self.jobs.remove_address_ask(key, gate, seq);
-                let refusal = if shared.line_count(gate) == 0 {
-                    match try_pass(&shared, &test, Some(&ip)) {
-                        Ok(pass) => {
-                            self.serve_pass(target, pass, now, floor);
-                            continue;
-                        }
-                        Err(refusal) => refusal,
-                    }
-                } else {
-                    Refusal::Server
+                // @INVARIANT A small ask that its address refuses while a large ask of that address waits for it to go
+                // idle passes only after that large ask, which passes only from here, so the large ask goes first
+                let next = is_behind_idle_waiter
+                    .then(|| self.find_idle_waiting_ask(key, gate))
+                    .flatten();
+                let Some((seq, target)) = next else {
+                    break;
                 };
-                let place = self.jobs.place_ask(id, target, test, Some(&ip), refusal);
-                let is_held = place == TicketPlace::Address;
-                if let Some(ticket) = self.find_ticket_mut(target, gate) {
-                    ticket.move_to(place);
-                }
-                if is_held {
+                if matches!(
+                    self.try_address_ask(key, gate, seq, target, now, floor),
+                    AddressTry::Held { .. }
+                ) {
                     break;
                 }
             }
@@ -1437,6 +1494,82 @@ impl ServerCore {
         if self.jobs.addresses.get(&key).is_some_and(AddressEntry::is_empty) {
             self.jobs.addresses.remove(&key);
         }
+    }
+
+    fn try_address_ask(
+        &mut self,
+        key: IpKey,
+        gate: Gate,
+        seq: u64,
+        target: ExchangeTarget,
+        now: Instant,
+        floor: Option<Instant>,
+    ) -> AddressTry {
+        let Some(Ask {
+            id,
+            test,
+            ip_counters: Some(ip),
+            ..
+        }) = self.find_parked_ask(target, gate)
+        else {
+            self.jobs.remove_address_ask(key, gate, seq);
+            return AddressTry::Moved;
+        };
+        self.jobs.count_try();
+        let shared = self.jobs.shared.clone();
+        let need = test.read_need();
+        if !shared.has_ip_room(gate, need, &ip, Ordering::Relaxed) {
+            let is_marked = self
+                .find_ticket_mut(target, gate)
+                .is_none_or(|ticket| ticket.place().waits_for_idle());
+            if let Some(is_raised) = self.jobs.try_hold(gate, need, &ip, is_marked) {
+                if is_raised && let Some(ticket) = self.find_ticket_mut(target, gate) {
+                    ticket.move_to(TicketPlace::Address { waits_for_idle: true });
+                }
+                return AddressTry::Held {
+                    is_behind_idle_waiter: !is_marked && !is_raised && shared.has_idle_waiters(&ip),
+                };
+            }
+        }
+        self.jobs.remove_address_ask(key, gate, seq);
+        let refusal = if shared.line_count(gate) == 0 {
+            match try_pass(&shared, &test, Some(&ip)) {
+                Ok(pass) => {
+                    self.serve_pass(target, pass, now, floor);
+                    return AddressTry::Moved;
+                }
+                Err(refusal) => {
+                    shared.settle_in_flight(gate, Some(&ip));
+                    refusal
+                }
+            }
+        } else {
+            Refusal::Server
+        };
+        let place = self.jobs.place_ask(id, target, test, Some(&ip), refusal);
+        if let Some(ticket) = self.find_ticket_mut(target, gate) {
+            ticket.move_to(place);
+        }
+        if place.is_held() {
+            return AddressTry::Held {
+                is_behind_idle_waiter: !place.waits_for_idle() && shared.has_idle_waiters(&ip),
+            };
+        }
+        AddressTry::Moved
+    }
+
+    fn find_idle_waiting_ask(&mut self, key: IpKey, gate: Gate) -> Option<(u64, ExchangeTarget)> {
+        if gate != Gate::Start {
+            return None;
+        }
+        let asks: Vec<(u64, ExchangeTarget)> = (self.jobs.addresses.get(&key)?.asks[gate as usize].iter())
+            .skip(1)
+            .map(|(&seq, &target)| (seq, target))
+            .collect();
+        asks.into_iter().find(|&(_, target)| {
+            self.find_ticket_mut(target, gate)
+                .is_some_and(|ticket| ticket.place().waits_for_idle())
+        })
     }
 
     /// Frees the connections in the credit pause once the counter is under the cap, the bit of this thread set before
@@ -1544,7 +1677,7 @@ impl ServerCore {
                     let demand = &mut demands[gate as usize];
                     *demand = Some(demand.unwrap_or(0).saturating_add(need));
                 }
-                TicketPlace::Address => {
+                TicketPlace::Address { .. } => {
                     if let Some(test) = exchange.find_ask_test()
                         && let Some(ip) = guard.ip_counters()
                         && self
@@ -1588,7 +1721,7 @@ impl ServerCore {
 
     /// The ask of an exchange that waits at `gate`, read in one lookup of its exchange, or `None` when its peer or its
     /// exchange is gone.
-    fn find_parked_ask(&self, target: ExchangeTarget, gate: Gate) -> Option<ParkedAsk> {
+    fn find_parked_ask(&self, target: ExchangeTarget, gate: Gate) -> Option<Ask> {
         let (exchange, guard) = match target {
             ExchangeTarget::Quic {
                 handle,
@@ -1608,11 +1741,12 @@ impl ServerCore {
         };
         let id = self.find_flow_ticket(exchange)?.id();
         (id.gate == gate).then_some(())?;
-        Some(ParkedAsk {
+        Some(Ask {
+            worker: self.jobs.worker,
             id,
             target,
             test: exchange.find_ask_test()?,
-            ip: guard.ip_counters().cloned(),
+            ip_counters: guard.ip_counters().cloned(),
         })
     }
 
@@ -2138,6 +2272,7 @@ struct JobQueues {
     last_tick_window : u64,
     last_look_window : u64,
     last_look_epoch  : u64,
+    router_jobs_out  : Arc<AtomicUsize>,
     #[cfg(test)]
     tries            : usize,
 }
@@ -2152,6 +2287,12 @@ impl JobQueues {
         let seq = self.next_seq;
         self.next_seq += 1;
         AskId { gate, key, seq }
+    }
+
+    fn queue_router_job(&mut self, start: RouterStart, target: ExchangeTarget, slot: RouterJobSlot) -> LeaseHandle {
+        let (job, lease) = start.into_job(target, slot, &self.router_jobs_out);
+        self.pending.push_back(Job::Router(job));
+        lease
     }
 
     /// Whether this thread holds an ask at `gate` of the address `key` that arrived before the ask `seq`, one
@@ -2178,7 +2319,7 @@ impl JobQueues {
         let started = self.shared.started();
         self.next_tick
             .get_or_insert_with(|| calculate_boundary(started, calculate_window(started, now)));
-        let place = self.place_ask(id, target, test, ip.map(Arc::as_ref), refusal);
+        let place = self.place_ask(id, target, test, ip, refusal);
         self.shared.create_ticket(self.worker, id, place, ip, now)
     }
 
@@ -2191,37 +2332,57 @@ impl JobQueues {
         id: AskId,
         target: ExchangeTarget,
         test: AskTest,
-        ip: Option<&IpCounters>,
+        ip: Option<&Arc<IpCounters>>,
         refusal: Refusal,
     ) -> TicketPlace {
         if self.has_older_address_ask(id.key, id.gate, id.seq) {
             self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, target);
-            return TicketPlace::Address;
+            return TicketPlace::Address { waits_for_idle: false };
         }
-        let is_held = refusal == Refusal::Address
-            && ip.is_some_and(|ip| self.try_hold_at_address(id, target, test.read_need(), ip));
-        if is_held {
-            TicketPlace::Address
-        } else {
-            let ask = Ask {
-                worker: self.worker,
-                target,
-                test,
-            };
-            TicketPlace::Server(self.shared.enter_line(id.key, ask))
+        let held = match ip {
+            Some(ip) if refusal == Refusal::Address => self.try_hold_at_address(id, target, test.read_need(), ip),
+            _ => None,
+        };
+        if let Some(waits_for_idle) = held {
+            return TicketPlace::Address { waits_for_idle };
         }
+        TicketPlace::Server(self.shared.enter_line(Ask {
+            worker: self.worker,
+            id,
+            target,
+            test,
+            ip_counters: ip.cloned(),
+        }))
     }
 
-    /// Puts an ask in the line of its address, sets the bit of this thread on the mask of the address and reads the
-    /// test of the address once more. Returns `false`, with the ask taken out again, when the address lets it go.
-    fn try_hold_at_address(&mut self, id: AskId, target: ExchangeTarget, need: usize, ip: &IpCounters) -> bool {
+    /// Puts an ask in the line of its address and holds it there. Returns whether it waits for the address to go idle,
+    /// and `None`, with the ask taken back, when the address lets it go.
+    fn try_hold_at_address(&mut self, id: AskId, target: ExchangeTarget, need: usize, ip: &IpCounters) -> Option<bool> {
         self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, target);
-        self.shared.arm_address_wait(ip, self.worker);
-        if self.shared.has_ip_room(id.gate, need, ip, Ordering::SeqCst) {
+        let held = self.try_hold(id.gate, need, ip, false);
+        if held.is_none() {
             self.remove_address_ask(id.key, id.gate, id.seq);
-            return false;
         }
-        true
+        held
+    }
+
+    /// Raises `idle_waiters` before the bit of this thread goes on the mask of the address, and both come before the
+    /// second read, so a release between them wakes this thread.
+    fn try_hold(&self, gate: Gate, need: usize, ip: &IpCounters, is_marked: bool) -> Option<bool> {
+        let is_raised = !is_marked && self.shared.try_raise_idle_waiters(gate, need, ip);
+        self.shared.arm_address_wait(ip, self.worker);
+        if self.shared.has_ip_room(gate, need, ip, Ordering::SeqCst) {
+            if is_raised {
+                self.shared.drop_idle_waiter(ip);
+            }
+            return None;
+        }
+        Some(is_raised)
+    }
+
+    fn find_front_address_ask(&self, key: IpKey, gate: Gate) -> Option<(u64, ExchangeTarget)> {
+        let (&seq, &target) = self.addresses.get(&key)?.asks[gate as usize].first_key_value()?;
+        Some((seq, target))
     }
 
     /// Takes one ask out of the line of its address, and the entry of the address once it is empty. Returns whether
@@ -2247,14 +2408,6 @@ impl JobQueues {
     }
 }
 
-/// An ask that waits at a gate, with the counters of its address, as one lookup of its exchange finds it.
-struct ParkedAsk {
-    id: AskId,
-    target: ExchangeTarget,
-    test: AskTest,
-    ip: Option<Arc<IpCounters>>,
-}
-
 /// The asks this thread holds at one address per gate in order of arrival, and its TLS muxes whose credit is paused at
 /// the share of that address.
 #[derive(Default)]
@@ -2267,6 +2420,11 @@ impl AddressEntry {
     fn is_empty(&self) -> bool {
         self.paused_mux.is_empty() && self.asks.iter().all(BTreeMap::is_empty)
     }
+}
+
+enum AddressTry {
+    Moved,
+    Held { is_behind_idle_waiter: bool },
 }
 
 struct Backends {

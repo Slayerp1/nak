@@ -144,14 +144,17 @@ impl Server {
     /// Handlers run with the same `Request`, `Reply`, `AppError`, and `StreamWriter` contract as `Server::start`.
     /// `Request::peer_ip()` reads `nak-client-ip`, `Request::is_0rtt()` reads `nak-early-data`, gateway `nak-*` pairs
     /// are stripped from `Request::meta()` and `Request::meta_get()`, and unmatched routes answer `NotFound`. Each
-    /// request binds per-IP memory and router-job shares (one eighth of each cap) to its `nak-client-ip`, while
-    /// gateway sockets bypass the per-IP connection cap. Pooled sockets are reused across sequential unary replies and
-    /// closed after a stream ends or on protocol error.
+    /// request binds its per-IP memory limit to `nak-client-ip` (one eighth of `options.max_memory_bytes` unless
+    /// `options.max_memory_per_ip_bytes` is set). Gateway sockets bypass the per-IP connection cap, and one client
+    /// address can use all free router threads. Contended router threads are shared fairly across client addresses.
+    /// Pooled sockets are reused across sequential unary replies and closed after a stream ends or on protocol error.
     ///
-    /// Fails if `options.listen` is not a loopback IP or `unix:` path, if a limit is `0`, or if `router` registers
-    /// `.app(...)` mounts, zero routes, or `.router_workers(0)`. On Unix, a stale socket file at a `unix:` path whose
-    /// connect returns `ConnectionRefused` is removed before binding. Installs the process-wide handler panic hook
-    /// once. Call `Server::port()` to read the bound port (`0` on a Unix socket).
+    /// Fails if `options.listen` is not a loopback IP or `unix:` path, or if any limit is `0`. Fails if
+    /// `options.max_memory_per_ip_bytes` exceeds `options.max_memory_bytes` or sits under `16 MiB + 64 KiB` (clamped
+    /// to `options.max_memory_bytes`). Also fails if `router` registers `.app(...)` mounts, zero routes, or
+    /// `.router_workers(0)`. On Unix, a stale socket file at a `unix:` path whose connect returns `ConnectionRefused`
+    /// is removed before binding. Installs the process-wide handler panic hook once. Call `Server::port()` to read the
+    /// bound port (`0` on a Unix socket).
     pub fn start_backend(options: &BackendOptions, router: Router) -> Result<Self, String> {
         let address = parse_listen_address(&options.listen)?;
         let limits = options.build_limits()?;
@@ -938,12 +941,16 @@ impl IoLoop {
                 token => self.queue_link(token, runs_read, runs_write, event.is_read_closed()),
             }
         }
+        // @PERF A router thread that a release freed takes the job of the line walk at once, without the rest of the
+        // turn, and so does one that a completion freed
+        let mut has_router_job = self.submit_granted_jobs(now);
         self.drain_accepts(now);
         self.drain_udp_reads(now);
         self.drain_reads_with(now, read_budget);
         self.drain_upstream_events(now, read_budget);
         self.core.handle_timeout(now);
         self.drain_completions(now);
+        has_router_job |= self.submit_granted_jobs(now);
         // A socket past its TTL closes before a request of the same turn can take it
         self.idle_upstreams.expire(self.poll.registry(), now);
         self.serve_ready_upstreams(now, read_budget);
@@ -958,7 +965,10 @@ impl IoLoop {
         self.flush_udp(now);
         // @INVARIANT Submit jobs after `flush_links` and `flush_udp` so `ReadChunk` requests queued inside
         // `poll_link_bytes` leave in the same turn without waiting for another socket event
-        if self.submit_jobs() && self.router_pool.is_dense() {
+        has_router_job |= self.submit_jobs();
+        // @PERF A spin opens only while a router job of this thread is out, since without one it spins its whole length
+        // for a completion that does not come
+        if has_router_job && self.core.has_router_jobs_out() && self.router_pool.is_dense() {
             self.spin_for_completions();
         }
     }
@@ -968,8 +978,8 @@ impl IoLoop {
             .take_before_wait(|completion| self.core.handle_completion(completion, now))
     }
 
-    /// Polls the channel for `COMPLETION_SPIN` after a turn that handed a dense router pool a job, and sends what a
-    /// completion produced in the same turn.
+    /// Polls the channel for `COMPLETION_SPIN` after a turn that handed a dense router pool a job while a router job is
+    /// still out, and sends what a completion produced in the same turn.
     fn spin_for_completions(&mut self) {
         let deadline = Instant::now() + COMPLETION_SPIN;
         let completion = loop {
@@ -982,6 +992,7 @@ impl IoLoop {
         let now = Instant::now();
         self.core.handle_completion(completion, now);
         self.drain_completions(now);
+        self.submit_granted_jobs(now);
         self.flush_links(now);
         self.flush_udp(now);
         self.submit_jobs();
@@ -991,6 +1002,13 @@ impl IoLoop {
         while let Ok(completion) = self.completion_rx.try_recv() {
             self.core.handle_completion(completion, now);
         }
+    }
+
+    /// Serves the passes that walks of other threads left for this thread before the jobs go, so a job that such a pass
+    /// starts leaves in the same turn.
+    fn submit_granted_jobs(&mut self, now: Instant) -> bool {
+        self.core.serve_grants(now);
+        self.submit_jobs()
     }
 
     /// Hands the jobs of the core to the pools and returns `true` when one went to the router pool.

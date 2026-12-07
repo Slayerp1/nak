@@ -26,7 +26,7 @@ use nak_pack::{PublisherKeyFile, parse_publisher_key_file, rotate_key};
 use crate::core::{AcceptedLink, BackendSetup, LinkId, LinkState, ServerConfigs, ServerCore};
 use crate::os::raise_open_file_limit;
 use crate::router::Router;
-use crate::startup::{ServerLimits, ServerSizing};
+use crate::startup::{BackendOptions, ServerLimits, ServerSizing};
 
 pub(crate) const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const OTHER_KEY: [u8; 32] = [0x51; 32];
@@ -214,7 +214,12 @@ pub(crate) fn build_test_sizing_for(limits: &ServerLimits, io_workers: usize) ->
 }
 
 /// Builds a `Router` served as a backend on one I/O thread and two router threads, sized as the product sizes it.
-pub(crate) fn build_test_backend(limits: ServerLimits, open_file_limit: Option<u64>, router: Router) -> BackendSetup {
+pub(crate) fn build_test_backend(
+    options: &BackendOptions,
+    open_file_limit: Option<u64>,
+    router: Router,
+) -> BackendSetup {
+    let limits = options.build_limits().unwrap();
     ServerConfigs::build_backend(limits, 1, open_file_limit, TEST_ROUTER_WORKERS, NOW, router).unwrap()
 }
 

@@ -19,6 +19,7 @@ use nak_pack::{
 use nak_transport::{DelegationCheckError, VerifiedDelegation, verify_delegation};
 
 use crate::catalog::{Catalog, read_single_file_stem};
+use crate::limits::MIN_IP_MEMORY;
 use crate::os::raise_open_file_limit;
 use crate::static_files::StaticDir;
 use crate::upstream::Upstreams;
@@ -30,6 +31,7 @@ pub(crate) const DEFAULT_MAX_HANDSHAKES_PER_IP: u32 = 128;
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
 pub(crate) const BASE_UPSTREAM_SOCKETS: usize = 1024;
 const EXPIRY_WARNING_DAYS: u64 = 14;
+const MIB: usize = 1 << 20;
 const KEY_SIZE: usize = 32;
 const LOOPBACK_SANS: [DelegationSan<'static>; 3] = [
     DelegationSan::Dns("localhost"),
@@ -44,7 +46,6 @@ const BASE_OPEN_FILES: usize = 1024;
 const CONNECTIONS_PER_OPEN_FILE: usize = 4;
 const MIN_DISK_WORKERS: usize = 2;
 const MAX_DISK_WORKERS: usize = 16;
-const ROUTER_JOBS_PER_WORKER: usize = 2;
 const SPARE_FDS: usize = 64;
 const FDS_PER_IO_WORKER: usize = 4;
 const FDS_PER_BIND: usize = 2;
@@ -54,6 +55,7 @@ const MIN_UPSTREAM_SOCKETS: usize = 16;
 const IDLE_UPSTREAM_SOCKETS: usize = 64;
 const MIN_IDLE_UPSTREAM_SOCKETS: usize = 2;
 const IP_SHARE_MULTIPLIER: usize = 8;
+const SPARE_ROUTER_JOB_DIVISOR: usize = 2;
 const BACKEND_ADDRESS_SHARE: AddressShare = AddressShare { num: 1, den: 8 };
 const NOFILE_HINT: &str = "LimitNOFILE= in a systemd unit, ulimit -n in a shell";
 
@@ -161,34 +163,61 @@ pub struct BackendOptions {
     pub listen: String,
     /// Maximum counted heap buffer memory in bytes across the backend process.
     pub max_memory_bytes: usize,
+    /// Maximum counted heap buffer memory in bytes per `nak-client-ip` (or IPv6 `/56` prefix). `None` gives each
+    /// address one eighth of `max_memory_bytes`, floored at `16 MiB + 64 KiB` (clamped to `max_memory_bytes`).
+    /// `Some(bytes)` must sit between that floor and `max_memory_bytes`.
+    pub max_memory_per_ip_bytes: Option<usize>,
     /// Maximum concurrent gateway sockets accepted from `nakd`, clamped to the process open-file limit when lower.
     pub max_connections: usize,
 }
 
 impl BackendOptions {
-    /// Creates `BackendOptions` for `listen` with the default memory (`512 MiB`) and connection (`4096`) limits from
-    /// `ServerLimits::default()`.
+    /// Creates `BackendOptions` for `listen` with the default memory (`512 MiB`), per-IP memory (`None`), and
+    /// connection (`4096`) limits from `ServerLimits::default()`.
     pub fn new(listen: impl Into<String>) -> Self {
         let defaults = ServerLimits::default();
         Self {
             listen: listen.into(),
             max_memory_bytes: defaults.max_memory_bytes,
+            max_memory_per_ip_bytes: None,
             max_connections: defaults.max_connections,
         }
     }
 
-    /// Builds and validates `ServerLimits` for a backend server.
+    /// Builds and validates `ServerLimits` for a backend server and the memory of one `nak-client-ip`.
     ///
     /// Per-IP connection and handshake caps stay at their defaults because gateway sockets do not claim a client IP,
-    /// while `ServerSizing::calculate_backend` assigns each `nak-client-ip` one eighth of every shared cap.
-    pub(crate) fn build_limits(&self) -> Result<ServerLimits, String> {
+    /// while `ServerSizing::calculate_backend` sets the per-IP share from `ip_memory_bytes`.
+    pub(crate) fn build_limits(&self) -> Result<BackendLimits, String> {
         let limits = ServerLimits {
             max_memory_bytes: self.max_memory_bytes,
             max_connections: self.max_connections,
             ..ServerLimits::default()
         };
         limits.validate()?;
-        Ok(limits)
+        let cap = limits.max_memory_bytes;
+        // The same floor as `MemoryRules::new`, so a cap under one request body still runs one address at 1/1
+        let floor = MIN_IP_MEMORY.min(cap);
+        let ip_memory_bytes = match self.max_memory_per_ip_bytes {
+            None => BACKEND_ADDRESS_SHARE.calculate_part(cap),
+            Some(0) => return Err("--max-memory-per-ip must be greater than 0".to_owned()),
+            Some(bytes) if bytes > cap => return Err("--max-memory-per-ip must be at most --max-memory".to_owned()),
+            Some(bytes) if bytes < floor && cap.is_multiple_of(MIB) => {
+                return Err(format!(
+                    "--max-memory-per-ip must be at least {} MiB",
+                    floor.div_ceil(MIB)
+                ));
+            }
+            // A cap in bytes gets its floor in bytes, so the smallest value named stays within the cap
+            Some(bytes) if bytes < floor => {
+                return Err(format!("--max-memory-per-ip must be at least {floor} bytes"));
+            }
+            Some(bytes) => bytes,
+        };
+        Ok(BackendLimits {
+            server: limits,
+            ip_memory_bytes,
+        })
     }
 }
 
@@ -395,6 +424,12 @@ impl fmt::Debug for Site {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct BackendLimits {
+    pub(crate) server: ServerLimits,
+    pub(crate) ip_memory_bytes: usize,
+}
+
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServerSizing {
@@ -456,15 +491,19 @@ impl ServerSizing {
     }
 
     /// Sizes a `Router` served behind `nakd --upstream`. Its links are the sockets of the gateway, it reads no files
-    /// and dials no upstream, and each client address that the gateway names holds an eighth of every shared cap.
+    /// and dials no upstream, and each client address that the gateway names takes its share from `ip_memory_bytes`.
     pub(crate) fn calculate_backend(
-        limits: &ServerLimits,
+        limits: &BackendLimits,
         io_workers: usize,
         open_file_limit: Option<u64>,
         router_workers: usize,
     ) -> Result<Self, String> {
+        let address_share = AddressShare {
+            num: limits.ip_memory_bytes,
+            den: limits.server.max_memory_bytes,
+        };
         Self::build(
-            limits,
+            &limits.server,
             ServerRole::Backend,
             1,
             io_workers,
@@ -473,7 +512,7 @@ impl ServerSizing {
             router_workers,
             0,
             0,
-            BACKEND_ADDRESS_SHARE,
+            address_share,
         )
     }
 
@@ -603,7 +642,7 @@ impl ServerSizing {
             io_workers,
             disk_workers,
             router_workers,
-            max_router_jobs: router_workers.saturating_mul(ROUTER_JOBS_PER_WORKER),
+            max_router_jobs: calculate_max_router_jobs(router_workers),
             max_links: fitted.links,
             max_open_files: fitted.open_files,
             max_upstream_sockets: fitted.upstream_sockets,
@@ -790,6 +829,15 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
         (Ok(path), Ok(dir)) => path.starts_with(dir),
         _ => false,
     }
+}
+
+/// A slot above the threads keeps a job in the queue of the pool for the next thread that frees. Twice the threads
+/// make a job of another address wait one more handler in that queue, which has no order of address.
+fn calculate_max_router_jobs(router_workers: usize) -> usize {
+    if router_workers == 0 {
+        return 0;
+    }
+    router_workers + (router_workers / SPARE_ROUTER_JOB_DIVISOR).max(1)
 }
 
 fn fit_open_file_limit(limit: u64, fixed_fds: usize, wanted: FdCounts, role: ServerRole) -> Result<FdCounts, String> {

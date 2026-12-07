@@ -2,6 +2,7 @@ use std::io::Read;
 use std::mem::offset_of;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Instant;
@@ -27,7 +28,7 @@ use nak_transport::{
 
 use super::exchange::{FLIGHT1_REQUEST_SIZE, REQUEST_SIZE};
 use super::*;
-use crate::limits::{CounterSnapshot, SocketAcquire, UpstreamSlot};
+use crate::limits::{CounterSnapshot, UpstreamSlot};
 use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::static_files::{STATIC_CHUNK_SIZE, StaticDir};
@@ -48,6 +49,9 @@ const SERVER_NAME: &str = "127.0.0.1";
 const LARGE_IMAGE_CODE_LEN: usize = 1100 * 1024;
 const FLIGHT1_RESPONSE_SIZE: usize = size_of::<Flight1ResponseHeader>();
 const INITIAL_MTU: u16 = 1200;
+
+static NEXT_ASK_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[test]
 fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transports() {
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -1676,19 +1680,37 @@ fn register_polls(shared: &SharedLimits, count: usize) -> Vec<Poll> {
 /// Parks an ask of `worker` at the address `key` in the line of the server, as an arrival that the server refused
 /// does, and returns its ticket.
 fn park_in_server_line(shared: &Arc<SharedLimits>, worker: usize, key: IpKey, test: AskTest) -> LineTicket {
-    let gate = test.gate();
-    let target = ExchangeTarget::Link {
-        id: LinkId(worker),
-        stream_id: 0,
-    };
-    let seq = shared.enter_line(key, Ask { worker, target, test });
+    park_ask_in_server_line(shared, build_ask(worker, key, test, None))
+}
+
+fn park_ask_in_server_line(shared: &Arc<SharedLimits>, ask: Ask) -> LineTicket {
+    let (worker, id, ip_counters) = (ask.worker, ask.id, ask.ip_counters.clone());
+    let seq = shared.enter_line(ask);
     shared.create_ticket(
         worker,
-        AskId { gate, key, seq },
+        id,
         TicketPlace::Server(seq),
-        None,
+        ip_counters.as_ref(),
         shared.started(),
     )
+}
+
+fn build_ask(worker: usize, key: IpKey, test: AskTest, ip_counters: Option<&Arc<IpCounters>>) -> Ask {
+    let id = AskId {
+        gate: test.gate(),
+        key,
+        seq: NEXT_ASK_SEQ.fetch_add(1, Ordering::Relaxed),
+    };
+    Ask {
+        worker,
+        id,
+        target: ExchangeTarget::Link {
+            id: LinkId(worker),
+            stream_id: 0,
+        },
+        test,
+        ip_counters: ip_counters.cloned(),
+    }
 }
 
 fn build_unary_ok(body: &[u8]) -> Vec<u8> {

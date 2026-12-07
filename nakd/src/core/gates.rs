@@ -11,8 +11,8 @@ use std::time::Instant;
 use nak_abi::wire::TRANSPORT_ERR_BUSY;
 
 use crate::limits::{
-    BusyReason, IpCounters, IpKey, LineTicket, MemoryGuard, OpenFileGuard, PeerGuard, Refusal, RouterJobSlot,
-    SharedLimits, SocketAcquire, UPSTREAM_TIMEOUT, UpstreamSlot,
+    AskId, BusyReason, GatePass, GrantKind, IpCounters, IpKey, LineTicket, PeerGuard, Refusal, SharedLimits,
+    UPSTREAM_TIMEOUT,
 };
 use crate::router::{RouteBound, RouterStart};
 use crate::static_files::DiskRequest;
@@ -47,11 +47,15 @@ impl Gate {
     }
 }
 
-/// The payload of the line of the server, with the thread that owns the ask, its exchange and what its test reads.
+/// The payload of the line of the server, with the thread that owns the ask, its id on that thread, its exchange, what
+/// its test reads and the counters of its address, so a walk of any thread can pass it.
+#[rustfmt::skip]
 pub(crate) struct Ask {
-    pub(crate) worker: usize,
-    pub(crate) target: ExchangeTarget,
-    pub(crate) test: AskTest,
+    pub(crate) worker      : usize,
+    pub(crate) id          : AskId,
+    pub(crate) target      : ExchangeTarget,
+    pub(crate) test        : AskTest,
+    pub(crate) ip_counters : Option<Arc<IpCounters>>,
 }
 
 /// The test of an ask on the server, by its gate, with the live bound of its route at `Start` and its need at
@@ -83,15 +87,6 @@ impl AskTest {
             Self::Read | Self::Open | Self::Upstream { .. } => 0,
         }
     }
-}
-
-pub(super) enum GatePass {
-    Read,
-    File(OpenFileGuard),
-    Job(RouterJobSlot),
-    Socket(UpstreamSlot),
-    Body(MemoryGuard),
-    StreamShareFull,
 }
 
 /// The starts of the exchanges of one peer, each through the arrival of its ask at the address of the peer.
@@ -141,7 +136,10 @@ impl PeerGates {
         } else if jobs.shared.line_count(gate) == 0 {
             match acquire(&jobs.shared, ip) {
                 Ok(pass) => return Ok(pass),
-                Err(refusal) => refusal,
+                Err(refusal) => {
+                    jobs.shared.settle_in_flight(gate, ip.map(Arc::as_ref));
+                    refusal
+                }
             }
         } else if ip.is_some_and(|ip| !jobs.shared.has_ip_room(gate, test.read_need(), ip, Ordering::Relaxed)) {
             Refusal::Address
@@ -229,11 +227,7 @@ impl PeerGates {
             shared.try_acquire_router_job(ip, bound)
         });
         match arrival {
-            Ok(slot) => {
-                let (job, lease) = start.into_job(target, slot);
-                exchange.body_flow = BodyFlow::InRouter(lease, None);
-                jobs.pending.push_back(Job::Router(job));
-            }
+            Ok(slot) => exchange.body_flow = BodyFlow::InRouter(jobs.queue_router_job(*start, target, slot), None),
             Err(ticket) => exchange.body_flow = BodyFlow::PausedStart(start, ticket),
         }
     }
@@ -289,7 +283,7 @@ impl PeerGates {
         }
         let test = AskTest::Upstream { is_stream };
         let arrival = self.arrive(test, target, guard, jobs, now, |shared, ip| {
-            acquire_socket(shared, ip, is_stream)
+            shared.try_acquire_upstream_socket(ip, is_stream)
         });
         match arrival {
             Ok(Some(slot)) => {
@@ -320,27 +314,22 @@ pub(super) fn try_pass(
     test: &AskTest,
     ip: Option<&Arc<IpCounters>>,
 ) -> Result<GatePass, Refusal> {
-    match test {
-        AskTest::Read => shared.passes_memory_gates(ip).map(|()| GatePass::Read),
-        AskTest::Open => shared.try_acquire_file(ip).map(GatePass::File),
-        AskTest::Start(bound) => shared.try_acquire_router_job(ip, bound.bytes()).map(GatePass::Job),
-        AskTest::Upstream { is_stream } => acquire_socket(shared, ip, *is_stream).map(|slot| match slot {
-            Some(slot) => GatePass::Socket(slot),
-            None => GatePass::StreamShareFull,
-        }),
-        AskTest::Body { need } => shared.try_reserve_body(ip, *need).map(GatePass::Body),
-    }
+    try_take_grant(shared, test, ip).map(|kind| shared.create_pass(kind, ip.cloned()))
 }
 
-/// An upstream socket slot, or `None` when the share of streams is full.
-fn acquire_socket(
-    shared: &Arc<SharedLimits>,
+pub(super) fn try_take_grant(
+    shared: &SharedLimits,
+    test: &AskTest,
     ip: Option<&Arc<IpCounters>>,
-    is_stream: bool,
-) -> Result<Option<UpstreamSlot>, Refusal> {
-    match shared.try_acquire_upstream_socket(ip, is_stream) {
-        SocketAcquire::Acquired(slot) => Ok(Some(slot)),
-        SocketAcquire::Blocked(refusal) => Err(refusal),
-        SocketAcquire::StreamShareFull => Ok(None),
+) -> Result<GrantKind, Refusal> {
+    match test {
+        AskTest::Read => shared.passes_memory_gates(ip).map(|()| GrantKind::Read),
+        AskTest::Open => shared.try_take_file(ip).map(|()| GrantKind::File),
+        AskTest::Start(bound) => {
+            let bound = bound.bytes();
+            shared.try_take_router_job(ip, bound).map(|()| GrantKind::Job { bound })
+        }
+        AskTest::Upstream { is_stream } => shared.try_take_upstream_socket(ip, *is_stream),
+        AskTest::Body { need } => shared.try_take_body(ip, *need).map(|()| GrantKind::Body { len: *need }),
     }
 }

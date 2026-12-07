@@ -28,15 +28,15 @@ use nak_abi::wire::{
 use crate::catalog::Route;
 use crate::limits::pace::{PaceMark, PaceVerdict, judge_pace};
 use crate::limits::{
-    BODY_TIMEOUT, BusyReason, HEADER_TIMEOUT, IpCounters, LineTicket, MemoryGuard, PeerGuard, RequestWindowSlot,
-    SharedLimits,
+    BODY_TIMEOUT, BusyReason, GatePass, HEADER_TIMEOUT, IpCounters, LineTicket, MemoryGuard, PeerGuard,
+    RequestWindowSlot, SharedLimits,
 };
 use crate::router::{LeaseHandle, RouteMatch, RouterStart};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
 use crate::stream::StreamFeed;
 use crate::upstream::{ForwardedHead, encode_request, read_gateway_pairs};
 
-use super::gates::{AskTest, GatePass, PeerGates};
+use super::gates::{AskTest, PeerGates};
 use super::upstream_table::{UpstreamHandle, UpstreamTable};
 use super::{
     Backends, BodyOutcome, CallOp, ExchangeTarget, Job, JobQueues, RESPONSE_CHUNK_SIZE, RequestHead, track_bytes,
@@ -334,9 +334,7 @@ impl Exchange {
                     .push_back(Job::Disk(DiskRequest::Open { target, head, guard }));
             }
             (BodyFlow::PausedStart(start, _), GatePass::Job(slot)) => {
-                let (job, lease) = start.into_job(target, slot);
-                self.body_flow = BodyFlow::InRouter(lease, None);
-                jobs.pending.push_back(Job::Router(job));
+                self.body_flow = BodyFlow::InRouter(jobs.queue_router_job(*start, target, slot), None);
             }
             (BodyFlow::PausedUpstream { start, .. }, GatePass::Socket(slot)) => {
                 self.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));

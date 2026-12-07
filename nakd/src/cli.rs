@@ -59,9 +59,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode
 /// `ExitCode`.
 ///
 /// `args` must start with `argv[0]`, whose file stem names the binary in help and version output. Supported flags are
-/// `--listen <addr>` (required loopback IP or `unix:/path`), `--max-memory <MiB>`, `--max-connections <N>`,
-/// `-h`/`--help`, and `-V`/`--version`. Binaries with their own flags should strip them from `args` before calling
-/// `serve_backend`.
+/// `--listen <addr>` (required loopback IP or `unix:/path`), `--max-memory <MiB>`, `--max-memory-per-ip <MiB>`,
+/// `--max-connections <N>`, `-h`/`--help`, and `-V`/`--version`. Binaries with their own flags should strip them from
+/// `args` before calling `serve_backend`.
 pub fn serve_backend(args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode {
     run_with_console(&SERVE_BACKEND, args, router)
 }
@@ -327,6 +327,7 @@ fn parse_backend_options(args: Vec<OsString>) -> Result<Action<BackendOptions>, 
     let mut args = args.into_iter().peekable();
     let mut listen = None;
     let mut max_memory_bytes = None;
+    let mut max_memory_per_ip_bytes = None;
     let mut max_connections = None;
     let mut action = None;
     let mut first_error = None;
@@ -345,6 +346,7 @@ fn parse_backend_options(args: Vec<OsString>) -> Result<Action<BackendOptions>, 
                     .map_err(|arg| format!("{flag} expects UTF-8 text, got '{}'", arg.display()))
             }),
             Some(flag @ "--max-memory") => read_max_memory(flag, &mut args, &mut max_memory_bytes),
+            Some(flag @ "--max-memory-per-ip") => read_max_memory(flag, &mut args, &mut max_memory_per_ip_bytes),
             Some(flag @ "--max-connections") => read_max_connections(flag, &mut args, &mut max_connections),
             _ if is_flag(&arg) => Err(format!("unknown option '{}'", arg.display())),
             _ => Err(format!(
@@ -366,6 +368,7 @@ fn parse_backend_options(args: Vec<OsString>) -> Result<Action<BackendOptions>, 
         listen.ok_or("missing --listen <addr>, the loopback address or unix:/path that nakd --upstream connects to")?;
     let mut options = BackendOptions::new(listen);
     options.max_memory_bytes = max_memory_bytes.unwrap_or(options.max_memory_bytes);
+    options.max_memory_per_ip_bytes = max_memory_per_ip_bytes;
     options.max_connections = max_connections.unwrap_or(options.max_connections);
     Ok(Action::Serve(options))
 }
@@ -388,9 +391,9 @@ fn read_value<T>(
 fn read_max_memory(
     flag: &str,
     args: &mut Peekable<vec::IntoIter<OsString>>,
-    max_memory_bytes: &mut Option<usize>,
+    memory_bytes: &mut Option<usize>,
 ) -> Result<(), String> {
-    read_value(flag, args, max_memory_bytes, |arg| {
+    read_value(flag, args, memory_bytes, |arg| {
         let mib: usize = parse_nonzero(flag, "a positive MiB limit", arg)?;
         mib.checked_mul(1 << 20)
             .ok_or_else(|| format!("{flag} exceeds maximum addressable memory"))
@@ -555,13 +558,18 @@ fn format_backend_help(binary: &str, has_colors: bool) -> String {
     let _ = writeln!(help, "{}", paint("OPTIONS", HEADING_STYLE, has_colors));
     let _ = writeln!(
         help,
-        "      {} <addr>         Address that nakd --upstream connects to (127.0.0.1:<port>, [::1]:<port> or unix:/path)",
+        "      {} <addr>            Address that nakd --upstream connects to (127.0.0.1:<port>, [::1]:<port> or unix:/path)",
         flag("--listen")
     );
-    let _ = writeln!(help, "  {}, {}                  Print help", flag("-h"), flag("--help"));
     let _ = writeln!(
         help,
-        "  {}, {}               Print version",
+        "  {}, {}                     Print help",
+        flag("-h"),
+        flag("--help")
+    );
+    let _ = writeln!(
+        help,
+        "  {}, {}                  Print version",
         flag("-V"),
         flag("--version")
     );
@@ -569,12 +577,18 @@ fn format_backend_help(binary: &str, has_colors: bool) -> String {
     let _ = writeln!(help, "{}", paint("LIMITS", HEADING_STYLE, has_colors));
     let _ = writeln!(
         help,
-        "      {} <MiB>      Maximum server buffer memory in MiB (default: {DEFAULT_MAX_MEMORY_MIB})",
+        "      {} <MiB>         Maximum server buffer memory in MiB (default: {DEFAULT_MAX_MEMORY_MIB})",
         flag("--max-memory")
     );
     let _ = writeln!(
         help,
-        "      {} <N>   Maximum sockets of the gateway open at once (default: {DEFAULT_MAX_CONNECTIONS})",
+        "      {} <MiB>  Maximum buffer memory per IP or /56 in MiB (default: one eighth of {})",
+        flag("--max-memory-per-ip"),
+        flag("--max-memory")
+    );
+    let _ = writeln!(
+        help,
+        "      {} <N>      Maximum sockets of the gateway open at once (default: {DEFAULT_MAX_CONNECTIONS})",
         flag("--max-connections")
     );
     help

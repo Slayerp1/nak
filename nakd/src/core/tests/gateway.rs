@@ -489,9 +489,15 @@ fn an_action_of_another_address_in_pieces_after_a_reply_leaves_the_first_address
 }
 
 #[test]
-fn an_address_at_its_share_of_router_jobs_waits_in_its_line_and_another_address_takes_a_router_job() {
-    let router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
+fn an_address_takes_every_router_slot_and_another_address_takes_the_first_freed_slot_ahead_of_it() {
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let ran = runs.clone();
+    let router = Router::new().query("/feed", move |request| {
+        ran.lock().unwrap().push(request.peer_ip());
+        Ok(RouteReply::text("feed"))
+    });
     let mut harness = GatewayHarness::new(router);
+    let slots = harness.sizing.max_router_jobs;
     let request = |ip| build_forwarded(WIRE_OP_QUERY, "/feed", b"", b"", ip, false);
     let mut held = Vec::new();
     let mut sockets = Vec::new();
@@ -504,17 +510,18 @@ fn an_address_at_its_share_of_router_jobs_waits_in_its_line_and_another_address_
             None => break,
         }
     }
-    assert!(
-        held.len() < sockets.len(),
-        "the address waits once it holds its share of router jobs"
-    );
+    assert_eq!(held.len(), slots, "the address takes every router slot");
     let other = harness.accept();
     sockets.push(other);
     assert!(harness.send(other, &request(OTHER_IP)));
+    assert!(harness.core.poll_job().is_none());
+    let mut held = held.into_iter();
+    harness.run_job(held.next().unwrap());
     let Some(job) = harness.core.poll_job() else {
-        panic!("another address takes a router job beside the line of the first");
+        panic!("a freed slot takes the next job");
     };
-    held.push(job);
+    harness.run_job(job);
+    assert_eq!(*runs.lock().unwrap(), [CLIENT_IP, OTHER_IP]);
     for job in held {
         harness.run_job(job);
     }
@@ -666,8 +673,7 @@ impl GatewayHarness {
 
     fn with_open_file_limit(options: &BackendOptions, open_file_limit: Option<u64>, router: Router) -> Self {
         install_panic_hook();
-        let limits = options.build_limits().unwrap();
-        let BackendSetup { configs, sizing } = build_test_backend(limits, open_file_limit, router);
+        let BackendSetup { configs, sizing } = build_test_backend(options, open_file_limit, router);
         let core = ServerCore::new(Arc::default(), &configs, 0, true);
         let poll = Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());

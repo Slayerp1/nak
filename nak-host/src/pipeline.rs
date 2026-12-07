@@ -696,11 +696,6 @@ fn build_verify_rows() -> Vec<HostileImage> {
             capped(HeaderError::UnsupportedFlags(1)),
         ),
         HostileImage::new(
-            "permission the Host does not know",
-            resigned(|h| h.permissions = 1),
-            capped(HeaderError::UnsupportedPermissions(1)),
-        ),
-        HostileImage::new(
             "app version at u32::MAX",
             resigned(|h| h.app_version = u32::MAX),
             capped(HeaderError::InvalidAppVersion(u32::MAX)),
@@ -1991,6 +1986,16 @@ fn every_hostile_image_stops_at_its_guard_on_both_engines() {
         "rows that miss their guard, with the stop on each engine:\n{}",
         misjudged.join("\n")
     );
+}
+
+#[test]
+fn an_image_that_asks_for_a_permission_the_host_does_not_know_loads_and_renders() {
+    let code = [NOP, ret()].map(u32::to_le_bytes);
+    let payload = [code.as_flattened(), b"hello", &[1, 2, 3, 4]].concat();
+    let mut header = test_header(8, 5, 4);
+    header.permissions = 1;
+    let stops = run_through_guards(&signed_image(header, &payload));
+    assert!(stops.iter().all(Result::is_ok), "{stops:?}");
 }
 
 #[test]

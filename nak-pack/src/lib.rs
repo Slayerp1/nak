@@ -14,11 +14,11 @@ use nak_abi::delegation::{
     encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
 use nak_abi::nak_file::{
-    ARENA_CODE_OFFSET, HeaderError, MANIFEST_PREFETCH_ROUTE, MAX_DESCRIPTION_SIZE, MAX_TITLE_SIZE,
-    MIN_FRAME_ARENA_SIZE, MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE, SIG_DOMAIN,
-    SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout, TLV_TAG_DESCRIPTION,
-    TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE, parse_nak_envelope, read_padded_metadata,
-    validate_metadata_str,
+    ARENA_CODE_OFFSET, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE, MAX_DESCRIPTION_SIZE,
+    MAX_TITLE_SIZE, MIN_FRAME_ARENA_SIZE, MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_SIZE,
+    SIG_DOMAIN, SIGNED_HEADER_SIZE, SYM_NAME_BYTE_RANGE, SYM_TAG_PREFIX, SYM_TAG_SIZE, SectionLayout,
+    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE, parse_nak_envelope,
+    read_padded_metadata, validate_metadata_str,
 };
 use nak_abi::rotation::{
     ChainError, MAX_KEY_CHAIN_SIZE, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_SIZE, PublisherIdentity, format_rotation_message,
@@ -105,6 +105,7 @@ pub enum PackError {
     ManifestSize(usize),
     ManifestAbiVersion(u32),
     ManifestFlags(u32),
+    ManifestPermissions(u32),
     DuplicateSection(&'static str),
     InvalidEntry(u32),
     InvalidTitle(MetadataTextError),
@@ -128,6 +129,9 @@ pub fn pack_with_options(elf: &[u8], key: &[u8; 32], options: PackOptions<'_>) -
     let guest = read_elf32(elf)?;
     if guest.manifest.flags & !MANIFEST_PREFETCH_ROUTE != 0 {
         return Err(PackError::ManifestFlags(guest.manifest.flags));
+    }
+    if guest.manifest.permissions & !KNOWN_PERMISSIONS_MASK != 0 {
+        return Err(PackError::ManifestPermissions(guest.manifest.permissions));
     }
     let title = read_padded_metadata(&guest.manifest.title).map_err(PackError::InvalidTitle)?;
     let description = read_padded_metadata(&guest.manifest.description).map_err(PackError::InvalidDescription)?;
@@ -674,6 +678,12 @@ mod tests {
                 manifest_bytes + offset_of!(NakManifestSection, abi_version),
                 0x1_0000 + u32::from(ABI_VERSION),
                 PackError::ManifestAbiVersion(0x1_0000 + u32::from(ABI_VERSION)),
+            ),
+            (
+                "a permission the Host does not know",
+                manifest_bytes + offset_of!(NakManifestSection, permissions),
+                1,
+                PackError::ManifestPermissions(1),
             ),
             (
                 "a manifest of 36 bytes",

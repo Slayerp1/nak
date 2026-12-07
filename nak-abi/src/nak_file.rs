@@ -45,7 +45,7 @@ pub const TLV_TAG_PREFETCH_ROUTE: u16 = 0x0005;
 /// The tag of the TLV record that holds the key chain from the genesis key of the publisher to `NakHeader::pubkey`.
 // @SECURITY The tag is critical, since a reader that skips the chain takes the signing key for the identity
 pub const TLV_TAG_KEY_CHAIN: u16 = 0x8003;
-/// The bits of `NakHeader::permissions` the Host knows, and a header with any other bit fails to load.
+/// The bits of `NakHeader::permissions` the Host knows. Another bit loads as not granted, and `nak-pack` refuses it.
 pub const KNOWN_PERMISSIONS_MASK: u32 = 0;
 /// Set in `NakManifestSection::flags` by `prefetch_route`, and packed as the `TLV_TAG_PREFETCH_ROUTE` record.
 pub const MANIFEST_PREFETCH_ROUTE: u32 = 1 << 0;
@@ -240,7 +240,7 @@ pub struct NakHeader {
     pub abi_version      : u16,
     /// Reserved header flags bitmask, must be `0`.
     pub flags            : u16,
-    /// Requested guest capability bitmask (must stay within `KNOWN_PERMISSIONS_MASK`).
+    /// Requested guest capability bitmask, where a bit outside `KNOWN_PERMISSIONS_MASK` is not granted.
     pub permissions      : u32,
     /// Publisher-assigned application version (`0..0xFFFF_FFFF`).
     pub app_version      : u32,
@@ -277,8 +277,6 @@ pub enum HeaderError {
     UnsupportedAbiVersion(u16),
     /// Header `flags` carried unknown nonzero bits.
     UnsupportedFlags(u16),
-    /// Header `permissions` carried bits outside `KNOWN_PERMISSIONS_MASK`.
-    UnsupportedPermissions(u32),
     /// Header `app_version` equaled the reserved sentinel `0xFFFF_FFFF`.
     InvalidAppVersion(u32),
     /// Combined `code_size + rodata_size` exceeded `MAX_CODE_RODATA_SIZE`.
@@ -431,9 +429,6 @@ impl SectionLayout {
         }
         if h.flags != 0 {
             return Err(HeaderError::UnsupportedFlags(h.flags));
-        }
-        if (h.permissions & !KNOWN_PERMISSIONS_MASK) != 0 {
-            return Err(HeaderError::UnsupportedPermissions(h.permissions));
         }
         if h.app_version == u32::MAX {
             return Err(HeaderError::InvalidAppVersion(h.app_version));

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
+use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::MAX_SYM_SIZE;
 use nak_abi::queue::{
     CQE_MORE, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
@@ -175,7 +176,7 @@ impl Job {
                     wire_op: WIRE_OP_OPEN_APP,
                     flags,
                     path_len: self.route.len() as u16,
-                    reserved: 0,
+                    client_abi_version: ABI_VERSION,
                     cached_nak_sha256: self.cached_image.as_ref().map_or([0; 32], |cached| cached.sha256),
                 };
                 [&header.to_le_bytes()[..], self.route.as_bytes()].concat()

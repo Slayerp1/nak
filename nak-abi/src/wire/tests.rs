@@ -61,17 +61,41 @@ fn a_catalog_returns_its_apps_in_slug_order_with_their_sizes_and_its_peers() {
 }
 
 #[test]
+fn a_catalog_skips_an_app_of_an_abi_a_header_flag_or_a_critical_tag_the_client_does_not_know() {
+    let app = |slug, header, records: &[(u16, &[u8])]| TestApp {
+        slug,
+        header,
+        trailing_tlv: build_tlv_records(records),
+    };
+    let mut newer = build_header();
+    newer.abi_version = ABI_VERSION + 1;
+    let mut flagged = build_header();
+    flagged.flags = 1;
+    let apps = [
+        app("a", build_header(), &[(TLV_TAG_TITLE, b"Known")]),
+        app("b", newer, &[]),
+        app("c", flagged, &[]),
+        app("d", build_header(), &[(TLV_CRITICAL_BIT | 0x0100, b"x")]),
+        app("e", build_header(), &[]),
+    ];
+    let bytes = build_catalog(&apps, &[]);
+    let slugs: Vec<_> = parse_catalog(&bytes)
+        .unwrap()
+        .entries()
+        .map(|entry| entry.slug)
+        .collect();
+    assert_eq!(slugs, ["a", "e"]);
+}
+
+#[test]
 fn a_hostile_catalog_is_refused() {
     let app = |slug| TestApp {
         slug,
         header: build_header(),
         trailing_tlv: build_tlv_records(&[(TLV_TAG_TITLE, b"App")]),
     };
-    let with_tlv = |records: &[(u16, &[u8])]| TestApp {
-        slug: "app",
-        header: build_header(),
-        trailing_tlv: build_tlv_records(records),
-    };
+    let mut newer = build_header();
+    newer.abi_version = ABI_VERSION + 1;
     let mut no_code = build_header();
     no_code.code_size = 0;
     let valid = build_catalog(&[app("a"), app("b")], &PEERS);
@@ -102,9 +126,18 @@ fn a_hostile_catalog_is_refused() {
             CatalogError::SlugOrder,
         ),
         (
-            "unknown critical TLV tag",
-            build_catalog(&[with_tlv(&[(TLV_CRITICAL_BIT | 0x0100, b"x")])], &[]),
-            CatalogError::Tlv(EnvelopeError::UnsupportedCriticalTag(TLV_CRITICAL_BIT | 0x0100)),
+            "descending slugs around an app of a newer ABI",
+            build_catalog(
+                &[
+                    TestApp {
+                        header: newer,
+                        ..app("b")
+                    },
+                    app("a"),
+                ],
+                &[],
+            ),
+            CatalogError::SlugOrder,
         ),
         (
             "a slash in a slug",
@@ -385,13 +418,21 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         wire_op: WIRE_OP_OPEN_APP,
         flags: REQ_FLAG_0RTT,
         path_len: 1,
-        reserved: 0,
+        client_abi_version: ABI_VERSION,
         cached_nak_sha256: [0; 32],
     };
     assert_eq!(validate_flight1_request_header(&open), Ok(()));
+    let newer = Flight1RequestHeader {
+        client_abi_version: ABI_VERSION + 1,
+        ..open
+    };
+    assert_eq!(validate_flight1_request_header(&newer), Ok(()));
     assert_eq!(
-        validate_flight1_request_header(&Flight1RequestHeader { reserved: 1, ..open }),
-        Err(WireError::ReservedNotZero)
+        validate_flight1_request_header(&Flight1RequestHeader {
+            client_abi_version: 0,
+            ..open
+        }),
+        Err(WireError::MissingClientAbiVersion)
     );
     assert_eq!(
         validate_flight1_request_header(&Flight1RequestHeader { path_len: 4097, ..open }),

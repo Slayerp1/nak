@@ -1,5 +1,7 @@
 //! The checks of a catalog body, run on a separate thread per body, and the rows of the catalog page built from it.
-//! Every entry passes its signature and the identity of the connection, or the whole catalog fails the load.
+//! Every entry passes its signature and the identity of the connection, or the whole catalog fails the load. An entry
+//! of an ABI, a header flag or a critical TLV tag this client does not know is left out by `CatalogView::entries`
+//! before any check of its signature.
 
 use std::sync::mpsc::Sender;
 use std::thread;

@@ -160,7 +160,7 @@ pub fn check_catalog(data: &[u8]) {
         assert!(image_len <= MAX_IMAGE_SIZE);
         apps += 1;
     }
-    assert_eq!(apps, app_count);
+    assert!(apps <= app_count);
     let mut peers = 0;
     for peer in view.peers() {
         assert!(!peer.is_empty() && peer.len() <= MAX_CATALOG_PEER_URL_LEN);

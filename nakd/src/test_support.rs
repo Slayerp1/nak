@@ -280,7 +280,7 @@ pub(crate) fn build_cached_open(path: &[u8], flags: u16, cached_nak_sha256: [u8;
         wire_op: WIRE_OP_OPEN_APP,
         flags,
         path_len: path.len() as u16,
-        reserved: 0,
+        client_abi_version: ABI_VERSION,
         cached_nak_sha256,
     };
     [&header.to_le_bytes()[..], path].concat()

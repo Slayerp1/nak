@@ -270,17 +270,17 @@ impl ResponseHeader {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct Flight1RequestHeader {
     /// Wire protocol version, must equal `NAK1_WIRE_VERSION`.
-    pub wire_version      : u8,
+    pub wire_version       : u8,
     /// Operation selector, must equal `WIRE_OP_OPEN_APP`.
-    pub wire_op           : u8,
+    pub wire_op            : u8,
     /// Request flags bitmask (`REQ_FLAG_0RTT` or `0`).
-    pub flags             : u16,
+    pub flags              : u16,
     /// Byte length (`1..=MAX_ROUTE_LEN`) of `/path?query` after stripping `nak-key` and `#fragment`.
-    pub path_len          : u16,
-    /// Reserved alignment field, must be `0`.
-    pub reserved          : u16,
+    pub path_len           : u16,
+    /// The `ABI_VERSION` of the client, which a server reads to know the newest image the client runs (`0` is refused).
+    pub client_abi_version : u16,
     /// SHA-256 of the client's cached `.nak` image for this route, or all zeros when uncached.
-    pub cached_nak_sha256 : [u8; 32],
+    pub cached_nak_sha256  : [u8; 32],
 }
 
 impl Flight1RequestHeader {
@@ -383,6 +383,8 @@ pub enum WireError {
     UnknownStatus(u8),
     /// A reserved header field carried a nonzero value.
     ReservedNotZero,
+    /// A Flight 1 request carried a `client_abi_version` of `0`.
+    MissingClientAbiVersion,
     /// Control operation carried a nonzero `content_type`.
     ContentType(u16),
     /// `slug_len` exceeded `MAX_SLUG_LEN` or was nonzero where forbidden.
@@ -494,13 +496,19 @@ pub struct CatalogView<'a> {
 }
 
 impl<'a> CatalogView<'a> {
-    /// Iterates over every validated `CatalogEntry` in strictly ascending slug order.
+    /// Iterates over every validated `CatalogEntry` in strictly ascending slug order, and skips an entry whose
+    /// `abi_version`, header flags or critical TLV tag this client does not know, so a newer server can list apps that
+    /// an older client hides.
     pub fn entries(&self) -> impl Iterator<Item = CatalogEntry<'a>> + use<'a> {
         let mut rest = self.apps;
         core::iter::from_fn(move || {
-            let entry = split_catalog_entry(rest).ok()?;
-            rest = entry.rest;
-            Some(entry.entry)
+            loop {
+                let split = split_catalog_entry(rest).ok()?;
+                rest = split.rest;
+                if let Some(entry) = split.entry {
+                    return Some(entry);
+                }
+            }
         })
     }
 
@@ -676,8 +684,8 @@ pub fn validate_flight1_request_header(header: &Flight1RequestHeader) -> Result<
     if header.flags & !REQ_FLAG_0RTT != 0 {
         return Err(WireError::UnknownFlags(header.flags));
     }
-    if header.reserved != 0 {
-        return Err(WireError::ReservedNotZero);
+    if header.client_abi_version == 0 {
+        return Err(WireError::MissingClientAbiVersion);
     }
     if !(1..=MAX_ROUTE_LEN).contains(&usize::from(header.path_len)) {
         return Err(WireError::PathLength(header.path_len));
@@ -758,12 +766,12 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
     let apps_start = rest;
     let mut previous_slug: Option<&str> = None;
     for _ in 0..app_count {
-        let entry = split_catalog_entry(rest)?;
-        if previous_slug.is_some_and(|previous| previous >= entry.entry.slug) {
+        let split = split_catalog_entry(rest)?;
+        if previous_slug.is_some_and(|previous| previous >= split.slug) {
             return Err(CatalogError::SlugOrder);
         }
-        previous_slug = Some(entry.entry.slug);
-        rest = entry.rest;
+        previous_slug = Some(split.slug);
+        rest = split.rest;
     }
     let apps = &apps_start[..apps_start.len() - rest.len()];
     let peers_start = rest;
@@ -778,7 +786,9 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
 }
 
 struct SplitEntry<'a> {
-    entry: CatalogEntry<'a>,
+    slug: &'a str,
+    /// `None` for an entry whose `abi_version`, header flags or critical TLV tag this client does not know.
+    entry: Option<CatalogEntry<'a>>,
     rest: &'a [u8],
 }
 
@@ -872,27 +882,35 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
     if !is_valid_slug(slug) {
         return Err(CatalogError::InvalidSlug);
     }
-    let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
-    SectionLayout::from_header(&header).map_err(CatalogError::Header)?;
-    let TlvMetadata {
-        title,
-        description,
-        key_chain,
-        ..
-    } = parse_trailing_tlv(trailing_tlv).map_err(CatalogError::Tlv)?;
     let slug = core::str::from_utf8(slug).map_err(|_| CatalogError::InvalidSlug)?;
-    Ok(SplitEntry {
-        entry: CatalogEntry {
-            slug,
-            header,
-            payload_hash: *payload_hash,
-            trailing_tlv,
-            title,
-            description,
-            key_chain,
-        },
-        rest,
-    })
+    let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
+    let entry = read_known_metadata(&header, trailing_tlv)?.map(|metadata| CatalogEntry {
+        slug,
+        header,
+        payload_hash: *payload_hash,
+        trailing_tlv,
+        title: metadata.title,
+        description: metadata.description,
+        key_chain: metadata.key_chain,
+    });
+    Ok(SplitEntry { slug, entry, rest })
+}
+
+/// `None` for a header or a TLV record of a format this client does not know, which the catalog skips.
+fn read_known_metadata<'a>(
+    header: &NakHeader,
+    trailing_tlv: &'a [u8],
+) -> Result<Option<TlvMetadata<'a>>, CatalogError> {
+    match SectionLayout::from_header(header) {
+        Ok(_) => {}
+        Err(HeaderError::UnsupportedAbiVersion(_) | HeaderError::UnsupportedFlags(_)) => return Ok(None),
+        Err(error) => return Err(CatalogError::Header(error)),
+    }
+    match parse_trailing_tlv(trailing_tlv) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(EnvelopeError::UnsupportedCriticalTag(_)) => Ok(None),
+        Err(error) => Err(CatalogError::Tlv(error)),
+    }
 }
 
 fn split_catalog_peer(bytes: &[u8]) -> Result<SplitPeer<'_>, CatalogError> {
@@ -942,7 +960,7 @@ const _: () = {
     assert!(offset_of!(Flight1RequestHeader, wire_op) == 1);
     assert!(offset_of!(Flight1RequestHeader, flags) == 2);
     assert!(offset_of!(Flight1RequestHeader, path_len) == 4);
-    assert!(offset_of!(Flight1RequestHeader, reserved) == 6);
+    assert!(offset_of!(Flight1RequestHeader, client_abi_version) == 6);
     assert!(offset_of!(Flight1RequestHeader, cached_nak_sha256) == 8);
     assert!(size_of::<Flight1ResponseHeader>() == 8 && align_of::<Flight1ResponseHeader>() == 4);
     assert!(offset_of!(Flight1ResponseHeader, status) == 0);

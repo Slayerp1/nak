@@ -9,7 +9,6 @@ use bytemuck::{Pod, Zeroable};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use nak_abi::ABI_VERSION;
 use nak_abi::delegation::{
     DelegationError, DelegationParams, DelegationSan, MAX_DELEGATION_CERT_LEN, MAX_DELEGATION_TBS_LEN,
     encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
@@ -25,6 +24,7 @@ use nak_abi::rotation::{
     ChainError, MAX_KEY_CHAIN_SIZE, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_SIZE, PublisherIdentity, format_rotation_message,
     validate_chain_signer, verify_key_chain,
 };
+use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -103,6 +103,7 @@ pub enum PackError {
     MissingManifest,
     MalformedElf(&'static str),
     ManifestSize(usize),
+    ManifestAbiVersion(u32),
     ManifestFlags(u32),
     DuplicateSection(&'static str),
     InvalidEntry(u32),
@@ -431,6 +432,10 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
 fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, PackError> {
     check_vma(".text", guest.text.addr, ARENA_CODE_OFFSET)?;
     let m = guest.manifest;
+    let abi_version = u16::try_from(m.abi_version)
+        .ok()
+        .filter(|version| (MIN_ABI_VERSION..=ABI_VERSION).contains(version))
+        .ok_or(PackError::ManifestAbiVersion(m.abi_version))?;
     let data_size = match (guest.data, guest.bss) {
         (Some(data), Some(bss)) => bss.addr.saturating_sub(data.addr).max(data.size),
         (Some(data), None) => data.size,
@@ -438,7 +443,7 @@ fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, Pac
     };
     let header = NakHeader {
         magic: NAK_MAGIC,
-        abi_version: ABI_VERSION,
+        abi_version,
         flags: 0,
         permissions: m.permissions,
         app_version: m.app_version,
@@ -657,6 +662,18 @@ mod tests {
                 manifest_bytes + offset_of!(NakManifestSection, heap_size),
                 MAX_HEAP_SIZE + OS_PAGE_SIZE,
                 PackError::Header(HeaderError::InvalidHeapSize(MAX_HEAP_SIZE + OS_PAGE_SIZE)),
+            ),
+            (
+                "a manifest built against a newer ABI",
+                manifest_bytes + offset_of!(NakManifestSection, abi_version),
+                u32::from(ABI_VERSION) + 1,
+                PackError::ManifestAbiVersion(u32::from(ABI_VERSION) + 1),
+            ),
+            (
+                "a manifest ABI that wraps to a known one in 16 bits",
+                manifest_bytes + offset_of!(NakManifestSection, abi_version),
+                0x1_0000 + u32::from(ABI_VERSION),
+                PackError::ManifestAbiVersion(0x1_0000 + u32::from(ABI_VERSION)),
             ),
             (
                 "a manifest of 36 bytes",

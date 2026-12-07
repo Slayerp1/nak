@@ -109,12 +109,16 @@ pub const MAX_IMAGE_SIZE: u64 = core::mem::size_of::<NakHeader>() as u64
 /// Maximum valid `.sym` symbol table file size in bytes (matching `MAX_CODE_RODATA_SIZE`).
 pub const MAX_SYM_SIZE: u64 = MAX_CODE_RODATA_SIZE as u64;
 
-/// App identity, runtime sizes, title and description that `nak_main!` places in the non-alloc `.nak_manifest` ELF section
-/// for `nak-pack`. The title and the description are UTF-8 padded with zero bytes, and an all zero field holds none.
+/// ABI version, app identity, runtime sizes, title and description that `nak_main!` places in the non-alloc
+/// `.nak_manifest` ELF section for `nak-pack`. The title and the description are UTF-8 padded with zero bytes, and an
+/// all zero field holds none.
 #[rustfmt::skip]
 #[repr(C, align(4))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct NakManifestSection {
+    /// The ABI the guest was built against, copied into `NakHeader::abi_version` (`MIN_ABI_VERSION..=ABI_VERSION` of
+    /// the `nak-pack` that packs it).
+    pub abi_version      : u32,
     /// Sixteen-byte application identifier copied into `NakHeader`.
     pub app_id           : [u8; 16],
     /// Application version number copied into `NakHeader` (must be below `0xFFFF_FFFF`).
@@ -136,9 +140,11 @@ pub struct NakManifestSection {
 }
 
 impl NakManifestSection {
-    /// The manifest of `app_id` with version 1, no permissions, the default sizes and no title or description.
+    /// The manifest of `app_id` built against `ABI_VERSION`, with version 1, no permissions, the default sizes and no
+    /// title or description.
     pub const fn new(app_id: [u8; 16]) -> Self {
         Self {
+            abi_version: ABI_VERSION as u32,
             app_id,
             app_version: 1,
             permissions: 0,
@@ -729,18 +735,19 @@ const _: () = {
     assert!(offset_of!(NakHeader, pubkey) == CPU_CACHE_LINE_SIZE);
     assert!(offset_of!(NakHeader, signature) == SIGNED_HEADER_SIZE);
 
-    // NakManifestSection is the 680 byte ELF metadata section that nak-pack reads unaligned
-    assert!(size_of::<NakManifestSection>() == 680);
+    // NakManifestSection is the 684 byte ELF metadata section that nak-pack reads unaligned
+    assert!(size_of::<NakManifestSection>() == 684);
     assert!(align_of::<NakManifestSection>() == 4);
-    assert!(offset_of!(NakManifestSection, app_id) == 0);
-    assert!(offset_of!(NakManifestSection, app_version) == 16);
-    assert!(offset_of!(NakManifestSection, permissions) == 20);
-    assert!(offset_of!(NakManifestSection, stack_size) == 24);
-    assert!(offset_of!(NakManifestSection, frame_arena_size) == 28);
-    assert!(offset_of!(NakManifestSection, heap_size) == 32);
-    assert!(offset_of!(NakManifestSection, flags) == 36);
-    assert!(offset_of!(NakManifestSection, title) == 40);
-    assert!(offset_of!(NakManifestSection, description) == 168);
+    assert!(offset_of!(NakManifestSection, abi_version) == 0);
+    assert!(offset_of!(NakManifestSection, app_id) == 4);
+    assert!(offset_of!(NakManifestSection, app_version) == 20);
+    assert!(offset_of!(NakManifestSection, permissions) == 24);
+    assert!(offset_of!(NakManifestSection, stack_size) == 28);
+    assert!(offset_of!(NakManifestSection, frame_arena_size) == 32);
+    assert!(offset_of!(NakManifestSection, heap_size) == 36);
+    assert!(offset_of!(NakManifestSection, flags) == 40);
+    assert!(offset_of!(NakManifestSection, title) == 44);
+    assert!(offset_of!(NakManifestSection, description) == 172);
     assert!(SIGNED_PREFIX_SIZE == 135);
 
     assert!(ARENA_CODE_OFFSET == SHARED_SECTION_ALIGN);

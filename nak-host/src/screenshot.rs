@@ -69,7 +69,7 @@ pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>, pins: &mut P
         if let LoadPayload::Load(outcome) = result.payload
             && view.holds_load_ticket(result.ticket)
         {
-            view.finish_load(outcome, pins, false);
+            view.complete_load(outcome, pins, false);
         }
     }
 }
@@ -192,10 +192,10 @@ fn take_network_results(view: &mut View, loads: &Receiver<LoadResult>, now: Inst
         }
         match result.payload {
             LoadPayload::Call(call) => {
-                view.finish_call(result.ticket, call);
+                view.complete_call(result.ticket, call);
             }
             LoadPayload::PicturePrefix(prefix) => {
-                view.finish_picture_prefix(result.ticket, &prefix);
+                view.complete_picture_prefix(result.ticket, &prefix);
             }
             LoadPayload::Load(_) | LoadPayload::Symbol(_) => {}
         }

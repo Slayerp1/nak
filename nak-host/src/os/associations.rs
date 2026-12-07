@@ -292,7 +292,7 @@ mod os {
 
     // A file manager fills %u with a file URI and %f with a path, so files and links get one entry each
     pub fn register_exe(exe: &str) -> Result<(), String> {
-        check_exec_path(exe)?;
+        validate_exec_path(exe)?;
         let data_home = find_data_home()?;
         let applications = data_home.join(APPLICATIONS_DIR);
         let file_entry = format_desktop_entry(exe, FILE_FIELD_CODE, FILE_MIME_TYPE);
@@ -332,7 +332,7 @@ mod os {
     }
 
     pub fn write_menu_entry(exe: &str) -> Result<(), String> {
-        check_exec_path(exe)?;
+        validate_exec_path(exe)?;
         let data_home = find_data_home()?;
         let entry = format!(
             "[Desktop Entry]\n\
@@ -365,7 +365,7 @@ mod os {
         Ok(())
     }
 
-    fn check_exec_path(exe: &str) -> Result<(), String> {
+    fn validate_exec_path(exe: &str) -> Result<(), String> {
         let is_reserved = |character: char| character.is_control() || EXEC_RESERVED_CHARACTERS.contains(&character);
         if exe.contains(is_reserved) {
             return Err(format!(

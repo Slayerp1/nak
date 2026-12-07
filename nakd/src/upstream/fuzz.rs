@@ -27,7 +27,7 @@ pub fn play_upstream_response(data: &[u8]) {
             let len = (usize::from(byte % 12) + 1).min(want);
             let bytes: Vec<u8> = (0..len).map(|_| input.next().unwrap_or(0)).collect();
             head_len += len;
-            match reader.take_head(&bytes) {
+            match reader.feed_head(&bytes) {
                 None => assert!(head_len < RESPONSE_SIZE),
                 Some(Err(_)) => return,
                 Some(Ok(header)) => {
@@ -53,7 +53,7 @@ pub fn play_upstream_response(data: &[u8]) {
             _ => want,
         }
         .min(want);
-        match reader.take_body(len) {
+        match reader.feed_body(len) {
             BodyStep::Chunk { len: taken, is_end } => {
                 assert_eq!(taken, len);
                 received += taken as u64;

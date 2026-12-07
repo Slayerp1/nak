@@ -425,7 +425,7 @@ impl Shell {
         let mut has_shown_timer = false;
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
             has_shown_timer |= !view.is_hidden() && view.wake_at_us() != 0;
-            view.expire_wake();
+            view.force_wake();
         }
         has_shown_timer
     }
@@ -503,7 +503,7 @@ impl Shell {
                         let is_active = tab_index == self.active;
                         let view = &mut views[view_index];
                         let stages = self.has_drawn_frame;
-                        let is_replaced = view.finish_load(outcome, &mut self.pins, stages);
+                        let is_replaced = view.complete_load(outcome, &mut self.pins, stages);
                         if is_replaced && self.settings.values.fetches_symbols_on_load {
                             view.request_symbol_table(&self.net, &mut self.pins);
                         }
@@ -523,7 +523,7 @@ impl Shell {
                         let is_staged = view
                             .staged()
                             .is_some_and(|staged| staged.holds_load_ticket(result.ticket));
-                        view.finish_call(result.ticket, call);
+                        view.complete_call(result.ticket, call);
                         has_call_answer |= !view.is_hidden() && !is_staged;
                         has_hidden_answer |= view.is_hidden();
                         self.send_staged_frame(tab_index, view_index);
@@ -532,7 +532,7 @@ impl Shell {
                     // A prefix asks for a frame only when it changed the size of a picture
                     LoadPayload::PicturePrefix(prefix) => {
                         let view = &mut views[view_index];
-                        let has_new_size = view.finish_picture_prefix(result.ticket, &prefix);
+                        let has_new_size = view.complete_picture_prefix(result.ticket, &prefix);
                         has_call_answer |= has_new_size && !view.is_hidden();
                         break;
                     }
@@ -911,7 +911,7 @@ impl Shell {
         self.has_deferred_pictures = slot.images.has_deferred_pictures();
         self.shown_cursor = self.pick_cursor_icon(is_view_hot_pressable || shell_solved.is_hot_pressable);
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
-            view.expire_immediate_input();
+            view.clear_immediate_input();
         }
         ShellFrame {
             primitive_count: total_primitives,
@@ -1959,7 +1959,7 @@ impl Shell {
             return false;
         }
         self.wait_for_job_out(index);
-        if self.view_mut(index).expire_hold() {
+        if self.view_mut(index).release_hold() {
             let view_rect = self.calculate_view_rects()[index];
             let has_pointer = self.pointer_view == Some(index);
             self.render_view(index, view_rect, has_pointer);
@@ -2686,7 +2686,7 @@ impl Shell {
                 let index = self.tab().active_view;
                 self.wait_for_job_out(index);
                 self.view_mut(index).switch_engine();
-                self.devtools.timing_window.forget_last_frame();
+                self.devtools.timing_window.clear_last_frame();
                 // @INVARIANT The guest goes on in the same memory, so its queue, its held keys and its buttons stay
                 if self.view(index).is_running()
                     && let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h, false)

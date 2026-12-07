@@ -164,7 +164,7 @@ impl Scenario {
     fn cancel_or_drop(&mut self) {
         if self.draws.below(4) == 0 {
             let instance = 1 + self.draws.below(2);
-            self.sim.client().drop_instance(instance);
+            self.sim.client().cancel_instance(instance);
             (self.tickets.iter_mut())
                 .filter(|ticket| ticket.kind.is_guest_request() && ticket.instance == instance)
                 .for_each(|ticket| ticket.is_dropped = true);

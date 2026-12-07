@@ -81,7 +81,7 @@ fn a_reply_stops_with_prefetch_unused_before_its_claim_and_with_view_closed_afte
     rig.run_until(|rig| rig.results.len() == 3);
     rig.net_loop.cancel_job(1);
     rig.net_loop.claim_route(2, build_claim(BIG_REPLY_LEN as u32), rig.now);
-    rig.net_loop.drop_instance(9, rig.now);
+    rig.net_loop.cancel_instance(9, rig.now);
     rig.run_until(|rig| rig.tcp.collect_stop_codes().len() == 2);
     assert_eq!(
         rig.tcp.collect_stop_codes(),

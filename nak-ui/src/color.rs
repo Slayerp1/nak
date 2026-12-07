@@ -29,7 +29,7 @@ pub const fn hex(text: &str) -> u32 {
     let mut value = 0;
     let mut index = 1;
     while index < bytes.len() {
-        value = value << 4 | read_hex_digit(bytes[index]);
+        value = value << 4 | parse_hex_digit(bytes[index]);
         index += 1;
     }
     match digits {
@@ -77,7 +77,7 @@ pub const fn __oklch_to_rgba(lightness: f64, chroma: f64, hue: f64, alpha: f64) 
     )
 }
 
-const fn read_hex_digit(byte: u8) -> u32 {
+const fn parse_hex_digit(byte: u8) -> u32 {
     let digit = match byte {
         b'0'..=b'9' => byte - b'0',
         b'a'..=b'f' => byte - b'a' + 10,

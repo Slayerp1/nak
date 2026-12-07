@@ -328,16 +328,16 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
                 action.get_or_insert(Action::PrintVersion);
                 Ok(())
             }
-            Some(flag @ "--key") => read_path(flag, &mut args, &mut options.key),
-            Some(flag @ "--out") => read_path(flag, &mut args, &mut options.out),
-            Some(flag @ "--title") => read_text(flag, &mut args, &mut options.title),
-            Some(flag @ "--description") => read_text(flag, &mut args, &mut options.description),
-            Some(flag @ "--server-key") => read_path(flag, &mut args, &mut options.server_key),
-            Some(flag @ "--server-pubkey") => read_text(flag, &mut args, &mut options.server_pubkey),
-            Some(flag @ "--days") => read_text(flag, &mut args, &mut options.days),
+            Some(flag @ "--key") => parse_path(flag, &mut args, &mut options.key),
+            Some(flag @ "--out") => parse_path(flag, &mut args, &mut options.out),
+            Some(flag @ "--title") => parse_text(flag, &mut args, &mut options.title),
+            Some(flag @ "--description") => parse_text(flag, &mut args, &mut options.description),
+            Some(flag @ "--server-key") => parse_path(flag, &mut args, &mut options.server_key),
+            Some(flag @ "--server-pubkey") => parse_text(flag, &mut args, &mut options.server_pubkey),
+            Some(flag @ "--days") => parse_text(flag, &mut args, &mut options.days),
             Some(flag @ "--san") => {
                 let mut san = None;
-                let result = read_text(flag, &mut args, &mut san);
+                let result = parse_text(flag, &mut args, &mut san);
                 options.sans.extend(san);
                 result
             }
@@ -429,7 +429,7 @@ fn parse_delegate(options: Options) -> Result<Delegate, String> {
     })
 }
 
-fn read_path(
+fn parse_path(
     flag: &str,
     args: &mut Peekable<vec::IntoIter<OsString>>,
     path: &mut Option<PathBuf>,
@@ -444,7 +444,7 @@ fn read_path(
     }
 }
 
-fn read_text(
+fn parse_text(
     flag: &str,
     args: &mut Peekable<vec::IntoIter<OsString>>,
     text: &mut Option<String>,

@@ -493,7 +493,7 @@ impl Run {
                     let has_moved = !arrived.is_empty();
                     for event in arrived {
                         if let MuxEvent::Data { stream_id, payload } = &event {
-                            client.link.mux_mut().on_bytes_consumed(
+                            client.link.mux_mut().handle_bytes_consumed(
                                 *stream_id,
                                 payload.len() as u32,
                                 MUX_FILE_INITIAL_CREDIT,

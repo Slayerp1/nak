@@ -100,7 +100,7 @@ impl Upstreams {
         Ok(Self { entries })
     }
 
-    pub(crate) fn check_mounts(&self, router: &Router) -> Result<(), String> {
+    pub(crate) fn validate_mounts(&self, router: &Router) -> Result<(), String> {
         match self.entries.iter().find(|upstream| router.has_mount(&upstream.slug)) {
             Some(upstream) => Err(format!(
                 "{} has a Router mount and an --upstream, and an app has one of them",
@@ -258,7 +258,7 @@ pub(crate) struct GatewayPairs {
 /// end at the first `nak-` key. A pair of the client after it, a second known key, an `nak-early-data` other than `1`
 /// or a `nak-client-ip` that is missing or does not parse as an IP address returns `None`. Other `nak-` keys are
 /// skipped.
-pub(crate) fn read_gateway_pairs(meta: &[u8]) -> Option<GatewayPairs> {
+pub(crate) fn parse_gateway_pairs(meta: &[u8]) -> Option<GatewayPairs> {
     let mut pairs = MetaPairs::new(meta);
     let mut client_len = None;
     let mut client_ip = None;
@@ -350,7 +350,7 @@ impl ResponseReader {
         }
     }
 
-    pub(crate) fn take_head(&mut self, bytes: &[u8]) -> Option<Result<ResponseHeader, WireError>> {
+    pub(crate) fn feed_head(&mut self, bytes: &[u8]) -> Option<Result<ResponseHeader, WireError>> {
         self.head[self.head_len..self.head_len + bytes.len()].copy_from_slice(bytes);
         self.head_len += bytes.len();
         if !self.has_head() {
@@ -377,7 +377,7 @@ impl ResponseReader {
         self.body_len_hint == u32::MAX
     }
 
-    pub(crate) fn take_body(&mut self, len: usize) -> BodyStep {
+    pub(crate) fn feed_body(&mut self, len: usize) -> BodyStep {
         match self.find_remaining() {
             Some(remaining) if len > remaining => {
                 if self.body_len_hint == u32::MAX {
@@ -466,7 +466,7 @@ fn parse_upstream(text: &str) -> Result<Upstream, String> {
         }
     }
     if let Some(prefix) = prefix
-        && let Err(reason) = check_prefix(prefix)
+        && let Err(reason) = validate_prefix(prefix)
     {
         return Err(format!("--upstream '{text}' has the prefix '{prefix}', which {reason}"));
     }
@@ -496,7 +496,7 @@ fn parse_static(text: &str) -> Result<(&str, &str), String> {
             "--static '{text}' names the app '{slug}', and a slug holds a-z, 0-9, '-' and '_' up to 64 bytes"
         ));
     }
-    if let Err(reason) = check_prefix(prefix) {
+    if let Err(reason) = validate_prefix(prefix) {
         return Err(format!("--static '{text}' has the prefix '{prefix}', which {reason}"));
     }
     if !prefix[1..].split('/').all(is_safe_segment) {
@@ -507,7 +507,7 @@ fn parse_static(text: &str) -> Result<(&str, &str), String> {
     Ok((slug, prefix))
 }
 
-fn check_prefix(prefix: &str) -> Result<(), &'static str> {
+fn validate_prefix(prefix: &str) -> Result<(), &'static str> {
     let Some(rest) = prefix.strip_prefix('/') else {
         return Err("does not start with '/'");
     };

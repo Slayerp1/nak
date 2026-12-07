@@ -173,7 +173,7 @@ fn a_call_of_another_view_goes_out_beside_the_orphan_actions_of_a_dropped_view()
         sim.client().call(sim.remote(), None, request, ticket);
     }
     sim.settle();
-    sim.client().drop_instance(1);
+    sim.client().cancel_instance(1);
     sim.settle();
     sim.server().script("/items", [Answer::ok(b"items")]);
     let ticket = ORPHAN_ACTIONS + 1;

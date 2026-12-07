@@ -705,7 +705,7 @@ impl Renderer {
 
     // @INVARIANT Every wait for the GPU of a frame ends after `wait_ns`, so a GPU that waits for an image the compositor
     // never releases stalls the window and leaves the event loop running
-    pub fn begin_frame(&mut self, wait_ns: u64) -> Result<FrameStart<'_>, RendererError> {
+    pub fn start_frame(&mut self, wait_ns: u64) -> Result<FrameStart<'_>, RendererError> {
         if self.swapchain_is_stale {
             if !self.recreate_swapchain(wait_ns)? {
                 return Ok(FrameStart::TimedOut);
@@ -735,14 +735,14 @@ impl Renderer {
         Ok(FrameStart::Open(frame_slot))
     }
 
-    pub fn end_frame(&mut self, primitive_count: usize, wait_ns: u64) -> Result<FrameOutcome, RendererError> {
+    pub fn finish_frame(&mut self, primitive_count: usize, wait_ns: u64) -> Result<FrameOutcome, RendererError> {
         assert!(mem::replace(&mut self.slot_is_open, false));
         let slot = self.calculate_slot();
         let command_buffer = self.base.command_buffers[slot];
         let acquire_semaphore = self.base.acquire_semaphores[slot];
         let images_started = self.base.images.table.has_uploads().then(Instant::now);
         self.base.create_frame_images(slot, primitive_count)?;
-        // @SAFETY The timeline wait in begin_frame proves the slot's command buffer and acquire semaphore are free
+        // @SAFETY The timeline wait in start_frame proves the slot's command buffer and acquire semaphore are free
         // before they are reused
         unsafe {
             let acquire_started = Instant::now();

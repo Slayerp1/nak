@@ -46,7 +46,7 @@ impl ConnectRacer {
     }
 
     /// Records a terminal QUIC failure (such as ICMP port unreachable or a rejected handshake).
-    pub fn on_quic_terminal_error(&mut self) -> Option<RacerAction> {
+    pub fn handle_quic_terminal_error(&mut self) -> Option<RacerAction> {
         match *self {
             Self::QuicOnly { .. } => {
                 *self = Self::WaitingOn(Transport::Tcp);
@@ -64,7 +64,7 @@ impl ConnectRacer {
         }
     }
 
-    pub fn on_tcp_terminal_error(&mut self) {
+    pub fn handle_tcp_terminal_error(&mut self) {
         *self = match *self {
             Self::RacingBoth => Self::WaitingOn(Transport::Quic),
             Self::WaitingOn(Transport::Tcp) => Self::Lost,
@@ -72,7 +72,7 @@ impl ConnectRacer {
         };
     }
 
-    pub fn on_quic_connected(&mut self) -> Option<RacerAction> {
+    pub fn handle_quic_connected(&mut self) -> Option<RacerAction> {
         match *self {
             Self::QuicOnly { .. } | Self::WaitingOn(Transport::Quic) => {
                 *self = Self::Won(Transport::Quic);
@@ -88,7 +88,7 @@ impl ConnectRacer {
 
     /// A TCP win leaves a QUIC attempt still in its handshake running, so the caller can move the origin onto QUIC
     /// once that handshake completes.
-    pub fn on_tcp_connected(&mut self) {
+    pub fn handle_tcp_connected(&mut self) {
         *self = match *self {
             Self::WaitingOn(Transport::Tcp) | Self::RacingBoth => Self::Won(Transport::Tcp),
             state => state,

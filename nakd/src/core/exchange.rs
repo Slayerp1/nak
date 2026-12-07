@@ -31,10 +31,10 @@ use crate::limits::{
     BODY_TIMEOUT, BusyReason, GatePass, HEADER_TIMEOUT, IpCounters, LineTicket, MemoryGuard, PeerGuard,
     RequestWindowSlot, SharedLimits,
 };
-use crate::router::{LeaseHandle, RouteMatch, RouterStart};
+use crate::router::{LeaseHandle, ReadyRouterRequest, RouteMatch};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_SIZE, StaticReader};
 use crate::stream::StreamFeed;
-use crate::upstream::{ForwardedHead, encode_request, read_gateway_pairs};
+use crate::upstream::{ForwardedHead, encode_request, parse_gateway_pairs};
 
 use super::gates::{AskTest, PeerGates};
 use super::upstream_table::{UpstreamHandle, UpstreamTable};
@@ -104,11 +104,11 @@ pub(super) enum BodyFlow {
     /// A body without room that waits at the gate of bodies, with its head and its buffer outside the counter.
     PausedBody(Box<ParkedBody>),
     /// A complete request to a route that waits at the router gate, freed whole by the I/O thread.
-    PausedStart(Box<RouterStart>, LineTicket),
+    PausedStart(Box<ReadyRouterRequest>, LineTicket),
     /// A job handed to the router threads, with the code of a `STOP` that waits for its completion.
     InRouter(LeaseHandle, Option<VarInt>),
     PausedUpstream {
-        start: Box<UpstreamStart>,
+        start: Box<ReadyUpstreamRequest>,
         deadline: Instant,
         ticket: LineTicket,
     },
@@ -288,7 +288,7 @@ impl Exchange {
         }
     }
 
-    pub(super) fn finish_upload(&mut self) -> Option<Start> {
+    pub(super) fn finish_upload(&mut self) -> Option<ReadyRequest> {
         if !self.is_uploading() || self.expected_len != Some(self.received) {
             return None;
         }
@@ -392,7 +392,7 @@ impl Exchange {
         true
     }
 
-    pub(super) fn finish_body(&mut self, outcome: BodyOutcome) -> Result<bool, VarInt> {
+    pub(super) fn apply_body_outcome(&mut self, outcome: BodyOutcome) -> Result<bool, VarInt> {
         if self.is_send_done {
             return Ok(false);
         }
@@ -401,17 +401,17 @@ impl Exchange {
             self.end_send();
             return Err(code);
         }
-        if !self.apply_body_outcome(outcome) {
+        if !self.store_body_outcome(outcome) {
             self.end_send();
             return Err(VarInt::from_u32(ERR_CANCELLED));
         }
         Ok(true)
     }
 
-    /// Takes the bytes of a request. Returns a `Taken` when its head parses and again when the body of an upload
+    /// Feeds the bytes of a request. Returns a `Taken` when its head parses and again when the body of an upload
     /// completes, and the handler of a route starts there without a wait for the `FIN`. With `can_park_body`, a body
     /// without room parks at the gate of bodies, its ask at `target` among the asks of `gates`.
-    pub(super) fn take(
+    pub(super) fn feed_bytes(
         &mut self,
         bytes: &[u8],
         origin: Origin,
@@ -480,7 +480,7 @@ impl Exchange {
                     None
                 }
                 Answer::Static(head) => {
-                    taken.start = Some(Start::Static(head));
+                    taken.start = Some(ReadyRequest::Static(head));
                     None
                 }
                 // The image leaves at once while the backend answers the route behind it
@@ -528,7 +528,7 @@ impl Exchange {
         Ok(Some(taken))
     }
 
-    pub(super) fn on_recv_fin(&mut self) -> Result<(), Violation> {
+    pub(super) fn handle_recv_fin(&mut self) -> Result<(), Violation> {
         if self.expected_len != Some(self.received) {
             return Err(Violation);
         }
@@ -536,7 +536,7 @@ impl Exchange {
         Ok(())
     }
 
-    pub(super) fn on_recv_reset(&mut self) -> Option<u32> {
+    pub(super) fn handle_recv_reset(&mut self) -> Option<u32> {
         self.end_recv();
         // A reset before the last byte cancels an upload, and a start that waits at its gate goes whole with it
         let is_cancelled = matches!(
@@ -736,7 +736,7 @@ impl Exchange {
         .min()
     }
 
-    fn apply_body_outcome(&mut self, outcome: BodyOutcome) -> bool {
+    fn store_body_outcome(&mut self, outcome: BodyOutcome) -> bool {
         match outcome {
             BodyOutcome::Head {
                 outcome,
@@ -800,7 +800,7 @@ impl Exchange {
             return;
         }
         let reserved = gates.arrive(AskTest::Body { need }, target, guard, jobs, now, |shared, ip| {
-            shared.try_reserve_body(ip, need)
+            shared.try_acquire_body(ip, need)
         });
         taken.stops_body = false;
         match reserved {
@@ -862,13 +862,13 @@ pub(super) struct Taken {
     pub(super) stops_body: bool,
     pub(super) is_parked: bool,
     pub(super) has_lead: bool,
-    pub(super) start: Option<Start>,
+    pub(super) start: Option<ReadyRequest>,
 }
 
-pub(super) enum Start {
+pub(super) enum ReadyRequest {
     Static(RequestHead),
-    Router(Box<RouterStart>),
-    Upstream(Box<UpstreamStart>),
+    Router(Box<ReadyRouterRequest>),
+    Upstream(Box<ReadyUpstreamRequest>),
 }
 
 pub(super) struct UpstreamCall {
@@ -878,7 +878,7 @@ pub(super) struct UpstreamCall {
     pub(super) is_early: bool,
 }
 
-pub(super) struct UpstreamStart {
+pub(super) struct ReadyUpstreamRequest {
     pub(super) call: UpstreamCall,
     pub(super) body: Bytes,
     pub(super) guard: MemoryGuard,
@@ -1126,7 +1126,7 @@ impl<K: Copy + Eq + Hash> PaceJudge<K> {
     }
 }
 
-pub(super) fn forget_if_done<K: Eq + Hash>(exchanges: &mut ExchangeMap<K>, id: K) {
+pub(super) fn remove_if_done<K: Eq + Hash>(exchanges: &mut ExchangeMap<K>, id: K) {
     if exchanges.get(&id).is_some_and(Exchange::is_done) {
         exchanges.remove(&id);
     }
@@ -1154,15 +1154,15 @@ impl Destination {
         }
     }
 
-    fn into_start(self, body: Bytes, guard: MemoryGuard) -> Start {
+    fn into_start(self, body: Bytes, guard: MemoryGuard) -> ReadyRequest {
         match self {
-            Self::Router(head, route) => Start::Router(Box::new(RouterStart {
+            Self::Router(head, route) => ReadyRequest::Router(Box::new(ReadyRouterRequest {
                 head,
                 route,
                 body,
                 guard,
             })),
-            Self::Upstream(call) => Start::Upstream(Box::new(UpstreamStart { call, body, guard })),
+            Self::Upstream(call) => ReadyRequest::Upstream(Box::new(ReadyUpstreamRequest { call, body, guard })),
         }
     }
 }
@@ -1241,7 +1241,7 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
             return Ok(None);
         };
         let header = Flight1RequestHeader::from_le_bytes(head);
-        check_early_flag(header.flags, is_early, origin)?;
+        validate_early_flag(header.flags, is_early, origin)?;
         validate_flight1_request_header(&header).map_err(|_| Violation)?;
         let head_len = FLIGHT1_REQUEST_SIZE + usize::from(header.path_len);
         let Some(path) = bytes.get(FLIGHT1_REQUEST_SIZE..head_len) else {
@@ -1251,7 +1251,7 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
             head_len,
             body_len: 0,
             op: Op::OpenApp {
-                path: read_path(path)?,
+                path: parse_path(path)?,
                 is_0rtt: header.flags & REQ_FLAG_0RTT != 0,
                 cached_sha256: header.cached_nak_sha256,
             },
@@ -1261,7 +1261,7 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
         return Ok(None);
     };
     let header = RequestHeader::from_le_bytes(head);
-    check_early_flag(header.flags, is_early, origin)?;
+    validate_early_flag(header.flags, is_early, origin)?;
     validate_request_header(&header).map_err(|_| Violation)?;
     let slug_end = REQUEST_SIZE + usize::from(header.slug_len);
     let path_end = slug_end + usize::from(header.path_len);
@@ -1278,7 +1278,7 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
         WIRE_OP_FETCH_SYM => Op::FetchSym { slug },
         wire_op => {
             let slug_str = core::str::from_utf8(slug).map_err(|_| Violation)?;
-            let path = read_path(&bytes[slug_end..path_end])?;
+            let path = parse_path(&bytes[slug_end..path_end])?;
             let meta = &bytes[path_end..head_len];
             let call_op = match wire_op {
                 WIRE_OP_QUERY => CallOp::Query,
@@ -1320,10 +1320,10 @@ fn parse_gateway_request(bytes: &[u8]) -> Result<Option<GatewayRequest<'_>>, Vio
     if bytes.len() < head_len {
         return Ok(None);
     }
-    let path = read_path(&bytes[REQUEST_SIZE..path_end])?;
+    let path = parse_path(&bytes[REQUEST_SIZE..path_end])?;
     let meta = &bytes[path_end..head_len];
     validate_meta_bytes(meta, MAX_UPSTREAM_META_PAIRS, false).map_err(|_| Violation)?;
-    let pairs = read_gateway_pairs(meta).ok_or(Violation)?;
+    let pairs = parse_gateway_pairs(meta).ok_or(Violation)?;
     let op = match header.wire_op {
         WIRE_OP_QUERY => CallOp::Query,
         WIRE_OP_ACTION => CallOp::Action,
@@ -1355,7 +1355,7 @@ fn parse_gateway_request(bytes: &[u8]) -> Result<Option<GatewayRequest<'_>>, Vio
 // @SECURITY On QUIC a stream opened while handshaking arrived in 0-RTT, so a header there without `REQ_FLAG_0RTT` is
 // a `Violation` and the validators check the flag the client sent. A flagged stream after the handshake stays legal,
 // since `quinn-proto 0.11.19` still decrypts 0-RTT packets after `Finished`. TCP does not carry early data.
-fn check_early_flag(flags: u16, is_early: bool, origin: Origin) -> Result<(), Violation> {
+fn validate_early_flag(flags: u16, is_early: bool, origin: Origin) -> Result<(), Violation> {
     let is_flagged = flags & REQ_FLAG_0RTT != 0;
     if (matches!(origin, Origin::Tcp(_)) && is_flagged) || (is_early && !is_flagged) {
         return Err(Violation);
@@ -1363,7 +1363,7 @@ fn check_early_flag(flags: u16, is_early: bool, origin: Origin) -> Result<(), Vi
     Ok(())
 }
 
-fn read_path(bytes: &[u8]) -> Result<&str, Violation> {
+fn parse_path(bytes: &[u8]) -> Result<&str, Violation> {
     core::str::from_utf8(bytes)
         .ok()
         .filter(|path| path.starts_with('/'))

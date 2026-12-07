@@ -8,7 +8,7 @@
 //! the upstream of that app. `nakd/README.md` in the repository holds the wire of an upstream backend.
 //!
 //! Public entry points in reading order begin with `run` for the command line, followed by `ServeOptions`, `KeyFiles`,
-//! `ServerLimits`, `Site`, and `Server` for embedded startup, and `serve_backend`, `BackendOptions`, and
+//! `ServerLimits`, `Site`, and `Server` for embedded startup, and `run_backend`, `BackendOptions`, and
 //! `Server::start_backend` for serving a `Router` as an isolated backend behind `nakd --upstream`. Programmatic
 //! handlers use `Router`, `Request`, `Reply`, `AppError`, `StreamWriter`, and `SendError`, alongside the re-exported
 //! `Bytes` and `CONTENT_*` constants.
@@ -38,7 +38,7 @@ pub mod fuzz;
 mod test_support;
 
 pub use bytes::Bytes;
-pub use cli::{run, serve_backend};
+pub use cli::{run, run_backend};
 pub use io_loop::Server;
 pub use nak_abi::wire::{CONTENT_BYTES, CONTENT_JSON, CONTENT_POD, CONTENT_POSTCARD, CONTENT_UTF8};
 pub use router::{AppError, Reply, Request, Router};

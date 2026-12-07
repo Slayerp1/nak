@@ -116,7 +116,7 @@ pub fn check_meta_and_query(data: &[u8]) {
         query: Some(&encoded),
         fragment: None,
     };
-    assert!(matches!(search.check(), Ok(()) | Err(RouteError::TooLong)));
+    assert!(matches!(search.validate(), Ok(()) | Err(RouteError::TooLong)));
     let Ok(text) = core::str::from_utf8(rest) else {
         return;
     };
@@ -137,7 +137,7 @@ pub fn check_meta_and_query(data: &[u8]) {
     }
     let parts = split_route(text);
     assert_eq!(parts.to_string(), text);
-    let _ = parts.check();
+    let _ = parts.validate();
 }
 
 pub fn check_catalog(data: &[u8]) {

@@ -161,7 +161,7 @@ fn a_dropped_instance_reports_no_result_for_an_action_the_server_took() {
 
     net.call(&remote, None, save(7), 1);
     has_started.recv().unwrap();
-    net.drop_instance(7);
+    net.cancel_instance(7);
     barrier(2);
     release.send(()).unwrap();
     net.call(&remote, None, build_call(WIRE_OP_QUERY, "/ping", 64), 3);

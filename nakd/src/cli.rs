@@ -42,13 +42,13 @@ const SERVE: Command<ServeOptions> = Command {
     parse: parse_options,
     format_help,
     format_usage,
-    serve,
+    run: run_server,
 };
 const SERVE_BACKEND: Command<BackendOptions> = Command {
     parse: parse_backend_options,
     format_help: format_backend_help,
     format_usage: format_backend_usage,
-    serve: serve_routes,
+    run: run_routes,
 };
 
 /// Runs the command line of `nakd` with the routes of `router` and returns its exit code. `args` holds `argv[0]`
@@ -64,8 +64,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode
 /// `args` must start with `argv[0]`, whose file stem names the binary in help and version output. Supported flags are
 /// `--listen <addr>` (required loopback IP or `unix:/path`), `--max-memory <MiB>`, `--max-memory-per-ip <MiB>`,
 /// `--max-connections <N>`, `-h`/`--help`, and `-V`/`--version`. Binaries with their own flags should strip them from
-/// `args` before calling `serve_backend`.
-pub fn serve_backend(args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode {
+/// `args` before calling `run_backend`.
+pub fn run_backend(args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode {
     run_with_console(&SERVE_BACKEND, args, router)
 }
 
@@ -73,7 +73,7 @@ struct Command<O> {
     parse: fn(Vec<OsString>) -> Result<Action<O>, String>,
     format_help: fn(&str, bool) -> String,
     format_usage: fn(&str, bool) -> String,
-    serve: fn(&O, Router, &mut dyn Write) -> Result<(), String>,
+    run: fn(&O, Router, &mut dyn Write) -> Result<(), String>,
 }
 
 struct Console<'a> {
@@ -127,7 +127,7 @@ fn run_on<O>(
             return ExitCode::from(USAGE_EXIT_CODE);
         }
     };
-    match (command.serve)(&options, router, console.out) {
+    match (command.run)(&options, router, console.out) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             let label = paint(ERROR_LABEL, ERROR_STYLE, console.has_err_colors);
@@ -137,7 +137,7 @@ fn run_on<O>(
     }
 }
 
-fn serve(options: &ServeOptions, router: Router, out: &mut dyn Write) -> Result<(), String> {
+fn run_server(options: &ServeOptions, router: Router, out: &mut dyn Write) -> Result<(), String> {
     let now = SystemClock.unix_secs().ok_or("system clock is set before 1970")?;
     let site = Site::prepare(options, now)?;
     for notice in site.notices() {
@@ -162,7 +162,7 @@ fn serve(options: &ServeOptions, router: Router, out: &mut dyn Write) -> Result<
     server.wait()
 }
 
-fn serve_routes(options: &BackendOptions, router: Router, out: &mut dyn Write) -> Result<(), String> {
+fn run_routes(options: &BackendOptions, router: Router, out: &mut dyn Write) -> Result<(), String> {
     let server = Server::start_backend(options, router)?;
     for notice in server.notices() {
         let _ = writeln!(out, "{LOG_PREFIX} {notice}");
@@ -219,12 +219,12 @@ fn parse_options(args: Vec<OsString>) -> Result<Action<ServeOptions>, String> {
                 action.get_or_insert(Action::PrintVersion);
                 Ok(())
             }
-            Some(flag @ "--port") => read_value(flag, &mut args, &mut flags.port, |arg| {
+            Some(flag @ "--port") => parse_value(flag, &mut args, &mut flags.port, |arg| {
                 parse_text(flag, "a port number", arg)
             }),
             Some(flag @ "--bind") => {
                 let mut bind: Option<IpAddr> = None;
-                read_value(flag, &mut args, &mut bind, |arg| parse_text(flag, "an IP address", arg)).map(|()| {
+                parse_value(flag, &mut args, &mut bind, |arg| parse_text(flag, "an IP address", arg)).map(|()| {
                     if let Some(ip) = bind
                         && !flags.binds.contains(&ip)
                     {
@@ -232,12 +232,12 @@ fn parse_options(args: Vec<OsString>) -> Result<Action<ServeOptions>, String> {
                     }
                 })
             }
-            Some(flag @ "--key") => read_value(flag, &mut args, &mut flags.key, read_path),
-            Some(flag @ "--delegation") => read_value(flag, &mut args, &mut flags.delegation, read_path),
-            Some(flag @ "--server-key") => read_value(flag, &mut args, &mut flags.server_key, read_path),
+            Some(flag @ "--key") => parse_value(flag, &mut args, &mut flags.key, parse_path),
+            Some(flag @ "--delegation") => parse_value(flag, &mut args, &mut flags.delegation, parse_path),
+            Some(flag @ "--server-key") => parse_value(flag, &mut args, &mut flags.server_key, parse_path),
             Some(flag @ ("--upstream" | "--static")) => {
                 let mut spec = None;
-                read_value(flag, &mut args, &mut spec, |arg| {
+                parse_value(flag, &mut args, &mut spec, |arg| {
                     arg.into_string()
                         .map_err(|arg| format!("{flag} expects UTF-8 text, got '{}'", arg.display()))
                 })
@@ -250,20 +250,20 @@ fn parse_options(args: Vec<OsString>) -> Result<Action<ServeOptions>, String> {
                     specs.extend(spec);
                 })
             }
-            Some(flag @ "--max-memory") => read_max_memory(flag, &mut args, &mut flags.max_memory_bytes),
-            Some(flag @ "--max-connections") => read_max_connections(flag, &mut args, &mut flags.max_connections),
+            Some(flag @ "--max-memory") => parse_max_memory(flag, &mut args, &mut flags.max_memory_bytes),
+            Some(flag @ "--max-connections") => parse_max_connections(flag, &mut args, &mut flags.max_connections),
             Some(flag @ "--max-connections-per-ip") => {
-                read_value(flag, &mut args, &mut flags.max_connections_per_ip, |arg| {
+                parse_value(flag, &mut args, &mut flags.max_connections_per_ip, |arg| {
                     parse_nonzero(flag, "a positive per-IP connection count", arg)
                 })
             }
             Some(flag @ "--max-handshakes-per-ip") => {
-                read_value(flag, &mut args, &mut flags.max_handshakes_per_ip, |arg| {
+                parse_value(flag, &mut args, &mut flags.max_handshakes_per_ip, |arg| {
                     parse_nonzero(flag, "a positive per-IP handshake count", arg)
                 })
             }
             Some(flag @ "--max-upstream-sockets") => {
-                read_value(flag, &mut args, &mut flags.max_upstream_sockets, |arg| {
+                parse_value(flag, &mut args, &mut flags.max_upstream_sockets, |arg| {
                     parse_nonzero(flag, "a positive socket count", arg)
                 })
             }
@@ -344,13 +344,13 @@ fn parse_backend_options(args: Vec<OsString>) -> Result<Action<BackendOptions>, 
                 action.get_or_insert(Action::PrintVersion);
                 Ok(())
             }
-            Some(flag @ "--listen") => read_value(flag, &mut args, &mut listen, |arg| {
+            Some(flag @ "--listen") => parse_value(flag, &mut args, &mut listen, |arg| {
                 arg.into_string()
                     .map_err(|arg| format!("{flag} expects UTF-8 text, got '{}'", arg.display()))
             }),
-            Some(flag @ "--max-memory") => read_max_memory(flag, &mut args, &mut max_memory_bytes),
-            Some(flag @ "--max-memory-per-ip") => read_max_memory(flag, &mut args, &mut max_memory_per_ip_bytes),
-            Some(flag @ "--max-connections") => read_max_connections(flag, &mut args, &mut max_connections),
+            Some(flag @ "--max-memory") => parse_max_memory(flag, &mut args, &mut max_memory_bytes),
+            Some(flag @ "--max-memory-per-ip") => parse_max_memory(flag, &mut args, &mut max_memory_per_ip_bytes),
+            Some(flag @ "--max-connections") => parse_max_connections(flag, &mut args, &mut max_connections),
             _ if is_flag(&arg) => Err(format!("unknown option '{}'", arg.display())),
             _ => Err(format!(
                 "unexpected argument '{}' (the routes are served from the Router, and the command line takes flags)",
@@ -376,7 +376,7 @@ fn parse_backend_options(args: Vec<OsString>) -> Result<Action<BackendOptions>, 
     Ok(Action::Serve(options))
 }
 
-fn read_value<T>(
+fn parse_value<T>(
     flag: &str,
     args: &mut Peekable<vec::IntoIter<OsString>>,
     value: &mut Option<T>,
@@ -391,29 +391,29 @@ fn read_value<T>(
     }
 }
 
-fn read_max_memory(
+fn parse_max_memory(
     flag: &str,
     args: &mut Peekable<vec::IntoIter<OsString>>,
     memory_bytes: &mut Option<usize>,
 ) -> Result<(), String> {
-    read_value(flag, args, memory_bytes, |arg| {
+    parse_value(flag, args, memory_bytes, |arg| {
         let mib: usize = parse_nonzero(flag, "a positive MiB limit", arg)?;
         mib.checked_mul(1 << 20)
             .ok_or_else(|| format!("{flag} exceeds maximum addressable memory"))
     })
 }
 
-fn read_max_connections(
+fn parse_max_connections(
     flag: &str,
     args: &mut Peekable<vec::IntoIter<OsString>>,
     max_connections: &mut Option<usize>,
 ) -> Result<(), String> {
-    read_value(flag, args, max_connections, |arg| {
+    parse_value(flag, args, max_connections, |arg| {
         parse_nonzero(flag, "a positive connection count", arg)
     })
 }
 
-fn read_path(arg: OsString) -> Result<PathBuf, String> {
+fn parse_path(arg: OsString) -> Result<PathBuf, String> {
     Ok(PathBuf::from(arg))
 }
 

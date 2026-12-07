@@ -2024,7 +2024,7 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
         let LoadPayload::Load(outcome) = payload else {
             panic!("the network thread reports an image");
         };
-        view.finish_load(outcome, &mut build_memory_pins(), false);
+        view.complete_load(outcome, &mut build_memory_pins(), false);
 
         let guest = view.guest().expect("the image loads");
         assert_eq!(view.format_address(), link);
@@ -2102,7 +2102,7 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
     let LoadPayload::Load(outcome) = payload else {
         panic!("the network thread reports an image");
     };
-    assert!(view.finish_load(outcome, &mut pins, false));
+    assert!(view.complete_load(outcome, &mut pins, false));
     let viewport = FrameContext {
         viewport_w: 640,
         viewport_h: 480,
@@ -2121,7 +2121,7 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
         let LoadPayload::Call(call) = result.payload else {
             panic!("a call ends with the result of a call");
         };
-        view.finish_call(result.ticket, call);
+        view.complete_call(result.ticket, call);
         view.render(viewport, &mut FrameTimings::default());
     }
     view.render(viewport, &mut FrameTimings::default());
@@ -2173,7 +2173,7 @@ fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_th
             panic!("{transports:?} the network thread reports an image");
         };
         assert!(fetched.has_route_payload, "{transports:?}");
-        assert!(view.finish_load(Ok(Fetched::App(fetched)), &mut pins, false));
+        assert!(view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false));
         let viewport = FrameContext {
             viewport_w: 640,
             viewport_h: 480,
@@ -2194,7 +2194,7 @@ fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_th
                 panic!("{transports:?} a call ends with the result of a call");
             };
             has_claimed |= result.ticket == ticket;
-            view.finish_call(result.ticket, call);
+            view.complete_call(result.ticket, call);
             view.render(viewport, &mut FrameTimings::default());
         }
         assert!(
@@ -2231,7 +2231,7 @@ fn a_second_load_of_a_served_app_takes_its_image_from_the_cache_and_draws_the_sa
                     break outcome;
                 }
             };
-            view.finish_load(outcome, &mut pins, false);
+            view.complete_load(outcome, &mut pins, false);
             let guest = view.guest().expect("the image loads");
             assert_eq!(guest.is_image_cached(), is_second, "{transports:?}");
             assert_eq!(guest.image_len(), packed.image.len(), "{transports:?}");
@@ -2340,11 +2340,11 @@ fn measure_hidden_views_with_a_stream() {
         };
         match payload {
             LoadPayload::Load(outcome) => {
-                assert!(view.finish_load(outcome, &mut pins, false));
+                assert!(view.complete_load(outcome, &mut pins, false));
                 loaded += 1;
             }
             LoadPayload::Call(call) => {
-                view.finish_call(ticket, call);
+                view.complete_call(ticket, call);
             }
             LoadPayload::Symbol(_) | LoadPayload::PicturePrefix(_) => {}
         }
@@ -2398,7 +2398,7 @@ fn measure_hidden_views_with_a_stream() {
                 continue;
             };
             if let Some(view) = views.iter_mut().find(|view| view.holds_load_ticket(result.ticket)) {
-                view.finish_call(result.ticket, call);
+                view.complete_call(result.ticket, call);
             }
         }
     }
@@ -2464,7 +2464,7 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
         let LoadPayload::Load(outcome) = payload else {
             panic!("the network thread reports an image");
         };
-        view.finish_load(outcome, pins, false)
+        view.complete_load(outcome, pins, false)
     };
     let has_text = |view: &View, text: &str| {
         let solver = view.solver();
@@ -2530,7 +2530,7 @@ fn showcase_served_by_nakd_at_a_fragment_draws_that_section_under_its_bar_in_its
     let LoadPayload::Load(outcome) = payload else {
         panic!("the network thread reports an image");
     };
-    assert!(view.finish_load(outcome, &mut pins, false));
+    assert!(view.complete_load(outcome, &mut pins, false));
     let viewport = FrameContext {
         viewport_w: 1280,
         viewport_h: 800,
@@ -2639,14 +2639,14 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         if is_held {
             match result.payload {
                 LoadPayload::Load(outcome) => {
-                    view.finish_load(outcome, &mut build_memory_pins(), false);
+                    view.complete_load(outcome, &mut build_memory_pins(), false);
                 }
                 LoadPayload::Symbol(table) => view.finish_symbol_table(table),
                 LoadPayload::Call(call) => {
-                    view.finish_call(result.ticket, call);
+                    view.complete_call(result.ticket, call);
                 }
                 LoadPayload::PicturePrefix(prefix) => {
-                    view.finish_picture_prefix(result.ticket, &prefix);
+                    view.complete_picture_prefix(result.ticket, &prefix);
                 }
             }
         }

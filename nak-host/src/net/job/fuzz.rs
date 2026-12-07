@@ -55,7 +55,7 @@ pub(crate) fn play_job(data: &[u8]) {
     let mut fed = 0;
     for chunk in reply.chunks(step) {
         fed += chunk.len();
-        match job.take(chunk, now) {
+        match job.feed_bytes(chunk, now) {
             JobProgress::Waiting if job.is_streaming() => {
                 if take_stream_results(&mut job, recv_len, is_valid_text) {
                     return;

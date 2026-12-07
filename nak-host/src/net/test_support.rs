@@ -91,7 +91,7 @@ impl SentCommands {
                 Command::ReadStream { ticket, max_len } => {
                     sent.reads.push(SentRead { ticket, max_len });
                 }
-                Command::DropInstance { instance } => sent.drops.push(instance),
+                Command::CancelInstance { instance } => sent.drops.push(instance),
                 Command::Load {
                     ticket,
                     kind: JobKind::Picture(picture),

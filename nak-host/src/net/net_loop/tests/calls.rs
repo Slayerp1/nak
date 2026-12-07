@@ -195,7 +195,7 @@ fn a_dropped_instance_ends_its_calls_and_keeps_an_action_sent_whole_until_its_an
         };
         (origin.jobs.iter()).all(|job| job.sent.is_some_and(|sent| main.has_sent_whole(sent.stream)))
     });
-    rig.net_loop.drop_instance(1, rig.now);
+    rig.net_loop.cancel_instance(1, rig.now);
     let tickets: Vec<_> = rig.find_origin().jobs.iter().map(|job| job.ticket).collect();
     assert_eq!(tickets, [2, 3]);
     assert!(rig.find_job(2).is_orphaned);
@@ -333,7 +333,7 @@ fn an_action_of_an_instance_dropped_before_its_first_turn_does_not_go_out() {
     let query = build_call_job(2, WIRE_OP_QUERY, 2, rig.now).kind;
     rig.net_loop.start_job(1, &remote, None, action, None, rig.now);
     rig.net_loop.start_job(2, &remote, None, query, None, rig.now);
-    rig.net_loop.drop_instance(1, rig.now);
+    rig.net_loop.cancel_instance(1, rig.now);
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     let tickets: Vec<_> = rig.find_origin().jobs.iter().map(|job| job.ticket).collect();
     assert_eq!(tickets, [2]);
@@ -342,7 +342,7 @@ fn an_action_of_an_instance_dropped_before_its_first_turn_does_not_go_out() {
     assert_eq!(rig.calls[0].0, 2);
 }
 
-// Catches `drop_instance` or orphan expiry stopping streams with `ERR_CANCELLED`, or `cancel_job` stopping with
+// Catches `cancel_instance` or orphan expiry stopping streams with `ERR_CANCELLED`, or `cancel_job` stopping with
 // `ERR_VIEW_CLOSED`
 #[test]
 fn a_dropped_instance_and_an_expired_orphan_stop_with_view_closed_and_a_cancel_with_cancelled() {
@@ -361,8 +361,8 @@ fn a_dropped_instance_and_an_expired_orphan_stop_with_view_closed_and_a_cancel_w
         };
         (origin.jobs.iter()).all(|job| job.sent.is_some_and(|sent| main.has_sent_whole(sent.stream)))
     });
-    rig.net_loop.drop_instance(1, rig.now);
-    rig.net_loop.drop_instance(2, rig.now);
+    rig.net_loop.cancel_instance(1, rig.now);
+    rig.net_loop.cancel_instance(2, rig.now);
     rig.net_loop.cancel_job(3);
     rig.now = started + ORPHAN_ACTION_WAIT;
     rig.run_until(|rig| rig.tcp.collect_stop_codes().len() == 3);
@@ -550,14 +550,17 @@ fn a_retry_in_1rtt_sends_an_early_call_again_without_0rtt_used_and_fails_a_call_
         is_early: true,
     };
     job.mark_sent(early, 10, Instant::now());
-    assert!(matches!(job.take(&retry.to_le_bytes(), started), JobProgress::Resend));
+    assert!(matches!(
+        job.feed_bytes(&retry.to_le_bytes(), started),
+        JobProgress::Resend
+    ));
     job.has_retried = true;
     let late = Sent {
         stream: StreamKey::Tcp(3),
         is_early: false,
     };
     job.mark_sent(late, 10, Instant::now());
-    let JobProgress::Done(Reply::Call { mut result, .. }) = job.take(&ok, started) else {
+    let JobProgress::Done(Reply::Call { mut result, .. }) = job.feed_bytes(&ok, started) else {
         panic!("the resent call is answered");
     };
     mark_call_result(&job, &mut result);
@@ -565,7 +568,7 @@ fn a_retry_in_1rtt_sends_an_early_call_again_without_0rtt_used_and_fails_a_call_
 
     let mut job = build_call_job(2, WIRE_OP_QUERY, 1, started);
     job.mark_sent(late, 10, Instant::now());
-    let JobProgress::Failed(error) = job.take(&retry.to_le_bytes(), started) else {
+    let JobProgress::Failed(error) = job.feed_bytes(&retry.to_le_bytes(), started) else {
         panic!("a retry to a request that was not early fails");
     };
     assert_eq!(error.to_transport_code(), TRANSPORT_ERR_PROTOCOL_ERROR);

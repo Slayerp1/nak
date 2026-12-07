@@ -14,7 +14,7 @@ use nak_abi::wire::MAX_RESPONSE_BYTES;
 use crate::limits::{HANDSHAKE_TIMEOUT, LineTicket, MemoryGuard, UPSTREAM_TIMEOUT, UpstreamSlot};
 use crate::upstream::ResponseReader;
 
-use super::exchange::UpstreamStart;
+use super::exchange::ReadyUpstreamRequest;
 use super::{CallOp, ExchangeTarget, UpstreamId, update_timer};
 
 const FIRST_DIAL_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -48,12 +48,12 @@ impl Default for UpstreamTable {
 impl UpstreamTable {
     pub(super) fn open(
         &mut self,
-        start: UpstreamStart,
+        start: ReadyUpstreamRequest,
         target: ExchangeTarget,
         slot: UpstreamSlot,
         now: Instant,
     ) -> UpstreamHandle {
-        let UpstreamStart { call, body, mut guard } = start;
+        let ReadyUpstreamRequest { call, body, mut guard } = start;
         guard.pass_gate();
         self.insert(UpstreamConn {
             upstream: call.upstream,

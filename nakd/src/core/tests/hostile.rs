@@ -1247,7 +1247,7 @@ fn concurrent_static_file_truncation_resets_stream_and_releases_file_slot() {
             if let MuxEvent::Data { stream_id, payload } = &event
                 && *stream_id == trunc_stream
             {
-                tcp.link.mux_mut().on_bytes_consumed(
+                tcp.link.mux_mut().handle_bytes_consumed(
                     trunc_stream,
                     payload.len() as u32,
                     MUX_FILE_INITIAL_CREDIT,
@@ -1954,7 +1954,7 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
                 reader_bytes.extend_from_slice(&payload);
             }
             MuxEvent::Data { stream_id, payload } if stream_id == two_sid => {
-                reader_tcp.link.mux_mut().on_bytes_consumed(
+                reader_tcp.link.mux_mut().handle_bytes_consumed(
                     two_sid,
                     payload.len() as u32,
                     MUX_FILE_INITIAL_CREDIT,
@@ -2004,7 +2004,7 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
         for event in mem_harness.pump_tcp(&mut reader_tcp) {
             match event {
                 MuxEvent::Data { stream_id, payload } if stream_id == two_sid => {
-                    reader_tcp.link.mux_mut().on_bytes_consumed(
+                    reader_tcp.link.mux_mut().handle_bytes_consumed(
                         two_sid,
                         payload.len() as u32,
                         MUX_FILE_INITIAL_CREDIT,

@@ -24,7 +24,7 @@ impl RouteParts<'_> {
     /// Refuses more than `MAX_ROUTE_BYTES` bytes, whitespace or a character `is_forbidden_metadata_char` refuses, and a
     /// `.`, `..` or empty segment of the path, with `%2e` read as `.`. A `.`, a `..` or a `//` in the query or the
     /// fragment passes.
-    pub fn check(&self) -> Result<(), RouteError> {
+    pub fn validate(&self) -> Result<(), RouteError> {
         let query_len = self.query.map_or(0, |query| query.len() + 1);
         let fragment_len = self.fragment.map_or(0, |fragment| fragment.len() + 1);
         if self.path.len() + query_len + fragment_len > MAX_ROUTE_BYTES {
@@ -63,7 +63,7 @@ impl fmt::Display for RouteParts<'_> {
     }
 }
 
-/// Why `RouteParts::check` refuses a route.
+/// Why `RouteParts::validate` refuses a route.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RouteError {
@@ -170,7 +170,7 @@ pub fn decode_percent<'a>(raw: &str, out: &'a mut [u8]) -> Option<&'a [u8]> {
     let mut written = 0;
     while let Some(&byte) = bytes.get(read) {
         let escaped = if byte == b'%' {
-            bytes.get(read + 1..read + 3).and_then(read_hex_pair)
+            bytes.get(read + 1..read + 3).and_then(parse_hex_pair)
         } else {
             None
         };
@@ -210,7 +210,7 @@ fn is_dot_segment(segment: &str) -> bool {
             .any(|at| segment.get(..at).is_some_and(is_dot) && segment.get(at..).is_some_and(is_dot))
 }
 
-fn read_hex_pair(pair: &[u8]) -> Option<u8> {
+fn parse_hex_pair(pair: &[u8]) -> Option<u8> {
     let high = char::from(pair[0]).to_digit(16)?;
     let low = char::from(pair[1]).to_digit(16)?;
     Some((high * 16 + low) as u8)

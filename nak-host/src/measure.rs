@@ -298,7 +298,7 @@ fn measure_fresh_solve(
     let scroll_y = calculate_scroll_y(content_h, scroll_share);
     let scrolls = scroll_root(&solver, scroll_y);
     let mut solve = || {
-        solver.forget_solve();
+        solver.clear_solve();
         solver.solve(
             view_rect,
             &scrolls,
@@ -900,7 +900,7 @@ fn measure_paste_into_a_text_area() {
     let mut fonts = HostFonts::new();
     let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
     measure("Passes 1..4 with a full text area", "byte", || {
-        solver.forget_solve();
+        solver.clear_solve();
         solver.solve(
             view_rect,
             &ScrollStates::default(),
@@ -1285,7 +1285,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
         let mut draw_times = base
             .time_offscreen_draws(DRAW_SLOT, DRAW_EXTENT, samples as u32 + 1, |slot| {
                 for _ in 0..=samples {
-                    solver.forget_solve();
+                    solver.clear_solve();
                     let started = Instant::now();
                     let solved = solver.solve(
                         view_rect,

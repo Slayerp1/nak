@@ -197,7 +197,7 @@ impl TcpMux {
     }
 
     /// Pauses or resumes server request `CREDIT` replenishment while global memory is over cap. A resume returns the
-    /// connection credit, and the stream credit waits for `on_bytes_consumed`, since the owner of a stream knows its
+    /// connection credit, and the stream credit waits for `handle_bytes_consumed`, since the owner of a stream knows its
     /// window.
     pub fn set_credit_paused(&mut self, is_paused: bool) {
         if self.role != MuxRole::Server || self.conn_credit.is_paused == is_paused {
@@ -230,7 +230,7 @@ impl TcpMux {
     /// `MUX_MAX_DATA_PAYLOAD` once `CREDIT_STEP_INTERVAL` passed at `now` since the last grant of the stream, when the
     /// peer window is empty, or with `force_flush`. A server stream grants at most `MUX_INITIAL_REQ_STREAM_CREDIT`, and
     /// a stream marked with `skip_credit_pause` at most `MUX_MAX_REQ_STREAM_CREDIT`.
-    pub fn on_bytes_consumed(
+    pub fn handle_bytes_consumed(
         &mut self,
         stream_id: u32,
         count: u32,
@@ -338,7 +338,7 @@ impl TcpMux {
         let mut at = 0;
         while let Some((header_bytes, rest)) = inbound[at..].split_first_chunk::<FRAME_HEADER_SIZE>() {
             let header = MuxFrameHeader::from_le_bytes(header_bytes);
-            let payload_len = self.check_frame_header(&header)?;
+            let payload_len = self.validate_frame_header(&header)?;
             let Some(payload) = rest.get(..payload_len) else {
                 break;
             };
@@ -522,7 +522,7 @@ impl TcpMux {
             .map(|since| since + IDLE_TIMEOUT)
     }
 
-    fn check_frame_header(&self, header: &MuxFrameHeader) -> Result<usize, MuxError> {
+    fn validate_frame_header(&self, header: &MuxFrameHeader) -> Result<usize, MuxError> {
         let field = header.field();
         let is_stream_zero = header.stream_id == 0;
         let max_headers = match self.role {

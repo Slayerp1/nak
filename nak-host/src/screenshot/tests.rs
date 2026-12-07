@@ -29,7 +29,7 @@ fn a_completion_the_guest_did_not_read_renders_ahead_of_a_wait() {
 fn a_dropped_sender_ends_the_waits_and_a_due_retry_wakes_after_a_timeout() {
     let (mut view, sent) = open_path_picture_view(&["/a.png"]);
     let ticket = sent.collect().pictures[0].0;
-    view.finish_call(ticket, CallResult::fail(TRANSPORT_ERR_BUSY));
+    view.complete_call(ticket, CallResult::fail(TRANSPORT_ERR_BUSY));
     let later = Instant::now() + SETTLE;
     let (results, loads) = mpsc::channel();
     assert!(take_network_results(&mut view, &loads, later, later + SETTLE));

@@ -155,7 +155,7 @@ fn a_dropped_instance_ends_its_streams_without_a_result() {
     rig.run_until(|rig| rig.tcp.held_len() == 1);
     rig.tcp.answer_calls(build_head(0), b"", false);
     rig.run_until(|rig| rig.calls.len() == 1);
-    rig.commands.send(Command::DropInstance { instance: 1 }).unwrap();
+    rig.commands.send(Command::CancelInstance { instance: 1 }).unwrap();
     rig.run_until(|rig| rig.tcp.collect_stop_codes() == [ERR_VIEW_CLOSED]);
     assert!(rig.find_origin().jobs.is_empty());
     assert_eq!(rig.calls.len(), 1);

@@ -219,7 +219,7 @@ impl RemoteAddress {
         key: Option<[u8; KEY_SIZE]>,
         text: &str,
     ) -> Result<Self, String> {
-        parts.check().map_err(|error| format_route_error(error, text))?;
+        parts.validate().map_err(|error| format_route_error(error, text))?;
         Ok(Self {
             host,
             port,
@@ -383,7 +383,7 @@ fn is_global_v4(v4: Ipv4Addr) -> bool {
 
 /// Validates literal IP addresses under dev rules, allowing loopback and LAN ranges while rejecting unspecified,
 /// link-local, and multicast ranges.
-fn check_literal(ip: IpAddr, full: &str) -> Result<IpAddr, String> {
+fn validate_literal(ip: IpAddr, full: &str) -> Result<IpAddr, String> {
     let canonical = ip.to_canonical();
     let is_refused = match canonical {
         IpAddr::V4(v4) => is_refused_literal_v4(v4),
@@ -470,11 +470,11 @@ fn parse_host(host: &str, full: &str) -> Result<Host, String> {
         let v6: Ipv6Addr = inner
             .parse()
             .map_err(|_| format!("invalid IPv6 address '{host}' in {full}"))?;
-        return check_literal(IpAddr::V6(v6), full).map(Host::Ip);
+        return validate_literal(IpAddr::V6(v6), full).map(Host::Ip);
     }
     // @SECURITY Parse IPv4 literals before stripping a trailing dot so `127.0.0.1.` is rejected as an all-digit TLD
     if let Ok(v4) = host.parse::<Ipv4Addr>() {
-        return check_literal(IpAddr::V4(v4), full).map(Host::Ip);
+        return validate_literal(IpAddr::V4(v4), full).map(Host::Ip);
     }
     let name = host.strip_suffix('.').unwrap_or(host);
     if !name.is_ascii() {

@@ -41,7 +41,7 @@ use crate::limits::{
     AskId, BusyReason, GatePass, Grant, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpCounters, IpKey, LineTicket, MemoryGuard,
     PeerGuard, QuicDecision, Refusal, RejectionReason, RouterJobSlot, SharedLimits, TicketPlace, UPSTREAM_TIMEOUT,
 };
-use crate::router::{LeaseHandle, Router, RouterJob, RouterStart};
+use crate::router::{LeaseHandle, ReadyRouterRequest, Router, RouterJob};
 use crate::startup::{BackendLimits, ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticReader};
 use crate::stream::StreamFeed;
@@ -51,7 +51,7 @@ use crate::upstream::{BodyStep, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 use exchange::{
     BodyFlow, Exchange, ExchangeMap, IdHasher, Origin, PaceJudge, Response, Violation, answer_gate_timeouts,
     calculate_counted_bytes, can_park_body, find_body_deadline, find_header_deadline, find_next_deadline,
-    find_send_deadline, forget_if_done,
+    find_send_deadline, remove_if_done,
 };
 pub(crate) use gates::{Ask, Gate};
 use gates::{AskTest, PeerGates, try_pass, try_take_grant};
@@ -376,7 +376,7 @@ impl ServerConfigs {
         startup_secs: u64,
         router: Router,
     ) -> Result<BackendSetup, String> {
-        router.check_backend()?;
+        router.validate_backend()?;
         let sizing = ServerSizing::calculate_backend(&limits, io_workers, open_file_limit, router_workers)?;
         let configs = Self {
             endpoint: Arc::new(EndpointConfig::default()),
@@ -709,10 +709,12 @@ impl ServerCore {
                 let is_open = peer.feed_tls(id, bytes, &self.backends, &mut self.jobs, &mut self.credit_paused, now);
                 Ok(is_open.then_some(usize::MAX))
             }
-            LinkKind::Gateway(peer) => peer.take(id, bytes, &self.backends, &mut self.jobs, now).map(|()| {
-                peer.sync_memory();
-                Some(peer.calculate_read_room())
-            }),
+            LinkKind::Gateway(peer) => peer
+                .feed_bytes(id, bytes, &self.backends, &mut self.jobs, now)
+                .map(|()| {
+                    peer.sync_memory();
+                    Some(peer.calculate_read_room())
+                }),
         };
         let Ok(read_room) = taken else {
             self.jobs.record_rejection(RejectionReason::ProtocolError, now);
@@ -781,11 +783,11 @@ impl ServerCore {
 
     pub(crate) fn handle_completion(&mut self, completion: Completion, now: Instant) {
         match completion {
-            Completion::Disk { target, outcome } => self.finish_body(target, outcome, None, now),
+            Completion::Disk { target, outcome } => self.apply_completion(target, outcome, None, now),
             Completion::Router { target, outcome, reply } => {
                 let out = self.jobs.router_jobs_out.fetch_sub(1, Ordering::Relaxed);
                 debug_assert!(out > 0, "a router completion without a job out");
-                self.finish_body(target, outcome, Some(reply), now)
+                self.apply_completion(target, outcome, Some(reply), now)
             }
             Completion::StreamReady(target) => self.resume_stream(target, now),
         }
@@ -912,7 +914,7 @@ impl ServerCore {
             {
                 conn.is_answered_mid_request = true;
             }
-            let header = conn.response.take_head(bytes);
+            let header = conn.response.feed_head(bytes);
             conn.free_written_request();
             self.jobs.upstreams.sync_deadline(id);
             match header {
@@ -927,7 +929,7 @@ impl ServerCore {
             }
         } else {
             conn.has_read_pass = false;
-            let step = conn.response.take_body(bytes.len());
+            let step = conn.response.feed_body(bytes.len());
             self.jobs.upstreams.sync_deadline(id);
             match step {
                 BodyStep::Chunk { len, is_end } => {
@@ -1105,8 +1107,8 @@ impl ServerCore {
         self.resume_memory_paused_with_floor(now, None);
     }
 
-    pub(crate) fn serve_grants(&mut self, now: Instant) {
-        self.serve_grants_with_floor(now, None);
+    pub(crate) fn apply_grants(&mut self, now: Instant) {
+        self.apply_grants_with_floor(now, None);
     }
 
     fn handle_link_timeout(&mut self, id: LinkId, now: Instant) {
@@ -1140,7 +1142,7 @@ impl ServerCore {
 
     /// Applies a completion to its exchange. The peer takes over the count of a reply before it counts the reply, so
     /// the bytes count once and stay counted across the hand from the router thread.
-    fn finish_body(
+    fn apply_completion(
         &mut self,
         target: ExchangeTarget,
         outcome: BodyOutcome,
@@ -1158,7 +1160,7 @@ impl ServerCore {
                         if let Some(reply) = &mut reply {
                             peer.guard.absorb(reply);
                         }
-                        peer.finish_body(handle, stream_id, outcome, &mut self.jobs, now);
+                        peer.apply_body_outcome(handle, stream_id, outcome, &mut self.jobs, now);
                         peer.sync_memory();
                         drop(reply);
                         true
@@ -1183,10 +1185,10 @@ impl ServerCore {
                         }
                         let closes = match &mut link.kind {
                             LinkKind::Mux(peer) => {
-                                peer.finish_body(stream_id, outcome);
+                                peer.apply_body_outcome(stream_id, outcome);
                                 false
                             }
-                            LinkKind::Gateway(peer) => peer.finish_body(stream_id, outcome),
+                            LinkKind::Gateway(peer) => peer.apply_body_outcome(stream_id, outcome),
                         };
                         link.sync_memory();
                         drop(reply);
@@ -1233,7 +1235,7 @@ impl ServerCore {
     /// thread, again while a walk serves an ask, since a pass can start an ask at a gate walked before it.
     fn resume_memory_paused_with_floor(&mut self, now: Instant, floor: Option<Instant>) {
         loop {
-            let has_granted = self.serve_grants_with_floor(now, floor);
+            let has_granted = self.apply_grants_with_floor(now, floor);
             self.jobs.upstreams.drain_dropped(now);
             self.resume_addresses(now, floor);
             // @INVARIANT The next static chunk reads the rule of the gates, since a read on the whole counter closes a
@@ -1339,7 +1341,7 @@ impl ServerCore {
         }
         let has_served = !passes.is_empty();
         for grant in passes {
-            self.serve_grant(grant, now, floor);
+            self.apply_grant(grant, now, floor);
         }
         for ask in held {
             self.hold_at_address(ask);
@@ -1347,18 +1349,18 @@ impl ServerCore {
         has_served
     }
 
-    fn serve_grants_with_floor(&mut self, now: Instant, floor: Option<Instant>) -> bool {
+    fn apply_grants_with_floor(&mut self, now: Instant, floor: Option<Instant>) -> bool {
         let grants = self.jobs.shared.take_grants(self.jobs.worker);
         let has_served = !grants.is_empty();
         for grant in grants {
-            self.serve_grant(grant, now, floor);
+            self.apply_grant(grant, now, floor);
         }
         has_served
     }
 
     /// Serves a pass of the ask of `grant` when the ticket of its exchange still carries that ask, and releases its
     /// counts otherwise.
-    fn serve_grant(&mut self, grant: Grant, now: Instant, floor: Option<Instant>) {
+    fn apply_grant(&mut self, grant: Grant, now: Instant, floor: Option<Instant>) {
         let Grant {
             id,
             target,
@@ -1370,13 +1372,13 @@ impl ServerCore {
             .find_ticket_mut(target, id.gate)
             .is_some_and(|ticket| ticket.id() == id)
         {
-            self.serve_pass(target, pass, now, floor);
+            self.apply_pass(target, pass, now, floor);
         }
     }
 
     /// Applies a pass to the flow of its exchange, which defuses its ticket, and sends an answer or reads a promoted
     /// body in the same turn.
-    fn serve_pass(&mut self, target: ExchangeTarget, pass: GatePass, now: Instant, floor: Option<Instant>) {
+    fn apply_pass(&mut self, target: ExchangeTarget, pass: GatePass, now: Instant, floor: Option<Instant>) {
         let is_answer = matches!(pass, GatePass::StreamShareFull);
         let is_body = matches!(pass, GatePass::Body(_));
         match target {
@@ -1535,7 +1537,7 @@ impl ServerCore {
         let refusal = if shared.line_count(gate) == 0 {
             match try_pass(&shared, &test, Some(&ip)) {
                 Ok(pass) => {
-                    self.serve_pass(target, pass, now, floor);
+                    self.apply_pass(target, pass, now, floor);
                     return AddressTry::Moved;
                 }
                 Err(refusal) => {
@@ -2172,7 +2174,7 @@ impl ServerCore {
                     if let Some(code) = reset {
                         let in_flight = (peer.exchanges.get(&stream_id)).map_or(0, Exchange::in_flight_len);
                         (peer.reset_in_flight).reset(&mut peer.connection, stream_id, code, in_flight);
-                        forget_if_done(&mut peer.exchanges, stream_id);
+                        remove_if_done(&mut peer.exchanges, stream_id);
                     } else {
                         peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
                     }
@@ -2183,7 +2185,7 @@ impl ServerCore {
                 if let Some(link) = self.links.get_mut(&id) {
                     if let (Some(code), LinkKind::Mux(peer)) = (reset, &mut link.kind) {
                         peer.link.mux_mut().reset_send(stream_id, code.into_inner() as u32);
-                        forget_if_done(&mut peer.exchanges, stream_id);
+                        remove_if_done(&mut peer.exchanges, stream_id);
                     }
                     link.sync_memory();
                 }
@@ -2289,7 +2291,12 @@ impl JobQueues {
         AskId { gate, key, seq }
     }
 
-    fn queue_router_job(&mut self, start: RouterStart, target: ExchangeTarget, slot: RouterJobSlot) -> LeaseHandle {
+    fn queue_router_job(
+        &mut self,
+        start: ReadyRouterRequest,
+        target: ExchangeTarget,
+        slot: RouterJobSlot,
+    ) -> LeaseHandle {
         let (job, lease) = start.into_job(target, slot, &self.router_jobs_out);
         self.pending.push_back(Job::Router(job));
         lease
@@ -2523,7 +2530,7 @@ impl QuicPeer {
         in_flight.saturating_sub(MIN_SERVER_SEND_WINDOW as usize) / SENT_PACKET_PAYLOAD_BYTES * SENT_PACKET_RECORD_BYTES
     }
 
-    fn finish_body(
+    fn apply_body_outcome(
         &mut self,
         handle: ConnectionHandle,
         id: StreamId,
@@ -2535,7 +2542,7 @@ impl QuicPeer {
         let Some(exchange) = self.exchanges.get_mut(&id) else {
             return;
         };
-        match exchange.finish_body(outcome) {
+        match exchange.apply_body_outcome(outcome) {
             Ok(true) => {
                 if is_retry && !exchange.is_recv_done {
                     let _ = self.connection.recv_stream(id).stop(VarInt::from_u32(ERR_BODY_IGNORED));
@@ -2547,7 +2554,7 @@ impl QuicPeer {
             Err(code) => {
                 let in_flight = exchange.in_flight_len();
                 (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
-                forget_if_done(&mut self.exchanges, id);
+                remove_if_done(&mut self.exchanges, id);
             }
         }
     }
@@ -2606,7 +2613,7 @@ impl QuicPeer {
                 if let Some(exchange) = self.exchanges.get_mut(&id) {
                     exchange.end_send();
                 }
-                forget_if_done(&mut self.exchanges, id);
+                remove_if_done(&mut self.exchanges, id);
             }
             Event::Stream(StreamEvent::Stopped { id, error_code }) => {
                 let mut in_flight = 0;
@@ -2624,7 +2631,7 @@ impl QuicPeer {
                 (self.reset_in_flight).reset(&mut self.connection, id, error_code, in_flight);
                 // A `HEADERS` after the `STOP` in the same packet finds the socket slot of a stopped stream free
                 jobs.upstreams.drain_dropped(now);
-                forget_if_done(&mut self.exchanges, id);
+                remove_if_done(&mut self.exchanges, id);
             }
             _ => {}
         }
@@ -2664,13 +2671,13 @@ impl QuicPeer {
         let mut outcome = Ok(());
         let mut send_reset = None;
         loop {
-            // @SECURITY A read stops at the end of the head, so a body byte leaves `quinn-proto` only after `take`
+            // @SECURITY A read stops at the end of the head, so a body byte leaves `quinn-proto` only after `feed_bytes`
             // reserved the body, and a body without room parks on both transports alike. A stream with a parked body is
             // not read until its promotion, since `Readable` fires for each later frame and a read there
             // would take the body without a reservation and return its credit
             match chunks.next(exchange.calculate_read_limit()) {
                 Ok(Some(chunk)) => {
-                    match exchange.take(
+                    match exchange.feed_bytes(
                         &chunk.bytes,
                         Origin::Quic(peer_ip),
                         can_park,
@@ -2695,12 +2702,12 @@ impl QuicPeer {
                     }
                 }
                 Ok(None) => {
-                    outcome = exchange.on_recv_fin();
+                    outcome = exchange.handle_recv_fin();
                     break;
                 }
                 Err(ReadError::Blocked) => break,
                 Err(ReadError::Reset(_)) => {
-                    send_reset = exchange.on_recv_reset();
+                    send_reset = exchange.handle_recv_reset();
                     break;
                 }
             }
@@ -2733,7 +2740,7 @@ impl QuicPeer {
                 self.write_stream(handle, id, jobs, now, false);
             }
         }
-        forget_if_done(&mut self.exchanges, id);
+        remove_if_done(&mut self.exchanges, id);
         Ok(())
     }
 
@@ -2747,12 +2754,12 @@ impl QuicPeer {
             return false;
         }
         if let Ok(Some(_)) = self.connection.recv_stream(id).received_reset() {
-            if let Some(code) = exchange.on_recv_reset() {
+            if let Some(code) = exchange.handle_recv_reset() {
                 let code = VarInt::from_u32(code);
                 let in_flight = exchange.in_flight_len();
                 (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
             }
-            forget_if_done(&mut self.exchanges, id);
+            remove_if_done(&mut self.exchanges, id);
         }
         true
     }
@@ -2797,7 +2804,7 @@ impl QuicPeer {
             if is_upload {
                 self.write_stream(handle, id, jobs, now, false);
             }
-            forget_if_done(&mut self.exchanges, id);
+            remove_if_done(&mut self.exchanges, id);
             self.sync_memory();
         }
         has_reset
@@ -2827,7 +2834,7 @@ impl QuicPeer {
                 let _ = self.connection.recv_stream(id).stop(VarInt::from_u32(ERR_BODY_IGNORED));
                 exchange.end_recv();
             }
-            forget_if_done(&mut self.exchanges, id);
+            remove_if_done(&mut self.exchanges, id);
         }
         self.sync_memory();
     }
@@ -2967,7 +2974,7 @@ impl QuicPeer {
         self.gates
             .schedule_next_chunk(&mut self.exchanges, &self.guard, target, id, jobs, now);
         self.sync_memory();
-        forget_if_done(&mut self.exchanges, id);
+        remove_if_done(&mut self.exchanges, id);
     }
 }
 
@@ -3376,18 +3383,18 @@ impl MuxPeer {
         for (&stream_id, exchange) in &mut self.exchanges {
             if exchange.expected_len.is_some() && !exchange.is_recv_done && !exchange.is_body_parked() {
                 let window = exchange.raise_request_window(0);
-                mux.on_bytes_consumed(stream_id, 0, window, false, now);
+                mux.handle_bytes_consumed(stream_id, 0, window, false, now);
             }
         }
         self.link.mux().has_pending_write()
     }
 
-    fn finish_body(&mut self, stream_id: u32, outcome: BodyOutcome) {
+    fn apply_body_outcome(&mut self, stream_id: u32, outcome: BodyOutcome) {
         let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
             return;
         };
         let is_retry = outcome.is_retry_1rtt();
-        match exchange.finish_body(outcome) {
+        match exchange.apply_body_outcome(outcome) {
             Ok(true) if is_retry && !exchange.is_recv_done => {
                 self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
                 exchange.end_recv();
@@ -3395,7 +3402,7 @@ impl MuxPeer {
             Ok(_) => {}
             Err(code) => {
                 self.link.mux_mut().reset_send(stream_id, code.into_inner() as u32);
-                forget_if_done(&mut self.exchanges, stream_id);
+                remove_if_done(&mut self.exchanges, stream_id);
             }
         }
     }
@@ -3422,7 +3429,7 @@ impl MuxPeer {
                 let mut exchange = Exchange::new(false, slot);
                 exchange.is_send_done = stopped.is_some_and(|ids| ids.contains(&stream_id));
                 self.exchanges.insert(stream_id, exchange);
-                self.take(id, stream_id, &payload, backends, jobs, now)?;
+                self.feed_bytes(id, stream_id, &payload, backends, jobs, now)?;
             }
             MuxEvent::Data { stream_id, payload } => {
                 if let Some(exchange) = self.exchanges.get_mut(&stream_id)
@@ -3431,7 +3438,7 @@ impl MuxPeer {
                 {
                     exchange.is_send_done = true;
                 }
-                self.take(id, stream_id, &payload, backends, jobs, now)?;
+                self.feed_bytes(id, stream_id, &payload, backends, jobs, now)?;
             }
             MuxEvent::Fin { stream_id } => {
                 let Some(exchange) = self
@@ -3441,17 +3448,17 @@ impl MuxPeer {
                 else {
                     return Ok(());
                 };
-                exchange.on_recv_fin()?;
-                forget_if_done(&mut self.exchanges, stream_id);
+                exchange.handle_recv_fin()?;
+                remove_if_done(&mut self.exchanges, stream_id);
             }
             MuxEvent::Reset { stream_id, .. } => {
                 let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
                     return Ok(());
                 };
-                if let Some(code) = exchange.on_recv_reset() {
+                if let Some(code) = exchange.handle_recv_reset() {
                     self.link.mux_mut().reset_send(stream_id, code);
                 }
-                forget_if_done(&mut self.exchanges, stream_id);
+                remove_if_done(&mut self.exchanges, stream_id);
             }
             MuxEvent::Stopped { stream_id, code } => {
                 if let Some(exchange) = self.exchanges.get_mut(&stream_id) {
@@ -3466,13 +3473,13 @@ impl MuxPeer {
                 }
                 self.link.mux_mut().reset_send(stream_id, code);
                 jobs.upstreams.drain_dropped(now);
-                forget_if_done(&mut self.exchanges, stream_id);
+                remove_if_done(&mut self.exchanges, stream_id);
             }
         }
         Ok(())
     }
 
-    fn take(
+    fn feed_bytes(
         &mut self,
         id: LinkId,
         stream_id: u32,
@@ -3490,11 +3497,11 @@ impl MuxPeer {
             .get_mut(&stream_id)
             .filter(|exchange| !exchange.is_recv_done)
         else {
-            mux.on_bytes_consumed(stream_id, bytes.len() as u32, MUX_INITIAL_REQ_STREAM_CREDIT, false, now);
+            mux.handle_bytes_consumed(stream_id, bytes.len() as u32, MUX_INITIAL_REQ_STREAM_CREDIT, false, now);
             return Ok(());
         };
         let was_parsed = exchange.expected_len.is_some();
-        let taken = exchange.take(
+        let taken = exchange.feed_bytes(
             bytes,
             Origin::Tcp(self.remote_ip),
             can_park,
@@ -3515,7 +3522,7 @@ impl MuxPeer {
             let consumed = if was_parsed { bytes.len() } else { exchange.received };
             if !exchange.is_body_parked() {
                 let is_admission = !was_parsed && exchange.is_uploading();
-                mux.on_bytes_consumed(stream_id, consumed as u32, window, is_admission, now);
+                mux.handle_bytes_consumed(stream_id, consumed as u32, window, is_admission, now);
             }
         }
         exchange.arm_header_deadline(now);
@@ -3537,7 +3544,7 @@ impl MuxPeer {
             jobs,
             now,
         );
-        forget_if_done(&mut self.exchanges, stream_id);
+        remove_if_done(&mut self.exchanges, stream_id);
         Ok(())
     }
 
@@ -3550,7 +3557,7 @@ impl MuxPeer {
         let mux = self.link.mux_mut();
         mux.skip_credit_pause(stream_id);
         let window = exchange.raise_request_window(0);
-        mux.on_bytes_consumed(stream_id, exchange.received as u32, window, true, now);
+        mux.handle_bytes_consumed(stream_id, exchange.received as u32, window, true, now);
         let start = exchange.finish_upload();
         self.gates.dispatch_start(
             &mut self.exchanges,
@@ -3561,7 +3568,7 @@ impl MuxPeer {
             jobs,
             now,
         );
-        forget_if_done(&mut self.exchanges, stream_id);
+        remove_if_done(&mut self.exchanges, stream_id);
         self.sync_memory();
     }
 
@@ -3594,7 +3601,7 @@ impl MuxPeer {
                 mux.stop_recv(stream_id, ERR_BODY_IGNORED);
                 exchange.end_recv();
             }
-            forget_if_done(&mut self.exchanges, stream_id);
+            remove_if_done(&mut self.exchanges, stream_id);
             self.sync_memory();
         }
         LinkTimeout::Open { needs_flush: has_reset }
@@ -3613,7 +3620,7 @@ impl MuxPeer {
                 self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
                 exchange.end_recv();
             }
-            forget_if_done(&mut self.exchanges, stream_id);
+            remove_if_done(&mut self.exchanges, stream_id);
         }
         self.sync_memory();
     }

@@ -87,12 +87,12 @@ fn a_route_check_refuses_length_characters_and_dot_or_empty_segments_of_the_path
         query: Some("qq"),
         fragment: Some("ff"),
     };
-    assert_eq!(at_limit.check(), Ok(()));
+    assert_eq!(at_limit.validate(), Ok(()));
     let over_limit = RouteParts {
         fragment: Some("fff"),
         ..at_limit
     };
-    assert_eq!(over_limit.check(), Err(RouteError::TooLong));
+    assert_eq!(over_limit.validate(), Err(RouteError::TooLong));
 
     let rows = [
         ("/a#b\u{7}", Err(RouteError::Character('\u{7}'))),
@@ -114,7 +114,7 @@ fn a_route_check_refuses_length_characters_and_dot_or_empty_segments_of_the_path
         ("/a?x=./..//y#./..//z", Ok(())),
     ];
     for (route, expected) in rows {
-        assert_eq!(split_route(route).check(), expected, "{route:?}");
+        assert_eq!(split_route(route).validate(), expected, "{route:?}");
     }
 }
 

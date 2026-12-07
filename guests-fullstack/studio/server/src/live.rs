@@ -110,7 +110,7 @@ impl Live {
         if inner.visitors.len() != before {
             inner.broadcast_visitors();
         }
-        inner.writes.forget_idle(Instant::now());
+        inner.writes.remove_idle(Instant::now());
     }
 
     pub(crate) fn save_if_dirty(&self) -> io::Result<()> {

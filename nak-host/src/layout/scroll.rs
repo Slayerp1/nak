@@ -190,7 +190,7 @@ impl CapturedFrame {
     // every key of a frame differs, so a container never takes the scroll of another
     #[cold]
     #[inline(never)]
-    pub(super) fn check_scroll_ids(&mut self) -> Result<(), LayoutError> {
+    pub(super) fn validate_scroll_ids(&mut self) -> Result<(), LayoutError> {
         let records = &mut self.scroll_containers;
         for record in records.iter().filter(|record| record.index != 0) {
             let reason = match record.id {

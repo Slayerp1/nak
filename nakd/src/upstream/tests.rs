@@ -191,11 +191,11 @@ fn an_upstream_needs_an_app_of_the_catalog_and_is_the_one_dynamic_backend_of_its
     assert_eq!(upstreams.find("", "/api/feed"), Some(0));
     assert_eq!(upstreams.find("", "/feed"), None);
     assert_eq!(upstreams.find("hello", "/feed"), Some(1));
-    assert_eq!(upstreams.check_mounts(&Router::new()), Ok(()));
+    assert_eq!(upstreams.validate_mounts(&Router::new()), Ok(()));
     let mounted = Router::new().app("hello", Router::new());
     assert!(
         upstreams
-            .check_mounts(&mounted)
+            .validate_mounts(&mounted)
             .err()
             .unwrap()
             .contains("the app 'hello' has a Router mount and an --upstream")
@@ -203,13 +203,13 @@ fn an_upstream_needs_an_app_of_the_catalog_and_is_the_one_dynamic_backend_of_its
     let routed = Router::new().query("/feed", |_| Ok(Reply::text("feed")));
     assert!(
         upstreams
-            .check_mounts(&routed)
+            .validate_mounts(&routed)
             .err()
             .unwrap()
             .contains("the root app has a Router mount")
     );
     let unrelated = Router::new().app("other", Router::new());
-    assert_eq!(upstreams.check_mounts(&unrelated), Ok(()));
+    assert_eq!(upstreams.validate_mounts(&unrelated), Ok(()));
 }
 
 #[test]
@@ -293,38 +293,38 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     };
     let mut finite = ResponseReader::new(MAX_RESPONSE_BYTES);
     assert_eq!(finite.read_len(), RESPONSE_SIZE);
-    assert!(finite.take_head(&head(5)[..4]).is_none());
+    assert!(finite.feed_head(&head(5)[..4]).is_none());
     assert_eq!(finite.read_len(), RESPONSE_SIZE - 4);
-    assert!(matches!(finite.take_head(&head(5)[4..]), Some(Ok(_))));
+    assert!(matches!(finite.feed_head(&head(5)[4..]), Some(Ok(_))));
     assert_eq!(finite.read_len(), 6);
-    assert!(matches!(finite.take_body(3), BodyStep::Chunk { len: 3, is_end: false }));
-    assert!(matches!(finite.take_body(3), BodyStep::PastEnd { len: 2 }));
+    assert!(matches!(finite.feed_body(3), BodyStep::Chunk { len: 3, is_end: false }));
+    assert!(matches!(finite.feed_body(3), BodyStep::PastEnd { len: 2 }));
     assert!(finite.is_body_done() && !finite.ends_on_eof());
 
     let mut capped = ResponseReader::new(MAX_RESPONSE_BYTES);
-    assert!(matches!(capped.take_head(&head(u32::MAX)), Some(Ok(_))));
+    assert!(matches!(capped.feed_head(&head(u32::MAX)), Some(Ok(_))));
     assert_eq!(capped.read_len(), MAX_READ_LEN);
     let cap = MAX_RESPONSE_BYTES as usize;
     assert!(matches!(
-        capped.take_body(cap - 1),
+        capped.feed_body(cap - 1),
         BodyStep::Chunk { is_end: false, .. }
     ));
     assert_eq!(capped.read_len(), 2);
-    assert!(matches!(capped.take_body(1), BodyStep::Chunk { .. }));
+    assert!(matches!(capped.feed_body(1), BodyStep::Chunk { .. }));
     assert_eq!(capped.read_len(), 1);
-    assert!(matches!(capped.take_body(1), BodyStep::PastCap));
+    assert!(matches!(capped.feed_body(1), BodyStep::PastCap));
 
     let mut live = ResponseReader::new(MAX_RESPONSE_BYTES);
-    assert!(matches!(live.take_head(&head(u32::MAX)), Some(Ok(_))));
+    assert!(matches!(live.feed_head(&head(u32::MAX)), Some(Ok(_))));
     live.lift_cap();
-    assert!(matches!(live.take_body(cap + 1), BodyStep::Chunk { .. }));
+    assert!(matches!(live.feed_body(cap + 1), BodyStep::Chunk { .. }));
     assert_eq!(live.read_len(), MAX_READ_LEN);
     assert!(live.ends_on_eof());
 
     let mut reserved = head(0);
     reserved[1] = 1;
     assert!(matches!(
-        ResponseReader::new(MAX_RESPONSE_BYTES).take_head(&reserved),
+        ResponseReader::new(MAX_RESPONSE_BYTES).feed_head(&reserved),
         Some(Err(WireError::ReservedNotZero))
     ));
 }

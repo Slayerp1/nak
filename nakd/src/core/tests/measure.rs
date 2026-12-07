@@ -342,7 +342,7 @@ impl Conn {
                             len += payload.len();
                         }
                         MuxEvent::Data { stream_id, payload } if stream_id == stream => {
-                            client.link.mux_mut().on_bytes_consumed(
+                            client.link.mux_mut().handle_bytes_consumed(
                                 stream,
                                 payload.len() as u32,
                                 MUX_FILE_INITIAL_CREDIT,

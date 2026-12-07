@@ -653,7 +653,7 @@ fn measure_text_lines(name: &str, is_selected: bool) {
     measure(name, "primitive", || {
         let mut emitted = 0;
         for _ in 0..MEASURED_FRAMES {
-            solver.forget_solve();
+            solver.clear_solve();
             emitted += solver
                 .solve(
                     viewport,
@@ -706,7 +706,7 @@ fn measure_track_cards(is_fluid: bool, cards: &str) {
     let name = format!("layout Passes 1..4, 10,000 {cards}");
     measure(&name, "element", || {
         for _ in 0..MEASURED_FRAMES {
-            solver.forget_solve();
+            solver.clear_solve();
             solve(&mut solver, 1280);
         }
         MEASURED_FRAMES * elements
@@ -787,7 +787,7 @@ fn measure_card_board(board: Style, cards: &str) {
     let name = format!("layout Passes 1..4, 10,000 {cards}");
     measure(&name, "element", || {
         for _ in 0..MEASURED_FRAMES {
-            solver.forget_solve();
+            solver.clear_solve();
             solve(&mut solver, 1000, &top);
         }
         MEASURED_FRAMES * elements
@@ -3204,7 +3204,7 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
     let card = solver.node_rect(5001);
     assert_eq!([card.y, card.h], [0, 80]);
     assert_eq!(solver.node_clip(5001), ClipRect::from_viewport(0, 0, 1000, 80));
-    solver.forget_solve();
+    solver.clear_solve();
     assert_eq!(solver.hit_test_index(500, 10), None);
     solver.solve(
         viewport,
@@ -10839,7 +10839,7 @@ fn measure_layout_solve_on_ten_thousand_cards() {
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     measure("layout Passes 1..4, 10,000 cards", "element", || {
         for _ in 0..MEASURED_FRAMES {
-            solver.forget_solve();
+            solver.clear_solve();
             solver.solve(
                 ClipRect::from_viewport(0, 0, 1000, 800),
                 &scroll_root(&solver, 400_000),
@@ -10909,7 +10909,7 @@ fn measure_layout_solve_on_ten_thousand_fluid_cards_with_a_baked_max_w() {
         let name = format!("layout Passes 1..4, 10,000 fluid cards with a baked max_w, {pointer_name}");
         measure(&name, "element", || {
             for _ in 0..MEASURED_FRAMES {
-                solver.forget_solve();
+                solver.clear_solve();
                 solver.solve(
                     viewport,
                     &ScrollStates::default(),
@@ -10957,7 +10957,7 @@ fn measure_layout_solve_of_cards_on_a_track_at_a_new_font_size() {
         measure_timed_batch(&name, "solve", 1, |samples| {
             let solve_sample = |_| {
                 let fonts = &mut HostFonts::with_empty_system();
-                solver.forget_solve();
+                solver.clear_solve();
                 solve(&mut solver, fonts, 1400);
                 let times = [0; 2].map(|_| {
                     let time = solve(&mut solver, fonts, 600);
@@ -11662,11 +11662,11 @@ fn every_page_of_the_host_passes_the_check_of_the_scroll_ids() {
         let mut ui = solver.begin_host_frame(0);
         page.build(&mut ui, &settings, &mut DeterministicAtlas::default());
         assert!(solver.find_root_scroll().is_some());
-        assert_eq!(solver.frame.check_scroll_ids(), Ok(()));
+        assert_eq!(solver.frame.validate_scroll_ids(), Ok(()));
     }
     let mut ui = solver.begin_host_frame(0);
     build_status_page(&mut ui, "nak://example.org/page", "Loading");
-    assert_eq!(solver.frame.check_scroll_ids(), Ok(()));
+    assert_eq!(solver.frame.validate_scroll_ids(), Ok(()));
 }
 
 // Catches the content of a container that scrolls on x taken from its box or from the preferred widths of Pass 1, a row
@@ -13620,7 +13620,7 @@ fn measure_card_rows(cards: &str, spark: impl IntoStyle) {
         let name = format!("layout Passes 1..4, 10,000 {cards}, {state}");
         measure(&name, "element", || {
             for _ in 0..MEASURED_FRAMES {
-                solver.forget_solve();
+                solver.clear_solve();
                 solve(&mut solver, view_w);
             }
             MEASURED_FRAMES * elements

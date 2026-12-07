@@ -268,7 +268,7 @@ impl TimingWindow {
         starts_after_pause
     }
 
-    pub(super) fn forget_last_frame(&mut self) {
+    pub(super) fn clear_last_frame(&mut self) {
         self.last_frame = None;
     }
 
@@ -991,7 +991,7 @@ mod tests {
         let loading = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net, &mut build_memory_pins());
         assert_tabs_fit(loading);
         let mut failed = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net, &mut build_memory_pins());
-        failed.finish_load(
+        failed.complete_load(
             Err(LoadError::Connect(
                 "No connection could be made because the target machine actively refused it. (os error 10061)"
                     .to_owned(),

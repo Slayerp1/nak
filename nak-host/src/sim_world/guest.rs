@@ -167,7 +167,7 @@ impl SdkGuest {
         }
     }
 
-    pub(super) fn finish_call(&mut self, ticket: u64, result: CallResult) -> bool {
+    pub(super) fn complete_call(&mut self, ticket: u64, result: CallResult) -> bool {
         self.net.complete(ticket, result, &mut self.log, &mut self.console)
     }
 }
@@ -210,7 +210,7 @@ impl RawGuest {
         taken
     }
 
-    pub(super) fn finish_call(&mut self, ticket: u64, result: CallResult) -> bool {
+    pub(super) fn complete_call(&mut self, ticket: u64, result: CallResult) -> bool {
         self.net.complete(ticket, result, &mut self.log, &mut self.console)
     }
 }

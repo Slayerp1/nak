@@ -110,7 +110,7 @@ fn a_refused_tcp_connect_ends_a_quic_attempt_that_has_not_received_a_datagram() 
     let now = Instant::now();
     let mut race = net_loop.start_race(&key, address, VecDeque::new(), None, now).unwrap();
     let action = race.racer.handle_timeout(now + FALLBACK_DELAY);
-    net_loop.act_on(&key, &mut race, action, now);
+    net_loop.apply_racer_action(&key, &mut race, action, now);
     let tcp = race.tcp.take().expect("the fallback starts TCP");
     let mut origin = Origin {
         jobs: Vec::new(),

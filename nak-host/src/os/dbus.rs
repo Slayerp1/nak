@@ -115,8 +115,8 @@ pub fn build_text_body(texts: &[&str]) -> Vec<u8> {
 pub fn read_message(bus: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut message = vec![0; FIXED_HEADER_BYTES];
     bus.read_exact(&mut message)?;
-    let body_len = read_u32(&message, 4)? as usize;
-    let fields_len = read_u32(&message, 12)? as usize;
+    let body_len = parse_u32(&message, 4)? as usize;
+    let fields_len = parse_u32(&message, 12)? as usize;
     let total = FIXED_HEADER_BYTES
         .checked_add(fields_len)
         .and_then(|header| header.checked_next_multiple_of(8))
@@ -135,9 +135,9 @@ pub fn parse_header(message: &[u8]) -> io::Result<Header> {
     if message.get(3) != Some(&PROTOCOL_VERSION) {
         return Err(create_data_error("a message of another protocol version"));
     }
-    let end = FIXED_HEADER_BYTES.saturating_add(read_u32(message, 12)? as usize);
+    let end = FIXED_HEADER_BYTES.saturating_add(parse_u32(message, 12)? as usize);
     let mut header = Header {
-        kind: read_byte(message, 1)?,
+        kind: parse_byte(message, 1)?,
         reply_serial: None,
         error_name: None,
         member: None,
@@ -147,19 +147,19 @@ pub fn parse_header(message: &[u8]) -> io::Result<Header> {
     let mut cursor = FIXED_HEADER_BYTES;
     while cursor < end {
         let field = align(cursor, 8)?;
-        let code = read_byte(message, field)?;
-        let (kind, value_at) = read_signature(message, field.saturating_add(1))?;
+        let code = parse_byte(message, field)?;
+        let (kind, value_at) = parse_signature(message, field.saturating_add(1))?;
         cursor = match kind {
             b"u" => {
                 let at = align(value_at, 4)?;
-                let value = read_u32(message, at)?;
+                let value = parse_u32(message, at)?;
                 if code == FIELD_REPLY_SERIAL {
                     header.reply_serial = Some(value);
                 }
                 at.saturating_add(4)
             }
             b"s" | b"o" => {
-                let (text, next) = read_text(message, value_at)?;
+                let (text, next) = parse_text(message, value_at)?;
                 let text = || Some(String::from_utf8_lossy(text).into_owned());
                 match code {
                     FIELD_ERROR_NAME => header.error_name = text(),
@@ -169,7 +169,7 @@ pub fn parse_header(message: &[u8]) -> io::Result<Header> {
                 }
                 next
             }
-            b"g" => read_signature(message, value_at)?.1,
+            b"g" => parse_signature(message, value_at)?.1,
             _ => return Err(create_data_error("a header field of an unknown type")),
         };
     }
@@ -177,9 +177,9 @@ pub fn parse_header(message: &[u8]) -> io::Result<Header> {
 }
 
 /// A string of the body at `offset`, and the offset after it.
-pub fn read_text(message: &[u8], offset: usize) -> io::Result<(&[u8], usize)> {
+pub fn parse_text(message: &[u8], offset: usize) -> io::Result<(&[u8], usize)> {
     let start = align(offset, 4)?;
-    let len = read_u32(message, start)? as usize;
+    let len = parse_u32(message, start)? as usize;
     let text_start = start.saturating_add(4);
     let text_end = text_start.saturating_add(len);
     let text = message
@@ -189,15 +189,15 @@ pub fn read_text(message: &[u8], offset: usize) -> io::Result<(&[u8], usize)> {
 }
 
 /// The number inside a variant at `offset`, for a variant of a `u`, `b` or `i`, and `None` for any other type.
-pub fn read_variant_number(message: &[u8], offset: usize) -> io::Result<Option<u32>> {
-    let (signature, value_at) = read_signature(message, offset)?;
+pub fn parse_variant_number(message: &[u8], offset: usize) -> io::Result<Option<u32>> {
+    let (signature, value_at) = parse_signature(message, offset)?;
     match signature {
-        b"u" | b"b" | b"i" => read_u32(message, align(value_at, 4)?).map(Some),
+        b"u" | b"b" | b"i" => parse_u32(message, align(value_at, 4)?).map(Some),
         _ => Ok(None),
     }
 }
 
-pub fn read_u32(message: &[u8], offset: usize) -> io::Result<u32> {
+pub fn parse_u32(message: &[u8], offset: usize) -> io::Result<u32> {
     let bytes: [u8; 4] = message
         .get(offset..offset.saturating_add(4))
         .and_then(|bytes| bytes.try_into().ok())
@@ -246,15 +246,15 @@ fn write_text_field(fields: &mut Vec<u8>, code: u8, kind: u8, text: &str) {
     fields.push(0);
 }
 
-fn read_byte(message: &[u8], offset: usize) -> io::Result<u8> {
+fn parse_byte(message: &[u8], offset: usize) -> io::Result<u8> {
     message
         .get(offset)
         .copied()
         .ok_or_else(|| create_data_error("a message cut short"))
 }
 
-fn read_signature(message: &[u8], offset: usize) -> io::Result<(&[u8], usize)> {
-    let len = read_byte(message, offset)? as usize;
+fn parse_signature(message: &[u8], offset: usize) -> io::Result<(&[u8], usize)> {
+    let len = parse_byte(message, offset)? as usize;
     let start = offset.saturating_add(1);
     let end = start.saturating_add(len);
     let signature = message

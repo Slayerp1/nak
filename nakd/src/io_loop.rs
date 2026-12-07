@@ -101,8 +101,8 @@ impl Server {
     /// When `router` holds routes, this installs a process-wide `std::panic::set_hook` once so
     /// handler panics are recorded and silenced on stderr while other panics forward to the previous hook.
     pub fn start(site: &Site, router: Router) -> Result<Self, String> {
-        router.check(&site.catalog, site.single_file.as_deref())?;
-        site.upstreams.check_mounts(&router)?;
+        router.validate(&site.catalog, site.single_file.as_deref())?;
+        site.upstreams.validate_mounts(&router)?;
         set_allocator_thresholds();
         let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let worker_count = if cfg!(target_os = "linux") { parallelism } else { 1 };
@@ -1007,7 +1007,7 @@ impl IoLoop {
     /// Serves the passes that walks of other threads left for this thread before the jobs go, so a job that such a pass
     /// starts leaves in the same turn.
     fn submit_granted_jobs(&mut self, now: Instant) -> bool {
-        self.core.serve_grants(now);
+        self.core.apply_grants(now);
         self.submit_jobs()
     }
 

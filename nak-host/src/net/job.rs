@@ -635,7 +635,7 @@ impl Job {
         self.read_growth = ReadGrowth::new();
     }
 
-    pub(super) fn take(&mut self, bytes: &[u8], now: Instant) -> JobProgress {
+    pub(super) fn feed_bytes(&mut self, bytes: &[u8], now: Instant) -> JobProgress {
         if bytes.is_empty() {
             return JobProgress::Waiting;
         }
@@ -652,18 +652,18 @@ impl Job {
             let step = match &self.kind {
                 JobKind::Load => {
                     let is_root = split_route(&self.route).path == ROOT_PATH;
-                    read_load_head(&self.head, may_retry, is_root, self.cached_image.is_some())
+                    parse_load_head(&self.head, may_retry, is_root, self.cached_image.is_some())
                 }
-                JobKind::Symbols { .. } => read_symbols_head(&self.head, may_retry),
+                JobKind::Symbols { .. } => parse_symbols_head(&self.head, may_retry),
                 JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => {
                     let max_reserved = if self.is_prefetch {
                         MAX_STREAM_CHUNK_BYTES as usize
                     } else {
                         usize::MAX
                     };
-                    read_call_head(&self.head, call, may_retry, false, max_reserved)
+                    parse_call_head(&self.head, call, may_retry, false, max_reserved)
                 }
-                JobKind::Picture(picture) => read_call_head(&self.head, &picture.call, may_retry, true, usize::MAX),
+                JobKind::Picture(picture) => parse_call_head(&self.head, &picture.call, may_retry, true, usize::MAX),
             };
             let body = match step {
                 HeadStep::Waiting => return JobProgress::Waiting,
@@ -981,7 +981,7 @@ impl ReadGrowth {
 }
 
 // `nakd` answers a catalog only for the path `/`, so a catalog for any other path fails before its body is read
-fn read_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image: bool) -> HeadStep {
+fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image: bool) -> HeadStep {
     let Some(header) = head.first_chunk::<FLIGHT1_RESPONSE_SIZE>() else {
         return HeadStep::Waiting;
     };
@@ -1036,7 +1036,7 @@ fn read_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image:
     Body::reserve(head_len, header.nak_len as usize, kind)
 }
 
-fn read_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
+fn parse_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
     let Some(header) = head.first_chunk::<RESPONSE_SIZE>() else {
         return HeadStep::Waiting;
     };
@@ -1060,7 +1060,13 @@ fn read_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
 // not reserve its body here, since the budget of its instance admits it after its head
 // @SECURITY A reply that no guest claimed yet reserves at most `max_reserved` of its announced length, so a server
 // cannot make the client commit `MAX_SQE_RECV_BYTES` per View ahead of the bytes its window lets in
-fn read_call_head(head: &[u8], call: &CallRequest, may_retry: bool, is_picture: bool, max_reserved: usize) -> HeadStep {
+fn parse_call_head(
+    head: &[u8],
+    call: &CallRequest,
+    may_retry: bool,
+    is_picture: bool,
+    max_reserved: usize,
+) -> HeadStep {
     let Some(header) = head.first_chunk::<RESPONSE_SIZE>() else {
         return HeadStep::Waiting;
     };

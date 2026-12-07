@@ -191,12 +191,12 @@ impl PinStore {
         self.dir.as_deref()
     }
 
-    pub fn check_load(&mut self, remote: &RemoteAddress) -> Result<Option<PinExpectation>, LoadError> {
+    pub fn validate_load(&mut self, remote: &RemoteAddress) -> Result<Option<PinExpectation>, LoadError> {
         if !remote.has_public_host() {
             return Ok(None);
         }
         self.refresh();
-        self.check_ready()?;
+        self.validate_ready()?;
         let pin = self.find_host_pin(remote);
         if let (Some(key), Some(saved)) = (remote.key(), pin)
             && *key != saved.genesis
@@ -328,7 +328,7 @@ impl PinStore {
         own_app: Option<&[u8; 16]>,
     ) -> Option<SameKey> {
         self.refresh();
-        self.check_ready().ok()?;
+        self.validate_ready().ok()?;
         let own_host = own_host.map(HostKey::from_remote);
         let mut hosts = (self.pins.hosts.iter())
             .filter(|(key, saved)| {
@@ -389,7 +389,7 @@ impl PinStore {
         }
     }
 
-    fn check_ready(&self) -> Result<(), LoadError> {
+    fn validate_ready(&self) -> Result<(), LoadError> {
         match &self.error {
             Some(error) => Err(LoadError::PinStore(error.clone())),
             None => Ok(()),
@@ -421,7 +421,7 @@ impl PinStore {
             });
         }
         self.refresh();
-        self.check_ready()?;
+        self.validate_ready()?;
         let genesis = identity.id.genesis;
         let saved = self.find_host_pin(remote);
         // @SECURITY The key position is checked on every host of the publisher, so a retired key fails on a host
@@ -571,7 +571,7 @@ pub fn format_pinned_date(pinned_at: u64, now_secs: u64) -> Option<String> {
 }
 
 /// The publisher of an image with the keys of its chain, `None` for an image that does not parse.
-pub(crate) fn read_app_identity(image: &[u8]) -> Option<PublisherChain> {
+pub(crate) fn parse_app_identity(image: &[u8]) -> Option<PublisherChain> {
     let envelope = parse_nak_envelope(image).ok()?;
     Some(PublisherChain::from_chain(envelope.header.pubkey, envelope.key_chain))
 }

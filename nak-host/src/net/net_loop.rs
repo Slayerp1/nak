@@ -107,7 +107,7 @@ pub(super) enum Command {
         ticket: u64,
         max_len: u32,
     },
-    DropInstance {
+    CancelInstance {
         instance: u64,
     },
     Stop,
@@ -272,7 +272,7 @@ impl NetLoop {
                 Ok(Command::ReadStream { ticket, max_len }) => {
                     self.read_stream(ticket, max_len, now);
                 }
-                Ok(Command::DropInstance { instance }) => self.drop_instance(instance, now),
+                Ok(Command::CancelInstance { instance }) => self.cancel_instance(instance, now),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
                     if !self.is_stopping {
                         self.stop(now);
@@ -414,7 +414,7 @@ impl NetLoop {
             if let Some(conn) = phase.find_conn_mut(sent.stream) {
                 match progress {
                     JobProgress::Waiting => conn.grant_claimed_window(sent.stream, window, now),
-                    progress => origin.settle(
+                    progress => origin.apply_progress(
                         at,
                         conn,
                         sent.stream,
@@ -461,7 +461,7 @@ impl NetLoop {
             let mut phase = mem::replace(&mut origin.phase, Phase::Resolving);
             if let Some(conn) = (phase.find_conn_mut(sent.stream)).filter(|conn| !conn.is_expired(now_secs)) {
                 for signal in conn.set_read_demand(sent.stream, room) {
-                    origin.deliver(conn, signal, now, &self.results, &self.wake, self.draw_wait);
+                    origin.apply_signal(conn, signal, now, &self.results, &self.wake, self.draw_wait);
                 }
                 if let Some(at) = origin.jobs.iter().position(|job| job.ticket == ticket) {
                     origin.hand_off(at, conn, now, &self.results, &self.wake, self.draw_wait);
@@ -475,20 +475,20 @@ impl NetLoop {
     /// Cancels in-flight calls for a dropped guest instance without reporting completions. A fully sent `ACTION` that has
     /// not received response bytes stays open up to `ORPHAN_ACTION_WAIT` (bounded by its deadline) so a save submitted
     /// right before closing still executes, then stops with `ERR_BODY_IGNORED` once the response header arrives.
-    fn drop_instance(&mut self, instance: u64, now: Instant) {
-        self.drop_jobs(now, |job| job.instance() == Some(instance));
+    fn cancel_instance(&mut self, instance: u64, now: Instant) {
+        self.cancel_jobs(now, |job| job.instance() == Some(instance));
     }
 
     /// Cancels all loads and non-orphan calls on window close, retaining fully sent unanswered `ACTION` streams until
     /// their response starts or `ORPHAN_ACTION_WAIT` elapses.
     fn stop(&mut self, now: Instant) {
         self.is_stopping = true;
-        self.drop_jobs(now, |_| true);
+        self.cancel_jobs(now, |_| true);
     }
 
     /// Drops every matching load or call with `ERR_VIEW_CLOSED`, except fully sent unanswered `ACTION` calls, which stay
     /// open as orphans, `MAX_ORPHAN_ACTIONS` at most on an origin.
-    fn drop_jobs(&mut self, now: Instant, is_dropped: impl Fn(&Job) -> bool) {
+    fn cancel_jobs(&mut self, now: Instant, is_dropped: impl Fn(&Job) -> bool) {
         for origin in self.origins.values_mut() {
             let Origin { jobs, phase, .. } = origin;
             let mut orphans = jobs.iter().filter(|job| job.is_orphaned).count();
@@ -588,16 +588,16 @@ impl NetLoop {
             return Ok(race);
         }
         if !self.transports.quic {
-            let action = race.racer.on_quic_terminal_error();
-            self.act_on(key, &mut race, action, now);
+            let action = race.racer.handle_quic_terminal_error();
+            self.apply_racer_action(key, &mut race, action, now);
             return Ok(race);
         }
         match self.connect_quic(address, configs.quic, &race.server_name, now) {
             Ok(conn) => race.quic = Some(conn),
             Err(error) => {
                 race.quic_error = Some(AttemptError::Connect(error));
-                let action = race.racer.on_quic_terminal_error();
-                self.act_on(key, &mut race, action, now);
+                let action = race.racer.handle_quic_terminal_error();
+                self.apply_racer_action(key, &mut race, action, now);
             }
         }
         Ok(race)
@@ -637,7 +637,7 @@ impl NetLoop {
         Ok(self.udp[family].as_mut().expect("bound above"))
     }
 
-    fn act_on(&mut self, key: &OriginKey, race: &mut Race, action: Option<RacerAction>, now: Instant) {
+    fn apply_racer_action(&mut self, key: &OriginKey, race: &mut Race, action: Option<RacerAction>, now: Instant) {
         match action {
             Some(RacerAction::StartTcp) => self.start_tcp(race, now),
             Some(RacerAction::AbortTcp) => {
@@ -651,14 +651,14 @@ impl NetLoop {
 
     fn start_tcp(&mut self, race: &mut Race, now: Instant) {
         if !self.transports.tcp {
-            race.racer.on_tcp_terminal_error();
+            race.racer.handle_tcp_terminal_error();
             return;
         }
         match self.connect_tcp(race.address, race.tcp_config.clone(), &race.server_name, now) {
             Ok(conn) => race.tcp = Some(conn),
             Err(error) => {
                 race.tcp_error = Some(AttemptError::Connect(error));
-                race.racer.on_tcp_terminal_error();
+                race.racer.handle_tcp_terminal_error();
             }
         }
     }
@@ -849,7 +849,7 @@ impl NetLoop {
     ) -> RaceStep {
         if race.racer.poll_timeout().is_some_and(|at| at <= now) {
             let action = race.racer.handle_timeout(now);
-            self.act_on(key, &mut race, action, now);
+            self.apply_racer_action(key, &mut race, action, now);
         }
         for transport in [Transport::Quic, Transport::Tcp] {
             let Some(mut conn) = race.slot_mut(transport).take() else {
@@ -888,7 +888,7 @@ impl NetLoop {
                         failure = Some(error);
                         break;
                     }
-                    signal => origin.deliver(&mut conn, signal, now, &self.results, &self.wake, self.draw_wait),
+                    signal => origin.apply_signal(&mut conn, signal, now, &self.results, &self.wake, self.draw_wait),
                 }
             }
             if let Some(error @ AttemptError::PinRefused(_)) = failure {
@@ -901,15 +901,15 @@ impl NetLoop {
             origin.hand_off_streams(&mut conn, now, &self.results, &self.wake, self.draw_wait);
             if is_connected {
                 if !conn.keeps_early_streams() {
-                    origin.forget_sent(transport);
-                    conn.forget_early();
+                    origin.clear_sent(transport);
+                    conn.clear_early();
                 }
                 match transport {
                     Transport::Quic => {
-                        let action = race.racer.on_quic_connected();
-                        self.act_on(key, &mut race, action, now);
+                        let action = race.racer.handle_quic_connected();
+                        self.apply_racer_action(key, &mut race, action, now);
                     }
-                    Transport::Tcp => race.racer.on_tcp_connected(),
+                    Transport::Tcp => race.racer.handle_tcp_connected(),
                 }
             }
             *race.slot_mut(transport) = Some(conn);
@@ -925,7 +925,7 @@ impl NetLoop {
                     self.retire_conn(key, conn, now);
                 }
                 if let Some(quic) = &mut side {
-                    origin.take_back_sent(quic);
+                    origin.restore_sent(quic);
                 }
                 origin.send_jobs(&mut main, None, now, false);
                 RaceStep::Won { main, side }
@@ -1008,7 +1008,7 @@ impl NetLoop {
                     failure = Some(error);
                     break;
                 }
-                signal => origin.deliver(&mut main, signal, now, &self.results, &self.wake, self.draw_wait),
+                signal => origin.apply_signal(&mut main, signal, now, &self.results, &self.wake, self.draw_wait),
             }
         }
         self.hand_off_streams(origin, &mut main, now, now_secs);
@@ -1123,7 +1123,7 @@ impl NetLoop {
                     failure = Some(error);
                     break;
                 }
-                signal => origin.deliver(&mut side, signal, now, &self.results, &self.wake, self.draw_wait),
+                signal => origin.apply_signal(&mut side, signal, now, &self.results, &self.wake, self.draw_wait),
             }
         }
         self.hand_off_streams(origin, &mut side, now, now_secs);
@@ -1213,27 +1213,27 @@ impl NetLoop {
         conn: Conn,
         now: Instant,
     ) {
-        origin.forget_sent(transport);
+        origin.clear_sent(transport);
         self.retire_conn(key, conn, now);
         match transport {
             Transport::Quic => {
                 race.quic_error = Some(error);
-                let action = race.racer.on_quic_terminal_error();
-                self.act_on(key, race, action, now);
+                let action = race.racer.handle_quic_terminal_error();
+                self.apply_racer_action(key, race, action, now);
             }
             Transport::Tcp => {
                 let is_refused = matches!(error, AttemptError::Refused(_));
                 race.tcp_error = Some(error);
-                race.racer.on_tcp_terminal_error();
+                race.racer.handle_tcp_terminal_error();
                 // If TCP is refused before QUIC receives any datagram, the port is closed so abort QUIC immediately too
                 if is_refused
                     && race.quic.as_ref().is_some_and(Conn::is_unanswered)
                     && let Some(quic) = race.quic.take()
                 {
-                    origin.forget_sent(Transport::Quic);
+                    origin.clear_sent(Transport::Quic);
                     self.retire_conn(key, quic, now);
-                    let action = race.racer.on_quic_terminal_error();
-                    self.act_on(key, race, action, now);
+                    let action = race.racer.handle_quic_terminal_error();
+                    self.apply_racer_action(key, race, action, now);
                 }
             }
         }
@@ -1761,7 +1761,7 @@ impl Origin {
         }
     }
 
-    fn take_back_sent(&mut self, conn: &mut Conn) {
+    fn restore_sent(&mut self, conn: &mut Conn) {
         for job in &mut self.jobs {
             if let Some(sent) = job.sent
                 && sent.stream.transport() == conn.transport()
@@ -1926,7 +1926,7 @@ impl Origin {
         report_failure(results, wake, &job, &LoadError::Busy);
     }
 
-    fn forget_sent(&mut self, transport: Transport) {
+    fn clear_sent(&mut self, transport: Transport) {
         for job in &mut self.jobs {
             if job.sent.is_some_and(|sent| sent.stream.transport() == transport) {
                 job.sent = None;
@@ -1934,7 +1934,7 @@ impl Origin {
         }
     }
 
-    fn deliver(
+    fn apply_signal(
         &mut self,
         conn: &mut Conn,
         signal: Signal,
@@ -1962,7 +1962,7 @@ impl Origin {
             return;
         }
         let progress = match signal {
-            Signal::Bytes { bytes, .. } => job.take(&bytes, now),
+            Signal::Bytes { bytes, .. } => job.feed_bytes(&bytes, now),
             Signal::End { .. } => job.end(),
             Signal::Reset { code, .. } if code == u64::from(ERR_BUSY) && job.retries_busy_reset() => JobProgress::Busy,
             _ => JobProgress::Failed(LoadError::Truncated),
@@ -1970,11 +1970,11 @@ impl Origin {
         if let Some(rtt) = conn.find_rtt() {
             job.rtt_us = rtt.as_micros() as u64;
         }
-        self.settle(index, conn, stream, bytes_len, progress, now, results, wake, draw_wait);
+        self.apply_progress(index, conn, stream, bytes_len, progress, now, results, wake, draw_wait);
     }
 
     #[allow(clippy::too_many_lines)]
-    fn settle(
+    fn apply_progress(
         &mut self,
         index: usize,
         conn: &mut Conn,
@@ -2021,8 +2021,8 @@ impl Origin {
                 notify(results, wake, LoadResult { ticket, payload });
                 let pin = (conn.publisher.as_ref()).and_then(|chain| PinExpectation::new(None, Some(chain.id)));
                 job.start_route_query(slug, pin, now);
-                let progress = job.take(&route, now);
-                self.settle(index, conn, stream, bytes_len, progress, now, results, wake, draw_wait);
+                let progress = job.feed_bytes(&route, now);
+                self.apply_progress(index, conn, stream, bytes_len, progress, now, results, wake, draw_wait);
             }
             JobProgress::Done(reply) => {
                 conn.abandon(stream, reply.stop_code());
@@ -2121,7 +2121,7 @@ impl Origin {
             }
             conn.consume(sent.stream, job.rx_bytes, job.read_window(job.rx_bytes, now), now);
             for signal in conn.clear_read_demand(sent.stream) {
-                self.deliver(conn, signal, now, results, wake, draw_wait);
+                self.apply_signal(conn, signal, now, results, wake, draw_wait);
             }
         }
     }
@@ -2184,7 +2184,7 @@ impl Origin {
         draw_wait: fn(Duration) -> Duration,
     ) {
         for signal in conn.set_read_demand(stream, 0) {
-            self.deliver(conn, signal, now, results, wake, draw_wait);
+            self.apply_signal(conn, signal, now, results, wake, draw_wait);
         }
     }
 

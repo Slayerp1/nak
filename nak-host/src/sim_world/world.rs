@@ -222,8 +222,8 @@ impl World {
                 *endings += 1;
                 assert!(*endings <= 1, "{REQUEST_ENDED_TWICE}, ticket {}", result.ticket);
             }
-            if !self.guest.finish_call(result.ticket, call.clone()) {
-                self.raw.finish_call(result.ticket, call);
+            if !self.guest.complete_call(result.ticket, call.clone()) {
+                self.raw.complete_call(result.ticket, call);
             }
         }
     }

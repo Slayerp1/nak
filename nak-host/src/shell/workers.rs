@@ -250,7 +250,7 @@ impl RenderWorkers {
         self.in_flight > 0
     }
 
-    pub(super) fn expire_next_deadline(&self) {
+    pub(super) fn force_next_deadline(&self) {
         self.reply_sender
             .send(WorkerReply::Deadline(self.frame_seq + 1))
             .expect("the shell keeps a receiver of its replies");

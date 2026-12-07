@@ -66,7 +66,7 @@ fn main() -> ExitCode {
             .iter()
             .any(|a| a == "-h" || a == "--help" || a == "-V" || a == "--version") =>
         {
-            return nakd::serve_backend(args, Router::new());
+            return nakd::run_backend(args, Router::new());
         }
         None => {
             eprintln!("studio-server: {DATA_FLAG} <dir> is required\n\n{USAGE}");
@@ -108,7 +108,7 @@ fn main() -> ExitCode {
         }
     };
     start_background_work(&live, bot_mode);
-    nakd::serve_backend(args, create_router(live))
+    nakd::run_backend(args, create_router(live))
 }
 
 fn create_router(live: Arc<Live>) -> Router {

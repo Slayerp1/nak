@@ -1178,7 +1178,7 @@ impl RealClient {
                         received.extend_from_slice(&payload);
                     }
                     MuxEvent::Data { stream_id, payload } if stream_id == stream => {
-                        self.link.mux_mut().on_bytes_consumed(
+                        self.link.mux_mut().handle_bytes_consumed(
                             stream,
                             payload.len() as u32,
                             MUX_FILE_INITIAL_CREDIT,

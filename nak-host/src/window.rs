@@ -459,7 +459,7 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
-        let mut slot = match renderer.begin_frame(wait_ns).map_err(|error| error.to_string())? {
+        let mut slot = match renderer.start_frame(wait_ns).map_err(|error| error.to_string())? {
             FrameStart::Open(slot) => slot,
             FrameStart::NoSwapchain => return Ok(()),
             FrameStart::TimedOut => {
@@ -489,7 +489,7 @@ impl App {
             0.0
         };
         let outcome = renderer
-            .end_frame(frame.primitive_count, wait_ns)
+            .finish_frame(frame.primitive_count, wait_ns)
             .map_err(|error| error.to_string())?;
         if matches!(outcome, FrameOutcome::TimedOut) {
             self.is_gpu_stalled = true;

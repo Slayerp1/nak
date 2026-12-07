@@ -553,7 +553,7 @@ pub const fn validate_metadata_str(bytes: &[u8], max_len: usize) -> Result<&str,
 /// The text of a title or a description field of `NakManifestSection`, or `None` for an all zero field.
 // @SECURITY Every byte after the first zero byte is zero too, so two manifests that show the same text never differ
 // in hidden bytes.
-pub const fn read_padded_metadata(field: &[u8]) -> Result<Option<&str>, MetadataTextError> {
+pub const fn parse_padded_metadata(field: &[u8]) -> Result<Option<&str>, MetadataTextError> {
     let mut len = 0;
     while len < field.len() && field[len] != 0 {
         len += 1;

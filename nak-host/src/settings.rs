@@ -387,7 +387,7 @@ impl SettingsState {
     pub fn has_known_keys(&self) -> bool {
         split_lines(&self.text)
             .iter()
-            .any(|line| read_key(line).is_some_and(|key| KNOWN_KEYS.contains(&key)))
+            .any(|line| parse_key(line).is_some_and(|key| KNOWN_KEYS.contains(&key)))
     }
 
     pub fn banner(&self) -> Option<&str> {
@@ -678,9 +678,9 @@ fn split_lines(text: &str) -> Vec<&str> {
 fn format_lines(lines: &[&str], changes: &[KeyChange]) -> String {
     let mut text = String::new();
     for (index, line) in lines.iter().enumerate() {
-        let line_key = read_key(line);
+        let line_key = parse_key(line);
         let later = &lines[index + 1..];
-        if line_key.is_some_and(|line_key| later.iter().any(|next| read_key(next) == Some(line_key))) {
+        if line_key.is_some_and(|line_key| later.iter().any(|next| parse_key(next) == Some(line_key))) {
             continue;
         }
         match changes.iter().find(|change| line_key == Some(change.key)) {
@@ -696,7 +696,7 @@ fn format_lines(lines: &[&str], changes: &[KeyChange]) -> String {
         }
     }
     for change in changes {
-        let is_new = !lines.iter().any(|line| read_key(line) == Some(change.key));
+        let is_new = !lines.iter().any(|line| parse_key(line) == Some(change.key));
         if let Some(value) = change.value.filter(|_| is_new) {
             text.push_str(&format!("{}{KEY_END}{value}\n", change.key));
         }
@@ -704,7 +704,7 @@ fn format_lines(lines: &[&str], changes: &[KeyChange]) -> String {
     text
 }
 
-fn read_key(line: &str) -> Option<&str> {
+fn parse_key(line: &str) -> Option<&str> {
     if line.trim_start().starts_with(COMMENT_START) {
         return None;
     }
@@ -712,7 +712,7 @@ fn read_key(line: &str) -> Option<&str> {
 }
 
 fn find_value<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
-    let line = lines.iter().rev().find(|line| read_key(line) == Some(key))?;
+    let line = lines.iter().rev().find(|line| parse_key(line) == Some(key))?;
     line.split_once(KEY_END).map(|(_, value)| value.trim())
 }
 

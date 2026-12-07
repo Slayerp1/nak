@@ -522,7 +522,7 @@ fn a_job_whose_writeback_passes_the_inline_threshold_runs_on_a_worker() {
             body_len_hint: body_len as u32,
             ..CallResult::default()
         };
-        assert!(shell.view_mut(0).finish_call(ticket, answer));
+        assert!(shell.view_mut(0).complete_call(ticket, answer));
         shell.view_mut(0).input.pending_click = Some(0);
         FrameBuffers::new().draw(&mut shell);
         assert!(!shell.view(0).has_unsent_completions());
@@ -611,7 +611,7 @@ fn the_frame_that_releases_a_hold_hands_the_guest_an_answer_past_a_mib() {
         body_len_hint: body_len as u32,
         ..CallResult::default()
     };
-    assert!(shell.view_mut(0).finish_call(ticket, answer));
+    assert!(shell.view_mut(0).complete_call(ticket, answer));
     shell.view_mut(0).hold_until_released();
     assert!(shell.release_view_hold(0));
     assert_eq!(shell.view(0).read_guest_frame_context().cqe_count, 1);
@@ -739,7 +739,7 @@ fn a_long_load_error_wraps_inside_its_pane_and_keeps_the_reload_button_inside() 
     let remote = RemoteAddress::parse("nak://127.0.0.1:1/hello").unwrap();
     let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
     let message = "word ".repeat(40);
-    view.finish_load(
+    view.complete_load(
         Err(LoadError::Connect(message.trim_end().to_owned())),
         &mut build_memory_pins(),
         false,
@@ -805,7 +805,7 @@ fn a_press_on_open_without_the_link_key_sends_one_load_that_reads_pinned() {
     assert_eq!(loads.try_iter().count(), 1);
     assert_eq!(shell.view(0).format_address(), PUBLIC_ADDRESS);
     let Shell { tabs, pins, .. } = &mut shell;
-    tabs[0].views[0].finish_load(Ok(build_fetched_app(publisher, "app")), pins, false);
+    tabs[0].views[0].complete_load(Ok(build_fetched_app(publisher, "app")), pins, false);
     assert!(shell.view(0).guest().is_some(), "the address loads");
     assert_eq!(shell.view(0).publisher_key().unwrap().status, KeyStatus::Pinned);
 }
@@ -834,7 +834,7 @@ fn trust_new_key_replaces_the_pin_of_the_host_and_keeps_the_floor_of_the_old_key
     shell.pins.wait_for_writes();
     let mut store = open_store(&dir);
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    let saved = store.check_load(&parse_public_remote()).unwrap().unwrap();
+    let saved = store.validate_load(&parse_public_remote()).unwrap().unwrap();
     assert_eq!(saved.host.unwrap().genesis, publisher);
     let page = LoadError::PinMismatch {
         saved: saved.host.unwrap(),
@@ -865,7 +865,7 @@ fn a_fork_offers_to_trust_its_signing_key_and_an_older_signing_key_does_not() {
         shell.pins.record_load(&remote, &saved_image).unwrap();
         let mut view = View::open_remote(remote.clone(), &shell.net, &mut shell.pins);
         loads.try_recv().expect("the load leaves");
-        view.finish_load(Ok(build_rotated_app(&shown)), &mut shell.pins, false);
+        view.complete_load(Ok(build_rotated_app(&shown)), &mut shell.pins, false);
         shell.tabs[0].views[0] = view;
         shell.render_opening_frame(1280, 800);
         let refused = LoadError::KeyPositionConflict {
@@ -888,10 +888,10 @@ fn a_fork_offers_to_trust_its_signing_key_and_an_older_signing_key_does_not() {
         assert_eq!(loads.try_iter().count(), 1, "{name}");
         shell.pins.wait_for_writes();
         let mut store = open_store(&dir);
-        let position = store.check_load(&remote).unwrap().and_then(|pin| pin.position);
+        let position = store.validate_load(&remote).unwrap().and_then(|pin| pin.position);
         assert_eq!(position, Some(shown.identity), "{name}");
         let mut reloaded = View::open_remote(remote, &shell.net, &mut store);
-        reloaded.finish_load(Ok(build_rotated_app(&shown)), &mut store, false);
+        reloaded.complete_load(Ok(build_rotated_app(&shown)), &mut store, false);
         assert!(reloaded.find_running_guest().is_some(), "{name}");
     }
 }
@@ -916,7 +916,7 @@ fn a_position_moved_after_a_load_reaches_the_next_call_of_its_open_guest() {
     let image = rotate_image(&build_requesting_frame_image(b"/q", query), &once);
     let mut view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
     let fetched = build_fetched_image(image, once.identity, "app");
-    view.finish_load(Ok(Fetched::App(fetched)), &mut shell.pins, false);
+    view.complete_load(Ok(Fetched::App(fetched)), &mut shell.pins, false);
     shell.tabs[0].views[0] = view;
     shell.render_opening_frame(1280, 800);
     let first = sent.collect();
@@ -928,7 +928,7 @@ fn a_position_moved_after_a_load_reaches_the_next_call_of_its_open_guest() {
     let moved = PublisherChain::from_chain(twice.identity.active, twice.key_chain());
     shell.pins.record_host(&other, &moved).unwrap();
     shell.apply_loads(1280, 800);
-    assert!(shell.view_mut(0).finish_call(first.calls[0].0, CallResult::default()));
+    assert!(shell.view_mut(0).complete_call(first.calls[0].0, CallResult::default()));
     let view_rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, view_rect, false, 0);
     let job = shell.dispatch_view_job(0, context, false).unwrap();
@@ -1034,7 +1034,7 @@ fn a_write_of_the_saved_keys_that_the_folder_refuses_reaches_the_banner_of_the_s
     shell.set_settings(read_temp_settings(&dir, Settings::default()));
     record(&mut shell.pins, &parse_public_remote(), KEY_A, 1);
     shell.pins.wait_for_writes();
-    assert!(shell.pins.check_load(&parse_public_remote()).unwrap().is_some());
+    assert!(shell.pins.validate_load(&parse_public_remote()).unwrap().is_some());
     let error = shell
         .pins
         .write_error()
@@ -1235,7 +1235,7 @@ fn a_press_on_a_loading_page_keeps_the_offsets_it_carries() {
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let app = RemoteAddress::parse("nak://example.org/app").unwrap();
     let mut view = View::open_remote(app.clone(), &net, &mut pins);
-    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
+    view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     view.scroll_page_frame_to(300);
     let other = RemoteAddress::parse("nak://example.org/other").unwrap();
@@ -1247,7 +1247,7 @@ fn a_press_on_a_loading_page_keeps_the_offsets_it_carries() {
     press_left(&mut shell);
     release_left(&mut shell);
     let view = shell.view_mut(0);
-    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
+    view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let target = view.scroll_target();
     let keeps_page = |saved: &SavedScroll| saved.offsets.iter().any(|pair| pair.offset == [0, 300]);
@@ -5684,7 +5684,7 @@ fn a_pane_whose_job_misses_the_deadline_draws_its_last_frame_at_the_new_scroll()
     let view = late.view_mut(0);
     view.replace_guest_instance(&counted_loop_image(1));
     view.input.pending_click = Some(0);
-    late.workers.expire_next_deadline();
+    late.workers.force_next_deadline();
     let frames = [(&mut late, &mut late_buffers), (&mut reference, &mut reference_buffers)].map(|(shell, buffers)| {
         shell.view_mut(0).scroll_root_by(-200);
         let frame = buffers.draw(shell);
@@ -8402,7 +8402,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     let open_loaded_remote = || {
         let remote = RemoteAddress::parse("nak://127.0.0.1:1/bar").unwrap();
         let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
-        view.finish_load(Ok(Fetched::App(fetch_body())), &mut build_memory_pins(), false);
+        view.complete_load(Ok(Fetched::App(fetch_body())), &mut build_memory_pins(), false);
         view
     };
     let wait_for_opening_frame = |shell: &mut Shell| {
@@ -8441,7 +8441,7 @@ fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_st
     shell.reload_view(0, 1280, 800);
     shell
         .view_mut(0)
-        .finish_load(Ok(Fetched::App(fetch_body())), &mut build_memory_pins(), false);
+        .complete_load(Ok(Fetched::App(fetch_body())), &mut build_memory_pins(), false);
     shell.advance_deadlines(t1);
     assert_eq!(shell.find_next_deadline(), None);
 }
@@ -10642,7 +10642,7 @@ fn a_catalog_of_0_apps_pins_its_host_on_a_first_visit_without_a_floor() {
     let remote = RemoteAddress::parse(CATALOG_ROOT).unwrap();
     shell.pins.wait_for_writes();
     let mut reread = open_store(&dir);
-    let pin = reread.check_load(&remote).unwrap();
+    let pin = reread.validate_load(&remote).unwrap();
     assert_eq!(pin.and_then(|pin| pin.host).map(|pin| pin.genesis), Some(key.genesis));
     assert_eq!(reread.find_same_key(&key.genesis, Some(&remote), None), None);
     assert_eq!(count_catalog_links(shell.view(0)), 0);
@@ -11007,7 +11007,7 @@ impl FrameBuffers {
     }
 
     fn draw_past_deadline(&mut self, shell: &mut Shell) -> ShellFrame {
-        shell.workers.expire_next_deadline();
+        shell.workers.force_next_deadline();
         self.draw(shell)
     }
 
@@ -11602,7 +11602,7 @@ fn open_remote_app(shell: &mut Shell, image: Vec<u8>, signing_key: &[u8; 32]) ->
         body: image,
         ..build_fetched_body(publisher, "app")
     };
-    view.finish_load(Ok(Fetched::App(fetched)), &mut shell.pins, false);
+    view.complete_load(Ok(Fetched::App(fetched)), &mut shell.pins, false);
     view
 }
 
@@ -11844,14 +11844,14 @@ fn a_due_picture_retry_leaves_no_past_deadline_and_stops_no_fetch() {
     let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
     let mut shell = Shell::new(view);
     let view = shell.view_mut(0);
-    assert!(view.finish_picture_prefix(tickets[1], PNG));
-    view.finish_call(tickets[1], CallResult::fail(TRANSPORT_ERR_BUSY));
+    assert!(view.complete_picture_prefix(tickets[1], PNG));
+    view.complete_call(tickets[1], CallResult::fail(TRANSPORT_ERR_BUSY));
     assert!(shell.advance_deadlines(Instant::now() + Duration::from_secs(2)));
     assert!(sent.collect().cancels.is_empty());
     assert_eq!(shell.view(0).find_picture_retry(), None);
     shell.set_window_hidden(true);
     let view = shell.view_mut(0);
-    view.finish_call(tickets[0], CallResult::fail(TRANSPORT_ERR_BUSY));
+    view.complete_call(tickets[0], CallResult::fail(TRANSPORT_ERR_BUSY));
     shell.advance_deadlines(Instant::now() + Duration::from_secs(2));
     assert_eq!(shell.view(0).find_picture_retry(), None);
 }
@@ -11875,7 +11875,9 @@ fn a_view_keeps_the_headers_past_the_bound_of_the_queue_and_hands_them_once_it_h
         shell.decoders.hand_header(serial, filler, Arc::default());
     }
     for &ticket in &tickets {
-        shell.view_mut(0).finish_call(ticket, build_picture_file(PNG.to_vec()));
+        shell
+            .view_mut(0)
+            .complete_call(ticket, build_picture_file(PNG.to_vec()));
     }
     shell.hand_path_headers();
     assert_eq!(shell.decoders.drop_closed_headers(|_| true), 0);
@@ -12061,7 +12063,7 @@ fn a_frame_that_scrolls_an_element_into_sight_reaches_the_screen_with_its_reques
     let mut shell = Shell::new(view);
     shell.render_opening_frame(1280, 800);
     let ticket = sent.collect().calls[0].0;
-    assert!(shell.view_mut(0).finish_call(ticket, CallResult::default()));
+    assert!(shell.view_mut(0).complete_call(ticket, CallResult::default()));
     shell.view_mut(0).replace_guest_instance(&held);
     shell.view_mut(0).input.scrolls.clear_target();
     let view_rect = shell.calculate_view_rects()[0];
@@ -12110,7 +12112,7 @@ fn only_a_frame_with_an_input_of_the_person_and_the_frame_after_it_start_a_hold(
             assert!(!render(&mut shell, &shown));
         }
         assert_eq!(render(&mut shell, &held), frames_after_key == 1);
-        shell.view_mut(0).expire_hold();
+        shell.view_mut(0).release_hold();
     }
 }
 
@@ -12127,7 +12129,7 @@ fn open_failed_load(shell: &mut Shell, loads: &Receiver<LoadResult>) {
     let mut view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
     loads.try_recv().expect("the load leaves");
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut shell.pins, false);
+    view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut shell.pins, false);
     shell.tabs[0].views[0] = view;
     shell.render_opening_frame(1280, 800);
 }

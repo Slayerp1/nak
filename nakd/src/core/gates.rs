@@ -14,10 +14,10 @@ use crate::limits::{
     AskId, BusyReason, GatePass, GrantKind, IpCounters, IpKey, LineTicket, PeerGuard, Refusal, SharedLimits,
     UPSTREAM_TIMEOUT,
 };
-use crate::router::{RouteBound, RouterStart};
+use crate::router::{ReadyRouterRequest, RouteBound};
 use crate::static_files::DiskRequest;
 
-use super::exchange::{BodyFlow, ExchangeMap, Start, UpstreamStart};
+use super::exchange::{BodyFlow, ExchangeMap, ReadyRequest, ReadyUpstreamRequest};
 use super::{CallOp, ExchangeTarget, GATE_COUNT, Job, JobQueues, RequestHead};
 
 /// The address key of a gateway socket between two requests, which every request replaces with its client before its
@@ -158,20 +158,22 @@ impl PeerGates {
         guard: &PeerGuard,
         target: ExchangeTarget,
         stream_id: S,
-        start: Option<Start>,
+        start: Option<ReadyRequest>,
         jobs: &mut JobQueues,
         now: Instant,
     ) -> bool {
         match start {
-            Some(Start::Static(head)) => {
+            Some(ReadyRequest::Static(head)) => {
                 self.start_open(exchanges, guard, target, stream_id, head, jobs, now);
                 false
             }
-            Some(Start::Router(start)) => {
+            Some(ReadyRequest::Router(start)) => {
                 self.start_job(exchanges, guard, target, stream_id, start, jobs, now);
                 false
             }
-            Some(Start::Upstream(start)) => self.start_upstream(exchanges, guard, target, stream_id, start, jobs, now),
+            Some(ReadyRequest::Upstream(start)) => {
+                self.start_upstream(exchanges, guard, target, stream_id, start, jobs, now)
+            }
             None => true,
         }
     }
@@ -214,7 +216,7 @@ impl PeerGates {
         guard: &PeerGuard,
         target: ExchangeTarget,
         stream_id: S,
-        start: Box<RouterStart>,
+        start: Box<ReadyRouterRequest>,
         jobs: &mut JobQueues,
         now: Instant,
     ) {
@@ -268,7 +270,7 @@ impl PeerGates {
         guard: &PeerGuard,
         target: ExchangeTarget,
         stream_id: S,
-        start: Box<UpstreamStart>,
+        start: Box<ReadyUpstreamRequest>,
         jobs: &mut JobQueues,
         now: Instant,
     ) -> bool {

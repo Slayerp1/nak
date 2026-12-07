@@ -16,7 +16,7 @@ use crate::limits::{MemoryGuard, PeerGuard, RejectionReason, SharedLimits};
 
 use super::exchange::{
     BodyFlow, Exchange, ExchangeMap, Origin, PaceJudge, Violation, answer_gate_timeouts, calculate_counted_bytes,
-    can_park_body, find_body_deadline, find_header_deadline, find_next_deadline, forget_if_done,
+    can_park_body, find_body_deadline, find_header_deadline, find_next_deadline, remove_if_done,
 };
 use super::gates::{PeerGates, UNBOUND_CLIENT};
 use super::{
@@ -73,9 +73,9 @@ impl GatewayPeer {
         }
     }
 
-    /// Takes the bytes of a read, the rest of a body that an early answer stopped first. A byte while a request waits
+    /// Feeds the bytes of a read, the rest of a body that an early answer stopped first. A byte while a request waits
     /// for its response or past the end of a request is a `Violation`, which closes the socket.
-    pub(super) fn take(
+    pub(super) fn feed_bytes(
         &mut self,
         id: LinkId,
         mut bytes: &[u8],
@@ -105,7 +105,7 @@ impl GatewayPeer {
         let target = ExchangeTarget::Link { id, stream_id: key };
         let can_park = can_park_body(&self.exchanges, &key);
         let exchange = self.exchanges.get_mut(&key).ok_or(Violation)?;
-        let taken = exchange.take(
+        let taken = exchange.feed_bytes(
             bytes,
             Origin::Gateway,
             can_park,
@@ -131,7 +131,7 @@ impl GatewayPeer {
         exchange.arm_header_deadline(now);
         self.gates
             .dispatch_start(&mut self.exchanges, &self.guard, target, key, start, jobs, now);
-        self.forget_request(key);
+        self.remove_request(key);
         Ok(())
     }
 
@@ -146,17 +146,17 @@ impl GatewayPeer {
         let target = ExchangeTarget::Link { id, stream_id: key };
         self.gates
             .dispatch_start(&mut self.exchanges, &self.guard, target, key, start, jobs, now);
-        self.forget_request(key);
+        self.remove_request(key);
         self.needs_read = true;
         self.sync_memory();
     }
 
     /// Returns whether the socket closes, at a reply that the exchange cannot take. A socket of the gateway carries one
     /// request, so the close is the reset of that request.
-    pub(super) fn finish_body(&mut self, key: u32, outcome: BodyOutcome) -> bool {
+    pub(super) fn apply_body_outcome(&mut self, key: u32, outcome: BodyOutcome) -> bool {
         self.exchanges
             .get_mut(&key)
-            .is_some_and(|exchange| exchange.finish_body(outcome).is_err())
+            .is_some_and(|exchange| exchange.apply_body_outcome(outcome).is_err())
     }
 
     /// Answers the gate timeouts and closes the socket at a deadline of the head or of the body. A gate timeout that
@@ -328,13 +328,13 @@ impl GatewayPeer {
         if exchange.is_fin_queued && self.output.is_empty() {
             exchange.end_send();
         }
-        self.forget_request(key);
+        self.remove_request(key);
     }
 
     /// Forgets a request whose two halves ended. A socket without a request gives back the counters of its client
     /// address before the next head binds its own, and reads that head unless its stream ends on a close.
-    fn forget_request(&mut self, key: u32) {
-        forget_if_done(&mut self.exchanges, key);
+    fn remove_request(&mut self, key: u32) {
+        remove_if_done(&mut self.exchanges, key);
         if self.exchanges.is_empty() {
             self.sync_memory();
             self.gates.release_client(&mut self.guard);

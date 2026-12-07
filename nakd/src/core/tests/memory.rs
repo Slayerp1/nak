@@ -385,16 +385,16 @@ fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_besi
     let mut chunks = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     chunks.sync_memory(2 * STATIC_CHUNK_SIZE, 0);
     let need = 24 + MAX_SQE_SEND_BYTES_PER_FRAME as usize;
-    assert_eq!(peer.try_reserve_body(need).err(), Some(Refusal::Address));
+    assert_eq!(peer.try_acquire_body(need).err(), Some(Refusal::Address));
     shared.arm_address_wait(peer.ip_counters().unwrap(), 0);
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     drop(chunks);
     assert_eq!(read_wakes(&mut polls), [true, false]);
-    let upload = peer.try_reserve_body(need);
+    let upload = peer.try_acquire_body(need);
     assert!(upload.is_ok());
     let room = ip_cap - peer.ip_counters().unwrap().memory();
-    assert!(peer.try_reserve_body(room + 1).is_err());
-    let second = peer.try_reserve_body(room);
+    assert!(peer.try_acquire_body(room + 1).is_err());
+    let second = peer.try_acquire_body(room);
     assert!(second.is_ok());
     assert_eq!(peer.ip_counters().unwrap().memory(), ip_cap);
 
@@ -414,9 +414,9 @@ fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_besi
 
     let small = build_shared(1 << 20);
     let peer = small.admit_tcp(IpKey::V4(4), now).unwrap();
-    let exact = peer.try_reserve_body(1 << 20);
+    let exact = peer.try_acquire_body(1 << 20);
     assert!(exact.is_ok());
-    assert!(peer.try_reserve_body(1).is_err());
+    assert!(peer.try_acquire_body(1).is_err());
     assert_eq!(small.memory_used(), 1 << 20);
     drop(exact);
     assert_eq!(small.memory_used(), 0);
@@ -426,10 +426,10 @@ fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_besi
 fn a_16_mib_body_with_its_head_fits_an_idle_server_of_17_mib_and_a_body_past_the_bound_of_waiting_bytes_does_not() {
     let shared = build_shared(17 << 20);
     let peer = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
-    let honest = peer.try_reserve_body(MAX_REQUEST_HEADERS_BYTES as usize + MAX_SQE_SEND_BYTES_PER_FRAME as usize);
+    let honest = peer.try_acquire_body(MAX_REQUEST_HEADERS_BYTES as usize + MAX_SQE_SEND_BYTES_PER_FRAME as usize);
     assert!(honest.is_ok());
     let other = shared.admit_tcp(IpKey::V4(2), Instant::now()).unwrap();
-    assert!(other.try_reserve_body(24 + STATIC_CHUNK_SIZE).is_err());
+    assert!(other.try_acquire_body(24 + STATIC_CHUNK_SIZE).is_err());
     assert_eq!(shared.waiting_request_bytes(), shared.memory_used());
     drop(honest);
     assert_eq!(shared.waiting_request_bytes(), 0);
@@ -462,12 +462,12 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
     }
 
     let before = shared.collect_counters();
-    assert!(full.try_reserve_body(24 + STATIC_CHUNK_SIZE).is_err());
+    assert!(full.try_acquire_body(24 + STATIC_CHUNK_SIZE).is_err());
     assert_eq!(shared.collect_counters(), before, "the share of the IP refuses");
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
 
     let before = shared.collect_counters();
-    assert!(second.try_reserve_body(24 + body_len).is_err());
+    assert!(second.try_acquire_body(24 + body_len).is_err());
     assert_eq!(shared.collect_counters(), before, "the cap refuses");
     assert!(polls.iter_mut().all(|poll| !has_woken(poll)));
     drop(head);

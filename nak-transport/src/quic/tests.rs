@@ -19,7 +19,7 @@ use super::*;
 use crate::test_support::{
     NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, TICKET_CAPACITY, TOKEN_USES, TestClock, build_leaf,
 };
-use crate::{PeerDelegationError, read_peer_delegation, wrap_ed25519_pkcs8};
+use crate::{PeerDelegationError, parse_peer_delegation, wrap_ed25519_pkcs8};
 
 const SERVER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
 const CLIENT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 50_000);
@@ -122,9 +122,9 @@ fn a_second_connect_on_the_same_config_resumes_with_early_data_and_a_validated_a
     assert!(pair.client_connection(second).accepted_0rtt());
     assert_eq!(pair.server.validated, [false, true]);
     let certs = read_peer_certs(pair.client_connection(second));
-    let delegation = read_peer_delegation(&certs, NOW).unwrap();
+    let delegation = parse_peer_delegation(&certs, NOW).unwrap();
     assert_eq!(
-        read_peer_delegation(&certs, NOT_AFTER).err(),
+        parse_peer_delegation(&certs, NOT_AFTER).err(),
         Some(PeerDelegationError::NotValidAt(NOT_AFTER))
     );
     assert_eq!(delegation.publisher_pubkey, derive_pubkey(&PUBLISHER_KEY));

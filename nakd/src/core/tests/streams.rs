@@ -419,7 +419,7 @@ fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
             }
             received.extend(take_tcp_stream(&mut harness, &mut tcp, stream));
         }
-        tcp.link.mux_mut().on_bytes_consumed(
+        tcp.link.mux_mut().handle_bytes_consumed(
             stream,
             received.len() as u32,
             MUX_FILE_INITIAL_CREDIT,
@@ -445,7 +445,7 @@ pub(super) fn read_tcp_stream(harness: &mut Harness, client: &mut TcpClient, str
         match event {
             MuxEvent::Headers { stream_id, payload } if stream_id == stream => bytes.extend(payload),
             MuxEvent::Data { stream_id, payload } if stream_id == stream => {
-                client.link.mux_mut().on_bytes_consumed(
+                client.link.mux_mut().handle_bytes_consumed(
                     stream,
                     payload.len() as u32,
                     MUX_FILE_INITIAL_CREDIT,

@@ -296,7 +296,7 @@ impl GuestWorld {
                     if let Some(at) = query.filter(|_| result.outcome != CQE_OUTCOME_TRANSPORT_ERROR) {
                         self.landed[at] = true;
                     }
-                    self.guest.finish_call(ticket, result);
+                    self.guest.complete_call(ticket, result);
                 }
                 Served::Stream(stream) => {
                     if let Some(stream) = self.serve_stream(ticket, stream) {
@@ -334,7 +334,7 @@ impl GuestWorld {
     fn serve_stream(&mut self, ticket: u64, mut stream: ServedStream) -> Option<ServedStream> {
         if !stream.is_open {
             stream.is_open = true;
-            self.guest.finish_call(
+            self.guest.complete_call(
                 ticket,
                 CallResult {
                     content_type: CONTENT_UTF8,
@@ -359,7 +359,7 @@ impl GuestWorld {
                 } else {
                     CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED)
                 };
-                self.guest.finish_call(ticket, end);
+                self.guest.complete_call(ticket, end);
                 return None;
             }
             return Some(stream);
@@ -368,7 +368,7 @@ impl GuestWorld {
         let len = 1 + self.rng.pick(most);
         let chunk: Vec<u8> = stream.bytes.drain(..len).collect();
         stream.demand = 0;
-        self.guest.finish_call(ticket, stream_chunk(&chunk, true));
+        self.guest.complete_call(ticket, stream_chunk(&chunk, true));
         Some(stream)
     }
 }

@@ -126,7 +126,7 @@ impl Soak {
             4 | 5 => self.send(WIRE_OP_ACTION, "/a"),
             6 => self.send(WIRE_OP_STREAM, "/s"),
             7 => self.cancel_one(),
-            8 => self.drop_instance(),
+            8 => self.cancel_instance(),
             _ => self.net.close_connections(),
         }
     }
@@ -174,8 +174,8 @@ impl Soak {
         self.tickets.get_mut(&ticket).expect("listed above").is_stopped = true;
     }
 
-    fn drop_instance(&mut self) {
-        self.net.drop_instance(self.instance);
+    fn cancel_instance(&mut self) {
+        self.net.cancel_instance(self.instance);
         for kept in self.tickets.values_mut() {
             kept.is_stopped |= kept.instance == self.instance;
         }
@@ -287,7 +287,7 @@ fn stop_with_orphans(net: NetClient, remote: &RemoteAddress, tickets: Range<u64>
         assert!(Instant::now() < ends_at, "the orphan actions did not reach the server");
         thread::yield_now();
     }
-    net.drop_instance(ORPHAN_INSTANCE);
+    net.cancel_instance(ORPHAN_INSTANCE);
     let (stopped, has_stopped) = mpsc::channel();
     thread::spawn(move || {
         drop(net);

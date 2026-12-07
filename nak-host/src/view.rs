@@ -29,7 +29,7 @@ use crate::net::{
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{CatalogPage, HostPage, build_pin_failure_page, build_status_page};
-use crate::pins::{HostPin, KeyStatus, PinExpectation, PinStore, PublisherKey, read_app_identity};
+use crate::pins::{HostPin, KeyStatus, PinExpectation, PinStore, PublisherKey, parse_app_identity};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
@@ -290,7 +290,7 @@ impl View {
         remote_load: Option<RemoteLoad>,
         key_status: KeyStatus,
     ) -> Self {
-        let identity = read_app_identity(&image).map_or_else(
+        let identity = parse_app_identity(&image).map_or_else(
             || PublisherIdentity::unrotated(read_header(&image).pubkey),
             |chain| chain.id,
         );
@@ -493,7 +493,7 @@ impl View {
         }
     }
 
-    pub fn expire_hold(&mut self) -> bool {
+    pub fn release_hold(&mut self) -> bool {
         let is_running = self.is_running();
         let ViewSource::Guest(guest) = &mut self.source else {
             return false;
@@ -550,7 +550,7 @@ impl View {
     }
 
     /// Makes a timer of the guest due now, after the clock of the computer was set or the computer woke from sleep.
-    pub fn expire_wake(&mut self) {
+    pub fn force_wake(&mut self) {
         if self.wake_at_us != 0 {
             self.wake_at_us = 1;
         }
@@ -749,7 +749,7 @@ impl View {
     }
 
     /// Drops the mark of an input that no job took, so a later job of an animation never draws past the vertical blank.
-    pub fn expire_immediate_input(&mut self) {
+    pub fn clear_immediate_input(&mut self) {
         self.has_immediate_input &= self.is_in_flight();
     }
 
@@ -1457,7 +1457,7 @@ impl View {
             return;
         };
         catalog.write_filter(text);
-        self.input.scrolls.forget_offsets();
+        self.input.scrolls.clear_offsets();
         self.write_catalog_frame();
     }
 
@@ -1523,7 +1523,7 @@ impl View {
         timings.guest_us = job.guest_us;
         timings.pass0_us = job.pass0_us;
         timings.guest_fuel = job.calculate_fuel();
-        let is_route_stale = self.begin_adopted_job(&mut job);
+        let is_route_stale = self.start_adopted_job(&mut job);
         // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame,
         // the same on the main thread and on a worker
         if is_held {
@@ -1655,7 +1655,7 @@ impl View {
     /// title and the timer of the guest, and the pane keeps the frame it last solved and the cost of its frames on screen.
     pub fn adopt_hidden_render(&mut self, mut job: RenderJob, now_us: u64) -> bool {
         let applies_sqes = job.result.is_ok() && job.pass0.is_ok() && !job.sqes.is_empty();
-        let is_route_stale = self.begin_adopted_job(&mut job);
+        let is_route_stale = self.start_adopted_job(&mut job);
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
@@ -1818,7 +1818,7 @@ impl View {
             out_primitives,
         );
         if solved.target.is_some() {
-            self.solver.forget_solve();
+            self.solver.clear_solve();
         }
     }
 
@@ -2142,7 +2142,7 @@ impl View {
     /// a guest or a page, a plain failure keeps the View with a banner, an answer with the app and the image on screen
     /// changes the route of its instance, and a success or a failure of a pin, a rollback or the store replaces it. A
     /// catalog is a success.
-    pub fn finish_load(&mut self, outcome: Result<Fetched, LoadError>, pins: &mut PinStore, stages: bool) -> bool {
+    pub fn complete_load(&mut self, outcome: Result<Fetched, LoadError>, pins: &mut PinStore, stages: bool) -> bool {
         if let Some(pending) = self.pending_load.take() {
             return self.finish_pending_load(pending, outcome, pins, stages);
         }
@@ -2383,11 +2383,11 @@ impl View {
 
     /// Queues the completed call for `ticket` on this View's guest and returns `true` if the ticket belonged to it. The
     /// fetch of a picture by path binds the frame of the solver again, so the next frame solves without a render.
-    pub fn finish_call(&mut self, ticket: u64, result: CallResult) -> bool {
+    pub fn complete_call(&mut self, ticket: u64, result: CallResult) -> bool {
         if let Some(staged) = self.staged_mut()
             && staged.holds_load_ticket(ticket)
         {
-            return staged.finish_call(ticket, result);
+            return staged.complete_call(ticket, result);
         }
         let ViewSource::Guest(guest) = &mut self.source else {
             return false;
@@ -2411,7 +2411,7 @@ impl View {
 
     /// Applies an early prefix for a path picture and rebinds the solver if its size changed, returning whether the
     /// frame changed.
-    pub fn finish_picture_prefix(&mut self, ticket: u64, prefix: &[u8]) -> bool {
+    pub fn complete_picture_prefix(&mut self, ticket: u64, prefix: &[u8]) -> bool {
         let ViewSource::Guest(Guest {
             net: Some(net),
             paths,
@@ -2822,7 +2822,7 @@ impl View {
             if is_same_app && let Some(route) = remote.format_guest_route(&body.load.slug) {
                 // @SECURITY The answer that keeps the instance passes the check of its publisher and of the pins that a new
                 // instance passes, so a pin changed by another window or a raised floor refuses it the same way
-                let checked = if read_app_identity(&body.body).map(|chain| chain.id) == Some(body.publisher) {
+                let checked = if parse_app_identity(&body.body).map(|chain| chain.id) == Some(body.publisher) {
                     pins.record_load(remote, &body.body)
                 } else {
                     Err(LoadError::PublisherMismatch)
@@ -2961,7 +2961,7 @@ impl View {
 
     fn apply_navigation_scroll(&mut self, pending: PendingScroll) {
         if pending.resets {
-            self.input.scrolls.forget_offsets();
+            self.input.scrolls.clear_offsets();
         }
         if let Some(target) = pending.target {
             self.input.scrolls.arm_target(target, pending.allows_glide);
@@ -2994,7 +2994,7 @@ impl View {
 
     // Returns whether the Host changed the route again while the job was out
     // A frame that panicked holds only the log lines `capture_panic_lines` kept, which reach the Console before its banner
-    fn begin_adopted_job(&mut self, job: &mut RenderJob) -> bool {
+    fn start_adopted_job(&mut self, job: &mut RenderJob) -> bool {
         self.mark_route_change_told(job.route_count);
         let is_route_stale = self.find_untold_route_change().is_some();
         self.state = update_after_render(&self.state, job.result);
@@ -4139,7 +4139,7 @@ fn read_header(image: &[u8]) -> NakHeader {
 }
 
 fn send_load(remote: &RemoteAddress, net: &NetClient, pins: &mut PinStore) -> Result<LoadLink, LoadError> {
-    let pin = pins.check_load(remote)?;
+    let pin = pins.validate_load(remote)?;
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
     net.load(remote, pin, ticket);
     Ok(LoadLink {
@@ -4149,7 +4149,7 @@ fn send_load(remote: &RemoteAddress, net: &NetClient, pins: &mut PinStore) -> Re
 }
 
 fn start_symbol_fetch(remote: &RemoteAddress, slug: &str, net: &NetClient, pins: &mut PinStore) -> FaultSymbol {
-    let Ok(pin) = pins.check_load(remote) else {
+    let Ok(pin) = pins.validate_load(remote) else {
         return FaultSymbol::Missing;
     };
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);

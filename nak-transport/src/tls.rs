@@ -160,7 +160,7 @@ pub fn build_client_tls_config(
 }
 
 // @SECURITY Resumed sessions reuse the certificate from their ticket, so re-checking bounds resumptions by `not_after`
-pub fn read_peer_delegation<'a>(
+pub fn parse_peer_delegation<'a>(
     certs: &'a [CertificateDer<'_>],
     now_secs: u64,
 ) -> Result<ParsedDelegation<'a>, PeerDelegationError> {

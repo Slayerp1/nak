@@ -23,13 +23,13 @@ fn only_an_image_that_passes_its_pin_enters_the_cache() {
     );
     let mut refused = View::open_remote(parse_public_remote(), &net, &mut pinned);
     assert_eq!(sent.take_cached_sha256(), None);
-    refused.finish_load(Ok(Fetched::App(fetched)), &mut pinned, false);
+    refused.complete_load(Ok(Fetched::App(fetched)), &mut pinned, false);
     assert!(refused.find_running_guest().is_none());
 
     let mut pins = build_memory_pins();
     let mut passed = View::open_remote(parse_public_remote(), &net, &mut pins);
     assert_eq!(sent.take_cached_sha256(), None, "the refused image stays out");
-    passed.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
+    passed.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     assert!(passed.find_running_guest().is_some());
     let _next = View::open_remote(parse_public_remote(), &net, &mut pins);
     assert_eq!(sent.take_cached_sha256(), Some(sha256));
@@ -45,7 +45,7 @@ fn an_answer_that_keeps_the_instance_puts_its_image_back_into_the_cache_and_a_ca
     let mut pins = build_memory_pins();
     let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
     sent.take_cached_sha256();
-    view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
+    view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
     let serial = view.serial();
     let other = RemoteAddress::parse(OTHER_ADDRESS).unwrap();
     for at in 0..MAX_IMAGES {
@@ -53,7 +53,7 @@ fn an_answer_that_keeps_the_instance_puts_its_image_back_into_the_cache_and_a_ca
     }
     assert!(!view.start_load(build_kept_request(), &net, &mut pins));
     assert_eq!(sent.take_cached_sha256(), None, "the image is evicted");
-    assert!(!view.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false));
+    assert!(!view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false));
     assert_eq!(view.serial(), serial);
 
     assert!(!view.start_load(build_kept_request(), &net, &mut pins));
@@ -64,7 +64,7 @@ fn an_answer_that_keeps_the_instance_puts_its_image_back_into_the_cache_and_a_ca
     );
     let mut cached = build_fetched_body(publisher, "app");
     cached.load.is_cached = true;
-    assert!(!view.finish_load(Ok(Fetched::App(cached)), &mut pins, false));
+    assert!(!view.complete_load(Ok(Fetched::App(cached)), &mut pins, false));
     assert_eq!(view.serial(), serial);
 }
 
@@ -84,7 +84,7 @@ fn a_cached_answer_whose_signing_key_is_below_the_floor_fails_as_a_full_answer_d
             unreachable!("an app answer");
         };
         fetched.load.is_cached = is_cached;
-        view.finish_load(Ok(Fetched::App(fetched)), &mut pins, false);
+        view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false);
         view.find_pin_failure().map(|(_, error)| error.clone())
     });
     assert!(matches!(refusals[0], Some(LoadError::KeyPositionConflict { .. })));

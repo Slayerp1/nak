@@ -1302,7 +1302,7 @@ impl Harness {
                         reply.extend_from_slice(&payload)
                     }
                     MuxEvent::Data { stream_id, payload } if stream_id == stream => {
-                        client.link.mux_mut().on_bytes_consumed(
+                        client.link.mux_mut().handle_bytes_consumed(
                             stream,
                             payload.len() as u32,
                             MUX_FILE_INITIAL_CREDIT,
@@ -1369,7 +1369,7 @@ impl Harness {
                         replies.entry(stream_id).or_default().extend(payload);
                     }
                     MuxEvent::Data { stream_id, payload } => {
-                        client.link.mux_mut().on_bytes_consumed(
+                        client.link.mux_mut().handle_bytes_consumed(
                             stream_id,
                             payload.len() as u32,
                             MUX_FILE_INITIAL_CREDIT,

@@ -46,7 +46,7 @@ pub struct CallOrigin {
 }
 
 /// Main-thread request table, open streams, byte-budget FIFO, and unread `Cqe` queue for one `Guest` instance. Created
-/// alongside its `Guest`, it cancels any dispatched requests via `DropInstance` when dropped.
+/// alongside its `Guest`, it cancels any dispatched requests via `CancelInstance` when dropped.
 // @INVARIANT `calculate_held_send` sums `path + meta + body` over open calls and open streams, and `calculate_held_recv`
 // sums the `recv_len` of started unary calls, the bodies of unary completions and `in_flight_writeback`. The bytes of a
 // stream stay out of `held_recv`, so `held_send + held_recv` bounds the unary Host memory of this instance
@@ -793,7 +793,7 @@ impl GuestNet {
 /// Whether `path` is the path of a request, which starts with `/` and passes the checks of a route with its `#fragment`.
 /// A scheme, `//host` and the segments `.`, `..` and `%2e` fail.
 pub(crate) fn is_valid_request_path(path: &str) -> bool {
-    path.starts_with('/') && split_route(path).check().is_ok()
+    path.starts_with('/') && split_route(path).validate().is_ok()
 }
 
 pub(crate) fn cut_fragment(path: &str) -> &str {
@@ -805,7 +805,7 @@ impl Drop for GuestNet {
         if self.has_sent_request
             && let Some(origin) = &self.origin
         {
-            origin.net.drop_instance(self.instance);
+            origin.net.cancel_instance(self.instance);
         }
     }
 }

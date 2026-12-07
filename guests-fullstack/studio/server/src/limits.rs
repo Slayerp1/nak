@@ -37,7 +37,7 @@ impl WriteBuckets {
         true
     }
 
-    pub(crate) fn forget_idle(&mut self, now: Instant) {
+    pub(crate) fn remove_idle(&mut self, now: Instant) {
         self.buckets
             .retain(|_, bucket| now.saturating_duration_since(bucket.last) < BUCKET_IDLE);
     }
@@ -78,7 +78,7 @@ mod tests {
         let mut buckets = WriteBuckets::new(40);
         let start = Instant::now();
         buckets.take(FIRST, start);
-        buckets.forget_idle(start + BUCKET_IDLE);
+        buckets.remove_idle(start + BUCKET_IDLE);
         assert!(buckets.buckets.is_empty());
     }
 }

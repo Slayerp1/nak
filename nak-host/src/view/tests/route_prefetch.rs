@@ -38,7 +38,7 @@ fn a_navigation_with_a_route_reply_keeps_app1_until_app2_commits_with_its_latest
         body: b"page".to_vec(),
         ..CallResult::default()
     };
-    assert!(view.finish_call(ticket, page));
+    assert!(view.complete_call(ticket, page));
     assert!(view.needs_staged_frame());
     assert!(!run_staged_frame(&mut view, FRAME_AT_US + 1000));
     assert!(view.to_entry() == app1);
@@ -82,14 +82,14 @@ fn a_hidden_view_and_a_screenshot_replace_at_once_and_a_new_tab_keeps_its_loadin
         let mut pins = build_memory_pins();
         assert!(!view.start_load(build_next_request(), &net, &mut pins));
         let body = build_app_body(build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD), true);
-        assert!(view.finish_load(Ok(Fetched::App(body)), &mut pins, stages));
+        assert!(view.complete_load(Ok(Fetched::App(body)), &mut pins, stages));
         assert!(view.find_commit_at_us().is_none() && !view.needs_staged_frame());
     }
     let mut pins = build_memory_pins();
     let (net, _) = build_recording_client();
     let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
     let body = build_app_body(build_route_image(ROUTE, FRAME_OUTPUT_HOLD), true);
-    assert!(!view.finish_load(Ok(Fetched::App(body)), &mut pins, true));
+    assert!(!view.complete_load(Ok(Fetched::App(body)), &mut pins, true));
     assert!(view.is_loading() && view.guest().is_none());
     assert!(!run_staged_frame(&mut view, FRAME_AT_US));
     assert_eq!(view.commit_staged(), Some(0));
@@ -139,12 +139,12 @@ fn a_load_that_keeps_the_instance_claims_in_its_first_frame_told_of_the_route() 
     let mut pins = build_memory_pins();
     let (net, sent) = build_recording_client();
     let mut view = View::open_remote(start, &net, &mut pins);
-    assert!(view.finish_load(Ok(Fetched::App(build_app_body(image.clone(), false))), &mut pins, false));
+    assert!(view.complete_load(Ok(Fetched::App(build_app_body(image.clone(), false))), &mut pins, false));
     for _ in 0..2 {
         view.render(FrameContext::default(), &mut FrameTimings::default());
         let calls = sent.collect().calls;
         let (ticket, _) = calls.last().expect("each frame sends its query");
-        assert!(view.finish_call(*ticket, CallResult::default()));
+        assert!(view.complete_call(*ticket, CallResult::default()));
     }
     let request = LoadRequest {
         remote: parse_public_remote(),
@@ -157,7 +157,7 @@ fn a_load_that_keeps_the_instance_claims_in_its_first_frame_told_of_the_route() 
         panic!("the guest runs while its load is out");
     };
     let ticket = view.pending_load.as_ref().unwrap().link.ticket;
-    let kept = view.finish_load(Ok(Fetched::App(build_app_body(image, true))), &mut pins, false);
+    let kept = view.complete_load(Ok(Fetched::App(build_app_body(image, true))), &mut pins, false);
     assert!(!kept, "the answer keeps the instance");
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let requests = sent.collect();
@@ -211,7 +211,7 @@ fn a_back_to_a_staged_app_arms_the_offsets_of_its_entry_at_the_commit() {
     };
     assert!(!view.start_load(back, &net, &mut pins));
     let fetched = build_app_body(build_route_image(ROUTE, FRAME_OUTPUT_HOLD), true);
-    assert!(!view.finish_load(Ok(Fetched::App(fetched)), &mut pins, true));
+    assert!(!view.complete_load(Ok(Fetched::App(fetched)), &mut pins, true));
     run_staged_frame(&mut view, FRAME_AT_US);
     assert!(view.commit_staged().is_some());
     assert!(matches!(view.input.scrolls.target(), Some(ScrollTarget::Offsets(_))));
@@ -229,7 +229,7 @@ fn a_new_tab_behind_app2_leaves_its_load_ticket_to_app2_when_it_closes() {
             panic!("the View loads");
         };
         let body = build_app_body(build_route_image(ROUTE, FRAME_OUTPUT_HOLD), true);
-        assert!(!view.finish_load(Ok(Fetched::App(body)), &mut pins, true));
+        assert!(!view.complete_load(Ok(Fetched::App(body)), &mut pins, true));
         if has_claimed {
             run_staged_frame(&mut view, FRAME_AT_US);
         }
@@ -249,7 +249,7 @@ fn every_staged_frame_takes_the_scale_of_the_pane() {
     let (mut view, net, _) = load_app1();
     let ticket = stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
     run_staged_frame(&mut view, FRAME_AT_US);
-    assert!(view.finish_call(ticket, CallResult::default()));
+    assert!(view.complete_call(ticket, CallResult::default()));
     let context = FrameContext {
         timestamp_us: FRAME_AT_US + 1000,
         scale_permille: 1500,
@@ -321,7 +321,7 @@ fn load_with_reply(image: Vec<u8>, has_route_payload: bool) -> (View, SentComman
         panic!("the View loads");
     };
     let fetched = build_app_body(image, has_route_payload);
-    assert!(view.finish_load(Ok(Fetched::App(fetched)), &mut pins, false));
+    assert!(view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false));
     (view, sent, ticket)
 }
 
@@ -353,7 +353,7 @@ fn load_app1() -> (View, NetClient, SentCommands) {
     let (net, sent) = build_recording_client();
     let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
     let fetched = build_app_body(build_route_image(ROUTE, 0), false);
-    assert!(view.finish_load(Ok(Fetched::App(fetched)), &mut pins, false));
+    assert!(view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false));
     (view, net, sent)
 }
 
@@ -363,7 +363,7 @@ fn stage_next(view: &mut View, net: &NetClient, image: Vec<u8>) -> u64 {
     assert!(!view.start_load(build_next_request(), net, &mut pins));
     let ticket = view.pending_load.as_ref().unwrap().link.ticket;
     let fetched = build_app_body(image, true);
-    assert!(!view.finish_load(Ok(Fetched::App(fetched)), &mut pins, true));
+    assert!(!view.complete_load(Ok(Fetched::App(fetched)), &mut pins, true));
     ticket
 }
 

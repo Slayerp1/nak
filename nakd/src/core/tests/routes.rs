@@ -474,11 +474,11 @@ fn the_startup_refuses_a_router_that_the_folder_or_its_shape_cannot_serve() {
         (&full, route(Router::new()).router_workers(0), "at least 1"),
     ];
     for (site, router, fragment) in rows {
-        let error = router.check(&site.catalog, site.single_file.as_deref()).unwrap_err();
+        let error = router.validate(&site.catalog, site.single_file.as_deref()).unwrap_err();
         assert!(error.contains(fragment), "{error}");
     }
     let served = route(Router::new()).app("hello", route(Router::new()));
-    assert_eq!(served.check(&full.catalog, None), Ok(()));
+    assert_eq!(served.validate(&full.catalog, None), Ok(()));
     let refused = crate::io_loop::Server::start(&bare, route(Router::new()));
     assert!(refused.err().is_some_and(|error| error.contains("index.nak")));
 }
@@ -751,7 +751,7 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
     let uploader = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     let querier = shared.admit_tcp(IpKey::V4(2), now).unwrap();
-    let upload = uploader.try_reserve_body(24 + (15 << 20));
+    let upload = uploader.try_acquire_body(24 + (15 << 20));
     assert!(upload.is_ok());
     let query = shared.try_acquire_router_job(querier.ip_counters(), bound);
     assert!(query.is_ok(), "a query of 0 B beside 15 MiB in transit");
@@ -774,7 +774,7 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
         };
         let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
         let peer = shared.admit_tcp(IpKey::V4(3), now).unwrap();
-        let upload = peer.try_reserve_body(24 + bound);
+        let upload = peer.try_acquire_body(24 + bound);
         assert!(upload.is_ok());
         assert!(
             shared.try_acquire_router_job(peer.ip_counters(), bound).is_ok(),
@@ -959,7 +959,7 @@ fn large_routes_reserve_half_of_the_cap_at_most_and_leave_the_other_half_to_tran
 
     let reader = shared.admit_tcp(IpKey::V4(99), now).unwrap();
     assert!(shared.try_acquire_file(reader.ip_counters()).is_ok());
-    let upload = shared.try_reserve_body(reader.ip_counters(), 64 + bound);
+    let upload = shared.try_acquire_body(reader.ip_counters(), 64 + bound);
     assert!(upload.is_ok());
     assert!(shared.passes_memory_gates(reader.ip_counters()).is_ok());
 }
@@ -1090,7 +1090,7 @@ fn small_handlers_run_on_every_router_thread_at_once_beside_a_file_and_an_upload
 
         let reader = shared.admit_tcp(IpKey::V4(99), now).unwrap();
         assert!(shared.try_acquire_file(reader.ip_counters()).is_ok());
-        let upload = shared.try_reserve_body(reader.ip_counters(), 64 + MAX_SQE_RECV_BYTES as usize);
+        let upload = shared.try_acquire_body(reader.ip_counters(), 64 + MAX_SQE_RECV_BYTES as usize);
         assert!(upload.is_ok());
     }
 }

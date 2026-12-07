@@ -15,11 +15,11 @@ fn a_retry_answers_a_0rtt_request_once_and_fails_a_1rtt_request() {
         let mut job = Job::new(1, JobKind::Load, "/", Instant::now());
         job.mark_sent(Sent { stream, is_early }, retry.len(), Instant::now());
         job.has_retried = has_retried;
-        job.take(&retry, Instant::now())
+        job.feed_bytes(&retry, Instant::now())
     };
     let mut early = Job::new(1, JobKind::Load, "/", Instant::now());
     early.mark_sent(Sent { stream, is_early: true }, retry.len(), Instant::now());
-    assert!(matches!(early.take(&retry, Instant::now()), JobProgress::Resend));
+    assert!(matches!(early.feed_bytes(&retry, Instant::now()), JobProgress::Resend));
     assert_eq!(early.rx_bytes, retry.len());
     early.mark_sent(
         Sent {
@@ -44,8 +44,8 @@ fn a_retry_answers_a_0rtt_request_once_and_fails_a_1rtt_request() {
         ..ResponseHeader::default()
     }
     .to_le_bytes();
-    assert!(matches!(read_symbols_head(&retry, true), HeadStep::Resend));
-    assert!(matches!(read_symbols_head(&retry, false), HeadStep::Failed(_)));
+    assert!(matches!(parse_symbols_head(&retry, true), HeadStep::Resend));
+    assert!(matches!(parse_symbols_head(&retry, false), HeadStep::Failed(_)));
 }
 
 #[test]
@@ -56,7 +56,7 @@ fn an_image_reply_fails_on_a_status_a_slug_or_a_length_off_its_header() {
     let mut job = start_job();
     let thirds: Vec<JobProgress> = full
         .chunks(full.len() / 3 + 1)
-        .map(|chunk| job.take(chunk, Instant::now()))
+        .map(|chunk| job.feed_bytes(chunk, Instant::now()))
         .collect();
     assert!(matches!(thirds[..2], [JobProgress::Waiting, JobProgress::Waiting]));
     assert!(matches!(
@@ -65,7 +65,7 @@ fn an_image_reply_fails_on_a_status_a_slug_or_a_length_off_its_header() {
     ));
     let mut partial_image = start_job();
     assert!(matches!(
-        partial_image.take(&full[..full.len() - 1], Instant::now()),
+        partial_image.feed_bytes(&full[..full.len() - 1], Instant::now()),
         JobProgress::Waiting
     ));
     assert!(matches!(partial_image.end(), JobProgress::Failed(LoadError::Truncated)));
@@ -86,7 +86,7 @@ fn an_image_reply_fails_on_a_status_a_slug_or_a_length_off_its_header() {
     for (name, reply) in rows {
         assert!(
             matches!(
-                start_job().take(&reply, Instant::now()),
+                start_job().feed_bytes(&reply, Instant::now()),
                 JobProgress::Failed(LoadError::Protocol(_))
             ),
             "{name}"
@@ -116,11 +116,11 @@ fn an_image_with_the_reply_of_its_route_hands_the_bytes_past_it_to_the_query_of_
         let mut job = start_job_at("/hello/items/7?x=1#top");
         let mut answer = None;
         for chunk in full.chunks(step) {
-            let progress = match job.take(chunk, Instant::now()) {
+            let progress = match job.feed_bytes(chunk, Instant::now()) {
                 JobProgress::Done(Reply::Image { body, slug, route }) => {
                     assert_eq!(body, image, "{step}");
                     job.start_route_query(slug, None, Instant::now());
-                    job.take(&route.expect("the image carries its route"), Instant::now())
+                    job.feed_bytes(&route.expect("the image carries its route"), Instant::now())
                 }
                 progress => progress,
             };
@@ -163,11 +163,11 @@ fn a_load_with_a_cached_image_sends_its_hash_and_reads_nak_up_to_date_as_an_imag
     assert_eq!(header.client_abi_version, ABI_VERSION);
     let up_to_date = build_head(FLIGHT1_NAK_UP_TO_DATE, 0, b"hello", 0);
     assert!(matches!(
-        start().take(&up_to_date, Instant::now()),
+        start().feed_bytes(&up_to_date, Instant::now()),
         JobProgress::Done(Reply::Image { ref body, ref slug, route: None }) if body.is_empty() && slug == "hello"
     ));
     assert!(matches!(
-        start().take(&[up_to_date, vec![0]].concat(), Instant::now()),
+        start().feed_bytes(&[up_to_date, vec![0]].concat(), Instant::now()),
         JobProgress::Failed(LoadError::Protocol(_))
     ));
     let head = ResponseHeader {
@@ -186,11 +186,11 @@ fn a_load_with_a_cached_image_sends_its_hash_and_reads_nak_up_to_date_as_an_imag
         let mut job = start();
         let mut answer = None;
         for chunk in full.chunks(step) {
-            let progress = match job.take(chunk, Instant::now()) {
+            let progress = match job.feed_bytes(chunk, Instant::now()) {
                 JobProgress::Done(Reply::Image { body, slug, route }) => {
                     assert!(body.is_empty(), "{step}");
                     job.start_route_query(slug, None, Instant::now());
-                    job.take(&route.expect("the image carries its route"), Instant::now())
+                    job.feed_bytes(&route.expect("the image carries its route"), Instant::now())
                 }
                 progress => progress,
             };
@@ -214,7 +214,7 @@ fn the_query_of_a_route_reads_one_chunk_until_its_claim_and_then_the_window_of_t
             vec![7; 200],
         ]
         .concat();
-        let JobProgress::Done(Reply::Image { slug, .. }) = job.take(&image, Instant::now()) else {
+        let JobProgress::Done(Reply::Image { slug, .. }) = job.feed_bytes(&image, Instant::now()) else {
             panic!("the image ends at its last byte");
         };
         job.start_route_query(slug, None, Instant::now());
@@ -230,7 +230,7 @@ fn the_query_of_a_route_reads_one_chunk_until_its_claim_and_then_the_window_of_t
         ..ResponseHeader::default()
     }
     .to_le_bytes();
-    assert!(matches!(job.take(&head, Instant::now()), JobProgress::Waiting));
+    assert!(matches!(job.feed_bytes(&head, Instant::now()), JobProgress::Waiting));
     assert_eq!(job.read_window(0, Instant::now()) as usize, unclaimed - RESPONSE_SIZE);
     let reserved = |job: &Job| job.body.as_ref().map_or(0, |body| body.bytes.capacity());
     assert!(reserved(&job) <= MAX_STREAM_CHUNK_BYTES as usize);
@@ -242,7 +242,10 @@ fn the_query_of_a_route_reads_one_chunk_until_its_claim_and_then_the_window_of_t
         deadline: Instant::now() + Duration::from_secs(1),
     };
     let mut claimed = start();
-    assert!(matches!(claimed.take(&head, Instant::now()), JobProgress::Waiting));
+    assert!(matches!(
+        claimed.feed_bytes(&head, Instant::now()),
+        JobProgress::Waiting
+    ));
     assert!(matches!(claimed.claim_route(claim(4 << 20)), JobProgress::Waiting));
     assert!(!claimed.is_prefetch);
     assert!(reserved(&claimed) >= 3 << 20);
@@ -263,7 +266,7 @@ fn a_catalog_reply_reads_its_body_for_the_root_and_fails_before_it_elsewhere() {
     for route in ["/", "/?lang=el"] {
         assert!(
             matches!(
-                start_job_at(route).take(&reply, Instant::now()),
+                start_job_at(route).feed_bytes(&reply, Instant::now()),
                 JobProgress::Done(Reply::Catalog { body: ref found }) if *found == body
             ),
             "{route}"
@@ -274,7 +277,7 @@ fn a_catalog_reply_reads_its_body_for_the_root_and_fails_before_it_elsewhere() {
     for (route, head) in heads {
         assert!(
             matches!(
-                start_job_at(route).take(&head, Instant::now()),
+                start_job_at(route).feed_bytes(&head, Instant::now()),
                 JobProgress::Failed(LoadError::Protocol(_))
             ),
             "{route}"
@@ -380,7 +383,7 @@ fn an_answer_of_an_open_past_one_chunk_ends_oversized() {
         body_len_hint: MAX_STREAM_CHUNK_BYTES + 1,
         ..ResponseHeader::default()
     };
-    let JobProgress::Done(Reply::Call { result, .. }) = job.take(&header.to_le_bytes(), Instant::now()) else {
+    let JobProgress::Done(Reply::Call { result, .. }) = job.feed_bytes(&header.to_le_bytes(), Instant::now()) else {
         panic!("a hint past one chunk ends the open");
     };
     assert_eq!(result.code, TRANSPORT_ERR_OVERSIZED);
@@ -399,8 +402,8 @@ fn the_quic_window_of_a_call_holds_its_header_its_whole_answer_and_the_byte_past
         let mut window = vec![0; job.calculate_quic_window() as usize];
         window[..RESPONSE_SIZE].copy_from_slice(&header.to_le_bytes());
         let (answer, past) = window.split_at(window.len() - 1);
-        assert!(matches!(job.take(answer, Instant::now()), JobProgress::Waiting));
-        let JobProgress::Done(Reply::Call { result, .. }) = job.take(past, Instant::now()) else {
+        assert!(matches!(job.feed_bytes(answer, Instant::now()), JobProgress::Waiting));
+        let JobProgress::Done(Reply::Call { result, .. }) = job.feed_bytes(past, Instant::now()) else {
             panic!("the byte past recv_len ends the call");
         };
         assert_eq!(result.code, TRANSPORT_ERR_OVERSIZED, "{recv_len}");
@@ -445,7 +448,7 @@ fn a_load_doubles_its_window_on_a_round_trip_of_10_ms_at_least_and_stops_at_the_
     let head = build_head(FLIGHT1_NAK_FOLLOWS, 0, b"hello", 3 * chunk.len() as u32);
     let mut read = |bytes: &[u8], ms| {
         let now = start + Duration::from_millis(ms);
-        assert!(matches!(job.take(bytes, now), JobProgress::Waiting));
+        assert!(matches!(job.feed_bytes(bytes, now), JobProgress::Waiting));
         job.read_window(bytes.len(), now)
     };
     assert_eq!(read(&head, 0), MAX_STREAM_CHUNK_BYTES);
@@ -457,7 +460,10 @@ fn a_load_doubles_its_window_on_a_round_trip_of_10_ms_at_least_and_stops_at_the_
         body_len_hint: u32::MAX,
         ..ResponseHeader::default()
     };
-    assert!(matches!(call.take(&header.to_le_bytes(), start), JobProgress::Waiting));
+    assert!(matches!(
+        call.feed_bytes(&header.to_le_bytes(), start),
+        JobProgress::Waiting
+    ));
     let open_window = call.calculate_quic_window() - RESPONSE_SIZE as u32;
     assert_eq!(call.read_window(RESPONSE_SIZE, start), open_window);
 }
@@ -477,9 +483,9 @@ fn a_tcp_load_whose_first_byte_comes_200_ms_after_its_send_doubles_a_window_read
     job.rtt_us = 1000;
     let chunk = vec![0; MAX_STREAM_CHUNK_BYTES as usize];
     let head = build_head(FLIGHT1_NAK_FOLLOWS, 0, b"hello", 4 * chunk.len() as u32);
-    assert!(matches!(job.take(&head, at(200)), JobProgress::Waiting));
+    assert!(matches!(job.feed_bytes(&head, at(200)), JobProgress::Waiting));
     assert_eq!(job.read_window(head.len(), at(200)), MAX_STREAM_CHUNK_BYTES);
-    assert!(matches!(job.take(&chunk, at(500)), JobProgress::Waiting));
+    assert!(matches!(job.feed_bytes(&chunk, at(500)), JobProgress::Waiting));
     assert_eq!(job.read_window(chunk.len(), at(500)), 2 * MAX_STREAM_CHUNK_BYTES);
 }
 

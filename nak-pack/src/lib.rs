@@ -18,7 +18,7 @@ use nak_abi::nak_file::{
     MAX_TITLE_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_BYTES,
     SIG_DOMAIN, SIGNED_HEADER_BYTES, SYM_NAME_BYTE_RANGE, SYM_TAG_BYTES, SYM_TAG_PREFIX, SectionLayout,
     TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE, parse_nak_envelope,
-    read_padded_metadata, validate_metadata_str,
+    parse_padded_metadata, validate_metadata_str,
 };
 use nak_abi::rotation::{
     ChainError, MAX_KEY_CHAIN_BYTES, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_BYTES, PublisherIdentity,
@@ -126,15 +126,15 @@ pub fn pack(elf: &[u8], key: &[u8; 32]) -> Result<Packed, PackError> {
 
 /// Packages and signs `elf`, applying any title or description overrides in `options`.
 pub fn pack_with_options(elf: &[u8], key: &[u8; 32], options: PackOptions<'_>) -> Result<Packed, PackError> {
-    let guest = read_elf32(elf)?;
+    let guest = parse_elf32(elf)?;
     if guest.manifest.flags & !MANIFEST_PREFETCH_ROUTE != 0 {
         return Err(PackError::ManifestFlags(guest.manifest.flags));
     }
     if guest.manifest.permissions & !KNOWN_PERMISSIONS_MASK != 0 {
         return Err(PackError::ManifestPermissions(guest.manifest.permissions));
     }
-    let title = read_padded_metadata(&guest.manifest.title).map_err(PackError::InvalidTitle)?;
-    let description = read_padded_metadata(&guest.manifest.description).map_err(PackError::InvalidDescription)?;
+    let title = parse_padded_metadata(&guest.manifest.title).map_err(PackError::InvalidTitle)?;
+    let description = parse_padded_metadata(&guest.manifest.description).map_err(PackError::InvalidDescription)?;
     let title = match options.title {
         Some(text) => Some(validate_metadata_str(text.as_bytes(), MAX_TITLE_BYTES).map_err(PackError::InvalidTitle)?),
         None => title,
@@ -342,7 +342,7 @@ struct GuestElf<'a> {
     symbols     : Vec<Symbol>,
 }
 
-fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
+fn parse_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
     let ehdr_bytes = elf.get(..size_of::<Elf32Ehdr>()).ok_or(PackError::NotElf32Le)?;
     let ehdr: Elf32Ehdr = bytemuck::pod_read_unaligned(ehdr_bytes);
     if ehdr.e_ident[..4] != ELF_MAGIC || ehdr.e_ident[4] != ELFCLASS32 || ehdr.e_ident[5] != ELFDATA2LSB {
@@ -376,7 +376,7 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
     let manifest_header =
         (headers.iter()).find(|h| read_name(names, h.sh_name, "string table").is_ok_and(|n| n == b".nak_manifest"));
     let abi_version = match manifest_header {
-        Some(h) => Some(read_manifest_abi(read_section(elf, h)?.bytes)?),
+        Some(h) => Some(parse_manifest_abi(read_section(elf, h)?.bytes)?),
         None => None,
     };
 
@@ -444,7 +444,7 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
     })
 }
 
-fn read_manifest_abi(bytes: &[u8]) -> Result<u16, PackError> {
+fn parse_manifest_abi(bytes: &[u8]) -> Result<u16, PackError> {
     let word = bytes.first_chunk().map(|word| u32::from_le_bytes(*word));
     let word = word.ok_or(PackError::ManifestSize(bytes.len()))?;
     u16::try_from(word)
@@ -454,7 +454,7 @@ fn read_manifest_abi(bytes: &[u8]) -> Result<u16, PackError> {
 }
 
 fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, PackError> {
-    check_vma(".text", guest.text.addr, ARENA_CODE_OFFSET)?;
+    validate_vma(".text", guest.text.addr, ARENA_CODE_OFFSET)?;
     let m = guest.manifest;
     let data_size = match (guest.data, guest.bss) {
         (Some(data), Some(bss)) => bss.addr.saturating_sub(data.addr).max(data.size),
@@ -481,13 +481,13 @@ fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, Pac
     };
     let layout = SectionLayout::from_header(&header).map_err(PackError::Header)?;
     if let Some(rodata) = guest.rodata {
-        check_vma(".rodata", rodata.addr, layout.rodata_offset)?;
+        validate_vma(".rodata", rodata.addr, layout.rodata_offset)?;
     }
     if let Some(data) = guest.data {
-        check_vma(".data", data.addr, layout.data_offset)?;
+        validate_vma(".data", data.addr, layout.data_offset)?;
     }
     if let Some(bss) = guest.bss {
-        check_vma(".bss", bss.addr, layout.data_offset + data_size)?;
+        validate_vma(".bss", bss.addr, layout.data_offset + data_size)?;
     }
     Ok(header)
 }
@@ -531,7 +531,7 @@ fn sign_image(image: &mut [u8], key: &SigningKey) {
     image[SIGNED_HEADER_BYTES..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
 }
 
-fn check_vma(section: &'static str, elf: u32, header: u32) -> Result<(), PackError> {
+fn validate_vma(section: &'static str, elf: u32, header: u32) -> Result<(), PackError> {
     if elf == header {
         Ok(())
     } else {

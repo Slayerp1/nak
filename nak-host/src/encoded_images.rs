@@ -596,13 +596,13 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
 
 /// Reads the size of a picture from its leading bytes using the walks of `parse_header` without invoking a decoder.
 /// The picture keeps this size until `parse_header` inspects the whole file, which may still reject it.
-pub(crate) fn read_prefix_size(bytes: &[u8]) -> PrefixSize {
+pub(crate) fn parse_prefix_size(bytes: &[u8]) -> PrefixSize {
     if bytes.starts_with(PNG_SIGNATURE) {
-        read_png_prefix_size(bytes)
+        parse_png_prefix_size(bytes)
     } else if bytes.starts_with(JPEG_SIGNATURE) {
-        read_jpeg_prefix_size(bytes)
+        parse_jpeg_prefix_size(bytes)
     } else if is_webp(bytes) {
-        read_webp_prefix_size(bytes)
+        parse_webp_prefix_size(bytes)
     } else if bytes.len() < RIFF_HEADER_BYTES {
         PrefixSize::MoreBytes
     } else {
@@ -834,12 +834,12 @@ fn parse_png_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
     // `walk_png_chunks` checks the CRC of `IHDR`, `PLTE` and `eXIf`, so the header parse leaves the checksums off
     decoder.ignore_checksums(true);
     let info = decoder.read_header_info().map_err(to_bad_header)?;
-    let size = check_size(info.width, info.height, 0)?;
+    let size = validate_size(info.width, info.height, 0)?;
     let reader = decoder.read_info().map_err(to_bad_header)?;
     let info = reader.info();
     Ok(ImageHeader {
         size,
-        orientation: read_orientation(bytes, chunks.exif),
+        orientation: parse_orientation(bytes, chunks.exif),
         format: ImageFormat::Png,
         has_alpha: info.color_type.samples() % 2 == 0 || info.trns.is_some(),
         decoder_bytes: 0,
@@ -854,8 +854,8 @@ fn parse_jpeg_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
     let [width, height] = [width, height].map(|side| side as u32);
     let decoder_bytes = markers.calculate_decoder_bytes([width, height]);
     Ok(ImageHeader {
-        size: check_size(width, height, decoder_bytes)?,
-        orientation: read_orientation(bytes, markers.exif),
+        size: validate_size(width, height, decoder_bytes)?,
+        orientation: parse_orientation(bytes, markers.exif),
         format: if markers.is_multi_scan {
             ImageFormat::MultiScanJpeg
         } else {
@@ -886,7 +886,7 @@ fn parse_webp_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
         4 * pixels
     };
     Ok(ImageHeader {
-        size: check_size(width, height, decoder_bytes)?,
+        size: validate_size(width, height, decoder_bytes)?,
         orientation: 1,
         format: ImageFormat::WebP,
         has_alpha,
@@ -919,7 +919,7 @@ fn walk_png_chunks(bytes: &[u8]) -> Result<PngChunks, BrokenImage> {
     let mut chunks = 0;
     let mut exif_bytes = 0_usize;
     let mut has_frame_control = false;
-    while let Some(PngChunk { kind, len, end }) = read_png_chunk(bytes, at) {
+    while let Some(PngChunk { kind, len, end }) = parse_png_chunk(bytes, at) {
         if matches!(&kind, b"IDAT" | b"fdAT") {
             found.reaches_image_data = true;
             break;
@@ -970,7 +970,7 @@ fn walk_png_chunks(bytes: &[u8]) -> Result<PngChunks, BrokenImage> {
     Ok(found)
 }
 
-fn read_png_chunk(bytes: &[u8], at: usize) -> Option<PngChunk> {
+fn parse_png_chunk(bytes: &[u8], at: usize) -> Option<PngChunk> {
     let &[l0, l1, l2, l3, k0, k1, k2, k3] = bytes.get(at..)?.get(..CHUNK_HEADER_BYTES)? else {
         return None;
     };
@@ -1063,7 +1063,7 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
         match marker {
             JPEG_DHT => {
                 let most = MAX_JPEG_HUFFMAN_TABLES - markers.huffman_tables;
-                markers.huffman_tables += count_tables(payload, most, read_huffman_table_len);
+                markers.huffman_tables += count_tables(payload, most, parse_huffman_table_len);
                 if markers.huffman_tables > MAX_JPEG_HUFFMAN_TABLES {
                     return Err(BrokenImage::BadHeader(format!(
                         "more than {MAX_JPEG_HUFFMAN_TABLES} Huffman tables ahead of the first scan"
@@ -1072,7 +1072,7 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
             }
             JPEG_DQT => {
                 let most = MAX_JPEG_QUANT_TABLES - quant_tables;
-                quant_tables += count_tables(payload, most, read_quant_table_len);
+                quant_tables += count_tables(payload, most, parse_quant_table_len);
                 if quant_tables > MAX_JPEG_QUANT_TABLES {
                     return Err(BrokenImage::BadHeader(format!(
                         "more than {MAX_JPEG_QUANT_TABLES} quantization tables ahead of the first scan"
@@ -1107,7 +1107,7 @@ fn count_tables(mut body: &[u8], most: usize, read_len: fn(&[u8]) -> Option<usiz
     tables
 }
 
-fn read_huffman_table_len(body: &[u8]) -> Option<usize> {
+fn parse_huffman_table_len(body: &[u8]) -> Option<usize> {
     let (&head, rest) = body.split_first()?;
     let counts = rest.get(..JPEG_HUFFMAN_COUNTS)?;
     let symbols: usize = counts.iter().map(|&count| usize::from(count)).sum();
@@ -1116,7 +1116,7 @@ fn read_huffman_table_len(body: &[u8]) -> Option<usize> {
     (is_table && len <= body.len()).then_some(len)
 }
 
-fn read_quant_table_len(body: &[u8]) -> Option<usize> {
+fn parse_quant_table_len(body: &[u8]) -> Option<usize> {
     let &head = body.first()?;
     let len = 1 + JPEG_QUANT_VALUES * (usize::from(head >> 4) + 1);
     (head & !JPEG_TABLE_HEAD_BITS == 0 && len <= body.len()).then_some(len)
@@ -1130,11 +1130,11 @@ fn read_quant_table_len(body: &[u8]) -> Option<usize> {
 // 524 K frames. An honest animation holds frames by the thousand and few other chunks, so the two count apart. The
 // crate reads the headers that start before the end of the RIFF plus the length of `VP8X`, so the walk stops there
 fn walk_webp_chunks(bytes: &[u8]) -> Result<(), BrokenImage> {
-    let Some(vp8x) = read_riff_chunk(bytes, RIFF_HEADER_BYTES) else {
+    let Some(vp8x) = parse_riff_chunk(bytes, RIFF_HEADER_BYTES) else {
         return Ok(());
     };
     let (b"VP8X", Some(canvas), Some(&[r0, r1, r2, r3])) =
-        (&vp8x.kind, read_vp8x_canvas(vp8x.payload), bytes.get(4..8))
+        (&vp8x.kind, parse_vp8x_canvas(vp8x.payload), bytes.get(4..8))
     else {
         return Ok(());
     };
@@ -1144,14 +1144,14 @@ fn walk_webp_chunks(bytes: &[u8]) -> Result<(), BrokenImage> {
     let mut frames = 0;
     let mut at = vp8x.end;
     while at < end
-        && let Some(chunk) = read_riff_chunk(bytes, at)
+        && let Some(chunk) = parse_riff_chunk(bytes, at)
     {
         let frame = if &chunk.kind == b"ANMF" {
             frames += 1;
             if frames > MAX_WEBP_FRAMES {
                 return Err(BrokenImage::BadHeader(format!("more than {MAX_WEBP_FRAMES} frames")));
             }
-            read_anmf_frame_size(bytes, at)
+            parse_anmf_frame_size(bytes, at)
         } else {
             others += 1;
             if others > MAX_WEBP_CHUNKS {
@@ -1159,7 +1159,7 @@ fn walk_webp_chunks(bytes: &[u8]) -> Result<(), BrokenImage> {
                     "more than {MAX_WEBP_CHUNKS} non-frame chunks"
                 )));
             }
-            read_frame_size(chunk.kind, chunk.payload)
+            parse_frame_size(chunk.kind, chunk.payload)
         };
         if let Some([frame_w, frame_h]) = frame
             && (frame_w > canvas[0] || frame_h > canvas[1])
@@ -1174,7 +1174,7 @@ fn walk_webp_chunks(bytes: &[u8]) -> Result<(), BrokenImage> {
     Ok(())
 }
 
-fn read_riff_chunk(bytes: &[u8], at: usize) -> Option<RiffChunk<'_>> {
+fn parse_riff_chunk(bytes: &[u8], at: usize) -> Option<RiffChunk<'_>> {
     let &[k0, k1, k2, k3, l0, l1, l2, l3] = bytes.get(at..)?.get(..CHUNK_HEADER_BYTES)? else {
         return None;
     };
@@ -1189,24 +1189,24 @@ fn read_riff_chunk(bytes: &[u8], at: usize) -> Option<RiffChunk<'_>> {
 
 // `read_frame` of image-webp 0.2.4 reads the sub-chunks of a frame from the file past the header of its `ANMF`, each
 // cut by its own length, decodes the first one, and after an `ALPH` the next one as VP8 whatever its name
-fn read_anmf_frame_size(bytes: &[u8], anmf: usize) -> Option<[u32; 2]> {
-    let first = read_riff_chunk(bytes, anmf.checked_add(CHUNK_HEADER_BYTES + ANMF_HEADER_BYTES)?)?;
+fn parse_anmf_frame_size(bytes: &[u8], anmf: usize) -> Option<[u32; 2]> {
+    let first = parse_riff_chunk(bytes, anmf.checked_add(CHUNK_HEADER_BYTES + ANMF_HEADER_BYTES)?)?;
     if &first.kind != b"ALPH" {
-        return read_frame_size(first.kind, first.payload);
+        return parse_frame_size(first.kind, first.payload);
     }
-    read_vp8_size(read_riff_chunk(bytes, first.end)?.payload)
+    parse_vp8_size(parse_riff_chunk(bytes, first.end)?.payload)
 }
 
-fn read_frame_size(kind: [u8; 4], payload: &[u8]) -> Option<[u32; 2]> {
+fn parse_frame_size(kind: [u8; 4], payload: &[u8]) -> Option<[u32; 2]> {
     match &kind {
-        b"VP8 " => read_vp8_size(payload),
-        b"VP8L" => read_vp8l_size(payload),
+        b"VP8 " => parse_vp8_size(payload),
+        b"VP8L" => parse_vp8l_size(payload),
         _ => None,
     }
 }
 
 // The canvas of an extended WebP, the sides in its `VP8X` chunk, which image-webp 0.2.4 gives as its dimensions
-fn read_vp8x_canvas(payload: &[u8]) -> Option<[u32; 2]> {
+fn parse_vp8x_canvas(payload: &[u8]) -> Option<[u32; 2]> {
     let &[w0, w1, w2, h0, h1, h2] = payload.get(4..10)? else {
         return None;
     };
@@ -1214,8 +1214,8 @@ fn read_vp8x_canvas(payload: &[u8]) -> Option<[u32; 2]> {
 }
 
 // png 0.18.1 fails a file whose first chunk is not an `IHDR` of 13 B
-fn read_png_prefix_size(bytes: &[u8]) -> PrefixSize {
-    let Some(first) = read_png_chunk(bytes, PNG_SIGNATURE.len()) else {
+fn parse_png_prefix_size(bytes: &[u8]) -> PrefixSize {
+    let Some(first) = parse_png_chunk(bytes, PNG_SIGNATURE.len()) else {
         return PrefixSize::MoreBytes;
     };
     if &first.kind != b"IHDR" || first.len != PNG_IHDR_LEN {
@@ -1231,12 +1231,12 @@ fn read_png_prefix_size(bytes: &[u8]) -> PrefixSize {
     if !chunks.reaches_image_data {
         return check_size_ahead_of_data(size);
     }
-    check_prefix_size(size, read_orientation(bytes, chunks.exif), 0)
+    check_prefix_size(size, parse_orientation(bytes, chunks.exif), 0)
 }
 
 // A side of 0 waits for the whole file, since zune-jpeg 0.5.16-rc3 takes the height from a DNL ahead of the scan. A
 // frame that fails without decoder bytes is refused ahead of its scan, since the crate fails a second frame
-fn read_jpeg_prefix_size(bytes: &[u8]) -> PrefixSize {
+fn parse_jpeg_prefix_size(bytes: &[u8]) -> PrefixSize {
     let markers = match walk_jpeg_markers(bytes) {
         Ok(markers) => markers,
         Err(broken) => return PrefixSize::Refused(broken),
@@ -1248,21 +1248,21 @@ fn read_jpeg_prefix_size(bytes: &[u8]) -> PrefixSize {
         return check_size_ahead_of_data(markers.frame_size);
     }
     let decoder_bytes = markers.calculate_decoder_bytes(markers.frame_size);
-    let orientation = read_orientation(bytes, markers.exif);
+    let orientation = parse_orientation(bytes, markers.exif);
     check_prefix_size(markers.frame_size, orientation, decoder_bytes)
 }
 
-fn read_webp_prefix_size(bytes: &[u8]) -> PrefixSize {
+fn parse_webp_prefix_size(bytes: &[u8]) -> PrefixSize {
     if let Err(broken) = walk_webp_chunks(bytes) {
         return PrefixSize::Refused(broken);
     }
-    let first = read_riff_chunk(bytes, RIFF_HEADER_BYTES);
+    let first = parse_riff_chunk(bytes, RIFF_HEADER_BYTES);
     let size = first.and_then(|chunk| match &chunk.kind {
-        b"VP8X" => read_vp8x_canvas(chunk.payload),
+        b"VP8X" => parse_vp8x_canvas(chunk.payload),
         // image-webp 0.2.4 reads the sides of a simple VP8L as `(1 + field) & 0x3FFF`, so a field of 0x3FFF gives a side
         // of 0, which its header refuses
-        b"VP8L" => read_vp8l_size(chunk.payload).map(|sides| sides.map(|side| side & WEBP_SIDE_BITS)),
-        _ => read_frame_size(chunk.kind, chunk.payload),
+        b"VP8L" => parse_vp8l_size(chunk.payload).map(|sides| sides.map(|side| side & WEBP_SIDE_BITS)),
+        _ => parse_frame_size(chunk.kind, chunk.payload),
     });
     match size {
         Some(size) => check_prefix_size(size, 1, 0),
@@ -1271,21 +1271,21 @@ fn read_webp_prefix_size(bytes: &[u8]) -> PrefixSize {
 }
 
 fn check_size_ahead_of_data([width, height]: [u32; 2]) -> PrefixSize {
-    match check_size(width, height, 0) {
+    match validate_size(width, height, 0) {
         Ok(_) => PrefixSize::MoreBytes,
         Err(broken) => PrefixSize::Refused(broken),
     }
 }
 
 fn check_prefix_size(size: [u32; 2], orientation: u16, decoder_bytes: u64) -> PrefixSize {
-    match check_size(size[0], size[1], decoder_bytes) {
+    match validate_size(size[0], size[1], decoder_bytes) {
         Ok(size) => PrefixSize::Size(build_size_word(orient_size(size, orientation))),
         Err(broken) => PrefixSize::Refused(broken),
     }
 }
 
-fn read_orientation(bytes: &[u8], exif: Option<Range<usize>>) -> u16 {
-    exif.and_then(|exif| bytes.get(exif)).map_or(1, read_exif_orientation)
+fn parse_orientation(bytes: &[u8], exif: Option<Range<usize>>) -> u16 {
+    exif.and_then(|exif| bytes.get(exif)).map_or(1, parse_exif_orientation)
 }
 
 fn is_webp(bytes: &[u8]) -> bool {
@@ -1304,7 +1304,7 @@ fn build_size_word([width, height]: [u16; 2]) -> u32 {
     u32::from(width) | u32::from(height) << 16
 }
 
-fn read_vp8_size(payload: &[u8]) -> Option<[u32; 2]> {
+fn parse_vp8_size(payload: &[u8]) -> Option<[u32; 2]> {
     let &[_, _, _, s0, s1, s2, w0, w1, h0, h1] = payload.get(..10)? else {
         return None;
     };
@@ -1312,7 +1312,7 @@ fn read_vp8_size(payload: &[u8]) -> Option<[u32; 2]> {
         .then(|| [[w0, w1], [h0, h1]].map(|side| u32::from(u16::from_le_bytes(side)) & WEBP_SIDE_BITS))
 }
 
-fn read_vp8l_size(payload: &[u8]) -> Option<[u32; 2]> {
+fn parse_vp8l_size(payload: &[u8]) -> Option<[u32; 2]> {
     let &[signature, b0, b1, b2, b3] = payload.get(..5)? else {
         return None;
     };
@@ -1327,7 +1327,7 @@ fn build_jpeg_options() -> DecoderOptions {
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
 }
 
-fn check_size(width: u32, height: u32, decoder_bytes: u64) -> Result<[u16; 2], BrokenImage> {
+fn validate_size(width: u32, height: u32, decoder_bytes: u64) -> Result<[u16; 2], BrokenImage> {
     let has_room = (1..=MAX_SIDE).contains(&width)
         && (1..=MAX_SIDE).contains(&height)
         && u64::from(width) * u64::from(height) * 4 + decoder_bytes <= MAX_DECODED_BYTES;
@@ -1338,7 +1338,7 @@ fn check_size(width: u32, height: u32, decoder_bytes: u64) -> Result<[u16; 2], B
     }
 }
 
-fn read_exif_orientation(tiff: &[u8]) -> u16 {
+fn parse_exif_orientation(tiff: &[u8]) -> u16 {
     let is_little_endian = match tiff.get(..4) {
         Some(b"II*\0") => true,
         Some(b"MM\0*") => false,
@@ -1381,7 +1381,7 @@ fn decode_png(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
     let mut decoder = create_png_decoder(bytes);
     decoder.set_transformations(Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(to_bad_body)?;
-    check_png_image_data(bytes, reader.info())?;
+    validate_png_image_data(bytes, reader.info())?;
     let (color_type, bit_depth) = reader.output_color_type();
     let channels = color_type.samples();
     let len = pixels.len() / RGBA_BYTES * channels;
@@ -1399,12 +1399,12 @@ fn decode_png(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
 // dynamic blocks in the `IDAT` of a picture of 1 by 1 took 765 ms, 46 ns a byte against 3.5 ns for a real picture. zlib
 // stays under its raw rows plus 0.03 % and a fixed Huffman encoder under 12.5 %, so the `IDAT` chunks may hold a quarter
 // more than the rows and 64 KiB. The `fdAT` chunks of the other frames stay out, so an animation of many frames passes
-fn check_png_image_data(bytes: &[u8], info: &png::Info) -> Result<(), BrokenImage> {
+fn validate_png_image_data(bytes: &[u8], info: &png::Info) -> Result<(), BrokenImage> {
     let raw_bytes = calculate_png_raw_bytes(info);
     let most = raw_bytes * 5 / 4 + MAX_PNG_IMAGE_DATA_SLACK;
     let mut image_data = 0;
     let mut at = PNG_SIGNATURE.len();
-    while let Some(chunk) = read_png_chunk(bytes, at) {
+    while let Some(chunk) = parse_png_chunk(bytes, at) {
         match &chunk.kind {
             b"IEND" => break,
             b"IDAT" => image_data += chunk.len as u64,
@@ -1442,8 +1442,8 @@ fn calculate_png_raw_bytes(info: &png::Info) -> u64 {
 
 fn decode_jpeg(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
     let markers = walk_jpeg_markers(bytes)?;
-    check_jpeg_tables(bytes, &markers)?;
-    check_jpeg_metadata(bytes, &markers)?;
+    validate_jpeg_tables(bytes, &markers)?;
+    validate_jpeg_metadata(bytes, &markers)?;
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), build_jpeg_options());
     decoder.decode_headers().map_err(to_bad_body)?;
     if decoder.output_buffer_size() != Some(pixels.len()) {
@@ -1457,7 +1457,7 @@ fn decode_jpeg(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
 // DHT the crate reads past the first scan starts at an FF C4 there, so the tables it would parse behind every such FF C4
 // bound what it parses, on top of the tables ahead of the scan. A segment that runs past the file is one the crate fails
 // to read
-fn check_jpeg_tables(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenImage> {
+fn validate_jpeg_tables(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenImage> {
     let Some(scan_start) = markers.scan_start else {
         return Ok(());
     };
@@ -1471,7 +1471,7 @@ fn check_jpeg_tables(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenIm
         let Some(body) = bytes.get(len_at + 2..end) else {
             continue;
         };
-        tables += count_tables(body, MAX_JPEG_FILE_HUFFMAN_TABLES - tables, read_huffman_table_len);
+        tables += count_tables(body, MAX_JPEG_FILE_HUFFMAN_TABLES - tables, parse_huffman_table_len);
         if tables > MAX_JPEG_FILE_HUFFMAN_TABLES {
             return Err(BrokenImage::BadBody(format!(
                 "more than {MAX_JPEG_FILE_HUFFMAN_TABLES} Huffman tables"
@@ -1483,7 +1483,7 @@ fn check_jpeg_tables(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenIm
 
 // The crate reads an APP1 or an APP2 behind the first scan at every FF E1 and FF E2 it meets there, so the segments
 // behind every such pair bound what it keeps, on top of the metadata ahead of the scan
-fn check_jpeg_metadata(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenImage> {
+fn validate_jpeg_metadata(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenImage> {
     let Some(scan_start) = markers.scan_start else {
         return Ok(());
     };

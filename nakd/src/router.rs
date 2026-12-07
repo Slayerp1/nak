@@ -130,8 +130,8 @@ impl Router {
             .unwrap_or(parallelism.clamp(MIN_ROUTER_WORKERS, MAX_ROUTER_WORKERS))
     }
 
-    pub(crate) fn check(&self, catalog: &Catalog, single_file: Option<&Path>) -> Result<(), String> {
-        self.check_top_router()?;
+    pub(crate) fn validate(&self, catalog: &Catalog, single_file: Option<&Path>) -> Result<(), String> {
+        self.validate_top_router()?;
         if !self.routes.is_empty() && catalog.find_app(b"").is_none() {
             return Err("the routes of the root app need index.nak in the served folder".to_owned());
         }
@@ -168,8 +168,8 @@ impl Router {
 
     /// Checks a `Router` served as a backend. A request of the gateway carries the route of one app without its slug,
     /// and a route that does not match has no folder to read, so the routes sit on the top `Router`.
-    pub(crate) fn check_backend(&self) -> Result<(), String> {
-        self.check_top_router()?;
+    pub(crate) fn validate_backend(&self) -> Result<(), String> {
+        self.validate_top_router()?;
         if let Some((slug, _)) = self.apps.first() {
             return Err(format!(
                 "a Router served as a backend holds the routes of one app on the top Router, and .app(\"{slug}\", ..) mounts another app"
@@ -219,7 +219,7 @@ impl Router {
     }
 
     /// Checks the routes added to the top `Router` and its count of router threads.
-    fn check_top_router(&self) -> Result<(), String> {
+    fn validate_top_router(&self) -> Result<(), String> {
         if let Some(error) = self.errors.first() {
             return Err(error.clone());
         }
@@ -418,14 +418,14 @@ impl RouteBound {
 }
 
 /// A complete request to a route that waits for its gate, with its bytes in `guard` as waiting bytes.
-pub(crate) struct RouterStart {
+pub(crate) struct ReadyRouterRequest {
     pub(crate) head: RequestHead,
     pub(crate) route: RouteMatch,
     pub(crate) body: Bytes,
     pub(crate) guard: MemoryGuard,
 }
 
-impl RouterStart {
+impl ReadyRouterRequest {
     /// Hands the start to the router threads once it passed its gate, which takes its bytes out of the waiting bytes.
     /// The job counts in `jobs_out` until its completion is handled or a cancel takes it before a router thread does.
     pub(crate) fn into_job(

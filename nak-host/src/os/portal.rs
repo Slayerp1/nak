@@ -123,17 +123,17 @@ pub fn watch_settings(bus_path: &Path, uid: u32, on_change: impl Fn()) -> io::Re
             break;
         }
         let message = dbus::read_message(&mut bus)?;
-        if let Ok(Some((index, value))) = read_setting_reply(&message, FIRST_READ_SERIAL) {
+        if let Ok(Some((index, value))) = parse_setting_reply(&message, FIRST_READ_SERIAL) {
             settings[index] = value;
             answers += 1;
-        } else if let Ok(Some((index, value))) = read_setting_changed(&message) {
+        } else if let Ok(Some((index, value))) = parse_setting_changed(&message) {
             settings[index] = Some(value);
         }
     }
     publish(&settings, &on_change);
     bus.set_read_timeout(None)?;
     loop {
-        if let Ok(Some((index, value))) = read_setting_changed(&dbus::read_message(&mut bus)?) {
+        if let Ok(Some((index, value))) = parse_setting_changed(&dbus::read_message(&mut bus)?) {
             settings[index] = Some(value);
             publish(&settings, &on_change);
         }
@@ -170,7 +170,7 @@ pub fn open_uri(bus_path: &Path, uid: u32, url: &str, activation_token: Option<&
     for _ in 0..MAX_SETUP_MESSAGES {
         let message = read_portal_message(&mut bus).map_err(failed)?;
         let header = dbus::parse_header(&message).map_err(failed)?;
-        if let Some(code) = read_response_code(&message, &request_path).map_err(failed)? {
+        if let Some(code) = parse_response_code(&message, &request_path).map_err(failed)? {
             early_code = Some(code);
         }
         if header.reply_serial != Some(OPEN_URI_SERIAL) {
@@ -178,7 +178,7 @@ pub fn open_uri(bus_path: &Path, uid: u32, url: &str, activation_token: Option<&
         }
         match header.kind {
             METHOD_RETURN => {
-                let (path, _) = dbus::read_text(&message, header.body_at).map_err(failed)?;
+                let (path, _) = dbus::parse_text(&message, header.body_at).map_err(failed)?;
                 handle = Some(String::from_utf8_lossy(path).into_owned());
                 break;
             }
@@ -235,7 +235,7 @@ fn calculate_env_flags(settings: &[Option<u32>; WATCHED.len()]) -> u16 {
 
 // A reply to the ReadOne calls that start at first_serial, as the index of its setting in WATCHED and the number in its
 // variant, and an error with no number, since a portal without the key answers NotFound
-fn read_setting_reply(message: &[u8], first_serial: u32) -> io::Result<Option<(usize, Option<u32>)>> {
+fn parse_setting_reply(message: &[u8], first_serial: u32) -> io::Result<Option<(usize, Option<u32>)>> {
     let header = dbus::parse_header(message)?;
     let index = (header.reply_serial)
         .and_then(|serial| serial.checked_sub(first_serial))
@@ -245,26 +245,26 @@ fn read_setting_reply(message: &[u8], first_serial: u32) -> io::Result<Option<(u
         return Ok(None);
     };
     match header.kind {
-        METHOD_RETURN => Ok(Some((index, dbus::read_variant_number(message, header.body_at)?))),
+        METHOD_RETURN => Ok(Some((index, dbus::parse_variant_number(message, header.body_at)?))),
         ERROR => Ok(Some((index, None))),
         _ => Ok(None),
     }
 }
 
 // A SettingChanged of a watched setting, as its index in WATCHED and the number in its variant
-fn read_setting_changed(message: &[u8]) -> io::Result<Option<(usize, u32)>> {
+fn parse_setting_changed(message: &[u8]) -> io::Result<Option<(usize, u32)>> {
     let header = dbus::parse_header(message)?;
     if header.kind != SIGNAL || header.member.as_deref() != Some(SETTING_CHANGED) {
         return Ok(None);
     }
-    let (namespace, key_at) = dbus::read_text(message, header.body_at)?;
-    let (key, value_at) = dbus::read_text(message, key_at)?;
+    let (namespace, key_at) = dbus::parse_text(message, header.body_at)?;
+    let (key, value_at) = dbus::parse_text(message, key_at)?;
     let Some(index) = WATCHED.iter().position(|&(watched_namespace, watched_key)| {
         namespace == watched_namespace.as_bytes() && key == watched_key.as_bytes()
     }) else {
         return Ok(None);
     };
-    Ok(dbus::read_variant_number(message, value_at)?.map(|value| (index, value)))
+    Ok(dbus::parse_variant_number(message, value_at)?.map(|value| (index, value)))
 }
 
 fn read_unique_name(bus: &mut impl Read) -> io::Result<String> {
@@ -277,7 +277,7 @@ fn read_unique_name(bus: &mut impl Read) -> io::Result<String> {
         if header.kind != METHOD_RETURN {
             return Err(io::Error::other("the bus refused Hello"));
         }
-        let (name, _) = dbus::read_text(&message, header.body_at)?;
+        let (name, _) = dbus::parse_text(&message, header.body_at)?;
         return Ok(String::from_utf8_lossy(name).into_owned());
     }
     Err(create_timeout_error())
@@ -336,14 +336,14 @@ fn write_text_entry(body: &mut Vec<u8>, key: &str, value: &str) {
     body.push(0);
 }
 
-fn read_response_code(message: &[u8], handle: &str) -> io::Result<Option<u32>> {
+fn parse_response_code(message: &[u8], handle: &str) -> io::Result<Option<u32>> {
     let header = dbus::parse_header(message)?;
     let is_response =
         header.kind == SIGNAL && header.member.as_deref() == Some(RESPONSE) && header.path.as_deref() == Some(handle);
     if !is_response {
         return Ok(None);
     }
-    dbus::read_u32(message, header.body_at).map(Some)
+    dbus::parse_u32(message, header.body_at).map(Some)
 }
 
 fn wait_for_response(bus: &mut UnixStream, handle: &str) -> io::Result<u32> {
@@ -355,7 +355,7 @@ fn wait_for_response(bus: &mut UnixStream, handle: &str) -> io::Result<u32> {
         }
         bus.set_read_timeout(Some(left))?;
         let message = read_portal_message(bus)?;
-        if let Some(code) = read_response_code(&message, handle)? {
+        if let Some(code) = parse_response_code(&message, handle)? {
             return Ok(code);
         }
     }
@@ -412,28 +412,28 @@ mod tests {
     #[test]
     fn a_portal_reply_and_signal_give_their_setting_and_a_damaged_one_never_panics() {
         assert_eq!(
-            read_setting_reply(READ_ONE_REPLY, RECORDED_REPLY_SERIAL).expect("the reply the portal sent"),
+            parse_setting_reply(READ_ONE_REPLY, RECORDED_REPLY_SERIAL).expect("the reply the portal sent"),
             Some((COLOR_SCHEME, Some(PREFER_DARK)))
         );
         assert_eq!(
-            read_setting_reply(READ_ONE_REPLY, RECORDED_REPLY_SERIAL + 1).expect("the reply the portal sent"),
+            parse_setting_reply(READ_ONE_REPLY, RECORDED_REPLY_SERIAL + 1).expect("the reply the portal sent"),
             None
         );
         assert_eq!(
-            read_setting_changed(DARK_SETTING_CHANGED).expect("the signal the portal sent"),
+            parse_setting_changed(DARK_SETTING_CHANGED).expect("the signal the portal sent"),
             Some((COLOR_SCHEME, PREFER_DARK))
         );
         for message in [READ_ONE_REPLY, DARK_SETTING_CHANGED] {
             for len in 0..message.len() {
-                let _ = read_setting_reply(&message[..len], RECORDED_REPLY_SERIAL);
-                let _ = read_setting_changed(&message[..len]);
+                let _ = parse_setting_reply(&message[..len], RECORDED_REPLY_SERIAL);
+                let _ = parse_setting_changed(&message[..len]);
             }
             for index in 0..message.len() {
                 for flip in BIT_FLIPS {
                     let mut damaged = message.to_vec();
                     damaged[index] ^= flip;
-                    let _ = read_setting_reply(&damaged, RECORDED_REPLY_SERIAL);
-                    let _ = read_setting_changed(&damaged);
+                    let _ = parse_setting_reply(&damaged, RECORDED_REPLY_SERIAL);
+                    let _ = parse_setting_changed(&damaged);
                 }
             }
         }
@@ -464,25 +464,25 @@ mod tests {
                 &body,
             );
             let header = dbus::parse_header(&message).unwrap();
-            let (parent, next) = dbus::read_text(&message, header.body_at).unwrap();
-            let (uri, next) = dbus::read_text(&message, next).unwrap();
+            let (parent, next) = dbus::parse_text(&message, header.body_at).unwrap();
+            let (uri, next) = dbus::parse_text(&message, next).unwrap();
             assert_eq!((parent, uri), (&b""[..], url.as_bytes()));
             let length_at = next.next_multiple_of(4);
-            let length = dbus::read_u32(&message, length_at).unwrap() as usize;
+            let length = dbus::parse_u32(&message, length_at).unwrap() as usize;
             let mut entry_at = (length_at + 4).next_multiple_of(8);
             assert_eq!(entry_at + length, message.len());
             let mut entries = Vec::new();
             while entry_at < message.len() {
-                let (key, value_at) = dbus::read_text(&message, entry_at).unwrap();
+                let (key, value_at) = dbus::parse_text(&message, entry_at).unwrap();
                 let value = match message[value_at + 1] {
                     b's' => {
-                        let (text, next) = dbus::read_text(&message, value_at + 3).unwrap();
+                        let (text, next) = dbus::parse_text(&message, value_at + 3).unwrap();
                         entry_at = next;
                         String::from_utf8_lossy(text).into_owned()
                     }
                     b'b' => {
                         entry_at = (value_at + 3).next_multiple_of(4) + 4;
-                        let flag = dbus::read_variant_number(&message, value_at).unwrap();
+                        let flag = dbus::parse_variant_number(&message, value_at).unwrap();
                         flag.unwrap().to_string()
                     }
                     other => panic!("a variant of the type {other}"),
@@ -511,10 +511,10 @@ mod tests {
             message
         };
         for code in [RESPONSE_SUCCESS, RESPONSE_CANCELLED, 2] {
-            assert_eq!(read_response_code(&response(&path, code), &path).unwrap(), Some(code));
+            assert_eq!(parse_response_code(&response(&path, code), &path).unwrap(), Some(code));
         }
         let other = format_request_path(":1.42", "nak_4");
-        assert_eq!(read_response_code(&response(&other, 0), &path).unwrap(), None);
+        assert_eq!(parse_response_code(&response(&other, 0), &path).unwrap(), None);
     }
 
     // Catches a read of the bus past its timeout that reaches the Console as a busy resource.

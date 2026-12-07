@@ -948,7 +948,7 @@ fn consume_tcp(client: &mut TcpClient, stream: u32, now: Instant) {
     client
         .link
         .mux_mut()
-        .on_bytes_consumed(stream, u32::MAX, MUX_FILE_INITIAL_CREDIT, true, now);
+        .handle_bytes_consumed(stream, u32::MAX, MUX_FILE_INITIAL_CREDIT, true, now);
 }
 
 fn finish_quic(harness: &mut Harness, client: &mut QuicClient, stream: StreamId) {

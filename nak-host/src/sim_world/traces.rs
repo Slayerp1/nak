@@ -64,14 +64,14 @@ fn a_failed_refresh_of_fetch_swr_keeps_the_answer_and_its_degraded_mark() {
     let now = Instant::now();
     guest.run_frame(now, FRAME_US, |ui| query.fetch_swr(ui, "/feed"));
     let first = net.take_call_tickets();
-    guest.finish_call(first[0], answer_text(b"old", CQE_DEGRADED | CQE_UTF8));
+    guest.complete_call(first[0], answer_text(b"old", CQE_DEGRADED | CQE_UTF8));
     guest.run_frame(now, 2 * FRAME_US, |ui| query.fetch_swr(ui, "/feed"));
     let shown = HeldAnswer::read(&query);
     assert_eq!(shown.bytes.as_deref(), Some(&b"old"[..]));
     query.invalidate();
     guest.run_frame(now, 3 * FRAME_US, |ui| query.fetch_swr(ui, "/feed"));
     let refresh = net.take_call_tickets();
-    guest.finish_call(refresh[0], CallResult::fail(TRANSPORT_ERR_TIMEOUT));
+    guest.complete_call(refresh[0], CallResult::fail(TRANSPORT_ERR_TIMEOUT));
     guest.run_frame(now, 4 * FRAME_US, |ui| query.fetch_swr(ui, "/feed"));
     check_held_answer(&shown, &HeldAnswer::read(&query), false);
 }
@@ -144,7 +144,7 @@ fn a_new_handle_takes_an_idle_action_ahead_of_an_untaken_result() {
     let mut at_us = FRAME_US;
     guest.run_frame(now, at_us, |ui| assert!(unread.send(ui, "/save", b"")));
     let sent = net.take_call_tickets();
-    guest.finish_call(sent[0], answer_text(b"saved", CQE_UTF8));
+    guest.complete_call(sent[0], answer_text(b"saved", CQE_UTF8));
     at_us += FRAME_US;
     guest.run_frame(now, at_us, |_| {});
     at_us += 500_000;
@@ -161,7 +161,7 @@ fn a_new_handle_takes_an_idle_action_ahead_of_an_untaken_result() {
             }
         });
         for ticket in net.take_call_tickets() {
-            guest.finish_call(ticket, answer_text(b"x", CQE_UTF8));
+            guest.complete_call(ticket, answer_text(b"x", CQE_UTF8));
         }
     }
     at_us += 2_000_000;
@@ -187,14 +187,14 @@ fn a_stream_raised_by_set_buffer_bytes_after_oversized_opens_again() {
     let now = Instant::now();
     guest.run_frame(now, FRAME_US, |ui| stream.open(ui, "/feed"));
     let open = net.take_call_tickets();
-    guest.finish_call(open[0], stream_head());
+    guest.complete_call(open[0], stream_head());
     guest.run_frame(now, 2 * FRAME_US, |ui| {
         stream.open(ui, "/feed");
         assert!(stream.next_msg(ui).is_none());
     });
     let mut message = 100_000u32.to_le_bytes().to_vec();
     message.extend_from_slice(b"head of a long message");
-    guest.finish_call(open[0], stream_chunk(&message, true));
+    guest.complete_call(open[0], stream_chunk(&message, true));
     let mut ended = None;
     guest.run_frame(now, 3 * FRAME_US, |ui| {
         stream.open(ui, "/feed");
@@ -281,7 +281,7 @@ fn run_cancelled_read(chunk_first: bool, last: CallResult) -> Vec<SeenCompletion
         now,
     );
     let ticket = net.take_call_tickets()[0];
-    guest.finish_call(ticket, stream_head());
+    guest.complete_call(ticket, stream_head());
     let head = guest.take_completions();
     let handle = head[0].cqe.handle;
     seen.extend(head.iter().map(see));
@@ -293,11 +293,11 @@ fn run_cancelled_read(chunk_first: bool, last: CallResult) -> Vec<SeenCompletion
         now,
     );
     if chunk_first {
-        guest.finish_call(ticket, last.clone());
+        guest.complete_call(ticket, last.clone());
     }
     guest.submit(build_cancel(2), &[], &[], Vec::new(), now);
     if !chunk_first {
-        guest.finish_call(ticket, last);
+        guest.complete_call(ticket, last);
     }
     seen.extend(guest.take_completions().iter().map(see));
     guest.submit(

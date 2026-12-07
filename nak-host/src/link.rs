@@ -59,7 +59,7 @@ pub fn resolve_route((address, slug): (&GuestAddress, &str), parts: RouteParts<'
         }
         GuestAddress::File { path, route } => {
             let joined = join_route(route, parts);
-            split_route(&joined).check().ok()?;
+            split_route(&joined).validate().ok()?;
             Some(GuestAddress::File {
                 path: path.clone(),
                 route: joined,

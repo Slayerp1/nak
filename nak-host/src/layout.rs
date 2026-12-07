@@ -1156,7 +1156,7 @@ impl CapturedFrame {
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
         let ctx = arena.read_frame_context();
-        check_frame_output(&ctx, viewport)?;
+        validate_frame_output(&ctx, viewport)?;
         let frame_bytes_used = ctx.frame_bytes_used;
         self.frame_bytes_used = frame_bytes_used;
         let readable_tail = arena.calculate_readable_tail(frame_bytes_used);
@@ -1258,7 +1258,7 @@ impl CapturedFrame {
                     self.collect_watched(max_watch_entries(arena.frame_arena_size()) as usize)?;
                 }
                 if !self.scroll_containers.is_empty() {
-                    self.check_scroll_ids()?;
+                    self.validate_scroll_ids()?;
                     let count = self.scroll_containers.len();
                     self.scroll_anchors.resize(count, Anchor::default());
                 }
@@ -1558,7 +1558,7 @@ pub fn capture_header_output(
     sqes: &mut SqeList,
 ) -> Result<HeaderOutput, LayoutError> {
     let ctx = arena.read_frame_context();
-    check_frame_output(&ctx, viewport)?;
+    validate_frame_output(&ctx, viewport)?;
     if !arena.frame_fits(ctx.element_count, ctx.frame_bytes_used) {
         return Err(LayoutError::FrameArenaOverlap {
             element_count: ctx.element_count,
@@ -1970,7 +1970,7 @@ impl LayoutSolver {
     pub fn clear(&mut self) {
         self.compact.clear();
         self.frame.clear();
-        self.forget_solve();
+        self.clear_solve();
     }
 
     pub fn begin_host_frame(&mut self, hot_id: u64) -> Ui<&mut LayoutSolver> {
@@ -1995,13 +1995,13 @@ impl LayoutSolver {
     }
 
     pub fn swap_frame(&mut self, frame: &mut CapturedFrame) {
-        self.forget_solve();
+        self.clear_solve();
         mem::swap(&mut self.frame, frame);
     }
 
     /// Leaves the frame unsolved, so the next `solve` runs every part again and no reader finds the nodes, the visible
     /// elements, the field or the caret of the solve before.
-    pub(crate) fn forget_solve(&mut self) {
+    pub(crate) fn clear_solve(&mut self) {
         if self.compact.is_dirty() {
             self.restore_compacted();
         }
@@ -2309,7 +2309,7 @@ impl LayoutSolver {
             }
         }
         if has_changed {
-            self.forget_solve();
+            self.clear_solve();
         }
         has_changed
     }
@@ -2337,7 +2337,7 @@ impl LayoutSolver {
             .map(|picture| picture.size_word = 0)
             .count();
         if broken > 0 {
-            self.forget_solve();
+            self.clear_solve();
         }
         broken > 0
     }
@@ -7385,7 +7385,7 @@ impl Pass0Visitor<'_> {
 // @SECURITY A reserved output bit fails the frame, so a guest built for a later Host does not run here with a part
 // of its output dropped. The viewport comes from the context the Host kept, since a guest can write a false one into the
 // arena, and a range that leaves out the viewport would run `render()` on every frame
-fn check_frame_output(ctx: &FrameContext, viewport: [u16; 2]) -> Result<(), LayoutError> {
+fn validate_frame_output(ctx: &FrameContext, viewport: [u16; 2]) -> Result<(), LayoutError> {
     if (ctx.output_flags & !FRAME_OUTPUT_ACTIVE_BITS) != 0 {
         cold_path();
         return Err(LayoutError::InvalidFrameOutput);

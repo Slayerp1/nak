@@ -525,7 +525,7 @@ impl ScrollStates {
         }
     }
 
-    pub fn forget_offsets(&mut self) {
+    pub fn clear_offsets(&mut self) {
         self.by_id.clear();
         self.kept_ids.clear();
         self.target = None;

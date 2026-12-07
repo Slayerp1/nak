@@ -141,7 +141,7 @@ pub fn play_mux(data: &[u8]) {
                 let held = unread.entry(stream_id).or_default();
                 let count = u64::from(want).min(*held) as u32;
                 *held -= u64::from(count);
-                mux.on_bytes_consumed(stream_id, count, desired, is_forced, now);
+                mux.handle_bytes_consumed(stream_id, count, desired, is_forced, now);
                 Ok(Vec::new())
             }
             7 => {
@@ -352,7 +352,7 @@ pub fn play_mux_pair(data: &[u8]) {
         );
         for &stream_id in requests.keys() {
             let count = client_unread.insert(stream_id, 0).unwrap_or(0);
-            client.on_bytes_consumed(stream_id, count, MUX_MAX_RESP_STREAM_CREDIT, false, now);
+            client.handle_bytes_consumed(stream_id, count, MUX_MAX_RESP_STREAM_CREDIT, false, now);
         }
         if client_len > 0 || server_len > 0 {
             quiet_rounds = 0;
@@ -522,13 +522,13 @@ fn consume_server_reads(server: &mut TcpMux, exchanges: &mut BTreeMap<u32, Serve
         } else {
             MUX_INITIAL_REQ_STREAM_CREDIT
         };
-        server.on_bytes_consumed(stream_id, count, window, false, now);
+        server.handle_bytes_consumed(stream_id, count, window, false, now);
     }
 }
 
 fn consume_client_reads(client: &mut TcpMux, unread: &mut HashMap<u32, u32>, now: Instant) {
     for (&stream_id, count) in unread.iter_mut() {
-        client.on_bytes_consumed(stream_id, std::mem::take(count), MUX_MAX_RESP_STREAM_CREDIT, false, now);
+        client.handle_bytes_consumed(stream_id, std::mem::take(count), MUX_MAX_RESP_STREAM_CREDIT, false, now);
     }
 }
 

@@ -912,7 +912,7 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
     }
     let slug = core::str::from_utf8(slug).map_err(|_| CatalogError::InvalidSlug)?;
     let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
-    let entry = match read_metadata(&header, trailing_tlv) {
+    let entry = match parse_metadata(&header, trailing_tlv) {
         Some(metadata) => CatalogItem::Readable(CatalogEntry {
             slug,
             header,
@@ -929,7 +929,7 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
 
 // The caps and text rules belong to the `abi_version` of an image, so an app this client cannot read is hidden whatever
 // fails, keeping a newer or malformed entry from breaking the whole catalog
-fn read_metadata<'a>(header: &NakHeader, trailing_tlv: &'a [u8]) -> Option<TlvMetadata<'a>> {
+fn parse_metadata<'a>(header: &NakHeader, trailing_tlv: &'a [u8]) -> Option<TlvMetadata<'a>> {
     SectionLayout::from_header(header).ok()?;
     parse_trailing_tlv(trailing_tlv).ok()
 }

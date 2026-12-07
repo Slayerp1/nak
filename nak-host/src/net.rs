@@ -86,7 +86,7 @@ pub struct CallRequest {
     pub wire_op      : u8,
     /// Validated `SQE_*` bitmask.
     pub flags        : u16,
-    /// Monotonic guest instance id matched by `NetClient::drop_instance`.
+    /// Monotonic guest instance id matched by `NetClient::cancel_instance`.
     pub instance     : u64,
     pub slug         : String,
     /// Request path and query with any `#fragment` stripped.
@@ -481,8 +481,8 @@ impl NetClient {
 
     /// Cancels in-flight calls for `instance` without emitting results. Any `ACTION` whose full request already left stays
     /// open briefly until its response header arrives so the server handler is not aborted.
-    pub fn drop_instance(&self, instance: u64) {
-        self.send_if_running(Command::DropInstance { instance });
+    pub fn cancel_instance(&self, instance: u64) {
+        self.send_if_running(Command::CancelInstance { instance });
     }
 
     fn lock_images(&self) -> MutexGuard<'_, ImageCache> {

@@ -136,7 +136,7 @@ fn every_damaged_form_of_the_file_fails_every_nak_address() {
         let dir = TempDir::create("pins-damaged-form");
         fs::write(dir.path.join(PINS_FILE_NAME), &bytes).unwrap();
         let mut store = open_store(&dir);
-        let checked = store.check_load(&remote);
+        let checked = store.validate_load(&remote);
         assert!(
             matches!(checked, Err(LoadError::PinStore(PinStoreError::Damaged(_)))),
             "{name}: {checked:?}"
@@ -150,7 +150,7 @@ fn every_damaged_form_of_the_file_fails_every_nak_address() {
     }
     let dir = TempDir::create("pins-damaged-folder");
     fs::create_dir(dir.path.join(PINS_FILE_NAME)).unwrap();
-    let checked = open_store(&dir).check_load(&remote);
+    let checked = open_store(&dir).validate_load(&remote);
     assert!(matches!(checked, Err(LoadError::PinStore(PinStoreError::Damaged(_)))));
 }
 
@@ -167,13 +167,13 @@ fn a_damaged_file_is_set_aside_under_the_seconds_of_the_press_and_the_next_load_
     let mut store = open_store(&dir);
     store.read_unix_secs = || LATER_SECS;
     let remote = parse_remote(PUBLIC_ADDRESS);
-    assert!(store.check_load(&remote).is_err());
+    assert!(store.validate_load(&remote).is_err());
     store.set_damaged_file_aside().unwrap();
     let second_name = format!("{DAMAGED_PREFIX}{LATER_SECS}-2{DAMAGED_SUFFIX}");
     assert_eq!(fs::read(dir.path.join(&second_name)).unwrap(), damaged);
     assert!(!path.exists());
     assert!(store.is_unread());
-    assert_eq!(store.check_load(&remote), Ok(None));
+    assert_eq!(store.validate_load(&remote), Ok(None));
     assert_eq!(
         store.record_load(&remote, &build_test_image(KEY_A, 1)),
         Ok(KeyStatus::FirstVisit)
@@ -182,14 +182,14 @@ fn a_damaged_file_is_set_aside_under_the_seconds_of_the_press_and_the_next_load_
 
     fs::write(&path, &damaged).unwrap();
     let mut stale = open_store(&dir);
-    assert!(stale.check_load(&remote).is_err());
+    assert!(stale.validate_load(&remote).is_err());
     let repaired = encode_file(&[(KIND_HOST_PIN, build_host_pin("example.org", 443, KEY_B))]);
     fs::write(&path, &repaired).unwrap();
     let before = read_file_names(&dir);
     stale.set_damaged_file_aside().unwrap();
     assert_eq!(read_file_names(&dir), before);
     assert_eq!(read_file(&dir), repaired);
-    assert!(stale.check_load(&remote).unwrap().is_some());
+    assert!(stale.validate_load(&remote).unwrap().is_some());
 }
 
 // Catches an older nak that writes over a file of a newer reader version, or reads it as damaged and offers to set it aside
@@ -201,7 +201,7 @@ fn a_file_of_a_newer_reader_version_closes_nak_addresses_and_keeps_its_bytes() {
     fs::write(dir.path.join(PINS_FILE_NAME), &newer).unwrap();
     let mut store = open_store(&dir);
     let remote = parse_remote(PUBLIC_ADDRESS);
-    let refused = store.check_load(&remote);
+    let refused = store.validate_load(&remote);
     assert_eq!(refused, Err(LoadError::PinStore(PinStoreError::Newer)));
     assert!(refused.unwrap_err().to_string().contains("newer nak"));
     let recorded = store.record_load(&remote, &build_test_image(KEY_A, 1));
@@ -241,7 +241,7 @@ fn unknown_records_and_the_bytes_after_known_fields_survive_a_write_of_this_buil
     fs::write(dir.path.join(PINS_FILE_NAME), &file).unwrap();
     let mut store = open_store(&dir);
     let private = parse_remote("nak://192.168.1.5/app");
-    assert_eq!(store.check_load(&private), Ok(None));
+    assert_eq!(store.validate_load(&private), Ok(None));
     assert!(store.is_unread());
     let other = parse_remote("nak://other.example.org/app");
     assert_eq!(
@@ -339,11 +339,11 @@ fn a_write_in_flight_keeps_its_pin_and_a_failed_write_goes_out_again_ahead_of_th
     });
     fs::write(dir.path.join(PINS_FILE_NAME), elsewhere.encode()).unwrap();
     assert!(first.in_flight.is_some());
-    assert!(first.check_load(&two).unwrap().is_some());
+    assert!(first.validate_load(&two).unwrap().is_some());
     drop(lock);
     first.wait_for_writes();
     for remote in [&one, &two, &three] {
-        assert!(first.check_load(remote).unwrap().is_some());
+        assert!(first.validate_load(remote).unwrap().is_some());
     }
 
     let temporary = dir.path.join(format!("{PINS_FILE_NAME}.tmp"));
@@ -352,8 +352,8 @@ fn a_write_in_flight_keeps_its_pin_and_a_failed_write_goes_out_again_ahead_of_th
     record(&mut first, &four, KEY_A, 1);
     first.wait_for_writes();
     assert!(first.write_error().is_some());
-    assert!(first.check_load(&four).unwrap().is_some());
-    assert!(first.check_load(&one).unwrap().is_some());
+    assert!(first.validate_load(&four).unwrap().is_some());
+    assert!(first.validate_load(&one).unwrap().is_some());
     trust_server_key(&mut first, &four, KEY_B);
     first.wait_for_writes();
     assert!(matches!(
@@ -382,7 +382,7 @@ fn a_change_whose_write_failed_reaches_the_file_when_the_store_drops() {
     assert!(store.write_error().is_some());
     fs::remove_dir(&temporary).unwrap();
     drop(store);
-    let saved = open_store(&dir).check_load(&remote).unwrap();
+    let saved = open_store(&dir).validate_load(&remote).unwrap();
     assert_eq!(saved.and_then(|pin| pin.host).map(|pin| pin.genesis), Some(KEY_A));
 }
 
@@ -406,7 +406,7 @@ fn a_store_past_16_mib_keeps_the_file_it_has_and_reports_the_write() {
     record(&mut store, &remote, KEY_A, 1);
     store.wait_for_writes();
     assert!(store.write_error().is_some());
-    assert!(store.check_load(&remote).unwrap().is_some());
+    assert!(store.validate_load(&remote).unwrap().is_some());
     assert!(read_file(&dir) == file);
 }
 
@@ -424,9 +424,9 @@ fn a_valid_file_put_back_over_a_damaged_one_reads_again() {
     let remote = parse_remote(PUBLIC_ADDRESS);
     for damaged in [damaged_record, damaged_trailer] {
         fs::write(&path, &damaged).unwrap();
-        assert!(store.check_load(&remote).is_err());
+        assert!(store.validate_load(&remote).is_err());
         fs::write(&path, &valid).unwrap();
-        let saved = store.check_load(&remote).unwrap();
+        let saved = store.validate_load(&remote).unwrap();
         assert_eq!(saved.and_then(|pin| pin.host).map(|pin| pin.genesis), Some(KEY_A));
     }
 }
@@ -501,7 +501,7 @@ fn a_catalog_pins_its_host_without_a_floor_and_checks_the_saved_key() {
     let mut reread = open_store(&dir);
     assert_eq!(
         reread
-            .check_load(&remote)
+            .validate_load(&remote)
             .unwrap()
             .and_then(|pin| pin.host)
             .map(|pin| pin.genesis),
@@ -580,7 +580,7 @@ fn addresses_outside_the_store_leave_it_unread_and_its_folder_empty() {
         "nak://100.64.0.1/app",
     ] {
         let remote = parse_remote(address);
-        assert_eq!(store.check_load(&remote), Ok(None), "{address}");
+        assert_eq!(store.validate_load(&remote), Ok(None), "{address}");
         assert_eq!(store.record_load(&remote, &image), Ok(KeyStatus::Unsaved), "{address}");
         let linked = parse_remote(&format!("{address}?nak-key={}", "a1".repeat(32)));
         assert_eq!(store.record_load(&linked, &image), Ok(KeyStatus::Verified), "{address}");
@@ -611,7 +611,7 @@ fn the_date_of_a_pin_is_its_utc_day_and_a_replaced_pin_carries_the_time_of_the_r
     store.read_unix_secs = || LATER_SECS;
     trust_server_key(&mut store, &remote, KEY_B);
     store.wait_for_writes();
-    let pin = store.check_load(&remote).unwrap().unwrap();
+    let pin = store.validate_load(&remote).unwrap().unwrap();
     assert_eq!(pin.host.unwrap().pinned_at, LATER_SECS);
 }
 
@@ -630,7 +630,10 @@ fn a_change_of_the_same_length_by_another_window_is_seen_through_the_trailer() {
     trust_server_key(&mut second, &remote, KEY_B);
     second.wait_for_writes();
     assert_eq!(read_file(&dir).len(), length);
-    assert_eq!(first.check_load(&remote).unwrap().unwrap().host.unwrap().genesis, KEY_B);
+    assert_eq!(
+        first.validate_load(&remote).unwrap().unwrap().host.unwrap().genesis,
+        KEY_B
+    );
     let app = APP_A;
     assert_eq!(first.pins.floors[&app].value, 2);
 }
@@ -650,7 +653,7 @@ fn a_press_on_a_stale_page_leaves_the_store_and_setting_aside_drops_only_a_damag
     assert!(store.in_flight.is_none());
     assert!(store.pending.is_empty());
     assert!(matches!(
-        store.check_load(&remote),
+        store.validate_load(&remote),
         Err(LoadError::PinStore(PinStoreError::Damaged(_)))
     ));
     assert_eq!(read_file(&dir), damaged);
@@ -668,7 +671,7 @@ fn a_press_on_a_stale_page_leaves_the_store_and_setting_aside_drops_only_a_damag
 
     fs::write(dir.path.join(PINS_FILE_NAME), &damaged).unwrap();
     trust_server_key(&mut store, &remote, KEY_B);
-    assert!(store.check_load(&remote).is_err());
+    assert!(store.validate_load(&remote).is_err());
     store.set_damaged_file_aside().unwrap();
     assert!(store.pending.is_empty());
     assert_eq!(store.write_error(), None);
@@ -690,7 +693,7 @@ fn a_file_damaged_under_the_writer_damages_the_store_and_its_batch_lands_once_th
     assert!(matches!(store.error, Some(PinStoreError::Damaged(_))));
     assert_eq!(read_file(&dir), damaged);
     fs::remove_file(dir.path.join(PINS_FILE_NAME)).unwrap();
-    assert!(store.check_load(&one).unwrap().is_some());
+    assert!(store.validate_load(&one).unwrap().is_some());
     record(&mut store, &two, KEY_A, 1);
     store.wait_for_writes();
     let pins = Pins::parse(&read_file(&dir)).unwrap();
@@ -728,7 +731,7 @@ fn a_store_follows_a_handover_and_refuses_an_older_signing_key_and_a_fork_on_eve
         };
         assert_eq!(store.record_host(remote, &shown), Err(refused), "{name}");
     }
-    assert_eq!(store.check_load(&other), Ok(None));
+    assert_eq!(store.validate_load(&other), Ok(None));
 
     assert_eq!(
         store.record_host(&remote, &id(&[k0, k1, k2, k3])),
@@ -772,7 +775,7 @@ fn a_window_that_read_an_older_position_does_not_move_the_saved_position_to_a_fo
     let id = build_chain_identity;
     first.record_host(&remote, &id(&[k0, k1])).unwrap();
     first.wait_for_writes();
-    assert!(second.check_load(&remote).unwrap().is_some());
+    assert!(second.validate_load(&remote).unwrap().is_some());
     let lock = take_file_lock(&dir);
     second.record_host(&other, &id(&[k0, k1])).unwrap();
     assert_eq!(
@@ -818,7 +821,7 @@ fn a_trust_on_a_page_the_store_moved_past_changes_no_saved_key() {
     ];
     for page in stale_pages {
         store.trust_key(&remote, &page);
-        assert_eq!(store.check_load(&remote), Ok(moved), "{page:?}");
+        assert_eq!(store.validate_load(&remote), Ok(moved), "{page:?}");
     }
     let current = id(&[k0, k1, fork]).id;
     store.trust_key(
@@ -829,7 +832,7 @@ fn a_trust_on_a_page_the_store_moved_past_changes_no_saved_key() {
             is_downgrade: false,
         },
     );
-    let position = store.check_load(&remote).unwrap().and_then(|pin| pin.position);
+    let position = store.validate_load(&remote).unwrap().and_then(|pin| pin.position);
     assert_eq!(position, Some(current));
 }
 

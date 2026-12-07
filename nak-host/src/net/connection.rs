@@ -22,7 +22,7 @@ use rustls_pki_types::CertificateDer;
 use nak_abi::wire::MAX_STREAM_CHUNK_BYTES;
 use nak_transport::{
     KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux, TlsMuxError, Transport, UdpPort,
-    read_peer_delegation, rearm_writable,
+    parse_peer_delegation, rearm_writable,
 };
 
 use super::{LoadError, PublisherChain};
@@ -149,7 +149,7 @@ impl Conn {
 
     /// Drops the request bytes and the read allowances of the early streams of a QUIC connection whose server rejected
     /// 0-RTT, since the server did not open those streams and their jobs go out again on 1-RTT.
-    pub(super) fn forget_early(&mut self) {
+    pub(super) fn clear_early(&mut self) {
         if let Link::Quic(quic) = &mut self.link {
             quic.unsent.clear();
             quic.demands.clear();
@@ -208,7 +208,7 @@ impl Conn {
     pub(super) fn consume(&mut self, stream: StreamKey, len: usize, window: u32, now: Instant) {
         match (&mut self.link, stream) {
             (Link::Tcp(tcp), StreamKey::Tcp(stream)) => {
-                (tcp.link.mux_mut()).on_bytes_consumed(stream, len as u32, window, false, now);
+                (tcp.link.mux_mut()).handle_bytes_consumed(stream, len as u32, window, false, now);
             }
             (Link::Quic(quic), StreamKey::Quic(stream)) => {
                 let _ = (quic.connection.recv_stream(stream)).set_window(VarInt::from_u32(window));
@@ -220,7 +220,7 @@ impl Conn {
     pub(super) fn grant_claimed_window(&mut self, stream: StreamKey, window: u32, now: Instant) {
         match (&mut self.link, stream) {
             (Link::Tcp(tcp), StreamKey::Tcp(stream)) => {
-                (tcp.link.mux_mut()).on_bytes_consumed(stream, 0, window, true, now);
+                (tcp.link.mux_mut()).handle_bytes_consumed(stream, 0, window, true, now);
             }
             (Link::Quic(quic), StreamKey::Quic(stream)) => {
                 let window = if window > MAX_STREAM_CHUNK_BYTES {
@@ -902,18 +902,18 @@ fn read_quic_delegation(connection: &Connection, now_secs: u64) -> Result<(Publi
         .peer_identity()
         .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
         .ok_or_else(|| AttemptError::Tls("BadCertificate".to_owned()))?;
-    read_delegation_keys(&certs, now_secs)
+    parse_delegation_keys(&certs, now_secs)
 }
 
 fn read_tcp_delegation(tls: &rustls::Connection, now_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
     let certs = tls
         .peer_certificates()
         .ok_or_else(|| AttemptError::Tls("BadCertificate".to_owned()))?;
-    read_delegation_keys(certs, now_secs)
+    parse_delegation_keys(certs, now_secs)
 }
 
-fn read_delegation_keys(certs: &[CertificateDer<'_>], now_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
-    let delegation = read_peer_delegation(certs, now_secs).map_err(|error| match error {
+fn parse_delegation_keys(certs: &[CertificateDer<'_>], now_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
+    let delegation = parse_peer_delegation(certs, now_secs).map_err(|error| match error {
         PeerDelegationError::NotValidAt(_) => AttemptError::Tls("CertificateExpired".to_owned()),
         _ => AttemptError::Tls("BadCertificate".to_owned()),
     })?;

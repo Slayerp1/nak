@@ -1033,7 +1033,7 @@ fn a_tcp_reply_whose_last_chunk_waits_in_the_mux_keeps_its_exchange_until_its_st
     };
     tcp.link
         .mux_mut()
-        .on_bytes_consumed(stream, 0, MUX_FILE_INITIAL_CREDIT, true, harness.now);
+        .handle_bytes_consumed(stream, 0, MUX_FILE_INITIAL_CREDIT, true, harness.now);
     events.extend(harness.pump_tcp(tcp));
     assert!(holder.find_exchange(&harness).is_none(), "the drain ends the exchange");
     assert_eq!(

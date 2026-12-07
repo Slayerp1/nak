@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::guest_net::{GuestNet, RequestLog, is_valid_request_path};
 use crate::encoded_images::{
-    BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES, PrefixSize, read_prefix_size,
+    BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES, PrefixSize, parse_prefix_size,
 };
 use crate::layout::{InvalidTarget, LayoutSolver};
 use crate::net::CallResult;
@@ -160,7 +160,7 @@ impl PathImages {
             entry.is_header_current = false;
             let mut rebinds = false;
             if entry.size_word == 0 {
-                match read_prefix_size(&bytes) {
+                match parse_prefix_size(&bytes) {
                     PrefixSize::Size(size_word) => {
                         entry.size_word = size_word;
                         rebinds = true;
@@ -203,7 +203,7 @@ impl PathImages {
         let Some(&generation) = self.tickets.get(&ticket) else {
             return false;
         };
-        match read_prefix_size(prefix) {
+        match parse_prefix_size(prefix) {
             PrefixSize::Size(size_word) => {
                 let entry = self.entries.get_mut(&generation).expect("a ticket names its entry");
                 mem::replace(&mut entry.size_word, size_word) != size_word

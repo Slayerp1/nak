@@ -575,7 +575,7 @@ impl SharedLimits {
         }
         if !try_increment_bounded(&self.upstream_sockets, self.max_upstream_sockets) {
             if let Some(ip) = ip_counters {
-                self.take_back_ip_count(&ip.upstream_sockets, ip);
+                self.restore_ip_count(&ip.upstream_sockets, ip);
             }
             return Err(Refusal::Server);
         }
@@ -602,7 +602,7 @@ impl SharedLimits {
         }
         if !try_increment_bounded(&self.open_files, self.max_open_files) {
             if let Some(ip) = ip_counters {
-                self.take_back_ip_count(&ip.files, ip);
+                self.restore_ip_count(&ip.files, ip);
             }
             return Err(Refusal::Server);
         }
@@ -627,7 +627,7 @@ impl SharedLimits {
         if let Some(refusal) = self.find_refusal(Gate::Start, bound, ip_counters, Ordering::Relaxed) {
             return Err(refusal);
         }
-        self.try_add_router_job(ip_counters, bound)
+        self.try_take_router_job_counts(ip_counters, bound)
     }
 
     /// Charges `len` bytes of a request head without a refusal, counted as waiting until its job passes its gate.
@@ -639,7 +639,7 @@ impl SharedLimits {
 
     /// Reserves the need of a request with a body, `len` bytes of its charged head and its body, as waiting bytes in a
     /// new guard when they fit.
-    pub(crate) fn try_reserve_body(
+    pub(crate) fn try_acquire_body(
         self: &Arc<Self>,
         ip_counters: Option<&Arc<IpCounters>>,
         len: usize,
@@ -653,7 +653,7 @@ impl SharedLimits {
         if let Some(refusal) = self.find_refusal(Gate::Body, len, ip_counters, Ordering::Relaxed) {
             return Err(refusal);
         }
-        self.try_add_body(ip_counters, len)
+        self.try_take_body_counts(ip_counters, len)
     }
 
     pub(crate) fn create_pass(self: &Arc<Self>, kind: GrantKind, ip_counters: Option<Arc<IpCounters>>) -> GatePass {
@@ -1088,7 +1088,7 @@ impl SharedLimits {
         }
         // @SECURITY Keep `per_ip` read-only before handshake `Connected` even when `is_validated` holds so spoofed
         // Initials carrying harvested `NEW_TOKEN`s cannot consume a victim IP's connection slots or handshake budget
-        if let Err(reason) = self.check_ip_room(ip_key, now) {
+        if let Err(reason) = self.validate_ip_room(ip_key, now) {
             return reject(reason);
         }
         // @SECURITY Cap validated half-open handshakes at one quarter of `max_connections` so banked `NEW_TOKEN` bursts
@@ -1113,8 +1113,8 @@ impl SharedLimits {
     }
 
     pub(crate) fn admit_tcp(self: &Arc<Self>, ip_key: IpKey, now: Instant) -> Result<PeerGuard, RejectionReason> {
-        self.try_count_link()?;
-        let counters = self.try_claim_ip(ip_key, now, true).inspect_err(|_| {
+        self.try_take_link()?;
+        let counters = self.try_take_ip(ip_key, now, true).inspect_err(|_| {
             self.active_links.fetch_sub(1, Ordering::Relaxed);
             self.active_connections.fetch_sub(1, Ordering::Relaxed);
         })?;
@@ -1124,7 +1124,7 @@ impl SharedLimits {
     /// Admits a socket of the gateway in front of a `Router` served as a backend under the caps of a TCP
     /// connection. Its guard does not claim an address, and each request binds the address that its gateway names.
     pub(crate) fn admit_gateway(self: &Arc<Self>) -> Result<PeerGuard, RejectionReason> {
-        self.try_count_link()?;
+        self.try_take_link()?;
         Ok(PeerGuard::new(self.clone(), None, PeerKind::Link))
     }
 
@@ -1348,7 +1348,7 @@ impl SharedLimits {
         (!self.has_server_room(gate, need, order)).then_some(Refusal::Server)
     }
 
-    fn try_add_router_job(&self, ip_counters: Option<&Arc<IpCounters>>, bound: usize) -> Result<(), Refusal> {
+    fn try_take_router_job_counts(&self, ip_counters: Option<&Arc<IpCounters>>, bound: usize) -> Result<(), Refusal> {
         let rules = self.rules;
         if let Some(ip) = ip_counters {
             // @SECURITY An address takes every free router slot, and each job reserves the bound of its route on the
@@ -1366,7 +1366,7 @@ impl SharedLimits {
                     job_passes(used, waiting, rules.ip_cap, bound, is_idle)
                 })
             {
-                self.take_back_ip_count(&ip.router_jobs, ip);
+                self.restore_ip_count(&ip.router_jobs, ip);
                 return Err(Refusal::Address);
             }
         }
@@ -1374,11 +1374,11 @@ impl SharedLimits {
             self.router_reserved_bytes.fetch_sub(reserved, Ordering::SeqCst);
             self.router_jobs.fetch_sub(jobs, Ordering::SeqCst);
             if jobs > 0 {
-                self.take_head_if_active(Gate::Start);
+                self.wake_head_if_active(Gate::Start);
             }
             self.release_scope_memory(0, bound, ip_counters);
             if let Some(ip) = ip_counters {
-                self.take_back_ip_count(&ip.router_jobs, ip);
+                self.restore_ip_count(&ip.router_jobs, ip);
             }
             Refusal::Server
         };
@@ -1404,7 +1404,7 @@ impl SharedLimits {
         Ok(())
     }
 
-    fn try_add_body(&self, ip_counters: Option<&Arc<IpCounters>>, len: usize) -> Result<(), Refusal> {
+    fn try_take_body_counts(&self, ip_counters: Option<&Arc<IpCounters>>, len: usize) -> Result<(), Refusal> {
         let rules = self.rules;
         if let Some(ip) = ip_counters {
             ip.waiting.fetch_add(len, Ordering::SeqCst);
@@ -1453,7 +1453,7 @@ impl SharedLimits {
             ip.waiting.fetch_sub(len, Ordering::SeqCst);
         }
         if self.is_head_active(Gate::Body) {
-            self.take_body_head_below(self.memory_used.load(Ordering::SeqCst), prev - len);
+            self.wake_body_head_below(self.memory_used.load(Ordering::SeqCst), prev - len);
         }
     }
 
@@ -1467,7 +1467,7 @@ impl SharedLimits {
         }
     }
 
-    fn try_count_link(&self) -> Result<(), RejectionReason> {
+    fn try_take_link(&self) -> Result<(), RejectionReason> {
         if self.active_connections.load(Ordering::Relaxed) >= self.limits.max_connections {
             return Err(RejectionReason::MaxConnections);
         }
@@ -1486,7 +1486,7 @@ impl SharedLimits {
         lock_ip_table(&self.per_ip[shard].0)
     }
 
-    fn check_ip_room(&self, ip_key: IpKey, now: Instant) -> Result<(), RejectionReason> {
+    fn validate_ip_room(&self, ip_key: IpKey, now: Instant) -> Result<(), RejectionReason> {
         let table = self.lock_ip_shard(ip_key);
         let Some(entry) = table.get(&ip_key) else {
             return Ok(());
@@ -1515,12 +1515,7 @@ impl SharedLimits {
             .clone()
     }
 
-    fn try_claim_ip(
-        &self,
-        ip_key: IpKey,
-        now: Instant,
-        check_memory: bool,
-    ) -> Result<Arc<IpCounters>, RejectionReason> {
+    fn try_take_ip(&self, ip_key: IpKey, now: Instant, check_memory: bool) -> Result<Arc<IpCounters>, RejectionReason> {
         let mut table = self.lock_ip_shard(ip_key);
         self.evict_idle_ips_if_full(&mut table, ip_key, now);
         let entry = table.entry(ip_key).or_insert_with(|| IpEntry::new(ip_key, now));
@@ -1582,11 +1577,11 @@ impl SharedLimits {
                     if active & gate_bit(gate) != 0
                         && gated < self.server_line(gate).gate_wake_below.load(Ordering::SeqCst)
                     {
-                        self.take_head(gate);
+                        self.wake_head(gate);
                     }
                 }
                 if active & gate_bit(Gate::Body) != 0 {
-                    self.take_body_head_below(used, waiting);
+                    self.wake_body_head_below(used, waiting);
                 }
             }
         }
@@ -1609,7 +1604,7 @@ impl SharedLimits {
             }
             self.settle_in_flight(gate, Some(ip));
         }
-        self.take_head_if_active(gate);
+        self.wake_head_if_active(gate);
         if let Some(ip) = ip_counters {
             self.wake_address(ip);
         }
@@ -1626,7 +1621,7 @@ impl SharedLimits {
 
     /// Takes back the count of `ip` that a refused acquire added, without the lock of a line, since the walk of a line
     /// runs the acquire under that lock. The caller outside the walk settles the flag after the refusal.
-    fn take_back_ip_count(&self, count: &AtomicUsize, ip: &IpCounters) {
+    fn restore_ip_count(&self, count: &AtomicUsize, ip: &IpCounters) {
         count.fetch_sub(1, Ordering::SeqCst);
         self.wake_address(ip);
     }
@@ -1766,25 +1761,25 @@ impl SharedLimits {
         }
     }
 
-    fn take_head_if_active(&self, gate: Gate) {
+    fn wake_head_if_active(&self, gate: Gate) {
         if self.is_head_active(gate) {
-            self.take_head(gate);
+            self.wake_head(gate);
         }
     }
 
     /// Takes the head of bodies when `used` and `waiting` are both under its values.
-    fn take_body_head_below(&self, used: usize, waiting: usize) {
+    fn wake_body_head_below(&self, used: usize, waiting: usize) {
         let line = self.server_line(Gate::Body);
         if used < line.memory_wake_below.load(Ordering::SeqCst)
             && waiting < line.waiting_wake_below.load(Ordering::SeqCst)
         {
-            self.take_head(Gate::Body);
+            self.wake_head(Gate::Body);
         }
     }
 
     /// Clears the bit of `gate` and wakes the thread of its head, once for the release that clears it. An install
     /// between the clear and the read of `head_worker` reads the counters again at its last step.
-    fn take_head(&self, gate: Gate) {
+    fn wake_head(&self, gate: Gate) {
         let bit = gate_bit(gate);
         if self.active_heads.fetch_and(!bit, Ordering::SeqCst) & bit != 0 {
             self.wake_worker(self.head_worker(gate));
@@ -1963,7 +1958,7 @@ impl PeerGuard {
             return Ok(());
         }
         let check_memory = self.ip_counters.is_none();
-        let counters = self.shared.try_claim_ip(ip_key, now, check_memory)?;
+        let counters = self.shared.try_take_ip(ip_key, now, check_memory)?;
         if self.ip_counters.is_none() {
             self.attach_ip_counters(counters);
         }
@@ -2510,7 +2505,7 @@ fn sweep_expired_ips(table: &mut HashMap<IpKey, IpEntry>, now: Instant) {
 
 #[cfg(test)]
 impl MemoryRules {
-    /// The fit of a body of `len` bytes as `try_reserve_body` applies it one counter at a time, exact on the global
+    /// The fit of a body of `len` bytes as `try_acquire_body` applies it one counter at a time, exact on the global
     /// cap, on the IP share and on the bound of waiting bytes. A body of `0` bytes skips the rule and waits at its gate.
     pub(crate) fn body_fits(&self, used: usize, waiting: usize, ip_used: usize, len: usize) -> bool {
         len == 0 || (self.fits_waiting(waiting, len) && self.fits_global(used, len) && self.fits_ip(ip_used, len))
@@ -2674,8 +2669,8 @@ impl CounterSnapshot {
 
 #[cfg(test)]
 impl PeerGuard {
-    pub(crate) fn try_reserve_body(&self, len: usize) -> Result<MemoryGuard, Refusal> {
-        self.shared.try_reserve_body(self.ip_counters.as_ref(), len)
+    pub(crate) fn try_acquire_body(&self, len: usize) -> Result<MemoryGuard, Refusal> {
+        self.shared.try_acquire_body(self.ip_counters.as_ref(), len)
     }
 }
 

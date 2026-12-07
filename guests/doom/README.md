@@ -1,6 +1,6 @@
 # doom
 
-DOOM as a NAK guest. The C code of [doomgeneric](https://github.com/ozkl/doomgeneric) and the shareware `doom1.wad` stay outside this repository.
+DOOM as a NAK guest. The C code of [doomgeneric](https://github.com/ozkl/doomgeneric) and the shareware `doom1.wad` stay outside this repository. The full source of `doom.nak`, doomgeneric included, is in [nak-labs/doomgeneric](https://github.com/nak-labs/doomgeneric).
 
 ## Build
 

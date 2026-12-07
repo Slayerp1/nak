@@ -15,9 +15,10 @@ pub const NAK_MAGIC: [u8; 4] = [0x15, b'N', b'A', b'K'];
 
 /// Domain separation prefix of the signed message, followed by `NakHeader[0..96]`, the SHA-256 of the payload and
 /// the trailing TLV.
-// @SECURITY Binds every signature to the `.nak` v2 format, so a signature the same key made for another protocol
-// or for the `nak-v1` layout never verifies as a `.nak` v2 image.
-pub const SIG_DOMAIN: &[u8; 7] = b"nak-v2\0";
+// @SECURITY Binds every signature to format 1 of the signed message, so a signature the same key made for another
+// protocol does not verify as a `.nak` image. The domain changes with the layout of that message, and a new
+// `ABI_VERSION` keeps it.
+pub const SIG_DOMAIN: &[u8; 7] = b"nak-v1\0";
 
 /// Leading `NakHeader` bytes covered by the signature (every field except `signature` itself).
 pub const SIGNED_HEADER_SIZE: usize = 96;

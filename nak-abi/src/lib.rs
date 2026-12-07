@@ -38,9 +38,9 @@ pub mod wire;
 pub mod fuzz;
 
 /// The oldest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs.
-pub const MIN_ABI_VERSION: u16 = 2;
+pub const MIN_ABI_VERSION: u16 = 1;
 /// The newest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs and `nak-pack` writes.
-pub const ABI_VERSION: u16 = 2;
+pub const ABI_VERSION: u16 = 1;
 
 /// Hex string length (`64` ASCII bytes) of a 32-byte Ed25519 public key.
 pub const PUBKEY_HEX_LEN: usize = 64;

@@ -9,7 +9,7 @@
 // @INVARIANT jal.S and jalr.S overwrite ra, so RVTEST_CODE_BEGIN stores the return address of render in .bss and RVTEST_PASS and RVTEST_FAIL load it back
 #define RVTEST_CODE_BEGIN \
   .pushsection .nak_manifest, "", @progbits; \
-  .word 2; \
+  .word 1; \
   .zero 16; \
   .word 0, 0, 16384, 65536, 0, 0; \
   .zero 640; \

@@ -424,7 +424,7 @@ impl Shell {
     pub fn expire_timers(&mut self) -> bool {
         let mut has_shown_timer = false;
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
-            has_shown_timer |= !view.is_hidden() && view.get_wake_at_us() != 0;
+            has_shown_timer |= !view.is_hidden() && view.wake_at_us() != 0;
             view.expire_wake();
         }
         has_shown_timer
@@ -507,7 +507,7 @@ impl Shell {
                         if is_replaced && self.settings.values.fetches_symbols_on_load {
                             view.request_symbol_table(&self.net, &mut self.pins);
                         }
-                        let has_staged = !is_replaced && view.get_staged().is_some();
+                        let has_staged = !is_replaced && view.staged().is_some();
                         if is_replaced && is_active {
                             self.release_replaced_view(view_index);
                             self.send_view_opening_frame(view_index, window_w, window_h);
@@ -521,7 +521,7 @@ impl Shell {
                     LoadPayload::Call(call) => {
                         let view = &mut views[view_index];
                         let is_staged = view
-                            .get_staged()
+                            .staged()
                             .is_some_and(|staged| staged.holds_load_ticket(result.ticket));
                         view.finish_call(result.ticket, call);
                         has_call_answer |= !view.is_hidden() && !is_staged;
@@ -592,13 +592,13 @@ impl Shell {
 
     /// Marks every View of the active tab after an input of the user, so the job that answers it draws at once.
     pub fn mark_immediate_input(&mut self) {
-        for view in &mut self.get_tab_mut().views {
+        for view in &mut self.tab_mut().views {
             view.mark_immediate_input();
         }
     }
 
     pub fn has_immediate_arrival(&self) -> bool {
-        self.get_tab().views.iter().any(View::has_immediate_arrival)
+        self.tab().views.iter().any(View::has_immediate_arrival)
     }
 
     pub fn has_loading_view(&self) -> bool {
@@ -614,8 +614,8 @@ impl Shell {
             || self.has_active_glide()
             || self.fonts.glyphs.has_missing_glyphs()
             || self.has_deferred_pictures
-            || (0..self.get_tab().views.len()).any(|index| {
-                let view = self.get_view(index);
+            || (0..self.tab().views.len()).any(|index| {
+                let view = self.view(index);
                 view.has_returned_job()
                     || view.is_staged_commit_due()
                     || (!view.is_in_flight() && (view.is_redraw_due(clock_us) || self.has_unsent_input(index)))
@@ -628,8 +628,7 @@ impl Shell {
         self.has_auto_scrolled
             || self.has_auto_scroll_room()
             || self.has_active_glide()
-            || (0..self.get_tab().views.len())
-                .any(|index| self.get_view(index).is_animating() || self.has_unsent_input(index))
+            || (0..self.tab().views.len()).any(|index| self.view(index).is_animating() || self.has_unsent_input(index))
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -637,11 +636,11 @@ impl Shell {
     }
 
     pub fn has_capture(&self) -> bool {
-        self.get_capture().is_some()
+        self.capture().is_some()
     }
 
     pub fn find_pointer_for_lock(&self) -> Option<PhysicalPosition<i32>> {
-        let capture = self.get_capture()?;
+        let capture = self.capture()?;
         if capture.hidden_pointer != [NO_POINTER; 2] {
             return None;
         }
@@ -653,19 +652,19 @@ impl Shell {
     }
 
     pub fn write_window_title(&self, out: &mut String) {
-        let view = self.get_active_view();
+        let view = self.active_view();
         out.clear();
         if !view.is_home_page() {
-            out.push_str(&view.get_title());
+            out.push_str(&view.format_title());
             out.push_str(" - ");
         }
         out.push_str(APP_NAME);
     }
 
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
-        let index = self.get_tab().active_view;
+        let index = self.tab().active_view;
         if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h, true) {
-            let job = self.get_view_mut(index).run_inline_job(job);
+            let job = self.view_mut(index).run_inline_job(job);
             self.adopt_view_job(index, job);
         }
     }
@@ -676,8 +675,8 @@ impl Shell {
         self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
         let mut primitives = vec![GpuPrimitive::default(); RING_SLOT_PRIMITIVES];
         let rects = self.calculate_view_rects();
-        for (index, &view_rect) in rects.iter().enumerate().take(self.get_tab().views.len()) {
-            let (view, fonts) = self.get_view_with_fonts(index);
+        for (index, &view_rect) in rects.iter().enumerate().take(self.tab().views.len()) {
+            let (view, fonts) = self.view_with_fonts(index);
             view.solve_unseen(view_rect, fonts, &mut primitives);
         }
         self.build_shell_ui(window_w);
@@ -726,7 +725,7 @@ impl Shell {
     // @INVARIANT A glide that the scroll of a navigation started inside any solve, a hit test or a second solve after a
     // hover render included, starts a stopped clock at the time of that solve, so this step moves it by the time since then
     pub fn step_scroll_glides(&mut self, now: Instant) {
-        let target_start = (self.get_tab_mut().views.iter_mut())
+        let target_start = (self.tab_mut().views.iter_mut())
             .filter_map(|view| view.input.scrolls.take_target_glide_start())
             .min();
         if !self.has_active_glide() {
@@ -737,7 +736,7 @@ impl Shell {
         let elapsed = started.map_or(Duration::ZERO, |previous| {
             now.duration_since(previous).min(MAX_AUTO_SCROLL_STEP)
         });
-        for view in &mut self.get_tab_mut().views {
+        for view in &mut self.tab_mut().views {
             view.step_glides(elapsed);
         }
         self.glided_at = Some(now);
@@ -796,8 +795,8 @@ impl Shell {
         let view_capacity = slot.primitives.len() - SHELL_PRIMITIVES;
         let mut view_primitives = 0;
         let mut view_dropped = 0;
-        let view_count = self.get_tab().views.len();
-        let active_view = self.get_tab().active_view;
+        let view_count = self.tab().views.len();
+        let active_view = self.tab().active_view;
         slot.images.set_shown_views(view_count);
         self.devtools.timings.solve_us = 0.0;
         self.devtools.timings.views_solve_us = 0.0;
@@ -817,7 +816,7 @@ impl Shell {
             defers_render[index] = dispatched.defers_render;
             // @INVARIANT Only a frame after a handler that sent an opening frame waits for opening frames, so an
             // init past the deadline holds up no frame that other panes or input cause
-            if awaits_opening_frames && self.get_view(index).is_opening() {
+            if awaits_opening_frames && self.view(index).is_opening() {
                 awaited[index] = true;
                 self.workers
                     .arm_deadline(self.render_deadlines.map(|deadlines| deadlines.frame));
@@ -843,13 +842,13 @@ impl Shell {
             view_primitives += solved.emitted_primitives;
             view_dropped += solved.dropped_primitives;
             is_view_hot_pressable |= solved.is_hot_pressable;
-            has_image_work |= self.get_view(index).has_image_work();
+            has_image_work |= self.view(index).has_image_work();
         }
         if has_image_work {
             // @INVARIANT The pictures in the decode margin come after the pictures every View draws, so the bytes of the drawn
             // pictures are counted before a margin picture takes room under the limit
             place_margin_turns(view_count, active_view, |index, turn| {
-                self.get_view_mut(index).place_margin_image(slot.images, turn)
+                self.view_mut(index).place_margin_image(slot.images, turn)
             });
             // @INVARIANT The strips of decoded images stage after the raw pictures of every View, so a canvas always uploads in
             // the frame that draws it, and the strips of the margin come last. The first View to stage turns with the frame, so
@@ -858,11 +857,11 @@ impl Shell {
             for step in 0..view_count {
                 let index = (first_staged + step) % view_count;
                 let primitives = &mut slot.primitives[view_starts[index]..view_capacity];
-                (self.get_view_mut(index)).stage_decoded_images(slot.images, slot.staging, primitives);
+                (self.view_mut(index)).stage_decoded_images(slot.images, slot.staging, primitives);
             }
             for step in 0..view_count {
                 let index = (first_staged + step) % view_count;
-                (self.get_view_mut(index)).stage_margin_images(slot.images, slot.staging);
+                (self.view_mut(index)).stage_margin_images(slot.images, slot.staging);
             }
         }
         if has_image_work || self.decoders.has_waiting() {
@@ -871,7 +870,7 @@ impl Shell {
         // The fetches run outside the test of the image work, so a route without pictures stops those of the one before it
         let now = Instant::now();
         for index in 0..view_count {
-            self.get_view_mut(index).start_picture_fetches(now);
+            self.view_mut(index).start_picture_fetches(now);
         }
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             if defers_render[index] {
@@ -884,7 +883,7 @@ impl Shell {
         self.release_lost_capture();
         self.end_lost_autoscroll();
         if let Mode::Dragging(Drag::Guest { view_index, .. } | Drag::ZoomSlider { view_index, .. }) = self.mode
-            && view_index >= self.get_tab().views.len()
+            && view_index >= self.tab().views.len()
         {
             self.end_drag();
         }
@@ -1006,7 +1005,7 @@ impl Shell {
                 return true;
             }
             Mode::Dragging(Drag::Field { view_index }) => {
-                let (view, fonts) = self.get_view_with_fonts(view_index);
+                let (view, fonts) = self.view_with_fonts(view_index);
                 let [mouse_x, mouse_y] = [mouse_x, mouse_y].map(i32::from);
                 return view.place_field_caret(mouse_x, mouse_y, None, &mut fonts.metrics);
             }
@@ -1054,7 +1053,7 @@ impl Shell {
         if delta == [0, 0] {
             return false;
         }
-        let had_events = self.get_view(index).has_unsent_events();
+        let had_events = self.view(index).has_unsent_events();
         self.send_pointer_event(index, POINTER_ACTION_MOVE, 0, delta);
         !had_events
     }
@@ -1067,11 +1066,11 @@ impl Shell {
         window_w: u32,
         window_h: u32,
     ) -> bool {
-        let capture_index = self.get_capture().map(|capture| capture.view_index);
+        let capture_index = self.capture().map(|capture| capture.view_index);
         let pressed_index = capture_index.or_else(|| self.find_input_view(self.find_shell_hot_id()));
         let clears = matches!(button, MouseButton::Left | MouseButton::Middle | MouseButton::Right);
         if let Some(index) = pressed_index.filter(|_| is_pressed && clears) {
-            self.get_view_mut(index).clear_scroll_target();
+            self.view_mut(index).clear_scroll_target();
         }
         if let Some(index) = capture_index {
             return self.send_pointer_button(index, button, is_pressed);
@@ -1120,22 +1119,22 @@ impl Shell {
                 let index = self.find_pointer_view(self.find_shell_hot_id());
                 let acted = index.is_some_and(|index| {
                     // A right press makes its View active as a left press does, so Esc and the keys reach its context menu
-                    let is_activated = index != self.get_tab().active_view;
+                    let is_activated = index != self.tab().active_view;
                     self.activate_view(index);
                     self.input.pending_shell_change |= is_activated;
                     // @INVARIANT A right press solves a View that has a new frame first, so the hover of that frame names
                     // the element under the pointer in that frame
                     self.solve_view_hit_test(index);
-                    let had_events = self.get_view(index).has_unsent_events();
+                    let had_events = self.view(index).has_unsent_events();
                     let delivers = self.dismiss_layers_on_press(index);
-                    let has_dismissed = !had_events && self.get_view(index).has_unsent_events();
+                    let has_dismissed = !had_events && self.view(index).has_unsent_events();
                     let sent = delivers && self.send_pointer_button(index, button, true);
                     sent || has_dismissed || is_activated
                 });
                 acted || dismissed
             }
             (MouseButton::Back | MouseButton::Forward, true) => {
-                let index = self.get_tab().active_view;
+                let index = self.tab().active_view;
                 let navigation = if button == MouseButton::Back {
                     Navigation::Back
                 } else {
@@ -1170,7 +1169,7 @@ impl Shell {
     // A whole LineDelta inside SWIPE_WINDOW of a fractional one belongs to the same touchpad swipe, because a quick
     // swipe on Windows also sends packets of whole lines
     pub fn scroll(&mut self, delta: MouseScrollDelta, now: Instant) -> bool {
-        if let Some(index) = self.get_capture().map(|capture| capture.view_index) {
+        if let Some(index) = self.capture().map(|capture| capture.view_index) {
             return self.send_wheel(index, delta);
         }
         if self.end_autoscroll() {
@@ -1221,15 +1220,15 @@ impl Shell {
         if matches!(self.mode, Mode::Captured(_)) {
             return self.apply_captured_key(event.physical_key, &event.logical_key, None, false, event.repeat);
         }
-        self.send_key_release(self.get_tab().active_view, event.physical_key)
+        self.send_key_release(self.tab().active_view, event.physical_key)
     }
 
     // @INVARIANT Non-empty IME commits and preedits release an active hold first so composed text lands in any field focused
     // by the held frame, whereas `Ime::Disabled` on tab switch leaves the hold intact
     pub fn apply_ime(&mut self, ime: &Ime) -> bool {
         let writes_text = matches!(ime, Ime::Commit(_)) || matches!(ime, Ime::Preedit(text, _) if !text.is_empty());
-        let index = self.get_tab().active_view;
-        let released = writes_text && self.get_address_edit().is_none() && self.release_view_hold(index);
+        let index = self.tab().active_view;
+        let released = writes_text && self.address_edit().is_none() && self.release_view_hold(index);
         if released {
             self.solve_view_hit_test(index);
         }
@@ -1238,12 +1237,12 @@ impl Shell {
 
     /// The field the IME writes into, which a password field never is, as Chrome and Firefox close the IME for a password.
     pub fn find_ime_focus(&self) -> Option<ImeFocus> {
-        let tab = self.get_tab();
+        let tab = self.tab();
         let field_id = match &self.mode {
             Mode::EditingAddress { .. } => item_id(ADDRESS_ID_NAME, tab.active_view as u32),
             Mode::Captured(_) => return None,
             Mode::Idle | Mode::Dragging(_) => {
-                let field = tab.get_active_view().input.field_edit.as_ref()?;
+                let field = tab.active_view().input.field_edit.as_ref()?;
                 if field.edit.is_masked() {
                     return None;
                 }
@@ -1259,8 +1258,8 @@ impl Shell {
 
     pub fn find_ime_caret(&self) -> Option<ClipRect> {
         match &self.mode {
-            Mode::EditingAddress { .. } => self.shell_solver.get_caret_rect(),
-            _ => self.get_active_view().get_solver().get_caret_rect(),
+            Mode::EditingAddress { .. } => self.shell_solver.caret_rect(),
+            _ => self.active_view().solver().caret_rect(),
         }
     }
 
@@ -1272,14 +1271,14 @@ impl Shell {
         let redraw_passed = self
             .collect_redraw_times()
             .any(|redraw_at_us| advanced_us < redraw_at_us && redraw_at_us <= now_us);
-        let escape_deadline = self.get_capture().and_then(|capture| capture.escape_deadline);
+        let escape_deadline = self.capture().and_then(|capture| capture.escape_deadline);
         let released = escape_deadline.is_some_and(|deadline| now >= deadline) && self.release_capture();
         let track_stepped = self.advance_scrollbar_track(now);
         let has_expired_call = self.expire_waiting_calls(now);
         let mut has_commit = false;
-        for index in 0..self.get_tab().views.len() {
+        for index in 0..self.tab().views.len() {
             if self
-                .get_view(index)
+                .view(index)
                 .find_commit_at_us()
                 .is_some_and(|at_us| at_us <= now_us)
             {
@@ -1291,9 +1290,9 @@ impl Shell {
         let has_hidden_title = self.waits_hidden_title && self.take_hidden_title_draw(now);
         let tips_shown = self.advance_tooltips(now);
         let mut bar_closed = false;
-        for index in 0..self.get_tab().views.len() {
+        for index in 0..self.tab().views.len() {
             let is_pointer_in_bar = self.is_pointer_in_bar(index);
-            let view = self.get_view_mut(index);
+            let view = self.view_mut(index);
             match view.bar_reveal {
                 BarReveal::Pending => view.bar_reveal = BarReveal::Until(now + BAR_REVEAL_DURATION),
                 BarReveal::Until(deadline) if now >= deadline => {
@@ -1319,13 +1318,13 @@ impl Shell {
             || has_commit
     }
 
-    pub fn get_next_deadline(&self) -> Option<Instant> {
-        let escape_deadline = self.get_capture().and_then(|capture| capture.escape_deadline);
+    pub fn find_next_deadline(&self) -> Option<Instant> {
+        let escape_deadline = self.capture().and_then(|capture| capture.escape_deadline);
         let track_step = match self.mode {
             Mode::Dragging(Drag::ScrollbarTrack { next_step_at, .. }) => next_step_at,
             _ => None,
         };
-        let bar_deadlines = self.get_tab().views.iter().filter_map(|view| match view.bar_reveal {
+        let bar_deadlines = self.tab().views.iter().filter_map(|view| match view.bar_reveal {
             BarReveal::Until(deadline) => Some(deadline),
             BarReveal::None | BarReveal::Pending => None,
         });
@@ -1341,14 +1340,14 @@ impl Shell {
             .flat_map(|tab| &tab.views)
             .filter_map(|view| self.calculate_hidden_due_us(view))
             .filter_map(|due_us| self.started.checked_add(Duration::from_millis(due_us.div_ceil(1000))));
-        let tip_deadlines = (self.get_tab().views.iter())
-            .filter_map(|view| view.input.tips.get_deadline())
-            .chain(self.shell_tips.get_deadline());
+        let tip_deadlines = (self.tab().views.iter())
+            .filter_map(|view| view.input.tips.deadline())
+            .chain(self.shell_tips.deadline());
         let call_deadlines = (self.tabs.iter())
             .flat_map(|tab| &tab.views)
             .filter_map(View::find_waiting_call_deadline);
-        let picture_retries = (self.get_tab().views.iter()).filter_map(View::find_picture_retry);
-        let commits = (self.get_tab().views.iter())
+        let picture_retries = (self.tab().views.iter()).filter_map(View::find_picture_retry);
+        let commits = (self.tab().views.iter())
             .filter_map(View::find_commit_at_us)
             .filter_map(|at_us| self.started.checked_add(Duration::from_millis(at_us.div_ceil(1000))));
         let hidden_title_draw = (self.hidden_title_drawn_at)
@@ -1384,9 +1383,9 @@ impl Shell {
         }
         if is_first_file {
             self.close_address_edit();
-            self.focus_field(self.get_tab().active_view, 0);
+            self.focus_field(self.tab().active_view, 0);
         }
-        let tab = self.get_tab_mut();
+        let tab = self.tab_mut();
         let index = if is_first_file {
             let index = tab.find_view_at(body_rect, mouse_x, mouse_y).unwrap_or(tab.active_view);
             tab.active_view = index;
@@ -1456,11 +1455,11 @@ impl Shell {
     // Returns whether a held frame was released
     fn ready_view_for_key(&mut self, index: usize, logical_key: &Key) -> bool {
         let closes_popover = *logical_key == Key::Named(NamedKey::Escape) && self.open_popover.is_some();
-        if is_modifier_key(logical_key) || self.get_address_edit().is_some() || closes_popover {
+        if is_modifier_key(logical_key) || self.address_edit().is_some() || closes_popover {
             return false;
         }
         let released = self.release_view_hold(index);
-        self.get_view_mut(index).clear_scroll_target();
+        self.view_mut(index).clear_scroll_target();
         if released {
             self.solve_view_hit_test(index);
         }
@@ -1488,7 +1487,7 @@ impl Shell {
         } else {
             self.find_shortcut_id(event, is_shortcut)
         };
-        let index = self.get_tab().active_view;
+        let index = self.tab().active_view;
         let released = shortcut_id.is_none() && self.ready_view_for_key(index, &event.logical_key);
         self.apply_routed_key(event, shortcut_id, is_shortcut, [window_w, window_h]) || released
     }
@@ -1507,7 +1506,7 @@ impl Shell {
         if is_enter
             && !event.repeat
             && !self.modifiers.alt_key()
-            && self.get_address_edit().is_none()
+            && self.address_edit().is_none()
             && self.press_focused_link(window_w, window_h)
         {
             return true;
@@ -1518,7 +1517,7 @@ impl Shell {
             self.apply_shell_action(id, window_w, window_h)
         } else {
             match &event.logical_key {
-                Key::Named(NamedKey::Enter) if self.get_address_edit().is_some() => {
+                Key::Named(NamedKey::Enter) if self.address_edit().is_some() => {
                     self.open_address(window_w, window_h);
                     true
                 }
@@ -1533,8 +1532,8 @@ impl Shell {
         if shortcut_id.is_some() {
             return false;
         }
-        if !is_shortcut && self.get_address_edit().is_none() {
-            let has_keyboard_focus = self.get_active_view().input.keyboard_focus != 0;
+        if !is_shortcut && self.address_edit().is_none() {
+            let has_keyboard_focus = self.active_view().input.keyboard_focus != 0;
             match &event.logical_key {
                 Key::Named(NamedKey::Tab) => {
                     return self.move_keyboard_focus(self.modifiers.shift_key());
@@ -1550,7 +1549,7 @@ impl Shell {
                 }
                 Key::Named(NamedKey::Enter) if !event.repeat && self.can_capture_by_enter() => {
                     self.clear_text_selections();
-                    self.capture_view(self.get_tab().active_view);
+                    self.capture_view(self.tab().active_view);
                     return true;
                 }
                 _ => {}
@@ -1569,7 +1568,7 @@ impl Shell {
             return true;
         }
         let extends_selection = self.modifiers.shift_key();
-        let holds_keys = self.get_address_edit().is_some() || self.get_active_view().input.field_edit.is_some();
+        let holds_keys = self.address_edit().is_some() || self.active_view().input.field_edit.is_some();
         if holds_keys {
             return self.edit_focused_text(|edit| Self::apply_text_key(edit, event, is_shortcut, extends_selection));
         }
@@ -1579,7 +1578,7 @@ impl Shell {
         if self.apply_scroll_key(&event.logical_key, Instant::now()) {
             return true;
         }
-        let index = self.get_tab().active_view;
+        let index = self.tab().active_view;
         self.send_key_press(index, event.physical_key, &event.logical_key, text, event.repeat)
     }
 
@@ -1608,8 +1607,8 @@ impl Shell {
         if parts[axis] == 0.0 {
             return false;
         }
-        self.get_view_mut(index).clear_scroll_target();
-        let view = self.get_view(index);
+        self.view_mut(index).clear_scroll_target();
+        let view = self.view(index);
         // @INVARIANT A target keeps the wheel for `WHEEL_LATCH` after its last event while it stays around the element under
         // the pointer, and takes both axes of every event it holds, so the end of an inner list never moves the page in the
         // same gesture and a map pans on a diagonal. The stray x of a vertical swipe never reaches the guest
@@ -1649,7 +1648,7 @@ impl Shell {
         // the way it points from where its glide comes to rest, as a browser latches a gesture, and that target takes the
         // fraction of every packet and the latch while a packet comes to less than a pixel. Each target takes the step of
         // its own box, so a page notch moves a text area by its box and the page by the page when a list at its end refuses
-        let view = self.get_view(index);
+        let view = self.view(index);
         let toward_end = usize::from(parts[axis] < 0.0);
         let swiped = (!is_notch)
             .then(|| (targets.iter()).find(|bar| view.calculate_wheel_room(**bar)[toward_end] > 0))
@@ -1665,7 +1664,7 @@ impl Shell {
         }
         // @INVARIANT An event with no target that takes it out of a latch latches the first target with room on its axis, so
         // a swipe that starts with every container at its end keeps its stray x away from the guest
-        let view = self.get_view(index);
+        let view = self.view(index);
         let has_room = |bar: &&Scrollbar| view.calculate_wheel_room(**bar) != [0; 2];
         let taken = moved.or(swiped.map(|bar| bar.id)).or(latched);
         let target = taken.or_else(|| targets.iter().find(has_room).map(|bar| bar.id));
@@ -1673,7 +1672,7 @@ impl Shell {
         let other_axis = 1 - axis;
         if let Some(id) = target
             && parts[other_axis] != 0.0
-            && self.get_view(index).scrolls_on_axis(id, other_axis)
+            && self.view(index).scrolls_on_axis(id, other_axis)
         {
             let bar = Scrollbar { id, axis: other_axis };
             if self.apply_wheel_part(index, bar, turned, is_notch, glides, now) {
@@ -1700,7 +1699,7 @@ impl Shell {
         let Some(mut frame_log) = self.frame_log.take() else {
             return;
         };
-        let view = self.get_active_view();
+        let view = self.active_view();
         let scroll_epoch = view.input.scrolls.epoch();
         let root_bar = view.find_root_bar(VERTICAL);
         let scroll_y = root_bar.map_or(0, |bar| view.input.scrolls.find_offset(bar.id)[VERTICAL]);
@@ -1720,27 +1719,27 @@ impl Shell {
         self.frame_log = Some(frame_log);
     }
 
-    fn get_tab(&self) -> &Tab {
+    fn tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
 
-    fn get_tab_mut(&mut self) -> &mut Tab {
+    fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
     }
 
-    fn get_active_view(&self) -> &View {
-        self.get_tab().get_active_view()
+    fn active_view(&self) -> &View {
+        self.tab().active_view()
     }
 
-    fn get_view(&self, index: usize) -> &View {
-        &self.get_tab().views[index]
+    fn view(&self, index: usize) -> &View {
+        &self.tab().views[index]
     }
 
-    fn get_view_mut(&mut self, index: usize) -> &mut View {
-        &mut self.get_tab_mut().views[index]
+    fn view_mut(&mut self, index: usize) -> &mut View {
+        &mut self.tab_mut().views[index]
     }
 
-    fn get_view_with_fonts(&mut self, index: usize) -> (&mut View, &mut HostFonts) {
+    fn view_with_fonts(&mut self, index: usize) -> (&mut View, &mut HostFonts) {
         (&mut self.tabs[self.active].views[index], &mut self.fonts)
     }
 
@@ -1758,21 +1757,21 @@ impl Shell {
         self.fonts.metrics.find_size(font_size).line_height()
     }
 
-    fn get_address_edit(&self) -> Option<&TextEdit> {
+    fn address_edit(&self) -> Option<&TextEdit> {
         match &self.mode {
             Mode::EditingAddress { edit, .. } => Some(edit),
             _ => None,
         }
     }
 
-    fn get_address_edit_mut(&mut self) -> Option<&mut TextEdit> {
+    fn address_edit_mut(&mut self) -> Option<&mut TextEdit> {
         match &mut self.mode {
             Mode::EditingAddress { edit, .. } => Some(edit),
             _ => None,
         }
     }
 
-    fn get_capture(&self) -> Option<&Capture> {
+    fn capture(&self) -> Option<&Capture> {
         match &self.mode {
             Mode::Captured(capture) => Some(capture),
             _ => None,
@@ -1800,13 +1799,13 @@ impl Shell {
         // @INVARIANT Every View that comes into the window sends its opening frame from here, so it takes the scale of the
         // display at its zoom before its first frame
         let default_zoom_pct = self.settings.values.default_zoom_pct;
-        let view = self.get_view(index);
+        let view = self.view(index);
         let view_scale = calculate_view_scale(view, self.display_scale_permille, default_zoom_pct);
-        self.get_view_mut(index).set_scale(view_scale);
-        if self.get_view(index).is_settings_page() {
+        self.view_mut(index).set_scale(view_scale);
+        if self.view(index).is_settings_page() {
             self.settings.scan_crash_reports();
             self.settings.refresh_system();
-        } else if self.has_presented && self.get_view(index).is_home_page() {
+        } else if self.has_presented && self.view(index).is_home_page() {
             self.settings.refresh_system();
         }
         self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
@@ -1815,14 +1814,14 @@ impl Shell {
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
         if starts_guest {
             let environment = self.environment.clone();
-            self.get_view_mut(index).start_guest_input(&environment);
+            self.view_mut(index).start_guest_input(&environment);
         }
         self.dispatch_view_job(index, context, true)
     }
 
     fn send_pending_opening_frames(&mut self, window_w: u32, window_h: u32) {
-        for index in 0..self.get_tab().views.len() {
-            let view = self.get_view(index);
+        for index in 0..self.tab().views.len() {
+            let view = self.view(index);
             if view.needs_opening_frame() && !view.is_in_flight() {
                 self.send_view_opening_frame(index, window_w, window_h);
             }
@@ -1835,7 +1834,7 @@ impl Shell {
     // which a bind clears until the next solve
     fn wake_picture_retries(&mut self, now: Instant) -> bool {
         let mut has_shown = false;
-        for view in &mut self.get_tab_mut().views {
+        for view in &mut self.tab_mut().views {
             has_shown |= view.wake_picture_retries(now);
         }
         has_shown
@@ -1848,7 +1847,7 @@ impl Shell {
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
             has_shown |= view.expire_waiting_calls(now) && !view.is_hidden();
         }
-        for index in 0..self.get_tab().views.len() {
+        for index in 0..self.tab().views.len() {
             self.send_staged_frame(self.active, index);
         }
         has_shown
@@ -1859,7 +1858,7 @@ impl Shell {
     fn render_view(&mut self, index: usize, view_rect: ClipRect, has_pointer: bool) {
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
         if let Some(job) = self.dispatch_view_job(index, context, false) {
-            let job = self.get_view_mut(index).run_inline_job(job);
+            let job = self.view_mut(index).run_inline_job(job);
             self.adopt_view_job(index, job);
         }
     }
@@ -1870,7 +1869,7 @@ impl Shell {
         let metrics = &mut self.fonts.metrics;
         let settings = &self.settings;
         let job = view.dispatch_render(context, is_opening, settings, metrics, &mut timings);
-        if job.is_none() && index == self.get_tab().active_view {
+        if job.is_none() && index == self.tab().active_view {
             self.devtools.record_guest_timings(&timings);
         }
         job
@@ -1883,10 +1882,10 @@ impl Shell {
         let Some(job) = self.dispatch_view_job(index, context, false) else {
             return false;
         };
-        let view = self.get_view(index);
+        let view = self.view(index);
         let is_awaited = !view.renders_past_deadline();
         let runs_inline = is_awaited
-            && view.get_guest().is_some_and(Guest::uses_jit)
+            && view.guest().is_some_and(Guest::uses_jit)
             && !self.workers.has_deadline_passed()
             && job.calculate_writeback_len() <= MAX_INLINE_WRITEBACK_BYTES;
         let sent = if runs_inline {
@@ -1909,7 +1908,7 @@ impl Shell {
             self.inline_job = Some(candidate);
             return None;
         };
-        let read_avg_job_us = |inline: &InlineJob| self.get_view(inline.index).get_avg_job_us();
+        let read_avg_job_us = |inline: &InlineJob| self.view(inline.index).avg_job_us();
         let replaces = read_avg_job_us(&candidate) > INLINE_REPLACE_RATIO * read_avg_job_us(&inline);
         let (kept, sent) = if replaces {
             (candidate, inline)
@@ -1923,7 +1922,7 @@ impl Shell {
     fn wait_for_view_jobs(&mut self, mut awaited: [bool; MAX_VIEWS], stops_at_deadline: bool) {
         let started = Instant::now();
         if let Some(InlineJob { index, job }) = self.inline_job.take() {
-            let job = self.get_view_mut(index).run_inline_job(job);
+            let job = self.view_mut(index).run_inline_job(job);
             awaited[index] = false;
             self.adopt_view_job(index, job);
         }
@@ -1931,10 +1930,10 @@ impl Shell {
             // @INVARIANT A View that took its job at the arrival, as a hidden View does, ends its wait, so the wait never
             // blocks on a job no worker holds
             for (index, is_awaited) in awaited.iter_mut().enumerate() {
-                if *is_awaited && let Some(job) = self.get_view_mut(index).take_returned_job() {
+                if *is_awaited && let Some(job) = self.view_mut(index).take_returned_job() {
                     self.adopt_view_job(index, job);
                 }
-                *is_awaited = *is_awaited && self.get_view(index).is_in_flight();
+                *is_awaited = *is_awaited && self.view(index).is_in_flight();
             }
             if !awaited.contains(&true) {
                 break;
@@ -1950,17 +1949,17 @@ impl Shell {
     }
 
     fn wait_for_job_out(&mut self, index: usize) {
-        if self.get_view(index).is_in_flight() {
+        if self.view(index).is_in_flight() {
             self.wait_for_view_jobs(array::from_fn(|other| other == index), false);
         }
     }
 
     fn release_view_hold(&mut self, index: usize) -> bool {
-        if self.get_view(index).find_hold_until_us().is_none() {
+        if self.view(index).find_hold_until_us().is_none() {
             return false;
         }
         self.wait_for_job_out(index);
-        if self.get_view_mut(index).expire_hold() {
+        if self.view_mut(index).expire_hold() {
             let view_rect = self.calculate_view_rects()[index];
             let has_pointer = self.pointer_view == Some(index);
             self.render_view(index, view_rect, has_pointer);
@@ -2027,7 +2026,7 @@ impl Shell {
     // hit test of the pane finds nothing until its next solve. A hidden View takes its job at once, because no frame of the
     // window adopts it and its hidden frame and its timer would wait for the View to show again
     fn deliver_job(&mut self, job: RenderJob) -> bool {
-        let ticket = job.get_ticket();
+        let ticket = job.ticket();
         let staged = (self.tabs.iter().enumerate()).find_map(|(tab_index, tab)| {
             let index = (tab.views.iter()).position(|view| view.holds_staged_job(ticket))?;
             Some((tab_index, index))
@@ -2072,15 +2071,15 @@ impl Shell {
     // App2 runs its frames at the size and the scale of the pane, without the pointer, the hover, the press and the
     // capture of app1
     fn send_staged_frame(&mut self, tab_index: usize, index: usize) {
-        if tab_index != self.active || !self.get_view(index).needs_staged_frame() {
+        if tab_index != self.active || !self.view(index).needs_staged_frame() {
             return;
         }
-        let pane = self.get_tab().calculate_pane_rects(self.body_rect)[index];
-        let Some(staged) = self.get_view(index).get_staged() else {
+        let pane = self.tab().calculate_pane_rects(self.body_rect)[index];
+        let Some(staged) = self.view(index).staged() else {
             return;
         };
         let view_rect = self.calculate_view_rect(pane, staged);
-        let scale_permille = self.get_view(index).scale_permille();
+        let scale_permille = self.view(index).scale_permille();
         let [viewport_w, viewport_h] = calculate_logical_viewport(view_rect, scale_permille);
         let context = FrameContext {
             viewport_w,
@@ -2123,10 +2122,10 @@ impl Shell {
         }
         let deadlines = self.render_deadlines;
         let view = &mut self.tabs[tab_index].views[index];
-        let title = view.get_title().into_owned();
+        let title = view.format_title().into_owned();
         view.adopt_render(job, deadlines, &mut FrameTimings::default());
         view.request_fault_symbol(&self.net, &mut self.pins);
-        view.get_title() != title
+        view.format_title() != title
     }
 
     // @INVARIANT A hidden frame charges the budget of the key of its guest with the time of its job, the first one after a
@@ -2239,21 +2238,21 @@ impl Shell {
         self.has_adopted_job |= view.has_unsolved_frame();
         view.request_fault_symbol(&self.net, &mut self.pins);
         self.apply_focus_request(index, requested_focus, had_unsent_input);
-        if index == self.get_tab().active_view {
+        if index == self.tab().active_view {
             self.devtools.record_guest_timings(&timings);
         }
     }
 
     fn apply_focus_request(&mut self, index: usize, requested_focus: u64, had_unsent_input: bool) {
-        let is_active = index == self.get_tab().active_view;
+        let is_active = index == self.tab().active_view;
         // @INVARIANT A focus request loses to text typed or a field picked after its job left, read before the
         // adoption because a field the job dropped looks like unsent input after it
         let takes_focus = is_active
-            && self.get_view(index).is_running()
+            && self.view(index).is_running()
             && !had_unsent_input
             && matches!(self.mode, Mode::Idle | Mode::Dragging(_))
             && self.shell_selection.is_none();
-        let solver = self.get_view(index).get_solver();
+        let solver = self.view(index).solver();
         let requested_index = (requested_focus != 0)
             .then(|| solver.find_focusable_index(requested_focus))
             .flatten();
@@ -2262,13 +2261,13 @@ impl Shell {
         if requested_index.is_some_and(|element| solver.find_link(element).is_some()) {
             let line =
                 format!("a focus request names the link {requested_focus:#x}, which only Tab and a press can focus");
-            self.get_view_mut(index).console_mut().push_host(&line);
+            self.view_mut(index).console_mut().push_host(&line);
         } else if takes_focus && requested_index.is_some() {
             if solver.find_text_input(requested_focus).is_none() {
                 self.focus_field(index, 0);
-                self.get_view_mut(index).set_keyboard_focus(requested_focus);
+                self.view_mut(index).set_keyboard_focus(requested_focus);
             } else if self.focus_field(index, requested_focus) {
-                self.get_view_mut(index).place_field_caret_at_end();
+                self.view_mut(index).place_field_caret_at_end();
             }
         }
     }
@@ -2282,10 +2281,10 @@ impl Shell {
         may_defer_render: bool,
     ) -> ViewDispatch {
         let hover_ids = self.find_view_hover_ids(index, has_pointer);
-        if let Some(job) = self.get_view_mut(index).take_returned_job() {
+        if let Some(job) = self.view_mut(index).take_returned_job() {
             self.adopt_view_job(index, job);
         }
-        let view = self.get_view(index);
+        let view = self.view(index);
         // @INVARIANT A pane whose adopted job dropped the capture sends nothing more in this frame, because the
         // capture ends at the bottom of the frame and a render before that would still carry it
         // @INVARIANT A hidden View renders only for its hidden frames, so a frame drawn while the
@@ -2296,7 +2295,7 @@ impl Shell {
         }
         let capture = self.find_view_capture(index);
         let input_flags = capture.map_or(0, |_| FRAME_INPUT_HAS_CAPTURE);
-        let view = self.get_view(index);
+        let view = self.view(index);
         // @PERF A View whose last job ran past the deadline sends its next one before its frame is solved, so its
         // render runs beside the solve, the present and the pacing wait
         let wants_redraw = (view.is_redraw_due(clock_us) || self.has_unsent_input(index))
@@ -2315,9 +2314,9 @@ impl Shell {
                 defers_render: true,
             };
         }
-        let clicked_id = self.get_view_mut(index).input.pending_click.take();
+        let clicked_id = self.view_mut(index).input.pending_click.take();
         if wants_render {
-            let input = &mut self.get_view_mut(index).input;
+            let input = &mut self.view_mut(index).input;
             input.hover_ids = hover_ids;
             input.input_flags = input_flags;
             let clicked_id = clicked_id.unwrap_or(0);
@@ -2344,25 +2343,25 @@ impl Shell {
         let solve_started = Instant::now();
         let mut solved = self.solve_view(index, view_rect, has_pointer, primitives);
         // The rows of a catalog that a scroll brought near its view are written and drawn in the frame of that scroll
-        if self.get_view_mut(index).move_catalog_rows() {
+        if self.view_mut(index).move_catalog_rows() {
             solved = self.solve_view(index, view_rect, has_pointer, primitives);
         }
         let mut solve_us = calculate_elapsed_us(solve_started);
-        let is_on_bar = self.get_view(index).input.scrolls.active_bar.is_some();
+        let is_on_bar = self.view(index).input.scrolls.active_bar.is_some();
         let hovers_page = (has_pointer || self.can_hover_bar(index)) && !is_on_bar;
         if !defers_render && let Some(hover_ids) = self.find_unsent_view_hover(index, hovers_page) {
-            self.get_view_mut(index).input.hover_ids = hover_ids;
+            self.view_mut(index).input.hover_ids = hover_ids;
             let context = self.build_frame_context(index, view_rect, has_pointer, 0);
             if self.send_awaited_view_render(index, context) {
                 self.wait_for_view_jobs(array::from_fn(|other| other == index), true);
             }
-            if !self.get_view(index).is_in_flight() {
+            if !self.view(index).is_in_flight() {
                 let solve_started = Instant::now();
                 solved = self.solve_view(index, view_rect, has_pointer, primitives);
                 solve_us += calculate_elapsed_us(solve_started);
             }
         }
-        let view = self.get_view_mut(index);
+        let view = self.view_mut(index);
         // @INVARIANT The pictures of a View are placed once per frame after its last solve, so each uploads at most once per
         // frame and the next View stages its pixels after them
         solved.dropped_primitives += view.place_images(images, staging, primitives);
@@ -2378,7 +2377,7 @@ impl Shell {
     }
 
     fn has_unsent_input(&self, index: usize) -> bool {
-        let view = self.get_view(index);
+        let view = self.view(index);
         // @INVARIANT A running guest that last rendered with the capture and has lost it gets one more frame, so
         // it sees the capture end and its buttons let go
         let needs_capture_exit = view.is_running()
@@ -2397,13 +2396,13 @@ impl Shell {
     }
 
     fn collect_redraw_times(&self) -> impl Iterator<Item = u64> + '_ {
-        self.get_tab()
+        self.tab()
             .views
             .iter()
             .filter(|view| view.is_running() && !view.is_in_flight() && !view.is_hidden())
             .flat_map(|view| {
                 let hold_until_us = view.find_hold_until_us().unwrap_or(0);
-                [view.get_redraw_at_us(), view.get_wake_at_us(), hold_until_us]
+                [view.redraw_at_us(), view.wake_at_us(), hold_until_us]
             })
     }
 
@@ -2411,7 +2410,7 @@ impl Shell {
         let Some(velocity) = self.find_auto_scroll() else {
             return false;
         };
-        let view = self.get_tab().views.get(velocity.view_index);
+        let view = self.tab().views.get(velocity.view_index);
         view.is_some_and(|view| {
             (velocity.axes.into_iter().flatten()).any(|AxisVelocity { bar, speed }| {
                 if velocity.scrolls_field {
@@ -2432,7 +2431,7 @@ impl Shell {
                 ..
             }) => self.find_edge_scroll(view_index, origin[0].element_index)?,
             Mode::Dragging(Drag::Field { view_index }) => {
-                let field = self.get_view(view_index).input.field_edit.as_ref()?;
+                let field = self.view(view_index).input.field_edit.as_ref()?;
                 let bar = Scrollbar {
                     id: field.id,
                     axis: usize::from(field.edit.is_multiline()),
@@ -2472,7 +2471,7 @@ impl Shell {
 
     fn calculate_field_scroll_speed(&self, index: usize) -> f64 {
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let view = self.get_tab().views.get(index);
+        let view = self.tab().views.get(index);
         let overshoot = view.map_or(0, |view| view.calculate_field_overshoot(mouse_x, mouse_y));
         f64::from(overshoot) * EDGE_SCROLL_SPEED_PER_PX
     }
@@ -2494,7 +2493,7 @@ impl Shell {
     }
 
     fn has_active_glide(&self) -> bool {
-        self.get_tab().views.iter().any(View::has_glide)
+        self.tab().views.iter().any(View::has_glide)
     }
 
     // The clock of the glides starts at the input that starts the first of them, so its first frame already moves
@@ -2522,7 +2521,7 @@ impl Shell {
         let delta_px = if is_notch {
             wheel_px as i32
         } else {
-            let scrolls = &mut self.get_view_mut(index).input.scrolls;
+            let scrolls = &mut self.view_mut(index).input.scrolls;
             scrolls.take_whole_px(bar, wheel_px)
         };
         if delta_px == 0 {
@@ -2531,7 +2530,7 @@ impl Shell {
         if glides {
             self.start_glide_clock(now);
         }
-        let view = self.get_view_mut(index);
+        let view = self.view_mut(index);
         view.scroll_target_by_wheel(bar, delta_px, glides)
     }
 
@@ -2541,7 +2540,7 @@ impl Shell {
                 let scale = f64::from(self.display_scale_permille) / f64::from(DEFAULT_SCALE_PERMILLE);
                 f64::from(count) * WHEEL_LINE_PX * scale
             }
-            WheelStep::Page => f64::from(self.get_view(index).calculate_page_step_px(bar)),
+            WheelStep::Page => f64::from(self.view(index).calculate_page_step_px(bar)),
         };
         lines * notch_px
     }
@@ -2550,8 +2549,8 @@ impl Shell {
     // the root, and `Home` and `End` the first with room on the vertical axis
     fn apply_scroll_key(&mut self, key: &Key, now: Instant) -> bool {
         let modifiers = self.modifiers;
-        let view = self.get_active_view();
-        if self.get_address_edit().is_some()
+        let view = self.active_view();
+        if self.address_edit().is_some()
             || view.input.field_edit.is_some()
             || modifiers.control_key()
             || modifiers.alt_key()
@@ -2576,8 +2575,8 @@ impl Shell {
         if glides {
             self.start_glide_clock(now);
         }
-        let index = self.get_tab().active_view;
-        let view = self.get_view_mut(index);
+        let index = self.tab().active_view;
+        let view = self.view_mut(index);
         let chain = view.collect_key_scroll_chain(axis);
         chain.into_iter().any(|bar| {
             if let Some(target) = end {
@@ -2600,8 +2599,8 @@ impl Shell {
     // toward the pointer, and that the pointer reached in the belt at its edge or left through its visible box, at a speed
     // from that edge
     fn find_edge_scroll(&self, view_index: usize, start_index: usize) -> Option<ScrollVelocity> {
-        let view = self.get_tab().views.get(view_index)?;
-        let solver = view.get_solver();
+        let view = self.tab().views.get(view_index)?;
+        let solver = view.solver();
         let pointer = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
         let belt = self.to_display_px(EDGE_SCROLL_BELT_PX);
         let start_index = start_index.min(solver.count_solved_nodes().checked_sub(1)?);
@@ -2611,7 +2610,7 @@ impl Shell {
                 .filter_map(|&id| {
                     let at = solver.find_scroll_record_by_id(id)?;
                     let index = solver.scroll_containers()[at].index as usize;
-                    let [min, max] = solver.get_node_clip(index).span(axis);
+                    let [min, max] = solver.node_clip(index).span(axis);
                     let past_end = (pointer[axis] - (max - belt)).max(0);
                     let before_start = (min + belt - pointer[axis]).max(0);
                     let speed = f64::from(past_end - before_start) * EDGE_SCROLL_SPEED_PER_PX;
@@ -2636,10 +2635,7 @@ impl Shell {
         if ![MENU, COPY_KEY, KEY_PANEL].contains(&id) && key_view.is_none() {
             self.close_popover();
         }
-        if let Some(devtools_tab) = DEVTOOLS_TABS
-            .into_iter()
-            .find(|devtools_tab| devtools_tab.get_id() == id)
-        {
+        if let Some(devtools_tab) = DEVTOOLS_TABS.into_iter().find(|devtools_tab| devtools_tab.id() == id) {
             self.devtools.tab = devtools_tab;
             return true;
         }
@@ -2654,7 +2650,7 @@ impl Shell {
                 }
             }
             ZOOM_IN | ZOOM_OUT => {
-                let index = self.get_tab().active_view;
+                let index = self.tab().active_view;
                 let steps = if id == ZOOM_IN { 1 } else { -1 };
                 let zoom_pct = find_zoom_step(self.view_zoom_pct(index), steps);
                 self.zoom_view(index, zoom_pct);
@@ -2665,8 +2661,8 @@ impl Shell {
             }
             OPEN_SHORTCUTS => self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h),
             OPEN_SETTINGS | OPEN_SEARCH_SETTINGS => {
-                if self.get_tab().open_error == Some(OpenError::SearchEngineUnset) {
-                    self.get_tab_mut().open_error = None;
+                if self.tab().open_error == Some(OpenError::SearchEngineUnset) {
+                    self.tab_mut().open_error = None;
                 }
                 let settings = if id == OPEN_SEARCH_SETTINGS {
                     View::from_page_at(HostPage::Settings, SEARCH_ENGINE_ROW)
@@ -2687,19 +2683,19 @@ impl Shell {
             DEVTOOLS | MENU_DEVTOOLS => self.devtools.visible = !self.devtools.visible,
             PRESENT_MODE => self.devtools.present_mode_requested = true,
             ENGINE => {
-                let index = self.get_tab().active_view;
+                let index = self.tab().active_view;
                 self.wait_for_job_out(index);
-                self.get_view_mut(index).switch_engine();
+                self.view_mut(index).switch_engine();
                 self.devtools.timing_window.forget_last_frame();
                 // @INVARIANT The guest goes on in the same memory, so its queue, its held keys and its buttons stay
-                if self.get_view(index).is_running()
+                if self.view(index).is_running()
                     && let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h, false)
                 {
                     self.workers.send_job(job);
                     self.awaits_opening_frames = true;
                 }
             }
-            DISMISS_OPEN_ERROR => self.get_tab_mut().open_error = None,
+            DISMISS_OPEN_ERROR => self.tab_mut().open_error = None,
             _ => {
                 if let Some(index) = self.find_tab_index(TAB_CLOSE_ID_NAME, id) {
                     self.close_tab_at(index);
@@ -2717,17 +2713,17 @@ impl Shell {
                     self.activate_view(index);
                     self.navigate(index, Navigation::Forward, window_w, window_h);
                 } else if let Some(index) = self.find_view_index(RETRY_LOAD_ID_NAME, id) {
-                    if let Some(request) = self.get_view_mut(index).take_load_request() {
+                    if let Some(request) = self.view_mut(index).take_load_request() {
                         self.start_view_load(index, request, window_w, window_h);
                     }
                 } else if let Some(index) = self.find_view_index(SEARCH_ID_NAME, id) {
-                    let offer = self.get_view(index).find_search_offer().map(str::to_owned);
+                    let offer = self.view(index).find_search_offer().map(str::to_owned);
                     if let Some(text) = offer {
                         self.activate_view(index);
                         self.open_search(index, &text, window_w, window_h);
                     }
                 } else if let Some(index) = self.find_view_index(DISMISS_LOAD_ID_NAME, id) {
-                    self.get_view_mut(index).dismiss_load_banner();
+                    self.view_mut(index).dismiss_load_banner();
                 } else if let Some(index) = self.find_view_index(BAR_RELOAD_ID_NAME, id) {
                     self.activate_view(index);
                     self.reload_view(index, window_w, window_h);
@@ -2738,7 +2734,7 @@ impl Shell {
                 } else if let Some(index) = self.find_view_index(SELECT_VIEW_ID_NAME, id) {
                     self.activate_view(index);
                 } else if let Some(index) = self.find_view_index(RESUME_ID_NAME, id) {
-                    self.get_view_mut(index).resume();
+                    self.view_mut(index).resume();
                 } else if let Some(index) = key_view {
                     if self.find_key_popover_view() == Some(index) {
                         self.close_popover();
@@ -2773,7 +2769,7 @@ impl Shell {
         let dragged_bar = self.find_dragged_bar(index);
         let chrome_scale_permille = self.scale_permille();
         let is_smooth = self.settings.values.scroll.is_smooth;
-        let (view, fonts) = self.get_view_with_fonts(index);
+        let (view, fonts) = self.view_with_fonts(index);
         view.input.scrolls.dragged_bar = dragged_bar;
         view.input.scrolls.hovers_bars = hovers_bars;
         view.input.scrolls.chrome_scale_permille = chrome_scale_permille;
@@ -2785,8 +2781,8 @@ impl Shell {
     // @INVARIANT A job adopted outside the frame loop leaves no solved node until the next solve, so a click, a
     // caret or a selection placed before that frame solves the pane first
     fn solve_view_hit_test(&mut self, index: usize) {
-        let view = self.get_view(index);
-        if view.get_solver().count_solved_nodes() < view.count_elements() {
+        let view = self.view(index);
+        if view.solver().count_solved_nodes() < view.count_elements() {
             let view_rect = self.calculate_view_rects()[index];
             let has_pointer = self.pointer_view == Some(index);
             self.solve_view(index, view_rect, has_pointer, &mut []);
@@ -2806,7 +2802,7 @@ impl Shell {
     fn solve_shell(&mut self, window_w: u32, window_h: u32, out_primitives: &mut [GpuPrimitive]) -> LayoutSolveResult {
         let focused_address = self.build_focused_address();
         if let Mode::EditingAddress { edit, .. } = &self.mode {
-            self.shell_solver.set_preedit(edit.get_preedit());
+            self.shell_solver.set_preedit(edit.preedit());
         }
         let cut_tip = (self.cut_tip_anchor).map(|index| TipTrigger {
             index,
@@ -2832,8 +2828,8 @@ impl Shell {
             &mut self.fonts,
             out_primitives,
         );
-        let scroll = self.shell_solver.get_field_scroll();
-        if let Some(edit) = self.get_address_edit_mut() {
+        let scroll = self.shell_solver.field_scroll();
+        if let Some(edit) = self.address_edit_mut() {
             edit.set_scroll(scroll);
         }
         solved
@@ -2858,7 +2854,7 @@ impl Shell {
             .flatten();
         let address_preview = self.shown_address_preview.as_ref();
         let revealed_view = self.revealed_view;
-        let has_settings_warning = self.settings.get_banner().is_some();
+        let has_settings_warning = self.settings.banner().is_some();
         let always_shows_address_bar = self.settings.values.always_shows_address_bar;
         let shows_tab_dots = self.settings.values.shows_tab_dots;
         let default_zoom_pct = self.settings.values.default_zoom_pct;
@@ -2873,7 +2869,7 @@ impl Shell {
             _ => self.shell_hot_id,
         };
         let edited = match &self.mode {
-            Mode::EditingAddress { edit, .. } => Some(edit.get_text()),
+            Mode::EditingAddress { edit, .. } => Some(edit.text()),
             _ => None,
         };
         let has_capture = self.has_capture();
@@ -2965,11 +2961,11 @@ impl Shell {
 
     // The whole text of the cut text whose tooltip a View of the active tab shows, checked on the last solve of that View
     fn find_cut_tip(&mut self, view_rects: &[ClipRect; 4]) -> Option<CutTip> {
-        let index = (self.get_tab().views.iter())
-            .position(|view| view.input.tips.shown().is_some_and(|tip| tip.is_cut_text))?;
-        let trigger = self.get_view(index).input.tips.shown()?;
-        let (view, fonts) = self.get_view_with_fonts(index);
-        let cut = (view.get_solver()).find_cut_text(trigger, &mut fonts.metrics)?;
+        let index =
+            (self.tab().views.iter()).position(|view| view.input.tips.shown().is_some_and(|tip| tip.is_cut_text))?;
+        let trigger = self.view(index).input.tips.shown()?;
+        let (view, fonts) = self.view_with_fonts(index);
+        let cut = (view.solver()).find_cut_text(trigger, &mut fonts.metrics)?;
         let inner = cut.inner.intersect(view_rects[index]);
         (!inner.is_empty()).then(|| CutTip {
             inner,
@@ -2991,22 +2987,22 @@ impl Shell {
             return None;
         }
         let pointer_link = pointer_view.and_then(|index| {
-            let view = self.get_view(index);
-            let solver = view.get_solver();
+            let view = self.view(index);
+            let solver = view.solver();
             // A View keeps the hot index of its last solve while a new frame waits for its solve, as after a switch of
             // tabs, so an index past the solved nodes is not read
-            let hot = (view.get_solved_hot_index())
+            let hot = (view.solved_hot_index())
                 .map(|hot| hot as usize)
                 .filter(|&hot| hot < solver.count_solved_nodes())?;
             let target = solver.find_link(hot)?;
             (solver.find_press_dismissals(Some(hot)).delivers).then_some((index, target))
         });
-        let active = self.get_tab().active_view;
+        let active = self.tab().active_view;
         let (index, target) = pointer_link.or_else(|| {
-            let view = self.get_view(active);
-            Some((active, view.get_solver().find_link(view.focus_ring_index()?)?))
+            let view = self.view(active);
+            Some((active, view.solver().find_link(view.focus_ring_index()?)?))
         })?;
-        let base = self.get_view(index).find_link_base();
+        let base = self.view(index).find_link_base();
         let resolved = match target {
             Err(reason) => Err(reason.to_string()),
             Ok(text) => resolve_target(base, text)
@@ -3017,11 +3013,11 @@ impl Shell {
         let font_size = to_device_font_size(CORNER_BOX_FONT_PX, scale_permille);
         let [pad_x, pad_y] = [CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y].map(|px| self.to_device(px));
         let view_rect = view_rects[index];
-        let max_w = i32::from(view_rect.get_width()) / 2;
+        let max_w = i32::from(view_rect.width()) / 2;
         let metrics = &mut self.fonts.metrics;
         let h = metrics.find_size(font_size).line_height() + 2 * pad_y;
         // The box is not clipped, so a View too small for it would see it painted over its bar or the pane above
-        if i32::from(view_rect.get_height()) < h || max_w <= 2 * pad_x {
+        if i32::from(view_rect.height()) < h || max_w <= 2 * pad_x {
             return None;
         }
         let (text, is_refused) = match resolved {
@@ -3051,9 +3047,9 @@ impl Shell {
 
     // Each digit counts as the widest digit of the font, so a resize keeps the width of the box
     fn find_viewport_size(&mut self, view_rects: &[ClipRect; 4]) -> Option<ViewportSize> {
-        let index = self.get_tab().active_view;
+        let index = self.tab().active_view;
         let view_rect = view_rects[index];
-        let [w, h] = calculate_logical_viewport(view_rect, self.get_view(index).scale_permille());
+        let [w, h] = calculate_logical_viewport(view_rect, self.view(index).scale_permille());
         let display = self.display_scale_permille;
         let scaling_pct = (display != DEFAULT_SCALE_PERMILLE).then(|| (u32::from(display) + 5) / 10);
         let text = format_viewport_size(w, h, scaling_pct);
@@ -3068,7 +3064,7 @@ impl Shell {
         let box_w = text_w + 2 * pad_x;
         let box_h = metrics.find_size(font_size).line_height() + 2 * pad_y;
         // The box is not clipped, so a View too small for it would see it painted over its bar or the pane beside it
-        if i32::from(view_rect.get_width()) < box_w || i32::from(view_rect.get_height()) < box_h {
+        if i32::from(view_rect.width()) < box_w || i32::from(view_rect.height()) < box_h {
             return None;
         }
         Some(ViewportSize {
@@ -3079,11 +3075,11 @@ impl Shell {
 
     fn reload_view(&mut self, index: usize, window_w: u32, window_h: u32) {
         self.cancel_pointer_buttons();
-        self.get_view_mut(index).input.tips.clear();
-        if index == self.get_tab().active_view {
+        self.view_mut(index).input.tips.clear();
+        if index == self.tab().active_view {
             self.close_address_edit();
         }
-        self.get_tab_mut().open_error = None;
+        self.tab_mut().open_error = None;
         if self.tabs[self.active].views[index].reload(&self.net, &mut self.pins) {
             self.release_replaced_view(index);
             self.send_view_opening_frame(index, window_w, window_h);
@@ -3091,7 +3087,7 @@ impl Shell {
     }
 
     fn add_view(&mut self, window_w: u32, window_h: u32) -> Option<usize> {
-        let index = self.get_tab_mut().add_view()?;
+        let index = self.tab_mut().add_view()?;
         self.send_view_opening_frame(index, window_w, window_h);
         Some(index)
     }
@@ -3106,19 +3102,19 @@ impl Shell {
     }
 
     fn cycle_split(&mut self, is_backward: bool) {
-        self.get_tab_mut().cycle_split(is_backward);
+        self.tab_mut().cycle_split(is_backward);
         self.revealed_view = self.find_reveal_zone_view();
     }
 
     fn close_view(&mut self, index: usize, window_w: u32, window_h: u32) {
         self.cancel_pointer_buttons();
         self.wheel_latch = None;
-        if self.get_tab().views.len() > 1 {
+        if self.tab().views.len() > 1 {
             self.end_drag();
             self.close_address_edit();
             self.devtools.inspected_element = None;
-            self.get_tab().views[index].cancel_loads(&self.net);
-            self.get_tab_mut().remove_view(index);
+            self.tab().views[index].cancel_loads(&self.net);
+            self.tab_mut().remove_view(index);
             self.revealed_view = self.find_reveal_zone_view();
             return;
         }
@@ -3127,7 +3123,7 @@ impl Shell {
             CloseLastView::HomeOnEveryTab => true,
             CloseLastView::Close => false,
         };
-        if shows_home_first && !self.get_view(index).is_home_page() {
+        if shows_home_first && !self.view(index).is_home_page() {
             let home = View::from_page(HostPage::Home);
             self.load_into_view(index, Ok(home), HistoryWrite::Clear, window_w, window_h);
         } else {
@@ -3137,22 +3133,22 @@ impl Shell {
     }
 
     fn open_view_copy(&mut self, in_new_view: bool, window_w: u32, window_h: u32) {
-        let tab = self.get_tab();
+        let tab = self.tab();
         if in_new_view && tab.views.len() == MAX_VIEWS {
             return;
         }
-        let text = self.get_address_edit().map(|edit| edit.get_text().to_owned());
+        let text = self.address_edit().map(|edit| edit.text().to_owned());
         let opened = match text.map(|text| self.resolve_bar_text(&text)) {
             Some(Ok(None)) => return,
             Some(Ok(Some(typed))) => View::open_address(&typed, &self.net, &mut self.pins).map_err(OpenError::from),
             Some(Err(error)) => Err(error),
-            None => (self.tabs[self.active].get_active_view())
+            None => (self.tabs[self.active].active_view())
                 .clone_fresh(&self.net, &mut self.pins)
                 .map_err(OpenError::from),
         };
         match opened {
             Ok(view) if in_new_view => {
-                if let Some(index) = self.get_tab_mut().add_view() {
+                if let Some(index) = self.tab_mut().add_view() {
                     self.load_into_view(index, Ok(view), HistoryWrite::Clear, window_w, window_h);
                     self.activate_view(index);
                     self.revealed_view = self.find_reveal_zone_view();
@@ -3160,10 +3156,10 @@ impl Shell {
             }
             Ok(view) => {
                 self.close_address_edit();
-                self.get_tab_mut().open_error = None;
+                self.tab_mut().open_error = None;
                 self.open_tab(Ok(view), window_w, window_h);
             }
-            Err(error) => self.get_tab_mut().open_error = Some(error),
+            Err(error) => self.tab_mut().open_error = Some(error),
         }
     }
 
@@ -3196,7 +3192,7 @@ impl Shell {
             if unit == TextUnit::Char {
                 self.mode = Mode::Dragging(Drag::Divider(shell_hot_id));
             } else {
-                self.input.pending_shell_change |= self.get_tab_mut().reset_dividers();
+                self.input.pending_shell_change |= self.tab_mut().reset_dividers();
             }
             return;
         }
@@ -3224,7 +3220,7 @@ impl Shell {
             return;
         }
         if matches!(self.mode, Mode::Idle) && self.select_text_to_pointer(None, unit, None) {
-            self.blur_view(self.get_tab().active_view);
+            self.blur_view(self.tab().active_view);
         }
         if self.apply_shell_action(shell_hot_id, window_w, window_h) {
             self.input.pending_shell_change = true;
@@ -3234,32 +3230,32 @@ impl Shell {
     fn press_view(&mut self, unit: TextUnit, window_w: u32, window_h: u32) {
         let view_index = self.find_pointer_view(0);
         if let Some(index) = view_index {
-            self.get_view_mut(index).bar_reveal = BarReveal::None;
+            self.view_mut(index).bar_reveal = BarReveal::None;
             self.clear_text_selections();
             self.activate_view(index);
-            if self.get_view(index).wants_capture() {
+            if self.view(index).wants_capture() {
                 self.capture_view(index);
                 return;
             }
             self.solve_view_hit_test(index);
             let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-            let view = self.get_view_mut(index);
+            let view = self.view_mut(index);
             let ids = view.collect_pointer_scroll_ids(mouse_x, mouse_y);
             view.input.key_scroll_id = ids.first().copied();
-            let clicked_id = self.get_view(index).hit_test(mouse_x, mouse_y);
+            let clicked_id = self.view(index).hit_test(mouse_x, mouse_y);
             // A disabled control takes the press once the View is active, so no click, no pressed paint, no
             // change of focus and no new selection follow, as for a press that only closes top layers or
             // that a modal layer takes
             if !self.dismiss_layers_on_press(index) || clicked_id == DISABLED_ID {
                 return;
             }
-            if self.get_view(index).is_settings_page()
+            if self.view(index).is_settings_page()
                 && let Some(dragged) = self.find_dragged_zoom(index, clicked_id)
             {
                 self.focus_field(index, 0);
-                self.get_view_mut(index).input.pressed_id = clicked_id;
+                self.view_mut(index).input.pressed_id = clicked_id;
                 let focus_id = self.find_press_focus(index, clicked_id);
-                self.get_view_mut(index).set_keyboard_focus(focus_id);
+                self.view_mut(index).set_keyboard_focus(focus_id);
                 self.settings.dragged_zoom = Some(dragged);
                 self.mode = Mode::Dragging(Drag::ZoomSlider {
                     view_index: index,
@@ -3268,7 +3264,7 @@ impl Shell {
                 self.build_pages();
                 return;
             }
-            if self.get_view(index).reads_settings()
+            if self.view(index).reads_settings()
                 && let Some(action) = find_settings_action(clicked_id, &self.settings.values)
             {
                 // A press on another control takes the focus from the field of the search app, which saves its draft
@@ -3277,22 +3273,22 @@ impl Shell {
                     self.settings.search_draft = None;
                 }
                 self.focus_field(index, 0);
-                self.get_view_mut(index).input.pressed_id = clicked_id;
+                self.view_mut(index).input.pressed_id = clicked_id;
                 let focus_id = self.find_press_focus(index, clicked_id);
-                self.get_view_mut(index).set_keyboard_focus(focus_id);
+                self.view_mut(index).set_keyboard_focus(focus_id);
                 self.apply_settings_action(index, action, window_w, window_h);
                 return;
             }
-            if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.get_view(index).reads_settings() {
+            if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.view(index).reads_settings() {
                 self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h);
                 return;
             }
-            if self.get_view(index).find_pin_failure().is_some()
+            if self.view(index).find_pin_failure().is_some()
                 && let Some(action) = find_pin_failure_action(clicked_id)
             {
-                self.get_view_mut(index).input.pressed_id = clicked_id;
+                self.view_mut(index).input.pressed_id = clicked_id;
                 let focus_id = self.find_press_focus(index, clicked_id);
-                self.get_view_mut(index).set_keyboard_focus(focus_id);
+                self.view_mut(index).set_keyboard_focus(focus_id);
                 self.apply_pin_failure_action(index, action, window_w, window_h);
                 return;
             }
@@ -3301,21 +3297,21 @@ impl Shell {
             if let Some(press) = self.find_link_press(index, MouseButton::Left) {
                 self.focus_field(index, 0);
                 let focus_id = self.find_press_focus(index, press.id);
-                let view = self.get_view_mut(index);
+                let view = self.view_mut(index);
                 view.set_keyboard_focus(focus_id);
                 view.mark_link_focus();
                 view.input.pressed_id = press.id;
                 self.input.pending_link = Some(press);
                 return;
             }
-            let view = self.get_view(index);
+            let view = self.view(index);
             let presses_link = (view.find_hot_index(mouse_x, mouse_y))
-                .is_some_and(|hot| view.get_solver().elements()[hot as usize].role == ROLE_LINK);
+                .is_some_and(|hot| view.solver().elements()[hot as usize].role == ROLE_LINK);
             let drag_cursor = self
-                .get_view(index)
+                .view(index)
                 .is_drag_capture_at(mouse_x, mouse_y)
                 .then(|| self.find_drag_cursor(index, mouse_x, mouse_y));
-            let view = self.get_view_mut(index);
+            let view = self.view_mut(index);
             view.input.pending_click = Some(clicked_id);
             view.input.pressed_id = clicked_id;
             let focused_id = view.input.field_edit.as_ref().map_or(0, |field| field.id);
@@ -3325,17 +3321,17 @@ impl Shell {
                 // the scroll it was drawn with
                 self.focus_field(index, 0);
                 self.solve_view_hit_test(index);
-                self.get_view_mut(index).focus_field(clicked_id);
+                self.view_mut(index).focus_field(clicked_id);
                 // The page that hides the placeholder of the pressed field solves before the caret is placed in it
                 if self.rebuild_host_page(index) {
                     self.solve_view_hit_test(index);
                 }
-                if self.get_view(index).input.field_edit.is_some() {
+                if self.view(index).input.field_edit.is_some() {
                     self.release_held_keys();
                 }
             }
             let focus_id = self.find_press_focus(index, clicked_id);
-            let view = self.get_view_mut(index);
+            let view = self.view_mut(index);
             view.set_keyboard_focus(focus_id);
             // Arm push activation after flushing the departed field so the flush frame cannot spend the press's activation
             view.input.has_push_activation |= view.accepts_guest_input();
@@ -3353,7 +3349,7 @@ impl Shell {
                 return;
             }
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
-            let (view, fonts) = self.get_view_with_fonts(index);
+            let (view, fonts) = self.view_with_fonts(index);
             if view.place_field_caret(mouse_x, mouse_y, pressed_unit, &mut fonts.metrics) {
                 self.mode = Mode::Dragging(Drag::Field { view_index: index });
                 return;
@@ -3371,11 +3367,11 @@ impl Shell {
 
     // A field keeps the focus `focus_field` gave it, so Space and Enter keep typing into it
     fn find_press_focus(&self, index: usize, clicked_id: u64) -> u64 {
-        let view = self.get_view(index);
+        let view = self.view(index);
         let takes_focus = clicked_id != 0
             && (view.is_running() || view.find_pin_failure().is_some())
             && view.input.field_edit.is_none()
-            && view.get_solver().find_focusable_index(clicked_id).is_some();
+            && view.solver().find_focusable_index(clicked_id).is_some();
         if takes_focus { clicked_id } else { 0 }
     }
 
@@ -3395,7 +3391,7 @@ impl Shell {
         };
         let is_free = matches!(self.mode, Mode::Idle | Mode::EditingAddress { .. });
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let view = self.get_view(index);
+        let view = self.view(index);
         // The middle press takes the innermost container with room on either axis, and moves it on every axis it has room on
         let has_room = |bar: &Scrollbar| view.calculate_max_scroll(*bar) > 0;
         let ids = view.collect_pointer_scroll_ids(mouse_x, mouse_y);
@@ -3411,7 +3407,7 @@ impl Shell {
             origin: [self.input.mouse_x, self.input.mouse_y],
             moved_past_deadzone: false,
         });
-        let scrolls = &mut self.get_view_mut(index).input.scrolls;
+        let scrolls = &mut self.view_mut(index).input.scrolls;
         for bar in bars.into_iter().flatten() {
             scrolls.finish_glide(bar);
         }
@@ -3430,7 +3426,7 @@ impl Shell {
     fn end_lost_autoscroll(&mut self) {
         if let Mode::Dragging(Drag::Autoscroll { view_index, bars, .. }) = self.mode
             && !self
-                .get_tab()
+                .tab()
                 .views
                 .get(view_index)
                 .is_some_and(|view| (bars.into_iter().flatten()).any(|bar| view.calculate_max_scroll(bar) > 0))
@@ -3457,7 +3453,7 @@ impl Shell {
     }
 
     fn find_dragged_zoom(&self, index: usize, id: u64) -> Option<SettingsAction> {
-        let solver = self.get_view(index).get_solver();
+        let solver = self.view(index).solver();
         let track = solver.calculate_content_rect(solver.find_focusable_index(id)?);
         find_zoom_at_pointer(id, self.input.mouse_x.into(), track)
     }
@@ -3520,7 +3516,7 @@ impl Shell {
     }
 
     fn activate_view(&mut self, index: usize) {
-        let tab = self.get_tab_mut();
+        let tab = self.tab_mut();
         if index != tab.active_view {
             let previous = mem::replace(&mut tab.active_view, index);
             self.close_address_edit();
@@ -3533,7 +3529,7 @@ impl Shell {
         let body = self.body_rect;
         let pointer = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
         let scale_permille = self.scale_permille();
-        let tab = self.get_tab_mut();
+        let tab = self.tab_mut();
         if divider == DIVIDER_CROSS {
             let moved_x = tab.move_divider(0, body, pointer, scale_permille);
             return tab.move_divider(1, body, pointer, scale_permille) || moved_x;
@@ -3554,7 +3550,7 @@ impl Shell {
             PhysicalKey::Code(KeyCode::ArrowRight | KeyCode::KeyD) => [1, 0],
             PhysicalKey::Code(KeyCode::ArrowUp | KeyCode::KeyW) => [0, -1],
             PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::KeyS) => [0, 1],
-            PhysicalKey::Code(KeyCode::Digit0) => return Some(self.get_tab_mut().reset_dividers()),
+            PhysicalKey::Code(KeyCode::Digit0) => return Some(self.tab_mut().reset_dividers()),
             _ => return None,
         };
         let last = self.divider_stepped_at;
@@ -3564,11 +3560,11 @@ impl Shell {
         self.divider_stepped_at = Some(now);
         let body = self.body_rect;
         let scale_permille = self.scale_permille();
-        Some(self.get_tab_mut().step_divider(body, direction, scale_permille))
+        Some(self.tab_mut().step_divider(body, direction, scale_permille))
     }
 
     fn start_scrollbar_drag(&mut self, view_index: usize, bar: Scrollbar, now: Instant) {
-        let view = self.get_view(view_index);
+        let view = self.view(view_index);
         let (Some(thumb), Some(band)) = (view.calculate_scroll_thumb(bar), view.calculate_scroll_band(bar)) else {
             return;
         };
@@ -3576,7 +3572,7 @@ impl Shell {
         let pointer = start_pointer - band.span(bar.axis)[0];
         let is_on_thumb = (thumb.offset..thumb.offset + thumb.length).contains(&pointer);
         let steps_pages = self.settings.values.scroll.track_pages ^ self.modifiers.shift_key();
-        self.get_view_mut(view_index).input.key_scroll_id = Some(bar.id);
+        self.view_mut(view_index).input.key_scroll_id = Some(bar.id);
         if !is_on_thumb && steps_pages {
             let has_stepped = self.step_scrollbar_track(view_index, bar, now);
             self.mode = Mode::Dragging(Drag::ScrollbarTrack {
@@ -3585,7 +3581,7 @@ impl Shell {
                 next_step_at: has_stepped.then_some(now + TRACK_REPEAT_DELAY),
             });
         } else {
-            let view = self.get_view_mut(view_index);
+            let view = self.view_mut(view_index);
             view.input.scrolls.finish_glide(bar);
             let offset = view.input.scrolls.find_offset(bar.id)[bar.axis];
             if !is_on_thumb {
@@ -3609,7 +3605,7 @@ impl Shell {
         if glides {
             self.start_glide_clock(now);
         }
-        let view = self.get_tab_mut().views.get_mut(view_index);
+        let view = self.tab_mut().views.get_mut(view_index);
         view.is_some_and(|view| view.step_track_page(bar, pointer, glides))
     }
 
@@ -3634,7 +3630,7 @@ impl Shell {
 
     fn move_scroll_thumb(&mut self, view_index: usize, bar: Scrollbar, start_pointer: i32, start_offset: i32) -> bool {
         let shift_px = i32::from([self.input.mouse_x, self.input.mouse_y][bar.axis]) - start_pointer;
-        let view = self.get_tab_mut().views.get_mut(view_index);
+        let view = self.tab_mut().views.get_mut(view_index);
         view.is_some_and(|view| view.drag_scroll_thumb(bar, start_offset, shift_px))
     }
 
@@ -3642,35 +3638,35 @@ impl Shell {
         let view = match opened {
             Ok(view) => view,
             Err(message) => {
-                self.get_tab_mut().open_error = Some(message.into());
+                self.tab_mut().open_error = Some(message.into());
                 return;
             }
         };
         self.tabs.push(Tab::new(self.next_serial, view));
         self.next_serial += 1;
         self.select_tab(self.tabs.len() - 1);
-        let index = self.get_tab().active_view;
+        let index = self.tab().active_view;
         self.send_view_opening_frame(index, window_w, window_h);
     }
 
     fn open_address(&mut self, window_w: u32, window_h: u32) {
-        let Some(text) = self.get_address_edit().map(|edit| edit.get_text().to_owned()) else {
+        let Some(text) = self.address_edit().map(|edit| edit.text().to_owned()) else {
             return;
         };
-        let index = self.get_tab().active_view;
+        let index = self.tab().active_view;
         match self.resolve_bar_text(&text) {
             Ok(Some(typed)) => self.navigate(index, Navigation::Open(typed), window_w, window_h),
             Ok(None) => {}
-            Err(error) => self.get_tab_mut().open_error = Some(error),
+            Err(error) => self.tab_mut().open_error = Some(error),
         }
     }
 
     /// The text the bar opened with on a View of a local file opens that file at its root, so a path the command line
     /// took and the rules of the bar refuse, a share or a name outside UTF-8, restarts its app.
     fn resolve_bar_text(&mut self, text: &str) -> Result<Option<TypedAddress>, OpenError> {
-        let view = self.get_active_view();
+        let view = self.active_view();
         if let ViewAddress::Guest(GuestAddress::File { path, .. }) = view.to_entry().address
-            && text.trim() == view.get_address().trim()
+            && text.trim() == view.format_address().trim()
         {
             return Ok(Some(ViewAddress::Guest(GuestAddress::file(path)).into()));
         }
@@ -3694,13 +3690,13 @@ impl Shell {
     fn open_search(&mut self, index: usize, text: &str, window_w: u32, window_h: u32) {
         match self.build_search_address(text) {
             Ok(typed) => self.navigate(index, Navigation::Open(typed), window_w, window_h),
-            Err(error) => self.get_tab_mut().open_error = Some(error),
+            Err(error) => self.tab_mut().open_error = Some(error),
         }
     }
 
     fn navigate(&mut self, index: usize, navigation: Navigation, window_w: u32, window_h: u32) {
         self.input.pending_shell_change = true;
-        let view = self.get_view(index);
+        let view = self.view(index);
         let (address, write, keeps_same_app) = match navigation {
             Navigation::Open(typed) if typed.address == view.to_entry().address => {
                 if !matches!(typed.address, ViewAddress::Guest(GuestAddress::Remote(_))) {
@@ -3714,7 +3710,7 @@ impl Shell {
             }) if (view.find_running_guest().and_then(Guest::remote))
                 .is_some_and(|running| running.is_same_document(&remote)) =>
             {
-                self.get_tab_mut().open_error = None;
+                self.tab_mut().open_error = None;
                 let address = GuestAddress::Remote(remote);
                 return self.change_view_route(index, address, HistoryWrite::Push);
             }
@@ -3757,7 +3753,7 @@ impl Shell {
     }
 
     fn follow_link(&mut self, index: usize, address: GuestAddress, window_w: u32, window_h: u32) {
-        let Some(guest) = self.get_view(index).find_running_guest() else {
+        let Some(guest) = self.view(index).find_running_guest() else {
             let address = ViewAddress::Guest(address).into();
             return self.load_address(index, address, HistoryWrite::Push, true, window_w, window_h);
         };
@@ -3780,7 +3776,7 @@ impl Shell {
 
     fn find_link_press(&self, index: usize, button: MouseButton) -> Option<LinkPress> {
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let solver = self.get_view(index).get_solver();
+        let solver = self.view(index).solver();
         let (hot, target) = solver.find_link_at(mouse_x, mouse_y)?;
         Some(LinkPress {
             view_index: index,
@@ -3796,7 +3792,7 @@ impl Shell {
         };
         self.solve_view_hit_test(index);
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let solver = self.get_view(index).get_solver();
+        let solver = self.view(index).solver();
         let hot_index = solver.find_hot_index(mouse_x, mouse_y);
         if !solver.find_press_dismissals(hot_index).delivers {
             return false;
@@ -3812,7 +3808,7 @@ impl Shell {
             return false;
         };
         let index = press.view_index;
-        if index >= self.get_tab().views.len() {
+        if index >= self.tab().views.len() {
             return true;
         }
         self.solve_view_hit_test(index);
@@ -3826,10 +3822,10 @@ impl Shell {
 
     // Ctrl+Enter opens the target in a background tab, as Ctrl+click does
     fn press_focused_link(&mut self, window_w: u32, window_h: u32) -> bool {
-        let index = self.get_tab().active_view;
+        let index = self.tab().active_view;
         self.solve_view_hit_test(index);
-        let view = self.get_view(index);
-        let solver = view.get_solver();
+        let view = self.view(index);
+        let solver = view.solver();
         let focus = view.input.keyboard_focus;
         let Some(target) = (solver.find_focusable_index(focus))
             .filter(|_| focus != 0)
@@ -3840,7 +3836,7 @@ impl Shell {
         };
         if focus != view.input.link_focus {
             let line = "Enter on a link that the page gave the focus to was not followed";
-            self.get_view_mut(index).console_mut().push_host(line);
+            self.view_mut(index).console_mut().push_host(line);
             return true;
         }
         let in_background = self.modifiers.control_key();
@@ -3849,8 +3845,8 @@ impl Shell {
     }
 
     fn is_link_focused(&self) -> bool {
-        let view = self.get_active_view();
-        let solver = view.get_solver();
+        let view = self.active_view();
+        let solver = view.solver();
         solver.find_focusable_role(view.input.keyboard_focus) == Some(ROLE_LINK)
     }
 
@@ -3863,7 +3859,7 @@ impl Shell {
         window_h: u32,
     ) {
         self.input.pending_shell_change = true;
-        let base = self.get_view(index).find_link_base();
+        let base = self.view(index).find_link_base();
         let resolved = match &target {
             Err(reason) => Err(format!("the link was not followed, {reason}")),
             Ok(text) => resolve_target(base, text),
@@ -3877,11 +3873,11 @@ impl Shell {
             Ok(ResolvedTarget::External(url)) => {
                 self.pending_external = Some(PendingExternal {
                     url,
-                    view_serial: self.get_view(index).serial(),
+                    view_serial: self.view(index).serial(),
                     is_asked: false,
                 });
             }
-            Err(line) => self.get_view_mut(index).console_mut().push_host(&line),
+            Err(line) => self.view_mut(index).console_mut().push_host(&line),
         }
     }
 
@@ -3893,19 +3889,19 @@ impl Shell {
                 self.next_serial += 1;
                 self.sync_visibility();
             }
-            Err(message) => self.get_tab_mut().open_error = Some(message.into()),
+            Err(message) => self.tab_mut().open_error = Some(message.into()),
         }
     }
 
     fn change_view_route(&mut self, index: usize, address: GuestAddress, write: HistoryWrite) {
         // Clear push activation before flushing field edits so a synchronous adopt cannot push ahead of a Back/Forward step
-        self.get_view_mut(index).input.has_push_activation = false;
+        self.view_mut(index).input.has_push_activation = false;
         self.flush_field_input(index);
         let net = &self.net;
         let view = &mut self.tabs[self.active].views[index];
         view.cancel_pending_load(net);
         view.dismiss_load_banner();
-        let had_key = match view.get_guest().map(Guest::address) {
+        let had_key = match view.guest().map(Guest::address) {
             Some(GuestAddress::Remote(remote)) => remote.key().is_some(),
             _ => false,
         };
@@ -3948,7 +3944,7 @@ impl Shell {
 
     fn start_view_load(&mut self, index: usize, request: LoadRequest, window_w: u32, window_h: u32) {
         self.close_address_edit();
-        self.get_tab_mut().open_error = None;
+        self.tab_mut().open_error = None;
         let view = &mut self.tabs[self.active].views[index];
         if view.start_load(request, &self.net, &mut self.pins) {
             self.release_replaced_view(index);
@@ -3966,7 +3962,7 @@ impl Shell {
     ) {
         let view = match opened {
             Ok(view) => view,
-            Err(message) => return self.get_tab_mut().open_error = Some(message.into()),
+            Err(message) => return self.tab_mut().open_error = Some(message.into()),
         };
         self.release_replaced_view(index);
         self.close_address_edit();
@@ -3989,7 +3985,7 @@ impl Shell {
 
     fn apply_pin_failure_action(&mut self, index: usize, action: PinFailureAction, window_w: u32, window_h: u32) {
         self.input.pending_shell_change = true;
-        let Some((remote, error)) = self.get_view(index).find_pin_failure() else {
+        let Some((remote, error)) = self.view(index).find_pin_failure() else {
             return;
         };
         let (remote, error) = (remote.clone(), error.clone());
@@ -4023,7 +4019,7 @@ impl Shell {
                 if let LoadError::PinStore(PinStoreError::Damaged(_)) = error {
                     match self.pins.set_damaged_file_aside() {
                         Ok(()) => self.reload_view(index, window_w, window_h),
-                        Err(message) => self.get_tab_mut().open_error = Some(message.into()),
+                        Err(message) => self.tab_mut().open_error = Some(message.into()),
                     }
                 }
             }
@@ -4117,14 +4113,14 @@ impl Shell {
     }
 
     fn view_zoom_pct(&self, index: usize) -> u16 {
-        let zoom_pct = self.get_view(index).zoom_pct();
+        let zoom_pct = self.view(index).zoom_pct();
         zoom_pct.unwrap_or(self.settings.values.default_zoom_pct)
     }
 
     fn zoom_view(&mut self, index: usize, zoom_pct: u16) -> bool {
         let is_default = zoom_pct == self.settings.values.default_zoom_pct;
         let scale_permille = compose_scale(self.display_scale_permille, zoom_pct);
-        let view = self.get_view_mut(index);
+        let view = self.view_mut(index);
         let zoom_pct = (!is_default).then_some(zoom_pct);
         let was_bar_hidden = view.bar_reveal == BarReveal::None;
         let has_changed = view.zoom_pct() != zoom_pct;
@@ -4148,7 +4144,7 @@ impl Shell {
             return over_page;
         }
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let index = (self.get_tab()).find_view_at(self.body_rect, mouse_x, mouse_y)?;
+        let index = (self.tab()).find_view_at(self.body_rect, mouse_x, mouse_y)?;
         self.is_pointer_in_bar(index).then_some(index)
     }
 
@@ -4207,17 +4203,17 @@ impl Shell {
         self.wheel_latch = None;
         // The shell keeps the trigger a press made quiet, as the tab under the pointer that switched the tabs
         self.shell_tips.silence();
-        for view in &mut self.get_tab_mut().views {
+        for view in &mut self.tab_mut().views {
             view.finish_glides();
             view.input.tips.clear();
         }
         if let Mode::EditingAddress { edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
-            self.get_tab_mut().address_draft = Some(edit);
+            self.tab_mut().address_draft = Some(edit);
         }
     }
 
     fn enter_active_tab(&mut self) {
-        if let Some(edit) = self.get_tab_mut().address_draft.take() {
+        if let Some(edit) = self.tab_mut().address_draft.take() {
             self.mode = Mode::EditingAddress {
                 edit,
                 is_dragging: false,
@@ -4239,11 +4235,11 @@ impl Shell {
 
     fn find_view_index(&self, id_name: &str, clicked_id: u64) -> Option<usize> {
         let index = item_index(clicked_id, id_name)? as usize;
-        (index < self.get_tab().views.len()).then_some(index)
+        (index < self.tab().views.len()).then_some(index)
     }
 
     fn find_shortcut_id(&self, event: &KeyEvent, is_shortcut: bool) -> Option<u64> {
-        let active_view = self.get_tab().active_view as u32;
+        let active_view = self.tab().active_view as u32;
         let Some(action) = find_shortcut_action(event, self.modifiers) else {
             return is_shortcut
                 .then(|| find_zoom_shortcut_id(&event.logical_key, event.physical_key, active_view))
@@ -4263,7 +4259,7 @@ impl Shell {
             ShellAction::NewView => NEW_VIEW,
             ShellAction::CycleView { is_backward } => self.pick_cycled_view_id(is_backward),
             ShellAction::NewTab => NEW_TAB,
-            ShellAction::CloseTab => item_id(TAB_CLOSE_ID_NAME, self.get_tab().serial),
+            ShellAction::CloseTab => item_id(TAB_CLOSE_ID_NAME, self.tab().serial),
             ShellAction::CloseView => item_id(VIEW_CLOSE_ID_NAME, active_view),
             ShellAction::FocusAddress => item_id(ADDRESS_ID_NAME, active_view),
         })
@@ -4276,19 +4272,19 @@ impl Shell {
     }
 
     fn pick_cycled_view_id(&self, is_backward: bool) -> u64 {
-        let index = self.get_tab().pick_clockwise_view(is_backward);
+        let index = self.tab().pick_clockwise_view(is_backward);
         item_id(SELECT_VIEW_ID_NAME, index as u32)
     }
 
     fn focus_address(&mut self) {
         self.end_drag();
-        self.blur_view(self.get_tab().active_view);
+        self.blur_view(self.tab().active_view);
         self.release_held_keys();
-        if let Some(edit) = self.get_address_edit_mut() {
+        if let Some(edit) = self.address_edit_mut() {
             edit.select_all();
             return;
         }
-        let edit = TextEdit::new(&self.get_active_view().get_address(), usize::MAX, false, false);
+        let edit = TextEdit::new(&self.active_view().format_address(), usize::MAX, false, false);
         self.mode = Mode::EditingAddress {
             edit,
             is_dragging: false,
@@ -4308,7 +4304,7 @@ impl Shell {
     // the focus behind
     fn blur_view(&mut self, index: usize) {
         self.focus_field(index, 0);
-        self.get_view_mut(index).set_keyboard_focus(0);
+        self.view_mut(index).set_keyboard_focus(0);
     }
 
     fn release_guest_input(&mut self) -> bool {
@@ -4318,12 +4314,12 @@ impl Shell {
     }
 
     fn focus_field(&mut self, index: usize, id: u64) -> bool {
-        let field = self.get_view(index).input.field_edit.as_ref();
+        let field = self.view(index).input.field_edit.as_ref();
         if field.map_or(0, |field| field.id) == id {
             return false;
         }
         self.flush_field_input(index);
-        self.get_view_mut(index).focus_field(id);
+        self.view_mut(index).focus_field(id);
         self.rebuild_host_page(index);
         if id != 0 {
             self.release_held_keys();
@@ -4347,7 +4343,7 @@ impl Shell {
     // Enter flushes before a later key arrives (taking two renders when an edit and Enter share a turn)
     fn flush_field_input(&mut self, index: usize) {
         let has_pending_flags = |shell: &Self| {
-            let field = shell.get_view(index).input.field_edit.as_ref();
+            let field = shell.view(index).input.field_edit.as_ref();
             field.is_some_and(|field| field.pending_flags != 0)
         };
         if has_pending_flags(self) {
@@ -4361,12 +4357,12 @@ impl Shell {
 
     fn edit_focused_text(&mut self, apply: impl FnOnce(&mut TextEdit) -> bool) -> bool {
         let now = Instant::now();
-        if let Some(edit) = self.get_address_edit_mut() {
+        if let Some(edit) = self.address_edit_mut() {
             edit.note_input_time(now);
             return apply(edit);
         }
-        let index = self.get_tab().active_view;
-        let view = self.get_view_mut(index);
+        let index = self.tab().active_view;
+        let view = self.view_mut(index);
         let holds_host_page = view.holds_host_page();
         let Some(field) = &mut view.input.field_edit else {
             return false;
@@ -4378,7 +4374,7 @@ impl Shell {
         }
         // A page of the Host holds its field text, so an edit reaches the page and a guest frame does not carry it
         if holds_host_page {
-            let text = field.edit.get_text().to_owned();
+            let text = field.edit.text().to_owned();
             self.write_host_field(index, text);
         } else {
             field.pending_flags |= FRAME_INPUT_TEXT_EDITED;
@@ -4389,11 +4385,11 @@ impl Shell {
     // The filter of a catalog takes every edit, and the field of the search app keeps its text as a draft until the field
     // loses the focus or takes Enter
     fn write_host_field(&mut self, index: usize, text: String) {
-        if self.get_view(index).is_settings_page() {
+        if self.view(index).is_settings_page() {
             self.settings.search_draft = Some(SearchDraft { text, refusal: None });
             self.build_pages();
         } else {
-            self.get_view_mut(index).write_catalog_filter(&text);
+            self.view_mut(index).write_catalog_filter(&text);
         }
     }
 
@@ -4402,7 +4398,7 @@ impl Shell {
         if self.settings.search_draft.is_none() {
             return;
         }
-        let view = self.get_active_view();
+        let view = self.active_view();
         let has_focus = view.is_settings_page()
             && (view.input.field_edit.as_ref()).is_some_and(|field| is_search_url_field(field.id));
         if has_focus {
@@ -4415,9 +4411,9 @@ impl Shell {
     }
 
     fn apply_field_key(&mut self, key: &Key, is_shortcut: bool) -> bool {
-        let index = self.get_tab().active_view;
-        let holds_host_page = self.get_view(index).holds_host_page();
-        let Some(field) = &mut self.get_view_mut(index).input.field_edit else {
+        let index = self.tab().active_view;
+        let holds_host_page = self.view(index).holds_host_page();
+        let Some(field) = &mut self.view_mut(index).input.field_edit else {
             return false;
         };
         let is_multiline = field.edit.is_multiline();
@@ -4447,7 +4443,7 @@ impl Shell {
             Key::Named(NamedKey::Enter) => {
                 // Flush any pending TEXT_EDITED before arming push activation so only the TEXT_SUBMITTED frame can push
                 self.flush_field_input(index);
-                let input = &mut self.get_view_mut(index).input;
+                let input = &mut self.view_mut(index).input;
                 if let Some(field) = &mut input.field_edit {
                     field.pending_flags |= FRAME_INPUT_TEXT_SUBMITTED;
                     input.has_push_activation = true;
@@ -4465,8 +4461,8 @@ impl Shell {
     // Tab moves over the frame before the job that is out, and with a scope that has nothing to focus it stays where it
     // is and keeps the key
     fn move_keyboard_focus(&mut self, is_backward: bool) -> bool {
-        let index = self.get_tab().active_view;
-        let view = self.get_view(index);
+        let index = self.tab().active_view;
+        let view = self.view(index);
         if !view.is_running() && view.find_pin_failure().is_none() {
             return true;
         }
@@ -4474,14 +4470,14 @@ impl Shell {
         self.flush_field_input(index);
         // @INVARIANT A frame adopted before the key is solved first, so an element its compaction hides does not take the focus
         self.solve_view_hit_test(index);
-        let view = self.get_view(index);
-        let next = view.get_solver().find_next_focus(view.focused_id(), is_backward);
+        let view = self.view(index);
+        let next = view.solver().find_next_focus(view.focused_id(), is_backward);
         if let Some(id) = next {
-            let is_text_input = view.get_solver().find_text_input(id).is_some();
+            let is_text_input = view.solver().find_text_input(id).is_some();
             self.focus_field(index, if is_text_input { id } else { 0 });
             self.solve_view_hit_test(index);
-            self.get_view_mut(index).show_keyboard_focus(id);
-            self.get_view_mut(index).mark_link_focus();
+            self.view_mut(index).show_keyboard_focus(id);
+            self.view_mut(index).mark_link_focus();
             self.track_focus_tooltip(index, id);
         }
         true
@@ -4489,49 +4485,49 @@ impl Shell {
 
     // The tooltip of the element the keys moved the focus to starts its delay, as the pointer that comes onto it does
     fn track_focus_tooltip(&mut self, index: usize, id: u64) {
-        let view = self.get_view(index);
-        let trigger = view.get_solver().find_focus_tip_trigger(id);
-        self.get_view_mut(index).input.tips.track(trigger, Instant::now());
+        let view = self.view(index);
+        let trigger = view.solver().find_focus_tip_trigger(id);
+        self.view_mut(index).input.tips.track(trigger, Instant::now());
     }
 
     // Closes the top layers of the View `index` that a press at the pointer closes, and returns whether the press reaches
     // the element under it. A field or a focus inside a closed layer leaves it first, so its edit goes out with the close
     fn dismiss_layers_on_press(&mut self, index: usize) -> bool {
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let solver = self.get_view(index).get_solver();
+        let solver = self.view(index).solver();
         let hot_index = solver.find_hot_index(mouse_x, mouse_y);
         let PressDismissals { layers, delivers } = solver.find_press_dismissals(hot_index);
         if !layers.is_empty() {
             self.leave_closed_layers(index, &layers);
             let ids = layers.iter().map(|layer| layer.id);
-            self.get_view_mut(index).input.queue.push_dismissed(ids);
+            self.view_mut(index).input.queue.push_dismissed(ids);
         }
         delivers
     }
 
     // Esc closes the innermost top layer of the active View and gives the focus to its anchor when the anchor takes it
     fn dismiss_innermost_layer(&mut self) -> bool {
-        let index = self.get_tab().active_view;
+        let index = self.tab().active_view;
         // A page of the Host keeps its layers, since only a guest reads the dismissal
-        if !self.get_view(index).accepts_guest_input() {
+        if !self.view(index).accepts_guest_input() {
             return false;
         }
         self.wait_for_job_out(index);
         // @INVARIANT A frame adopted before the key is solved first, so a layer it hides stays out of the search
         self.solve_view_hit_test(index);
-        let Some(layer) = self.get_view(index).get_solver().find_innermost_layer() else {
+        let Some(layer) = self.view(index).solver().find_innermost_layer() else {
             return false;
         };
-        let gives_link_focus = self.get_view(index).input.link_anchor_id == layer.anchor_id;
+        let gives_link_focus = self.view(index).input.link_anchor_id == layer.anchor_id;
         let had_focus = self.leave_closed_layers(index, &[layer]);
-        self.get_view_mut(index).input.queue.push_dismissed([layer.id]);
-        let solver = self.get_view(index).get_solver();
+        self.view_mut(index).input.queue.push_dismissed([layer.id]);
+        let solver = self.view(index).solver();
         let is_focusable = solver.find_focusable_index(layer.anchor_id).is_some();
         let is_field = solver.find_text_input(layer.anchor_id).is_some();
         if had_focus && is_focusable {
             self.focus_field(index, if is_field { layer.anchor_id } else { 0 });
             self.solve_view_hit_test(index);
-            let view = self.get_view_mut(index);
+            let view = self.view_mut(index);
             view.show_keyboard_focus(layer.anchor_id);
             if gives_link_focus {
                 view.mark_link_focus();
@@ -4542,8 +4538,8 @@ impl Shell {
 
     // Returns whether the field with focus or the keyboard focus left a closed layer
     fn leave_closed_layers(&mut self, index: usize, layers: &[OpenLayer]) -> bool {
-        let view = self.get_view(index);
-        let solver = view.get_solver();
+        let view = self.view(index);
+        let solver = view.solver();
         let field_id = view.input.field_edit.as_ref().map_or(0, |field| field.id);
         let holds = |id: u64| id != 0 && solver.layers_hold(layers, id);
         let leaves_field = holds(field_id);
@@ -4554,7 +4550,7 @@ impl Shell {
             self.solve_view_hit_test(index);
         }
         if leaves_focus {
-            self.get_view_mut(index).set_keyboard_focus(0);
+            self.view_mut(index).set_keyboard_focus(0);
         }
         leaves_field || leaves_focus
     }
@@ -4563,7 +4559,7 @@ impl Shell {
     fn is_tip_drawn(&self) -> bool {
         self.cut_tip_anchor.is_some()
             || self.shell_solver.has_shown_tip()
-            || (self.get_tab().views.iter()).any(|view| view.get_solver().has_shown_tip())
+            || (self.tab().views.iter()).any(|view| view.solver().has_shown_tip())
     }
 
     // Takes the triggers under the pointer for the tooltips of the shell and of the View under it. The in-place tooltip of a
@@ -4593,24 +4589,24 @@ impl Shell {
             None
         };
         let mut changed = self.shell_tips.track(shell_trigger, now);
-        for index in 0..self.get_tab().views.len() {
-            let shown = self.get_view(index).input.tips.shown();
+        for index in 0..self.tab().views.len() {
+            let shown = self.view(index).input.tips.shown();
             let trigger = if is_on_cut_tip {
                 shown.filter(|trigger| trigger.is_cut_text)
             } else if pointer_view == Some(index) {
-                let (view, fonts) = self.get_view_with_fonts(index);
-                (view.get_solver()).find_tip_trigger(mouse_x, mouse_y, &mut fonts.metrics)
+                let (view, fonts) = self.view_with_fonts(index);
+                (view.solver()).find_tip_trigger(mouse_x, mouse_y, &mut fonts.metrics)
             } else {
                 None
             };
-            changed |= self.get_view_mut(index).input.tips.track(trigger, now);
+            changed |= self.view_mut(index).input.tips.track(trigger, now);
         }
         changed
     }
 
     fn advance_tooltips(&mut self, now: Instant) -> bool {
         let mut changed = self.shell_tips.advance(now);
-        for view in &mut self.get_tab_mut().views {
+        for view in &mut self.tab_mut().views {
             changed |= view.input.tips.advance(now);
         }
         if changed {
@@ -4621,7 +4617,7 @@ impl Shell {
 
     fn silence_tooltips(&mut self) -> bool {
         let mut changed = self.shell_tips.silence();
-        for view in &mut self.get_tab_mut().views {
+        for view in &mut self.tab_mut().views {
             changed |= view.input.tips.silence();
         }
         changed
@@ -4629,12 +4625,12 @@ impl Shell {
 
     // The page of the settings runs the action of the control as a click does, and a guest gets the control as `clicked_id`
     fn press_keyboard_focus(&mut self, window_w: u32, window_h: u32) -> bool {
-        let index = self.get_tab().active_view;
+        let index = self.tab().active_view;
         self.solve_view_hit_test(index);
-        let view = self.get_view(index);
+        let view = self.view(index);
         let id = view.input.keyboard_focus;
         // A focus inside a top layer the last solve hid presses nothing, since the control is out of sight
-        if view.get_solver().find_focusable_index(id).is_none() {
+        if view.solver().find_focusable_index(id).is_none() {
             return false;
         }
         if view.reads_settings()
@@ -4657,7 +4653,7 @@ impl Shell {
             return true;
         }
         if view.accepts_guest_input() {
-            let input = &mut self.get_view_mut(index).input;
+            let input = &mut self.view_mut(index).input;
             input.pending_click = Some(id);
             input.has_push_activation = true;
         }
@@ -4688,21 +4684,18 @@ impl Shell {
                     | NamedKey::PageDown
             )
         );
-        if !is_control_key
-            || self.modifiers.control_key()
-            || self.modifiers.alt_key()
-            || self.get_address_edit().is_some()
+        if !is_control_key || self.modifiers.control_key() || self.modifiers.alt_key() || self.address_edit().is_some()
         {
             return None;
         }
-        let index = self.get_tab().active_view;
-        let view = self.get_view(index);
+        let index = self.tab().active_view;
+        let view = self.view(index);
         if view.input.keyboard_focus == 0 || !view.is_running() {
             return None;
         }
         self.wait_for_job_out(index);
         self.solve_view_hit_test(index);
-        let view = self.get_view(index);
+        let view = self.view(index);
         let focused_id = view.input.keyboard_focus;
         if focused_id == 0 || !view.is_running() {
             return None;
@@ -4710,18 +4703,18 @@ impl Shell {
         if let Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowUp | NamedKey::ArrowRight | NamedKey::ArrowDown)) =
             logical_key
             && let Some((next_id, is_toggled)) = view
-                .get_solver()
+                .solver()
                 .find_radio_group_step(focused_id, matches!(key, NamedKey::ArrowLeft | NamedKey::ArrowUp))
         {
-            let view = self.get_view_mut(index);
+            let view = self.view_mut(index);
             view.input.keyboard_focus = next_id;
             view.input.link_focus = 0;
             if next_id != focused_id || !is_toggled {
                 self.press_keyboard_focus(window_w, window_h);
             }
-            if self.get_view(index).input.keyboard_focus == next_id {
+            if self.view(index).input.keyboard_focus == next_id {
                 self.solve_view_hit_test(index);
-                self.get_view_mut(index).show_keyboard_focus(next_id);
+                self.view_mut(index).show_keyboard_focus(next_id);
                 self.track_focus_tooltip(index, next_id);
             }
             return Some(true);
@@ -4734,14 +4727,14 @@ impl Shell {
             _ => None,
         };
         if let Some(step) = step
-            && let Some(next_id) = view.get_solver().find_group_step(focused_id, step)
+            && let Some(next_id) = view.solver().find_group_step(focused_id, step)
         {
             self.solve_view_hit_test(index);
-            self.get_view_mut(index).show_keyboard_focus(next_id);
+            self.view_mut(index).show_keyboard_focus(next_id);
             self.track_focus_tooltip(index, next_id);
             return Some(true);
         }
-        if view.get_solver().find_focusable_role(focused_id) == Some(ROLE_SLIDER) {
+        if view.solver().find_focusable_role(focused_id) == Some(ROLE_SLIDER) {
             if view.is_settings_page() {
                 return self.apply_zoom_slider_key(focused_id, logical_key);
             }
@@ -4751,7 +4744,7 @@ impl Shell {
     }
 
     fn can_capture_by_enter(&self) -> bool {
-        let view = self.get_active_view();
+        let view = self.active_view();
         matches!(self.mode, Mode::Idle)
             && self.open_popover.is_none()
             && view.wants_capture()
@@ -4761,13 +4754,13 @@ impl Shell {
 
     fn move_field_caret(&mut self, index: usize, step: isize, x: Option<i32>) -> bool {
         let extends_selection = self.modifiers.shift_key();
-        let (view, fonts) = self.get_view_with_fonts(index);
+        let (view, fonts) = self.view_with_fonts(index);
         view.move_field_caret(step, x, extends_selection, &mut fonts.metrics)
     }
 
     fn apply_text_key(edit: &mut TextEdit, event: &KeyEvent, is_shortcut: bool, extends_selection: bool) -> bool {
         if is_shortcut && is_letter_key(event, "x", KeyCode::KeyX) {
-            let Some(text) = edit.get_selected_text() else {
+            let Some(text) = edit.selected_text() else {
                 return false;
             };
             write_clipboard(text);
@@ -4791,11 +4784,11 @@ impl Shell {
     }
 
     fn place_address_caret(&mut self, pressed_unit: Option<TextUnit>) -> bool {
-        let address = item_id(ADDRESS_ID_NAME, self.get_tab().active_view as u32);
+        let address = item_id(ADDRESS_ID_NAME, self.tab().active_view as u32);
         let Mode::EditingAddress { edit, .. } = &mut self.mode else {
             return false;
         };
-        let unit = pressed_unit.unwrap_or(edit.get_selection_unit());
+        let unit = pressed_unit.unwrap_or(edit.selection_unit());
         let Some(byte) = self.shell_solver.hit_test_input_byte(
             address,
             self.input.mouse_x.into(),
@@ -4817,7 +4810,7 @@ impl Shell {
     ) -> bool {
         let solver = match view_index {
             Some(index) => match self.tabs[self.active].views.get(index) {
-                Some(view) => view.get_solver(),
+                Some(view) => view.solver(),
                 None => return false,
             },
             None => &self.shell_solver,
@@ -4836,7 +4829,7 @@ impl Shell {
             return false;
         };
         let target = if hit.is_on_line {
-            let text = solver.get_element_text(hit.pos.element_index);
+            let text = solver.element_text(hit.pos.element_index);
             let range = find_unit_range(text, hit.pos.byte_offset, unit);
             [range.start, range.end].map(|byte_offset| TextPos { byte_offset, ..hit.pos })
         } else {
@@ -4844,7 +4837,7 @@ impl Shell {
         };
         let element_count = solver.elements().len();
         let current = match view_index {
-            Some(index) => self.get_view(index).input.selection,
+            Some(index) => self.view(index).input.selection,
             None => self.shell_selection,
         };
         let origin = origin.filter(|_| current.is_some_and(|current| current.element_count == element_count));
@@ -4869,7 +4862,7 @@ impl Shell {
             return false;
         }
         match view_index {
-            Some(index) => self.get_view_mut(index).input.selection = selection,
+            Some(index) => self.view_mut(index).input.selection = selection,
             None => self.shell_selection = selection,
         }
         true
@@ -4877,7 +4870,7 @@ impl Shell {
 
     fn clear_text_selections(&mut self) {
         self.shell_selection = None;
-        for view in &mut self.get_tab_mut().views {
+        for view in &mut self.tab_mut().views {
             view.input.selection = None;
         }
     }
@@ -4889,40 +4882,40 @@ impl Shell {
         });
         if !selects_in_edit {
             self.clear_text_selections();
-            let index = self.get_tab().active_view;
-            let view = self.get_view_mut(index);
+            let index = self.tab().active_view;
+            let view = self.view_mut(index);
             view.input.selection = build_whole_selection(view.count_elements());
         }
     }
 
     fn collect_text_to_copy(&self) -> Option<String> {
-        let field = self.get_active_view().input.field_edit.as_ref();
-        match self.get_address_edit().or(field.map(|field| &field.edit)) {
-            Some(edit) => edit.get_selected_text().map(str::to_owned),
+        let field = self.active_view().input.field_edit.as_ref();
+        match self.address_edit().or(field.map(|field| &field.edit)) {
+            Some(edit) => edit.selected_text().map(str::to_owned),
             None => self
                 .shell_selection
                 .and_then(|selection| self.shell_solver.collect_selected_text(selection))
                 .or_else(|| {
-                    self.get_tab()
+                    self.tab()
                         .views
                         .iter()
-                        .find_map(|view| view.get_solver().collect_selected_text(view.input.selection?))
+                        .find_map(|view| view.solver().collect_selected_text(view.input.selection?))
                 }),
         }
     }
 
     fn build_focused_address(&self) -> Option<FocusedField> {
-        let edit = self.get_address_edit()?;
-        let address = item_id(ADDRESS_ID_NAME, self.get_tab().active_view as u32);
+        let edit = self.address_edit()?;
+        let address = item_id(ADDRESS_ID_NAME, self.tab().active_view as u32);
         Some(edit.to_focused_field(address))
     }
 
     fn is_active_address(&self, shell_id: u64) -> bool {
-        shell_id == item_id(ADDRESS_ID_NAME, self.get_tab().active_view as u32)
+        shell_id == item_id(ADDRESS_ID_NAME, self.tab().active_view as u32)
     }
 
     fn calculate_view_rects(&self) -> [ClipRect; 4] {
-        let tab = self.get_tab();
+        let tab = self.tab();
         let mut rects = tab.calculate_pane_rects(self.body_rect);
         for (rect, view) in rects.iter_mut().zip(&tab.views) {
             *rect = self.calculate_view_rect(*rect, view);
@@ -4953,7 +4946,7 @@ impl Shell {
         }
         let mouse_x = i32::from(self.input.mouse_x);
         let mouse_y = i32::from(self.input.mouse_y);
-        let tab = self.get_tab();
+        let tab = self.tab();
         let panes = tab.calculate_pane_rects(self.body_rect);
         let index = if (0..self.body_rect.min_y).contains(&mouse_y) {
             panes
@@ -4972,7 +4965,7 @@ impl Shell {
     }
 
     fn apply_escape(&mut self) -> bool {
-        if self.open_popover.is_none() && self.get_address_edit().is_none() {
+        if self.open_popover.is_none() && self.address_edit().is_none() {
             return self.dismiss_innermost_layer();
         }
         self.close_popover();
@@ -4996,18 +4989,18 @@ impl Shell {
         let Some(ShellPopover::Key { serial, .. }) = &self.open_popover else {
             return None;
         };
-        (self.get_tab().views.iter()).position(|view| view.serial() == *serial && view.publisher_key().is_some())
+        (self.tab().views.iter()).position(|view| view.serial() == *serial && view.publisher_key().is_some())
     }
 
     fn open_key_popover(&mut self, index: usize) {
-        let view = self.get_view(index);
+        let view = self.view(index);
         let Some(key) = view.publisher_key() else {
             return;
         };
         let serial = view.serial();
         let genesis = key.genesis;
-        let remote = view.get_remote().cloned();
-        let app_id = view.get_guest().map(|guest| guest.read_header().app_id);
+        let remote = view.remote().cloned();
+        let app_id = view.guest().map(|guest| guest.read_header().app_id);
         let same_key = (self.pins).find_same_key(&genesis, remote.as_ref(), app_id.as_ref());
         self.open_popover = Some(ShellPopover::Key {
             serial,
@@ -5019,7 +5012,7 @@ impl Shell {
 
     fn copy_open_key(&mut self) -> Option<String> {
         let index = self.find_key_popover_view()?;
-        let hex = format_hex(&self.get_view(index).publisher_key()?.genesis);
+        let hex = format_hex(&self.view(index).publisher_key()?.genesis);
         if let Some(ShellPopover::Key { is_copied, .. }) = &mut self.open_popover {
             *is_copied = true;
         }
@@ -5045,7 +5038,7 @@ impl Shell {
     }
 
     fn is_pointer_in_bar(&self, view_index: usize) -> bool {
-        let pane = self.get_tab().calculate_pane_rects(self.body_rect)[view_index];
+        let pane = self.tab().calculate_pane_rects(self.body_rect)[view_index];
         let is_top_pane = pane.min_y == self.body_rect.min_y;
         let bar = ClipRect {
             min_y: if is_top_pane { 0 } else { pane.min_y },
@@ -5066,8 +5059,8 @@ impl Shell {
             || shell_hot_id != self.shell_hot_id
             || pointer_view != self.pointer_view
             || self.find_hot_cursor(shell_hot_id, pointer_view) != self.solved_hot_cursor
-            || (0..self.get_tab().views.len()).any(|index| {
-                let view = self.get_view(index);
+            || (0..self.tab().views.len()).any(|index| {
+                let view = self.view(index);
                 if self.find_active_bar(index) != view.input.scrolls.active_bar {
                     return true;
                 }
@@ -5076,7 +5069,7 @@ impl Shell {
                 let hot_index = (pointer_view == Some(index))
                     .then(|| view.find_hot_index(self.input.mouse_x.into(), self.input.mouse_y.into()))
                     .flatten();
-                hot_index != view.get_solved_hot_index()
+                hot_index != view.solved_hot_index()
             })
     }
 
@@ -5089,13 +5082,11 @@ impl Shell {
         if shell_hot_id != 0 {
             return CURSOR_AUTO;
         }
-        pointer_view.map_or(CURSOR_AUTO, |index| {
-            self.get_view(index).find_cursor_at(mouse_x, mouse_y)
-        })
+        pointer_view.map_or(CURSOR_AUTO, |index| self.view(index).find_cursor_at(mouse_x, mouse_y))
     }
 
     fn find_drag_cursor(&self, index: usize, mouse_x: i32, mouse_y: i32) -> CursorIcon {
-        match self.get_view(index).find_cursor_at(mouse_x, mouse_y) {
+        match self.view(index).find_cursor_at(mouse_x, mouse_y) {
             CURSOR_AUTO => self.shown_cursor,
             cursor => map_cursor_icon(cursor),
         }
@@ -5108,7 +5099,7 @@ impl Shell {
 
     fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
         if let Mode::Dragging(Drag::Guest { view_index, .. } | Drag::ZoomSlider { view_index, .. }) = self.mode {
-            return (view_index < self.get_tab().views.len()).then_some(view_index);
+            return (view_index < self.tab().views.len()).then_some(view_index);
         }
         if shell_hot_id != 0
             || matches!(
@@ -5122,10 +5113,10 @@ impl Shell {
         }
         let index = self.find_view_under_pointer()?;
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        let view = self.get_view(index);
+        let view = self.view(index);
         // @INVARIANT A View with no solve, after a new frame or a page built again, keeps the bar of its last solve, so the
         // guest never hovers the element under a bar before the solve finds the bar
-        let is_on_bar = if view.get_solver().count_solved_nodes() > 0 {
+        let is_on_bar = if view.solver().count_solved_nodes() > 0 {
             view.find_scrollbar_at(mouse_x, mouse_y).is_some()
         } else {
             view.input.scrolls.active_bar.is_some()
@@ -5139,7 +5130,7 @@ impl Shell {
     }
 
     fn find_view_under_pointer(&self) -> Option<usize> {
-        self.get_tab()
+        self.tab()
             .find_view_at(self.body_rect, self.input.mouse_x.into(), self.input.mouse_y.into())
     }
 
@@ -5151,7 +5142,7 @@ impl Shell {
         }
         let index = self.find_view_under_pointer()?;
         let [mouse_x, mouse_y] = [self.input.mouse_x, self.input.mouse_y].map(i32::from);
-        self.get_view(index).find_scrollbar_at(mouse_x, mouse_y)
+        self.view(index).find_scrollbar_at(mouse_x, mouse_y)
     }
 
     // The scrollbar of the View `index` to draw wide on the boxes of its last solve, the one a drag holds or the one under
@@ -5182,7 +5173,7 @@ impl Shell {
     // hover and has no job out renders once more with the hover of that solve
     // @PERF A guest that read no hover returns before the hit test, so its pane pays nothing here
     fn find_unsent_view_hover(&self, index: usize, has_pointer: bool) -> Option<[u64; FRAME_HOVER_IDS]> {
-        let view = self.get_view(index);
+        let view = self.view(index);
         if !view.wants_hover_wake() || view.is_in_flight() || view.is_hidden() {
             return None;
         }
@@ -5194,7 +5185,7 @@ impl Shell {
         if !has_pointer {
             return [0; FRAME_HOVER_IDS];
         }
-        self.get_view(index)
+        self.view(index)
             .find_hover_ids(self.input.mouse_x.into(), self.input.mouse_y.into())
     }
 
@@ -5206,11 +5197,11 @@ impl Shell {
             return false;
         };
         let element_index = self
-            .get_view(view_index)
-            .get_solver()
+            .view(view_index)
+            .solver()
             .hit_test_index(self.input.mouse_x.into(), self.input.mouse_y.into());
         let found = element_index.map(|element_index| InspectedElement {
-            serial: self.get_tab().serial,
+            serial: self.tab().serial,
             view_index,
             element_index,
         });
@@ -5222,13 +5213,13 @@ impl Shell {
     }
 
     fn find_inspected_element(&self) -> Option<InspectedElement> {
-        let tab = self.get_tab();
+        let tab = self.tab();
         self.devtools.inspected_element.filter(|inspected| {
             inspected.serial == tab.serial
                 && tab
                     .views
                     .get(inspected.view_index)
-                    .is_some_and(|view| inspected.element_index < view.get_solver().count_solved_nodes())
+                    .is_some_and(|view| inspected.element_index < view.solver().count_solved_nodes())
         })
     }
 
@@ -5265,11 +5256,11 @@ impl Shell {
         self.shell_solver.is_text_input_at(mouse_x, mouse_y)
             || self
                 .find_pointer_view(self.shell_hot_id)
-                .is_some_and(|index| self.get_view(index).get_solver().is_text_input_at(mouse_x, mouse_y))
+                .is_some_and(|index| self.view(index).solver().is_text_input_at(mouse_x, mouse_y))
     }
 
     fn release_capture(&mut self) -> bool {
-        let Some(capture) = self.get_capture() else {
+        let Some(capture) = self.capture() else {
             return false;
         };
         let [mouse_x, mouse_y] = capture.hidden_pointer.map(f64::from);
@@ -5280,9 +5271,9 @@ impl Shell {
     }
 
     fn release_lost_capture(&mut self) {
-        if let Some(capture) = self.get_capture()
+        if let Some(capture) = self.capture()
             && !self
-                .get_tab()
+                .tab()
                 .views
                 .get(capture.view_index)
                 .is_some_and(View::wants_capture)
@@ -5322,7 +5313,7 @@ impl Shell {
     ) -> bool {
         let modifiers = calculate_modifiers(self.modifiers);
         let scancode = find_hid_scancode(key);
-        let view = self.get_view_mut(index);
+        let view = self.view_mut(index);
         if !view.accepts_guest_input() {
             return false;
         }
@@ -5342,7 +5333,7 @@ impl Shell {
     fn send_key_release(&mut self, index: usize, key: PhysicalKey) -> bool {
         let modifiers = calculate_modifiers(self.modifiers);
         let scancode = find_hid_scancode(key);
-        let view = self.get_view_mut(index);
+        let view = self.view_mut(index);
         scancode.is_some_and(|scancode| view.input.queue.release_key(scancode, modifiers))
     }
 
@@ -5362,7 +5353,7 @@ impl Shell {
             return false;
         };
         if is_pressed {
-            if !self.get_view(index).accepts_guest_input()
+            if !self.view(index).accepts_guest_input()
                 || self.input.pointer_guest_view.is_some_and(|view| view != index)
             {
                 return false;
@@ -5370,7 +5361,7 @@ impl Shell {
             self.input.pointer_guest_view = Some(index);
             self.input.pointer_buttons |= bit;
             self.send_pointer_event(index, POINTER_ACTION_DOWN, number, [0, 0]);
-            self.get_view_mut(index).input.has_push_activation = true;
+            self.view_mut(index).input.has_push_activation = true;
             return true;
         }
         self.release_guest_button(button)
@@ -5417,7 +5408,7 @@ impl Shell {
         }
         self.end_drag();
         self.wheel_latch = None;
-        if index == self.get_tab().active_view {
+        if index == self.tab().active_view {
             self.close_address_edit();
         }
     }
@@ -5444,7 +5435,7 @@ impl Shell {
             Some(capture) => capture.hidden_pointer,
             None => [self.input.mouse_x, self.input.mouse_y],
         };
-        let scale_permille = self.get_view(index).scale_permille();
+        let scale_permille = self.view(index).scale_permille();
         let [x_subpx, y_subpx] = [(x, rect.min_x), (y, rect.min_y)].map(|(pointer, edge)| {
             let subpx = to_logical_subpx(i64::from(pointer) - i64::from(edge), scale_permille);
             subpx.clamp(i32::MIN.into(), i32::MAX.into()) as i32
@@ -5461,7 +5452,7 @@ impl Shell {
             ..PointerEvent::default()
         };
         let modifiers = calculate_modifiers(self.modifiers);
-        let view = self.get_view_mut(index);
+        let view = self.view_mut(index);
         if view.accepts_guest_input() {
             view.input.queue.push_pointer(pointer, modifiers, wakes);
         }
@@ -5469,7 +5460,7 @@ impl Shell {
 
     fn send_wheel(&mut self, index: usize, delta: MouseScrollDelta) -> bool {
         let modifiers = calculate_modifiers(self.modifiers);
-        let view = self.get_view_mut(index);
+        let view = self.view_mut(index);
         let wheel = calculate_wheel(delta, view.scale_permille());
         if !view.accepts_guest_input() || [wheel.dx_subpx, wheel.dy_subpx] == [0, 0] {
             return false;
@@ -5479,7 +5470,7 @@ impl Shell {
     }
 
     fn find_view_capture(&self, view_index: usize) -> Option<&Capture> {
-        self.get_capture().filter(|capture| capture.view_index == view_index)
+        self.capture().filter(|capture| capture.view_index == view_index)
     }
 
     fn build_frame_context(
@@ -5489,7 +5480,7 @@ impl Shell {
         has_pointer: bool,
         clicked_id: u64,
     ) -> FrameContext {
-        let view = self.get_view(index);
+        let view = self.view(index);
         let scale_permille = view.scale_permille();
         let pointer = match self.find_view_capture(index) {
             Some(capture) => Some(capture.hidden_pointer),
@@ -5840,7 +5831,7 @@ fn format_viewport_size(w: impl Display, h: impl Display, scaling_pct: Option<u3
 }
 
 fn calculate_logical_viewport(view_rect: ClipRect, scale_permille: u16) -> [u16; 2] {
-    [view_rect.get_width(), view_rect.get_height()]
+    [view_rect.width(), view_rect.height()]
         .map(|size| to_logical_size(size.into(), scale_permille).min(u16::MAX.into()) as u16)
 }
 

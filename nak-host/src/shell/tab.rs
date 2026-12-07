@@ -52,7 +52,7 @@ impl Tab {
         }
     }
 
-    pub(super) fn get_active_view(&self) -> &View {
+    pub(super) fn active_view(&self) -> &View {
         &self.views[self.active_view]
     }
 
@@ -328,8 +328,8 @@ mod tests {
         let body = ClipRect::from_viewport(0, 36, 1280, 800 - 36);
         let overlaps =
             |a: ClipRect, b: ClipRect| a.min_x < b.max_x && b.min_x < a.max_x && a.min_y < b.max_y && b.min_y < a.max_y;
-        let calculate_area = |rect: ClipRect| i64::from(rect.get_width()) * i64::from(rect.get_height());
-        let calculate_perimeter = |rect: ClipRect| 2 * (i64::from(rect.get_width()) + i64::from(rect.get_height()));
+        let calculate_area = |rect: ClipRect| i64::from(rect.width()) * i64::from(rect.height());
+        let calculate_perimeter = |rect: ClipRect| 2 * (i64::from(rect.width()) + i64::from(rect.height()));
         let mut tab = Tab::new(0, View::from_page(HostPage::Home));
         for count in 1..=MAX_VIEWS {
             while tab.views.len() < count {

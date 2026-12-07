@@ -99,7 +99,7 @@ pub struct VerifiedNak<'a> {
 }
 
 impl VerifiedNak<'_> {
-    pub fn get_title(&self) -> Option<&str> {
+    pub fn title(&self) -> Option<&str> {
         self.envelope.title
     }
 

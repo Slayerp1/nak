@@ -158,7 +158,7 @@ pub(super) fn write_window_bar(
             for (index, tab) in tabs.iter().enumerate() {
                 let width = strip.tab_width(index);
                 let is_active = index == active;
-                let dot_colors = (tab.get_active_view().publisher_key())
+                let dot_colors = (tab.active_view().publisher_key())
                     .filter(|_| shows_tab_dots)
                     .map(|key| pick_key_colors(&key.genesis));
                 let title = format_tab_title(tab);
@@ -287,7 +287,7 @@ pub(super) fn write_dividers(
                 .row()
                 .offset(line.min_x - band_offset, line.min_y)
                 .w(band_px)
-                .h(line.get_height());
+                .h(line.height());
             ui.device_px_container(band, |ui| {
                 let line = Style::new().w(DIVIDER_LINE_PX).expand_h().bg(line_color);
                 ui.element(line);
@@ -295,7 +295,7 @@ pub(super) fn write_dividers(
         } else {
             let band = band
                 .offset(line.min_x, line.min_y - band_offset)
-                .w(line.get_width())
+                .w(line.width())
                 .h(band_px);
             ui.device_px_container(band, |ui| {
                 let line = Style::new().h(DIVIDER_LINE_PX).expand_w().bg(line_color);
@@ -332,15 +332,15 @@ pub(super) fn write_cut_tip(ui: &mut Ui<&mut LayoutSolver>, tip: &CutTip, scale_
     let anchor = ClipRect::from_viewport(
         tip.inner.min_x - i32::from(pad_x),
         tip.inner.min_y - i32::from(pad_y),
-        tip.inner.get_width().saturating_add(2 * pad_x).into(),
-        tip.inner.get_height().saturating_add(2 * pad_y).into(),
+        tip.inner.width().saturating_add(2 * pad_x).into(),
+        tip.inner.height().saturating_add(2 * pad_y).into(),
     );
     let index = ui.element_count();
     let place = Style::new()
         .overlay()
         .offset(anchor.min_x, anchor.min_y)
-        .w(anchor.get_width())
-        .h(anchor.get_height());
+        .w(anchor.width())
+        .h(anchor.height());
     ui.device_px_container(place, |ui| {
         let border = to_device_size(1, scale_permille).min(u8::MAX.into()) as u8;
         let panel = Style::new()
@@ -395,8 +395,8 @@ pub(super) fn write_box_at(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, style
         .overlay()
         .row()
         .offset(rect.min_x, rect.min_y)
-        .w(rect.get_width())
-        .h(rect.get_height());
+        .w(rect.width())
+        .h(rect.height());
     ui.device_px_container(place, |ui| {
         ui.element(style.expand_w().expand_h());
     });
@@ -468,9 +468,9 @@ fn calculate_tab_strip(window_w: u32, tab_count: usize, active: usize, capture_h
 
 fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
     if let [view] = tab.views.as_slice() {
-        return view.get_title();
+        return view.format_title();
     }
-    let titles: Vec<_> = tab.views.iter().map(View::get_title).collect();
+    let titles: Vec<_> = tab.views.iter().map(View::format_title).collect();
     Cow::Owned(format!("({}) {}", titles.len(), titles.join(TAB_TITLE_SEPARATOR)))
 }
 
@@ -478,7 +478,7 @@ fn format_tab_title(tab: &Tab) -> Cow<'_, str> {
 fn format_tab_tip(tab: &Tab) -> String {
     let lines: Vec<String> = (tab.views.iter())
         .map(|view| {
-            let title = view.get_title();
+            let title = view.format_title();
             match view.publisher_key().and_then(PublisherKey::format_status) {
                 Some(status) => format!("{title} ({status})"),
                 None => title.into_owned(),
@@ -516,7 +516,7 @@ fn write_cell(
     tips: &mut BarTips,
 ) {
     let view = &tab.views[index];
-    let banner = view.get_banner();
+    let banner = view.build_banner();
     let open_error = tab.open_error.as_ref().filter(|_| index == tab.active_view);
     let load_banner = view.load_banner();
     let search_offer = view.find_search_offer();
@@ -531,8 +531,8 @@ fn write_cell(
     let cell = Style::new()
         .overlay()
         .offset(rect.min_x, rect.min_y)
-        .w(rect.get_width())
-        .h(rect.get_height());
+        .w(rect.width())
+        .h(rect.height());
     ui.device_px_container(cell, |ui| {
         if shows_bar {
             let is_closable = tab.views.len() > 1;
@@ -603,7 +603,7 @@ fn write_view_bar(
 ) {
     let theme = ui.theme;
     let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR).takes_pointer();
-    let address = view.get_address();
+    let address = view.format_address();
     ui.container(bar, |ui| {
         let steps = [
             (BAR_BACK_ID_NAME, -1, icon::ARROW_LEFT, "Back", ShellAction::Back),
@@ -653,7 +653,7 @@ fn write_view_bar(
                 same_key, is_copied, ..
             }) = popover
             {
-                let remote = view.get_remote();
+                let remote = view.remote();
                 write_key_popover(ui, key, remote, same_key.as_ref(), *is_copied);
             }
         }
@@ -783,8 +783,8 @@ fn write_corner_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, text: &str, 
         .overlay()
         .row()
         .offset(rect.min_x, rect.min_y)
-        .w(rect.get_width())
-        .h(rect.get_height());
+        .w(rect.width())
+        .h(rect.height());
     ui.device_px_container(place, |ui| {
         ui.device_px_text(panel, text);
     });

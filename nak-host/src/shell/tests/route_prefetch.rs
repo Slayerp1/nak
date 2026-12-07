@@ -27,7 +27,7 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
         thread::sleep(POLL_WAIT);
     }
     assert!(
-        launched.get_view(0).get_guest().is_some(),
+        launched.view(0).guest().is_some(),
         "a load before the first frame of the window shows its app at once"
     );
 
@@ -35,19 +35,17 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
     let mut loads = RouteLoads::take_from(&mut shell);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    loads.run_until(&mut shell, &mut buffers, |shell| {
-        shell.get_view(0).get_guest().is_some()
-    });
+    loads.run_until(&mut shell, &mut buffers, |shell| shell.view(0).guest().is_some());
     assert!(
         has_text(&shell, "page 8"),
         "the first frame of a new tab holds its data"
     );
-    assert!(shell.get_view(0).history().peek(-1).is_none());
+    assert!(shell.view(0).history().peek(-1).is_none());
 
     navigate(&mut shell, link("/items/7"));
     loads.holds_route_reply = true;
     loads.run_until(&mut shell, &mut buffers, |shell| {
-        shell.get_view(0).find_commit_at_us().is_some() && !shell.get_view(0).needs_staged_frame()
+        shell.view(0).find_commit_at_us().is_some() && !shell.view(0).needs_staged_frame()
     });
     for _ in 0..4 {
         loads.forward(&mut shell);
@@ -56,7 +54,7 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
     assert_eq!(read_route(&shell), "/items/8");
     assert!(has_text(&shell, "page 8"));
     loads.release(&mut shell);
-    while !shell.get_view(0).is_staged_commit_due() {
+    while !shell.view(0).is_staged_commit_due() {
         let job = (shell.workers)
             .receive_job(false)
             .expect("a worker returns the frame of app2");
@@ -70,7 +68,7 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
     assert!(shell.exchange_worker_jobs());
     assert_eq!(read_route(&shell), "/items/7");
     assert!(has_text(&shell, "page 7"), "app2 commits at the frame with its data");
-    let back = shell.get_view(0).history().peek(-1).map(|entry| entry.address.clone());
+    let back = shell.view(0).history().peek(-1).map(|entry| entry.address.clone());
     assert!(back == Some(ViewAddress::Guest(GuestAddress::Remote(link("/items/8")))));
 
     loads.route_rtt_us = Some(ROUTE_RTT_US);
@@ -78,14 +76,14 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
         navigate(&mut shell, link(route));
         loads.holds_route_reply = true;
         loads.run_until(&mut shell, &mut buffers, |shell| {
-            shell.get_view(0).find_commit_at_us().is_some()
+            shell.view(0).find_commit_at_us().is_some()
         });
         assert_ne!(read_route(&shell), route);
         if route == "/items/9" {
             let mut wakes = 0;
             while read_route(&shell) != route {
                 assert!(wakes < MAX_WAKES, "the wake of the commit commits app2");
-                let wake = shell.get_next_deadline().expect("the commit wakes the Shell");
+                let wake = shell.find_next_deadline().expect("the commit wakes the Shell");
                 shell.advance_deadlines(wake);
                 wakes += 1;
             }
@@ -105,12 +103,12 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
     navigate(&mut home, link("/items/11"));
     home_loads.holds_route_reply = true;
     home_loads.run_until(&mut home, &mut home_buffers, |shell| {
-        (shell.get_view(0).staged_viewport()).is_some_and(|viewport| viewport != [0, 0])
+        (shell.view(0).staged_viewport()).is_some_and(|viewport| viewport != [0, 0])
     });
-    let pane = home.get_tab().calculate_pane_rects(home.body_rect)[0];
-    let scale_permille = home.get_view(0).scale_permille();
+    let pane = home.tab().calculate_pane_rects(home.body_rect)[0];
+    let scale_permille = home.view(0).scale_permille();
     assert_eq!(
-        home.get_view(0).staged_viewport(),
+        home.view(0).staged_viewport(),
         Some(calculate_logical_viewport(pane, scale_permille)),
         "app2 behind the home page solves at the height it has after the commit"
     );
@@ -121,9 +119,7 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
         thread::sleep(POLL_WAIT);
     }
     home_loads.release(&mut home);
-    home_loads.run_until(&mut home, &mut home_buffers, |shell| {
-        shell.get_view(0).get_guest().is_some()
-    });
+    home_loads.run_until(&mut home, &mut home_buffers, |shell| shell.view(0).guest().is_some());
     assert_eq!(read_route(&home), "/items/11");
     let committed_y = home_buffers.primitives[0].pos[1];
     home_buffers.draw(&mut home);
@@ -148,20 +144,20 @@ fn a_new_tab_keeps_its_loading_page_until_the_data_of_an_app_without_the_reply_o
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     loads.run_until(&mut shell, &mut buffers, |shell| {
-        shell.get_view(0).find_commit_at_us().is_some() && !shell.get_view(0).needs_staged_frame()
+        shell.view(0).find_commit_at_us().is_some() && !shell.view(0).needs_staged_frame()
     });
     for _ in 0..4 {
         loads.forward(&mut shell);
         buffers.draw(&mut shell);
     }
-    let view = shell.get_view(0);
+    let view = shell.view(0);
     assert!(
-        view.get_guest().is_none() && view.is_loading(),
+        view.guest().is_none() && view.is_loading(),
         "the loading page stays while the app waits for its data"
     );
     let bar = &shell.shell_solver;
     assert!(
-        (0..bar.elements().len()).all(|index| bar.get_element_text(index) != "Loading"),
+        (0..bar.elements().len()).all(|index| bar.element_text(index) != "Loading"),
         "the bar adds no Loading badge to the loading page"
     );
     assert_ne!(
@@ -169,9 +165,7 @@ fn a_new_tab_keeps_its_loading_page_until_the_data_of_an_app_without_the_reply_o
         AppliedLoads::CallAnswers,
         "an answer of the app behind the loading page draws no frame of the page"
     );
-    loads.run_until(&mut shell, &mut buffers, |shell| {
-        shell.get_view(0).get_guest().is_some()
-    });
+    loads.run_until(&mut shell, &mut buffers, |shell| shell.view(0).guest().is_some());
     assert!(
         has_text(&shell, "page 5"),
         "the first frame of the app on screen holds its data"
@@ -191,20 +185,18 @@ fn a_navigation_keeps_the_home_page_until_the_data_of_an_app_without_the_reply_o
     buffers.draw(&mut shell);
     navigate(&mut shell, items.link("/items/6"));
     loads.run_until(&mut shell, &mut buffers, |shell| {
-        shell.get_view(0).find_commit_at_us().is_some() && !shell.get_view(0).needs_staged_frame()
+        shell.view(0).find_commit_at_us().is_some() && !shell.view(0).needs_staged_frame()
     });
     for _ in 0..4 {
         loads.forward(&mut shell);
         buffers.draw(&mut shell);
     }
     assert!(
-        shell.get_view(0).get_guest().is_none() && shell.get_view(0).has_pending_load(),
+        shell.view(0).guest().is_none() && shell.view(0).has_pending_load(),
         "the home page stays while the app waits for its data"
     );
     loads.release(&mut shell);
-    loads.run_until(&mut shell, &mut buffers, |shell| {
-        shell.get_view(0).get_guest().is_some()
-    });
+    loads.run_until(&mut shell, &mut buffers, |shell| shell.view(0).guest().is_some());
     assert!(
         has_text(&shell, "page 6"),
         "the first frame of the app on screen holds its data"
@@ -333,11 +325,11 @@ fn navigate(shell: &mut Shell, remote: RemoteAddress) {
 }
 
 fn read_route(shell: &Shell) -> String {
-    let guest = shell.get_view(0).get_guest().expect("a guest runs");
+    let guest = shell.view(0).guest().expect("a guest runs");
     guest.remote().expect("a remote guest").route().to_owned()
 }
 
 fn has_text(shell: &Shell, text: &str) -> bool {
-    let solver = shell.get_view(0).get_solver();
-    (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
+    let solver = shell.view(0).solver();
+    (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
 }

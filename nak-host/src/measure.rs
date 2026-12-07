@@ -385,7 +385,7 @@ fn find_open_button_centers() -> [[i32; 2]; 2] {
     [0, 1].map(|card| {
         let open = item_id(OPEN_ID_NAME, card);
         let index = solver.elements().iter().position(|element| element.id == open);
-        let rect = solver.get_node_rect(index.unwrap());
+        let rect = solver.node_rect(index.unwrap());
         [rect.x + rect.w / 2, rect.y + rect.h / 2]
     })
 }
@@ -884,7 +884,7 @@ fn measure_paste_into_a_text_area() {
         bytes
     });
     measure("splice of a text area into guest memory", "byte", || {
-        send_text_in_splices(&mut instance, &mut solver, notes.id, edit.get_text());
+        send_text_in_splices(&mut instance, &mut solver, notes.id, edit.text());
         bytes
     });
     render_guest(&mut instance);
@@ -894,7 +894,7 @@ fn measure_paste_into_a_text_area() {
             .unwrap();
         bytes
     });
-    assert_eq!(solver.get_element_text(notes.index).len(), text.len());
+    assert_eq!(solver.element_text(notes.index).len(), text.len());
     let focus = Some(edit.to_focused_field(notes.id));
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
@@ -1245,8 +1245,8 @@ fn measure_dashboard_draw_on_the_gpu() {
     let count = solved.emitted_primitives;
     println!(
         "dashboard draw: {}, {}, {count} primitives, {} dropped",
-        base.get_name_of_gpu(),
-        base.get_driver_info(),
+        base.name_of_gpu(),
+        base.driver_info(),
         solved.dropped_primitives
     );
     let name = format!(
@@ -1274,11 +1274,7 @@ fn measure_dashboard_frame_from_the_bar_and_from_system_memory() {
         VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start()).expect("a GPU renders offscreen");
     let CapturedDashboard { mut solver, .. } = capture_dashboard();
     let view_rect = ClipRect::from_viewport(0, 0, DRAW_EXTENT.width as i32, DRAW_EXTENT.height as i32);
-    println!(
-        "dashboard frame: {}, {}",
-        base.get_name_of_gpu(),
-        base.get_driver_info()
-    );
+    println!("dashboard frame: {}, {}", base.name_of_gpu(), base.driver_info());
     let Some(samples) = prepare_samples("dashboard frame") else {
         return;
     };
@@ -1490,7 +1486,7 @@ fn measure_offscreen_frame_that_creates_its_images() {
     let name_of_gpu = env::var(GPU_VARIABLE).ok();
     let mut base =
         VulkanBase::create(false, name_of_gpu.as_deref(), &mut StartupTimer::start()).expect("a GPU renders offscreen");
-    println!("pictures frame: {}, {}", base.get_name_of_gpu(), base.get_driver_info());
+    println!("pictures frame: {}, {}", base.name_of_gpu(), base.driver_info());
     let pictures = u64::from(NEW_IMAGES_PER_FRAME);
     let mut view_serial = 0;
     let new_name = format!("offscreen frame with {pictures} new 1x1 pictures");

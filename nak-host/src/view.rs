@@ -189,7 +189,7 @@ impl FieldEdit {
         let Some(input) = solver.find_text_input(self.id) else {
             return false;
         };
-        let text = solver.get_field_text(&input);
+        let text = solver.field_text(&input);
         if self.take_guest_write(text) {
             if is_departed {
                 return false;
@@ -390,24 +390,24 @@ impl View {
         }
     }
 
-    pub fn get_title(&self) -> Cow<'_, str> {
+    pub fn format_title(&self) -> Cow<'_, str> {
         match &self.source {
             ViewSource::Guest(guest) if !guest.dynamic_title.is_empty() => Cow::Borrowed(&guest.dynamic_title),
-            ViewSource::Page(page) => Cow::Borrowed(page.get_title()),
+            ViewSource::Page(page) => Cow::Borrowed(page.title()),
             source => source.format_console_label(),
         }
     }
 
-    pub fn get_address(&self) -> Cow<'_, str> {
+    pub fn format_address(&self) -> Cow<'_, str> {
         match &self.source {
             ViewSource::Guest(guest) => guest.address.format(),
             ViewSource::Address { address, .. } => address.format(),
-            ViewSource::Page(page) => Cow::Borrowed(page.get_address()),
+            ViewSource::Page(page) => Cow::Borrowed(page.address()),
             ViewSource::Catalog(catalog) => Cow::Owned(catalog.remote.to_string()),
         }
     }
 
-    pub fn get_guest(&self) -> Option<&Guest> {
+    pub fn guest(&self) -> Option<&Guest> {
         match &self.source {
             ViewSource::Guest(guest) => Some(guest),
             ViewSource::Address { .. } | ViewSource::Page(_) | ViewSource::Catalog(_) => None,
@@ -447,7 +447,7 @@ impl View {
         self.slow_jobs > 0
     }
 
-    pub fn get_avg_job_us(&self) -> f64 {
+    pub fn avg_job_us(&self) -> f64 {
         self.avg_job_us
     }
 
@@ -473,11 +473,11 @@ impl View {
     }
 
     /// The time the last frame of the guest asked to wake at, or 0.
-    pub fn get_wake_at_us(&self) -> u64 {
+    pub fn wake_at_us(&self) -> u64 {
         self.wake_at_us
     }
 
-    pub fn get_redraw_at_us(&self) -> u64 {
+    pub fn redraw_at_us(&self) -> u64 {
         self.redraw_at_us
     }
 
@@ -487,7 +487,7 @@ impl View {
         if !self.is_running() || self.is_hidden {
             return None;
         }
-        match self.get_guest()?.hold {
+        match self.guest()?.hold {
             FrameHold::Holding { until_us } => Some(until_us),
             FrameHold::Armed | FrameHold::Expired => None,
         }
@@ -560,7 +560,7 @@ impl View {
     // `FRAME_OUTPUT_WANTS_CAPTURE`, so a held frame that drops capture releases immediately without entering a capture
     // requested only by an unpresented held frame
     pub fn wants_capture(&self) -> bool {
-        let flags = self.output_flags & self.solver.get_output_flags();
+        let flags = self.output_flags & self.solver.output_flags();
         self.is_running() && flags & FRAME_OUTPUT_WANTS_CAPTURE != 0
     }
 
@@ -637,7 +637,7 @@ impl View {
 
     /// Gives the calls of a guest of the publisher of `position` the position the store moved to or took.
     pub fn move_call_position(&mut self, position: PublisherIdentity) {
-        if let Some(staged) = self.get_staged_mut() {
+        if let Some(staged) = self.staged_mut() {
             staged.move_call_position(position);
         }
         if let ViewSource::Guest(guest) = &mut self.source
@@ -655,7 +655,7 @@ impl View {
         }
     }
 
-    pub fn get_remote(&self) -> Option<&RemoteAddress> {
+    pub fn remote(&self) -> Option<&RemoteAddress> {
         match &self.source {
             ViewSource::Guest(guest) => guest.remote(),
             ViewSource::Catalog(catalog) => Some(&catalog.remote),
@@ -666,7 +666,7 @@ impl View {
     /// The address and the slug that a relative link of the page and a link to another app of its server resolve against.
     /// Only a guest has them.
     pub fn find_link_base(&self) -> Option<(&GuestAddress, &str)> {
-        self.get_guest().map(|guest| (guest.address(), guest.slug()))
+        self.guest().map(|guest| (guest.address(), guest.slug()))
     }
 
     pub fn holds_host_page(&self) -> bool {
@@ -677,7 +677,7 @@ impl View {
         matches!(self.source, ViewSource::Page(_))
     }
 
-    pub fn get_catalog(&self) -> Option<&CatalogPage> {
+    pub fn catalog(&self) -> Option<&CatalogPage> {
         match &self.source {
             ViewSource::Catalog(catalog) => Some(catalog),
             _ => None,
@@ -685,7 +685,7 @@ impl View {
     }
 
     pub fn find_running_guest(&self) -> Option<&Guest> {
-        self.get_guest().filter(|_| self.is_running())
+        self.guest().filter(|_| self.is_running())
     }
 
     /// Whether the guest on screen takes `entry` as a change of its route without a load, an entry of its app with the
@@ -717,18 +717,18 @@ impl View {
 
     pub fn holds_job(&self, ticket: u64) -> bool {
         matches!(
-            self.get_instance_state(),
+            self.instance_state(),
             Some(InstanceState::InFlight { ticket: held, .. }) if *held == ticket
         )
     }
 
     pub fn is_in_flight(&self) -> bool {
-        matches!(self.get_instance_state(), Some(InstanceState::InFlight { .. }))
+        matches!(self.instance_state(), Some(InstanceState::InFlight { .. }))
     }
 
     pub fn is_opening(&self) -> bool {
         matches!(
-            self.get_instance_state(),
+            self.instance_state(),
             Some(InstanceState::InFlight { is_opening: true, .. })
         )
     }
@@ -740,7 +740,7 @@ impl View {
     /// Whether the job that came back draws at once, because it opens the guest or answers an input of the user, or because
     /// it was out when that input came.
     pub fn has_immediate_arrival(&self) -> bool {
-        match self.get_instance_state() {
+        match self.instance_state() {
             Some(InstanceState::InFlight {
                 returned: Some(job), ..
             }) => job.is_immediate || self.has_immediate_input,
@@ -755,7 +755,7 @@ impl View {
 
     pub fn has_returned_job(&self) -> bool {
         matches!(
-            self.get_instance_state(),
+            self.instance_state(),
             Some(InstanceState::InFlight { returned: Some(_), .. })
         )
     }
@@ -763,7 +763,7 @@ impl View {
     pub fn holds_load_ticket(&self, ticket: u64) -> bool {
         matches!(self.state, ViewState::Loading { ticket: loading, .. } if loading == ticket)
             || (self.pending_load.as_ref()).is_some_and(|pending| pending.link.ticket == ticket)
-            || (self.get_staged()).is_some_and(|staged| staged.holds_load_ticket(ticket))
+            || (self.staged()).is_some_and(|staged| staged.holds_load_ticket(ticket))
             || matches!(
                 &self.source,
                 ViewSource::Guest(guest) if guest.fault_symbol == FaultSymbol::LookingUp { ticket }
@@ -812,7 +812,7 @@ impl View {
     }
 
     /// The hot element of the last solve, the one the pane is painted with.
-    pub fn get_solved_hot_index(&self) -> Option<u32> {
+    pub fn solved_hot_index(&self) -> Option<u32> {
         self.solved_hot_index
     }
 
@@ -821,7 +821,7 @@ impl View {
         self.focus_ring_index
     }
 
-    pub fn get_solver(&self) -> &LayoutSolver {
+    pub fn solver(&self) -> &LayoutSolver {
         &self.solver
     }
 
@@ -915,7 +915,7 @@ impl View {
 
     pub fn has_unsent_completions(&self) -> bool {
         self.accepts_guest_input()
-            && (self.get_guest()).is_some_and(|guest| guest.net.as_ref().is_some_and(GuestNet::has_completions))
+            && (self.guest()).is_some_and(|guest| guest.net.as_ref().is_some_and(GuestNet::has_completions))
     }
 
     pub fn has_unsent_watch(&self) -> bool {
@@ -934,7 +934,7 @@ impl View {
 
     /// Whether this View runs a guest that takes keys, text and pointer events, which a page of the Host never does.
     pub fn accepts_guest_input(&self) -> bool {
-        self.get_guest().is_some() && self.is_running()
+        self.guest().is_some() && self.is_running()
     }
 
     /// Whether a wheel on `axis` at `mouse_x` and `mouse_y` inside the View reaches the guest, because no scroll container
@@ -995,7 +995,7 @@ impl View {
             if bar.axis != VERTICAL {
                 return [0; 2];
             }
-            let max = self.solver.get_field_max_scroll()[VERTICAL].max(0);
+            let max = self.solver.field_max_scroll()[VERTICAL].max(0);
             let destination = field.edit.calculate_scroll_destination().clamp(0, max);
             return [destination, max - destination];
         }
@@ -1031,7 +1031,7 @@ impl View {
 
     /// Puts the environment of the user ahead of any event, for the opening frame of a new guest.
     pub fn start_guest_input(&mut self, environment: &HostEnvironment) {
-        if self.get_guest().is_some() {
+        if self.guest().is_some() {
             self.input.queue.push_environment_first(environment);
         }
     }
@@ -1039,10 +1039,10 @@ impl View {
     /// Queues a change of the environment of the user for a guest, hidden or on screen, in the place of one that still
     /// waits, so a throttled guest reads it once it runs again.
     pub fn push_environment(&mut self, environment: &HostEnvironment) {
-        if self.get_guest().is_some() {
+        if self.guest().is_some() {
             self.input.queue.push_environment(environment);
         }
-        if let Some(staged) = self.get_staged_mut() {
+        if let Some(staged) = self.staged_mut() {
             staged.push_environment(environment);
         }
     }
@@ -1068,7 +1068,7 @@ impl View {
                 None => FieldEdit {
                     id,
                     edit: TextEdit::new(
-                        solver.get_field_text(&input),
+                        solver.field_text(&input),
                         input.capacity as usize,
                         input.is_multiline,
                         input.is_masked,
@@ -1094,7 +1094,7 @@ impl View {
     /// `request_focus` of the guest goes to the end of the field.
     pub fn place_field_caret_at_end(&mut self) {
         if let Some(field) = self.input.field_edit.as_mut() {
-            let end = field.edit.get_text().len();
+            let end = field.edit.text().len();
             field.edit.place_caret(end, false);
         }
     }
@@ -1110,7 +1110,7 @@ impl View {
         let Some(FieldEdit { id, edit, .. }) = &mut self.input.field_edit else {
             return false;
         };
-        let x = x.or(edit.get_desired_x());
+        let x = x.or(edit.desired_x());
         let focus = edit.to_focused_field(*id);
         let target = self.solver.find_field_byte(focus, step, x, metrics);
         let Some(CaretTarget { byte, x }) = target else {
@@ -1147,7 +1147,7 @@ impl View {
     /// Moves the wheel target `bar`, of the text area with focus or of a scroll container, by `delta_px`, with a glide or at
     /// once with the distance its glide had left, and returns whether it moved.
     pub fn scroll_target_by_wheel(&mut self, bar: Scrollbar, delta_px: i32, glides: bool) -> bool {
-        let max_scroll = self.solver.get_field_max_scroll();
+        let max_scroll = self.solver.field_max_scroll();
         let field = self.input.field_edit.as_mut();
         if let Some(field) = field.filter(|field| field.id == bar.id && field.edit.is_multiline()) {
             if glides {
@@ -1164,14 +1164,14 @@ impl View {
     }
 
     pub fn scroll_field_by(&mut self, delta_px: i32) -> bool {
-        let max_scroll = self.solver.get_field_max_scroll();
+        let max_scroll = self.solver.field_max_scroll();
         let field = self.input.field_edit.as_mut();
         field.is_some_and(|field| field.edit.scroll_by(delta_px, max_scroll))
     }
 
     pub fn has_field_scroll_room(&self, speed: f64) -> bool {
-        let scroll = self.solver.get_field_scroll();
-        let max_scroll = self.solver.get_field_max_scroll();
+        let scroll = self.solver.field_scroll();
+        let max_scroll = self.solver.field_max_scroll();
         (0..2).any(|axis| (speed < 0.0 && scroll[axis] > 0) || (speed > 0.0 && scroll[axis] < max_scroll[axis]))
     }
 
@@ -1182,7 +1182,7 @@ impl View {
             .and_then(|field| solver.find_text_input(field.id))
             .filter(|input| input.index < solver.count_solved_nodes());
         input.map_or(0, |input| {
-            let clip = solver.get_node_clip(input.index);
+            let clip = solver.node_clip(input.index);
             let [at, min, max] = if input.is_multiline {
                 [mouse_y, clip.min_y, clip.max_y]
             } else {
@@ -1203,7 +1203,7 @@ impl View {
         let Some(field) = &mut self.input.field_edit else {
             return false;
         };
-        let unit = pressed_unit.unwrap_or(field.edit.get_selection_unit());
+        let unit = pressed_unit.unwrap_or(field.edit.selection_unit());
         let picks_glyph_cell = unit != TextUnit::Char;
         let byte = self
             .solver
@@ -1313,7 +1313,7 @@ impl View {
                 let start = splice.start as usize;
                 TextSpliceInput {
                     splice,
-                    inserted: &field.edit.get_text()[start..start + splice.inserted_len as usize],
+                    inserted: &field.edit.text()[start..start + splice.inserted_len as usize],
                 }
             })
         });
@@ -1540,18 +1540,18 @@ impl View {
             match &job.pass0 {
                 Ok(()) => {
                     if let ViewSource::Guest(guest) = &mut self.source {
-                        guest.dynamic_title.replace_range(.., self.solver.get_title());
+                        guest.dynamic_title.replace_range(.., self.solver.title());
                         // Bypassed frames that set `FRAME_OUTPUT_HOLD` still mark the hold expired so
                         // unconditional callers hold once
-                        let asks = self.solver.get_output_flags() & FRAME_OUTPUT_HOLD != 0;
+                        let asks = self.solver.output_flags() & FRAME_OUTPUT_HOLD != 0;
                         guest.hold = if asks { FrameHold::Expired } else { FrameHold::Armed };
                     }
                 }
                 Err(error) => self.state = ViewState::Failed(ViewError::Layout(error.clone())),
             }
-            self.wake_at_us = self.solver.get_wake_at_us();
-            self.redraw_at_us = self.solver.get_redraw_at_us();
-            self.output_flags = self.solver.get_output_flags();
+            self.wake_at_us = self.solver.wake_at_us();
+            self.redraw_at_us = self.solver.redraw_at_us();
+            self.output_flags = self.solver.output_flags();
             self.has_due_wake = (1..=job.context.timestamp_us).contains(&self.wake_at_us);
         }
         // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
@@ -1645,7 +1645,7 @@ impl View {
             .map_or(0, |held| held.id);
         let dropped_field = self.sync_field_edit();
         self.sync_keyboard_focus(dropped_field);
-        match self.solver.get_requested_focus() {
+        match self.solver.requested_focus() {
             0 => held_focus,
             requested => requested,
         }
@@ -1702,7 +1702,7 @@ impl View {
         }
         let field = self.input.field_edit.as_ref();
         let focused_field = field.map(|field| field.edit.to_focused_field(field.id));
-        let has_preedit = field.is_some_and(|field| !field.edit.get_preedit().is_empty());
+        let has_preedit = field.is_some_and(|field| !field.edit.preedit().is_empty());
         if has_preedit {
             self.solve_cache.forget();
         }
@@ -1791,7 +1791,7 @@ impl View {
         if let Some(field) = &mut self.input.field_edit
             && field.id == focused_id
         {
-            field.edit.set_scroll(self.solver.get_field_scroll());
+            field.edit.set_scroll(self.solver.field_scroll());
             // @PERF The kept key takes the scroll this solve settled on, so the next idle frame reuses the solve
             if let Some(kept) = &mut self.solve_cache.key {
                 kept.focused_field = Some(field.edit.to_focused_field(field.id));
@@ -1898,7 +1898,7 @@ impl View {
         {
             return Some(source);
         }
-        let Some(InstanceState::Ready { instance, images, .. }) = self.get_instance_state() else {
+        let Some(InstanceState::Ready { instance, images, .. }) = self.instance_state() else {
             return None;
         };
         images.find_source(&instance.view(), request.id)
@@ -2045,7 +2045,7 @@ impl View {
 
     pub fn step_glides(&mut self, elapsed: Duration) {
         self.input.scrolls.step_glides(elapsed);
-        let max_scroll = self.solver.get_field_max_scroll();
+        let max_scroll = self.solver.field_max_scroll();
         if let Some(field) = &mut self.input.field_edit {
             field.edit.step_glide(elapsed, max_scroll);
         }
@@ -2053,7 +2053,7 @@ impl View {
 
     pub fn finish_glides(&mut self) {
         self.input.scrolls.finish_glides();
-        let max_scroll = self.solver.get_field_max_scroll();
+        let max_scroll = self.solver.field_max_scroll();
         if let Some(field) = &mut self.input.field_edit {
             let pending_px = field.edit.finish_glide();
             field.edit.scroll_by(pending_px, max_scroll);
@@ -2190,7 +2190,7 @@ impl View {
 
     /// Whether app2 behind this View waits for a frame, its opening frame or one that takes its completions.
     pub fn needs_staged_frame(&self) -> bool {
-        self.get_staged().is_some_and(|staged| {
+        self.staged().is_some_and(|staged| {
             !staged.is_in_flight() && (staged.needs_opening_frame() || staged.has_unsent_completions())
         })
     }
@@ -2205,7 +2205,7 @@ impl View {
     ) -> Option<RenderJob> {
         let pending = self.pending_load.as_mut()?;
         let staged = pending.staged.as_mut()?;
-        let rtt_us = staged.get_guest().map_or(0, |guest| guest.rtt_us);
+        let rtt_us = staged.guest().map_or(0, |guest| guest.rtt_us);
         (pending.commit_at_us).get_or_insert_with(|| context.timestamp_us.saturating_add(calculate_hold_us(rtt_us)));
         let is_opening = staged.needs_opening_frame();
         staged.set_scale(context.scale_permille);
@@ -2216,17 +2216,17 @@ impl View {
         staged.dispatch_render(context, is_opening, settings, metrics, timings)
     }
 
-    pub fn get_staged(&self) -> Option<&Self> {
+    pub fn staged(&self) -> Option<&Self> {
         self.pending_load.as_ref()?.staged.as_deref()
     }
 
     #[cfg(test)]
     pub(crate) fn staged_viewport(&self) -> Option<[u16; 2]> {
-        self.get_staged().map(|staged| staged.sent_viewport)
+        self.staged().map(|staged| staged.sent_viewport)
     }
 
     pub fn holds_staged_job(&self, ticket: u64) -> bool {
-        self.get_staged().is_some_and(|staged| staged.holds_job(ticket))
+        self.staged().is_some_and(|staged| staged.holds_job(ticket))
     }
 
     /// Takes back a frame of app2, and returns whether app2 commits, at a frame that does not ask to hold, a frame told of
@@ -2384,7 +2384,7 @@ impl View {
     /// Queues the completed call for `ticket` on this View's guest and returns `true` if the ticket belonged to it. The
     /// fetch of a picture by path binds the frame of the solver again, so the next frame solves without a render.
     pub fn finish_call(&mut self, ticket: u64, result: CallResult) -> bool {
-        if let Some(staged) = self.get_staged_mut()
+        if let Some(staged) = self.staged_mut()
             && staged.holds_load_ticket(ticket)
         {
             return staged.finish_call(ticket, result);
@@ -2464,7 +2464,7 @@ impl View {
     }
 
     pub(crate) fn waits_for_network(&self) -> bool {
-        let Some(guest) = self.get_guest() else {
+        let Some(guest) = self.guest() else {
             return false;
         };
         let has_open_calls = guest.net.as_ref().is_some_and(GuestNet::has_open_calls);
@@ -2503,7 +2503,7 @@ impl View {
 
     /// Completes expired FIFO calls on this View's guest with `Timeout` and returns `true` when at least one expired.
     pub fn expire_waiting_calls(&mut self, now: Instant) -> bool {
-        if let Some(staged) = self.get_staged_mut() {
+        if let Some(staged) = self.staged_mut() {
             staged.expire_waiting_calls(now);
         }
         match &mut self.source {
@@ -2518,7 +2518,7 @@ impl View {
 
     /// Earliest submission deadline among calls waiting in this View's byte-budget FIFO and in the one of app2 behind it.
     pub fn find_waiting_call_deadline(&self) -> Option<Instant> {
-        let staged = self.get_staged().and_then(View::find_waiting_call_deadline);
+        let staged = self.staged().and_then(View::find_waiting_call_deadline);
         let own = match &self.source {
             ViewSource::Guest(Guest { net: Some(net), .. }) => net.find_waiting_deadline(),
             _ => None,
@@ -2564,7 +2564,7 @@ impl View {
         }
     }
 
-    pub fn get_banner(&self) -> Option<Banner> {
+    pub fn build_banner(&self) -> Option<Banner> {
         if self.find_pin_failure().is_some() {
             return None;
         }
@@ -2818,7 +2818,7 @@ impl View {
             // starts that build
             let is_same_app = request.keeps_same_app
                 && self.runs_app(remote, &body.load.slug)
-                && self.get_guest().is_some_and(|guest| guest.image == body.body);
+                && self.guest().is_some_and(|guest| guest.image == body.body);
             if is_same_app && let Some(route) = remote.format_guest_route(&body.load.slug) {
                 // @SECURITY The answer that keeps the instance passes the check of its publisher and of the pins that a new
                 // instance passes, so a pin changed by another window or a raised floor refuses it the same way
@@ -2880,7 +2880,7 @@ impl View {
         });
     }
 
-    fn get_staged_mut(&mut self) -> Option<&mut Self> {
+    fn staged_mut(&mut self) -> Option<&mut Self> {
         self.pending_load.as_mut()?.staged.as_deref_mut()
     }
 
@@ -3350,7 +3350,7 @@ impl View {
         out_primitives: &mut [GpuPrimitive],
     ) -> TargetSolve {
         if let Some(field) = &self.input.field_edit {
-            self.solver.set_preedit(field.edit.get_preedit());
+            self.solver.set_preedit(field.edit.preedit());
         }
         self.solver.set_shown_tip(key.shown_tip);
         let TargetSolve { mut solved, target } = self.solver.solve_with_target(
@@ -3492,7 +3492,7 @@ impl View {
                 .filter(|&index| index < solver.count_solved_nodes())
         });
         index.map_or(0, |index| {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             [rect.w, rect.h][bar.axis]
         })
     }
@@ -3510,8 +3510,8 @@ impl View {
         field.map(|field| field.id)
     }
 
-    fn get_instance_state(&self) -> Option<&InstanceState> {
-        self.get_guest().map(|guest| &guest.instance)
+    fn instance_state(&self) -> Option<&InstanceState> {
+        self.guest().map(|guest| &guest.instance)
     }
 
     // The frame of the View and the header table both take the failure, so a frame captured before the header table had
@@ -3613,11 +3613,11 @@ impl Guest {
         read_header(&self.image)
     }
 
-    pub fn get_image_len(&self) -> usize {
+    pub fn image_len(&self) -> usize {
         self.image.len()
     }
 
-    pub fn get_verify_us(&self) -> f64 {
+    pub fn verify_us(&self) -> f64 {
         self.verify_us
     }
 
@@ -3625,7 +3625,7 @@ impl Guest {
         self.broken_images + self.paths.broken_slots()
     }
 
-    pub fn get_timings(&self) -> Option<LoadTimings> {
+    pub fn timings(&self) -> Option<LoadTimings> {
         self.remote_load.as_ref().map(|load| load.timings)
     }
 
@@ -3759,7 +3759,7 @@ pub struct RenderJob {
 }
 
 impl RenderJob {
-    pub fn get_ticket(&self) -> u64 {
+    pub fn ticket(&self) -> u64 {
         self.ticket
     }
 
@@ -3881,7 +3881,7 @@ pub(crate) fn create_instance(
     let instance = NakInstance::new(&verified).map_err(|error| LoadError::Sandbox(error.to_string()))?;
     Ok(CreatedInstance {
         instance,
-        static_title: verified.get_title().map(str::to_owned),
+        static_title: verified.title().map(str::to_owned),
         verify_us,
         prefetches_route: verified.prefetches_route(),
     })
@@ -4052,7 +4052,7 @@ impl ViewSource {
     }
 
     // The manifest title, the slug or the name of the file, or the address of a page, so the lines of one View keep one
-    // name on stderr while its guest sets another title in every frame. `View::get_title` uses the same name for every
+    // name on stderr while its guest sets another title in every frame. `View::title` uses the same name for every
     // View except a page and a guest that set a title
     fn format_console_label(&self) -> Cow<'_, str> {
         match self {
@@ -4071,7 +4071,7 @@ impl ViewSource {
                 path.file_name()
                     .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
             ),
-            Self::Page(page) => Cow::Borrowed(page.get_address()),
+            Self::Page(page) => Cow::Borrowed(page.address()),
             Self::Catalog(catalog) => catalog.remote.format_host(),
         }
     }
@@ -4179,8 +4179,8 @@ fn build_text_splice(field: &mut FieldEdit, solver: &LayoutSolver, max_inserted:
         return None;
     }
     let input = solver.find_text_input(field.id)?;
-    let old = solver.get_field_text(&input);
-    let new = field.edit.get_text();
+    let old = solver.field_text(&input);
+    let new = field.edit.text();
     let base_len = input.guest_len;
     let [start, old_end, new_end] = if field.pending_flags & FRAME_INPUT_TEXT_EDITED == 0 {
         [0; 3]

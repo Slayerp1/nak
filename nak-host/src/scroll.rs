@@ -19,7 +19,7 @@ pub const LANDED_AXIS: i32 = -1;
 pub const TOP_FRAGMENT_ID: u64 = id(b"top");
 /// The axis of a horizontal scroll in the two offsets of a container.
 pub const HORIZONTAL: usize = 0;
-/// The axis of a vertical scroll in the two offsets of a container, the way `TextEdit::get_scroll_axis` numbers it.
+/// The axis of a vertical scroll in the two offsets of a container, the way `TextEdit::scroll_axis` numbers it.
 pub const VERTICAL: usize = 1;
 /// The bit of `layout_flags` that scrolls each axis, by the number of the axis.
 pub const SCROLL_AXIS_BITS: [u32; 2] = [LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y];

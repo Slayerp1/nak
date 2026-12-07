@@ -191,7 +191,7 @@ pub(super) enum DevToolsTab {
 }
 
 impl DevToolsTab {
-    pub(super) fn get_id(self) -> u64 {
+    pub(super) fn id(self) -> u64 {
         match self {
             Self::Performance => PERFORMANCE_TAB,
             Self::Elements => ELEMENTS_TAB,
@@ -201,7 +201,7 @@ impl DevToolsTab {
         }
     }
 
-    fn get_label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Performance => "Performance",
             Self::Elements => "Elements",
@@ -329,25 +329,25 @@ pub(super) fn write_devtools(
     ui.container(panel, |ui| {
         ui.container(ui.style_choice_group(), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
-                ui.choice(devtools_tab.get_id(), devtools_tab.get_label(), devtools_tab == current);
+                ui.choice(devtools_tab.id(), devtools_tab.label(), devtools_tab == current);
             }
         });
         ui.container(Style::new().expand_w().gap(DEVTOOLS_ROW_GAP), |ui| match current {
-            DevToolsTab::Performance => write_performance_rows(ui, devtools, tab.get_active_view()),
+            DevToolsTab::Performance => write_performance_rows(ui, devtools, tab.active_view()),
             DevToolsTab::Elements => {
                 write_elements_rows(ui, tab, inspected, default_zoom_pct);
             }
-            DevToolsTab::Memory => write_memory_rows(ui, tab.get_active_view()),
-            DevToolsTab::Network => write_network_rows(ui, tab.get_active_view()),
-            DevToolsTab::Console => write_console_rows(ui, tab.get_active_view(), metrics, scale_permille),
+            DevToolsTab::Memory => write_memory_rows(ui, tab.active_view()),
+            DevToolsTab::Network => write_network_rows(ui, tab.active_view()),
+            DevToolsTab::Console => write_console_rows(ui, tab.active_view(), metrics, scale_permille),
         });
     });
 }
 
 pub(super) fn write_inspector_boxes(ui: &mut Ui<&mut LayoutSolver>, view: &View, element_index: usize, pane: ClipRect) {
     let theme = ui.theme;
-    let solver = view.get_solver();
-    let rect = solver.get_node_rect(element_index);
+    let solver = view.solver();
+    let rect = solver.node_rect(element_index);
     let outer = ClipRect {
         min_x: rect.x,
         min_y: rect.y,
@@ -360,7 +360,7 @@ pub(super) fn write_inspector_boxes(ui: &mut Ui<&mut LayoutSolver>, view: &View,
     let content_fill = Style::new().bg(with_alpha(theme.primary, INSPECTOR_CONTENT_ALPHA));
     write_box_at(ui, pane.intersect(content), content_fill);
     let clip_border = Style::new().border(theme.danger, 1);
-    write_box_at(ui, pane.intersect(solver.get_node_clip(element_index)), clip_border);
+    write_box_at(ui, pane.intersect(solver.node_clip(element_index)), clip_border);
 }
 
 pub(super) fn format_hex(bytes: &[u8]) -> String {
@@ -390,7 +390,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     write_engine_row(ui, view);
     write_us_row(ui, "guest", shown.guest_us);
     write_instructions_row(ui, shown.guest_fuel);
-    let [valid_w, valid_h] = view.get_solver().valid_ranges().map(format_valid_range);
+    let [valid_w, valid_h] = view.solver().valid_ranges().map(format_valid_range);
     write_row(ui, "valid for", format_args!("w {valid_w}, h {valid_h}"));
     write_us_row(ui, "pass 0", shown.pass0_us);
     write_us_row(ui, "solve", shown.solve_us);
@@ -448,7 +448,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
 }
 
 fn write_engine_row(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
-    let guest = view.get_guest();
+    let guest = view.guest();
     let engine = match guest {
         Some(guest) if guest.uses_jit() => "JIT",
         Some(_) => "interpreter",
@@ -499,9 +499,9 @@ fn write_elements_rows(
         return;
     };
     let view = &tab.views[inspected.view_index];
-    let solver = view.get_solver();
+    let solver = view.solver();
     let element = solver.find_written_element(inspected.element_index);
-    let rect = solver.get_node_rect(inspected.element_index);
+    let rect = solver.node_rect(inspected.element_index);
     let scale_permille = view.scale_permille();
     write_row(
         ui,
@@ -513,7 +513,7 @@ fn write_elements_rows(
     } else {
         write_row(ui, "parent", element.parent_idx);
     }
-    let pane = solver.get_solved_view_rect();
+    let pane = solver.solved_view_rect();
     let [x, y] = [rect.x - pane.min_x, rect.y - pane.min_y].map(|px| to_logical_offset(px.into(), scale_permille));
     let [w, h] = [rect.w, rect.h].map(|px| to_logical_size(px.into(), scale_permille));
     write_row(ui, "rect", format_args!("x {x}, y {y}, w {w}, h {h}"));
@@ -544,14 +544,14 @@ fn write_elements_rows(
 }
 
 fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
-    let Some(guest) = view.get_guest() else {
+    let Some(guest) = view.guest() else {
         write_unloaded_rows(ui, view, "host page, no arena");
         return;
     };
     let header = guest.read_header();
     let element_count = view.count_elements() as u64;
     let element_bytes = element_count * ELEMENT_BYTES;
-    let tail_bytes = u64::from(view.get_solver().get_frame_bytes_used());
+    let tail_bytes = u64::from(view.solver().frame_bytes_used());
     write_row(
         ui,
         "elements",
@@ -563,7 +563,7 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     write_kb_row(ui, "frame tail", tail_bytes);
     write_kb_row(ui, "frame arena", u64::from(header.frame_arena_size));
     write_frame_gauge(ui, element_bytes, tail_bytes, u64::from(header.frame_arena_size));
-    if view.get_solver().get_output_flags() & FRAME_OUTPUT_ARENA_OVERFLOW != 0 {
+    if view.solver().output_flags() & FRAME_OUTPUT_ARENA_OVERFLOW != 0 {
         let message = "the frame filled the arena, and the elements after it are missing";
         write_colored_row(ui, "overflow", message, ui.theme.danger);
     }
@@ -604,19 +604,19 @@ fn write_frame_gauge(ui: &mut Ui<&mut LayoutSolver>, element_bytes: u64, tail_by
 }
 
 fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
-    if let Some(catalog) = view.get_catalog() {
+    if let Some(catalog) = view.catalog() {
         write_row(ui, "address", &catalog.remote.format_without_key());
         write_key_row(ui, view);
         return;
     }
-    let Some(guest) = view.get_guest() else {
+    let Some(guest) = view.guest() else {
         write_unloaded_rows(ui, view, "host page");
         return;
     };
     let header = guest.read_header();
     write_cut_row(ui, "address", &guest.format_address_without_key());
     write_key_row(ui, view);
-    if let Some(timings) = guest.get_timings() {
+    if let Some(timings) = guest.timings() {
         write_ms_row(ui, "connect", timings.connect_us);
         write_ms_row(ui, "first byte", timings.first_byte_us);
         write_ms_row(ui, "total", timings.total_us);
@@ -626,7 +626,7 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     {
         write_row(ui, "TX / RX", format_args!("{tx} B / {rx} B"));
     }
-    let image_kb = (guest.get_image_len() as u64).div_ceil(1024);
+    let image_kb = (guest.image_len() as u64).div_ceil(1024);
     let cached = if guest.is_image_cached() { ", cached" } else { "" };
     match guest.broken_images() {
         0 => write_row(ui, "image", format_args!("{image_kb} KB{cached}")),
@@ -652,7 +652,7 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     write_row(ui, "app id", &format_hex(&header.app_id));
     write_row(ui, "app version", header.app_version);
     write_row(ui, "pubkey", &format_hex(&header.pubkey[..8]));
-    write_ms_row(ui, "verify", guest.get_verify_us());
+    write_ms_row(ui, "verify", guest.verify_us());
     write_request_rows(ui, guest.requests());
 }
 
@@ -809,7 +809,7 @@ fn write_unloaded_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, page_source:
         write_row(ui, "source", page_source);
         return;
     };
-    write_row(ui, "address", &view.get_address());
+    write_row(ui, "address", &view.format_address());
     write_row(ui, "load", &status);
 }
 
@@ -1026,7 +1026,7 @@ mod tests {
             ..FrameContext::default()
         };
         ranged.render(at_the_ranges, &mut FrameTimings::default());
-        assert_eq!(ranged.get_solver().valid_ranges(), longest_ranges);
+        assert_eq!(ranged.solver().valid_ranges(), longest_ranges);
         assert_tabs_fit(ranged);
     }
 
@@ -1160,18 +1160,16 @@ mod tests {
             });
             let window = ClipRect::from_viewport(0, 0, window_w, 800);
             solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
-            let [panel, tabs] = [1, 2].map(|index| solver.get_node_rect(index));
+            let [panel, tabs] = [1, 2].map(|index| solver.node_rect(index));
             assert_eq!(panel.w, tabs.w + 2 * padding, "window {window_w}");
             assert_eq!(panel.x + panel.w, window_w - body, "window {window_w}");
             let first_part = (solver.elements().iter())
                 .position(|element| element.layout_flags & LAYOUT_WIDTH_PERMILLE != 0)
                 .expect("the Memory tab of a guest has a frame gauge");
             let gauge = solver.elements()[first_part].parent_idx as usize;
-            let bar = solver.get_node_rect(gauge);
+            let bar = solver.node_rect(gauge);
             assert_eq!(bar.w, panel.w - 2 * padding, "window {window_w}");
-            let parts_w: i32 = (first_part..first_part + 3)
-                .map(|part| solver.get_node_rect(part).w)
-                .sum();
+            let parts_w: i32 = (first_part..first_part + 3).map(|part| solver.node_rect(part).w).sum();
             assert_eq!(parts_w, bar.w, "window {window_w}");
 
             let mut solver = LayoutSolver::new();
@@ -1179,7 +1177,7 @@ mod tests {
             let column = Style::new().col().w(bar.w as u16);
             ui.container(column, |ui| write_frame_gauge(ui, 300, 250, 1000));
             solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
-            let [element_part, free_part, tail_part] = [2, 3, 4].map(|part| solver.get_node_rect(part).w);
+            let [element_part, free_part, tail_part] = [2, 3, 4].map(|part| solver.node_rect(part).w);
             assert_eq!(element_part, bar.w * 300 / 1000, "window {window_w}");
             assert_eq!(element_part + tail_part, bar.w * 550 / 1000, "window {window_w}");
             assert_eq!(element_part + free_part + tail_part, bar.w, "window {window_w}");
@@ -1216,9 +1214,9 @@ mod tests {
         tab.views[0].set_scale(1250);
         tab.views[0].render(scaled, &mut FrameTimings::default());
         tab.views[0].solve(pane, -1, -1, &mut fonts, &mut []);
-        let solver = tab.views[0].get_solver();
+        let solver = tab.views[0].solver();
         let to_clip = |rect: NodeRect| ClipRect::from_viewport(rect.x, rect.y, rect.w, rect.h);
-        let card_box = to_clip(solver.get_node_rect(1));
+        let card_box = to_clip(solver.node_rect(1));
         let content = solver.calculate_content_rect(1);
         assert_eq!(
             [content.min_x - card_box.min_x, card_box.max_x - content.max_x],
@@ -1233,8 +1231,8 @@ mod tests {
         });
         let window = ClipRect::from_viewport(0, 0, 1400, 600);
         boxes.solve(window, &rest, -1, -1, 0, None, None, &mut fonts, &mut []);
-        let clip = solver.get_node_clip(1).intersect(pane);
-        let painted = [2, 4, 6].map(|index| to_clip(boxes.get_node_rect(index)));
+        let clip = solver.node_clip(1).intersect(pane);
+        let painted = [2, 4, 6].map(|index| to_clip(boxes.node_rect(index)));
         assert_eq!(painted, [card_box, content, clip]);
 
         let inspected = InspectedElement {
@@ -1341,26 +1339,26 @@ mod tests {
                 );
             });
             solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
-            let [panel, tabs] = [1, 2].map(|index| solver.get_node_rect(index));
+            let [panel, tabs] = [1, 2].map(|index| solver.node_rect(index));
             let padding = i32::from(DEVTOOLS_PADDING);
             assert_eq!(
                 panel.w,
                 tabs.w + 2 * padding,
                 "{} for {} widened past its tabs at window {}",
-                devtools_tab.get_label(),
-                tab.get_active_view().get_address(),
-                window.get_width()
+                devtools_tab.label(),
+                tab.active_view().format_address(),
+                window.width()
             );
             for index in 2..solver.count_solved_nodes() {
-                let rect = solver.get_node_rect(index);
+                let rect = solver.node_rect(index);
                 assert!(
                     rect.x >= panel.x + padding
                         && rect.y >= panel.y + padding
                         && rect.x + rect.w <= panel.x + panel.w - padding
                         && rect.y + rect.h <= panel.y + panel.h - padding,
                     "node {index} of {} for {} at x {} y {} w {} h {} leaves the panel at x {} y {} w {} h {}",
-                    devtools_tab.get_label(),
-                    tab.get_active_view().get_address(),
+                    devtools_tab.label(),
+                    tab.active_view().format_address(),
                     rect.x,
                     rect.y,
                     rect.w,
@@ -1416,9 +1414,9 @@ mod tests {
             &mut HostFonts::new(),
             &mut [],
         );
-        let panel = solver.get_node_rect(1);
+        let panel = solver.node_rect(1);
         let bottom = (2..solver.count_solved_nodes())
-            .map(|index| solver.get_node_rect(index))
+            .map(|index| solver.node_rect(index))
             .map(|rect| rect.y + rect.h)
             .max()
             .expect("the Console shows its lines");

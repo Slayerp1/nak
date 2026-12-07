@@ -390,7 +390,7 @@ impl SettingsState {
             .any(|line| read_key(line).is_some_and(|key| KNOWN_KEYS.contains(&key)))
     }
 
-    pub fn get_banner(&self) -> Option<&str> {
+    pub fn banner(&self) -> Option<&str> {
         (self.error.as_deref())
             .or(self.invalid_values.as_deref())
             .or(self.pin_store_error.as_deref())
@@ -890,10 +890,7 @@ pub(crate) mod tests {
         assert!(state.values.scroll.track_pages);
         assert_eq!(state.seen_file, read_seen_file(&dir));
         let warning = format!("{INVALID_VALUE_WARNING} smooth_scroll=maybe");
-        assert_eq!(
-            state.get_banner(),
-            IS_SMOOTH_SCROLL_SETTABLE.then_some(warning.as_str())
-        );
+        assert_eq!(state.banner(), IS_SMOOTH_SCROLL_SETTABLE.then_some(warning.as_str()));
         let read_values = |text: &str| {
             let mut values = OS_DEFAULTS;
             apply_known_keys(&mut values, &split_lines(text));
@@ -926,7 +923,7 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"");
         assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(3)));
         assert_eq!(state.seen_file, read_seen_file(&dir));
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
     }
 
     #[test]
@@ -952,7 +949,7 @@ pub(crate) mod tests {
             "# mine\nfuture_key=2\nwheel_lines=page\n"
         );
         assert!(state.values.scroll.is_smooth);
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
     }
 
     #[test]
@@ -966,16 +963,16 @@ pub(crate) mod tests {
             .collect();
         fs::write(&path, &utf16).unwrap();
         let mut state = read_settings(&dir);
-        assert!(state.get_banner().is_some());
+        assert!(state.banner().is_some());
         assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(3)));
         state.write_key(WHEEL_LINES_KEY, "7");
-        assert!(state.get_banner().is_some());
+        assert!(state.banner().is_some());
         assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(7)));
         assert_eq!(fs::read(&path).unwrap(), utf16);
         let mut without_folder = SettingsState::read(OS_DEFAULTS, None);
-        assert!(without_folder.get_banner().is_none());
+        assert!(without_folder.banner().is_none());
         without_folder.write_key(WHEEL_LINES_KEY, "7");
-        assert!(without_folder.get_banner().is_some());
+        assert!(without_folder.banner().is_some());
         assert!(matches!(without_folder.values.scroll.wheel_step, WheelStep::Lines(7)));
     }
 
@@ -1013,7 +1010,7 @@ pub(crate) mod tests {
         fs::write(&path, text).unwrap();
         let mut state = read_settings(&dir);
         assert_eq!(
-            state.get_banner().unwrap(),
+            state.banner().unwrap(),
             "Invalid value in settings.cfg, default used for wheel_lines=20, scrollbar_track=left"
         );
         assert!(state.has_known_keys());
@@ -1021,13 +1018,13 @@ pub(crate) mod tests {
         assert!(state.values.scroll.track_pages);
         assert!(state.values.always_shows_address_bar);
         assert_eq!(
-            state.get_banner().unwrap(),
+            state.banner().unwrap(),
             "Invalid value in settings.cfg, default used for wheel_lines=20"
         );
         state.apply_action(SettingsAction::ResetToDefaults);
         assert_eq!(fs::read_to_string(&path).unwrap(), "# mine\nfuture_key=1\n");
         assert!(!state.has_known_keys());
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
         assert!(!state.values.scroll.track_pages);
         assert!(!state.values.always_shows_address_bar);
     }
@@ -1044,11 +1041,11 @@ pub(crate) mod tests {
         assert!(!state.read_changed_file());
         fs::write(&path, b"wheel_lines=\xff\xff\n").unwrap();
         assert!(state.read_changed_file());
-        assert!(state.get_banner().is_some());
+        assert!(state.banner().is_some());
         assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(5)));
         fs::remove_file(&path).unwrap();
         assert!(state.read_changed_file());
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
         assert!(matches!(state.values.scroll.wheel_step, WheelStep::Lines(3)));
         assert!(!state.read_changed_file());
     }
@@ -1059,18 +1056,18 @@ pub(crate) mod tests {
         let path = dir.path.join(SETTINGS_FILE_NAME);
         fs::write(&path, b"wheel_lines=\xff\xff\n").unwrap();
         let mut state = read_settings(&dir);
-        assert!(state.get_banner().is_some());
+        assert!(state.banner().is_some());
         fs::remove_file(&path).unwrap();
         assert!(state.read_changed_file());
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
         assert!(!state.read_changed_file());
 
         fs::write(&path, b"wheel_lines=\xff\xff\n").unwrap();
         state.apply_action(SettingsAction::ScrollByPage);
-        assert!(state.get_banner().is_some());
+        assert!(state.banner().is_some());
         fs::remove_file(&path).unwrap();
         assert!(state.read_changed_file());
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
     }
 
     #[test]
@@ -1130,7 +1127,7 @@ pub(crate) mod tests {
         assert!(state.read_changed_file());
         assert_eq!(read_zoom(&state.values), (100, 100, true));
         assert_eq!(
-            state.get_banner().unwrap(),
+            state.banner().unwrap(),
             "Invalid value in settings.cfg, default used for default_zoom=105, ui_zoom=0, ctrl_wheel_zoom=maybe"
         );
 
@@ -1154,7 +1151,7 @@ pub(crate) mod tests {
             let state = read_settings(&dir);
             let values = &state.values;
             assert_eq!((values.default_zoom_pct, values.ui_zoom_pct), (step, step), "{former}");
-            assert!(state.get_banner().is_none(), "{former}");
+            assert!(state.banner().is_none(), "{former}");
         }
     }
 
@@ -1167,7 +1164,7 @@ pub(crate) mod tests {
         fs::write(&path, "default_search_url=\n").unwrap();
         let mut state = read_settings(&dir);
         assert!(state.values.search_url.is_none());
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
 
         fs::write(&path, "default_search_url=nak://find.example/s?lang=en\n").unwrap();
         assert!(state.read_changed_file());
@@ -1178,7 +1175,7 @@ pub(crate) mod tests {
         assert!(state.read_changed_file());
         assert!(state.values.search_url.is_none());
         assert_eq!(
-            state.get_banner().unwrap(),
+            state.banner().unwrap(),
             "Invalid value in settings.cfg, default used for default_search_url=https://find.example"
         );
 
@@ -1211,7 +1208,7 @@ pub(crate) mod tests {
             fs::read_to_string(&path).unwrap(),
             "close_last_view=home_on_last_tab\naddress_bar=auto_hide\nsymbol_fetch=on_fault\n"
         );
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
 
         let text = "close_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\n";
         fs::write(&path, text).unwrap();
@@ -1220,7 +1217,7 @@ pub(crate) mod tests {
         assert!(!state.values.always_shows_address_bar);
         assert!(!state.values.fetches_symbols_on_load);
         assert_eq!(
-            state.get_banner().unwrap(),
+            state.banner().unwrap(),
             "Invalid value in settings.cfg, default used for close_last_view=sometimes, address_bar=maybe, symbol_fetch=never"
         );
     }
@@ -1243,13 +1240,13 @@ pub(crate) mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::write(&home_data, "a file where the folder goes").unwrap();
         state.apply_action(SettingsAction::MoveDataDir);
-        assert!(state.get_banner().is_some());
+        assert!(state.banner().is_some());
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
         assert!(portable.join(SETTINGS_FILE_NAME).is_file());
 
         fs::remove_file(&home_data).unwrap();
         state.apply_action(SettingsAction::MoveDataDir);
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
         assert!(!portable.exists());
         assert_eq!(find().path, home_data);
         assert_eq!(state.data_dir.as_ref().unwrap().path, home_data);
@@ -1274,7 +1271,7 @@ pub(crate) mod tests {
         let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
         state.move_target = find_move_target(&find(), Some(&program), Some(&home));
         state.apply_action(SettingsAction::MoveDataDir);
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
         let portable = find_portable_dir(&program);
         assert!(portable.is_dir());
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
@@ -1301,7 +1298,7 @@ pub(crate) mod tests {
         state.apply_action(SettingsAction::ChoosePortable);
         let portable = find_portable_dir(&program);
         assert!(state.first_run.is_none());
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
         let settings_file = portable.join(SETTINGS_FILE_NAME);
         assert_eq!(fs::read_to_string(&settings_file).unwrap(), "first_run_answered=true\n");
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
@@ -1516,7 +1513,7 @@ pub(crate) mod tests {
         assert!(state.values.search_url.is_some());
         assert!(state.first_run.is_some());
         assert_eq!(state.find_portable_path(), Some(portable.as_path()));
-        assert!(state.get_banner().is_none());
+        assert!(state.banner().is_none());
         if cfg!(windows) {
             assert!(marked.iter().all(|stream| !stream.exists()));
         }
@@ -1539,7 +1536,7 @@ pub(crate) mod tests {
         state.apply_action(SettingsAction::ToggleTabDots);
         assert!(!state.values.shows_tab_dots);
         assert!(state.values.search_url.is_none());
-        assert_eq!(state.get_banner(), Some(NO_DATA_DIR_ERROR));
+        assert_eq!(state.banner(), Some(NO_DATA_DIR_ERROR));
         assert_eq!(fs::read(portable.join(SETTINGS_FILE_NAME)).unwrap(), before);
         assert!(!home.exists());
     }

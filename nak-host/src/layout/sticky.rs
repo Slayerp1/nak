@@ -35,10 +35,10 @@ impl LayoutSolver {
             ancestors.push(at as u32);
         }
         ancestors.reverse();
-        let target = self.get_node_rect(index);
+        let target = self.node_rect(index);
         let other = 1 - axis;
         let target_span = [[target.x, target.w], [target.y, target.h]][other];
-        let node = self.get_node_rect(container);
+        let node = self.node_rect(container);
         let [box_start, box_length] = [[node.x, node.w], [node.y, node.h]][axis];
         let port = self.calculate_sticky_port(container);
         let [port_start, port_end] = [port[axis], port[axis + 2]];
@@ -60,7 +60,7 @@ impl LayoutSolver {
             {
                 continue;
             }
-            let rect = self.get_node_rect(sticky_index);
+            let rect = self.node_rect(sticky_index);
             let span = [[rect.x, rect.w], [rect.y, rect.h]][other];
             let overlaps = span[0] < target_span[0] + target_span[1] && target_span[0] < span[0] + span[1];
             if !overlaps {

@@ -57,23 +57,23 @@ impl TextEdit {
         }
     }
 
-    pub fn get_text(&self) -> &str {
+    pub fn text(&self) -> &str {
         &self.text
     }
 
-    pub fn get_preedit(&self) -> &str {
+    pub fn preedit(&self) -> &str {
         &self.preedit
     }
 
-    pub fn get_caret(&self) -> usize {
+    pub fn caret(&self) -> usize {
         self.caret
     }
 
-    pub fn get_desired_x(&self) -> Option<i32> {
+    pub fn desired_x(&self) -> Option<i32> {
         self.desired_x
     }
 
-    pub fn get_selection_unit(&self) -> TextUnit {
+    pub fn selection_unit(&self) -> TextUnit {
         self.unit
     }
 
@@ -110,7 +110,7 @@ impl TextEdit {
     /// Scrolls a field on the axis it scrolls, the lines of a multi-line field and a field of one line sideways, inside
     /// `[0, max_scroll]` of that axis. The caret may leave the view until it moves again. Returns whether the text moved.
     pub fn scroll_by(&mut self, delta_px: i32, max_scroll: [i32; 2]) -> bool {
-        let axis = self.get_scroll_axis();
+        let axis = self.scroll_axis();
         let scroll = &mut self.scroll[axis];
         let target = scroll.saturating_sub(delta_px).clamp(0, max_scroll[axis]);
         if target == *scroll {
@@ -124,14 +124,14 @@ impl TextEdit {
     /// Adds `delta_px` to the glide of the axis the field scrolls while its text can move that way, and lets the caret
     /// leave the view until it moves again.
     pub fn glide_by(&mut self, delta_px: i32, max_scroll: [i32; 2]) -> bool {
-        let axis = self.get_scroll_axis();
+        let axis = self.scroll_axis();
         let is_added = self.glide.add(delta_px, self.scroll[axis], max_scroll[axis]);
         self.follows_caret &= !is_added;
         is_added
     }
 
     pub fn step_glide(&mut self, elapsed: Duration, max_scroll: [i32; 2]) {
-        let axis = self.get_scroll_axis();
+        let axis = self.scroll_axis();
         self.glide.step(elapsed, &mut self.scroll[axis], max_scroll[axis]);
     }
 
@@ -145,7 +145,7 @@ impl TextEdit {
 
     /// The scroll on the axis the field scrolls where its glide comes to rest, before `[0, max_scroll]` cuts it.
     pub fn calculate_scroll_destination(&self) -> i32 {
-        self.glide.calculate_destination(self.scroll[self.get_scroll_axis()])
+        self.glide.calculate_destination(self.scroll[self.scroll_axis()])
     }
 
     /// Lets the caret leave the view until it moves again, which a drag past an edge of a field needs, because it
@@ -205,11 +205,11 @@ impl TextEdit {
     }
 
     /// The text a copy or a cut takes, which a masked field keeps to itself.
-    pub fn get_selected_text(&self) -> Option<&str> {
+    pub fn selected_text(&self) -> Option<&str> {
         if self.is_masked {
             return None;
         }
-        let range = self.get_selection()?;
+        let range = self.selection()?;
         Some(&self.text[range])
     }
 
@@ -228,7 +228,7 @@ impl TextEdit {
 
     /// Deletes the selection as one undo step, which a cut needs.
     pub fn delete_selection(&mut self) {
-        if let Some(range) = self.get_selection() {
+        if let Some(range) = self.selection() {
             self.replace(range, "", None);
         }
     }
@@ -321,7 +321,7 @@ impl TextEdit {
         let [find_start, find_next_start] = self.find_word_moves();
         match &event.logical_key {
             Key::Named(NamedKey::ArrowLeft) => {
-                let to = match self.get_selection() {
+                let to = match self.selection() {
                     Some(selection) if !extends_selection => selection.start,
                     _ if is_shortcut => find_start(&self.text, self.caret),
                     _ => find_previous_char(&self.text, self.caret),
@@ -329,7 +329,7 @@ impl TextEdit {
                 self.move_caret(to, extends_selection);
             }
             Key::Named(NamedKey::ArrowRight) => {
-                let to = match self.get_selection() {
+                let to = match self.selection() {
                     Some(selection) if !extends_selection => selection.end,
                     _ if is_shortcut => find_next_start(&self.text, self.caret),
                     _ => find_next_char(&self.text, self.caret),
@@ -354,7 +354,7 @@ impl TextEdit {
     }
 
     fn insert_with(&mut self, typed: &str, kind: Option<EditKind>) {
-        let range = self.get_selection().unwrap_or(self.caret..self.caret);
+        let range = self.selection().unwrap_or(self.caret..self.caret);
         let free = self.max_bytes.saturating_sub(self.text.len() - range.len());
         self.replace(range, &typed[..typed.floor_char_boundary(free)], kind);
     }
@@ -403,7 +403,7 @@ impl TextEdit {
             .map_or(self.text.len(), |(start, _)| start)
     }
 
-    fn get_selection(&self) -> Option<Range<usize>> {
+    fn selection(&self) -> Option<Range<usize>> {
         let anchor = self.anchor?;
         (anchor != self.caret).then(|| anchor.min(self.caret)..anchor.max(self.caret))
     }
@@ -430,7 +430,7 @@ impl TextEdit {
     }
 
     fn delete_to(&mut self, find_end: fn(&str, usize) -> usize) {
-        match self.get_selection() {
+        match self.selection() {
             Some(range) => self.replace(range, "", None),
             None => {
                 let end = find_end(&self.text, self.caret);
@@ -470,7 +470,7 @@ impl TextEdit {
         self.glide = Glide::default();
     }
 
-    fn get_scroll_axis(&self) -> usize {
+    fn scroll_axis(&self) -> usize {
         usize::from(self.is_multiline)
     }
 }
@@ -713,7 +713,7 @@ mod tests {
         for _ in 0..2 {
             edit.move_caret(find_next_char(&edit.text, edit.caret), true);
         }
-        assert_eq!(edit.get_selection(), Some(16..20));
+        assert_eq!(edit.selection(), Some(16..20));
         edit.insert("ΔΟΚ");
         assert_eq!(edit.caret, 22);
         edit.delete_to(find_previous_char);
@@ -753,19 +753,19 @@ mod tests {
         let mut edit = TextEdit::new("aé😀 b", usize::MAX, false, true);
         let focus = edit.to_focused_field(1);
         assert_eq!((focus.caret, focus.anchor), (5 * bullet, 0));
-        assert_eq!(edit.get_selected_text(), None);
+        assert_eq!(edit.selected_text(), None);
 
         edit.place_caret_by_unit(2 * bullet + 1, Some(TextUnit::Char));
         assert_eq!(edit.caret, 3);
         edit.place_caret_by_unit(bullet, Some(TextUnit::Word));
-        assert_eq!(edit.get_selection(), Some(0..9));
+        assert_eq!(edit.selection(), Some(0..9));
         edit.place_caret_by_unit(2 * bullet, None);
-        assert_eq!(edit.get_selection(), Some(0..9));
+        assert_eq!(edit.selection(), Some(0..9));
 
         let [find_start, find_next_start] = edit.find_word_moves();
         edit.place_caret(8, false);
         edit.move_caret(find_start(&edit.text, edit.caret), true);
-        assert_eq!(edit.get_selection(), Some(0..8));
+        assert_eq!(edit.selection(), Some(0..8));
         edit.place_caret(1, false);
         assert_eq!(find_next_start(&edit.text, edit.caret), 9);
         edit.delete_to(find_next_start);
@@ -774,13 +774,13 @@ mod tests {
 
         assert!(!edit.apply_ime(&Ime::Preedit("ab".to_owned(), None)));
         edit.apply_ime(&Ime::Commit("ab".to_owned()));
-        assert_eq!((edit.text.as_str(), edit.get_preedit()), ("ab", ""));
+        assert_eq!((edit.text.as_str(), edit.preedit()), ("ab", ""));
 
         let mut shown = TextEdit::new("ab cd", usize::MAX, false, false);
         shown.apply_ime(&Ime::Preedit("x".to_owned(), None));
         shown.place_caret_by_unit(1, Some(TextUnit::Word));
         shown.sync("ab cd", usize::MAX, false, true, false);
-        assert_eq!((shown.get_preedit(), shown.unit), ("", TextUnit::Char));
+        assert_eq!((shown.preedit(), shown.unit), ("", TextUnit::Char));
     }
 
     // Catches typing, an IME commit or a run of deletes that undo a character at a time, a preedit that leaves a step, a
@@ -841,7 +841,7 @@ mod tests {
         edit.insert("x");
         edit.insert("y");
         assert!(edit.undo());
-        assert_eq!((edit.text.as_str(), edit.get_selection()), ("hello world", Some(6..11)));
+        assert_eq!((edit.text.as_str(), edit.selection()), ("hello world", Some(6..11)));
         assert!(edit.redo());
         assert_eq!((edit.text.as_str(), edit.caret, edit.anchor), ("hello xy", 8, None));
 
@@ -861,9 +861,9 @@ mod tests {
         assert_eq!(edit.text, "orld");
         edit.apply_ime(&Ime::Preedit("q".to_owned(), None));
         assert!(edit.undo());
-        assert_eq!((edit.text.as_str(), edit.get_preedit()), ("world", ""));
+        assert_eq!((edit.text.as_str(), edit.preedit()), ("world", ""));
         assert!(edit.undo());
-        assert_eq!((edit.text.as_str(), edit.get_selection()), ("!hello world", Some(0..7)));
+        assert_eq!((edit.text.as_str(), edit.selection()), ("!hello world", Some(0..7)));
     }
 
     // Catches a history that grows past its cap after a new step or a step that grew, a count of bytes that keeps the redo
@@ -919,7 +919,7 @@ mod tests {
         while edit.caret > 0 {
             let next = find_word_start(&edit.text, edit.caret);
             edit.move_caret(next, true);
-            backward.push(edit.get_selected_text().unwrap().to_owned());
+            backward.push(edit.selected_text().unwrap().to_owned());
             edit.move_caret(next, false);
         }
         assert_eq!(
@@ -933,7 +933,7 @@ mod tests {
         while edit.caret < url.len() {
             let next = find_next_word_start(&edit.text, edit.caret);
             edit.move_caret(next, true);
-            forward.push(edit.get_selected_text().unwrap().to_owned());
+            forward.push(edit.selected_text().unwrap().to_owned());
             edit.move_caret(next, false);
         }
         assert_eq!(

@@ -77,7 +77,7 @@ impl TipState {
         was_shown
     }
 
-    pub fn get_deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Instant> {
         self.show_at
     }
 
@@ -122,14 +122,14 @@ mod tests {
         let start = Instant::now();
         let mut tips = TipState::default();
         assert!(!tips.track(Some(SAVE), start));
-        assert_eq!(tips.get_deadline(), Some(start + TOOLTIP_DELAY));
+        assert_eq!(tips.deadline(), Some(start + TOOLTIP_DELAY));
         assert!(!tips.advance(start + TOOLTIP_DELAY - Duration::from_millis(1)));
         assert!(tips.advance(start + TOOLTIP_DELAY));
         assert_eq!(tips.shown(), Some(SAVE));
         let later = start + TOOLTIP_DELAY * 2;
         assert!(tips.track(Some(OPEN), later));
         assert_eq!(tips.shown(), Some(OPEN));
-        assert_eq!(tips.get_deadline(), None);
+        assert_eq!(tips.deadline(), None);
     }
 
     #[test]
@@ -146,7 +146,7 @@ mod tests {
         assert!(tips.track(None, left_again));
         assert!(!tips.track(Some(SAVE), left_again + TOOLTIP_RESHOW));
         assert_eq!(tips.shown(), None);
-        assert_eq!(tips.get_deadline(), Some(left_again + TOOLTIP_RESHOW + TOOLTIP_DELAY));
+        assert_eq!(tips.deadline(), Some(left_again + TOOLTIP_RESHOW + TOOLTIP_DELAY));
     }
 
     #[test]
@@ -159,10 +159,10 @@ mod tests {
         assert!(!tips.advance(start + TOOLTIP_DELAY * 4));
         assert_eq!(tips.shown(), None);
         assert!(!tips.track(Some(SAVE), start + TOOLTIP_DELAY * 5));
-        assert_eq!(tips.get_deadline(), None);
+        assert_eq!(tips.deadline(), None);
         tips.track(None, start + TOOLTIP_DELAY * 6);
         tips.track(Some(SAVE), start + TOOLTIP_DELAY * 7);
-        assert_eq!(tips.get_deadline(), Some(start + TOOLTIP_DELAY * 8));
+        assert_eq!(tips.deadline(), Some(start + TOOLTIP_DELAY * 8));
     }
 
     #[test]

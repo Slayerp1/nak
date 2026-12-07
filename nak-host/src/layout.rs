@@ -298,11 +298,11 @@ impl ClipRect {
     }
 
     #[inline]
-    pub fn get_width(self) -> u16 {
+    pub fn width(self) -> u16 {
         u16::try_from(self.max_x.saturating_sub(self.min_x).max(0)).unwrap_or(u16::MAX)
     }
 
-    pub fn get_height(self) -> u16 {
+    pub fn height(self) -> u16 {
         u16::try_from(self.max_y.saturating_sub(self.min_y).max(0)).unwrap_or(u16::MAX)
     }
 
@@ -1639,7 +1639,7 @@ impl LayoutSolver {
         resolve_scale_permille(self.scale_permille)
     }
 
-    pub fn get_output_flags(&self) -> u32 {
+    pub fn output_flags(&self) -> u32 {
         self.frame.output_flags
     }
 
@@ -1654,23 +1654,23 @@ impl LayoutSolver {
         is_in_valid_range(viewport[0], w_min, w_end) && is_in_valid_range(viewport[1], h_min, h_end)
     }
 
-    pub fn get_redraw_at_us(&self) -> u64 {
+    pub fn redraw_at_us(&self) -> u64 {
         self.frame.redraw_at_us
     }
 
-    pub fn get_wake_at_us(&self) -> u64 {
+    pub fn wake_at_us(&self) -> u64 {
         self.frame.wake_at_us
     }
 
-    pub fn get_requested_focus(&self) -> u64 {
+    pub fn requested_focus(&self) -> u64 {
         self.frame.requested_focus
     }
 
-    pub fn get_frame_bytes_used(&self) -> u32 {
+    pub fn frame_bytes_used(&self) -> u32 {
         self.frame.frame_bytes_used
     }
 
-    pub fn get_title(&self) -> &str {
+    pub fn title(&self) -> &str {
         &self.frame.title
     }
 
@@ -1683,7 +1683,7 @@ impl LayoutSolver {
     }
 
     /// The text the guest wrote, which for a password differs from its frame text of bullets.
-    pub fn get_field_text(&self, input: &TextInput) -> &str {
+    pub fn field_text(&self, input: &TextInput) -> &str {
         let start = input.text_start as usize;
         &self.frame.text_scratch[start..start + input.text_len as usize]
     }
@@ -1906,7 +1906,7 @@ impl LayoutSolver {
     }
 
     #[inline]
-    pub fn get_element_text(&self, i: usize) -> &str {
+    pub fn element_text(&self, i: usize) -> &str {
         if let Some(composed) = &self.composed
             && composed.index == i
         {
@@ -1916,7 +1916,7 @@ impl LayoutSolver {
     }
 
     /// The text Pass 0 copied for the element `i`, without an IME preedit composed into it. A text input with `A11Y_PASSWORD`
-    /// holds one `MASK_CHAR` for each character here, and `get_field_text` gives what its guest wrote.
+    /// holds one `MASK_CHAR` for each character here, and `field_text` gives what its guest wrote.
     pub fn frame_text(&self, i: usize) -> &str {
         let elem = &self.frame.elements()[i];
         if elem.text_len == 0 || is_pixels(elem.layout_flags) {
@@ -2455,7 +2455,7 @@ impl LayoutSolver {
             return None;
         }
         let index = self.find_selectable_text_at(mouse_x, mouse_y, metrics)?;
-        let text = self.get_element_text(index);
+        let text = self.element_text(index);
         let mouse_x = i64::from(mouse_x);
         let mouse_y = i64::from(mouse_y);
         let mut hit_on_line = None;
@@ -2499,7 +2499,7 @@ impl LayoutSolver {
         let index = self
             .find_field_index(field_id)
             .filter(|&index| index < self.count_solved_nodes())?;
-        let text = self.get_element_text(index);
+        let text = self.element_text(index);
         let mut byte = None;
         self.for_each_visible_element_line(index, metrics, |size, line| {
             if byte.is_none() || line.top_y <= i64::from(mouse_y) {
@@ -2518,12 +2518,12 @@ impl LayoutSolver {
             let Some(bytes) = self.find_selected_bytes(i, &range) else {
                 continue;
             };
-            let rect = self.get_node_rect(i);
+            let rect = self.node_rect(i);
             if let Some(previous) = previous_rect {
                 let shares_line = previous.y < rect.y + rect.h && rect.y < previous.y + previous.h;
                 selected.push(if shares_line { ' ' } else { '\n' });
             }
-            selected.push_str(&self.get_element_text(i)[bytes]);
+            selected.push_str(&self.element_text(i)[bytes]);
             previous_rect = Some(rect);
         }
         (!selected.is_empty()).then_some(selected)
@@ -2533,12 +2533,12 @@ impl LayoutSolver {
         self.solved_node_count
     }
 
-    pub fn get_node_clip(&self, index: usize) -> ClipRect {
-        self.get_solved_nodes()[index].clip_rect
+    pub fn node_clip(&self, index: usize) -> ClipRect {
+        self.solved_nodes()[index].clip_rect
     }
 
-    pub fn get_node_rect(&self, index: usize) -> NodeRect {
-        let scratch = &self.get_solved_nodes()[index];
+    pub fn node_rect(&self, index: usize) -> NodeRect {
+        let scratch = &self.solved_nodes()[index];
         NodeRect {
             x: scratch.x,
             y: scratch.y,
@@ -2549,7 +2549,7 @@ impl LayoutSolver {
 
     /// The box of the element `index` inside its padding in the last solve, in device pixels.
     pub fn calculate_content_rect(&self, index: usize) -> ClipRect {
-        let NodeRect { x, y, w, h } = self.get_node_rect(index);
+        let NodeRect { x, y, w, h } = self.node_rect(index);
         let [top, right, bottom, left] = self.frame.elements()[index].padding.map(i32::from);
         ClipRect {
             min_x: x.saturating_add(left),
@@ -2560,19 +2560,19 @@ impl LayoutSolver {
     }
 
     /// The View rect of the last solve, whose origin the node rects of that solve start from.
-    pub fn get_solved_view_rect(&self) -> ClipRect {
+    pub fn solved_view_rect(&self) -> ClipRect {
         self.place_key.map_or_else(ClipRect::default, |placed| placed.view_rect)
     }
 
     /// The scroll in pixels the last solve gave the text input with focus, which the Host keeps for the next one.
-    pub fn get_field_scroll(&self) -> [i32; 2] {
+    pub fn field_scroll(&self) -> [i32; 2] {
         self.solved_field
             .map_or([0, 0], |field| [field.scroll_x, field.scroll_y].map(clamp_to_i32))
     }
 
     /// How far the text input with focus can scroll on each axis, in pixels. A field of one line scrolls sideways
     /// and a wrapping field scrolls its lines, so one of the two is 0.
-    pub fn get_field_max_scroll(&self) -> [i32; 2] {
+    pub fn field_max_scroll(&self) -> [i32; 2] {
         self.solved_field.map_or([0, 0], |field| {
             [field.max_scroll_x, field.max_scroll_y].map(clamp_to_i32)
         })
@@ -2593,7 +2593,7 @@ impl LayoutSolver {
             return None;
         }
         let caret = focus.caret;
-        let text = self.get_element_text(field.index);
+        let text = self.element_text(field.index);
         let size = self.find_text_size(field.index, metrics);
         let lines = &self.field_lines;
         let caret_line = lines.iter().rposition(|line| line.start <= caret)?;
@@ -2610,7 +2610,7 @@ impl LayoutSolver {
         })
     }
 
-    pub fn get_caret_rect(&self) -> Option<ClipRect> {
+    pub fn caret_rect(&self) -> Option<ClipRect> {
         self.solved_caret
     }
 
@@ -2644,7 +2644,7 @@ impl LayoutSolver {
     // @INVARIANT A new frame zeroes the count of solved nodes and the scratch keeps the geometry of earlier frames, so
     // every reader outside a solve indexes the scratch through this slice and an index on a frame that
     // was not solved fails
-    fn get_solved_nodes(&self) -> &[LayoutNodeScratch] {
+    fn solved_nodes(&self) -> &[LayoutNodeScratch] {
         &self.scratch[..self.solved_node_count]
     }
 
@@ -2657,9 +2657,9 @@ impl LayoutSolver {
     }
 
     fn is_element_selectable(&self, index: usize) -> bool {
-        let text = self.get_element_text(index);
+        let text = self.element_text(index);
         !text.is_empty()
-            && !self.get_solved_nodes()[index].no_select
+            && !self.solved_nodes()[index].no_select
             && !text.starts_with(|ch| {
                 (nak_abi::icon::CLOSE as u32..nak_abi::icon::CLOSE as u32 + icon::COUNT).contains(&u32::from(ch))
             })
@@ -2670,11 +2670,11 @@ impl LayoutSolver {
             (takes_pointer(&self.frame.elements()[index]) || node.no_select)
                 && node.clip_rect.contains(mouse_x, mouse_y)
         })
-        .is_some_and(|index| self.get_solved_nodes()[index].no_select)
+        .is_some_and(|index| self.solved_nodes()[index].no_select)
     }
 
     fn find_topmost_visible(&self, is_hit: impl Fn(usize, &LayoutNodeScratch) -> bool) -> Option<usize> {
-        let solved_nodes = self.get_solved_nodes();
+        let solved_nodes = self.solved_nodes();
         self.paint_indices()
             .iter()
             .rev()
@@ -2696,7 +2696,7 @@ impl LayoutSolver {
             if self.is_element_selectable(index) && self.has_visible_line(index, metrics) {
                 nodes[position].is_text = true;
                 nodes[position].nearest_text_distance =
-                    self.get_node_rect(index).calculate_distance_squared(mouse_x, mouse_y);
+                    self.node_rect(index).calculate_distance_squared(mouse_x, mouse_y);
             }
             let node = nodes[position];
             if !node.holds_text() {
@@ -2738,7 +2738,7 @@ impl LayoutSolver {
                 .map(|child| child as usize)
         };
         let element_of = |position: usize| self.visible_indices[position] as usize;
-        let node_of = |position: usize| &self.get_solved_nodes()[element_of(position)];
+        let node_of = |position: usize| &self.solved_nodes()[element_of(position)];
         let flags_of = |position: usize| self.frame.elements()[element_of(position)].layout_flags;
         let in_flow = || children().filter(|&child| (flags_of(child) & PLACEMENT_MASK) == 0);
         let top = |child: usize| node_of(child).y;
@@ -2760,7 +2760,7 @@ impl LayoutSolver {
         };
         let [line_top, line_bottom] = span(line);
         let distance = |child: usize| {
-            self.get_node_rect(element_of(child))
+            self.node_rect(element_of(child))
                 .calculate_distance_squared(mouse_x, mouse_y)
         };
         in_flow()
@@ -2796,7 +2796,7 @@ impl LayoutSolver {
         if !is_inside || !self.is_element_selectable(index) {
             return None;
         }
-        let text = self.get_element_text(index);
+        let text = self.element_text(index);
         let start = if index == range.start.element_index {
             text.floor_char_boundary(range.start.byte_offset)
         } else {
@@ -2879,7 +2879,7 @@ impl LayoutSolver {
         let counts_lines = elem.height == 0 && has_text && !is_picture && (flags & LAYOUT_TEXT_WRAP) == 0;
         let text = if measures_width || counts_lines {
             let size = metrics.find_size(resolve_font_size(elem.font_size));
-            measure_unwrapped_text(size, self.get_element_text(i), measures_width)
+            measure_unwrapped_text(size, self.element_text(i), measures_width)
         } else {
             UnwrappedText::default()
         };
@@ -3432,7 +3432,7 @@ impl LayoutSolver {
                 self.frame.measure_image_content_w(index)
             } else if has_text && !fills_width {
                 let size = self.find_text_size(index, metrics);
-                i64::from(measure_unwrapped_text(size, self.get_element_text(index), true).w)
+                i64::from(measure_unwrapped_text(size, self.element_text(index), true).w)
             } else {
                 0
             };
@@ -3616,9 +3616,9 @@ impl LayoutSolver {
                 metrics.find_size(resolve_font_size(elem.font_size))
             };
             let lines = if (flags & LAYOUT_TEXT_WRAP) != 0 {
-                count_text_lines(self.get_element_text(i), size, Some(inner_w))
+                count_text_lines(self.element_text(i), size, Some(inner_w))
             } else if counts_lines {
-                count_text_lines(self.get_element_text(i), size, None)
+                count_text_lines(self.element_text(i), size, None)
             } else {
                 i64::from(self.intrinsic[i].text_lines)
             };
@@ -4257,7 +4257,7 @@ impl LayoutSolver {
                 let node = &self.scratch[index];
                 let [inner_w, inner_h] = [node.inner_w, node.inner_h].map(i64::from);
                 let size = self.find_text_size(index, metrics);
-                let text = self.get_element_text(index);
+                let text = self.element_text(index);
                 let line_h = i64::from(size.line_height());
                 let max_lines = calculate_max_lines(elem.font_size, inner_h, line_h);
                 let text_top = calculate_text_top(text, size, flags, inner_w, inner_h, max_lines);
@@ -5011,7 +5011,7 @@ impl LayoutSolver {
                 && (elem.text_color & 0xFF) != 0
                 && !self_clip.is_empty()
             {
-                let text = self.get_element_text(i);
+                let text = self.element_text(i);
                 let selected_bytes = match focus {
                     Some(focus) => focus.to_range(text),
                     None => selected_range
@@ -5448,7 +5448,7 @@ impl LayoutSolver {
         let Some(index) = self.find_field_index(focus.id) else {
             return focus;
         };
-        let text = self.get_element_text(index);
+        let text = self.element_text(index);
         let caret = text.floor_char_boundary(focus.caret);
         let end = caret + preedit.len();
         let text = format!("{}{preedit}{}", &text[..caret], &text[caret..]);
@@ -5481,7 +5481,7 @@ impl LayoutSolver {
         written: &mut usize,
         dropped: &mut usize,
     ) {
-        let LayoutNodeScratch { x, y, w, h, .. } = self.get_solved_nodes()[index];
+        let LayoutNodeScratch { x, y, w, h, .. } = self.solved_nodes()[index];
         let [size_word, mode] = self.frame.read_image_block(index);
         let dest = self.calculate_image_dest(index, elem, size_word, mode);
         let opacity = u8::MAX - (mode >> IMAGE_TRANSPARENCY_SHIFT) as u8;
@@ -5610,7 +5610,7 @@ impl LayoutSolver {
     }
 
     fn calculate_image_dest(&self, index: usize, elem: &UiElement, size_word: u32, mode: u32) -> [u32; 2] {
-        let LayoutNodeScratch { w, h, .. } = self.get_solved_nodes()[index];
+        let LayoutNodeScratch { w, h, .. } = self.solved_nodes()[index];
         let content = [
             w - i32::from(elem.padding[1]) - i32::from(elem.padding[3]),
             h - i32::from(elem.padding[0]) - i32::from(elem.padding[2]),
@@ -5644,7 +5644,7 @@ impl LayoutSolver {
         if clips.len() < elements.len() {
             clips.resize(elements.len(), MarginClip::default());
         }
-        let nodes = self.get_solved_nodes();
+        let nodes = self.solved_nodes();
         let read_box = |index: usize| {
             let LayoutNodeScratch { x, y, w, h, .. } = nodes[index];
             ClipRect::from_rect(x, y, w, h)
@@ -5876,7 +5876,7 @@ impl LayoutSolver {
         let scratch = self.scratch[index];
         let [inner_w, inner_h] = [scratch.inner_w, scratch.inner_h].map(i64::from);
         let mut lines = mem::take(&mut self.field_lines);
-        let text = self.get_element_text(index);
+        let text = self.element_text(index);
         let size = self.find_text_size(index, metrics);
         let caret = text.floor_char_boundary(focus.caret);
         let mut solved = SolvedField {
@@ -5936,7 +5936,7 @@ impl LayoutSolver {
     ) {
         let elem = self.frame.elements()[index];
         let flags = elem.layout_flags;
-        let scratch = self.get_solved_nodes()[index];
+        let scratch = self.solved_nodes()[index];
         let clip = self.calculate_content_clip(index);
         if clip.is_empty() {
             return;
@@ -5950,7 +5950,7 @@ impl LayoutSolver {
         let wrap_limit = ((flags & LAYOUT_TEXT_WRAP) != 0).then_some(inner_w);
         let [halves_h, _] = calculate_text_halves_hv(flags);
 
-        let text = self.get_element_text(index);
+        let text = self.element_text(index);
         let field = self.solved_field.filter(|field| field.index == index);
         let max_lines = if field.is_none() {
             calculate_max_lines(elem.font_size, inner_h, line_h)
@@ -7972,7 +7972,7 @@ fn is_text_input_id(id: u64) -> bool {
 
 // @SECURITY One check after the loop covers the whole buffer, and a text that starts on a continuation byte passes it when
 // the text before it ends with the start of that character. The flag rejects such a text, so every text starts and ends
-// on a character boundary, which the slices of `get_element_text` need.
+// on a character boundary, which the slices of `element_text` need.
 #[inline(always)]
 fn is_continuation_byte_at(text_bytes: &[u8], start: usize) -> bool {
     text_bytes.get(start).is_some_and(|byte| (byte & 0xC0) == 0x80)

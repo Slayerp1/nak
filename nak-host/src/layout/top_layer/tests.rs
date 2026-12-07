@@ -39,7 +39,7 @@ fn solve(solver: &mut LayoutSolver, [mouse_x, mouse_y]: [i32; 2]) -> Vec<GpuPrim
 }
 
 fn rect_of(solver: &LayoutSolver, id: u64) -> NodeRect {
-    solver.get_node_rect(find_element(solver, id))
+    solver.node_rect(find_element(solver, id))
 }
 
 // A root that fills the View, an anchor of 40 by 20 at `anchor_at` and a layer of 100 by `layer_h` as its child
@@ -223,9 +223,9 @@ fn a_layer_hides_with_an_anchor_out_of_sight_and_a_hover_layer_shows_only_with_i
     let fonts = &mut DeterministicFonts::default();
     let solved = solver.solve(VIEW, &scrolls, -1, -1, 0, None, None, fonts, &mut prims);
     let prims = &prims[..solved.emitted_primitives];
-    assert!(solver.get_node_clip(find_element(&solver, LAYER)).is_empty());
+    assert!(solver.node_clip(find_element(&solver, LAYER)).is_empty());
     assert!(!prims.iter().any(|prim| prim.bg_color == 0x1111_11FF));
-    assert!(!solver.get_node_clip(find_element(&solver, INNER_LAYER)).is_empty());
+    assert!(!solver.node_clip(find_element(&solver, INNER_LAYER)).is_empty());
     assert!(!prims.iter().any(|prim| prim.bg_color == 0x2222_22FF));
 
     show_tip_of(&mut solver, PAGE_BOX);
@@ -510,7 +510,7 @@ fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_an
     let anchor = find_element(&solver, ANCHOR);
     let [cut, fits] = [anchor + 2, anchor + 3];
     let at = |solver: &LayoutSolver, index: usize| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.x + 5, rect.y + 5]
     };
     let mut trigger = |solver: &LayoutSolver, [x, y]: [i32; 2]| {
@@ -557,7 +557,7 @@ fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_an
         is_cut_text: false,
     }));
     solve(&mut solver, NO_POINTER);
-    let is_shown = |index: usize| !solver.get_node_clip(index).is_empty();
+    let is_shown = |index: usize| !solver.node_clip(index).is_empty();
     assert_eq!([is_shown(disabled[0] + 1), is_shown(disabled[1] + 1)], [false, true]);
 }
 
@@ -575,7 +575,7 @@ fn a_control_with_an_open_menu_gives_no_tooltip() {
         });
         solve(&mut solver, NO_POINTER);
         let mut has_trigger_at = |index: usize| {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             let trigger = solver.find_tip_trigger(rect.x + 5, rect.y + 5, &mut fonts.metrics);
             trigger.is_some()
         };
@@ -629,7 +629,7 @@ fn a_cut_menu_item_centers_its_label_and_its_tooltip_starts_at_its_first_line() 
     });
     solve(&mut solver, NO_POINTER);
     let index = find_element(&solver, item);
-    let rect = solver.get_node_rect(index);
+    let rect = solver.node_rect(index);
     let trigger = TipTrigger {
         index: index as u32,
         id: item,

@@ -262,11 +262,11 @@ impl VulkanBase {
         })
     }
 
-    pub fn get_name_of_gpu(&self) -> &str {
+    pub fn name_of_gpu(&self) -> &str {
         &self.name_of_gpu
     }
 
-    pub fn get_driver_info(&self) -> &str {
+    pub fn driver_info(&self) -> &str {
         &self.driver_info
     }
 
@@ -652,19 +652,19 @@ impl Renderer {
         }
     }
 
-    pub fn get_gpu_time_us(&self) -> f64 {
+    pub fn gpu_time_us(&self) -> f64 {
         self.gpu_time_us
     }
 
-    pub fn get_record_submit_us(&self) -> f64 {
+    pub fn record_submit_us(&self) -> f64 {
         self.record_submit_us
     }
 
-    pub fn get_wait_us(&self) -> f64 {
+    pub fn wait_us(&self) -> f64 {
         self.wait_us
     }
 
-    pub fn get_present_mode_name(&self, is_paced: bool) -> &'static str {
+    pub fn format_present_mode_name(&self, is_paced: bool) -> &'static str {
         format_present_mode_name(self.present_mode, is_paced)
     }
 

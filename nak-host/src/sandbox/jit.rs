@@ -124,7 +124,7 @@ impl NativeCode {
         cpu.reset_registers(mem, a0);
         let mut frame_remaining = fuel;
         let mut pc = mem.layout.entry_pc;
-        let table = self.get_table();
+        let table = self.table();
         loop {
             let Some(index) = find_target_index(pc, self.code_len) else {
                 return cpu.resume(mem, pc, frame_remaining, fuel);
@@ -203,7 +203,7 @@ impl NativeCode {
         let pinned_mask = calculate_pinned_mask(ranking);
         let entry = (entry_pc - ARENA_CODE_OFFSET) / 4;
         let translator = Translator::translate_words(words, entry, ranking);
-        let code = translator.encoder.get_code();
+        let code = translator.encoder.code();
         // @SECURITY Every rel32 jump and every `rip` relative reference must reach across the whole region
         if code.len() > MAX_NATIVE_CODE_BYTES {
             return Err(io::Error::other("the native code exceeds 1 GB"));
@@ -272,7 +272,7 @@ impl NativeCode {
     // @INVARIANT Every exit has charged the whole block of `pc`, so adding back the instructions from `pc` to the
     // block end gives the fuel left before `pc`
     fn calculate_fuel_left(&self, pc: u32, native_fuel: i64) -> u32 {
-        let count = self.get_table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
+        let count = self.table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
         u32::try_from(native_fuel + i64::from(count))
             .expect("the native code hands back fuel inside the budget of the call")
     }
@@ -308,7 +308,7 @@ impl NativeCode {
         let index = self.find_fault_index(fault_ip);
         let pc = index.map(|index| ARENA_CODE_OFFSET + 4 * index as u32);
         let word = index.and_then(|index| cpu.code.get(index));
-        let fuel = native_fuel + index.map_or(0, |index| i64::from(self.get_table()[index].count));
+        let fuel = native_fuel + index.map_or(0, |index| i64::from(self.table()[index].count));
         let fault_offset = FAULT_ADDRESS.get() as i64 - mem.arena_base.as_ptr().addr() as i64;
         let sign = if fault_offset < 0 { "-" } else { "" };
         let offset = fault_ip as usize - self.base.as_ptr().addr();
@@ -346,12 +346,12 @@ impl NativeCode {
 
     fn find_fault_index(&self, fault_ip: u64) -> Option<usize> {
         let offset = fault_ip as usize - self.base.as_ptr().addr();
-        self.get_table()
+        self.table()
             .partition_point(|entry| entry.code_offset as usize <= offset)
             .checked_sub(1)
     }
 
-    fn get_table(&self) -> &[TableEntry] {
+    fn table(&self) -> &[TableEntry] {
         // @SAFETY `new` committed `table_len` entries at the page aligned `table_offset` and sealed them read only
         // for the life of `self`
         unsafe { core::slice::from_raw_parts(self.base.as_ptr().add(self.table_offset).cast(), self.table_len) }
@@ -448,9 +448,9 @@ impl Translator {
         let registers = GuestRegister::pin(ranking);
         let mut encoder = Encoder::default();
         encoder.emit_prologue(&registers);
-        let epilogue = encoder.get_position();
+        let epilogue = encoder.position();
         encoder.emit_epilogue(&registers);
-        let fuel_exit = encoder.get_position();
+        let fuel_exit = encoder.position();
         let fuel_exit_table = encoder.exit_through_table(epilogue);
         let mut translator = Self {
             encoder,
@@ -493,14 +493,14 @@ impl Translator {
             scratch.emit_instruction(words, index);
         }
         self.is_block_start = scratch.is_block_start;
-        if scratch.encoder.get_position() <= FETCH_BLOCK_BYTES {
+        if scratch.encoder.position() <= FETCH_BLOCK_BYTES {
             self.encoder.align(FETCH_BLOCK_BYTES);
             self.aligned_until = start + length;
         }
     }
 
     fn emit_instruction(&mut self, words: &[u32], index: u32) {
-        self.labels.push(self.encoder.get_position());
+        self.labels.push(self.encoder.position());
         if self.is_block_start[index as usize] {
             let at = self.encoder.charge_fuel();
             self.charges.push(Fixup { at, index });
@@ -509,7 +509,7 @@ impl Translator {
         // @INVARIANT Entries are pushed in pc order at growing positions, so `code_offset` never decreases and
         // `partition_point` finds the instruction of a fault
         self.entries.push(TableEntry {
-            code_offset: self.encoder.get_position() as u32,
+            code_offset: self.encoder.position() as u32,
             count: 0,
         });
         if !self.lower(words, index) {
@@ -612,7 +612,7 @@ impl Translator {
         let base = self.registers[rs1(insn)];
         // @INVARIANT A faulting load writes no register, so a pinned rd keeps the value the interpreter
         // sees before the instruction
-        let target = self.registers[rd(insn)].get_host();
+        let target = self.registers[rd(insn)].host();
         self.encoder.load(
             target.unwrap_or(x86_64::ACCUMULATOR),
             width,
@@ -728,7 +728,7 @@ impl Translator {
 
     fn compute_in_place(&mut self, insn: u32, operation: impl FnOnce(&mut Encoder, HostRegister)) {
         let [rd, rs1] = [rd(insn), rs1(insn)];
-        match self.registers[rd].get_host() {
+        match self.registers[rd].host() {
             Some(host) => {
                 if rd != rs1 {
                     self.encoder.copy(host, self.registers[rs1]);
@@ -750,7 +750,7 @@ impl Translator {
         let [rd, rs1, rs2] = [rd(insn), rs1(insn), rs2(insn)];
         let [first, second] = [rs1, rs2].map(|x| self.registers[x]);
         let is_rs2_overwritten = rd == rs2 && rd != rs1;
-        match self.registers[rd].get_host() {
+        match self.registers[rd].host() {
             Some(host) if is_rs2_overwritten && is_commutative => operation(&mut self.encoder, host, first),
             Some(_) if is_rs2_overwritten => {
                 self.compute(insn, |encoder| operation(encoder, x86_64::ACCUMULATOR, second))
@@ -783,7 +783,7 @@ impl Translator {
 
     fn finish(&mut self) {
         let end = TableEntry {
-            code_offset: self.encoder.get_position() as u32,
+            code_offset: self.encoder.position() as u32,
             count: 0,
         };
         self.encoder
@@ -800,7 +800,7 @@ impl Translator {
         for exit in &self.exits {
             if exit.index != stub_index {
                 stub_index = exit.index;
-                stub = self.encoder.get_position();
+                stub = self.encoder.position();
                 self.encoder.exit_at(ARENA_CODE_OFFSET + 4 * exit.index, self.epilogue);
             }
             self.encoder.patch_relative(exit.at, stub);
@@ -812,7 +812,7 @@ impl Translator {
             self.encoder
                 .patch_value(charge.at, self.entries[charge.index as usize].count);
         }
-        let table = calculate_table_offset(self.encoder.get_position());
+        let table = calculate_table_offset(self.encoder.position());
         for &at in &self.table_references {
             self.encoder.patch_relative(at, table);
         }
@@ -1354,7 +1354,7 @@ mod tests {
             pc => (pc as usize - ARENA_CODE_OFFSET as usize) / 4,
         };
         assert!(
-            native_fuel + i64::from(native.get_table()[index].count) < i64::from(FUEL_CEILING),
+            native_fuel + i64::from(native.table()[index].count) < i64::from(FUEL_CEILING),
             "seed {seed} runs no instruction in the native code"
         );
         let fuels: Vec<u32> = (0..=FUEL_CEILING).collect();

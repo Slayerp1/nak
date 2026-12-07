@@ -131,7 +131,7 @@ impl LayoutSolver {
         }
         // @PERF One walk of the visible elements from the top finds the top element and the hot element, so a solve with the
         // pointer in a View with a scroll container walks them once
-        let solved_nodes = self.get_solved_nodes();
+        let solved_nodes = self.solved_nodes();
         let elements = self.frame.elements();
         let mut top = None;
         let mut hot_index = None;
@@ -759,7 +759,7 @@ impl LayoutSolver {
         }
         let text_w = if elem.text_len > 0 && (flags & LAYOUT_TEXT_WRAP) == 0 {
             let size = self.find_text_size(index, metrics);
-            i64::from(measure_unwrapped_text(size, self.get_element_text(index), true).w)
+            i64::from(measure_unwrapped_text(size, self.element_text(index), true).w)
         } else {
             0
         };
@@ -789,7 +789,7 @@ impl LayoutSolver {
                 let axis = [HORIZONTAL, VERTICAL].into_iter().find(|&axis| {
                     let band = self.calculate_scroll_band(at, axis, chrome_scale);
                     let offset = record.offset[axis];
-                    band.intersect(self.get_node_clip(at)).contains(mouse_x, mouse_y)
+                    band.intersect(self.node_clip(at)).contains(mouse_x, mouse_y)
                         && (self.calculate_record_thumb(record, axis, offset, chrome_scale)).is_some()
                 });
                 if let Some(axis) = axis {

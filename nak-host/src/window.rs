@@ -178,7 +178,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 self.pending_redraw_since = None;
-                let size = self.get_window_size();
+                let size = self.window_size();
                 if !self.sync_minimized_property(Instant::now(), false) && self.take_paint(size) {
                     self.draw(event_loop, FrameKind::Redraw);
                 }
@@ -272,7 +272,7 @@ impl ApplicationHandler for App {
     // The tick of the vblank clock arrives here too, and winit sends no about_to_wait while Windows runs the modal loop of
     // a move or a resize of the window, so the redraw that waits for the tick goes from here
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
-        let Some(size) = self.get_window_size() else {
+        let Some(size) = self.window_size() else {
             return;
         };
         let has_shown_change = self.shell.exchange_worker_jobs();
@@ -303,7 +303,7 @@ impl ApplicationHandler for App {
         self.update_ime();
         let deadline = self
             .shell
-            .get_next_deadline()
+            .find_next_deadline()
             .into_iter()
             .chain(resize_wake)
             .chain(title_wake)
@@ -354,7 +354,7 @@ impl App {
         let startup = startup.map_err(|_| "the Vulkan worker panicked".to_owned())?;
         self.timer.merge(startup.timer);
         let base = startup.base.map_err(|error| error.to_string())?;
-        self.shell.record_gpu(base.get_name_of_gpu(), base.get_driver_info());
+        self.shell.record_gpu(base.name_of_gpu(), base.driver_info());
         let summary_of_gpu = base.format_summary_of_gpu();
         let renderer = Renderer::attach_window(base, Arc::clone(&window), self.present_mode, &mut self.timer).map_err(
             |error| {
@@ -498,9 +498,9 @@ impl App {
         }
         let has_frame_request = renderer.take_frame_request();
         let input_to_present_us = input.map_or(0.0, |input| calculate_elapsed_us(input.arrived));
-        let record_submit_us = renderer.get_record_submit_us();
-        let wait_us = renderer.get_wait_us() + hold_us;
-        let gpu_us = renderer.get_gpu_time_us();
+        let record_submit_us = renderer.record_submit_us();
+        let wait_us = renderer.wait_us() + hold_us;
+        let gpu_us = renderer.gpu_time_us();
         if frame.cycle_present_mode
             && let Some(window) = &self.window
         {
@@ -519,7 +519,7 @@ impl App {
             renderer.set_present_mode(vk::PresentModeKHR::FIFO);
             self.present_mode_is_automatic = false;
         }
-        let present_mode = renderer.get_present_mode_name(PACES_REDRAW && self.present_mode_is_automatic);
+        let present_mode = renderer.format_present_mode_name(PACES_REDRAW && self.present_mode_is_automatic);
         let frame_us = calculate_elapsed_us(frame_started) - wait_us;
         match outcome {
             FrameOutcome::Presented => {
@@ -637,7 +637,7 @@ impl App {
     }
 
     fn apply_key(&mut self, event: &KeyEvent) {
-        let Some(size) = self.get_window_size() else {
+        let Some(size) = self.window_size() else {
             return;
         };
         let changed = match event.state {
@@ -650,7 +650,7 @@ impl App {
     }
 
     fn apply_mouse_button(&mut self, button: MouseButton, state: ElementState) {
-        let Some(size) = self.get_window_size() else {
+        let Some(size) = self.window_size() else {
             return;
         };
         let is_pressed = state.is_pressed();
@@ -707,7 +707,7 @@ impl App {
         let caret = focus.and_then(|_| self.shell.find_ime_caret());
         if let Some(rect) = caret.filter(|_| caret != self.ime_caret) {
             let position = PhysicalPosition::new(rect.min_x, rect.min_y);
-            let size = PhysicalSize::new(rect.get_width(), rect.get_height());
+            let size = PhysicalSize::new(rect.width(), rect.height());
             window.set_ime_cursor_area(position, size);
         }
         self.ime_caret = caret;
@@ -760,7 +760,7 @@ impl App {
         None
     }
 
-    fn get_window_size(&self) -> Option<PhysicalSize<u32>> {
+    fn window_size(&self) -> Option<PhysicalSize<u32>> {
         self.window.as_ref().map(|window| window.inner_size())
     }
 
@@ -852,7 +852,7 @@ impl App {
     // so the window reads the state the window manager wrote before it draws. Windows gives a minimized window the size 0
     // and Wayland reports no state, so neither takes this path
     fn sync_minimized_property(&mut self, now: Instant, requests_redraw: bool) -> bool {
-        let has_size = (self.get_window_size()).is_some_and(|size| size.width > 0 && size.height > 0);
+        let has_size = (self.window_size()).is_some_and(|size| size.width > 0 && size.height > 0);
         if !has_size {
             self.minimized_poll_at = None;
             return self.is_minimized;

@@ -314,18 +314,18 @@ impl HostPage {
     pub fn find(address: &str) -> Result<Self, String> {
         if let Some(page) = PAGES
             .into_iter()
-            .find(|page| page.get_address().eq_ignore_ascii_case(address))
+            .find(|page| page.address().eq_ignore_ascii_case(address))
         {
             return Ok(page);
         }
-        let addresses: Vec<&str> = PAGES.iter().map(|page| page.get_address()).collect();
+        let addresses: Vec<&str> = PAGES.iter().map(|page| page.address()).collect();
         Err(format!(
             "there is no page at {address}, nak has {}",
             addresses.join(", ")
         ))
     }
 
-    pub fn get_address(self) -> &'static str {
+    pub fn address(self) -> &'static str {
         match self {
             Self::Home => HOME_ADDRESS,
             Self::Licenses => LICENSES_ADDRESS,
@@ -334,7 +334,7 @@ impl HostPage {
         }
     }
 
-    pub fn get_title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             Self::Home => "Home",
             Self::Licenses => "Licenses",
@@ -1387,7 +1387,7 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
         text: ui.bake(SETTING_TEXT),
     };
     write_page_column(ui, "Settings", |ui| {
-        if let Some(banner) = settings.get_banner() {
+        if let Some(banner) = settings.banner() {
             ui.banner(Tone::Warning, banner, |_| {});
         }
         write_scroll_settings(ui, styles, settings);
@@ -1974,7 +1974,7 @@ mod tests {
         let mut ui = solver.begin_host_frame(0);
         HostPage::Licenses.build(&mut ui, &SettingsState::default(), &mut DeterministicAtlas::default());
         let texts: Vec<&str> = (0..solver.elements().len())
-            .map(|index| solver.get_element_text(index))
+            .map(|index| solver.element_text(index))
             .collect();
         for text in ["Inter", INTER_LICENSE, "Cascadia Mono", CASCADIA_LICENSE] {
             assert!(texts.contains(&text), "{text:?} is missing from the page");
@@ -2015,10 +2015,10 @@ mod tests {
             .flat_map(|group| group.shortcuts)
             .map(|&(key, action)| {
                 let at = (0..elements.len())
-                    .find(|&index| solver.get_element_text(index) == action)
+                    .find(|&index| solver.element_text(index) == action)
                     .unwrap();
                 let cell = elements[at].parent_idx as usize + 1;
-                let [cap, cell, action] = [cell + 1, cell, at].map(|index| solver.get_node_rect(index));
+                let [cap, cell, action] = [cell + 1, cell, at].map(|index| solver.node_rect(index));
                 assert!(cap.w <= cell.w, "the cap of {key} is wider than its column");
                 [action.x, cell.w, action.x - (cell.x + cell.w)]
             })
@@ -2048,7 +2048,7 @@ mod tests {
                 })
                 .collect();
             let texts: Vec<String> = (0..solver.elements().len())
-                .map(|index| solver.get_element_text(index).to_owned())
+                .map(|index| solver.element_text(index).to_owned())
                 .collect();
             (actions, texts)
         };
@@ -2161,10 +2161,10 @@ mod tests {
             solver
         };
         for w in [720, 1280, 1920] {
-            let column = solve(w, 8000).get_node_rect(2);
+            let column = solve(w, 8000).node_rect(2);
             let h = column.h + 2 * i32::from(HOME_PAD_Y);
             let solver = solve(w, h);
-            let [page, frame] = [0, 1].map(|index| solver.get_node_rect(index));
+            let [page, frame] = [0, 1].map(|index| solver.node_rect(index));
             assert!(
                 frame.h <= page.h,
                 "width {w}: the frame of {} px scrolls a page of {} px",
@@ -2409,7 +2409,7 @@ mod tests {
         let padding = i32::from(PAGE_PADDING);
         for pane_w in PANE_WIDTHS {
             let solver = solve_settings_page(&SettingsState::default(), pane_w);
-            let column = solver.get_node_rect(1);
+            let column = solver.node_rect(1);
             let expected_w = (pane_w - 2 * padding).min(i32::from(PAGE_COLUMN_MAX_WIDTH));
             assert_eq!(column.w, expected_w, "pane {pane_w}");
             let right = pane_w - (column.x + column.w);
@@ -2452,7 +2452,7 @@ mod tests {
                 let below = row.y + row.h - (lines.y + lines.h);
                 assert!((lines.y - row.y).abs_diff(below) <= 1, "{at} at {lines:?}");
                 for &element in &setting.descendants {
-                    let rect = solver.get_node_rect(element);
+                    let rect = solver.node_rect(element);
                     assert!(
                         rect.x >= lines.x && rect.x + rect.w <= lines.x + lines.w,
                         "{at}, element {element} at {rect:?} leaves its lines at {lines:?}"
@@ -2508,8 +2508,8 @@ mod tests {
             let text = (collect_inside(bare[0]).into_iter())
                 .find(|&index| elements[index].layout_flags & text_mask == text_flags)
                 .expect("the setting holds its text");
-            let row = solver.get_node_rect(bare[0]);
-            let text = solver.get_node_rect(text);
+            let row = solver.node_rect(bare[0]);
+            let text = solver.node_rect(text);
             let expected = [row.x + padding, row.w - 2 * padding];
             assert_eq!([text.x, text.w], expected, "pane {pane_w}");
             heights.push(row.h);
@@ -2568,7 +2568,7 @@ mod tests {
             .collect();
         actions.dedup();
         let texts: Vec<String> = (0..solver.elements().len())
-            .map(|index| solver.get_element_text(index).to_owned())
+            .map(|index| solver.element_text(index).to_owned())
             .collect();
         (actions, texts)
     }
@@ -2593,12 +2593,12 @@ mod tests {
         let chosen = *collect_children(title).last().unwrap();
         let slider_parts = collect_children(slider);
         let collect_rects =
-            |indices: &[usize]| -> Vec<NodeRect> { indices.iter().map(|&index| solver.get_node_rect(index)).collect() };
+            |indices: &[usize]| -> Vec<NodeRect> { indices.iter().map(|&index| solver.node_rect(index)).collect() };
         SolvedZoomSlider {
             track: solver.calculate_content_rect(slider),
             card: solver.calculate_content_rect(card),
-            row: solver.get_node_rect(row),
-            chosen: solver.get_node_rect(chosen),
+            row: solver.node_rect(row),
+            chosen: solver.node_rect(chosen),
             marks: collect_rects(&slider_parts[1..slider_parts.len() - 1]),
             labels: collect_rects(&collect_children(scale)[1..]),
         }
@@ -2658,11 +2658,11 @@ mod tests {
                     .filter(|&index| elements[index].parent_idx as usize == lines)
                     .collect();
                 SolvedSetting {
-                    card: solver.get_node_rect(card),
-                    row: solver.get_node_rect(row),
-                    lines: solver.get_node_rect(lines),
-                    text: solver.get_node_rect(children[0]),
-                    controls: solver.get_node_rect(children[1]),
+                    card: solver.node_rect(card),
+                    row: solver.node_rect(row),
+                    lines: solver.node_rect(lines),
+                    text: solver.node_rect(children[0]),
+                    controls: solver.node_rect(children[1]),
                     descendants: (row + 1..elements.len())
                         .take_while(|&index| is_inside(index, row))
                         .filter(|&index| elements[index].role != ROLE_TOOLTIP)
@@ -2689,8 +2689,8 @@ mod tests {
         assert_eq!(choices.len(), 3);
         let group = elements[choices[0]].parent_idx as usize;
         SolvedChoiceGroup {
-            group: solver.get_node_rect(group),
-            choices: choices.iter().map(|&index| solver.get_node_rect(index)).collect(),
+            group: solver.node_rect(group),
+            choices: choices.iter().map(|&index| solver.node_rect(index)).collect(),
         }
     }
 
@@ -2699,7 +2699,7 @@ mod tests {
             "wheel_lines=20\nscrollbar_track=left\nclose_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\n";
         fs::write(dir.path.join("settings.cfg"), invalid).unwrap();
         let mut settings = read_temp_settings(dir, Settings::default());
-        assert!(settings.get_banner().is_some());
+        assert!(settings.banner().is_some());
         settings.registration = Registration::RegisteredToAnotherPath;
         let long_path =
             PathBuf::from("C:/Users/someone with a long name/AppData/Local/Programs/nak/portable/nak-data/profile");
@@ -2728,7 +2728,7 @@ mod tests {
             ui.element(look);
             let expected = read_look(look_solver.elements()[0]);
             assert_eq!(read_look(solver.elements()[index]), expected, "element {index}");
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
             assert_eq!(solver.hit_test(x, y), DISABLED_ID, "element {index}");
             assert_eq!(solver.find_cursor_at(x, y), CURSOR_NOT_ALLOWED, "element {index}");

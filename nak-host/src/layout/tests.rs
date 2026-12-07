@@ -412,7 +412,7 @@ pub(crate) fn collect_thumbs(prims: &[GpuPrimitive], rect: NodeRect) -> Vec<GpuP
 
 pub(crate) fn collect_dot_colors(solver: &LayoutSolver, root: usize) -> Vec<u32> {
     let is_dot = |&index: &usize| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         let radius = i32::from(solver.elements()[index].corner_radius);
         rect.w > 0 && rect.w == rect.h && radius == (rect.w + 1) / 2
     };
@@ -433,7 +433,7 @@ pub(crate) fn collect_subtree(solver: &LayoutSolver, root: usize) -> Vec<usize> 
 }
 
 pub(crate) fn has_cut_line(solver: &LayoutSolver, index: usize, metrics: &mut impl FontMetrics) -> bool {
-    let inner_w = solver.get_solved_nodes()[index].inner_w;
+    let inner_w = solver.solved_nodes()[index].inner_w;
     let mut is_cut = false;
     solver.for_each_visible_element_line(index, metrics, |size, line| {
         let line_w = measure_unwrapped_text(size, line.text.trim_end(), true).w;
@@ -995,7 +995,7 @@ fn write_wrap_row_of_every_kind(ui: &mut Ui<&mut LayoutSolver>, row: Style) {
 fn collect_spans(solver: &LayoutSolver, indices: Range<usize>) -> Vec<[i32; 3]> {
     indices
         .map(|index| {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             [rect.x, rect.y, rect.w]
         })
         .collect()
@@ -1097,7 +1097,7 @@ fn find_box(prims: &[GpuPrimitive], rect: NodeRect) -> GpuPrimitive {
 }
 
 fn calculate_center(solver: &LayoutSolver, index: usize) -> [i32; 2] {
-    let rect = solver.get_node_rect(index);
+    let rect = solver.node_rect(index);
     [rect.x + rect.w / 2, rect.y + rect.h / 2]
 }
 
@@ -1128,7 +1128,7 @@ fn find_text_hit(
         false,
         &mut DeterministicAtlas::default(),
     )?;
-    let text = solver.get_element_text(hit.pos.element_index);
+    let text = solver.element_text(hit.pos.element_index);
     Some((text, hit.pos.byte_offset))
 }
 
@@ -1151,13 +1151,9 @@ fn assert_solves_like_a_new_solver(
     let [mouse_x, mouse_y] = pointer;
     let collect_state = |solver: &LayoutSolver| {
         let nodes = (0..solver.count_solved_nodes())
-            .map(|index| (solver.get_node_rect(index), solver.get_node_clip(index)))
+            .map(|index| (solver.node_rect(index), solver.node_clip(index)))
             .collect::<Vec<_>>();
-        let field = (
-            solver.get_field_scroll(),
-            solver.get_field_max_scroll(),
-            solver.get_caret_rect(),
-        );
+        let field = (solver.field_scroll(), solver.field_max_scroll(), solver.caret_rect());
         let hit = (
             solver.hit_test(mouse_x, mouse_y),
             solver.hit_test_index(mouse_x, mouse_y),
@@ -1295,7 +1291,7 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
         solver.capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default()),
         Ok(())
     );
-    assert_eq!(solver.get_wake_at_us(), 7);
+    assert_eq!(solver.wake_at_us(), 7);
 
     let arena_end = layout.frame_arena_offset + layout.frame_arena_size;
     let text_at = arena_end - 8;
@@ -1314,7 +1310,7 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
             &mut EncodedImages::default(),
         )
         .unwrap();
-    assert_eq!(solver.get_element_text(0), "from env");
+    assert_eq!(solver.element_text(0), "from env");
     let crowded = layout.frame_arena_size - FRAME_ELEMENTS_OFFSET - 56;
     let overlap = solver.capture_and_validate_pass0(
         &arena.view().with_host_input_bytes(crowded),
@@ -1713,7 +1709,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         field(id("lines"), layout.heap_offset + 16, LAYOUT_TEXT_WRAP),
     ];
     assert_eq!(arena.capture(&mut solver, &fields, 0), Ok(()));
-    let texts = [1, 2, 3, 4].map(|index| solver.get_element_text(index));
+    let texts = [1, 2, 3, 4].map(|index| solver.element_text(index));
     assert_eq!(texts, ["hello", "abc", "ab", "a\nb\r"]);
 
     let frame_bytes_used = (MAX_EXT_RECORD_WORDS * size_of::<u32>()) as u32;
@@ -1811,7 +1807,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let rect = solver.get_node_rect(2);
+    let rect = solver.node_rect(2);
     assert_eq!([rect.x, rect.y, rect.w, rect.h], [-8000, MAX_PX, 120, 68]);
     let link = [EXT_LINK, 0, 0];
     let mut longest = full.to_vec();
@@ -1898,7 +1894,7 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
         solver
             .capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default())
             .unwrap();
-        solver.get_requested_focus()
+        solver.requested_focus()
     };
     let kept = [3, 7].map(|id| request_focus(&mut arena, &mut solver, id));
     assert_eq!(kept, [3, 0]);
@@ -1979,7 +1975,7 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
         &mut prims,
     );
     assert_eq!(solved.emitted_primitives, 0);
-    let link = solver.get_node_rect(4);
+    let link = solver.node_rect(4);
     let ring = solver.build_focus_ring(4, viewport).unwrap();
     assert_eq!(ring.pos, [link.x as f32 - 4.0, link.y as f32 - 4.0]);
     assert_eq!(ring.size, [link.w as f32 + 8.0, link.h as f32 + 8.0]);
@@ -2159,7 +2155,7 @@ fn the_focus_ring_keeps_to_the_edges_an_ancestor_cuts() {
         &mut prims,
     );
     let ring_bounds = |index: usize| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         ClipRect::from_rect(rect.x - 4, rect.y - 4, rect.w + 8, rect.h + 8)
     };
 
@@ -2171,7 +2167,7 @@ fn the_focus_ring_keeps_to_the_edges_an_ancestor_cuts() {
     );
 
     let cut = solver.build_focus_ring(4, viewport).unwrap();
-    let parent = solver.get_node_rect(3);
+    let parent = solver.node_rect(3);
     let bounds = ring_bounds(4);
     let expected = ClipRect {
         max_x: parent.x + parent.w,
@@ -2261,7 +2257,7 @@ fn pass0_names_the_first_text_that_is_not_utf8_by_itself() {
     }
     let elements = [root, text(4), picture, text(0), field(field_offset)];
     assert_eq!(arena.capture(&mut solver, &elements, record_bytes), Ok(()));
-    let texts = [1, 3, 4].map(|index| solver.get_element_text(index));
+    let texts = [1, 3, 4].map(|index| solver.element_text(index));
     assert_eq!(texts, ["é€😀", "ab", "xé"]);
 }
 
@@ -2395,7 +2391,7 @@ fn pass0_cuts_a_long_title_on_a_character_and_leaves_out_what_a_title_never_hold
         arena.title_offset = if bytes.is_empty() { 0 } else { rodata };
         arena.title_len = bytes.len() as u16;
         assert_eq!(arena.capture(&mut solver, &root, 0), Ok(()), "{name}");
-        assert_eq!(solver.get_title(), title, "{name}");
+        assert_eq!(solver.title(), title, "{name}");
     }
     let refused: [&[u8]; 2] = [b"ab\xCE", &bad_before_cut];
     for bytes in refused {
@@ -2405,7 +2401,7 @@ fn pass0_cuts_a_long_title_on_a_character_and_leaves_out_what_a_title_never_hold
         arena.title_len = bytes.len() as u16;
         let result = arena.capture(&mut solver, &root, 0);
         assert_eq!(result, Err(LayoutError::InvalidTitleUtf8), "{bytes:?}");
-        assert_eq!(solver.get_title(), "", "{bytes:?}");
+        assert_eq!(solver.title(), "", "{bytes:?}");
     }
 }
 
@@ -2700,7 +2696,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         &mut DeterministicFonts::default(),
         &mut prims,
     );
-    assert_eq!(solver.get_node_rect(0).w, 1000);
+    assert_eq!(solver.node_rect(0).w, 1000);
 
     let mut shrinking_row = vec![UiElement {
         parent_idx: u32::MAX,
@@ -2730,7 +2726,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         &mut prims,
     );
     let min_w = 2 * i32::from(u16::MAX);
-    assert!((1..=100_000).all(|index| solver.get_node_rect(index).w == min_w));
+    assert!((1..=100_000).all(|index| solver.node_rect(index).w == min_w));
 
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().masonry().gap(u16::MAX), |ui| {
@@ -2747,7 +2743,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         &mut DeterministicFonts::default(),
         &mut prims,
     );
-    assert_eq!(solver.get_node_rect(1).w, i32::from(u16::MAX));
+    assert_eq!(solver.node_rect(1).w, i32::from(u16::MAX));
 
     let least_above_most = Style::new().min_w(u16::MAX).max_w(1).min_h(u16::MAX).max_h(1);
     let widest = Style::new().max_w(u16::MAX).max_h(u16::MAX);
@@ -2784,7 +2780,7 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
         &mut prims,
     );
     let least = [2, 3, 4, 7, 9, 11].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.w, rect.h]
     });
     assert_eq!(least, [[i32::from(u16::MAX); 2]; 6]);
@@ -2814,8 +2810,8 @@ fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
         &mut DeterministicFonts::default(),
         &mut prims,
     );
-    assert!((1..=3_000).all(|index| solver.get_node_rect(index).w == 1_000_000));
-    let xs: Vec<i32> = (1..=3_000).map(|index| solver.get_node_rect(index).x).collect();
+    assert!((1..=3_000).all(|index| solver.node_rect(index).w == 1_000_000));
+    let xs: Vec<i32> = (1..=3_000).map(|index| solver.node_rect(index).x).collect();
     assert!(xs.is_sorted() && xs[2_999] > 1_000_000);
 }
 
@@ -2847,11 +2843,11 @@ fn a_masonry_whose_columns_pass_i32_max_places_its_first_cards_and_stops_the_res
     let stride = 101;
     let step = i32::from(u16::MAX) + 1;
     let first_cards = [1, 2, 3, 4].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.x, rect.y]
     });
     assert_eq!(first_cards, [[0, 0], [stride, 0], [0, step], [stride, step]]);
-    let ys: Vec<i32> = (1..=cards).map(|index| solver.get_node_rect(index).y).collect();
+    let ys: Vec<i32> = (1..=cards).map(|index| solver.node_rect(index).y).collect();
     let content_h = solver.calculate_root_content_h();
     assert!(ys.is_sorted() && content_h >= ys[cards - 1] && ys[cards - 1] > step);
 }
@@ -3204,9 +3200,9 @@ fn the_index_hit_test_finds_the_scrolled_card_and_an_element_without_an_id() {
         &mut [],
     );
     assert_eq!(solver.hit_test_index(500, 10), Some(5001));
-    let card = solver.get_node_rect(5001);
+    let card = solver.node_rect(5001);
     assert_eq!([card.y, card.h], [0, 80]);
-    assert_eq!(solver.get_node_clip(5001), ClipRect::from_viewport(0, 0, 1000, 80));
+    assert_eq!(solver.node_clip(5001), ClipRect::from_viewport(0, 0, 1000, 80));
     solver.forget_solve();
     assert_eq!(solver.hit_test_index(500, 10), None);
     solver.solve(
@@ -3266,7 +3262,7 @@ fn a_short_tree_reports_its_own_height_while_its_root_stretches_to_the_viewport(
         &mut [],
     );
     assert_eq!(solver.calculate_root_content_h(), 124);
-    assert_eq!(solver.get_node_rect(0).h, 800);
+    assert_eq!(solver.node_rect(0).h, 800);
 }
 
 // Catches an expanding child that takes its share of the parent height before the parent took its share, a share that
@@ -3305,7 +3301,7 @@ fn expanding_children_share_the_final_height_of_their_parent_down_the_tree() {
         );
         let spans: Vec<[i32; 2]> = (1..9)
             .map(|index| {
-                let rect = solver.get_node_rect(index);
+                let rect = solver.node_rect(index);
                 [rect.y, rect.h]
             })
             .collect();
@@ -3352,8 +3348,8 @@ fn an_expanding_wrap_text_and_wrap_row_share_the_free_width_of_a_row_and_break_i
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let row = solver.get_node_rect(0);
-    let [icon, text, cards, button] = [1, 2, 3, 8].map(|index| solver.get_node_rect(index));
+    let row = solver.node_rect(0);
+    let [icon, text, cards, button] = [1, 2, 3, 8].map(|index| solver.node_rect(index));
     assert_eq!(icon.w + text.w + cards.w + button.w + 3 * 8 + 2 * 8, row.w);
     assert!(text.h > DeterministicAtlas::at(14).line_height());
     assert!(cards.h > 10);
@@ -3392,7 +3388,7 @@ fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_h
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let [section, filling, hugging, sized, frame, pixels] = [1, 3, 4, 6, 8, 9].map(|index| solver.get_node_rect(index));
+    let [section, filling, hugging, sized, frame, pixels] = [1, 3, 4, 6, 8, 9].map(|index| solver.node_rect(index));
     assert_eq!([section.w, filling.w, hugging.w], [500, 500, 500]);
     assert!(
         filling.h > DeterministicAtlas::at(14).line_height() && hugging.h > DeterministicAtlas::at(14).line_height()
@@ -3425,7 +3421,7 @@ fn a_row_without_a_width_gives_each_expanding_child_room_for_the_widest_one() {
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let [row, wide, wide_content, narrow, narrow_content] = [1, 2, 3, 4, 5].map(|index| solver.get_node_rect(index));
+    let [row, wide, wide_content, narrow, narrow_content] = [1, 2, 3, 4, 5].map(|index| solver.node_rect(index));
     assert_eq!(wide.w + narrow.w + 8 + 2 * 4, row.w);
     assert!(wide.w >= wide_content.w && narrow.w >= narrow_content.w);
 }
@@ -3471,7 +3467,7 @@ fn a_row_hands_its_permille_children_their_shares_before_its_expanding_children_
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let widths = [2, 3, 5, 6, 7, 9, 10, 11, 13].map(|index| solver.get_node_rect(index).w);
+    let widths = [2, 3, 5, 6, 7, 9, 10, 11, 13].map(|index| solver.node_rect(index).w);
     assert_eq!(widths, [300, 696, 333, 334, 322, 333, 334, 336, 1003]);
 }
 
@@ -3511,7 +3507,7 @@ fn a_permille_child_takes_its_share_of_the_inner_width_of_any_other_parent_and_t
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let widths = [0, 2, 4, 6, 7, 10].map(|index| solver.get_node_rect(index).w);
+    let widths = [0, 2, 4, 6, 7, 10].map(|index| solver.node_rect(index).w);
     assert_eq!(widths, [750, 100, 201, 403, 403, 200]);
 }
 
@@ -3540,7 +3536,7 @@ fn a_permille_child_of_a_row_follows_its_row_and_keeps_no_width_of_an_earlier_so
             &mut DeterministicFonts::default(),
             &mut [],
         );
-        solver.get_node_rect(1).w
+        solver.node_rect(1).w
     };
     build_row(&mut solver, 500);
     assert_eq!(solve_share(&mut solver, 1000), 500);
@@ -3581,7 +3577,7 @@ fn an_element_with_the_permille_and_the_expand_flag_is_a_permille_child_of_its_r
         &mut [],
     );
     let spans = [2, 3, 4, 6, 7].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.x, rect.w]
     });
     assert_eq!(spans, [[0, 100], [110, 100], [220, 180], [95, 100], [205, 100]]);
@@ -3612,7 +3608,7 @@ fn a_paragraph_beside_a_button_in_a_narrow_row_wraps_and_leaves_the_button_whole
             &mut DeterministicFonts::default(),
             &mut [],
         );
-        [1, 2, 3].map(|index| solver.get_node_rect(index))
+        [1, 2, 3].map(|index| solver.node_rect(index))
     };
     let wide = solve_row(1000);
     let [row, text, button] = solve_row(200);
@@ -3682,9 +3678,9 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let widths = [2, 6, 7, 10, 11, 14, 15, 17, 20, 21, 23, 24, 25].map(|index| solver.get_node_rect(index).w);
+    let widths = [2, 6, 7, 10, 11, 14, 15, 17, 20, 21, 23, 24, 25].map(|index| solver.node_rect(index).w);
     assert_eq!(widths, [193, 100, 66, 30, 162, 4, 60, 0, 225, 89, 100, 54, 30]);
-    assert_eq!(solver.get_node_rect(10).x, 0);
+    assert_eq!(solver.node_rect(10).x, 0);
 }
 
 // Catches a row walk that skips a row in deficit where no child has room, which leaves its children the
@@ -3716,7 +3712,7 @@ fn a_row_in_deficit_keeps_no_width_and_no_minimum_of_an_earlier_frame() {
             &mut DeterministicFonts::default(),
             &mut [],
         );
-        assert_eq!([2, 3].map(|index| solver.get_node_rect(index).w), widths);
+        assert_eq!([2, 3].map(|index| solver.node_rect(index).w), widths);
     }
 }
 
@@ -3731,7 +3727,7 @@ fn a_host_text_of_three_parts_with_a_number_in_the_middle_and_an_empty_part_land
         ui.text(text_style, ("cards: ", 10_000, ""));
         ui.text(text_style, "after");
     });
-    let texts: Vec<&str> = (0..3).map(|index| solver.get_element_text(index)).collect();
+    let texts: Vec<&str> = (0..3).map(|index| solver.element_text(index)).collect();
     assert_eq!(texts, ["", "cards: 10000", "after"]);
 }
 
@@ -3754,7 +3750,7 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
 
     let parents: Vec<u32> = solver.elements().iter().map(|element| element.parent_idx).collect();
     assert_eq!(parents, [u32::MAX, 0, 1, 1, 0, 0]);
-    let texts: Vec<&str> = (0..6).map(|index| solver.get_element_text(index)).collect();
+    let texts: Vec<&str> = (0..6).map(|index| solver.element_text(index)).collect();
     assert_eq!(texts, ["", "", "first", "second", "count 42", "Go"]);
     assert_eq!(solver.elements()[5].id, HOST_BUTTON);
     let glyphs: usize = texts
@@ -3861,7 +3857,7 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
     let viewport = |width| ClipRect::from_viewport(0, 0, width, 400);
     let read_positions = |solver: &LayoutSolver| {
         [1, 2, 3, 4].map(|index| {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             [rect.x, rect.y]
         })
     };
@@ -3904,7 +3900,7 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let [first, .., last] = [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
+    let [first, .., last] = [1, 2, 3, 4].map(|index| solver.node_rect(index));
     assert!(read_positions(&solver).iter().all(|&[_, y]| y == 5));
     assert!((first.x - 5).abs_diff(600 - 5 - (last.x + last.w)) <= 1);
 }
@@ -3943,10 +3939,10 @@ fn fluid_masonry_cards_share_the_inner_width_in_as_many_columns_as_fit_and_wrap_
             &mut [],
         );
         let cards = [2, 4, 5, 6].map(|index| {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             [rect.x, rect.w]
         });
-        let [text_card, overlay] = [2, 7].map(|index| solver.get_node_rect(index));
+        let [text_card, overlay] = [2, 7].map(|index| solver.node_rect(index));
         (cards, text_card.h, solver.calculate_root_content_h(), overlay.w)
     };
     let three_columns = [[5, 101], [116, 101], [227, 101], [5, 101]];
@@ -3991,7 +3987,7 @@ fn a_fluid_masonry_stops_at_sixteen_columns_and_only_a_masonry_child_with_a_widt
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let rect = |index| solver.get_node_rect(index);
+    let rect = |index| solver.node_rect(index);
     assert!((2..19).all(|index| rect(index).w == 58));
     assert_eq!([rect(17).x, rect(18).x, rect(18).y], [930, 0, 14]);
     assert_eq!([20, 21, 23, 25].map(|index| rect(index).w), [300; 4]);
@@ -4141,7 +4137,7 @@ fn a_press_on_an_icon_starts_no_selection() {
         &mut prims,
     );
     for index in 1..=icons.len() {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         let hit = solver.hit_test_text_pos(rect.x + 1, rect.y + 1, false, false, &mut DeterministicAtlas::default());
         assert!(hit.is_none(), "the icon of element {index} starts a selection");
     }
@@ -4304,7 +4300,7 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
         &mut DeterministicFonts::default(),
         &mut prims,
     );
-    let [label, field, button, empty] = [2, 3, 4, 5].map(|index| solver.get_node_rect(index));
+    let [label, field, button, empty] = [2, 3, 4, 5].map(|index| solver.node_rect(index));
     assert_eq!(label.w + field.w + button.w + 2 * 8, 300);
     let [top, _, bottom, _] = solver.elements()[5].padding.map(i32::from);
     let line_h = DeterministicAtlas::at(solver.elements()[5].font_size).line_height();
@@ -4332,7 +4328,7 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
             .all(|prim| [prim.clip_min_xy, prim.clip_max_xy] == inner_clip)
     );
     assert_eq!(solver.hit_test(field.x + left / 2, field.y + field.h / 2), FIELD);
-    let scroll = solver.get_field_scroll();
+    let scroll = solver.field_scroll();
     solver.solve(
         viewport,
         &ScrollStates::default(),
@@ -4344,7 +4340,7 @@ fn a_focused_field_fills_its_row_scrolls_to_its_caret_and_paints_inside_its_padd
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    assert_eq!(solver.get_field_scroll(), scroll);
+    assert_eq!(solver.field_scroll(), scroll);
 }
 
 // Catches a default write_text_u32 that drops a digit, writes them in reverse, or mishandles zero and the largest value.
@@ -4358,7 +4354,7 @@ fn a_host_page_writes_each_number_as_its_decimal() {
         }
     });
     let texts: Vec<&str> = (1..solver.elements().len())
-        .map(|index| solver.get_element_text(index))
+        .map(|index| solver.element_text(index))
         .collect();
     assert_eq!(texts, HOST_U32_VALUES.map(|value| value.to_string()));
 }
@@ -4377,7 +4373,7 @@ fn a_host_page_writes_a_string_a_cow_and_format_arguments_as_given() {
         ui.text(Style::new(), format_args!("count {} of {}", 3, 7));
     });
     let texts: Vec<&str> = (1..solver.elements().len())
-        .map(|index| solver.get_element_text(index))
+        .map(|index| solver.element_text(index))
         .collect();
     assert_eq!(texts, ["owned", "borrowed", "copied", "count 3 of 7"]);
 }
@@ -4552,9 +4548,9 @@ fn a_tab_draws_its_three_dots_only_where_they_fit_and_keeps_every_child_inside_i
         });
         solve_at(&mut solver, 400, 0);
         let tab = find_element(&solver, TAB);
-        let tab_rect = solver.get_node_rect(tab);
+        let tab_rect = solver.node_rect(tab);
         for index in collect_subtree(&solver, tab) {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             let is_inside = rect.x >= tab_rect.x && rect.x + rect.w <= tab_rect.x + tab_rect.w;
             let is_inside = is_inside && rect.y >= tab_rect.y && rect.y + rect.h <= tab_rect.y + tab_rect.h;
             assert!(is_inside, "{width} {active} {rect:?}");
@@ -4563,7 +4559,7 @@ fn a_tab_draws_its_three_dots_only_where_they_fit_and_keeps_every_child_inside_i
         let children: Vec<usize> = (collect_subtree(&solver, tab).into_iter())
             .filter(|&index| solver.elements()[index].parent_idx as usize == tab)
             .collect();
-        let children_w: i32 = (children.iter()).map(|&index| solver.get_node_rect(index).w).sum();
+        let children_w: i32 = (children.iter()).map(|&index| solver.node_rect(index).w).sum();
         let gaps_w = i32::from(element.gap) * (children.len() as i32 - 1);
         let padding_w = i32::from(element.padding[1]) + i32::from(element.padding[3]);
         assert_eq!(children_w + gaps_w + padding_w, tab_rect.w, "{width} {active}");
@@ -4584,8 +4580,8 @@ fn find_narrowest_tabs_with_dots() -> [u16; 2] {
     let tab = find_element(&solver, TAB);
     let element = solver.elements()[tab];
     let dots = collect_subtree(&solver, tab)[0];
-    let dots_w = solver.get_node_rect(dots).w as u16;
-    let close_w = solver.get_node_rect(find_element(&solver, TAB_CLOSE)).w as u16;
+    let dots_w = solver.node_rect(dots).w as u16;
+    let close_w = solver.node_rect(find_element(&solver, TAB_CLOSE)).w as u16;
     let inactive_from = element.padding[1] + element.padding[3] + dots_w + element.gap + 1;
     [inactive_from, inactive_from + element.gap + close_w]
 }
@@ -4834,7 +4830,7 @@ fn a_picture_with_one_side_set_takes_the_other_from_the_aspect_of_its_pixels() {
         solve_at(&mut solver, 2000, 0);
         (1..=7)
             .map(|index| {
-                let rect = solver.get_node_rect(index);
+                let rect = solver.node_rect(index);
                 [rect.w, rect.h]
             })
             .collect::<Vec<_>>()
@@ -4894,7 +4890,7 @@ fn a_picture_with_one_side_set_draws_its_contain_and_its_cover_at_the_size_of_it
     let dests: Vec<[u32; 2]> = images.iter().map(|image| read_image_dest(image)).collect();
     let boxes: Vec<[u32; 2]> = (1..=8)
         .map(|index| {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             [rect.w as u32, rect.h as u32]
         })
         .collect();
@@ -4980,7 +4976,7 @@ fn a_picture_whose_height_follows_a_track_takes_its_width_from_the_aspect_at_eve
     });
     solve_at(&mut solver, 2000, 0);
     let sizes = [2, 4].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.w, rect.h]
     });
     assert_eq!(sizes, [[32, 20], [96, 60]]);
@@ -5034,7 +5030,7 @@ fn an_encoded_picture_takes_the_size_in_its_header_on_the_first_frame_and_a_brok
         &mut prims,
     );
     let sizes = (1..=6).map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.w, rect.h]
     });
     let expected = [[6, 4], [12, 8], [12, 8], [6, 4], [0, 0], [20, 10]];
@@ -5080,7 +5076,7 @@ fn a_rodata_picture_is_parsed_once_and_a_heap_picture_again_once_its_bytes_chang
             .unwrap();
         solve_at(&mut solver, 400, 0);
         [1, 2, 3].map(|index| {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             [rect.w, rect.h]
         })
     };
@@ -5142,7 +5138,7 @@ fn a_list_of_1000_encoded_pictures_has_its_final_layout_on_the_first_frame() {
     solve_at(&mut solver, 400, 0);
     let mut y = 0;
     for row in 0..1000 {
-        let rect = solver.get_node_rect(row + 1);
+        let rect = solver.node_rect(row + 1);
         let size = if row % 2 == 0 { [6, 4] } else { [12, 8] };
         assert_eq!([rect.y, rect.w, rect.h], [y, size[0], size[1]]);
         y += size[1];
@@ -5559,7 +5555,7 @@ fn a_picture_of_0_bytes_lays_out_at_0_by_0_without_a_check_of_its_offset() {
         &mut DeterministicFonts::default(),
         &mut primitives,
     );
-    let rect = solver.get_node_rect(1);
+    let rect = solver.node_rect(1);
     assert_eq!([rect.w, rect.h], [0, 0]);
     assert!(solver.margin_pictures().is_empty());
     let mut image_decodes = ImageDecodes::default();
@@ -5714,7 +5710,7 @@ fn a_pending_path_slot_in_an_open_top_layer_below_its_anchor_is_wanted() {
     let elements = [build_column_root(), anchor, layer, picture];
     let mut solver = capture_pending_paths(&mut arena, &elements);
     assert_eq!(read_wanted_paths(&mut solver), [0]);
-    assert!(solver.get_node_rect(3).y >= 20);
+    assert!(solver.node_rect(3).y >= 20);
 }
 
 // Catches a pending path slot in a hover layer whose tooltip is not shown that takes the clip of the anchor it sits on, so
@@ -5782,7 +5778,7 @@ fn a_pending_path_slot_a_compaction_hid_is_not_wanted() {
     };
     let mut solver = capture_pending_paths(&mut arena, &[row, wide, optional]);
     assert!(read_wanted_paths(&mut solver).is_empty());
-    assert!(solver.get_node_clip(2).is_empty());
+    assert!(solver.node_clip(2).is_empty());
 }
 
 // Catches a pending path slot of 0 by 0 inside a wrapper that fits it, whose box without area leaves an empty clip, so the
@@ -5807,7 +5803,7 @@ fn a_pending_path_slot_in_a_wrapper_that_fits_it_is_wanted() {
     };
     let mut solver = capture_pending_paths(&mut arena, &[row, wrapper, picture]);
     assert_eq!(read_wanted_paths(&mut solver), [0]);
-    let NodeRect { w, h, .. } = solver.get_node_rect(1);
+    let NodeRect { w, h, .. } = solver.node_rect(1);
     assert_eq!([w, h], [0, 0]);
 }
 
@@ -6217,7 +6213,7 @@ fn a_picture_reads_its_image_block_from_the_table_pass0_checked_at_every_scale()
         Some(0)
     });
     assert_eq!((dropped, placed), (0, vec![([1, 1], 4)]));
-    let rect = solver.get_node_rect(2);
+    let rect = solver.node_rect(2);
     assert_eq!([rect.w, rect.h], [2, 2]);
 }
 
@@ -6341,7 +6337,7 @@ fn a_shadow_passes_the_containers_that_hold_its_box_whole_and_stops_at_its_scrol
     let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
     prims.truncate(solved.emitted_primitives);
     let find_clip = |id: u64, kind: u32| {
-        let rect = solver.get_node_rect(find_element(&solver, id));
+        let rect = solver.node_rect(find_element(&solver, id));
         let primitive = (prims.iter())
             .find(|prim| prim.kind_and_offset >> 24 == kind && prim.pos == [rect.x as f32, rect.y as f32])
             .expect("the element draws its shadow");
@@ -6403,10 +6399,10 @@ fn a_shadow_reaches_into_its_list_from_a_card_scrolled_out_of_sight_inside_a_wra
     let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
     prims.truncate(solved.emitted_primitives);
     let list_index = find_element(&solver, PEEK_LIST);
-    let [list, peek] = [list_index, find_element(&solver, PEEK_CARD)].map(|at| solver.get_node_rect(at));
+    let [list, peek] = [list_index, find_element(&solver, PEEK_CARD)].map(|at| solver.node_rect(at));
     assert_eq!(peek.y + peek.h, list.y - 4);
     let boxes_of = |id: u64| {
-        let rect = solver.get_node_rect(find_element(&solver, id));
+        let rect = solver.node_rect(find_element(&solver, id));
         (prims.iter().enumerate())
             .filter(|(_, prim)| prim.kind_and_offset >> 24 == PRIM_KIND_BOX)
             .filter(|(_, prim)| prim.pos == [rect.x as f32, rect.y as f32])
@@ -6468,7 +6464,7 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
     let on_tab = calculate_center(&solver, tab + 1);
     assert_eq!(solve_painted(&mut solver, on_tab, 0), rest);
     let on_close = calculate_center(&solver, other_close);
-    let [tab_rect, close_rect] = [other_tab, other_close].map(|index| solver.get_node_rect(index));
+    let [tab_rect, close_rect] = [other_tab, other_close].map(|index| solver.node_rect(index));
     let hovered = solve_painted(&mut solver, on_close, 0);
     let pressed = solve_painted(&mut solver, on_close, OTHER_TAB_CLOSE);
     let [hovered_tab, pressed_tab, pressed_close] = [
@@ -6483,7 +6479,7 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
     let [frame, frame_button] = [CARD, CARD_BUTTON].map(|id| find_element(&solver, id));
     let on_frame_button = calculate_center(&solver, frame_button);
     let pressed = solve_painted(&mut solver, on_frame_button, CARD_BUTTON);
-    let pressed_frame = find_box(&pressed, solver.get_node_rect(frame));
+    let pressed_frame = find_box(&pressed, solver.node_rect(frame));
     assert_eq!(pressed_frame.bg_color, theme.surface_active);
     let [primary, track_on, track_off, other_primary] = [
         find_element(&solver, PRIMARY_BUTTON),
@@ -6492,7 +6488,7 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
         find_element(&solver, OTHER_PRIMARY_BUTTON),
     ];
     let hover_bgs = [primary, track_on, track_off, other_primary].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         let on_element = calculate_center(&solver, index);
         find_box(&solve_painted(&mut solver, on_element, 0), rect).bg_color
     });
@@ -6540,7 +6536,7 @@ fn text_with_no_font_size_set_measures_at_14_px() {
         ui.text(Style::new().font_size(12), MEASURED_TEXT_LINE);
     });
     solve_at(&mut solver, 1280, 0);
-    let [unset, fourteen, twelve] = [1, 2, 3].map(|index| solver.get_node_rect(index));
+    let [unset, fourteen, twelve] = [1, 2, 3].map(|index| solver.node_rect(index));
     assert_eq!([unset.w, unset.h], [fourteen.w, fourteen.h]);
     assert_ne!([unset.w, unset.h], [twelve.w, twelve.h]);
 }
@@ -6611,7 +6607,7 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
         [fade(primary), fade(on_primary), fade(text_muted)]
     );
     for [enabled, disabled] in [[1, 2], [3, 4], [5, 6], [7, 11], [15, 19]] {
-        let [enabled, disabled] = [enabled, disabled].map(|index| solver.get_node_rect(index));
+        let [enabled, disabled] = [enabled, disabled].map(|index| solver.node_rect(index));
         assert_eq!([enabled.w, enabled.h], [disabled.w, disabled.h]);
     }
 }
@@ -6641,7 +6637,7 @@ fn a_button_keeps_the_size_of_its_ready_state_while_busy_and_after_success() {
         assert_eq!(buttons.len(), 3 * 2 * states.len());
         for variant in buttons.chunks(2 * states.len()) {
             let sizes = variant.iter().map(|&index| {
-                let rect = solver.get_node_rect(index);
+                let rect = solver.node_rect(index);
                 [rect.w, rect.h]
             });
             let sizes: Vec<[i32; 2]> = sizes.collect();
@@ -6680,7 +6676,7 @@ fn disabled_controls_show_not_allowed_and_busy_buttons_and_sliders_show_the_arro
     });
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 800), 0);
     let read_cursor = |index: usize| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         solver.find_cursor_at(rect.x + rect.w / 2, rect.y + rect.h / 2)
     };
     let elements = solver.elements();
@@ -6712,7 +6708,7 @@ fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value
             });
             solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 300), 0);
             let slider = find_element(&solver, SLIDER);
-            let [track, fill, thumb] = [1, 2, 3].map(|offset| solver.get_node_rect(slider + offset));
+            let [track, fill, thumb] = [1, 2, 3].map(|offset| solver.node_rect(slider + offset));
             let doubled_center = 2 * thumb.x + thumb.w;
             let fill_end = if permille == 0 { track.x } else { fill.x + fill.w };
             assert!((doubled_center - 2 * fill_end).abs() <= 2, "{permille} at {scale}");
@@ -6742,10 +6738,10 @@ fn a_disclosure_holds_its_body_under_its_header_while_open_and_a_link_takes_the_
         let header = find_element(&solver, CARD);
         let is_open = (elements[header].a11y_flags & A11Y_EXPANDED) != 0;
         assert_eq!(is_open, expanded);
-        let body = (0..elements.len()).find(|&index| solver.get_element_text(index) == "body");
+        let body = (0..elements.len()).find(|&index| solver.element_text(index) == "body");
         assert_eq!(body.is_some(), expanded);
         if let Some(body) = body {
-            let [header, body] = [header, body].map(|index| solver.get_node_rect(index));
+            let [header, body] = [header, body].map(|index| solver.node_rect(index));
             assert!(body.y >= header.y + header.h && body.x < header.x + header.w);
         }
         let link = find_element(&solver, CARD_BUTTON);
@@ -6949,14 +6945,14 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
             &mut prims,
         );
         let box_size = i32::from(CHECKBOX_SIZE);
-        let bare_rect = solver.get_node_rect(bare);
+        let bare_rect = solver.node_rect(bare);
         assert_eq!([bare_rect.w, bare_rect.h], [box_size, box_size]);
-        let enabled_rect = solver.get_node_rect(enabled);
-        let disabled_rect = solver.get_node_rect(disabled);
+        let enabled_rect = solver.node_rect(enabled);
+        let disabled_rect = solver.node_rect(disabled);
         assert_eq!([enabled_rect.w, enabled_rect.h], [disabled_rect.w, disabled_rect.h]);
         assert_eq!(enabled_rect.x + enabled_rect.w, view_w);
         assert_eq!(
-            solver.get_node_rect(spacer_index).w,
+            solver.node_rect(spacer_index).w,
             view_w - box_size - enabled_rect.w - 16
         );
         // Three checkbox boxes plus two check marks plus eight glyph primitives for the two "Done" labels, and
@@ -6975,7 +6971,7 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
         &mut DeterministicFonts::default(),
         &mut prims,
     );
-    assert_eq!(solver.get_node_rect(spacer_index).w, 0);
+    assert_eq!(solver.node_rect(spacer_index).w, 0);
 }
 
 // Catches an icon_button that ignores its variant, a button with an id of 0 that turns disabled and swallows its parent
@@ -7009,13 +7005,13 @@ fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_i
     assert_eq!(icon_elem.bg_color, theme.surface);
     assert_eq!(icon_elem.border_color, theme.border);
     solve_painted(&mut solver, NO_POINTER, 0);
-    let icon_rect = solver.get_node_rect(icon_index);
+    let icon_rect = solver.node_rect(icon_index);
     let square = i32::from(BUTTON_HEIGHT);
     assert_eq!([icon_rect.w, icon_rect.h], [square, square]);
     let [on_passive_button, _] = [2, icon_index].map(|index| calculate_center(&solver, index));
     assert_eq!(solver.hit_test(on_passive_button[0], on_passive_button[1]), CARD);
     let hovered = solve_painted(&mut solver, on_passive_button, 0);
-    let card_rect = solver.get_node_rect(1);
+    let card_rect = solver.node_rect(1);
     assert_eq!(find_box(&hovered, card_rect).bg_color, PAINT_HOVER_BG);
 }
 
@@ -7211,7 +7207,7 @@ fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer
     }));
     solve_in_view_at(&mut solver, &ScrollStates::default());
     let on_tip = calculate_center(&solver, 2);
-    assert!(!solver.get_node_clip(2).is_empty());
+    assert!(!solver.node_clip(2).is_empty());
     assert_eq!(solver.hit_test(on_tip[0], on_tip[1]), CARD);
 }
 
@@ -7607,7 +7603,7 @@ fn an_element_takes_its_width_inside_its_bounds_and_its_least_wins_over_its_most
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let widths: [i32; 10] = array::from_fn(|index| solver.get_node_rect(index).w);
+    let widths: [i32; 10] = array::from_fn(|index| solver.node_rect(index).w);
     assert_eq!(widths, [600, 200, 150, 50, 150, 500, 320, 300, 100, 180]);
 }
 
@@ -7620,7 +7616,7 @@ fn a_root_takes_its_bounds_in_the_device_pixels_of_its_scale() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col().max_w(300).max_h(200), |_| {});
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 800), 0);
-    let root = solver.get_node_rect(0);
+    let root = solver.node_rect(0);
     assert_eq!([root.w, root.h], [375, 250]);
 }
 
@@ -7647,7 +7643,7 @@ fn a_row_hands_its_free_width_to_its_expanding_children_up_to_their_caps_exact_t
         &mut [],
     );
     let spans = [2, 3, 4, 6, 7, 8, 10, 11, 13, 14, 16, 17, 18, 20, 22].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.x, rect.w]
     });
     let search_in_the_middle = [[0, 700], [700, 600], [1300, 700]];
@@ -7687,7 +7683,7 @@ fn a_child_with_a_least_width_keeps_it_in_a_row_in_deficit_while_its_siblings_sh
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let widths = [2, 3, 4].map(|index| solver.get_node_rect(index).w);
+    let widths = [2, 3, 4].map(|index| solver.node_rect(index).w);
     assert_eq!(widths, [120, 70, 60]);
 }
 
@@ -7713,7 +7709,7 @@ fn heights_stay_inside_their_bounds_and_a_column_shares_its_free_height_up_to_th
     );
     assert_eq!(solver.calculate_root_content_h(), 361);
     let spans = [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.y, rect.h]
     });
     let root_and_bounded = [[0, 500], [0, 30], [30, 50]];
@@ -7749,7 +7745,7 @@ fn fluid_masonry_cards_with_a_least_width_land_where_cards_of_that_width_land() 
             &mut DeterministicFonts::default(),
             &mut [],
         );
-        (2..7).map(|index| solver.get_node_rect(index)).collect::<Vec<_>>()
+        (2..7).map(|index| solver.node_rect(index)).collect::<Vec<_>>()
     };
     let card = Style::new().col().expand_w().bg(HOST_ROOT_BG);
     let mut sized = LayoutSolver::new();
@@ -7869,7 +7865,7 @@ fn pass0_sets_the_sized_bit_from_the_record() {
         &mut DeterministicFonts::default(),
         &mut [],
     );
-    let [paint_only, sized] = [2, 3].map(|index| solver.get_node_rect(index));
+    let [paint_only, sized] = [2, 3].map(|index| solver.node_rect(index));
     assert_eq!([paint_only.w, paint_only.h], [200, 20]);
     assert_eq!([sized.w, sized.h], [160, 30]);
 }
@@ -8072,7 +8068,7 @@ fn a_wrapping_text_and_an_expanding_column_start_their_line_at_their_basis() {
     let text_beside_its_sibling = collect_spans(&solver, 2..4);
     let text_over_its_sibling = collect_spans(&solver, 5..7);
     let columns = [8, 9, 11, 14, 16].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.x, rect.y, rect.w]
     });
     assert_eq!(text_beside_its_sibling, [[0, 0, 200], [210, 0, 100]]);
@@ -8128,7 +8124,7 @@ fn a_child_of_a_wrap_row_that_expands_in_height_fills_its_line_inside_its_bounds
     );
     let spans = (1..15)
         .map(|index| {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             [rect.y, rect.h]
         })
         .collect::<Vec<_>>();
@@ -8171,15 +8167,15 @@ fn each_line_of_a_wrap_row_with_an_uncapped_expanding_child_ends_at_its_edge_at_
         );
         let mut lines: Vec<Vec<usize>> = Vec::new();
         for &child in &children {
-            let y = solver.get_node_rect(child).y;
+            let y = solver.node_rect(child).y;
             match lines.last_mut() {
-                Some(line) if solver.get_node_rect(line[0]).y == y => line.push(child),
+                Some(line) if solver.node_rect(line[0]).y == y => line.push(child),
                 _ => lines.push(vec![child]),
             }
         }
         let right_edge = 5 + inner_w;
         let end = |index: usize| {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             rect.x + rect.w
         };
         for line in &lines {
@@ -8253,11 +8249,11 @@ fn a_stack_holds_its_children_on_one_line_while_they_fit_and_one_per_line_below(
     solve_at(&mut solver, 250, 0);
     let one_per_line = [[0, 0, 100], [0, 30, 100], [0, 60, 100]];
     assert_eq!(collect_spans(&solver, 2..5), one_per_line);
-    assert_eq!(solver.get_node_rect(1).h, 80);
+    assert_eq!(solver.node_rect(1).h, 80);
     solve_at(&mut solver, 320, 0);
     let one_line = [[0, 0, 100], [110, 0, 100], [220, 0, 100]];
     assert_eq!(collect_spans(&solver, 2..5), one_line);
-    assert_eq!(solver.get_node_rect(1).h, 20);
+    assert_eq!(solver.node_rect(1).h, 20);
 }
 
 // Catches a spread that leaves its last child short of the end or past it, a remainder that opens a seam before the last
@@ -8419,7 +8415,7 @@ fn line_gap_sets_the_room_between_two_lines_and_gap_the_room_inside_a_line() {
         [0, 126, 100],
     ];
     assert_eq!(collect_listed_spans(&solver, &children), expected);
-    let heights = [1, 5, 9].map(|index| solver.get_node_rect(index).h);
+    let heights = [1, 5, 9].map(|index| solver.node_rect(index).h);
     assert_eq!(heights, [44, 60, 42]);
 }
 
@@ -8443,7 +8439,7 @@ fn an_offset_moves_an_overlay_from_where_its_anchors_put_it() {
     });
     solve_at(&mut solver, 300, 0);
     let corners = [1, 2, 3, 4, 5, 6].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.x, rect.y]
     });
     assert_eq!(corners, [[40, 50], [40, 50], [175, 15], [110, 65], [40, 50], [40, 50]]);
@@ -8557,7 +8553,7 @@ fn the_hover_ids_are_the_target_under_the_pointer_and_the_nearest_five_targets_a
     let [x, y] = calculate_center(&solver, innermost);
     let nearest_first: [u64; FRAME_HOVER_IDS] = array::from_fn(|slot| ids[7 - slot]);
     assert_eq!(solver.find_hover_ids(x, y), nearest_first);
-    let on_second_level = [solver.get_node_rect(2).x + 1, solver.get_node_rect(2).y + 1];
+    let on_second_level = [solver.node_rect(2).x + 1, solver.node_rect(2).y + 1];
     assert_eq!(
         solver.find_hover_ids(on_second_level[0], on_second_level[1]),
         [ids[1], ids[0], 0, 0, 0, 0]
@@ -8577,7 +8573,7 @@ fn an_item_of_an_open_menu_hovers_the_item_and_the_menu_and_leaves_the_button_at
         ui.dropdown(MENU_PANEL, |ui| ui.menu_item(MENU_ITEM, "Item"));
     });
     let rest = solve_painted(&mut solver, NO_POINTER, 0);
-    let button_rect = solver.get_node_rect(find_element(&solver, MENU_BUTTON));
+    let button_rect = solver.node_rect(find_element(&solver, MENU_BUTTON));
     let [mouse_x, mouse_y] = calculate_center(&solver, find_element(&solver, MENU_ITEM));
     assert_eq!(solver.hit_test(mouse_x, mouse_y), MENU_ITEM);
     assert_eq!(
@@ -8635,7 +8631,7 @@ fn every_solve_of_a_kept_frame_lays_out_like_a_new_solver_of_the_same_inputs() {
     );
     let on_button = calculate_center(&probe, find_element(&probe, CARD_BUTTON));
     let on_card = calculate_center(&probe, find_element(&probe, CARD));
-    let on_card = [on_card[0], probe.get_node_rect(find_element(&probe, CARD)).y + 1];
+    let on_card = [on_card[0], probe.node_rect(find_element(&probe, CARD)).y + 1];
     let selection = TextSelection {
         anchor: TextPos {
             element_index: 3,
@@ -8852,7 +8848,7 @@ fn a_solve_with_a_preedit_and_the_solve_after_it_lay_out_like_a_new_solver() {
             &mut DeterministicFonts::default(),
             &mut prims,
         );
-        solver.get_node_rect(2).w
+        solver.node_rect(2).w
     };
     assert_eq!(solve_field_w("", "xyz"), solve_field_w("xyz", ""));
 }
@@ -8875,7 +8871,7 @@ fn a_baseline_row_lines_up_texts_containers_and_boxes_on_their_first_baselines()
     });
     solve_at(&mut solver, 300, 0);
     let tops_and_heights = [1, 2, 3, 4, 5, 6].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.y, rect.h]
     });
     assert_eq!(
@@ -8904,7 +8900,7 @@ fn each_line_of_a_baseline_wrap_and_a_stack_on_one_line_sit_on_their_own_baselin
     });
     solve_at(&mut solver, 300, 0);
     let tops_and_heights = [1, 2, 3, 4, 5, 6, 7, 8].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.y, rect.h]
     });
     assert_eq!(
@@ -8989,7 +8985,7 @@ fn a_line_wider_than_its_box_ends_with_the_ellipsis_inside_the_box_at_every_scal
             let style = Style::new().w(60).font_size(20).text_color(HOST_TEXT_COLOR);
             ui.container(Style::new(), |ui| ui.text(style.ellipsis(), text));
             let (drawn, glyphs) = solve_drawn_glyphs(&mut solver, None, None);
-            let rect = solver.get_node_rect(1);
+            let rect = solver.node_rect(1);
             let right = (rect.x + rect.w) as f32;
             assert!(
                 glyphs.iter().all(|glyph| glyph.pos[0] + glyph.size[0] <= right),
@@ -9039,7 +9035,7 @@ fn a_wrapped_text_bounded_to_two_lines_draws_two_and_ends_the_second_with_the_el
         });
         let (drawn, glyphs) = solve_drawn_glyphs(&mut solver, None, None);
         let top = glyphs.iter().map(|glyph| glyph.pos[1]).fold(f32::MAX, f32::min);
-        (drawn, top - solver.get_node_rect(1).y as f32)
+        (drawn, top - solver.node_rect(1).y as f32)
     };
     assert_eq!(draw(|text| text.h(50)).0, "aaaabbbb…");
     let mut solver = LayoutSolver::new();
@@ -9125,7 +9121,7 @@ fn a_text_without_wrap_cuts_each_paragraph_and_a_double_click_on_the_ellipsis_ta
         [hit(5, false), hit(5, true), hit(30, false), hit(30, true)],
         [10, 9, 21, 20]
     );
-    let text = solver.get_element_text(1);
+    let text = solver.element_text(1);
     let word = crate::text_edit::find_unit_range(text, hit(5, true), crate::text_edit::TextUnit::Word);
     assert_eq!(&text[word], "abcdefghij");
 }
@@ -9175,13 +9171,13 @@ fn pass0_draws_a_password_as_one_bullet_for_each_character_and_keeps_its_text_fo
     let bullets = MASK_CHAR.to_string().repeat(5);
     let input = solver.find_text_input(FIELD).unwrap();
     assert_eq!(solver.frame_text(1), bullets);
-    assert_eq!((solver.get_field_text(&input), input.guest_len), ("aé bc", 7));
+    assert_eq!((solver.field_text(&input), input.guest_len), ("aé bc", 7));
 
-    let mut edit = TextEdit::new(solver.get_field_text(&input), 16, false, true);
+    let mut edit = TextEdit::new(solver.field_text(&input), 16, false, true);
     let mut solve_caret_x = |edit: &TextEdit| {
         let (drawn, _) = solve_drawn_glyphs(&mut solver, None, Some(edit.to_focused_field(FIELD)));
         assert_eq!(drawn, bullets);
-        solver.get_caret_rect().unwrap().min_x
+        solver.caret_rect().unwrap().min_x
     };
     edit.place_caret(0, false);
     let start_x = solve_caret_x(&edit);
@@ -9255,7 +9251,7 @@ fn a_masonry_on_the_baseline_gives_a_baseline_row_the_baseline_of_its_first_chil
             });
         });
         solve_at(&mut solver, 300, 0);
-        [1, 2, 3].map(|index| solver.get_node_rect(index).y)
+        [1, 2, 3].map(|index| solver.node_rect(index).y)
     };
     assert_eq!(
         solve_tops(Style::new().masonry().baseline_cross()),
@@ -9279,7 +9275,7 @@ fn the_next_line_of_a_baseline_wrap_starts_where_pass3_ended_a_line_of_overflowi
     });
     solve_at(&mut solver, 300, 0);
     for [row, last] in [[1, 3], [4, 6]] {
-        let [row, last] = [row, last].map(|index| solver.get_node_rect(index));
+        let [row, last] = [row, last].map(|index| solver.node_rect(index));
         assert_eq!([last.y + last.h, row.h], [row.y + row.h, 20]);
     }
 }
@@ -9306,7 +9302,7 @@ fn expand_h_leaves_the_children_of_a_baseline_row_at_their_heights() {
         solve_at(&mut solver, 300, 0);
         (1..10)
             .map(|index| {
-                let rect = solver.get_node_rect(index);
+                let rect = solver.node_rect(index);
                 [rect.x, rect.y, rect.w, rect.h]
             })
             .collect::<Vec<_>>()
@@ -9377,7 +9373,7 @@ fn siblings_that_share_a_row_meet_edge_to_edge_at_every_fractional_scale() {
                 let inner_left = row.x + i32::from(solver.frame.elements()[0].padding[3]);
                 let edges: Vec<[i32; 2]> = (1..=usize::from(count))
                     .map(|index| {
-                        let rect = solver.get_node_rect(index);
+                        let rect = solver.node_rect(index);
                         [rect.x, rect.x + rect.w]
                     })
                     .collect();
@@ -9406,8 +9402,8 @@ fn fixed_cells_that_fill_their_row_at_one_to_one_stay_on_one_line_at_every_scale
     for scale_permille in 250..=10_000 {
         solver.set_scale(scale_permille);
         solve_at(&mut solver, 30_000, 0);
-        let row = solver.get_node_rect(1);
-        let last = solver.get_node_rect(5);
+        let row = solver.node_rect(1);
+        let last = solver.node_rect(5);
         assert_eq!(last.y, row.y, "{scale_permille}");
         assert!(last.x + last.w <= row.x + row.w, "{scale_permille}");
     }
@@ -9484,7 +9480,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
         assert_eq!([elements[2].width, elements[2].height], [1, 1], "{scale_permille}");
         assert_eq!(elements[3].width, 500, "{scale_permille}");
         assert_eq!(elements[4].font_size & FONT_PX_MASK, font_px, "{scale_permille}");
-        let rect = |index| solver.get_node_rect(index);
+        let rect = |index| solver.node_rect(index);
         assert_eq!([rect(5).w, rect(5).h], picture, "{scale_permille}");
         for index in [6, 7] {
             assert_eq!([rect(index).w, rect(index).h], bounded, "{scale_permille}");
@@ -9542,7 +9538,7 @@ fn a_device_box_of_the_host_keeps_what_it_wrote_beside_a_logical_box_that_shares
             &mut DeterministicFonts::default(),
             &mut prims,
         );
-        let solved_rect = solver.get_node_rect(index);
+        let solved_rect = solver.node_rect(index);
         let read = [solved_rect.x, solved_rect.y, solved_rect.w, solved_rect.h];
         assert_eq!(read, rect, "element {index}");
         let lit_box = find_box(&prims[..solved.emitted_primitives], solved_rect);
@@ -9580,8 +9576,8 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
         solver.set_preedit("x");
         let fonts = &mut DeterministicFonts::default();
         let solved = solver.solve(viewport, &rest, -1, -1, 0, None, Some(focus), fonts, &mut prims);
-        let caret = solver.get_caret_rect().expect("the field shows its caret");
-        assert_eq!(caret.get_width(), line_px as u16, "{scale_permille}");
+        let caret = solver.caret_rect().expect("the field shows its caret");
+        assert_eq!(caret.width(), line_px as u16, "{scale_permille}");
         let underline = (prims[..solved.emitted_primitives].iter())
             .find(|prim| prim.bg_color == HOST_TEXT_COLOR && prim.size[0] > prim.size[1] && prim.size[1] < 3.0);
         assert_eq!(
@@ -9593,12 +9589,8 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
         let elem = solver.frame.elements()[field];
         let text_w = measure_text_width(&mut DeterministicAtlas::default(), "ab", elem.font_size);
         let pad_w = i32::from(elem.padding[1]) + i32::from(elem.padding[3]);
-        assert_eq!(
-            solver.get_node_rect(field).w,
-            text_w + line_px + pad_w,
-            "{scale_permille}"
-        );
-        let rect = solver.get_node_rect(button);
+        assert_eq!(solver.node_rect(field).w, text_w + line_px + pad_w, "{scale_permille}");
+        let rect = solver.node_rect(button);
         let ring = solver.build_focus_ring(button, viewport).unwrap();
         assert_eq!(ring.border_width_and_sides, ring_w as u32, "{scale_permille}");
         assert_eq!(ring.pos, [(rect.x - reach) as f32, (rect.y - reach) as f32]);
@@ -9654,7 +9646,7 @@ fn a_bound_stops_at_the_largest_device_width() {
     });
     solver.set_scale(2000);
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 200_000, 100), 0);
-    assert_eq!(solver.get_node_rect(1).w, i32::from(u16::MAX));
+    assert_eq!(solver.node_rect(1).w, i32::from(u16::MAX));
 }
 
 // Catches a conversion that leaves the mask of a record under the sizing block of another record whose start lies before
@@ -9695,7 +9687,7 @@ fn a_sizing_block_over_the_mask_of_another_record_leaves_that_mask_as_pass0_read
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 400, 300), 0);
     assert_eq!(solver.frame.logical_ext_words(), words);
     assert_eq!(solver.frame.ext_words[1], EXT_SIZING);
-    assert_eq!(solver.get_node_rect(2).w, 100);
+    assert_eq!(solver.node_rect(2).w, 100);
 }
 
 // Catches a frame the worker converted at one scale that the solve at another converts from its device pixels, a Pass 0
@@ -9716,7 +9708,7 @@ fn a_frame_converted_on_the_worker_converts_again_from_what_the_guest_wrote() {
         height: 21,
         ..UiElement::default()
     };
-    let collect_rects = |solver: &LayoutSolver| [0, 1].map(|index| solver.get_node_rect(index));
+    let collect_rects = |solver: &LayoutSolver| [0, 1].map(|index| solver.node_rect(index));
     let mut expected = LayoutSolver::new();
     arena.capture(&mut expected, &[root, card], 0).unwrap();
     expected.set_scale(1500);
@@ -9977,7 +9969,7 @@ fn a_text_in_a_row_of_a_card_follows_the_track_of_the_card() {
     solve_at(&mut solver, 400, 0);
     assert_eq!(solver.find_cq_progress(3), Some(HALF_PROGRESS));
     assert_eq!(solver.elements()[3].font_size, 15);
-    let [row, text] = [2, 3].map(|index| solver.get_node_rect(index).w);
+    let [row, text] = [2, 3].map(|index| solver.node_rect(index).w);
     assert_eq!([row, text], [48, 36]);
 }
 
@@ -9997,7 +9989,7 @@ fn a_text_between_two_whole_font_sizes_measures_between_their_widths() {
             });
         });
         solve_at(&mut solver, 400, 0);
-        solver.get_node_rect(3).w
+        solver.node_rect(3).w
     };
     let [below, above] = [20, 21].map(|px| solve_text_w(Style::new().font_size(px).to_ext()));
     let between = solve_text_w(Style::new().cq_font_size(16, 32).cq_linear());
@@ -10023,7 +10015,7 @@ fn the_lines_of_a_wrapping_text_on_a_track_move_one_way_as_its_track_grows() {
         solve_at(&mut solver, 400, 0);
         let mut metrics = DeterministicAtlas::default();
         let line_h = solver.find_text_size(2, &mut metrics).line_height();
-        line_counts.push(solver.get_node_rect(2).h / line_h);
+        line_counts.push(solver.node_rect(2).h / line_h);
     }
     let steps: Vec<i32> = (line_counts.windows(2))
         .map(|pair| (pair[1] - pair[0]).signum())
@@ -10079,7 +10071,7 @@ fn a_click_in_a_letter_of_a_text_between_two_whole_font_sizes_finds_that_letter(
         });
     });
     solve_at(&mut solver, 400, 0);
-    let rect = solver.get_node_rect(2);
+    let rect = solver.node_rect(2);
     let hit = |x: i32| {
         let mut metrics = DeterministicAtlas::default();
         let hit = solver.hit_test_text_pos(rect.x + x, rect.y + 4, false, true, &mut metrics);
@@ -10188,7 +10180,7 @@ fn a_label_and_a_button_close_on_their_scaled_text_and_a_track_with_no_width_kee
         });
     });
     solve_at(&mut solver, 400, 0);
-    let [row, label, sibling, button] = [1, 2, 3, 5].map(|index| solver.get_node_rect(index));
+    let [row, label, sibling, button] = [1, 2, 3, 5].map(|index| solver.node_rect(index));
     assert_eq!([label.w, sibling.x - label.x, row.w], [24, 34, 88]);
     let text = solver.calculate_content_rect(5);
     let margins = [text.min_x - button.x, button.x + button.w - text.max_x];
@@ -10206,7 +10198,7 @@ fn an_expanding_wrapping_text_that_follows_a_track_breaks_its_lines_at_its_scale
         });
     });
     solve_at(&mut solver, CQ_FLOOR.into(), 0);
-    let text = solver.get_node_rect(1);
+    let text = solver.node_rect(1);
     assert_eq!([text.w, text.h], [100, 26]);
 }
 
@@ -10243,7 +10235,7 @@ fn a_row_in_deficit_widens_no_child_that_follows_a_track_past_its_preferred_widt
     assert!(solver.scratch[1].remaining_free_w < 0);
     for child in [2, 3, 4, 5] {
         let pref_w = solver.intrinsic[child].pref_w;
-        assert!(solver.get_node_rect(child).w <= pref_w, "{child}");
+        assert!(solver.node_rect(child).w <= pref_w, "{child}");
     }
 }
 
@@ -10320,7 +10312,7 @@ fn a_length_of_the_view_follows_the_view_at_every_scale_and_widens_its_parent() 
         solver.set_scale(scale_permille);
         for [view_w, view_h] in [[800, 600], [1000, 400]] {
             solve_view(&mut solver, ClipRect::from_viewport(0, 0, view_w, view_h), 0);
-            let [card, sized] = [1, 2].map(|index| solver.get_node_rect(index));
+            let [card, sized] = [1, 2].map(|index| solver.node_rect(index));
             let pad = sized.x - card.x;
             assert_eq!(
                 [sized.w, sized.h],
@@ -10353,7 +10345,7 @@ fn bounds_cut_a_length_of_the_view_a_scroll_container_scrolls_past_it_and_pixels
         let viewport = ClipRect::from_viewport(0, 0, 200, view_h);
         let fonts = &mut DeterministicFonts::default();
         solver.solve(viewport, &scrolls, -1, -1, 0, None, None, fonts, &mut []);
-        let [bounded, scroller, scrolled, pixels] = [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
+        let [bounded, scroller, scrolled, pixels] = [1, 2, 3, 4].map(|index| solver.node_rect(index));
         solved.push([bounded.h, scrolled.h, scroller.y - scrolled.y, pixels.h]);
     }
     assert_eq!(solved, [[100, 50, 0, 30], [200, 200, 50, 30], [300, 500, 350, 30]]);
@@ -10371,7 +10363,7 @@ fn a_picture_with_a_height_of_the_view_takes_its_width_from_its_aspect_at_every_
     });
     for view_h in [400, 800] {
         solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, view_h), 0);
-        let rect = solver.get_node_rect(1);
+        let rect = solver.node_rect(1);
         assert_eq!([rect.w, rect.h], [view_h / 2, view_h / 4]);
     }
 }
@@ -10394,7 +10386,7 @@ fn a_track_leaves_a_height_of_the_view_to_the_view_and_a_resize_solves_like_a_ne
     let mut heights = Vec::new();
     for [view_w, view_h] in [[120, 400], [280, 800]] {
         solve_view(&mut kept, ClipRect::from_viewport(0, 0, view_w, view_h), 0);
-        heights.push([1, 2].map(|index| kept.get_node_rect(index).h));
+        heights.push([1, 2].map(|index| kept.node_rect(index).h));
     }
     assert_eq!(heights, [[200, 200], [400, 400]]);
     let viewport = ClipRect::from_viewport(0, 0, 280, 800);
@@ -10497,7 +10489,7 @@ fn the_hover_radius_and_blur_of_an_element_follow_the_ratio_of_its_lengths() {
         });
     });
     let prims = solve_painted(&mut solver, NO_POINTER, 0);
-    let [card, square, pill] = [1, 2, 3].map(|index| solver.get_node_rect(index));
+    let [card, square, pill] = [1, 2, 3].map(|index| solver.node_rect(index));
     assert_eq!(find_box(&prims, card).radius, 8.0);
     let [card_center, square_center] = [1, 2].map(|index| calculate_center(&solver, index));
     let pill_center = calculate_center(&solver, 3);
@@ -10528,7 +10520,7 @@ fn a_row_hands_out_the_room_that_a_width_on_a_track_leaves_and_keeps_that_width_
             });
         });
         solve_at(&mut solver, 2000, 0);
-        let [first, filler, last] = [2, 3, 4].map(|index| solver.get_node_rect(index));
+        let [first, filler, last] = [2, 3, 4].map(|index| solver.node_rect(index));
         [first.w, filler.w, last.w, last.x - first.x]
     };
     assert_eq!(solve(CQ_FLOOR), [20, 50, 30, 70]);
@@ -10555,7 +10547,7 @@ fn a_width_or_a_height_that_the_element_does_not_set_in_pixels_follows_no_track(
             });
         });
         solve_at(&mut solver, 2000, 0);
-        let rects = [2, 3].map(|index| solver.get_node_rect(index));
+        let rects = [2, 3].map(|index| solver.node_rect(index));
         rects.map(|rect| [rect.x, rect.y, rect.w, rect.h])
     };
     assert_eq!(solve(true), solve(false));
@@ -11026,8 +11018,8 @@ fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_
         });
         let scrolls = ScrollStates::with_offset(SCROLLED_LIST, VERTICAL, i32::MAX);
         solve_scrolled(&mut solver, &scrolls, &mut []);
-        let rows: Vec<NodeRect> = (2..2 + rows).map(|index| solver.get_node_rect(index)).collect();
-        (solver.get_node_rect(1), solver.scroll_containers()[0], rows)
+        let rows: Vec<NodeRect> = (2..2 + rows).map(|index| solver.node_rect(index)).collect();
+        (solver.node_rect(1), solver.scroll_containers()[0], rows)
     };
     let bounded = Style::new().col().scroll_y().id(SCROLLED_LIST).max_h(300);
     let (short, record, _) = solve_list(2, bounded);
@@ -11050,7 +11042,7 @@ fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_
     solve_scrolled(&mut solver, &scrolls, &mut []);
     let line_h = DeterministicFonts::default().metrics.find_size(16).line_height();
     assert_eq!(solver.scroll_containers()[0].content[1], 50 * line_h);
-    let text = solver.get_node_rect(1);
+    let text = solver.node_rect(1);
     let mut bottoms = Vec::new();
     let metrics = &mut DeterministicFonts::default().metrics;
     solver.for_each_visible_element_line(1, metrics, |_, line| {
@@ -11077,7 +11069,7 @@ fn a_scroll_container_measures_its_content_at_every_height_and_takes_the_height_
             });
         });
         solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
-        assert_eq!(solver.get_node_rect(2).h, 60, "{name}");
+        assert_eq!(solver.node_rect(2).h, 60, "{name}");
     }
 }
 
@@ -11103,10 +11095,10 @@ fn panes_that_expand_and_scroll_take_the_height_left_and_the_root_stays_still() 
     let scrolls = scroll_root(&solver, 300);
     solve_scrolled(&mut solver, &scrolls, &mut []);
     assert_eq!(solver.find_root_scroll(), None);
-    assert_eq!(solver.get_node_rect(0).h, 600);
+    assert_eq!(solver.node_rect(0).h, 600);
     for pane in [3, 104] {
-        assert_eq!(solver.get_node_rect(pane).h, 550);
-        assert_eq!(solver.get_node_rect(pane).y, 50);
+        assert_eq!(solver.node_rect(pane).h, 550);
+        assert_eq!(solver.node_rect(pane).y, 50);
     }
     assert!(
         solver
@@ -11245,17 +11237,17 @@ fn a_pane_under_a_parent_sized_by_its_children_gives_its_content_and_takes_the_c
             scrolls = scrolls.add_offset(id, VERTICAL, i32::MAX);
         }
         solve_scrolled(&mut solver, &scrolls, &mut []);
-        assert_eq!(solver.get_node_rect(1).h, case.parent_h, "{name}");
+        assert_eq!(solver.node_rect(1).h, case.parent_h, "{name}");
         let records = solver.scroll_containers().to_vec();
         let pane_hs: Vec<i32> = (records.iter())
-            .map(|record| solver.get_node_rect(record.index as usize).h)
+            .map(|record| solver.node_rect(record.index as usize).h)
             .collect();
         assert_eq!(pane_hs, case.pane_hs, "{name}");
         for (record, &content_h) in records.iter().zip(case.contents) {
-            let pane = solver.get_node_rect(record.index as usize);
+            let pane = solver.node_rect(record.index as usize);
             let max_scroll = (i32::from(content_h) - pane.h).max(0);
             assert_eq!(solver.calculate_max_scroll(record)[1], max_scroll, "{name}");
-            let last_row = solver.get_node_rect(record.index as usize + 1);
+            let last_row = solver.node_rect(record.index as usize + 1);
             if max_scroll > 0 {
                 assert_eq!(last_row.y + last_row.h, pane.y + pane.h, "{name}");
             }
@@ -11272,11 +11264,11 @@ fn a_list_inside_a_page_moves_its_flow_by_both_offsets_and_keeps_its_overlay_in_
     write_nested_list(&mut solver);
     let rest = ScrollStates::default();
     solve_scrolled(&mut solver, &rest, &mut []);
-    let list_at_rest = solver.get_node_rect(2);
+    let list_at_rest = solver.node_rect(2);
     let text = 3;
-    let row_at_rest = solver.get_node_rect(4);
+    let row_at_rest = solver.node_rect(4);
     let overlay = 4 + NESTED_ROWS;
-    let overlay_at_rest = solver.get_node_rect(overlay);
+    let overlay_at_rest = solver.node_rect(overlay);
     let read_line_tops = |solver: &LayoutSolver| {
         let mut tops = HashMap::new();
         let metrics = &mut DeterministicFonts::default().metrics;
@@ -11292,9 +11284,9 @@ fn a_list_inside_a_page_moves_its_flow_by_both_offsets_and_keeps_its_overlay_in_
         20,
     );
     solve_scrolled(&mut solver, &scrolled, &mut []);
-    assert_eq!(solver.get_node_rect(2).y, list_at_rest.y - 50);
-    assert_eq!(solver.get_node_rect(4).y, row_at_rest.y - 80);
-    assert_eq!(solver.get_node_rect(overlay).y, overlay_at_rest.y - 50);
+    assert_eq!(solver.node_rect(2).y, list_at_rest.y - 50);
+    assert_eq!(solver.node_rect(4).y, row_at_rest.y - 80);
+    assert_eq!(solver.node_rect(overlay).y, overlay_at_rest.y - 50);
     let text_scrolled = read_line_tops(&solver);
     let shared = (text_scrolled.iter())
         .find_map(|(byte, top)| text_at_rest.get(byte).map(|rest| rest - top))
@@ -11303,10 +11295,10 @@ fn a_list_inside_a_page_moves_its_flow_by_both_offsets_and_keeps_its_overlay_in_
 
     let first = ScrollStates::with_offset(0, VERTICAL, 50);
     solve_scrolled(&mut solver, &first, &mut []);
-    assert_eq!(solver.get_node_rect(4).y, row_at_rest.y - 50);
+    assert_eq!(solver.node_rect(4).y, row_at_rest.y - 50);
     let second = ScrollStates::with_offset(0, VERTICAL, 80);
     solve_scrolled(&mut solver, &second, &mut []);
-    assert_eq!(solver.get_node_rect(4).y, row_at_rest.y - 80);
+    assert_eq!(solver.node_rect(4).y, row_at_rest.y - 80);
 }
 
 // Catches a row that scrolls and centers a child taller than itself above its top, where the scroll can never reach it.
@@ -11331,7 +11323,7 @@ fn a_scroll_container_starts_a_child_taller_than_itself_at_its_start() {
     });
     solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
     for [container, child] in [[1, 2], [3, 4]] {
-        let [container, child] = [container, child].map(|index| solver.get_node_rect(index));
+        let [container, child] = [container, child].map(|index| solver.node_rect(index));
         assert_eq!([child.x, child.y], [container.x, container.y]);
     }
 }
@@ -11372,7 +11364,7 @@ fn each_scroll_container_closes_with_its_border_and_its_thumb_right_after_its_su
     });
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let scrolls = scroll_root(&solver, 150);
-    let list = |solver: &LayoutSolver| solver.get_node_rect(1);
+    let list = |solver: &LayoutSolver| solver.node_rect(1);
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
     let fonts = &mut DeterministicFonts::default();
     solver.solve(viewport, &scrolls, -1, -1, 0, None, None, fonts, &mut prims);
@@ -11541,8 +11533,8 @@ fn a_child_after_the_subtree_of_its_scroll_container_closed_paints() {
         TestArena::new().capture(&mut solver, &elements[..count], 0).unwrap();
         let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
         let solved = solve_scrolled(&mut solver, &ScrollStates::default(), &mut prims);
-        let late_child = solver.get_node_rect(4);
-        assert!(late_child.y < solver.get_node_rect(1).y + 50);
+        let late_child = solver.node_rect(4);
+        assert!(late_child.y < solver.node_rect(1).y + 50);
         let prims = &prims[..solved.emitted_primitives];
         find_box(prims, late_child);
         assert_eq!(collect_boxes(prims).len(), count + 1);
@@ -11732,13 +11724,13 @@ fn a_container_that_scrolls_on_x_measures_its_content_from_the_final_widths() {
     let records = solver.scroll_containers().to_vec();
     let read = |at: usize| SolvedScroll {
         record: records[at],
-        rect: solver.get_node_rect(records[at].index as usize),
+        rect: solver.node_rect(records[at].index as usize),
     };
 
     let row = read(0);
     assert_eq!(row.record.content[0], 5 * 100 + 4 * 10 + 2 * 10);
     assert_eq!(row.record.offset[0], row.record.content[0] - 300);
-    let last_cell = solver.get_node_rect(row.record.index as usize + 5);
+    let last_cell = solver.node_rect(row.record.index as usize + 5);
     assert_eq!(last_cell.x + last_cell.w, row.rect.x + row.rect.w - 10);
 
     let text = read(1);
@@ -11751,7 +11743,7 @@ fn a_container_that_scrolls_on_x_measures_its_content_from_the_final_widths() {
     assert_eq!(both.rect.w, 300);
 
     let track = read(3);
-    let child_w = solver.get_node_rect(track.record.index as usize + 1).w;
+    let child_w = solver.node_rect(track.record.index as usize + 1).w;
     assert!(
         child_w > track.rect.w - 10 && child_w < 400,
         "the child follows the track"
@@ -11760,7 +11752,7 @@ fn a_container_that_scrolls_on_x_measures_its_content_from_the_final_widths() {
 
     for at in [4, 5] {
         let centered = read(at);
-        let child = solver.get_node_rect(centered.record.index as usize + 1);
+        let child = solver.node_rect(centered.record.index as usize + 1);
         assert_eq!(child.x, centered.rect.x);
     }
 }
@@ -11837,7 +11829,7 @@ fn a_container_around_a_pane_cut_to_its_max_h_takes_the_cut_pane_as_its_content(
             .collect();
         assert_eq!(max_scrolls, case.max_scrolls, "{}", case.name);
         let heights: Vec<i32> = (records.iter())
-            .map(|record| solver.get_node_rect(record.index as usize).h)
+            .map(|record| solver.node_rect(record.index as usize).h)
             .collect();
         assert_eq!(heights, case.heights, "{}", case.name);
     }
@@ -11867,7 +11859,7 @@ fn a_root_that_scrolls_only_on_x_has_its_box_as_its_vertical_content() {
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solve_scrolled(&mut solver, &scrolls, &mut prims);
     let root = solver.find_root_scroll().unwrap();
-    let rect = solver.get_node_rect(0);
+    let rect = solver.node_rect(0);
     assert_eq!(rect.h, 600);
     assert_eq!(solver.calculate_max_scroll(&root), [400, 0]);
     assert_eq!(root.offset, [100, 0]);
@@ -11915,10 +11907,10 @@ fn a_container_that_scrolls_on_x_shrinks_to_its_min_w_in_a_row_that_does_not_fit
     solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
     let records = solver.scroll_containers().to_vec();
     let widths: Vec<i32> = (records.iter())
-        .map(|record| solver.get_node_rect(record.index as usize).w)
+        .map(|record| solver.node_rect(record.index as usize).w)
         .collect();
     assert_eq!(widths, [100, 300, 100]);
-    let column = solver.get_node_rect(records[1].index as usize - 1);
+    let column = solver.node_rect(records[1].index as usize - 1);
     assert_eq!(column.w, 300);
     assert!(solver.calculate_max_scroll(&records[0])[0] > 0);
     assert!(solver.calculate_max_scroll(&records[2])[0] > 0);
@@ -11943,11 +11935,11 @@ fn every_line_of_a_wrap_that_scrolls_on_x_moves_by_its_offset() {
     };
     write(&mut solver);
     solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
-    let at_rest: Vec<i32> = (2..6).map(|index| solver.get_node_rect(index).x).collect();
+    let at_rest: Vec<i32> = (2..6).map(|index| solver.node_rect(index).x).collect();
     assert_eq!(solver.scroll_containers()[0].content[0], 600 + 2 * 10);
     let scrolls = ScrollStates::with_offset(SCROLLED_LIST, HORIZONTAL, 70);
     solve_scrolled(&mut solver, &scrolls, &mut []);
-    let scrolled: Vec<i32> = (2..6).map(|index| solver.get_node_rect(index).x).collect();
+    let scrolled: Vec<i32> = (2..6).map(|index| solver.node_rect(index).x).collect();
     let moved: Vec<i32> = at_rest.iter().zip(&scrolled).map(|(rest, now)| rest - now).collect();
     assert_eq!(moved, [70; 4]);
 }
@@ -11984,7 +11976,7 @@ fn the_bar_on_x_lies_at_the_bottom_and_two_bars_leave_the_corner_to_the_page() {
     let records = solver.scroll_containers().to_vec();
     let [sideways, both, short, hidden] = [0, 1, 2, 3].map(|at| records[at].index as usize);
 
-    let rect = solver.get_node_rect(sideways);
+    let rect = solver.node_rect(sideways);
     assert_eq!(
         band(sideways, HORIZONTAL),
         ClipRect::from_viewport(rect.x + 2, rect.y + rect.h - 2 - band_px, rect.w - 4, band_px)
@@ -11996,18 +11988,18 @@ fn the_bar_on_x_lies_at_the_bottom_and_two_bars_leave_the_corner_to_the_page() {
     assert!(x >= bottom.min_x as f32 && x + w <= bottom.max_x as f32);
     assert!(y >= bottom.min_y as f32 && y + h <= bottom.max_y as f32);
 
-    let rect = solver.get_node_rect(both);
+    let rect = solver.node_rect(both);
     assert_eq!(band(both, VERTICAL).max_y, rect.y + rect.h - band_px);
     assert_eq!(band(both, HORIZONTAL).max_x, rect.x + rect.w - band_px);
     assert_eq!(collect_thumbs(prims, rect).len(), 2);
 
-    let rect = solver.get_node_rect(short);
+    let rect = solver.node_rect(short);
     assert_eq!(band(short, HORIZONTAL).max_x, rect.x + rect.w - band_px);
     let thumbs = collect_thumbs(prims, rect);
     assert_eq!(thumbs.len(), 1, "the vertical track has no room for a thumb");
     assert!(thumbs[0].size[0] > thumbs[0].size[1]);
 
-    assert!(collect_thumbs(prims, solver.get_node_rect(hidden)).is_empty());
+    assert!(collect_thumbs(prims, solver.node_rect(hidden)).is_empty());
 }
 
 // Catches a fit row of a column that scrolls on x cut at the inner width, so its cells past the box never come into sight,
@@ -12071,7 +12063,7 @@ fn the_children_of_a_container_that_scrolls_on_x_take_the_widths_a_browser_gives
     let scrolls = ScrollStates::with_offset(SCROLLED_LIST, HORIZONTAL, i32::MAX);
     solve_scrolled(&mut solver, &scrolls, &mut []);
     let records = solver.scroll_containers().to_vec();
-    let rect = |index: usize| solver.get_node_rect(index);
+    let rect = |index: usize| solver.node_rect(index);
     let [table, block, strip, page, carousel, wrap] = [0, 1, 2, 3, 4, 5].map(|at| records[at]);
     let table_rect = rect(table.index as usize);
     let inner_w = table_rect.w - 20;
@@ -12119,7 +12111,7 @@ fn section_headers_hold_below_the_bar_of_a_list_and_give_way_to_the_end_of_their
                 HEADER_MARK,
                 item_id(SECTION_HEADER_ID_NAME, 1),
             ];
-            ids.map(|id| solver.get_node_rect(find_element(&solver, id)).y)
+            ids.map(|id| solver.node_rect(find_element(&solver, id)).y)
         };
         assert_eq!(solve_at_scroll(0), [0, 20, 20, 250].map(px));
         assert_eq!(solve_at_scroll(100), [0, 20, 20, 150].map(px));
@@ -12176,7 +12168,7 @@ fn a_sticky_keeps_its_inset_inside_the_content_of_its_parent_and_moves_only_towa
             .add_offset(LOW_HEADER_LIST, VERTICAL, scroll)
             .add_offset(SHORT_SECTION_LIST, VERTICAL, scroll);
         solve_scrolled(&mut solver, &scrolls, &mut []);
-        [FOOTER, LOW_HEADER, LATE_HEADER, DEEP_INSET_HEADER].map(|id| solver.get_node_rect(find_element(&solver, id)).y)
+        [FOOTER, LOW_HEADER, LATE_HEADER, DEEP_INSET_HEADER].map(|id| solver.node_rect(find_element(&solver, id)).y)
     };
     let low_header_y = 300 * 900 / 1000;
     assert_eq!(solve_at_scroll(0), [300 - 10 - 30, low_header_y, 40, 100]);
@@ -12205,7 +12197,7 @@ fn the_padding_of_a_scroll_container_keeps_its_sticky_children_and_the_focus_off
     }
     let scrolls = ScrollStates::with_offset(PADDED_LIST, VERTICAL, 100);
     solve_scrolled(&mut solver, &scrolls, &mut []);
-    let y = |id: u64| solver.get_node_rect(find_element(&solver, id)).y;
+    let y = |id: u64| solver.node_rect(find_element(&solver, id)).y;
     assert_eq!([y(PADDED_HEAD), y(PADDED_FOOT)], [20, 300 - 20 - 30]);
     let row = find_element(&solver, item_id(PADDED_ROW_ID_NAME, 5));
     let list = find_element(&solver, PADDED_LIST);
@@ -12257,7 +12249,7 @@ fn each_axis_of_a_sticky_element_sticks_to_the_nearest_container_that_scrolls_on
         .add_offset(OUTER_LIST, VERTICAL, 50)
         .add_offset(INNER_LIST, VERTICAL, 40);
     solve_scrolled(&mut solver, &scrolls, &mut []);
-    let rect = |id: u64| solver.get_node_rect(find_element(&solver, id));
+    let rect = |id: u64| solver.node_rect(find_element(&solver, id));
     assert_eq!(rect(WIDE_TABLE).y, -50);
     assert_eq!([rect(TABLE_HEAD).x, rect(TABLE_HEAD).y], [-120, 0]);
     let header_cell = rect(item_id(REGION_CELL_ID_NAME, 0));
@@ -12290,14 +12282,14 @@ fn sticky_subtrees_paint_after_their_flow_siblings_under_later_overlays_and_unde
         if has_modal {
             continue;
         }
-        assert_eq!(solver.get_node_rect(find_element(&solver, BADGE)).y, -10);
+        assert_eq!(solver.node_rect(find_element(&solver, BADGE)).y, -10);
         assert_eq!(find_top_id(30, 100), Some(MAP_CORNER));
         assert_eq!(find_top_id(60, 100), Some(item_id(MAP_HEAD_CELL_ID_NAME, 0)));
         assert_eq!(find_top_id(30, 135), Some(item_id(MAP_LABEL_ID_NAME, 2)));
         assert_eq!(find_top_id(100, 300), Some(LIST_HEAD));
 
-        let list = solver.get_node_rect(find_element(&solver, HEADED_LIST));
-        let head = solver.get_node_rect(find_element(&solver, LIST_HEAD));
+        let list = solver.node_rect(find_element(&solver, HEADED_LIST));
+        let head = solver.node_rect(find_element(&solver, LIST_HEAD));
         assert_eq!(head.y, list.y);
         let thumbs = collect_thumbs(prims, list);
         assert_eq!(thumbs.len(), 1);
@@ -12331,7 +12323,7 @@ fn a_press_in_a_gap_under_a_stuck_bar_selects_the_line_above_the_pointer() {
     let scrolls = ScrollStates::with_offset(STICKY_PAGE, VERTICAL, 200);
     solve_scrolled(&mut solver, &scrolls, &mut []);
     let line = find_element(&solver, item_id(BOARD_LINE_ID_NAME, 7));
-    assert_eq!(solver.get_node_rect(line).y, 40 + 7 * 40 - 200);
+    assert_eq!(solver.node_rect(line).y, 40 + 7 * 40 - 200);
     let hit = solver
         .hit_test_text_pos(400, 150, true, false, &mut DeterministicAtlas::default())
         .map(|hit| hit.pos.element_index);
@@ -12519,7 +12511,7 @@ fn a_fragment_lands_at_the_start_of_each_container_below_a_sticky_bar_and_at_the
     assert_eq!(scrolls.find_offset(TARGET_LIST), [0, 200]);
     assert_eq!(scrolls.find_offset(TARGET_PAGE), [0, 100]);
     let row = find_element(&solver, item_id(TARGET_ROW_ID_NAME, 5));
-    assert_eq!(solver.get_node_rect(row).y, 40);
+    assert_eq!(solver.node_rect(row).y, 40);
 
     scrolls.arm_target(ScrollTarget::from_fragment("target_cell-1"), false);
     solve_and_keep(&mut solver, &mut scrolls, None);
@@ -12856,7 +12848,7 @@ fn a_virtual_list_places_its_rows_below_the_rows_it_leaves_out_and_its_scroller_
         4000 + 10 * 40 + 2000
     );
     assert_eq!(solver.calculate_max_scroll(&record)[VERTICAL], 6400 - 300);
-    let read_y = |id: u64| solver.get_node_rect(find_element(&solver, id)).y;
+    let read_y = |id: u64| solver.node_rect(find_element(&solver, id)).y;
     let first_y = read_y(item_id(VIRTUAL_ROW_ID_NAME, 100));
     assert_eq!(first_y - read_y(VIRTUAL_LIST), 4000);
     assert_eq!(first_y - read_y(VIRTUAL_BOX), 4000 - 3950);
@@ -12868,7 +12860,7 @@ fn a_virtual_list_places_its_rows_below_the_rows_it_leaves_out_and_its_scroller_
         solve_scrolled(&mut solver, &scrolls, &mut []);
         let content = solver.calculate_scroll_content(&find_record(&solver, VIRTUAL_BOX));
         let rects: Vec<NodeRect> = (0..solver.elements().len())
-            .map(|index| solver.get_node_rect(index))
+            .map(|index| solver.node_rect(index))
             .collect();
         (content, rects)
     };
@@ -12915,7 +12907,7 @@ fn a_sticky_bar_before_a_virtual_list_stays_at_the_top_at_every_scroll_of_the_pa
     for offset in [0, 3000, 5850, i32::MAX] {
         let scrolls = ScrollStates::with_offset(VIRTUAL_PAGE, VERTICAL, offset);
         solve_scrolled(&mut solver, &scrolls, &mut []);
-        let head_y = solver.get_node_rect(find_element(&solver, VIRTUAL_HEAD)).y;
+        let head_y = solver.node_rect(find_element(&solver, VIRTUAL_HEAD)).y;
         assert_eq!(head_y, 0, "{offset}");
     }
     let record = find_record(&solver, VIRTUAL_PAGE);
@@ -12934,7 +12926,7 @@ fn a_new_range_whose_estimate_is_short_keeps_its_rows_on_screen_with_one_correct
     });
     solve_and_keep(&mut solver, &mut scrolls, None);
     let row = item_id(VIRTUAL_ROW_ID_NAME, 101);
-    let read_row_y = |solver: &LayoutSolver| solver.get_node_rect(find_element(solver, row)).y;
+    let read_row_y = |solver: &LayoutSolver| solver.node_rect(find_element(solver, row)).y;
     let on_screen = read_row_y(&solver);
     let list = virtual_list([3500, 2000]);
     for frame in 0..2 {
@@ -12980,12 +12972,12 @@ fn a_window_at_its_bounds_at_a_scale_of_2500_permille_cuts_the_list_at_max_px() 
     let scrolls = ScrollStates::with_offset(VIRTUAL_BOX, VERTICAL, i32::MAX);
     solve_scrolled(&mut solver, &scrolls, &mut []);
     let record = find_record(&solver, VIRTUAL_BOX);
-    let box_h = solver.get_node_rect(find_element(&solver, VIRTUAL_BOX)).h;
+    let box_h = solver.node_rect(find_element(&solver, VIRTUAL_BOX)).h;
     assert_eq!(box_h, 750);
-    assert_eq!(solver.get_node_rect(find_element(&solver, VIRTUAL_LIST)).h, MAX_PX);
+    assert_eq!(solver.node_rect(find_element(&solver, VIRTUAL_LIST)).h, MAX_PX);
     assert_eq!(solver.calculate_scroll_content(&record)[VERTICAL], MAX_PX);
     assert_eq!(record.offset[VERTICAL], MAX_PX - box_h);
-    let read_y = |id: u64| solver.get_node_rect(find_element(&solver, id)).y;
+    let read_y = |id: u64| solver.node_rect(find_element(&solver, id)).y;
     let first_y = read_y(item_id(VIRTUAL_ROW_ID_NAME, 0));
     assert_eq!(first_y - read_y(VIRTUAL_LIST), MAX_PX);
 }
@@ -13055,7 +13047,7 @@ fn a_page_of_the_host_lays_out_a_virtual_list_as_pass0_does() {
         let scrolls = scrolls.add_offset(0, VERTICAL, 700);
         solve_scrolled(solver, &scrolls, &mut []);
         let rects: Vec<NodeRect> = (0..solver.elements().len())
-            .map(|index| solver.get_node_rect(index))
+            .map(|index| solver.node_rect(index))
             .collect();
         let records = solver.scroll_containers();
         let contents: Vec<[i32; 2]> = (records.iter())
@@ -13143,10 +13135,10 @@ fn an_expand_h_child_of_a_virtual_list_takes_none_of_the_rows_it_leaves_out() {
             });
         });
         solve_scrolled(&mut solver, &ScrollStates::default(), &mut []);
-        let list_y = solver.get_node_rect(find_element(&solver, VIRTUAL_LIST)).y;
+        let list_y = solver.node_rect(find_element(&solver, VIRTUAL_LIST)).y;
         let read_y = |row: u32| {
             let index = find_element(&solver, item_id(VIRTUAL_ROW_ID_NAME, row));
-            solver.get_node_rect(index).y - list_y
+            solver.node_rect(index).y - list_y
         };
         (0..5).map(read_y).collect::<Vec<i32>>()
     };
@@ -13242,10 +13234,10 @@ impl VirtualGuest {
 }
 
 pub(crate) fn find_last_row_gap(solver: &LayoutSolver, count: u32) -> Option<i32> {
-    let list = solver.get_node_rect(find_element(solver, VIRTUAL_LIST));
+    let list = solver.node_rect(find_element(solver, VIRTUAL_LIST));
     let last = item_id(VIRTUAL_ROW_ID_NAME, count - 1);
     let index = (solver.elements().iter()).position(|elem| elem.id == last)?;
-    let row = solver.get_node_rect(index);
+    let row = solver.node_rect(index);
     Some(list.y + list.h - (row.y + row.h))
 }
 
@@ -13715,13 +13707,13 @@ fn a_toolbar_one_pixel_too_narrow_drops_every_label_and_hands_the_room_to_its_sp
     let mut solver = LayoutSolver::new();
     write_toolbar(&mut solver);
     solve_at(&mut solver, 310, 0);
-    let widths = |solver: &LayoutSolver| [2, 3, 5, 6, 8].map(|index| solver.get_node_rect(index).w);
+    let widths = |solver: &LayoutSolver| [2, 3, 5, 6, 8].map(|index| solver.node_rect(index).w);
     assert_eq!(widths(&solver), [0, 78, 40, 108, 70]);
     solve_at(&mut solver, 309, 0);
     assert_eq!(widths(&solver), [121, 32, 0, 32, 0]);
-    assert_eq!(solver.get_node_rect(3).x, 237);
-    assert_eq!(solver.get_node_rect(6).x, 277);
-    assert!(solver.get_node_clip(5).is_empty() && solver.get_node_clip(8).is_empty());
+    assert_eq!(solver.node_rect(3).x, 237);
+    assert_eq!(solver.node_rect(6).x, 277);
+    assert!(solver.node_clip(5).is_empty() && solver.node_clip(8).is_empty());
     assert_resized_solve_matches_a_new_solver(write_toolbar, &[400, 309, 150, 309], 400);
 }
 
@@ -13744,18 +13736,18 @@ fn a_stack_drops_its_optional_child_before_it_stacks() {
     let mut solver = LayoutSolver::new();
     write_optional_card(&mut solver);
     solve_at(&mut solver, 500, 0);
-    assert_eq!(solver.get_node_rect(4).x, 336);
-    assert!(!solver.get_node_clip(3).is_empty());
+    assert_eq!(solver.node_rect(4).x, 336);
+    assert!(!solver.node_clip(3).is_empty());
     solve_at(&mut solver, 320, 0);
-    let action = solver.get_node_rect(4);
+    let action = solver.node_rect(4);
     assert_eq!([action.x, action.y], [188, 0]);
-    assert!(solver.get_node_clip(3).is_empty());
-    assert_eq!(solver.get_node_rect(1).h, 16);
+    assert!(solver.node_clip(3).is_empty());
+    assert_eq!(solver.node_rect(1).h, 16);
     solve_at(&mut solver, 220, 0);
-    let action = solver.get_node_rect(4);
+    let action = solver.node_rect(4);
     assert_eq!([action.x, action.y], [0, 24]);
-    assert!(solver.get_node_clip(3).is_empty());
-    assert_eq!(solver.get_node_rect(1).h, 40);
+    assert!(solver.node_clip(3).is_empty());
+    assert_eq!(solver.node_rect(1).h, 40);
     assert_resized_solve_matches_a_new_solver(write_optional_card, &[500, 320, 220, 320], 500);
 }
 
@@ -13781,9 +13773,9 @@ fn a_column_as_wide_as_another_child_keeps_the_optional_parts_inside_it() {
     let mut solver = LayoutSolver::new();
     write_blocked_toolbar(&mut solver);
     solve_at(&mut solver, 650, 0);
-    assert_eq!(solver.get_node_rect(5).w, 100);
-    assert!(!solver.get_node_clip(5).is_empty());
-    assert_eq!(solver.get_node_rect(3).w, 116);
+    assert_eq!(solver.node_rect(5).w, 100);
+    assert!(!solver.node_clip(5).is_empty());
+    assert_eq!(solver.node_rect(3).w, 116);
     assert_resized_solve_matches_a_new_solver(write_blocked_toolbar, &[650, 100], 800);
 }
 
@@ -13806,12 +13798,12 @@ fn a_column_button_loses_the_width_and_the_height_of_its_optional_label() {
     let mut solver = LayoutSolver::new();
     write_ribbon(&mut solver);
     solve_at(&mut solver, 400, 0);
-    let button = solver.get_node_rect(1);
+    let button = solver.node_rect(1);
     assert_eq!([button.w, button.h], [68, 44]);
     solve_at(&mut solver, 300, 0);
-    let button = solver.get_node_rect(1);
+    let button = solver.node_rect(1);
     assert_eq!([button.w, button.h], [32, 32]);
-    assert_eq!(solver.get_node_rect(4).x, 32);
+    assert_eq!(solver.node_rect(4).x, 32);
     assert_resized_solve_matches_a_new_solver(write_ribbon, &[300, 90, 300], 400);
 }
 
@@ -13870,7 +13862,7 @@ fn a_chain_of_rows_in_deficit_widens_back_to_the_boxes_of_a_fresh_solve() {
         write(&mut solver);
         solve_at(&mut solver, 2000, 0);
         let leaf = solver.count_solved_nodes() - 1;
-        assert_eq!(solver.get_node_rect(leaf).w == 0, !is_blocked);
+        assert_eq!(solver.node_rect(leaf).w == 0, !is_blocked);
         assert_resized_solve_matches_a_new_solver(write, &[2000, 1999, 500, 40_000, 3000], 100_000);
     }
 }
@@ -13970,7 +13962,7 @@ fn the_written_element_shows_the_optional_bit_where_the_guest_set_it() {
         solver.set_scale(scale_permille);
         write_hidden_parts(&mut solver);
         solve_at(&mut solver, 240, 0);
-        assert!(solver.get_node_clip(3).is_empty());
+        assert!(solver.node_clip(3).is_empty());
         let flags = [2, 3].map(|index| solver.find_written_element(index).layout_flags & LAYOUT_OPTIONAL);
         assert_eq!(flags, [LAYOUT_OPTIONAL, 0], "{scale_permille}");
     }
@@ -14028,9 +14020,9 @@ fn a_hidden_subtree_does_not_take_the_focus_a_scroll_or_a_watch_or_draw_its_laye
         };
         assert_eq!(read_watch(&solver), hidden);
         for index in 3..visible {
-            let rect = solver.get_node_rect(index);
+            let rect = solver.node_rect(index);
             assert!(
-                solver.get_node_clip(index).is_empty() && [rect.w, rect.h] == [0, 0],
+                solver.node_clip(index).is_empty() && [rect.w, rect.h] == [0, 0],
                 "{index}"
             );
         }
@@ -14099,9 +14091,9 @@ fn a_status_label_under_a_cut_title_hides_when_the_row_does_not_fit_at_the_minim
         write(&mut solver);
         solve_at(&mut solver, 350, 0);
         let label = find_element(&solver, STATUS_LABEL);
-        let actions = solver.get_node_rect(find_element(&solver, STATUS_ACTIONS));
+        let actions = solver.node_rect(find_element(&solver, STATUS_ACTIONS));
         let case = format!("{actions_w} {has_outer_label}");
-        assert_eq!(solver.get_node_clip(label).is_empty(), is_hidden, "{case}");
+        assert_eq!(solver.node_clip(label).is_empty(), is_hidden, "{case}");
         assert_eq!(actions.x + actions.w, 350, "{case}");
         assert_resized_solve_matches_a_new_solver(write, &[900, 350, 600], 350);
     }
@@ -14139,9 +14131,9 @@ fn a_status_label_hides_in_a_row_of_a_stacked_row_or_col() {
             write(&mut solver);
             solve_at(&mut solver, 350, 0);
             let label = find_element(&solver, STATUS_LABEL);
-            let actions = solver.get_node_rect(find_element(&solver, STATUS_ACTIONS));
+            let actions = solver.node_rect(find_element(&solver, STATUS_ACTIONS));
             let case = format!("{name} {has_outer_label}");
-            assert!(solver.get_node_clip(label).is_empty(), "{case}");
+            assert!(solver.node_clip(label).is_empty(), "{case}");
             assert_eq!(actions.x + actions.w, 350, "{case}");
             assert_resized_solve_matches_a_new_solver(write, &[900, 350, 600], 350);
         }
@@ -14167,9 +14159,9 @@ fn a_row_with_a_share_and_an_expanding_child_compacts_to_the_boxes_of_a_fresh_so
     write_shared_row(&mut solver);
     for view_w in [400, 200] {
         solve_at(&mut solver, view_w, 0);
-        let [share, expanding, optional, fixed] = [1, 2, 3, 4].map(|index| solver.get_node_rect(index));
+        let [share, expanding, optional, fixed] = [1, 2, 3, 4].map(|index| solver.node_rect(index));
         assert_eq!(share.w, view_w * 300 / 1000);
-        assert!(solver.get_node_clip(3).is_empty() && optional.w == 0);
+        assert!(solver.node_clip(3).is_empty() && optional.w == 0);
         assert_eq!(expanding.x, share.x + share.w + 8);
         assert_eq!(fixed.x, expanding.x + expanding.w + 8);
         assert_resized_solve_matches_a_new_solver(write_shared_row, &[900, view_w, 700], view_w);
@@ -14258,7 +14250,7 @@ fn a_row_shares_its_free_width_by_the_weights_of_its_children() {
         solve_at(&mut solver, view_w, 0);
         let spans: Vec<[i32; 2]> = (2..2 + parts.len())
             .map(|index| {
-                let rect = solver.get_node_rect(index);
+                let rect = solver.node_rect(index);
                 [rect.x, rect.w]
             })
             .collect();
@@ -14298,7 +14290,7 @@ fn a_bound_that_binds_nothing_leaves_the_equal_shares_of_a_row_and_a_column_as_t
     let read_spans = |solver: &LayoutSolver, is_row: bool| {
         (2..6)
             .map(|index| {
-                let rect = solver.get_node_rect(index);
+                let rect = solver.node_rect(index);
                 if is_row { [rect.x, rect.w] } else { [rect.y, rect.h] }
             })
             .collect::<Vec<_>>()
@@ -14337,7 +14329,7 @@ fn a_row_with_no_width_holds_the_content_of_every_weighted_child() {
             });
         });
         solve_at(&mut solver, 1000, 0);
-        let widths = [1, 2, 4].map(|index| solver.get_node_rect(index).w);
+        let widths = [1, 2, 4].map(|index| solver.node_rect(index).w);
         assert_eq!(widths, expected);
     }
 }
@@ -14353,14 +14345,14 @@ fn a_compacted_row_and_a_permille_child_keep_the_weights() {
         ui.element(Style::new().w(200).h(10).optional());
     });
     solve_at(&mut solver, 150, 0);
-    let widths = [1, 2, 3].map(|index| solver.get_node_rect(index).w);
+    let widths = [1, 2, 3].map(|index| solver.node_rect(index).w);
     assert_eq!(widths, [50, 100, 0]);
     solver.begin_host_frame(0).row(Style::new(), |ui| {
         ui.element(Style::new().w_permille(300).grow_w(2).h(10));
         ui.element(Style::new().grow_w(1).h(10));
     });
     solve_at(&mut solver, 400, 0);
-    let widths = [1, 2].map(|index| solver.get_node_rect(index).w);
+    let widths = [1, 2].map(|index| solver.node_rect(index).w);
     assert_eq!(widths, [120, 280]);
 }
 
@@ -14377,7 +14369,7 @@ fn a_column_shares_its_free_height_by_the_weights_of_its_children() {
     });
     solve_at(&mut solver, 1000, 0);
     let spans = [2, 3].map(|index| {
-        let rect = solver.get_node_rect(index);
+        let rect = solver.node_rect(index);
         [rect.y, rect.h]
     });
     assert_eq!(spans, [[0, 100], [100, 303]]);
@@ -14408,7 +14400,7 @@ fn a_weighted_row_keeps_its_proportions_at_another_scale() {
     let parts = [Style::new().grow_w(1), Style::new().grow_w(2)];
     write_weighted_row(&mut solver, &parts);
     solve_at(&mut solver, 500, 0);
-    let [first, middle] = [2, 3].map(|index| solver.get_node_rect(index).w);
+    let [first, middle] = [2, 3].map(|index| solver.node_rect(index).w);
     assert!((middle - 2 * first).abs() <= 2, "{first} {middle}");
 }
 
@@ -14465,7 +14457,7 @@ fn a_row_of_columns_gives_every_card_one_width_and_its_line_one_height() {
         let boxes: Vec<[i32; 4]> = [2, 4, 6, 8, 10, 12, 13]
             .into_iter()
             .map(|index| {
-                let rect = solver.get_node_rect(index);
+                let rect = solver.node_rect(index);
                 [rect.x, rect.y, rect.w, rect.h]
             })
             .collect();
@@ -14479,7 +14471,7 @@ fn a_row_of_columns_gives_every_card_one_width_and_its_line_one_height() {
             [0, 160, 300, 10],
         ];
         assert_eq!(boxes, expected);
-        assert_eq!(solver.get_node_rect(1).h, 170);
+        assert_eq!(solver.node_rect(1).h, 170);
         assert_resized_solve_matches_a_new_solver(write, &[600, 400, 900], 600);
     }
 }
@@ -14499,7 +14491,7 @@ fn a_row_of_columns_lines_its_cards_up_on_their_first_baseline() {
         });
     });
     solve_at(&mut solver, 600, 0);
-    let [small, large] = [2, 3].map(|index| solver.get_node_rect(index).y);
+    let [small, large] = [2, 3].map(|index| solver.node_rect(index).y);
     assert_eq!(small - large, 11);
 }
 
@@ -14518,7 +14510,7 @@ fn a_row_of_columns_holds_more_columns_than_a_masonry() {
     });
     solve_at(&mut solver, 1200, 0);
     for tile in 0..30 {
-        let rect = solver.get_node_rect(tile + 2);
+        let rect = solver.node_rect(tile + 2);
         let expected = [(tile as i32 % 21) * 57, (tile as i32 / 21) * 18, 49];
         assert_eq!([rect.x, rect.y, rect.w], expected, "tile {tile}");
     }
@@ -14541,7 +14533,7 @@ fn a_host_field_records_a_text_input_with_its_capacity_text_and_index() {
     });
     let input = solver.find_text_input(FILTER).unwrap();
     assert_eq!(solver.elements()[input.index].id, FILTER);
-    assert_eq!((input.capacity, solver.get_field_text(&input)), (64, "chat"));
+    assert_eq!((input.capacity, solver.field_text(&input)), (64, "chat"));
     assert_eq!(solver.frame.text_inputs.len(), 1);
     let next = solver.elements()[input.index + 1];
     assert_ne!(
@@ -14574,7 +14566,7 @@ fn a_status_label_hides_in_a_capped_row_that_an_outer_walk_rolled_back() {
     write(&mut solver);
     solve_at(&mut solver, 350, 0);
     let label = find_element(&solver, STATUS_LABEL);
-    assert!(solver.get_node_clip(label).is_empty());
+    assert!(solver.node_clip(label).is_empty());
     assert_resized_solve_matches_a_new_solver(write, &[900, 350, 600], 350);
 }
 

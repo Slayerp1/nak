@@ -632,7 +632,7 @@ fn find_modal_backdrop(solver: &LayoutSolver) -> Option<usize> {
 }
 
 fn calculate_node_center(solver: &LayoutSolver, index: usize) -> [i32; 2] {
-    let rect = solver.get_node_rect(index);
+    let rect = solver.node_rect(index);
     [rect.x + rect.w / 2, rect.y + rect.h / 2]
 }
 
@@ -2016,7 +2016,7 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
         let route_len = remote.route().len();
         let (net, loads) = connect_client(transports);
         let mut view = View::open_remote(remote, &net, &mut build_memory_pins());
-        assert_eq!(view.get_title(), "hello");
+        assert_eq!(view.format_title(), "hello");
         let (ticket, payload) = wait_for_result(&loads);
         assert!(view.holds_load_ticket(ticket));
         let LoadPayload::Load(outcome) = payload else {
@@ -2024,19 +2024,19 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
         };
         view.finish_load(outcome, &mut build_memory_pins(), false);
 
-        let guest = view.get_guest().expect("the image loads");
-        assert_eq!(view.get_address(), link);
+        let guest = view.guest().expect("the image loads");
+        assert_eq!(view.format_address(), link);
         assert_eq!(
             view.publisher_key().unwrap().format_status().as_deref(),
             Some("Verified")
         );
-        assert_eq!(guest.get_image_len(), packed.image.len());
+        assert_eq!(guest.image_len(), packed.image.len());
         assert_eq!(guest.tx_bytes(), Some(size_of::<Flight1RequestHeader>() + route_len));
         assert_eq!(
             guest.rx_bytes(),
             Some(size_of::<Flight1ResponseHeader>() + "hello".len() + packed.image.len())
         );
-        let timings = guest.get_timings().expect("a remote load keeps its timings");
+        let timings = guest.timings().expect("a remote load keeps its timings");
         assert!(timings.connect_us <= timings.first_byte_us);
         assert!(timings.first_byte_us <= timings.total_us);
         loaded = Some(view);
@@ -2107,8 +2107,8 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
         ..FrameContext::default()
     };
     let has_text = |view: &View, text: &str| {
-        let solver = view.get_solver();
-        (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
+        let solver = view.solver();
+        (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
     };
     view.render(viewport, &mut FrameTimings::default());
     view.render(viewport, &mut FrameTimings::default());
@@ -2124,7 +2124,7 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
     }
     view.render(viewport, &mut FrameTimings::default());
     assert!(has_text(&view, "taken 1"));
-    let rows = view.get_guest().expect("a guest runs").requests().rows();
+    let rows = view.guest().expect("a guest runs").requests().rows();
     let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
     let streams: Vec<_> = (rows.iter())
         .filter(|row| row.op == OP_STREAM_OPEN)
@@ -2178,8 +2178,8 @@ fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_th
             ..FrameContext::default()
         };
         let has_text = |view: &View, text: &str| {
-            let solver = view.get_solver();
-            (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
+            let solver = view.solver();
+            (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
         };
         view.render(viewport, &mut FrameTimings::default());
         assert!(has_text(&view, "loading"), "{transports:?}");
@@ -2230,15 +2230,15 @@ fn a_second_load_of_a_served_app_takes_its_image_from_the_cache_and_draws_the_sa
                 }
             };
             view.finish_load(outcome, &mut pins, false);
-            let guest = view.get_guest().expect("the image loads");
+            let guest = view.guest().expect("the image loads");
             assert_eq!(guest.is_image_cached(), is_second, "{transports:?}");
-            assert_eq!(guest.get_image_len(), packed.image.len(), "{transports:?}");
+            assert_eq!(guest.image_len(), packed.image.len(), "{transports:?}");
             let rx_bytes = guest.rx_bytes().unwrap();
             assert_eq!(rx_bytes < packed.image.len(), is_second, "{transports:?}");
             view.render(viewport, &mut FrameTimings::default());
-            let solver = view.get_solver();
+            let solver = view.solver();
             let texts: Vec<String> = (0..solver.elements().len())
-                .map(|index| solver.get_element_text(index).to_owned())
+                .map(|index| solver.element_text(index).to_owned())
                 .collect();
             frames.push(texts);
         }
@@ -2276,9 +2276,9 @@ fn pipeline_c_a_screenshot_of_a_served_app_with_the_record_draws_the_reply_of_it
     )
     .expect("the screenshot of the app is written");
     drop(base);
-    let solver = view.get_solver();
+    let solver = view.solver();
     let texts: Vec<_> = (0..solver.elements().len())
-        .map(|index| solver.get_element_text(index))
+        .map(|index| solver.element_text(index))
         .collect();
     assert!(texts.contains(&"page 7"), "{texts:?}");
 }
@@ -2465,8 +2465,8 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
         view.finish_load(outcome, pins, false)
     };
     let has_text = |view: &View, text: &str| {
-        let solver = view.get_solver();
-        (0..solver.elements().len()).any(|index| solver.get_element_text(index) == text)
+        let solver = view.solver();
+        (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
     };
 
     let link = server.format_link("/showcase?x=a%20b#y", None);
@@ -2476,12 +2476,12 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
     view.render(viewport, &mut FrameTimings::default());
     assert!(has_text(&view, "/?x=a%20b#y"));
 
-    let solver = view.get_solver();
+    let solver = view.solver();
     let link = (0..solver.elements().len())
-        .find(|&index| solver.get_element_text(index) == "Open the Gallery tab")
+        .find(|&index| solver.element_text(index) == "Open the Gallery tab")
         .expect("the Links card holds the link");
     let target = solver.find_link(link).expect("a link of the Host").unwrap();
-    let guest = view.get_guest().unwrap();
+    let guest = view.guest().unwrap();
     let ResolvedTarget::Nak(GuestAddress::Remote(gallery)) =
         resolve_target(Some((guest.address(), guest.slug())), target).unwrap()
     else {
@@ -2498,15 +2498,15 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
     assert!(!finish(&mut view, &mut pins));
     assert_eq!(view.serial(), serial);
     view.render(viewport, &mut FrameTimings::default());
-    assert!(view.get_address().ends_with("/showcase/gallery"));
-    let solver = view.get_solver();
+    assert!(view.format_address().ends_with("/showcase/gallery"));
+    let solver = view.solver();
     let chosen_section = (0..solver.elements().len()).find(|&index| {
         let element = &solver.elements()[index];
         let is_section = nak_ui::item_index(element.id, "section").is_some();
         is_section && (element.a11y_flags & A11Y_TOGGLED) != 0
     });
     let chosen_section = chosen_section.expect("the section bar marks one section chosen");
-    assert_eq!(solver.get_element_text(chosen_section), "Gallery");
+    assert_eq!(solver.element_text(chosen_section), "Gallery");
     drop(server);
 }
 
@@ -2538,12 +2538,12 @@ fn showcase_served_by_nakd_at_a_fragment_draws_that_section_under_its_bar_in_its
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let view_rect = ClipRect::from_viewport(0, 0, 1280, 800);
     view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut primitives);
-    let solver = view.get_solver();
+    let solver = view.solver();
     let find_rect = |id: u64| {
         let index = (solver.elements().iter()).position(|element| element.id == id);
-        solver.get_node_rect(index.expect("the frame holds the element"))
+        solver.node_rect(index.expect("the frame holds the element"))
     };
-    let bar = solver.get_node_rect(find_sticky_bar(solver.elements()));
+    let bar = solver.node_rect(find_sticky_bar(solver.elements()));
     assert!(view.read_root_scroll() > 0);
     assert_eq!(find_rect(SHOWCASE_GALLERY).y, bar.y + bar.h);
     drop(server);
@@ -2564,9 +2564,9 @@ fn a_folder_without_index_served_by_nakd_lists_its_apps_and_a_row_loads_its_app(
     let mut pins = build_memory_pins();
     let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
     wait_for_load(&mut view, &loads, &mut pins);
-    assert!(view.get_catalog().is_some(), "the root gives the catalog");
+    assert!(view.catalog().is_some(), "the root gives the catalog");
     view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
-    let solver = view.get_solver();
+    let solver = view.solver();
     let targets: Vec<String> = (0..solver.elements().len())
         .filter_map(|index| solver.find_link(index)?.ok().map(str::to_owned))
         .collect();
@@ -2587,7 +2587,7 @@ fn a_folder_without_index_served_by_nakd_lists_its_apps_and_a_row_loads_its_app(
     };
     view.start_load(request, &net, &mut pins);
     wait_for_load(&mut view, &loads, &mut pins);
-    assert_eq!(view.get_guest().map(|guest| guest.slug()), Some("hello"));
+    assert_eq!(view.guest().map(|guest| guest.slug()), Some("hello"));
     drop(server);
 }
 
@@ -2657,7 +2657,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         crash(&mut view);
         view
     };
-    let read_banner = |view: &View| view.get_banner().expect("the guest stopped").text;
+    let read_banner = |view: &View| view.build_banner().expect("the guest stopped").text;
     let names_render = |view: &View| read_banner(view).contains("(nak_render+0x");
 
     let mut local = View::open_file(&dir.join("named.nak"), ROOT_ROUTE).expect("open the local guest");
@@ -2910,24 +2910,24 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         solver.elements()[bar].layout_flags & PLACEMENT_MASK,
         PLACEMENT_STICKY_Y << PLACEMENT_SHIFT
     );
-    let bar_rect = solver.get_node_rect(bar);
+    let bar_rect = solver.node_rect(bar);
     assert_eq!([bar_rect.x, bar_rect.y, bar_rect.w, bar_rect.h], [16, 0, 1248, 66]);
-    assert_eq!(solver.get_node_rect(bar_row).h, 38);
-    let card0_rect = solver.get_node_rect(panels[0]);
+    assert_eq!(solver.node_rect(bar_row).h, 38);
+    let card0_rect = solver.node_rect(panels[0]);
     assert_eq!([card0_rect.x, card0_rect.y, card0_rect.w], [16, 66, 220]);
-    let card_heights: Vec<i32> = panels[..8].iter().map(|&panel| solver.get_node_rect(panel).h).collect();
+    let card_heights: Vec<i32> = panels[..8].iter().map(|&panel| solver.node_rect(panel).h).collect();
     assert_eq!(card_heights, [162, 255, 221, 172, 248, 172, 299, 248]);
 
     solve_view(&mut solver, view_rect, DASHBOARD_SCROLL_Y);
-    let scrolled_bar = solver.get_node_rect(bar);
+    let scrolled_bar = solver.node_rect(bar);
     assert_eq!([scrolled_bar.y, scrolled_bar.h], [0, 66]);
-    assert_eq!(solver.get_node_rect(panels[0]).y, 66 - DASHBOARD_SCROLL_Y);
+    assert_eq!(solver.node_rect(panels[0]).y, 66 - DASHBOARD_SCROLL_Y);
 
     let narrow_rect = ClipRect::from_viewport(0, 0, i32::from(DASHBOARD_NARROW_VIEW_W), i32::from(DASHBOARD_VIEW_H));
     solve_view(&mut solver, narrow_rect, 0);
-    let narrow_bar = solver.get_node_rect(bar);
-    assert!(solver.get_node_rect(bar_row).h > 38, "the bar wraps to a second line");
-    assert_eq!(solver.get_node_rect(panels[0]).y, narrow_bar.y + narrow_bar.h);
+    let narrow_bar = solver.node_rect(bar);
+    assert!(solver.node_rect(bar_row).h > 38, "the bar wraps to a second line");
+    assert_eq!(solver.node_rect(panels[0]).y, narrow_bar.y + narrow_bar.h);
 }
 
 // Catches a dashboard at its card limit that overflows the Frame Arena and drops the last cards with no message, as 25,000
@@ -3055,14 +3055,14 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     render_frame(&mut instance, &mut solver, open);
     solve_view(&mut solver, view_rect, SHOWCASE_SCROLL_Y);
     assert!(solver.calculate_root_content_h() > view_h);
-    assert!(solver.get_node_rect(1).y < 0);
+    assert!(solver.node_rect(1).y < 0);
     let backdrop = find_modal_backdrop(&solver).expect("Open Modal opens the modal again");
-    let rect = solver.get_node_rect(backdrop);
+    let rect = solver.node_rect(backdrop);
     assert_eq!([rect.x, rect.y, rect.w, rect.h], [0, 0, view_w, view_h]);
     for [x, y] in [[0, 0], [view_w - 1, 0], [0, view_h - 1], [view_w - 1, view_h - 1]] {
         assert_eq!(solver.hit_test(x, y), backdrop_id);
     }
-    assert_eq!(solver.get_node_rect(find_sticky_bar(solver.elements())).y, 0);
+    assert_eq!(solver.node_rect(find_sticky_bar(solver.elements())).y, 0);
     let open_button = find_element_by_text(&instance, &solver, "Open Modal");
     let [x, y] = calculate_node_center(&solver, open_button);
     assert_eq!(solver.hit_test(x, y), backdrop_id);
@@ -3083,9 +3083,9 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
     let view_rect = ClipRect::from_viewport(0, 0, i32::from(SHOWCASE_VIEW_W), i32::from(SHOWCASE_VIEW_H));
     render_frame(&mut instance, &mut solver, viewport);
     solve_view(&mut solver, view_rect, 0);
-    let rect = |solver: &LayoutSolver, id: u64| solver.get_node_rect(find_element(solver, id));
+    let rect = |solver: &LayoutSolver, id: u64| solver.node_rect(find_element(solver, id));
     let [map_y, table_y] = [SHOWCASE_MAP, SHOWCASE_TABLE].map(|id| rect(&solver, id).y);
-    let bar_h = solver.get_node_rect(find_sticky_bar(solver.elements())).h;
+    let bar_h = solver.node_rect(find_sticky_bar(solver.elements())).h;
 
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let map_scroll = map_y - bar_h - 10;
@@ -3096,7 +3096,7 @@ fn showcase_bar_and_table_headers_stay_in_view_at_any_scroll() {
     solver.solve(view_rect, &scrolls, 0, 0, 0, None, None, fonts, &mut primitives);
     let map = rect(&solver, SHOWCASE_MAP);
     let [port_x, port_y, port_bottom] = [map.x, map.y, map.y + map.h];
-    assert_eq!(solver.get_node_rect(find_sticky_bar(solver.elements())).y, 0);
+    assert_eq!(solver.node_rect(find_sticky_bar(solver.elements())).y, 0);
     assert_eq!(rect(&solver, SHOWCASE_MAP_HEADER).y, port_y);
     let corner = rect(&solver, SHOWCASE_MAP_CORNER);
     assert_eq!([corner.x, corner.y], [port_x, port_y]);
@@ -3136,16 +3136,16 @@ fn showcase_bar_takes_the_pointer_from_a_control_that_scrolled_under_it() {
     render_frame(&mut instance, &mut solver, viewport);
     solve_view(&mut solver, view_rect, 0);
     let bar = find_sticky_bar(solver.elements());
-    let bar_rect = solver.get_node_rect(bar);
+    let bar_rect = solver.node_rect(bar);
     let controls: Vec<(usize, i32)> = (0..solver.elements().len())
         .filter(|&index| solver.is_pointer_target(index) && solver.elements()[index].id != 0)
-        .map(|index| (index, solver.get_node_rect(index).y))
+        .map(|index| (index, solver.node_rect(index).y))
         .filter(|&(_, y)| y >= bar_rect.y + bar_rect.h)
         .collect();
     let mut found = None;
     for (control, control_y) in controls {
         solve_view(&mut solver, view_rect, control_y - bar_rect.y);
-        let [bar_now, under] = [bar, control].map(|index| solver.get_node_rect(index));
+        let [bar_now, under] = [bar, control].map(|index| solver.node_rect(index));
         let xs = under.x.max(bar_now.x)..(under.x + under.w).min(bar_now.x + bar_now.w);
         let ys = under.y.max(bar_now.y)..(under.y + under.h).min(bar_now.y + bar_now.h);
         found = (ys.step_by(2))
@@ -3178,8 +3178,8 @@ fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_wa
     solve_view(&mut solver, view_rect, 0);
     find_element_by_text(&instance, &solver, "400 / 1000");
     let label = find_element_by_text(&instance, &solver, "Animate");
-    let label_y = solver.get_node_rect(label).y;
-    let bar_h = solver.get_node_rect(find_sticky_bar(solver.elements())).h;
+    let label_y = solver.node_rect(label).y;
+    let bar_h = solver.node_rect(find_sticky_bar(solver.elements())).h;
     solve_view(&mut solver, view_rect, label_y - bar_h);
     let [x, y] = calculate_node_center(&solver, label);
     let animate = solver.hit_test(x, y);
@@ -3289,7 +3289,7 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
     let Some(mut base) = open_test_gpu() else {
         return;
     };
-    eprintln!("gpu\t{}, {}", base.get_name_of_gpu(), base.get_driver_info());
+    eprintln!("gpu\t{}, {}", base.name_of_gpu(), base.driver_info());
     let mut instance = create_guest_instance("hello");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
@@ -3686,7 +3686,7 @@ fn pipeline_c_each_picture_lights_the_pixels_of_its_fit_over_its_background() {
             .all(|(&channel, wanted)| channel.abs_diff(wanted) <= CHANNEL_TOLERANCE)
     };
     let collect_box = |index: usize| {
-        let NodeRect { x, y, w, h } = solver.get_node_rect(index);
+        let NodeRect { x, y, w, h } = solver.node_rect(index);
         (y..y + h)
             .flat_map(|row| (x..x + w).map(move |column| read_rgba(column, row)))
             .collect::<Vec<_>>()
@@ -3734,7 +3734,7 @@ fn pipeline_c_each_picture_lights_the_pixels_of_its_fit_over_its_background() {
             colors.iter().find(|&&color| !is_within(color, expected))
         );
     }
-    let NodeRect { x, y, w, h } = solver.get_node_rect(6);
+    let NodeRect { x, y, w, h } = solver.node_rect(6);
     let blur = f64::from(FIT_SHADOW_BLUR);
     let past_edge = 1.5;
     let ramp = ((past_edge + blur) / (2.0 * blur)).clamp(0.0, 1.0);
@@ -3830,7 +3830,7 @@ fn pipeline_c_each_encoded_format_draws_its_decoded_pixels_and_a_smaller_draw_sa
     let small = (5, 0, 1, ENCODED_SMALL_SIZE, calculate_level_bytes(whole));
     for (element, file, scale, [width, height], level_start) in large.into_iter().chain([small]) {
         let decoded = decode_levels(FILES[file], parse_header(FILES[file]).unwrap(), 0).unwrap();
-        let rect = solver.get_node_rect(element);
+        let rect = solver.node_rect(element);
         for y in 0..i32::from(height) {
             for x in 0..i32::from(width) {
                 let at = level_start + (y as usize * usize::from(width) + x as usize) * 4;

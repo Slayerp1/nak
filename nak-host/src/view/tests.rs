@@ -230,7 +230,7 @@ pub(crate) fn open_catalog_view(address: &str, apps: Vec<CatalogApp>, pins: &mut
 }
 
 pub(crate) fn count_catalog_links(view: &View) -> usize {
-    let elements = view.get_solver().elements();
+    let elements = view.solver().elements();
     elements.iter().filter(|element| element.role == ROLE_LINK).count()
 }
 
@@ -247,7 +247,7 @@ pub(crate) fn find_pin_failure_button(view: &View, action: PinFailureAction) -> 
 }
 
 pub(crate) fn has_page_text(view: &View, text: &str) -> bool {
-    (0..view.solver.elements().len()).any(|index| view.solver.get_element_text(index).contains(text))
+    (0..view.solver.elements().len()).any(|index| view.solver.element_text(index).contains(text))
 }
 
 pub(crate) fn build_image_table() -> ImageTable {
@@ -282,7 +282,7 @@ impl View {
     pub(crate) fn scroll_root_to_element(&mut self, id: u64) {
         let elements = self.solver.elements();
         let index = elements.iter().position(|element| element.id == id);
-        let y = self.solver.get_node_rect(index.expect("the frame shows the element")).y;
+        let y = self.solver.node_rect(index.expect("the frame shows the element")).y;
         self.scroll_root_to(y);
     }
 
@@ -366,7 +366,7 @@ impl View {
 
     pub(crate) fn is_fetching_symbol_table(&self) -> bool {
         matches!(
-            self.get_guest().map(|guest| &guest.fault_symbol),
+            self.guest().map(|guest| &guest.fault_symbol),
             Some(FaultSymbol::LookingUp { .. })
         )
     }
@@ -392,12 +392,12 @@ impl View {
     }
 
     pub(crate) fn read_guest_frame_context(&self) -> FrameContext {
-        self.get_guest_instance().view().read_frame_context()
+        self.guest_instance().view().read_frame_context()
     }
 
     /// The splice the last frame of the guest received, read back from the start of its input region.
     pub(crate) fn read_guest_splice(&self) -> Option<SentSplice> {
-        let arena = self.get_guest_instance().view();
+        let arena = self.guest_instance().view();
         let context = arena.read_frame_context();
         let splice_flags = nak_abi::frame::FRAME_INPUT_TEXT_EDITED | nak_abi::frame::FRAME_INPUT_TEXT_SUBMITTED;
         if context.input_flags & splice_flags == 0 {
@@ -416,7 +416,7 @@ impl View {
 
     /// The events the last frame of the guest received, read back from its input region.
     pub(crate) fn read_guest_events(&self) -> Vec<SentEvent> {
-        let arena = self.get_guest_instance().view();
+        let arena = self.guest_instance().view();
         let context = arena.read_frame_context();
         let events: Vec<nak_abi::event::InputEvent> =
             self.read_guest_array(context.events_offset, context.events_count);
@@ -479,14 +479,14 @@ impl View {
         let solver = &self.solver;
         (solver.elements().iter().enumerate())
             .find(|&(index, element)| {
-                item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some() && solver.get_element_text(index) == label
+                item_index(element.id, SHOWCASE_SECTION_ID_NAME).is_some() && solver.element_text(index) == label
             })
             .map(|(_, element)| element.id)
             .unwrap_or_else(|| panic!("the showcase has the section {label}"))
     }
 
     fn collect_waiting_cqes(&self) -> Vec<Cqe> {
-        let Some(guest) = self.get_guest() else {
+        let Some(guest) = self.guest() else {
             return Vec::new();
         };
         (guest.net.as_ref()).map_or_else(Vec::new, |net| {
@@ -495,18 +495,18 @@ impl View {
     }
 
     fn read_guest_array<T: Pod>(&self, offset: u32, count: u32) -> Vec<T> {
-        let arena = self.get_guest_instance().view();
+        let arena = self.guest_instance().view();
         let len = count * size_of::<T>() as u32;
         read_pod_array(arena.slice(offset, len, 0).unwrap_or_default())
     }
 
     fn read_heap_offset(&self) -> u32 {
-        let header = self.get_guest().unwrap().read_header();
+        let header = self.guest().unwrap().read_header();
         SectionLayout::from_header(&header).unwrap().heap_offset
     }
 
-    fn get_guest_instance(&self) -> &NakInstance {
-        match self.get_guest().map(|guest| &guest.instance) {
+    fn guest_instance(&self) -> &NakInstance {
+        match self.guest().map(|guest| &guest.instance) {
             Some(InstanceState::Ready { instance, .. })
             | Some(InstanceState::InFlight {
                 returned: Some(RenderJob { instance, .. }),
@@ -734,7 +734,7 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
     };
     assert_eq!(fault.trap, SandboxTrap::GuestPanic);
     assert_eq!(timings.guest_fuel.instructions, 0);
-    let text = panicked.get_banner().unwrap().text;
+    let text = panicked.build_banner().unwrap().text;
     assert!(!text.contains("instructions"), "{text}");
 }
 
@@ -845,7 +845,7 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
     let render = |view: &mut View, image: &[u8]| {
         view.replace_guest_instance(image);
         view.render(FrameContext::default(), &mut FrameTimings::default());
-        view.get_title().into_owned()
+        view.format_title().into_owned()
     };
     let mut view = open(Some("Level"));
     assert_eq!(render(&mut view, &titled), "E1M1: Hangar");
@@ -881,7 +881,7 @@ fn the_label_of_a_view_on_stderr_is_its_manifest_title_its_file_or_its_slug() {
     for (static_title, label) in [(Some("Level"), "Level"), (None, "level")] {
         let mut view = open(static_title);
         view.render(FrameContext::default(), &mut FrameTimings::default());
-        assert_eq!(view.get_title(), "E1M1: Hangar");
+        assert_eq!(view.format_title(), "E1M1: Hangar");
         assert_eq!(view.console().label(), label);
     }
     assert_eq!(View::from_page(HostPage::Settings).console().label(), "about:settings");
@@ -916,7 +916,7 @@ fn the_scroll_of_a_page_stops_at_its_content() {
     let view_rect = ClipRect::from_viewport(0, 72, 1280, 300);
     let fonts = &mut HostFonts::new();
     licenses.solve(view_rect, -1, -1, fonts, &mut []);
-    let content_h = licenses.get_solver().calculate_root_content_h();
+    let content_h = licenses.solver().calculate_root_content_h();
     assert!(content_h > 300);
     assert_eq!(licenses_end, content_h - 300);
 }
@@ -937,7 +937,7 @@ fn the_scroll_thumb_spans_the_pane_keeps_its_minimum_and_moves_the_content_by_it
     let mut licenses = open_page(HostPage::Licenses, LICENSES_VIEW_H);
     let bar = licenses.find_root_bar(VERTICAL).unwrap();
     let min_px = i32::from(crate::scroll::SCROLL_THUMB_MIN_PX);
-    let content_h = licenses.get_solver().calculate_root_content_h();
+    let content_h = licenses.solver().calculate_root_content_h();
     let range = content_h - LICENSES_VIEW_H;
     assert!(
         LICENSES_VIEW_H * LICENSES_VIEW_H / content_h < min_px,
@@ -1012,8 +1012,8 @@ fn a_remote_guest_without_a_manifest_title_takes_its_slug_and_the_root_app_its_h
         let remote = RemoteAddress::parse("nak://127.0.0.1:1/docs/page").unwrap();
         let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
         view.finish_load(Ok(build_fetched_app(publisher, slug)), &mut build_memory_pins(), false);
-        assert!(view.get_guest().is_some(), "{slug:?} {:?}", view.state);
-        assert_eq!(view.get_title(), title, "{slug:?}");
+        assert!(view.guest().is_some(), "{slug:?} {:?}", view.state);
+        assert_eq!(view.format_title(), title, "{slug:?}");
     }
 }
 
@@ -1193,7 +1193,7 @@ fn a_completion_body_lands_in_the_heap_in_the_frame_its_cqe_reaches_the_guest() 
     assert_eq!((cqes[0].user_data, cqes[0].bytes_written), (1, 64));
     assert_eq!(view.read_guest_array::<u8>(heap, 8), vec![0; 8]);
     assert_eq!(view.read_guest_array::<u8>(heap + 8, 64), body);
-    let net = view.get_guest().unwrap().net.as_ref().unwrap();
+    let net = view.guest().unwrap().net.as_ref().unwrap();
     assert_eq!(net.held_bytes(), [2, 64]);
 }
 
@@ -1326,7 +1326,7 @@ fn the_log_lines_of_a_frame_that_panicked_reach_the_console_without_its_other_re
     };
     assert_eq!(fault.trap, SandboxTrap::GuestPanic);
     assert_eq!(read_lines(&visible), expected);
-    assert!(visible.get_guest().unwrap().requests().rows().is_empty());
+    assert!(visible.guest().unwrap().requests().rows().is_empty());
     assert!(visible.sqes.is_empty());
 
     let mut hidden = open_image(image);
@@ -1346,7 +1346,7 @@ fn the_end_of_an_instance_marks_its_open_calls_as_cancelled_in_the_log() {
     view.apply_test_requests(&[build_request(OP_QUERY, 1)]);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     assert!(matches!(view.state, ViewState::Failed(_)));
-    let rows = view.get_guest().unwrap().requests().rows();
+    let rows = view.guest().unwrap().requests().rows();
     let outcomes: Vec<_> = rows.iter().map(|row| row.outcome).collect();
     assert_eq!(outcomes, [CQE_OUTCOME_CANCELLED]);
 }
@@ -1530,14 +1530,14 @@ fn a_route_request_pushes_once_for_each_activation_and_writes_a_refused_route_in
     view.has_immediate_input = false;
     view.input.has_push_activation = true;
     view.apply_sqes(&mut build_route_list(b"/a", 0), false, false);
-    assert_eq!(view.get_guest().unwrap().route, "/a");
+    assert_eq!(view.guest().unwrap().route, "/a");
     assert_eq!(previous_address(&view), Some(start.clone()));
     assert!(!view.input.has_push_activation && !view.has_immediate_input);
     assert!(view.pending_scroll.is_none());
 
     view.render(FrameContext::default(), &mut FrameTimings::default());
     view.apply_sqes(&mut build_route_list(b"?page=2", 0), false, false);
-    assert_eq!(view.get_guest().unwrap().route, "/a?page=2");
+    assert_eq!(view.guest().unwrap().route, "/a?page=2");
     assert_eq!(previous_address(&view), Some(start.clone()));
     assert!(view.pending_scroll.is_none() && view.input.scrolls.target().is_none());
 
@@ -1557,7 +1557,7 @@ fn a_route_request_pushes_once_for_each_activation_and_writes_a_refused_route_in
         view.apply_sqes(list, false, false);
     }
     assert_eq!(view.console().lines().len(), lines + refused.len());
-    assert_eq!(view.get_guest().unwrap().route, "/a?page=2");
+    assert_eq!(view.guest().unwrap().route, "/a?page=2");
     assert_eq!(view.route_changes, changes);
     assert!(view.input.has_push_activation);
 }
@@ -1573,7 +1573,7 @@ fn a_frame_dispatched_before_a_press_replaces_and_the_frame_of_the_press_pushes(
     early.run();
     early.sqes = build_route_list(b"/early", 0);
     view.adopt_render(early, None, &mut FrameTimings::default());
-    assert_eq!(view.get_guest().unwrap().route, "/early");
+    assert_eq!(view.guest().unwrap().route, "/early");
     assert!(view.history().peek(-1).is_none());
     assert!(view.input.has_push_activation);
     let early_address = view.to_entry().address;
@@ -1582,7 +1582,7 @@ fn a_frame_dispatched_before_a_press_replaces_and_the_frame_of_the_press_pushes(
     pressed.run();
     pressed.sqes = build_route_list(b"/pressed", 0);
     view.adopt_render(pressed, None, &mut FrameTimings::default());
-    assert_eq!(view.get_guest().unwrap().route, "/pressed");
+    assert_eq!(view.guest().unwrap().route, "/pressed");
     let previous = view.history().peek(-1).map(|entry| entry.address.clone());
     assert_eq!(previous, Some(early_address));
     assert!(!view.input.has_push_activation);
@@ -1607,14 +1607,14 @@ fn a_navigation_of_the_guest_during_a_load_that_steps_replaces_its_entry() {
     view.start_load(back, &net, &mut pins);
     view.input.has_push_activation = true;
     view.apply_sqes(&mut build_route_list(b"/guest", 0), false, false);
-    assert_eq!(view.get_guest().unwrap().route, "/guest");
+    assert_eq!(view.guest().unwrap().route, "/guest");
     let guest_entry = view.to_entry().address;
     let previous = view.history().peek(-1).map(|entry| entry.address.clone());
     assert_eq!(previous, Some(first.clone()));
 
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     assert!(!view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins, false));
-    assert_eq!(view.get_guest().unwrap().route, ROUTED_GUEST_ROUTE);
+    assert_eq!(view.guest().unwrap().route, ROUTED_GUEST_ROUTE);
     assert!(view.history().peek(-1).is_none());
     let next = view.history().peek(1).map(|entry| entry.address.clone());
     assert_eq!(next, Some(guest_entry));
@@ -1639,7 +1639,7 @@ fn a_route_request_of_a_hidden_view_changes_its_route_and_leaves_a_waiting_load(
     hidden.run();
     hidden.sqes = build_route_list(b"/hidden", 0);
     view.adopt_hidden_render(hidden, HIDDEN_RUN_US);
-    assert_eq!(view.get_guest().unwrap().route, "/hidden");
+    assert_eq!(view.guest().unwrap().route, "/hidden");
     assert!(view.pending_load.is_some());
 }
 
@@ -1707,13 +1707,13 @@ fn a_frame_drawn_before_a_route_change_of_the_host_keeps_its_requests_and_drops_
     list.push(build_request(OP_QUERY, 1), b"/a");
     stale.sqes = list;
     view.adopt_render(stale, None, &mut FrameTimings::default());
-    assert_eq!(view.get_guest().unwrap().route, "/host");
+    assert_eq!(view.guest().unwrap().route, "/host");
     let previous = view.history().peek(-1).map(|entry| entry.address.clone());
     assert_eq!(previous, entry_before);
     assert_eq!(view.history().peek(0).map(|entry| &entry.address), Some(&host_address));
     assert!(view.input.has_push_activation);
     assert_eq!(view.input.scrolls.target(), None);
-    assert_eq!(view.get_guest().unwrap().requests().rows().len(), 1);
+    assert_eq!(view.guest().unwrap().requests().rows().len(), 1);
 }
 
 // Catches a first frame of an instance that leaves a route change made before it untold, so the next frame tells it again,
@@ -1741,7 +1741,7 @@ fn the_first_frame_of_an_instance_tells_a_route_change_made_before_it() {
         }
         view.adopt_render(opening, None, &mut FrameTimings::default());
         let route = if navigates { "/guest" } else { "/host" };
-        assert_eq!(view.get_guest().unwrap().route, route);
+        assert_eq!(view.guest().unwrap().route, route);
         if !navigates {
             let next = dispatch_routed_job(&mut view);
             assert_eq!(next.context.input_flags & FRAME_INPUT_ROUTE_CHANGED, 0);
@@ -1793,7 +1793,7 @@ fn a_click_frame_that_navigates_to_a_new_path_resets_and_lands_at_the_element_it
     list.push(scroll, &[]);
     click.sqes = list;
     view.adopt_render(click, None, &mut FrameTimings::default());
-    assert_eq!(view.get_guest().unwrap().route, "/other");
+    assert_eq!(view.guest().unwrap().route, "/other");
     let previous = view.history().peek(-1).map(|entry| entry.address.clone());
     assert_eq!(previous, entry_before);
     assert_eq!(view.input.scrolls.find_offset(ANCHORED_PAGE), [0; 2]);
@@ -1802,7 +1802,7 @@ fn a_click_frame_that_navigates_to_a_new_path_resets_and_lands_at_the_element_it
     write_page(&mut view);
     solve_list_view(&mut view, view_rect);
     assert_eq!(view.input.scrolls.target(), None);
-    let row_rect = view.solver.get_node_rect(find_element(&view.solver, row));
+    let row_rect = view.solver.node_rect(find_element(&view.solver, row));
     assert!(row_rect.y >= view_rect.min_y && row_rect.y + row_rect.h <= view_rect.max_y);
 }
 
@@ -1826,7 +1826,7 @@ fn a_replace_of_the_guest_keeps_the_offsets_for_a_fragment_and_for_a_new_path() 
         assert_eq!(view.input.scrolls.find_offset(ANCHORED_PAGE), [0, 300]);
         assert!(view.pending_scroll.is_none() && view.input.scrolls.target().is_none());
     }
-    assert_eq!(view.get_guest().unwrap().route, "/new");
+    assert_eq!(view.guest().unwrap().route, "/new");
 }
 
 // Catches a replace of the guest, or a navigation without an activation, in the frame that tells a link of the Host that
@@ -1842,7 +1842,7 @@ fn a_replace_of_the_same_path_in_the_frame_that_tells_a_link_keeps_the_fragment_
         told.run();
         told.sqes = build_route_list(b"/docs", flags);
         view.adopt_render(told, None, &mut FrameTimings::default());
-        assert_eq!(view.get_guest().unwrap().route, "/docs");
+        assert_eq!(view.guest().unwrap().route, "/docs");
         assert_eq!(
             view.input.scrolls.target(),
             Some(&ScrollTarget::from_fragment("install")),
@@ -1869,7 +1869,7 @@ fn a_hidden_replace_of_the_same_path_keeps_the_offsets_a_back_left_waiting() {
     hidden.run();
     hidden.sqes = build_route_list(b"?x=2", 0);
     view.adopt_hidden_render(hidden, HIDDEN_RUN_US);
-    assert_eq!(view.get_guest().unwrap().route, "/level?x=2");
+    assert_eq!(view.guest().unwrap().route, "/level?x=2");
     let waiting = view.pending_scroll.as_ref().and_then(|pending| pending.target.as_ref());
     let keeps_offset = matches!(
         waiting,
@@ -1889,7 +1889,7 @@ fn the_navigation_of_a_hidden_frame_arms_its_scroll_with_the_first_frame_on_scre
     hidden.run();
     hidden.sqes = build_route_list(b"#w", 0);
     view.adopt_hidden_render(hidden, HIDDEN_RUN_US);
-    assert_eq!(view.get_guest().unwrap().route, "/level?x=1#w");
+    assert_eq!(view.guest().unwrap().route, "/level?x=1#w");
     assert_eq!(view.input.scrolls.target(), None);
     view.set_hidden(false);
     let shown = dispatch_routed_job(&mut view);
@@ -1903,7 +1903,7 @@ fn a_route_that_resolves_to_the_route_the_guest_sees_does_not_change_it() {
     let mut view = open_routed_guest();
     view.render(FrameContext::default(), &mut FrameTimings::default());
     move_routed_guest(&mut view, "/", HistoryWrite::Push);
-    assert_eq!(view.get_guest().unwrap().route, "/");
+    assert_eq!(view.guest().unwrap().route, "/");
     let changes = view.route_changes;
     view.apply_sqes(&mut build_route_list(b"/", 0), false, false);
     assert_eq!(view.route_changes, changes);
@@ -2065,7 +2065,7 @@ fn a_request_for_an_item_of_a_top_layer_leaves_the_page_under_it() {
         view.input.scrolls.arm_target(target, true);
         solve_list_view(&mut view, rect);
         assert_eq!(view.input.scrolls.find_offset(ANCHORED_PAGE), [0, 800]);
-        let item_rect = view.solver.get_node_rect(find_element(&view.solver, item));
+        let item_rect = view.solver.node_rect(find_element(&view.solver, item));
         assert!(item_rect.y >= rect.min_y && item_rect.y + item_rect.h <= rect.max_y);
     }
 }
@@ -2123,12 +2123,12 @@ fn the_showcase_pushes_the_route_of_a_section_and_jumps_to_a_far_row_of_its_long
     let telemetry = view.find_showcase_section("Telemetry");
     view.input.has_push_activation = true;
     press_showcase(&mut view, telemetry);
-    assert_eq!(view.get_guest().unwrap().route, "/telemetry");
+    assert_eq!(view.guest().unwrap().route, "/telemetry");
     assert!(view.history().peek(-1).is_some());
 
     let scroll = view.find_showcase_section("Scroll");
     press_showcase(&mut view, scroll);
-    assert_eq!(view.get_guest().unwrap().route, "/scroll");
+    assert_eq!(view.guest().unwrap().route, "/scroll");
     view.render(build_gallery_context(), &mut FrameTimings::default());
     let [view_w, view_h] = GALLERY_VIEW.map(i32::from);
     let view_rect = ClipRect::from_viewport(0, 0, view_w, view_h);
@@ -2145,10 +2145,10 @@ fn the_showcase_pushes_the_route_of_a_section_and_jumps_to_a_far_row_of_its_long
     );
     solve_list_view(&mut view, view_rect);
     assert_eq!(view.input.scrolls.target(), None);
-    let row_rect = view.solver.get_node_rect(find_element(&view.solver, row));
+    let row_rect = view.solver.node_rect(find_element(&view.solver, row));
     let box_rect = view
         .solver
-        .get_node_rect(find_element(&view.solver, nak_ui::id("virtual_box")));
+        .node_rect(find_element(&view.solver, nak_ui::id("virtual_box")));
     assert!(row_rect.y >= box_rect.y && row_rect.y < box_rect.y + box_rect.h);
 }
 
@@ -2490,14 +2490,14 @@ fn a_first_load_of_a_public_host_reads_its_key_and_the_next_load_reads_pinned() 
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let mut first = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
     first.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
-    let guest = first.get_guest().expect("the first load opens");
+    let guest = first.guest().expect("the first load opens");
     assert_eq!(guest.key.status, KeyStatus::FirstVisit);
     assert!(guest.key.pick_tone() == Tone::Neutral);
     let badge = format!("Key {:02x}{:02x}..{:02x}", publisher[0], publisher[1], publisher[31]);
     assert_eq!(guest.key.format_status().as_deref(), Some(badge.as_str()));
     let mut second = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
     second.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
-    let guest = second.get_guest().expect("the second load opens");
+    let guest = second.guest().expect("the second load opens");
     assert_eq!(guest.key.format_status().as_deref(), Some("Pinned"));
     assert!(guest.key.pick_tone() == Tone::Success);
 }
@@ -2552,7 +2552,7 @@ fn a_link_key_other_than_the_pin_fails_before_its_command_leaves_and_does_not_of
     render_page(&mut view, PINNED_SECS * 1000);
     assert!(find_pin_failure_button(&view, PinFailureAction::OpenWithoutLinkKey).is_some());
     assert!(find_pin_failure_button(&view, PinFailureAction::TrustNewKey).is_none());
-    assert!(view.get_banner().is_none());
+    assert!(view.build_banner().is_none());
 }
 
 // Catches a load proven by its link that leaves its host without a pin, so the next visit without the key is unchecked
@@ -2564,7 +2564,7 @@ fn a_load_proven_by_a_link_key_pins_its_host_and_the_next_load_without_it_reads_
     let link = parse_public_remote_with_key(&publisher);
     let mut linked = View::open_remote(link, &build_idle_client(), &mut pins);
     linked.finish_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
-    let guest = linked.get_guest().expect("the link loads");
+    let guest = linked.guest().expect("the link loads");
     assert_eq!(guest.key.format_status().as_deref(), Some("Verified"));
     pins.wait_for_writes();
     let mut store = open_store(&dir);
@@ -2572,7 +2572,7 @@ fn a_load_proven_by_a_link_key_pins_its_host_and_the_next_load_without_it_reads_
     assert_eq!(saved.and_then(|pin| pin.host).map(|pin| pin.genesis), Some(publisher));
     let mut plain = View::open_remote(parse_public_remote(), &build_idle_client(), &mut store);
     plain.finish_load(Ok(build_fetched_app(publisher, "app")), &mut store, false);
-    let guest = plain.get_guest().expect("the plain address loads");
+    let guest = plain.guest().expect("the plain address loads");
     assert_eq!(guest.key.status, KeyStatus::Pinned);
 }
 
@@ -2592,7 +2592,7 @@ fn the_mismatch_page_of_a_server_dates_the_saved_key_and_offers_to_trust_the_new
         assert_eq!(*source, KeySource::Server);
         render_page(&mut view, (PINNED_SECS + 3 * 86_400) * 1000);
         assert!(find_pin_failure_button(&view, PinFailureAction::TrustNewKey).is_some());
-        assert!(view.get_banner().is_none());
+        assert!(view.build_banner().is_none());
         view
     };
     assert!(has_page_text(&open_page(|| PINNED_SECS), "2026-12-03"));
@@ -2608,7 +2608,7 @@ fn a_mismatch_page_shows_the_dots_of_the_saved_key_and_then_of_the_key_shown() {
         let mut view = open_mismatch_page(source);
         let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
         view.solve(view_rect, -1, -1, &mut HostFonts::with_empty_system(), &mut []);
-        assert_eq!(collect_dot_colors(view.get_solver(), 0), expected, "{source:?}");
+        assert_eq!(collect_dot_colors(view.solver(), 0), expected, "{source:?}");
     }
 }
 
@@ -2623,19 +2623,19 @@ fn a_mismatch_page_in_a_narrow_pane_breaks_its_texts_and_its_key_into_lines() {
         let mut solve_key_height = |width| {
             let view_rect = ClipRect::from_viewport(0, 0, width, 4000);
             view.solve(view_rect, -1, -1, &mut fonts, &mut []);
-            let solver = view.get_solver();
+            let solver = view.solver();
             for index in 0..solver.elements().len() {
-                let rect = solver.get_node_rect(index);
+                let rect = solver.node_rect(index);
                 let is_inside = rect.x >= 0 && rect.x + rect.w <= width;
-                let is_text = !solver.get_element_text(index).is_empty();
+                let is_text = !solver.element_text(index).is_empty();
                 let is_cut = is_text && has_cut_line(solver, index, &mut fonts.metrics);
                 assert!(!is_text || is_inside, "{source:?} {width} {rect:?}");
                 assert!(!is_cut, "{source:?} {width} {rect:?}");
             }
             let key = (0..solver.elements().len())
-                .find(|&index| solver.get_element_text(index).starts_with(first_group))
+                .find(|&index| solver.element_text(index).starts_with(first_group))
                 .expect("the page shows the saved key");
-            solver.get_node_rect(key).h
+            solver.node_rect(key).h
         };
         let wide = solve_key_height(800);
         assert!(solve_key_height(300) > wide, "{source:?}");
@@ -2648,7 +2648,7 @@ fn a_version_under_the_floor_fails_with_a_page_of_both_numbers() {
     let mut pins = build_memory_pins();
     let mut newer = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
     newer.finish_load(Ok(Fetched::App(build_versioned_body(50_005))), &mut pins, false);
-    assert!(newer.get_guest().is_some());
+    assert!(newer.guest().is_some());
     let mut older = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
     older.finish_load(Ok(Fetched::App(build_versioned_body(30_003))), &mut pins, false);
     let rollback = LoadError::Rollback {
@@ -2679,7 +2679,7 @@ fn a_damaged_store_fails_a_nak_address_before_its_command_leaves_and_a_local_fil
     let path = dir.path.join("local.nak");
     fs::write(&path, counted_loop_image(1)).unwrap();
     let local = View::open_file(&path, ROOT_ROUTE).unwrap();
-    assert_eq!(local.get_guest().unwrap().key.status, KeyStatus::File);
+    assert_eq!(local.guest().unwrap().key.status, KeyStatus::File);
 }
 
 // Catches an app that runs under a connection of another key chain, though both are signed by one signing key
@@ -2757,7 +2757,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     field.pending_flags = FRAME_INPUT_TEXT_EDITED;
     view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
-    assert!(view.solver.get_field_scroll()[0] > 0);
+    assert!(view.solver.field_scroll()[0] > 0);
     let field = view.input.field_edit.as_mut().unwrap();
     field.edit.apply_ime(&Ime::Preedit("é".to_owned(), None));
     solve_and_compare(&mut view, &mut fonts, wide, NO_POINTER, CACHE_PRIMITIVES);
@@ -2824,10 +2824,10 @@ fn a_picture_uploads_once_and_the_idle_frames_draw_it_from_its_image() {
     let is_picture = |element: &UiElement| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF;
     let picture = elements.iter().position(is_picture).unwrap();
     let element = elements[picture];
-    let picture_y = view.solver.get_node_rect(picture).y;
+    let picture_y = view.solver.node_rect(picture).y;
     view.scroll_root_to(picture_y);
-    let frame_bytes_used = view.solver.get_frame_bytes_used();
-    let arena = view.get_guest_instance().view();
+    let frame_bytes_used = view.solver.frame_bytes_used();
+    let arena = view.guest_instance().view();
     let pixels = arena
         .slice(element.text_offset, element.text_len, frame_bytes_used)
         .unwrap()
@@ -2841,7 +2841,7 @@ fn a_picture_uploads_once_and_the_idle_frames_draw_it_from_its_image() {
         let mut primitives = vec![GpuPrimitive::default(); CACHE_PRIMITIVES];
         let solved = view.solve(wide, NO_POINTER[0], NO_POINTER[1], &mut fonts, &mut primitives);
         view.place_images(&mut images, &mut staging, &mut primitives);
-        let rect = view.solver.get_node_rect(picture);
+        let rect = view.solver.node_rect(picture);
         let emitted = &primitives[..solved.emitted_primitives];
         let mut pictures = filter_primitives(emitted, PRIM_KIND_IMAGE);
         pictures.retain(|drawn| drawn.pos == [rect.x as f32, rect.y as f32]);
@@ -3029,12 +3029,12 @@ fn a_page_built_again_keeps_the_ring_on_its_element() {
     let mut view = View::from_page(HostPage::Settings);
     let settings = SettingsState::default();
     view.build_page(&settings, &mut DeterministicAtlas::default());
-    let solver = view.get_solver();
+    let solver = view.solver();
     let first = solver.find_next_focus(0, false).unwrap();
     view.show_keyboard_focus(first);
     view.focus_ring_index = Some(0);
     view.build_page(&settings, &mut DeterministicAtlas::default());
-    assert_eq!(view.focus_ring_index, view.get_solver().find_focusable_index(first));
+    assert_eq!(view.focus_ring_index, view.solver().find_focusable_index(first));
     assert!(view.focus_ring_index.is_some());
 }
 
@@ -3045,7 +3045,7 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     let mut view = open_showcase("stopped-ring");
     let mut timings = FrameTimings::default();
     view.render(FrameContext::default(), &mut timings);
-    let first = view.get_solver().find_next_focus(0, false).unwrap();
+    let first = view.solver().find_next_focus(0, false).unwrap();
     view.show_keyboard_focus(first);
     view.state = ViewState::Throttled;
     view.sync_keyboard_focus(false);
@@ -3136,8 +3136,8 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
     job.run();
     view.adopt_hidden_render(job, HIDDEN_RUN_US);
     assert_eq!(view.solver.elements(), elements);
-    assert_eq!([view.solver.get_title(), &view.get_title()], ["Shown", "Hidden"]);
-    assert_eq!(view.get_wake_at_us(), HIDDEN_WAKE_US);
+    assert_eq!([view.solver.title(), &view.format_title()], ["Shown", "Hidden"]);
+    assert_eq!(view.wake_at_us(), HIDDEN_WAKE_US);
     let pending_flags = view.input.field_edit.as_ref().unwrap().pending_flags;
     assert_eq!(pending_flags, FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED);
     let context = view.read_guest_frame_context();
@@ -3263,13 +3263,13 @@ fn a_guest_fault_at_a_scale_keeps_the_geometry_and_the_logical_elements_of_the_l
     let view_rect = ClipRect::from_viewport(0, 0, 400, 300);
     view.render(scaled, &mut timings);
     view.solve(view_rect, -1, -1, &mut fonts, &mut []);
-    let card_rect = view.solver.get_node_rect(1);
+    let card_rect = view.solver.node_rect(1);
     assert_eq!([card_rect.w, card_rect.h], [125, 26]);
     view.replace_guest_instance(&build_panic_image());
     view.render(scaled, &mut timings);
     assert!(matches!(view.state, ViewState::Failed(ViewError::Guest(_))));
     view.solve(view_rect, -1, -1, &mut fonts, &mut []);
-    assert_eq!(view.solver.get_node_rect(1), card_rect);
+    assert_eq!(view.solver.node_rect(1), card_rect);
     assert_eq!(view.solver.elements(), [root, card]);
 }
 
@@ -3328,7 +3328,7 @@ fn a_reloaded_view_keeps_its_scale() {
     view.render(scaled, &mut FrameTimings::default());
     let view_rect = ClipRect::from_viewport(0, 0, 400, 300);
     view.solve(view_rect, -1, -1, &mut HostFonts::with_empty_system(), &mut []);
-    assert_eq!(view.solver.get_node_rect(1).w, 125);
+    assert_eq!(view.solver.node_rect(1).w, 125);
 }
 
 // Catches a change of scale that leaves the offset of a list or of the page in the device pixels of the old scale.
@@ -3363,8 +3363,8 @@ fn a_shrunk_list_lands_at_its_new_end_keeps_it_and_a_list_that_left_starts_at_it
     capture_list_frame(&mut view, &short);
     solve_list_view(&mut view, rect);
     assert_eq!(read_list_scroll(&view), 100);
-    let list = view.solver.get_node_rect(2);
-    let last = view.solver.get_node_rect(12);
+    let list = view.solver.node_rect(2);
+    let last = view.solver.node_rect(12);
     assert_eq!(last.y + last.h, list.y + list.h);
     capture_list_frame(&mut view, &long);
     solve_list_view(&mut view, rect);
@@ -3523,8 +3523,8 @@ fn a_list_and_its_page_keep_their_anchors_on_screen_through_one_frame() {
     assert!(view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 200));
     solve_list_view(&mut view, rect);
     let read_list_y = |view: &View| {
-        let solver = view.get_solver();
-        solver.get_node_rect(find_element(solver, SCROLLED_LIST)).y
+        let solver = view.solver();
+        solver.node_rect(find_element(solver, SCROLLED_LIST)).y
     };
     let on_screen = [read_list_y(&view), read_anchored_row_y(&view)];
     write_anchored_page(&mut view, 10, &[40; 30], list);
@@ -3589,7 +3589,7 @@ fn a_list_the_page_scrolls_off_the_window_keeps_its_anchor_and_its_correction() 
     assert!(view.input.scrolls.scroll_to(LIST_SCROLL_BAR, 200));
     solve_list_view(&mut view, rect);
     let anchor_id = item_id(ANCHORED_ROW_ID_NAME, ANCHORED_ROW);
-    let read_list_anchor = |view: &View| find_anchor(view.get_solver(), SCROLLED_LIST).id;
+    let read_list_anchor = |view: &View| find_anchor(view.solver(), SCROLLED_LIST).id;
     assert_eq!(read_list_anchor(&view), anchor_id);
     for (page_scroll, rows, offset) in [(450, 30, 600), (250, 40, 1000)] {
         assert!(view.input.scrolls.scroll_to(PAGE_SCROLL_BAR, page_scroll));
@@ -3639,8 +3639,8 @@ fn the_focus_scrolls_a_list_and_its_page_until_the_element_is_in_sight() {
     solve_list_view(&mut view, rect);
     let [list_x, list_y] = view.input.scrolls.find_offset(SCROLLED_LIST);
     assert!(list_x > 0 && list_y > 0 && view.read_root_scroll() > 0);
-    let list = view.solver.get_node_rect(2);
-    let button = view.solver.get_node_rect(row + 2);
+    let list = view.solver.node_rect(2);
+    let button = view.solver.node_rect(row + 2);
     assert!(button.y >= list.y && button.y + button.h <= list.y + list.h);
     assert!(button.x >= list.x && button.x + button.w <= list.x + list.w);
     assert!(button.y >= rect.min_y && button.y + button.h <= rect.max_y);
@@ -3662,7 +3662,7 @@ fn the_focus_lands_clear_of_the_sticky_elements_that_can_cover_it() {
         view.show_keyboard_focus(id);
         solve_list_view(view, rect);
         let solver = &view.solver;
-        solver.get_node_rect(solver.find_focusable_index(id).unwrap()).y
+        solver.node_rect(solver.find_focusable_index(id).unwrap()).y
     };
     let below_bar_and_header = 40 + 30;
     assert_eq!(
@@ -3684,7 +3684,7 @@ fn the_focus_lands_clear_of_the_sticky_elements_that_can_cover_it() {
     view.show_keyboard_focus(item_id(SECTION_BUTTON_ID_NAME, 10));
     solve_list_view(&mut view, short);
     let index = view.solver.find_focusable_index(item_id(SECTION_BUTTON_ID_NAME, 10));
-    assert_eq!(view.solver.get_node_rect(index.unwrap()).y, 60);
+    assert_eq!(view.solver.node_rect(index.unwrap()).y, 60);
 }
 
 // Catches a wheel that a page with room or a list with room under the pointer hands to the guest, and a guest that loses the
@@ -3732,7 +3732,7 @@ fn end_and_a_thumb_dragged_to_the_end_land_on_the_last_row_of_a_virtual_list() {
             assert!(move_to_end(&mut view, bar), "{name} in a {layout}");
             settle_virtual_view(&mut view, &mut guest, rect);
             assert_eq!(guest.range[1], guest.count, "{name} in a {layout}");
-            let gap = find_last_row_gap(view.get_solver(), guest.count);
+            let gap = find_last_row_gap(view.solver(), guest.count);
             assert_eq!(gap, Some(0), "{name} in a {layout}");
             let offset = view.input.scrolls.find_offset(bar.id)[VERTICAL];
             let max = view.calculate_max_scroll(bar);
@@ -3808,7 +3808,7 @@ fn a_body_that_fails_lays_out_at_0_by_0_drops_the_solve_and_does_not_ask_for_a_s
         view.solve(PICTURE_VIEW, -1, -1, &mut fonts, &mut primitives);
         images.start_frame(frame);
         view.place_images(&mut images, &mut staging, &mut primitives);
-        let rect = view.solver.get_node_rect(1);
+        let rect = view.solver.node_rect(1);
         ([rect.w, rect.h], view.decode_requests().len())
     };
     view.render(build_picture_context(), &mut FrameTimings::default());
@@ -3817,7 +3817,7 @@ fn a_body_that_fails_lays_out_at_0_by_0_drops_the_solve_and_does_not_ask_for_a_s
     assert_eq!(solve_and_place(&mut view, 2), ([0, 0], 0));
     view.render(build_picture_context(), &mut FrameTimings::default());
     assert_eq!(solve_and_place(&mut view, 3), ([0, 0], 0));
-    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_images(), 1);
 }
 
 // Catches a decode kept for a generation the frame does not hold, which draws the pixels of bytes that changed, one kept
@@ -3828,7 +3828,7 @@ fn a_decode_of_another_generation_is_dropped_and_a_failure_breaks_the_picture_at
     let mut fonts = HostFonts::with_empty_system();
     let mut solve = |view: &mut View| {
         view.solve(PICTURE_VIEW, -1, -1, &mut fonts, &mut []);
-        let rect = view.solver.get_node_rect(1);
+        let rect = view.solver.node_rect(1);
         [rect.w, rect.h]
     };
     view.render(build_picture_context(), &mut FrameTimings::default());
@@ -3852,7 +3852,7 @@ fn a_decode_of_another_generation_is_dropped_and_a_failure_breaks_the_picture_at
     assert_eq!(solve(&mut view), [0, 0]);
     view.render(build_picture_context(), &mut FrameTimings::default());
     assert_eq!(solve(&mut view), [0, 0]);
-    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_images(), 1);
 }
 
 // Catches a View that keeps the levels it holds once it hides, or takes the levels of a reply while hidden, which stay
@@ -3879,7 +3879,7 @@ fn a_hidden_view_drops_the_levels_it_holds_and_those_of_a_reply_and_still_breaks
     assert_eq!(Arc::strong_count(&counted), 1);
     let broken = Err(BrokenImage::BadBody("cut".to_owned()));
     assert!(view.accept_decode(picture.id, broken));
-    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_images(), 1);
 }
 
 // Catches a screenshot that solves once more after a broken body and leaves undecoded the pictures that solve brings into
@@ -3915,7 +3915,7 @@ fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
     );
     view.place_images(&mut images, &mut staging, &mut primitives);
     view.stage_decoded_images(&mut images, &mut staging, &mut primitives);
-    let rect = view.solver.get_node_rect(2);
+    let rect = view.solver.node_rect(2);
     let emitted = &primitives[..solved.emitted_primitives];
     let mut drawn = filter_primitives(emitted, PRIM_KIND_IMAGE);
     drawn.retain(|primitive| primitive.pos == [rect.x as f32, rect.y as f32]);
@@ -3923,7 +3923,7 @@ fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
         .map(|primitive| primitive.kind_and_offset & 0x00FF_FFFF)
         .collect();
     assert!(slots.len() == 1 && slots[0] != crate::gpu_primitive::IMAGE_SLOT_NONE & 0x00FF_FFFF);
-    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_images(), 1);
 }
 
 // Catches a photo of the Gallery of the showcase that Pass 0 reads as broken, and an EXIF turn left out of the natural
@@ -3940,7 +3940,7 @@ fn the_showcase_gallery_reads_its_nine_pictures_without_a_broken_one_and_turns_t
     let pictures = view.solver.encoded_pictures();
     assert_eq!(pictures.len(), GALLERY_PICTURES);
     assert!(pictures.iter().all(|picture| picture.size_word != 0));
-    assert_eq!(view.get_guest().unwrap().broken_images(), 0);
+    assert_eq!(view.guest().unwrap().broken_images(), 0);
     let turned_len = fs::metadata(Path::new(env!("CARGO_MANIFEST_DIR")).join(TURNED_PHOTO))
         .unwrap()
         .len();
@@ -3975,7 +3975,7 @@ fn previous_and_next_of_the_showcase_gallery_keep_their_place_for_every_photo() 
     let mut frames = GalleryFrames::new();
     let mut read_buttons_x = |view: &mut View| {
         frames.solve(view);
-        [PHOTO_PREVIOUS, PHOTO_NEXT].map(|id| view.solver.get_node_rect(find_element(&view.solver, id)).x)
+        [PHOTO_PREVIOUS, PHOTO_NEXT].map(|id| view.solver.node_rect(find_element(&view.solver, id)).x)
     };
     let first = read_buttons_x(&mut view);
     for photo in 1..GALLERY_PHOTOS.len() {
@@ -3995,7 +3995,7 @@ fn a_press_on_a_thumbnail_of_the_showcase_gallery_selects_its_photo_and_moves_th
     frames.solve(&mut view);
     view.scroll_root_to_element(fifth);
     frames.solve(&mut view);
-    let rect = view.solver.get_node_rect(find_element(&view.solver, fifth));
+    let rect = view.solver.node_rect(find_element(&view.solver, fifth));
     assert_eq!(view.hit_test(rect.x + rect.w / 2, rect.y + rect.h / 2), fifth);
     let read_borders = |view: &View| {
         (0..GALLERY_PHOTOS.len() as u32)
@@ -4026,7 +4026,7 @@ fn the_viewer_keeps_one_height_for_a_portrait_and_a_landscape_photo_and_draws_th
     frames.solve(&mut view);
     view.scroll_root_to_element(VIEWER);
     frames.solve(&mut view);
-    let rect = view.solver.get_node_rect(find_element(&view.solver, VIEWER));
+    let rect = view.solver.node_rect(find_element(&view.solver, VIEWER));
     assert!(rect.h < i32::from(GALLERY_VIEW[1]));
     let drawn = frames.find_picture(&view, VIEWER);
     let dest = [drawn.shadow_blur & 0xFFFF, drawn.shadow_blur >> 16].map(i64::from);
@@ -4036,7 +4036,7 @@ fn the_viewer_keeps_one_height_for_a_portrait_and_a_landscape_photo_and_draws_th
     press_showcase(&mut view, PHOTO_NEXT);
     frames.solve(&mut view);
     let viewer = find_element(&view.solver, VIEWER);
-    assert_eq!(view.solver.get_node_rect(viewer).h, rect.h);
+    assert_eq!(view.solver.node_rect(viewer).h, rect.h);
 }
 
 // Catches a viewer that keeps the height of the first View after a resize until the guest renders again, and a Gallery
@@ -4046,10 +4046,10 @@ fn a_taller_view_gives_the_viewer_a_taller_box_without_a_frame_of_the_guest() {
     let mut view = open_showcase_gallery("nak-gallery-resize");
     let mut frames = GalleryFrames::new();
     frames.solve(&mut view);
-    let short_h = (view.solver).get_node_rect(find_element(&view.solver, VIEWER)).h;
+    let short_h = (view.solver).node_rect(find_element(&view.solver, VIEWER)).h;
     assert!(!view.is_outside_valid_range(|| TALLER_GALLERY_VIEW));
     frames.solve_at(&mut view, TALLER_GALLERY_VIEW);
-    let tall_h = (view.solver).get_node_rect(find_element(&view.solver, VIEWER)).h;
+    let tall_h = (view.solver).node_rect(find_element(&view.solver, VIEWER)).h;
     assert!(tall_h > short_h, "{short_h} {tall_h}");
 }
 
@@ -4349,7 +4349,7 @@ fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u3
             instruction_limit,
         }
     );
-    let text = view.get_banner().unwrap().text;
+    let text = view.build_banner().unwrap().text;
     let limit = format!("ran past {instruction_limit} instructions");
     assert!(text.contains(&limit), "{text}");
 }
@@ -4418,7 +4418,7 @@ fn solve_and_compare(
 
 fn collect_solved_nodes(solver: &LayoutSolver) -> Vec<(NodeRect, ClipRect)> {
     (0..solver.count_solved_nodes())
-        .map(|index| (solver.get_node_rect(index), solver.get_node_clip(index)))
+        .map(|index| (solver.node_rect(index), solver.node_clip(index)))
         .collect()
 }
 
@@ -4427,7 +4427,7 @@ fn find_clickable_center(view: &View, skipped_id: u64) -> (u64, [i32; 2]) {
     (1..solver.count_solved_nodes())
         .filter(|&index| solver.is_pointer_target(index))
         .find_map(|index| {
-            let clip = solver.get_node_clip(index);
+            let clip = solver.node_clip(index);
             let center = [(clip.min_x + clip.max_x) / 2, (clip.min_y + clip.max_y) / 2];
             let id = solver.hit_test(center[0], center[1]);
             (!clip.is_empty() && id != 0 && id != skipped_id).then_some((id, center))
@@ -4438,7 +4438,7 @@ fn find_clickable_center(view: &View, skipped_id: u64) -> (u64, [i32; 2]) {
 fn find_text_selection(view: &View) -> TextSelection {
     let solver = &view.solver;
     let element_index = (0..solver.count_solved_nodes())
-        .find(|&index| solver.elements()[index].text_len > 8 && !solver.get_node_clip(index).is_empty())
+        .find(|&index| solver.elements()[index].text_len > 8 && !solver.node_clip(index).is_empty())
         .expect("the showcase shows text");
     TextSelection {
         anchor: TextPos {
@@ -4548,9 +4548,9 @@ fn write_anchored_page(view: &mut View, page_boxes: usize, row_heights: &[u16], 
 }
 
 fn read_anchored_row_y(view: &View) -> i32 {
-    let solver = view.get_solver();
+    let solver = view.solver();
     let id = item_id(ANCHORED_ROW_ID_NAME, ANCHORED_ROW);
-    solver.get_node_rect(find_element(solver, id)).y
+    solver.node_rect(find_element(solver, id)).y
 }
 
 // The showcase on its Gallery section, picked by the label of its button
@@ -4652,7 +4652,7 @@ impl GalleryFrames {
     }
 
     fn find_picture(&self, view: &View, id: u64) -> GpuPrimitive {
-        let rect = view.solver.get_node_rect(find_element(&view.solver, id));
+        let rect = view.solver.node_rect(find_element(&view.solver, id));
         let pictures = filter_primitives(&self.primitives[..self.emitted], PRIM_KIND_IMAGE);
         let picture = pictures
             .into_iter()
@@ -4752,7 +4752,7 @@ fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
     assert!(matches!(error, Some(LoadError::PublisherMismatch)));
     assert_eq!(view.serial(), serial);
 
-    let genesis = nak_pack::format_pubkey_hex(&view.get_guest().unwrap().key.genesis);
+    let genesis = nak_pack::format_pubkey_hex(&view.guest().unwrap().key.genesis);
     let keyed = format!("nak://example.org/doom/other?nak-key={genesis}");
     view.start_load(request(&keyed), &net, &mut pins);
     view.input.has_push_activation = true;
@@ -4760,7 +4760,7 @@ fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
     assert!(!view.finish_load(Ok(build_fetched_app(publisher, "doom")), &mut pins, false));
     assert_eq!(view.serial(), serial);
     assert!(!view.input.has_push_activation);
-    assert!(matches!(view.get_guest().unwrap().key.status, KeyStatus::Verified));
+    assert!(matches!(view.guest().unwrap().key.status, KeyStatus::Verified));
 }
 
 // Catches a catalog that leaves the guest on screen, a refused catalog that drops the page under it, and a pane without
@@ -4787,8 +4787,8 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
         publisher: PublisherChain::from_chain(publisher, None),
     };
     assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
-    assert!(view.get_guest().is_none());
-    assert_eq!(view.get_catalog().map(|catalog| catalog.matches().len()), Some(3));
+    assert!(view.guest().is_none());
+    assert_eq!(view.catalog().map(|catalog| catalog.matches().len()), Some(3));
     assert!(view.can_step(-1), "the guest stays in the history");
 
     let refused = LoadError::Protocol("app catalog lists an app without a slug".to_owned());
@@ -4830,12 +4830,12 @@ fn a_catalog_opened_at_the_fragment_of_a_far_row_shows_that_row_at_the_top() {
     let address = format!("{CATALOG_ADDRESS}#app00500");
     let mut view = open_catalog_view(&address, build_catalog_apps(1000), &mut build_memory_pins());
     let row = nak_ui::id("app00500");
-    let elements = view.get_solver().elements();
+    let elements = view.solver().elements();
     let is_written = elements.iter().any(|element| element.id == row);
     assert!(is_written, "the first build holds the row");
     solve_catalog(&mut view, &mut HostFonts::new());
-    let index = find_element(view.get_solver(), row);
-    assert_eq!(view.get_solver().get_node_rect(index).y, CATALOG_VIEW.min_y);
+    let index = find_element(view.solver(), row);
+    assert_eq!(view.solver().node_rect(index).y, CATALOG_VIEW.min_y);
 }
 
 // Catches a catalog that writes every row in each build, a scroll to its end that shows spacers in the place of rows, and a
@@ -4845,15 +4845,15 @@ fn a_catalog_of_20000_apps_writes_only_the_rows_near_its_view() {
     let mut view = open_catalog_view(CATALOG_ADDRESS, build_catalog_apps(20_000), &mut build_memory_pins());
     let mut fonts = HostFonts::new();
     solve_catalog(&mut view, &mut fonts);
-    assert_eq!(view.get_catalog().unwrap().rows().first, 0);
+    assert_eq!(view.catalog().unwrap().rows().first, 0);
     assert!(count_catalog_links(&view) < WRITTEN_ROWS_BOUND);
     let bar = view.find_root_bar(VERTICAL).unwrap();
     view.scroll_page_to(bar, view.calculate_max_scroll(bar), false);
     solve_catalog(&mut view, &mut fonts);
-    assert_eq!(view.get_catalog().unwrap().rows().end, 20_000);
+    assert_eq!(view.catalog().unwrap().rows().end, 20_000);
     assert!(count_catalog_links(&view) < WRITTEN_ROWS_BOUND);
-    let last = find_element(view.get_solver(), nak_ui::id("app19999"));
-    let rect = view.get_solver().get_node_rect(last);
+    let last = find_element(view.solver(), nak_ui::id("app19999"));
+    let rect = view.solver().node_rect(last);
     assert!(rect.y >= CATALOG_VIEW.min_y && rect.y + rect.h <= CATALOG_VIEW.max_y);
 
     view.write_catalog_filter("9999");
@@ -4868,20 +4868,20 @@ fn a_change_of_the_filter_finds_its_matches_once_and_shows_them_from_the_top() {
     let mut fonts = HostFonts::new();
     view.write_catalog_filter("APP01");
     solve_catalog(&mut view, &mut fonts);
-    let matches = view.get_catalog().unwrap().matches();
+    let matches = view.catalog().unwrap().matches();
     let first_matches = matches.as_ptr();
     assert_eq!((matches.len(), matches[0]), (1_000, 1_000));
     let bar = view.find_root_bar(VERTICAL).unwrap();
     view.scroll_page_to(bar, view.calculate_max_scroll(bar) / 2, false);
     solve_catalog(&mut view, &mut fonts);
-    let catalog = view.get_catalog().unwrap();
+    let catalog = view.catalog().unwrap();
     assert!(catalog.rows().first > 0, "the rows moved");
     assert_eq!(catalog.matches().as_ptr(), first_matches);
 
     view.write_catalog_filter("app02");
     solve_catalog(&mut view, &mut fonts);
     assert_eq!(view.read_root_scroll(), 0);
-    assert_eq!(view.get_catalog().unwrap().rows().first, 0);
+    assert_eq!(view.catalog().unwrap().rows().first, 0);
 }
 
 // Catches hold duration deviating from `clamp(rtt + 40 ms, 100 ms, 250 ms)`, subsequent held frames extending `until_us`,
@@ -4902,22 +4902,22 @@ fn a_held_frame_keeps_the_frame_on_screen_for_the_clamp_of_the_round_trip_once_p
         run_holding_frame(&mut view, HOLD_AT_US, false, None);
         let until_us = HOLD_AT_US + wait_us;
         assert_eq!(view.find_hold_until_us(), Some(until_us), "{rtt_us}");
-        assert_eq!([view.solver.get_title(), &view.get_title()], ["Shown"; 2]);
+        assert_eq!([view.solver.title(), &view.format_title()], ["Shown"; 2]);
         run_holding_frame(&mut view, until_us - 1, false, None);
         assert_eq!(view.find_hold_until_us(), Some(until_us));
-        assert_eq!(view.solver.get_title(), "Shown");
+        assert_eq!(view.solver.title(), "Shown");
         assert!(!view.is_redraw_due(until_us - 1) && view.is_redraw_due(until_us));
 
         run_holding_frame(&mut view, until_us, false, None);
-        assert_eq!([view.solver.get_title(), &view.get_title()], ["Held"; 2]);
-        assert_eq!(view.get_guest().unwrap().hold, FrameHold::Expired);
+        assert_eq!([view.solver.title(), &view.format_title()], ["Held"; 2]);
+        assert_eq!(view.guest().unwrap().hold, FrameHold::Expired);
         view.replace_guest_instance(&shown);
         run_holding_frame(&mut view, until_us + 1, false, None);
-        assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed);
+        assert_eq!(view.guest().unwrap().hold, FrameHold::Armed);
         view.replace_guest_instance(&held);
         run_holding_frame(&mut view, until_us + 2, false, None);
         assert_eq!(view.find_hold_until_us(), Some(until_us + 2 + wait_us));
-        assert_eq!(view.solver.get_title(), "Shown");
+        assert_eq!(view.solver.title(), "Shown");
     }
 }
 
@@ -4938,9 +4938,9 @@ fn a_held_frame_applies_its_route_calls_and_timer_at_once_and_its_scrolls_with_t
     list.push(build_request(OP_QUERY, 1), b"/a");
     run_holding_frame(&mut view, HOLD_AT_US, false, Some(list));
     assert!(view.find_hold_until_us().is_some());
-    assert_eq!(view.get_guest().unwrap().route, "/next#z");
-    assert_eq!(view.get_guest().unwrap().requests().rows().len(), 1);
-    assert_eq!(view.get_wake_at_us(), HELD_WAKE_US);
+    assert_eq!(view.guest().unwrap().route, "/next#z");
+    assert_eq!(view.guest().unwrap().requests().rows().len(), 1);
+    assert_eq!(view.wake_at_us(), HELD_WAKE_US);
     assert_eq!(view.scroll_target(), None);
     view.replace_guest_instance(&shown);
     run_holding_frame(&mut view, HOLD_AT_US + 1, false, None);
@@ -5052,7 +5052,7 @@ fn a_frame_with_a_text_edit_a_submit_an_opening_frame_or_a_hidden_view_reaches_t
             ..FrameContext::default()
         };
         run_holding_context(&mut view, context, case == "opening", None);
-        assert_eq!(view.solver.get_title(), "Held", "{case}");
+        assert_eq!(view.solver.title(), "Held", "{case}");
         assert_eq!(view.find_hold_until_us(), None, "{case}");
     }
 }
@@ -5093,7 +5093,7 @@ fn an_inline_held_frame_keeps_the_solve_of_the_frame_on_screen() {
         solve_to_copy_state(&mut view);
         assert_eq!(view.count_elements(), 2, "{at_us}");
         assert_eq!(view.solver.count_solved_nodes(), 2, "{at_us}");
-        assert!(view.solver.get_node_rect(1).w > 0, "{at_us}");
+        assert!(view.solver.node_rect(1).w > 0, "{at_us}");
     }
 }
 
@@ -5125,7 +5125,7 @@ fn a_replace_of_the_route_keeps_what_a_held_frame_asked_for() {
     view.replace_guest_instance(&shown);
     let replace = build_route_list(b"/synced", SQE_REPLACE_ROUTE);
     let requested = run_holding_frame(&mut view, HOLD_AT_US + 1, false, Some(replace));
-    assert_eq!(view.get_guest().unwrap().route, "/synced");
+    assert_eq!(view.guest().unwrap().route, "/synced");
     assert_eq!(requested, SPLICE_FIELD);
     let target = ScrollTarget::Element {
         id: nak_ui::id("row"),
@@ -5183,7 +5183,7 @@ fn a_throttle_during_a_hold_drops_what_the_held_frame_asked_for() {
         }
         assert!(!view.is_running());
         view.resume();
-        assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed, "{hides}");
+        assert_eq!(view.guest().unwrap().hold, FrameHold::Armed, "{hides}");
         assert_eq!(run_holding_frame(&mut view, HOLD_AT_US + 2, false, None), 0, "{hides}");
     }
 }
@@ -5218,7 +5218,7 @@ fn a_route_change_starts_the_hold_again_and_drops_what_the_old_page_asked_for() 
     run_holding_frame(&mut view, HOLD_AT_US, false, None);
     assert!(view.find_hold_until_us().is_some());
     host_route(&mut view, "/host");
-    assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed);
+    assert_eq!(view.guest().unwrap().hold, FrameHold::Armed);
 
     let settings = SettingsState::default();
     let context = FrameContext {
@@ -5237,7 +5237,7 @@ fn a_route_change_starts_the_hold_again_and_drops_what_the_old_page_asked_for() 
     host_route(&mut view, "/later");
     let job = view.run_inline_job(job);
     view.adopt_render(job, None, &mut FrameTimings::default());
-    assert_eq!(view.get_guest().unwrap().hold, FrameHold::Armed);
+    assert_eq!(view.guest().unwrap().hold, FrameHold::Armed);
 
     view.replace_guest_instance(&shown);
     run_holding_frame(&mut view, HOLD_AT_US + 2, false, None);
@@ -5301,23 +5301,23 @@ fn a_picture_by_path_that_fails_to_decode_counts_as_broken() {
     let ticket = sent.collect().pictures[0].0;
     view.finish_call(ticket, build_picture_file(PNG.to_vec()));
     let id = view.solver.encoded_pictures()[0].id;
-    assert_eq!(view.get_guest().unwrap().broken_images(), 0);
+    assert_eq!(view.guest().unwrap().broken_images(), 0);
     assert!(view.accept_decode(id, Err(BrokenImage::UnknownFormat)));
-    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_images(), 1);
 }
 
 // Catches a held frame whose check fails that keeps the broken pictures by path of the frame before it counted
 #[test]
 fn a_held_frame_that_fails_its_check_counts_no_broken_picture_by_path() {
     let (mut view, _sent) = open_path_picture_view(&["/bad path.png"]);
-    assert_eq!(view.get_guest().unwrap().broken_images(), 1);
+    assert_eq!(view.guest().unwrap().broken_images(), 1);
     view.replace_guest_instance(&counted_output_loop_image(
         1,
         FRAME_OUTPUT_HOLD | 1 << (!FRAME_OUTPUT_ACTIVE_BITS).trailing_zeros(),
     ));
     run_holding_frame(&mut view, HOLD_AT_US, false, None);
     assert!(matches!(view.state, ViewState::Failed(_)));
-    assert_eq!(view.get_guest().unwrap().broken_images(), 0);
+    assert_eq!(view.guest().unwrap().broken_images(), 0);
 }
 
 // Catches a held frame that fails header validation leaving the previous frame visible behind the error banner
@@ -5371,7 +5371,7 @@ fn measure_home_h() -> i32 {
         &mut HostFonts::new(),
         &mut [],
     );
-    view.get_solver().calculate_root_content_h()
+    view.solver().calculate_root_content_h()
 }
 
 fn solve_catalog(view: &mut View, fonts: &mut HostFonts) {

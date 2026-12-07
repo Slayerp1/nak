@@ -84,11 +84,11 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
-    pub(super) fn get_code(&self) -> &[u8] {
+    pub(super) fn code(&self) -> &[u8] {
         &self.code
     }
 
-    pub(super) fn get_position(&self) -> usize {
+    pub(super) fn position(&self) -> usize {
         self.code.len()
     }
 
@@ -106,7 +106,7 @@ impl Encoder {
     }
 
     pub(super) fn copy_unless_pinned(&mut self, operand: GuestRegister) -> HostRegister {
-        operand.get_host().unwrap_or_else(|| {
+        operand.host().unwrap_or_else(|| {
             self.copy(ACCUMULATOR, operand);
             ACCUMULATOR
         })
@@ -186,18 +186,18 @@ impl Encoder {
         }
         let divided = self.jump();
         let negated = by_minus_one.map(|at| {
-            self.patch_relative(at, self.get_position());
+            self.patch_relative(at, self.position());
             self.code
                 .extend_from_slice(if wants_remainder { XOR_EAX_EAX } else { NEG_EAX });
             self.jump()
         });
-        self.patch_relative(by_zero, self.get_position());
+        self.patch_relative(by_zero, self.position());
         if !wants_remainder {
             self.code.extend_from_slice(OR_EAX_MINUS_1);
         }
-        self.patch_relative(divided, self.get_position());
+        self.patch_relative(divided, self.position());
         if let Some(at) = negated {
-            self.patch_relative(at, self.get_position());
+            self.patch_relative(at, self.position());
         }
     }
 
@@ -422,7 +422,7 @@ impl GuestRegister {
         registers
     }
 
-    pub(super) fn get_host(self) -> Option<HostRegister> {
+    pub(super) fn host(self) -> Option<HostRegister> {
         self.host.map(HostRegister)
     }
 }

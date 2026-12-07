@@ -361,7 +361,7 @@ impl LayoutSolver {
             inner: ClipRect::from_rect(start_x, top_y, inner_end_x - start_x, inner_end_y - top_y),
             font_size: resolve_font_size(elem.font_size) & !FONT_ELLIPSIS,
             wraps: (elem.layout_flags & LAYOUT_TEXT_WRAP) != 0,
-            text: self.get_element_text(index),
+            text: self.element_text(index),
         })
     }
 

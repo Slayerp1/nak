@@ -116,8 +116,8 @@ pub fn write_screenshot(
     let settle_until = Instant::now() + SETTLE_WAIT;
     let mut is_connected = true;
     loop {
-        if let Some(banner) = view.get_banner() {
-            return Err(format!("{}: {}", view.get_address(), banner.text));
+        if let Some(banner) = view.build_banner() {
+            return Err(format!("{}: {}", view.format_address(), banner.text));
         }
         pixels = base
             .render_offscreen(RING_SLOT, extent, |slot| {

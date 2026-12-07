@@ -48,7 +48,7 @@ fn a_navigation_with_a_route_reply_keeps_app1_until_app2_commits_with_its_latest
             .peek(-1)
             .is_some_and(|entry| entry.address == app1.address)
     );
-    assert_eq!(view.get_guest().map(|guest| guest.route.as_str()), Some("/next"));
+    assert_eq!(view.guest().map(|guest| guest.route.as_str()), Some("/next"));
     assert!(view.has_unsolved_frame() && view.is_running());
 }
 
@@ -90,7 +90,7 @@ fn a_hidden_view_and_a_screenshot_replace_at_once_and_a_new_tab_keeps_its_loadin
     let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
     let body = build_app_body(build_route_image(ROUTE, FRAME_OUTPUT_HOLD), true);
     assert!(!view.finish_load(Ok(Fetched::App(body)), &mut pins, true));
-    assert!(view.is_loading() && view.get_guest().is_none());
+    assert!(view.is_loading() && view.guest().is_none());
     assert!(!run_staged_frame(&mut view, FRAME_AT_US));
     assert_eq!(view.commit_staged(), Some(0));
     assert!(view.is_running() && view.history().peek(-1).is_none());
@@ -262,7 +262,7 @@ fn every_staged_frame_takes_the_scale_of_the_pane() {
         &mut DeterministicAtlas::default(),
     )
     .expect("app2 hands out a job");
-    assert_eq!(view.get_staged().unwrap().scale_permille(), 1500);
+    assert_eq!(view.staged().unwrap().scale_permille(), 1500);
 }
 
 // Catches a call that app2 queued behind the byte budget and that expires late, since the View on screen leaves out its
@@ -273,7 +273,7 @@ fn a_waiting_call_of_app2_gives_its_deadline_to_the_view_and_expires_into_a_stag
     stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
     run_staged_frame(&mut view, FRAME_AT_US);
     assert!(!view.needs_staged_frame());
-    let staged = view.get_staged_mut().unwrap();
+    let staged = view.staged_mut().unwrap();
     let ViewSource::Guest(Guest {
         net: Some(guest_net), ..
     }) = &mut staged.source
@@ -308,7 +308,7 @@ fn a_change_of_the_environment_during_the_wait_reaches_app2() {
         ..HostEnvironment::default()
     };
     view.push_environment(&environment);
-    let staged = view.get_staged().unwrap();
+    let staged = view.staged().unwrap();
     assert!(staged.input.queue.has_waking_events());
 }
 
@@ -398,6 +398,6 @@ fn dispatch_staged_frame(view: &mut View, timestamp_us: u64) -> RenderJob {
 }
 
 fn adopt_staged_frame(view: &mut View, job: RenderJob, now_us: u64) -> bool {
-    let job = view.get_staged_mut().unwrap().run_inline_job(job);
+    let job = view.staged_mut().unwrap().run_inline_job(job);
     view.adopt_staged_render(job, None, now_us)
 }

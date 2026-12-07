@@ -37,7 +37,7 @@ impl LayoutSolver {
     ) -> Vec<ScrollOffset> {
         let mut offsets = Vec::new();
         let elements = self.frame.elements();
-        let rect = self.get_node_rect(index);
+        let rect = self.node_rect(index);
         let mut places = [rect.x, rect.y].map(i64::from);
         let lengths = [rect.w, rect.h].map(i64::from);
         let mut at = index;
@@ -51,7 +51,7 @@ impl LayoutSolver {
             };
             let record = self.frame.scroll_containers[record_at];
             let max = self.calculate_max_scroll(&record);
-            let container_box = self.get_node_rect(at);
+            let container_box = self.node_rect(at);
             let boxes = [[container_box.x, container_box.w], [container_box.y, container_box.h]];
             let current = read_offset(&record).map(i64::from);
             let mut offset = record.offset;
@@ -120,7 +120,7 @@ impl LayoutSolver {
             };
             let record = self.frame.scroll_containers[at];
             let max = self.calculate_max_scroll(&record);
-            let container_box = self.get_node_rect(record.index as usize);
+            let container_box = self.node_rect(record.index as usize);
             let boxes = [container_box.w, container_box.h];
             let destination = [HORIZONTAL, VERTICAL].map(|axis| match pair.offset[axis] {
                 LANDED_AXIS => record.offset[axis],

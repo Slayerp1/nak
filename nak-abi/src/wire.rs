@@ -55,7 +55,8 @@ pub const FLIGHT1_RETRY_1RTT: u8 = 4;
 /// Flag in `Flight1ResponseHeader` indicating a `ResponseHeader` and route payload follow the `.nak` image.
 pub const FLIGHT1_HAS_ROUTE_PAYLOAD: u8 = 1 << 0;
 
-/// Opaque raw binary body content type (`0`).
+/// Opaque raw binary body content type (`0`). The `CONTENT_*` tags `0..=255` belong to NAK, and an app names the format
+/// of its bodies with a tag from `256`.
 pub const CONTENT_BYTES: u16 = 0;
 /// Plain UTF-8 text body content type (`1`).
 pub const CONTENT_UTF8: u16 = 1;
@@ -209,7 +210,7 @@ pub struct RequestHeader {
     pub wire_op      : u8,
     /// Request flags bitmask (`REQ_FLAG_0RTT` or `0`).
     pub flags        : u16,
-    /// Request body format (`CONTENT_*`, must be `0` on control ops).
+    /// Request body format (`CONTENT_*` up to `255`, a tag of the app from `256`, and `0` on control ops).
     pub content_type : u16,
     /// Zero on `WIRE_OP_LIST_APPS` and gateway requests, up to `MAX_SLUG_LEN` otherwise.
     pub slug_len     : u16,
@@ -244,7 +245,7 @@ pub struct ResponseHeader {
     pub outcome       : u8,
     /// Reserved padding byte, must be `0`.
     pub reserved      : u8,
-    /// Application body format (`CONTENT_*`).
+    /// Application body format (`CONTENT_*` up to `255`, a tag of the app from `256`).
     pub content_type  : u16,
     /// Application status code, or `TRANSPORT_ERR_*` when `outcome == OUTCOME_GATEWAY_ERROR`.
     pub code          : u32,

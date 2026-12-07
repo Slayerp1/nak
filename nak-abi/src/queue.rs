@@ -128,7 +128,7 @@ pub struct Sqe {
     pub recv_ptr     : u32,
     /// Capacity in bytes at `recv_ptr`, at most `MAX_SQE_RECV_LEN`.
     pub recv_len     : u32,
-    /// Request body `wire::CONTENT_*` tag when `send_len > 0`, or `0`.
+    /// Request body `wire::CONTENT_*` tag up to `255` or a tag of the app from `256` when `send_len > 0`, or `0`.
     pub content_type : u16,
     /// Reserved, must be `0`.
     pub reserved0    : u16,
@@ -151,7 +151,7 @@ pub struct Cqe {
     pub reserved      : u8,
     /// Bitmask of `CQE_*` flags.
     pub flags         : u16,
-    /// Response `wire::CONTENT_*` tag reported by the server, or `0`.
+    /// Response `wire::CONTENT_*` tag or tag of the app reported by the server, or `0`.
     pub content_type  : u16,
     /// Stream handle for subsequent `OP_STREAM_READ` or stream `OP_CANCEL` ops, non-zero whenever `CQE_MORE` is set and
     /// `0` otherwise.

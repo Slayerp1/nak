@@ -15,7 +15,7 @@ use crate::data_dir::tests::TempDir;
 use crate::data_dir::{DataDirSignals, find_data_dir, find_home_data_dir, find_move_target, find_portable_dir};
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
-use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts};
+use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGES_BYTES, HostFonts, KEYBOARD_ICON_TEXT};
 use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::input_region::HostEnvironment;
 use crate::layout::tests::{
@@ -1609,24 +1609,42 @@ fn the_wheel_scrolls_the_question_in_a_short_view_and_its_button_takes_the_press
     assert!(shell.settings.first_run.is_none());
 }
 
-// Catches a Settings link on the home page that opens the settings at their top, in another tab, or without a way back to
-// the home page
+// Catches a link of the home page, a button of the settings or an item of the menu that loads the shortcuts over the page
+// it sits on, opens another page, or does nothing on Enter, and a menu item that loses its icon
 #[test]
-fn the_settings_link_of_the_home_page_opens_the_settings_at_the_keyboard_shortcuts() {
-    let mut shell = Shell::new(View::from_page(HostPage::Home));
-    shell.render_opening_frame(1280, 800);
-    let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut shell);
-    click_view_element(&mut shell, &mut buffers, OPEN_KEYBOARD_SHORTCUTS);
-    buffers.draw(&mut shell);
-    assert_eq!(shell.tabs.len(), 1);
-    let page = shell.get_view(0);
-    assert!(page.is_settings_page());
-    assert!(page.can_step(-1));
-    let section = (page.get_solver()).get_node_rect(find_view_element(page, KEYBOARD_SHORTCUTS));
-    let pane = shell.get_tab().calculate_pane_rects(shell.body_rect)[0];
-    let top_half = pane.min_y..pane.min_y + i32::from(pane.get_height()) / 2;
-    assert!(top_half.contains(&section.y), "section at {}", section.y);
+fn the_home_page_the_settings_and_the_menu_open_the_keyboard_shortcuts_in_a_new_tab() {
+    let ways = [
+        (HostPage::Home, false),
+        (HostPage::Home, true),
+        (HostPage::Settings, false),
+        (HostPage::Settings, true),
+        (HostPage::Licenses, false),
+    ];
+    for (page, uses_keyboard) in ways {
+        let mut shell = Shell::new(View::from_page(page));
+        shell.render_opening_frame(1280, 800);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        if page == HostPage::Licenses {
+            shell.apply_shell_action(MENU, 1280, 800);
+            buffers.draw(&mut shell);
+            let item = find_shell_index(&shell, OPEN_SHORTCUTS).unwrap();
+            assert_eq!(shell.shell_solver.get_element_text(item + 1), KEYBOARD_ICON_TEXT);
+            let rect = find_shell_rect(&shell, OPEN_SHORTCUTS).unwrap();
+            click_at(&mut shell, &mut buffers, rect.x + rect.w / 2, rect.y + rect.h / 2);
+        } else if uses_keyboard {
+            shell.get_view_mut(0).set_keyboard_focus(OPEN_KEYBOARD_SHORTCUTS);
+            assert!(shell.press_keyboard_focus(1280, 800));
+        } else {
+            click_view_element(&mut shell, &mut buffers, OPEN_KEYBOARD_SHORTCUTS);
+        }
+        buffers.draw(&mut shell);
+        let way = format!("{page:?}, keyboard {uses_keyboard}");
+        assert_eq!(shell.tabs.len(), 2, "{way}");
+        assert_eq!(shell.tabs[0].views[0].to_entry().address, ViewAddress::Page(page));
+        let opened = shell.get_view(0).to_entry().address;
+        assert_eq!(opened, ViewAddress::Page(HostPage::Shortcuts), "{way}");
+    }
 }
 
 // Catches a search that drops the key of the search app or sends its text unescaped, an empty text that loads a file named
@@ -2845,7 +2863,7 @@ fn with_track_pages_a_plain_press_steps_a_page_and_a_shift_press_jumps() {
 #[test]
 fn a_settings_button_writes_the_file_and_rebuilds_the_pages_of_every_tab() {
     let dir = TempDir::create("shell-settings-click");
-    let mut shell = Shell::new(View::from_page(HostPage::Settings));
+    let mut shell = Shell::new(View::from_page(HostPage::Shortcuts));
     shell.set_settings(read_temp_settings(&dir, Settings::default()));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);

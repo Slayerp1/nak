@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use super::shortcuts::{ShellAction, find_shortcut_label};
 use super::tab::{MAX_VIEWS, OpenError, Tab};
 use super::{AddressPreview, BAR_HEIGHT, BODY_PADDING, ShellPopover, ViewportSize, is_bar_always_shown};
-use crate::glyphs::TextMetrics;
+use crate::glyphs::{KEYBOARD_ICON_TEXT, TextMetrics};
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::net::RemoteAddress;
 use crate::pages::{pick_key_colors, write_key, write_key_dots};
@@ -39,6 +39,7 @@ pub(super) const KEY_PANEL: u64 = id("key_panel");
 pub(super) const MENU: u64 = id("menu");
 pub(super) const OPEN_LICENSES: u64 = id("open_licenses");
 pub(super) const OPEN_SETTINGS: u64 = id("open_settings");
+pub(super) const OPEN_SHORTCUTS: u64 = id("open_shortcuts");
 pub(super) const OPEN_SEARCH_SETTINGS: u64 = id("open_search_settings");
 pub(super) const MENU_DEVTOOLS: u64 = id("menu_devtools");
 pub(super) const NEW_TAB: u64 = id("new_tab");
@@ -723,18 +724,26 @@ fn format_key_sentence(key: &PublisherKey, remote: Option<&RemoteAddress>) -> St
 
 fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
     ui.dropdown(MENU_PANEL, |ui| {
-        write_menu_item(ui, OPEN_SETTINGS, icon::SETTINGS, "Settings", has_settings_warning);
-        write_menu_item(ui, OPEN_LICENSES, icon::LICENSES, "Licenses", false);
-        write_menu_item(ui, MENU_DEVTOOLS, icon::DEVTOOLS, "DevTools", false);
+        write_menu_item(
+            ui,
+            OPEN_SETTINGS,
+            icon_text(icon::SETTINGS),
+            "Settings",
+            has_settings_warning,
+        );
+        write_menu_item(ui, OPEN_SHORTCUTS, KEYBOARD_ICON_TEXT, "Keyboard shortcuts", false);
+        write_menu_item(ui, OPEN_LICENSES, icon_text(icon::LICENSES), "Licenses", false);
+        write_menu_item(ui, MENU_DEVTOOLS, icon_text(icon::DEVTOOLS), "DevTools", false);
     });
 }
 
-fn write_menu_item(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: char, label: &str, has_warning: bool) {
+// An icon of the Host past `nak_abi::icon` has no `icon_text`, so the item takes the text of its icon
+fn write_menu_item(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: &str, label: &str, has_warning: bool) {
     let color = ui.theme.text;
     let item = ui.style_menu_item(id).gap(MENU_ICON_GAP);
     ui.container(item, |ui| {
         let icon_style = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
-        ui.text(icon_style, icon_text(icon));
+        ui.text(icon_style, icon);
         let label_style = Style::new().expand_w().font_size(MENU_FONT_PX).text_color(color);
         ui.text(label_style, label);
         if has_warning {

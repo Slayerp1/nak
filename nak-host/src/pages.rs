@@ -28,12 +28,17 @@ use nak_ui::{
 
 pub const ABOUT_SCHEME: &str = "about:";
 pub const SEARCH_ENGINE_ROW: u64 = id(SEARCH_ENGINE_LABEL);
-pub const KEYBOARD_SHORTCUTS: u64 = id(KEYBOARD_SHORTCUTS_TITLE);
-pub const OPEN_KEYBOARD_SHORTCUTS: u64 = id("home_open_keyboard_shortcuts");
+pub const OPEN_KEYBOARD_SHORTCUTS: u64 = id("open_keyboard_shortcuts");
 const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const SETTINGS_ADDRESS: &str = "about:settings";
-const PAGES: [HostPage; 3] = [HostPage::Home, HostPage::Licenses, HostPage::Settings];
+const SHORTCUTS_ADDRESS: &str = "about:shortcuts";
+const PAGES: [HostPage; 4] = [
+    HostPage::Home,
+    HostPage::Licenses,
+    HostPage::Settings,
+    HostPage::Shortcuts,
+];
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
 const CASCADIA_LICENSE: &str = include_str!("../fonts/CascadiaCode-LICENSE");
 const PAGE_PADDING: u16 = 24;
@@ -41,8 +46,8 @@ const HEADER_GAP: u16 = 8;
 const ROW_GAP: u16 = 8;
 const COLUMN_GAP: u16 = 16;
 const LICENSE_GAP: u16 = 12;
-const SETTINGS_PADDING_Y: u16 = 40;
-const SETTINGS_MAX_WIDTH: u16 = 720;
+const PAGE_PADDING_Y: u16 = 40;
+const PAGE_COLUMN_MAX_WIDTH: u16 = 720;
 const SECTION_GAP: u16 = 36;
 const HEADING_GAP: u16 = 12;
 const HEADING_INDENT: u16 = 4;
@@ -93,7 +98,9 @@ const TAB_DOTS_ON_COLORS: [u32; 3] = [KEY_DOT_COLORS[0], KEY_DOT_COLORS[4], KEY_
 const HOME_TRACK_FLOOR: u16 = 720;
 const HOME_TRACK_CEIL: u16 = 1920;
 const HOME_PAD_X: [u16; 2] = [20, 500];
-const HOME_PAD_Y: [u16; 2] = [28, 96];
+// The height of the page left over by the column goes to centering, so a padding that grew with the width would push the
+// page past a wide and short View
+const HOME_PAD_Y: u16 = 28;
 const HOME_MAX_WIDTH: u16 = 920;
 const HOME_GAP: [u16; 2] = [20, 36];
 const HOME_NAME_PX: [u16; 2] = [32, 52];
@@ -108,7 +115,7 @@ const HOME_TAG_PADDING_X: u16 = 6;
 const HOME_TAG_RADIUS: u16 = 4;
 const HOME_PILL_PADDING_X: u16 = 14;
 const HOME_PILL_PADDING_Y: u16 = 8;
-const HOME_HINT_FONT_PX: u16 = 16;
+const HOME_HINT_FONT_PX: u16 = 14;
 const HOME_WELCOME: &str = "Welcome to nak. The apps below run on our server, and each one shows a different side of what an app on nak can do.";
 const LABS_ORIGIN: &str = "nak://nak-labs.org/";
 const LABS_KEY: &str = "06689a309e29da4e78d585921ef19cd0139798014bd520c10b8c324a2aafd9b8";
@@ -298,6 +305,7 @@ pub enum HostPage {
     Home,
     Licenses,
     Settings,
+    Shortcuts,
 }
 
 impl HostPage {
@@ -320,6 +328,7 @@ impl HostPage {
             Self::Home => HOME_ADDRESS,
             Self::Licenses => LICENSES_ADDRESS,
             Self::Settings => SETTINGS_ADDRESS,
+            Self::Shortcuts => SHORTCUTS_ADDRESS,
         }
     }
 
@@ -328,6 +337,7 @@ impl HostPage {
             Self::Home => "Home",
             Self::Licenses => "Licenses",
             Self::Settings => "Settings",
+            Self::Shortcuts => KEYBOARD_SHORTCUTS_TITLE,
         }
     }
 
@@ -335,7 +345,8 @@ impl HostPage {
         match self {
             Self::Home => build_home(ui, settings),
             Self::Licenses => build_licenses(ui),
-            Self::Settings => build_settings(ui, settings, metrics),
+            Self::Settings => build_settings(ui, settings),
+            Self::Shortcuts => build_shortcuts(ui, settings, metrics),
         }
     }
 }
@@ -388,7 +399,7 @@ impl CatalogPage {
         let page = Style::new()
             .scroll_y()
             .center_cross()
-            .pad_xy(PAGE_PADDING, SETTINGS_PADDING_Y)
+            .pad_xy(PAGE_PADDING, PAGE_PADDING_Y)
             .bg(theme.surface);
         let column = Style::new().expand_w().gap(CATALOG_GAP).max_w(CATALOG_MAX_WIDTH);
         ui.container(page, |ui| {
@@ -829,7 +840,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     let frame = Style::new()
         .expand_w()
         .center_cross()
-        .cq_pad_xy(HOME_PAD_X, HOME_PAD_Y)
+        .cq_pad_xy(HOME_PAD_X, [HOME_PAD_Y; 2])
         .cq_linear();
     let column = Style::new()
         .expand_w()
@@ -1215,16 +1226,15 @@ fn write_home_community(ui: &mut Ui<&mut LayoutSolver>) {
 }
 
 fn write_home_hints(ui: &mut Ui<&mut LayoutSolver>) {
-    let hint = Style::new().italic().font_size(HOME_HINT_FONT_PX);
+    let hint = (Style::new().italic().font_size(HOME_HINT_FONT_PX)).text_color(ui.theme.text_muted);
     ui.container(Style::new().center_cross().gap(LABEL_GAP), |ui| {
         ui.container(Style::new().row().wrap().center_main(), |ui| {
-            ui.text(hint, "Keyboard shortcuts are in ");
-            let settings = ui
+            let link = ui
                 .style_link(OPEN_KEYBOARD_SHORTCUTS)
                 .italic()
                 .font_size(HOME_HINT_FONT_PX);
-            ui.text(settings, "Settings");
-            ui.text(hint, ", or use the menu at the top left");
+            ui.text(link, KEYBOARD_SHORTCUTS_TITLE);
+            ui.text(hint, " are also in the menu at the top left");
         });
         ui.text(
             hint,
@@ -1236,6 +1246,14 @@ fn write_home_hints(ui: &mut Ui<&mut LayoutSolver>) {
 fn format_labs_address(target: &mut String, slug: &str) {
     target.clear();
     target.extend([LABS_ORIGIN, slug, "?nak-key=", LABS_KEY]);
+}
+
+fn build_shortcuts(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState, metrics: &mut impl FontMetrics) {
+    write_page_column(ui, KEYBOARD_SHORTCUTS_TITLE, |ui| {
+        write_card(ui, |ui| {
+            write_keyboard_shortcuts(ui, settings.values.scroll.track_pages, metrics)
+        });
+    });
 }
 
 // The group, the key and its action each take another style, and the cell of every key is as wide as the widest key cap,
@@ -1255,33 +1273,31 @@ fn write_keyboard_shortcuts(ui: &mut Ui<&mut LayoutSolver>, track_pages: bool, m
         .expand_w()
         .pad_xy(SETTING_PADDING_X, SETTING_PADDING_Y)
         .gap(ROW_GAP);
-    write_section(ui, KEYBOARD_SHORTCUTS_TITLE, |ui| {
-        for (at, group) in SHORTCUT_GROUPS.iter().enumerate() {
-            if at > 0 {
-                write_separator(ui);
-            }
-            ui.container(group_style, |ui| {
-                ui.text(group_title, group.title);
-                for &(key, action) in group.shortcuts {
-                    let action = if key == TRACK_SHORTCUT && track_pages {
-                        JUMP_TO_CLICKED_SPOT_LABEL
-                    } else {
-                        action
-                    };
-                    ui.container(Style::new().row().expand_w().center_cross().gap(COLUMN_GAP), |ui| {
-                        ui.container(cell, |ui| {
-                            ui.container(cap.row(), |ui| {
-                                for (part, is_key) in split_shortcut(key) {
-                                    ui.text(if is_key { key_style } else { joiner_style }, part);
-                                }
-                            });
-                        });
-                        ui.text(action_style, action);
-                    });
-                }
-            });
+    for (at, group) in SHORTCUT_GROUPS.iter().enumerate() {
+        if at > 0 {
+            write_separator(ui);
         }
-    });
+        ui.container(group_style, |ui| {
+            ui.text(group_title, group.title);
+            for &(key, action) in group.shortcuts {
+                let action = if key == TRACK_SHORTCUT && track_pages {
+                    JUMP_TO_CLICKED_SPOT_LABEL
+                } else {
+                    action
+                };
+                ui.container(Style::new().row().expand_w().center_cross().gap(COLUMN_GAP), |ui| {
+                    ui.container(cell, |ui| {
+                        ui.container(cap.row(), |ui| {
+                            for (part, is_key) in split_shortcut(key) {
+                                ui.text(if is_key { key_style } else { joiner_style }, part);
+                            }
+                        });
+                    });
+                    ui.text(action_style, action);
+                });
+            }
+        });
+    }
 }
 
 fn measure_widest_key(metrics: &mut impl FontMetrics) -> u16 {
@@ -1340,31 +1356,40 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
     });
 }
 
-fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState, metrics: &mut impl FontMetrics) {
-    let theme = ui.theme;
-    let page = Style::new()
-        .scroll_y()
-        .center_cross()
-        .pad_xy(PAGE_PADDING, SETTINGS_PADDING_Y)
-        .bg(theme.surface);
-    let column = Style::new().expand_w().gap(SECTION_GAP).max_w(SETTINGS_MAX_WIDTH);
+fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     let styles = SettingStyles {
         row: ui.bake(SETTING_ROW),
         text: ui.bake(SETTING_TEXT),
     };
+    write_page_column(ui, "Settings", |ui| {
+        if let Some(banner) = settings.get_banner() {
+            ui.banner(Tone::Warning, banner, |_| {});
+        }
+        write_scroll_settings(ui, styles, settings);
+        write_zoom_settings(ui, styles, settings);
+        write_tab_settings(ui, styles, settings);
+        write_guest_settings(ui, styles, settings);
+        write_system_settings(ui, styles, settings);
+        write_section(ui, KEYBOARD_SHORTCUTS_TITLE, |ui| {
+            write_setting(ui, styles, "Every shortcut of nak, on a separate page", &[], |ui| {
+                ui.button(OPEN_KEYBOARD_SHORTCUTS, "Open", Variant::Secondary);
+            });
+        });
+    });
+}
+
+fn write_page_column(ui: &mut Ui<&mut LayoutSolver>, title: &str, content: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
+    let theme = ui.theme;
+    let page = Style::new()
+        .scroll_y()
+        .center_cross()
+        .pad_xy(PAGE_PADDING, PAGE_PADDING_Y)
+        .bg(theme.surface);
+    let column = Style::new().expand_w().gap(SECTION_GAP).max_w(PAGE_COLUMN_MAX_WIDTH);
     ui.container(page, |ui| {
         ui.container(column, |ui| {
-            let title = Style::new().font_size(TITLE_FONT_PX);
-            ui.text(title, "Settings");
-            if let Some(banner) = settings.get_banner() {
-                ui.banner(Tone::Warning, banner, |_| {});
-            }
-            write_scroll_settings(ui, styles, settings);
-            write_zoom_settings(ui, styles, settings);
-            write_tab_settings(ui, styles, settings);
-            write_guest_settings(ui, styles, settings);
-            write_system_settings(ui, styles, settings);
-            write_keyboard_shortcuts(ui, settings.values.scroll.track_pages, metrics);
+            ui.text(Style::new().font_size(TITLE_FONT_PX), title);
+            content(ui);
         });
     });
 }
@@ -1677,14 +1702,19 @@ fn write_section(ui: &mut Ui<&mut LayoutSolver>, title: &str, settings: impl FnO
             .font_size(HEADING_FONT_PX)
             .text_color(theme.primary);
         ui.text(heading, title);
-        let card = Style::new()
-            .expand_w()
-            .pad(1)
-            .radius(CARD_RADIUS)
-            .bg(theme.card)
-            .border(theme.surface_hover, 1);
-        ui.container(card, settings);
+        write_card(ui, settings);
     });
+}
+
+fn write_card(ui: &mut Ui<&mut LayoutSolver>, content: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
+    let theme = ui.theme;
+    let card = Style::new()
+        .expand_w()
+        .pad(1)
+        .radius(CARD_RADIUS)
+        .bg(theme.card)
+        .border(theme.surface_hover, 1);
+    ui.container(card, content);
 }
 
 fn write_setting<'a>(
@@ -1951,18 +1981,15 @@ mod tests {
         let cell_w = i32::from(measure_widest_key(&mut fonts.metrics)) + 2 * i32::from(KEY_CAP_PADDING_X);
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
-        HostPage::Settings.build(&mut ui, &SettingsState::default(), &mut fonts.metrics);
+        HostPage::Shortcuts.build(&mut ui, &SettingsState::default(), &mut fonts.metrics);
         let viewport = ClipRect::from_viewport(0, 0, 1280, 8000);
         let scrolls = crate::scroll::ScrollStates::default();
         solver.solve(viewport, &scrolls, -1, -1, 0, None, None, &mut fonts, &mut []);
-        let section = (solver.elements().iter())
-            .position(|element| element.id == KEYBOARD_SHORTCUTS)
-            .unwrap();
         let elements = solver.elements();
         let rows: Vec<[i32; 3]> = (SHORTCUT_GROUPS.iter())
             .flat_map(|group| group.shortcuts)
             .map(|&(key, action)| {
-                let at = (section..elements.len())
+                let at = (0..elements.len())
                     .find(|&index| solver.get_element_text(index) == action)
                     .unwrap();
                 let cell = elements[at].parent_idx as usize + 1;
@@ -2082,6 +2109,33 @@ mod tests {
         assert!(!actions.contains(&SettingsAction::ToggleSavesBesideExe));
         assert!(actions.contains(&SettingsAction::ChoosePortable));
         assert!(texts.iter().any(|text| text == "cannot create the folder"));
+    }
+
+    // Catches a padding of the home page that grows with the width and scrolls a wide View that holds the column
+    #[test]
+    fn a_view_as_tall_as_the_home_column_and_its_padding_does_not_scroll_at_any_width() {
+        let solve = |w: i32, h: i32| {
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0);
+            HostPage::Home.build(&mut ui, &SettingsState::default(), &mut DeterministicAtlas::default());
+            let viewport = ClipRect::from_viewport(0, 0, w, h);
+            let scrolls = crate::scroll::ScrollStates::default();
+            let mut fonts = DeterministicFonts::default();
+            solver.solve(viewport, &scrolls, -1, -1, 0, None, None, &mut fonts, &mut []);
+            solver
+        };
+        for w in [720, 1280, 1920] {
+            let column = solve(w, 8000).get_node_rect(2);
+            let h = column.h + 2 * i32::from(HOME_PAD_Y);
+            let solver = solve(w, h);
+            let [page, frame] = [0, 1].map(|index| solver.get_node_rect(index));
+            assert!(
+                frame.h <= page.h,
+                "width {w}: the frame of {} px scrolls a page of {} px",
+                frame.h,
+                page.h
+            );
+        }
     }
 
     // Catches a first-run question drawn over it, and a reason or a note of the signals that the page leaves out
@@ -2320,7 +2374,7 @@ mod tests {
         for pane_w in PANE_WIDTHS {
             let solver = solve_settings_page(&SettingsState::default(), pane_w);
             let column = solver.get_node_rect(1);
-            let expected_w = (pane_w - 2 * padding).min(i32::from(SETTINGS_MAX_WIDTH));
+            let expected_w = (pane_w - 2 * padding).min(i32::from(PAGE_COLUMN_MAX_WIDTH));
             assert_eq!(column.w, expected_w, "pane {pane_w}");
             let right = pane_w - (column.x + column.w);
             assert!(column.x.abs_diff(right) <= 1, "pane {pane_w} at {column:?}");

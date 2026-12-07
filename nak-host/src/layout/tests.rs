@@ -11669,7 +11669,12 @@ fn each_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_scroll_records_i
 fn every_page_of_the_host_passes_the_check_of_the_scroll_ids() {
     let mut solver = LayoutSolver::new();
     let settings = SettingsState::default();
-    for page in [HostPage::Home, HostPage::Licenses, HostPage::Settings] {
+    for page in [
+        HostPage::Home,
+        HostPage::Licenses,
+        HostPage::Settings,
+        HostPage::Shortcuts,
+    ] {
         let mut ui = solver.begin_host_frame(0);
         page.build(&mut ui, &settings, &mut DeterministicAtlas::default());
         assert!(solver.find_root_scroll().is_some());

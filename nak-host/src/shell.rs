@@ -35,9 +35,8 @@ use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
-    HostPage, KEYBOARD_SHORTCUTS, OPEN_KEYBOARD_SHORTCUTS, PinFailureAction, SEARCH_ENGINE_ROW,
-    find_pin_failure_action, find_settings_action, find_zoom_at_pointer, find_zoom_slider_key, is_search_url_field,
-    is_selected_setting,
+    HostPage, OPEN_KEYBOARD_SHORTCUTS, PinFailureAction, SEARCH_ENGINE_ROW, find_pin_failure_action,
+    find_settings_action, find_zoom_at_pointer, find_zoom_slider_key, is_search_url_field, is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
@@ -83,10 +82,10 @@ use ui::{
     ADDRESS_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, COPY_KEY,
     CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip, DEVTOOLS, DISMISS_LOAD_ID_NAME,
     DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU,
-    MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, RELOAD_VIEW_ID_NAME,
-    RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME,
-    ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring, write_cells, write_cut_tip,
-    write_dividers, write_viewport_size, write_window_bar,
+    MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, OPEN_SHORTCUTS,
+    RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME,
+    VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring,
+    write_cells, write_cut_tip, write_dividers, write_viewport_size, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -2664,6 +2663,7 @@ impl Shell {
                 let licenses = View::from_page(HostPage::Licenses);
                 self.open_tab(Ok(licenses), window_w, window_h);
             }
+            OPEN_SHORTCUTS => self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h),
             OPEN_SETTINGS | OPEN_SEARCH_SETTINGS => {
                 if self.get_tab().open_error == Some(OpenError::SearchEngineUnset) {
                     self.get_tab_mut().open_error = None;
@@ -3283,9 +3283,8 @@ impl Shell {
                 self.apply_settings_action(index, action, window_w, window_h);
                 return;
             }
-            if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.get_view(index).is_home_page() {
-                let settings = View::from_page_at(HostPage::Settings, KEYBOARD_SHORTCUTS);
-                self.load_into_view(index, Ok(settings), HistoryWrite::Push, window_w, window_h);
+            if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.get_view(index).reads_settings() {
+                self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h);
                 return;
             }
             if self.get_view(index).find_pin_failure().is_some()
@@ -4642,6 +4641,10 @@ impl Shell {
             && let Some(action) = find_settings_action(id, &self.settings.values)
         {
             self.apply_settings_action(index, action, window_w, window_h);
+            return true;
+        }
+        if id == OPEN_KEYBOARD_SHORTCUTS && view.reads_settings() {
+            self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h);
             return true;
         }
         if view.is_settings_page() {

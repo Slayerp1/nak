@@ -356,22 +356,24 @@ impl HostPage {
 /// A build writes only the rows near the view.
 #[rustfmt::skip]
 pub struct CatalogPage {
-    pub remote : RemoteAddress,
-    pub key    : PublisherKey,
-    apps       : Vec<CatalogApp>,
-    filter     : String,
+    pub remote  : RemoteAddress,
+    pub key     : PublisherKey,
+    apps        : Vec<CatalogApp>,
+    hidden_apps : u32,
+    filter      : String,
     /// The indices of the apps the filter matches, found once per change of the filter.
-    matches    : Vec<u32>,
-    rows       : VirtualRows,
+    matches     : Vec<u32>,
+    rows        : VirtualRows,
 }
 
 impl CatalogPage {
-    pub fn new(remote: RemoteAddress, apps: Vec<CatalogApp>, key: PublisherKey) -> Self {
+    pub fn new(remote: RemoteAddress, apps: Vec<CatalogApp>, hidden_apps: u32, key: PublisherKey) -> Self {
         let mut page = Self {
             remote,
             key,
             matches: (0..apps.len() as u32).collect(),
             apps,
+            hidden_apps,
             filter: String::new(),
             rows: VirtualRows::new(),
         };
@@ -412,11 +414,19 @@ impl CatalogPage {
                     let count = self.apps.len();
                     let noun = if count == 1 { "app" } else { "apps" };
                     ui.text(Style::new(), format_args!("{count} {noun} on this server"));
+                    if self.hidden_apps > 0 {
+                        let hidden = self.hidden_apps;
+                        let noun = if hidden == 1 { "app needs" } else { "apps need" };
+                        let text = format_args!("{hidden} more {noun} a newer version of nak");
+                        ui.text(Style::new().wrap(), text);
+                    }
                 });
                 let field = ui.style_text_field(CATALOG_FILTER);
                 ui.host_text_field(field, &self.filter, CATALOG_FILTER_CAPACITY, FILTER_PLACEHOLDER);
                 if self.apps.is_empty() {
-                    ui.text(Style::new().wrap(), "This server does not list any apps");
+                    if self.hidden_apps == 0 {
+                        ui.text(Style::new().wrap(), "This server does not list any apps");
+                    }
                 } else if self.matches.is_empty() {
                     ui.text(
                         Style::new().wrap(),

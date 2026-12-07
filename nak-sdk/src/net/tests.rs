@@ -322,7 +322,10 @@ fn an_empty_or_overlong_route_takes_back_the_navigation_of_the_frame_and_logs_a_
         let ops: Vec<u16> = frame.sqes.iter().map(|sqe| sqe.op).collect();
         assert_eq!(ops, [OP_LOG_INFO, OP_LOG_INFO, OP_LOG_WARNING]);
         assert_eq!(crate::log::read_line(&frame.sqes[1]), "after");
-        let warning = format!("skipped a route of {} bytes, outside 1 to {MAX_ROUTE_LEN}", route.len());
+        let warning = format!(
+            "skipped a route of {} bytes, outside 1 to {MAX_ROUTE_LEN} bytes",
+            route.len()
+        );
         assert_eq!(crate::log::read_line(&frame.sqes[2]), warning);
     }
 }

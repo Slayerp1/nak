@@ -1435,7 +1435,7 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
         (5, |sqe| sqe.user_data = 1),
         (5, |sqe| sqe.path_ptr = 0),
         (5, |sqe| [sqe.path_ptr, sqe.path_len] = [0, 0]),
-        (5, |sqe| [sqe.path_ptr, sqe.path_len] = [0, MAX_ROUTE_LEN as u32 + 1]),
+        (5, |sqe| sqe.path_len = MAX_ROUTE_LEN as u32 + 1),
         (5, |sqe| sqe.path_ptr = 8),
         (5, |sqe| sqe.flags = SQE_SCROLL_START),
         (6, |sqe| sqe.user_data = DISABLED_ID),

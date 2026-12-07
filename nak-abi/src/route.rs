@@ -65,6 +65,7 @@ impl fmt::Display for RouteParts<'_> {
 
 /// Why `RouteParts::check` refuses a route.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RouteError {
     /// The path, the query and the fragment with their `?` and `#` pass `MAX_ROUTE_LEN` bytes.
     TooLong,

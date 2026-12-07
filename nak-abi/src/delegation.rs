@@ -134,6 +134,7 @@ pub struct DelegationParams<'a> {
 /// Parsed delegation fields whose publisher signature has not been verified yet.
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParsedDelegation<'a> {
     /// Nonzero certificate serial number parsed from the `tbsCertificate` integer field.
     pub serial           : u64,
@@ -170,6 +171,7 @@ impl<'a> ParsedDelegation<'a> {
 
 /// Validation or DER encoding failure returned while building or parsing a delegation certificate.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DelegationError {
     /// Output slice lacked space for the encoded DER bytes.
     BufferTooSmall,

@@ -21,8 +21,10 @@ use crate::startup::{
     DEFAULT_MAX_HANDSHAKES_PER_IP, DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site,
 };
 
-// The date of the release, from `NAK_RELEASE_DATE` at build time, and `None` in a development build
-const RELEASE_DATE: Option<&str> = option_env!("NAK_RELEASE_DATE");
+const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
+    Some(date) if !date.is_empty() => Some(date),
+    _ => None,
+};
 const DAEMON_NAME: &str = "nakd";
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Serves signed .nak apps over nak://.";

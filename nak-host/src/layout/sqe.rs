@@ -222,7 +222,7 @@ fn check_sqe(sqe: &Sqe, arena: &GuestArena, readable_tail: u32) -> Option<u64> {
         OP_NAVIGATE_ROUTE => {
             let only_path = [sqe.meta_len, sqe.send_len, sqe.recv_len] == [0; 3];
             let is_plain = sqe.user_data == 0 && sqe.handle == 0 && sqe.timeout_ms == 0;
-            is_plain && has_path && sqe.path_ptr != 0 && only_path && sqe.flags & !SQE_REPLACE_ROUTE == 0
+            is_plain && has_path && only_path && sqe.flags & !SQE_REPLACE_ROUTE == 0
         }
         OP_SCROLL_INTO_VIEW => {
             let names_element = sqe.user_data != 0 && sqe.user_data != DISABLED_ID;

@@ -39,7 +39,7 @@ use core::mem;
 use core::ptr;
 
 use nak_abi::frame::{FRAME_OUTPUT_HOLD, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext};
-use nak_abi::queue::{MAX_SQES, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, Sqe};
+use nak_abi::queue::{MAX_SQES, OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, Sqe};
 use nak_abi::wire::MAX_ROUTE_LEN;
 
 pub use nak_abi::wire::{CONTENT_BYTES, CONTENT_JSON, CONTENT_POD, CONTENT_POSTCARD, CONTENT_UTF8};
@@ -143,9 +143,7 @@ pub(crate) fn count_log_places() -> u32 {
 fn write_route(route: &str, flags: u16) {
     if route.is_empty() || route.len() > MAX_ROUTE_LEN {
         withdraw(OP_NAVIGATE_ROUTE);
-        let len = route.len();
-        let args = format_args!("skipped a route of {len} bytes, outside 1 to {MAX_ROUTE_LEN}");
-        return crate::log::write_args(OP_LOG_WARNING, args);
+        return crate::log::warn_refused_route(route.len());
     }
     let buf = (&raw mut ROUTE_BUF).cast::<u8>();
     // @SAFETY `route` holds at most `MAX_ROUTE_LEN` bytes, the size of `ROUTE_BUF`, a guest runs on one thread, and

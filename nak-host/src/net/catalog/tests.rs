@@ -1,5 +1,5 @@
-use nak_abi::nak_file::SIGNED_HEADER_SIZE;
-use nak_abi::rotation::PublisherIdentity;
+use nak_abi::ABI_VERSION;
+use nak_abi::nak_file::{NakHeader, SIGNED_HEADER_SIZE};
 use nak_pack::derive_pubkey;
 
 use super::*;
@@ -15,7 +15,7 @@ fn a_catalog_gives_a_row_per_app_in_slug_order_with_its_texts_and_size() {
     let doom = build_listed_image(&TEST_KEY, 2, "DOOM", "");
     let notes = build_listed_image(&TEST_KEY, 3, "Notes", "Plain notes");
     let body = build_catalog_body(&[("chat", &chat), ("doom", &doom), ("notes", &notes)]);
-    let apps = verify_catalog(&body, &PublisherIdentity::unrotated(derive_pubkey(&TEST_KEY))).unwrap();
+    let apps = verify_catalog(&body, build_publisher()).unwrap().apps;
     let rows: Vec<_> = (apps.iter())
         .map(|app| {
             (
@@ -39,7 +39,6 @@ fn a_catalog_gives_a_row_per_app_in_slug_order_with_its_texts_and_size() {
 // app
 #[test]
 fn a_catalog_with_one_bad_entry_fails_the_whole_load() {
-    let publisher = PublisherIdentity::unrotated(derive_pubkey(&TEST_KEY));
     let good = build_listed_image(&TEST_KEY, 1, "Chat", "");
     let foreign = build_listed_image(&OTHER_KEY, 2, "Other", "");
     let mut flipped = build_listed_image(&TEST_KEY, 3, "Flipped", "");
@@ -63,8 +62,31 @@ fn a_catalog_with_one_bad_entry_fails_the_whole_load() {
     ];
     for (name, body) in bodies {
         assert!(
-            matches!(verify_catalog(&body, &publisher), Err(LoadError::Protocol(_))),
+            matches!(verify_catalog(&body, build_publisher()), Err(LoadError::Protocol(_))),
             "{name}"
         );
     }
+}
+
+// Catches an app of a newer ABI that fails the whole catalog or goes uncounted, and a root app of a newer ABI that gets
+// past the refusal of a root app
+#[test]
+fn a_catalog_counts_the_apps_of_a_newer_abi_and_refuses_one_at_the_root() {
+    let good = build_listed_image(&TEST_KEY, 1, "Chat", "");
+    let mut newer = build_listed_image(&TEST_KEY, 2, "Newer", "");
+    let abi_at = std::mem::offset_of!(NakHeader, abi_version);
+    newer[abi_at..abi_at + 2].copy_from_slice(&(ABI_VERSION + 1).to_le_bytes());
+    let body = build_catalog_body(&[("chat", &good), ("next", &newer)]);
+    let catalog = verify_catalog(&body, build_publisher()).unwrap();
+    let slugs: Vec<_> = catalog.apps.iter().map(|app| app.slug.as_str()).collect();
+    assert_eq!((slugs, catalog.hidden_apps), (vec!["chat"], 1));
+    let body = build_catalog_body(&[("", &newer), ("chat", &good)]);
+    assert!(matches!(
+        verify_catalog(&body, build_publisher()),
+        Err(LoadError::Protocol(_))
+    ));
+}
+
+fn build_publisher() -> PublisherChain {
+    PublisherChain::from_chain(derive_pubkey(&TEST_KEY), None)
 }

@@ -5059,6 +5059,20 @@ mod tests {
         assert_eq!((ui.has_overflowed(), ui.element_count()), (false, 2));
     }
 
+    // Catches the arena position of an empty formatted title published with the frame, which Pass 0 refuses
+    #[test]
+    fn an_empty_title_is_requested_at_offset_0_and_a_title_at_its_address() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(NullSink, &frame);
+        ui.title = WrittenText {
+            offset: 0x2_0000,
+            len: 0,
+        };
+        assert_eq!(ui.requested_title(), [0, 0]);
+        ui.title.len = 5;
+        assert_eq!(ui.requested_title(), [0x2_0000, 5]);
+    }
+
     // Catches a range of a virtual list that leaves `0..total`, heights around it that make the list grow or shrink as its
     // range moves, a first row with a height above it, a last row with a height below it, a last frame of rows 0 pixels
     // tall that counts rows by 1 pixel, and an empty list that writes rows

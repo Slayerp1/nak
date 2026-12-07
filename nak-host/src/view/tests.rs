@@ -221,6 +221,7 @@ pub(crate) fn open_catalog_view(address: &str, apps: Vec<CatalogApp>, pins: &mut
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let catalog = FetchedCatalog {
         apps,
+        hidden_apps: 0,
         publisher: PublisherChain::from_chain(publisher, None),
     };
     assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), pins, false));
@@ -4782,6 +4783,7 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
     assert!(!view.start_load(request(&root), &net, &mut pins));
     let catalog = FetchedCatalog {
         apps: build_catalog_apps(3),
+        hidden_apps: 0,
         publisher: PublisherChain::from_chain(publisher, None),
     };
     assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
@@ -4799,6 +4801,23 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
     let mut empty = View::open_remote(root, &net, &mut pins);
     assert!(empty.finish_load(Err(refused.clone()), &mut pins, false));
     assert_eq!(empty.state, ViewState::Failed(ViewError::Load(refused)));
+}
+
+// Catches a page that tells of no apps on a server that lists only apps of a newer ABI, or leaves them uncounted
+#[test]
+fn a_catalog_of_newer_apps_only_counts_them_and_does_not_tell_of_an_empty_server() {
+    let mut pins = build_memory_pins();
+    let remote = RemoteAddress::parse(CATALOG_ADDRESS).unwrap();
+    let mut view = View::open_remote(remote, &build_idle_client(), &mut pins);
+    let catalog = FetchedCatalog {
+        apps: Vec::new(),
+        hidden_apps: 2,
+        publisher: PublisherChain::from_chain(nak_pack::derive_pubkey(&TEST_KEY), None),
+    };
+    assert!(view.finish_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
+    view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+    assert!(has_page_text(&view, "2 more apps need a newer version of nak"));
+    assert!(!has_page_text(&view, "does not list any apps"));
 }
 
 // Catches the row of a fragment that the first build leaves out, so the page opens at its top

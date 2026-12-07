@@ -4,8 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::nak_file::{
-    EnvelopeError, HeaderError, MAX_IMAGE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SectionLayout, TlvMetadata,
-    parse_trailing_tlv, validate_metadata_str,
+    MAX_IMAGE_SIZE, NakHeader, PAYLOAD_HASH_SIZE, SectionLayout, TlvMetadata, parse_trailing_tlv, validate_metadata_str,
 };
 
 /// TLS 1.3 and QUIC ALPN protocol identifier for `nak/1`.
@@ -371,6 +370,7 @@ impl MuxFrameHeader {
 
 /// Validation failure returned when a `nak/1` request, response, or Flight 1 header breaks the wire contract.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WireError {
     /// Header `wire_version` differed from `NAK1_WIRE_VERSION`.
     UnsupportedVersion(u8),
@@ -386,7 +386,7 @@ pub enum WireError {
     ReservedNotZero,
     /// A Flight 1 request carried a `client_abi_version` of `0`.
     MissingClientAbiVersion,
-    /// Control operation carried a nonzero `content_type`.
+    /// A control operation, a gateway error or a retry carried a nonzero `content_type`.
     ContentType(u16),
     /// `slug_len` exceeded `MAX_SLUG_LEN` or was nonzero where forbidden.
     SlugLength(u16),
@@ -400,7 +400,7 @@ pub enum WireError {
     BodyLengthHint(u32),
     /// Flight 1 `nak_len` fell outside the allowed range for its `status`.
     NakLength(u32),
-    /// `OUTCOME_GATEWAY_ERROR` carried a `code` that a server does not send, a client-local or unknown one.
+    /// `OUTCOME_GATEWAY_ERROR` carried 0 or a client-local `code`, or `OUTCOME_RETRY_1RTT` carried a nonzero one.
     TransportCode(u32),
     /// `REQ_FLAG_0RTT` was set on a non-idempotent op, with metadata, or past `MAX_0RTT_REPLAY_BYTES`.
     EarlyDataNotAllowed,
@@ -408,6 +408,7 @@ pub enum WireError {
 
 /// Validation failure returned by `validate_meta_bytes` on untrusted metadata pairs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MetaError {
     /// Slice ended mid-header, mid-key, or mid-value.
     Truncated,
@@ -468,6 +469,7 @@ impl<'a> Iterator for MetaPairs<'a> {
 
 /// Validation failure returned by `parse_catalog` on an untrusted `CatalogBody`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CatalogError {
     /// Catalog payload exceeded `MAX_CATALOG_SIZE`.
     TooLarge(usize),
@@ -479,10 +481,6 @@ pub enum CatalogError {
     InvalidSlug,
     /// Catalog app slugs are out of strictly ascending byte order or contain a duplicate.
     SlugOrder,
-    /// An app entry's embedded `NakHeader` failed `SectionLayout` validation.
-    Header(HeaderError),
-    /// An app entry's trailing TLV records failed `parse_trailing_tlv`.
-    Tlv(EnvelopeError),
     /// A peer URL was empty, exceeded `MAX_CATALOG_PEER_URL_LEN`, or failed metadata string validation.
     PeerUrl,
     /// Extra bytes remained after the declared app entries and peer URLs.
@@ -497,19 +495,13 @@ pub struct CatalogView<'a> {
 }
 
 impl<'a> CatalogView<'a> {
-    /// Iterates over every validated `CatalogEntry` in strictly ascending slug order, and skips an entry whose
-    /// `abi_version`, header flags or critical TLV tag this client does not know, so a newer server can list apps that
-    /// an older client hides.
-    pub fn entries(&self) -> impl Iterator<Item = CatalogEntry<'a>> + use<'a> {
+    /// Iterates over every app of the catalog in strictly ascending slug order, each one readable or not by this client.
+    pub fn entries(&self) -> impl Iterator<Item = CatalogItem<'a>> + use<'a> {
         let mut rest = self.apps;
         core::iter::from_fn(move || {
-            loop {
-                let split = split_catalog_entry(rest).ok()?;
-                rest = split.rest;
-                if let Some(entry) = split.entry {
-                    return Some(entry);
-                }
-            }
+            let split = split_catalog_entry(rest).ok()?;
+            rest = split.rest;
+            Some(split.entry)
         })
     }
 
@@ -524,9 +516,35 @@ impl<'a> CatalogView<'a> {
     }
 }
 
+/// An app of a catalog. The framing of the catalog is strict, and the header and the TLV records of an app this client
+/// cannot read, such as one of a newer `abi_version`, leave only its slug, so a newer server can list apps that an older
+/// client hides.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CatalogItem<'a> {
+    /// An app whose header and TLV records this client reads.
+    Readable(CatalogEntry<'a>),
+    /// An app whose header or TLV records this client cannot read.
+    Unreadable {
+        /// App slug, as `CatalogEntry::slug`.
+        slug: &'a str,
+    },
+}
+
+impl<'a> CatalogItem<'a> {
+    /// The slug of the app, readable or not.
+    pub fn slug(&self) -> &'a str {
+        match self {
+            Self::Readable(entry) => entry.slug,
+            Self::Unreadable { slug } => slug,
+        }
+    }
+}
+
 /// Parsed catalog entry whose `.nak` signature has not been verified yet.
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CatalogEntry<'a> {
     /// App slug (`a-z`, `0-9`, `-`, `_`, or empty for the root app).
     pub slug         : &'a str,
@@ -600,13 +618,14 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
 /// (`reserved == 0`, checked by `nakd` with `validate_response_header`), followed by the response body bytes.
 ///
 /// - `OUTCOME_OK` and `OUTCOME_APP_ERROR` carry application `content_type`, `code`, and body bytes.
-/// - `OUTCOME_GATEWAY_ERROR` requires a `code` of a server, any `TRANSPORT_ERR_*` apart from the client-local
-///   `TRANSPORT_ERR_NO_NETWORK_ORIGIN`, `TRANSPORT_ERR_OUT_OF_MEMORY` and `TRANSPORT_ERR_QUIC_UNAVAILABLE`, and is
-///   relayed to the client as received, except that `TRANSPORT_ERR_BUSY` on `WIRE_OP_ACTION` is rewritten to
-///   `TRANSPORT_ERR_UPSTREAM_UNAVAILABLE` so clients do not retry an action the upstream may have started.
-/// - `OUTCOME_RETRY_1RTT` requires `body_len_hint == 0` and is valid only when the request carried `nak-early-data`
-///   set to `"1"`. Answering `OUTCOME_RETRY_1RTT` to any other request closes the connection and answers the client
-///   with `TRANSPORT_ERR_PROTOCOL_ERROR`.
+/// - `OUTCOME_GATEWAY_ERROR` requires `content_type == 0` and a `code` of a server, any nonzero code apart from the
+///   client-local `TRANSPORT_ERR_NO_NETWORK_ORIGIN`, `TRANSPORT_ERR_OUT_OF_MEMORY` and `TRANSPORT_ERR_QUIC_UNAVAILABLE`,
+///   and is relayed to the client as received, except that `TRANSPORT_ERR_BUSY` on `WIRE_OP_ACTION` is rewritten to
+///   `TRANSPORT_ERR_UPSTREAM_UNAVAILABLE` so clients do not retry an action the upstream may have started. A code the
+///   client does not know reaches its guest as an unknown transport error.
+/// - `OUTCOME_RETRY_1RTT` requires `content_type`, `code` and `body_len_hint` of 0 and is valid only when the request
+///   carried `nak-early-data` set to `"1"`. Answering `OUTCOME_RETRY_1RTT` to any other request closes the connection
+///   and answers the client with `TRANSPORT_ERR_PROTOCOL_ERROR`.
 /// - Unary replies (`WIRE_OP_QUERY`, `WIRE_OP_ACTION`) and refused `WIRE_OP_STREAM` replies (any outcome other than
 ///   `OUTCOME_OK`) cap the response body at `MAX_RESPONSE_LEN` (512 MiB).
 /// - A `WIRE_OP_STREAM` answered with `OUTCOME_OK` and `body_len_hint == 0xFFFF_FFFF` lifts the 512 MiB body cap and
@@ -651,17 +670,26 @@ pub fn validate_response_header(header: &ResponseHeader) -> Result<(), WireError
     match header.outcome {
         OUTCOME_OK | OUTCOME_APP_ERROR => {}
         OUTCOME_GATEWAY_ERROR => {
-            let is_server_code = matches!(
+            // A code a later server adds reaches the guest as an unknown transport error, and the client-local ones stay
+            // with the client
+            let is_client_code = matches!(
                 header.code,
-                TRANSPORT_ERR_INVALID_ARG..=TRANSPORT_ERR_BUSY
-                    | TRANSPORT_ERR_CONNECT_FAILED..=TRANSPORT_ERR_PROTOCOL_ERROR
-                    | TRANSPORT_ERR_REQUEST_TOO_LARGE
+                0 | TRANSPORT_ERR_NO_NETWORK_ORIGIN | TRANSPORT_ERR_OUT_OF_MEMORY | TRANSPORT_ERR_QUIC_UNAVAILABLE
             );
-            if !is_server_code {
+            if is_client_code {
                 return Err(WireError::TransportCode(header.code));
+            }
+            if header.content_type != 0 {
+                return Err(WireError::ContentType(header.content_type));
             }
         }
         OUTCOME_RETRY_1RTT => {
+            if header.content_type != 0 {
+                return Err(WireError::ContentType(header.content_type));
+            }
+            if header.code != 0 {
+                return Err(WireError::TransportCode(header.code));
+            }
             if header.body_len_hint != 0 {
                 return Err(WireError::BodyLengthHint(header.body_len_hint));
             }
@@ -768,10 +796,10 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
     let mut previous_slug: Option<&str> = None;
     for _ in 0..app_count {
         let split = split_catalog_entry(rest)?;
-        if previous_slug.is_some_and(|previous| previous >= split.slug) {
+        if previous_slug.is_some_and(|previous| previous >= split.entry.slug()) {
             return Err(CatalogError::SlugOrder);
         }
-        previous_slug = Some(split.slug);
+        previous_slug = Some(split.entry.slug());
         rest = split.rest;
     }
     let apps = &apps_start[..apps_start.len() - rest.len()];
@@ -787,9 +815,7 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
 }
 
 struct SplitEntry<'a> {
-    slug: &'a str,
-    /// `None` for an entry whose `abi_version`, header flags or critical TLV tag this client does not know.
-    entry: Option<CatalogEntry<'a>>,
+    entry: CatalogItem<'a>,
     rest: &'a [u8],
 }
 
@@ -885,33 +911,26 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
     }
     let slug = core::str::from_utf8(slug).map_err(|_| CatalogError::InvalidSlug)?;
     let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
-    let entry = read_known_metadata(&header, trailing_tlv)?.map(|metadata| CatalogEntry {
-        slug,
-        header,
-        payload_hash: *payload_hash,
-        trailing_tlv,
-        title: metadata.title,
-        description: metadata.description,
-        key_chain: metadata.key_chain,
-    });
-    Ok(SplitEntry { slug, entry, rest })
+    let entry = match read_metadata(&header, trailing_tlv) {
+        Some(metadata) => CatalogItem::Readable(CatalogEntry {
+            slug,
+            header,
+            payload_hash: *payload_hash,
+            trailing_tlv,
+            title: metadata.title,
+            description: metadata.description,
+            key_chain: metadata.key_chain,
+        }),
+        None => CatalogItem::Unreadable { slug },
+    };
+    Ok(SplitEntry { entry, rest })
 }
 
-/// `None` for a header or a TLV record of a format this client does not know, which the catalog skips.
-fn read_known_metadata<'a>(
-    header: &NakHeader,
-    trailing_tlv: &'a [u8],
-) -> Result<Option<TlvMetadata<'a>>, CatalogError> {
-    match SectionLayout::from_header(header) {
-        Ok(_) => {}
-        Err(HeaderError::UnsupportedAbiVersion(_) | HeaderError::UnsupportedFlags(_)) => return Ok(None),
-        Err(error) => return Err(CatalogError::Header(error)),
-    }
-    match parse_trailing_tlv(trailing_tlv) {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(EnvelopeError::UnsupportedCriticalTag(_)) => Ok(None),
-        Err(error) => Err(CatalogError::Tlv(error)),
-    }
+// The caps and text rules belong to the `abi_version` of an image, so an app this client cannot read is hidden whatever
+// fails, and a later packer that breaks a rule hides one app of a catalog
+fn read_metadata<'a>(header: &NakHeader, trailing_tlv: &'a [u8]) -> Option<TlvMetadata<'a>> {
+    SectionLayout::from_header(header).ok()?;
+    parse_trailing_tlv(trailing_tlv).ok()
 }
 
 fn split_catalog_peer(bytes: &[u8]) -> Result<SplitPeer<'_>, CatalogError> {

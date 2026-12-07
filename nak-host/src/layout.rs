@@ -1181,10 +1181,7 @@ impl CapturedFrame {
                 ext_count: ctx.ext_count,
             });
         }
-        self.title.clear();
-        if ctx.title_len != 0 || ctx.title_offset != 0 {
-            capture_title(arena, &ctx, readable_tail, &mut self.title)?;
-        }
+        capture_frame_title(arena, &ctx, readable_tail, &mut self.title)?;
         capture_sqes(arena, &ctx, readable_tail, sqes)?;
 
         let mut visitor = Pass0Visitor {
@@ -1564,11 +1561,8 @@ pub fn capture_header_output(
             frame_bytes_used: ctx.frame_bytes_used,
         });
     }
-    title.clear();
     let readable_tail = arena.calculate_readable_tail(ctx.frame_bytes_used);
-    if ctx.title_len != 0 || ctx.title_offset != 0 {
-        capture_title(arena, &ctx, readable_tail, title)?;
-    }
+    capture_frame_title(arena, &ctx, readable_tail, title)?;
     capture_sqes(arena, &ctx, readable_tail, sqes)?;
     Ok(HeaderOutput {
         wake_at_us: ctx.wake_at_us,
@@ -7408,6 +7402,21 @@ fn check_frame_output(ctx: &FrameContext, viewport: [u16; 2]) -> Result<(), Layo
 
 fn read_valid_ranges(ctx: &FrameContext) -> [[u16; 2]; 2] {
     [[ctx.valid_w_min, ctx.valid_w_end], [ctx.valid_h_min, ctx.valid_h_end]]
+}
+
+// The visible and the hidden frame read the title through this one rule
+#[inline(always)]
+fn capture_frame_title(
+    arena: &GuestArena,
+    ctx: &FrameContext,
+    readable_tail: u32,
+    out: &mut String,
+) -> Result<(), LayoutError> {
+    out.clear();
+    if ctx.title_len != 0 || ctx.title_offset != 0 {
+        capture_title(arena, ctx, readable_tail, out)?;
+    }
+    Ok(())
 }
 
 // @PERF Stays out of line, so the Pass 0 of a frame with no title keeps its body

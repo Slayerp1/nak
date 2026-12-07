@@ -68,8 +68,10 @@ use crate::view::history::ViewAddress;
 use crate::view::{GuestAddress, ROOT_ROUTE, View};
 use crate::window::{App, VulkanStartup};
 
-/// The date of the release, from `NAK_RELEASE_DATE` at build time, and `None` in a development build.
-pub(crate) const RELEASE_DATE: Option<&str> = option_env!("NAK_RELEASE_DATE");
+pub(crate) const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
+    Some(date) if !date.is_empty() => Some(date),
+    _ => None,
+};
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Runs .nak apps from a file or a nak:// address.";
 const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | nak://host[:port]/path[?nak-key=<key>]]";

@@ -187,6 +187,7 @@ pub fn parse_pubkey_hex(text: &str) -> Result<[u8; 32], String> {
         nak_abi::PubkeyHexError::InvalidHexDigit => {
             format!("public key '{text}' contains a non-hex character")
         }
+        _ => format!("public key '{text}' is not a valid key"),
     })
 }
 
@@ -331,13 +332,14 @@ struct Section<'a> {
 
 #[rustfmt::skip]
 struct GuestElf<'a> {
-    entry    : u32,
-    text     : Section<'a>,
-    rodata   : Option<Section<'a>>,
-    data     : Option<Section<'a>>,
-    bss      : Option<Section<'a>>,
-    manifest : NakManifestSection,
-    symbols  : Vec<Symbol>,
+    entry       : u32,
+    text        : Section<'a>,
+    rodata      : Option<Section<'a>>,
+    data        : Option<Section<'a>>,
+    bss         : Option<Section<'a>>,
+    abi_version : u16,
+    manifest    : NakManifestSection,
+    symbols     : Vec<Symbol>,
 }
 
 fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
@@ -370,6 +372,13 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
         .ok_or(PackError::MalformedElf("section index"))
         .and_then(|h| read_section(elf, h))?
         .bytes;
+    // A guest built for a newer ABI may break any later check, so its version is read before them
+    let manifest_header =
+        (headers.iter()).find(|h| read_name(names, h.sh_name, "string table").is_ok_and(|n| n == b".nak_manifest"));
+    let abi_version = match manifest_header {
+        Some(h) => Some(read_manifest_abi(read_section(elf, h)?.bytes)?),
+        None => None,
+    };
 
     let (mut text, mut rodata, mut data, mut bss) = (None, None, None, None);
     let mut manifest = None;
@@ -412,6 +421,7 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
         None => Vec::new(),
     };
     let manifest = manifest.ok_or(PackError::MissingManifest)?;
+    let abi_version = abi_version.ok_or(PackError::MissingManifest)?;
     if manifest.size as usize != size_of::<NakManifestSection>() {
         return Err(PackError::ManifestSize(manifest.size as usize));
     }
@@ -428,18 +438,24 @@ fn read_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
         rodata,
         data,
         bss,
+        abi_version,
         manifest: bytemuck::pod_read_unaligned(manifest.bytes),
         symbols,
     })
 }
 
+fn read_manifest_abi(bytes: &[u8]) -> Result<u16, PackError> {
+    let word = bytes.first_chunk().map(|word| u32::from_le_bytes(*word));
+    let word = word.ok_or(PackError::ManifestSize(bytes.len()))?;
+    u16::try_from(word)
+        .ok()
+        .filter(|version| (MIN_ABI_VERSION..=ABI_VERSION).contains(version))
+        .ok_or(PackError::ManifestAbiVersion(word))
+}
+
 fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, PackError> {
     check_vma(".text", guest.text.addr, ARENA_CODE_OFFSET)?;
     let m = guest.manifest;
-    let abi_version = u16::try_from(m.abi_version)
-        .ok()
-        .filter(|version| (MIN_ABI_VERSION..=ABI_VERSION).contains(version))
-        .ok_or(PackError::ManifestAbiVersion(m.abi_version))?;
     let data_size = match (guest.data, guest.bss) {
         (Some(data), Some(bss)) => bss.addr.saturating_sub(data.addr).max(data.size),
         (Some(data), None) => data.size,
@@ -447,7 +463,7 @@ fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, Pac
     };
     let header = NakHeader {
         magic: NAK_MAGIC,
-        abi_version,
+        abi_version: guest.abi_version,
         flags: 0,
         permissions: m.permissions,
         app_version: m.app_version,
@@ -680,6 +696,12 @@ mod tests {
                 PackError::ManifestAbiVersion(0x1_0000 + u32::from(ABI_VERSION)),
             ),
             (
+                "a manifest of ABI 0",
+                manifest_bytes + offset_of!(NakManifestSection, abi_version),
+                0,
+                PackError::ManifestAbiVersion(0),
+            ),
+            (
                 "a permission the Host does not know",
                 manifest_bytes + offset_of!(NakManifestSection, permissions),
                 1,
@@ -703,6 +725,17 @@ mod tests {
             patched[at..at + 4].copy_from_slice(&value.to_le_bytes());
             assert_eq!(pack(&patched, &TEST_KEY).err(), Some(expected), "{name}");
         }
+        let newer_abi = u32::from(ABI_VERSION) + 1;
+        let mut newer = elf.clone();
+        let abi_at = manifest_bytes + offset_of!(NakManifestSection, abi_version);
+        newer[abi_at..abi_at + 4].copy_from_slice(&newer_abi.to_le_bytes());
+        let size_at = manifest + offset_of!(Elf32Shdr, sh_size);
+        newer[size_at..size_at + 4].copy_from_slice(&(size_of::<NakManifestSection>() as u32 + 4).to_le_bytes());
+        assert_eq!(
+            pack(&newer, &TEST_KEY).err(),
+            Some(PackError::ManifestAbiVersion(newer_abi)),
+            "a manifest of a newer ABI and another size"
+        );
         assert_eq!(
             pack(&elf[..elf.len() / 2], &TEST_KEY).err(),
             Some(PackError::MalformedElf("section table")),

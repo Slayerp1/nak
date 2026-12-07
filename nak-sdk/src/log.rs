@@ -18,6 +18,7 @@ use nak_abi::frame::FrameContext;
 use nak_abi::queue::{MAX_LOG_LEN, Sqe};
 #[doc(hidden)]
 pub use nak_abi::queue::{OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING};
+use nak_abi::wire::MAX_ROUTE_LEN;
 use nak_ui::U32_DIGITS;
 
 use crate::net;
@@ -112,6 +113,17 @@ pub(crate) fn finish_frame() {
         (&raw mut LOG_TEXT_USED).write(0);
         (&raw mut LOG_LINES).write(0);
     }
+}
+
+// The line writer keeps `core::fmt` out of a guest that navigates, and the line ends on text so a cut sets `is_cut`
+pub(crate) fn warn_refused_route(len: usize) {
+    write_line(OP_LOG_WARNING, |line| {
+        line.push("skipped a route of ");
+        line.push_u32(len as u32);
+        line.push(" bytes, outside 1 to ");
+        line.push_u32(MAX_ROUTE_LEN as u32);
+        line.push(" bytes");
+    });
 }
 
 #[cfg(any(test, feature = "host-sim"))]

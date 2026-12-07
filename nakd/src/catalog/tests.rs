@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::NakHeader;
 use nak_abi::rotation::PublisherIdentity;
-use nak_abi::wire::parse_catalog;
+use nak_abi::wire::{CatalogItem, parse_catalog};
 use nak_pack::derive_pubkey;
 
 use super::*;
@@ -37,7 +37,14 @@ fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
     .unwrap();
 
     let view = parse_catalog(catalog.body()).unwrap();
-    let entries: Vec<_> = view.entries().collect();
+    let entries: Vec<_> = (view.entries())
+        .map(|item| {
+            let CatalogItem::Readable(entry) = item else {
+                panic!("nakd lists {}, which it cannot read", item.slug());
+            };
+            entry
+        })
+        .collect();
     let slugs: Vec<&str> = entries.iter().map(|entry| entry.slug).collect();
     assert_eq!(slugs, ["", "alpha", "zeta"]);
     assert_eq!(view.peers().count(), 0);

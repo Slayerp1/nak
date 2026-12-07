@@ -2780,14 +2780,21 @@ impl View {
     }
 
     fn create_catalog(remote: RemoteAddress, fetched: FetchedCatalog, pins: &mut PinStore) -> Result<Self, LoadError> {
-        let FetchedCatalog { apps, publisher } = fetched;
+        let FetchedCatalog {
+            apps,
+            hidden_apps,
+            publisher,
+        } = fetched;
         let key = PublisherKey {
             genesis: publisher.id.genesis,
             rotations: publisher.id.chain_len,
             status: pins.record_host(&remote, &publisher)?,
         };
         Ok(Self::from_source(ViewSource::Catalog(CatalogPage::new(
-            remote, apps, key,
+            remote,
+            apps,
+            hidden_apps,
+            key,
         ))))
     }
 

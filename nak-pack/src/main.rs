@@ -21,8 +21,10 @@ use nak_pack::{
     pack_with_options, parse_pubkey_hex, parse_publisher_key_file, rotate_key,
 };
 
-// The date of the release, from `NAK_RELEASE_DATE` at build time, and `None` in a development build
-const RELEASE_DATE: Option<&str> = option_env!("NAK_RELEASE_DATE");
+const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
+    Some(date) if !date.is_empty() => Some(date),
+    _ => None,
+};
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Packs an rv32im ELF into a signed .nak app.";
 const ERROR_LABEL: &str = "error:";

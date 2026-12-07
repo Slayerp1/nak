@@ -1,13 +1,11 @@
 //! The checks of a catalog body, run on a separate thread per body, and the rows of the catalog page built from it.
-//! Every entry passes its signature and the identity of the connection, or the whole catalog fails the load. An entry
-//! of an ABI, a header flag or a critical TLV tag this client does not know is left out by `CatalogView::entries`
-//! before any check of its signature.
+//! Every app this client reads passes its signature and the identity of the connection, or the whole catalog fails the
+//! load. An app it cannot read, such as one of a newer ABI, is counted for the page before any check of its signature.
 
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use nak_abi::rotation::PublisherIdentity;
-use nak_abi::wire::{CatalogEntry, parse_catalog};
+use nak_abi::wire::{CatalogEntry, CatalogItem, parse_catalog};
 use nak_transport::verify_signed_manifest;
 
 use super::{
@@ -30,8 +28,7 @@ pub(super) fn spawn_catalog_check(
     thread::Builder::new()
         .name(THREAD_NAME.to_owned())
         .spawn(move || {
-            let outcome =
-                verify_catalog(&body, &publisher.id).map(|apps| Fetched::Catalog(FetchedCatalog { apps, publisher }));
+            let outcome = verify_catalog(&body, publisher).map(Fetched::Catalog);
             let payload = LoadPayload::Load(outcome);
             notify(&results, &wake, LoadResult { ticket, payload });
         })
@@ -39,19 +36,24 @@ pub(super) fn spawn_catalog_check(
         .map_err(|error| LoadError::Io(error.to_string()))
 }
 
-fn verify_catalog(body: &[u8], publisher: &PublisherIdentity) -> Result<Vec<CatalogApp>, LoadError> {
+fn verify_catalog(body: &[u8], publisher: PublisherChain) -> Result<FetchedCatalog, LoadError> {
     let refuse = |reason: String| LoadError::Protocol(format!("app catalog {reason}"));
     let catalog = parse_catalog(body).map_err(|error| refuse(format!("is invalid: {error:?}")))?;
     let mut apps = Vec::new();
-    for entry in catalog.entries() {
+    let mut hidden_apps = 0;
+    for item in catalog.entries() {
         // @SECURITY A root app is served at `/`, so a catalog that lists one is refused
-        if entry.slug.is_empty() {
+        if item.slug().is_empty() {
             return Err(refuse("lists an app without a slug".to_owned()));
         }
+        let CatalogItem::Readable(entry) = item else {
+            hidden_apps += 1;
+            continue;
+        };
         // @SECURITY A row shows a title and a description under a signature of the publisher that the connection proved
         let identity = verify_signed_manifest(&entry.header, &entry.payload_hash, entry.trailing_tlv, entry.key_chain)
             .map_err(|error| refuse(format!("entry {} fails its signature: {error:?}", entry.slug)))?;
-        if identity != *publisher {
+        if identity != publisher.id {
             return Err(refuse(format!(
                 "entry {} is signed by another key than the server",
                 entry.slug
@@ -59,7 +61,11 @@ fn verify_catalog(body: &[u8], publisher: &PublisherIdentity) -> Result<Vec<Cata
         }
         apps.push(build_app(&entry));
     }
-    Ok(apps)
+    Ok(FetchedCatalog {
+        apps,
+        hidden_apps,
+        publisher,
+    })
 }
 
 fn build_app(entry: &CatalogEntry<'_>) -> CatalogApp {

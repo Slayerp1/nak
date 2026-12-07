@@ -434,6 +434,7 @@ fn format_route_error(error: RouteError, text: &str) -> String {
         }
         RouteError::DotSegment => format!("the path of {text} holds a . or .. segment"),
         RouteError::EmptySegment => format!("the path of {text} holds an empty segment (//)"),
+        _ => format!("{text} is not a valid address"),
     }
 }
 
@@ -506,6 +507,7 @@ fn cut_key(query: &str, full: &str) -> Result<(Option<String>, Option<[u8; KEY_S
             PubkeyHexError::InvalidHexDigit => {
                 format!("'{KEY_PARAMETER}' in {full} contains a non-hex character")
             }
+            _ => format!("'{KEY_PARAMETER}' in {full} is not a valid key"),
         })?;
         if key.replace(parsed).is_some() {
             return Err(format!("duplicate '{KEY_PARAMETER}' parameter in {full}"));

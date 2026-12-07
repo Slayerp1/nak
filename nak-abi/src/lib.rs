@@ -39,7 +39,9 @@ pub mod fuzz;
 
 /// The oldest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs.
 pub const MIN_ABI_VERSION: u16 = 1;
-/// The newest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs and `nak-pack` writes.
+/// The newest `abi_version` in [`nak_file`] (`NakHeader`) that the `nak` client runs and `nak-pack` writes. The caps and
+/// the text rules an image meets are those of its `abi_version`, so a later `nak-pack` and `nakd` keep the rules of
+/// version 1 for an image of version 1.
 pub const ABI_VERSION: u16 = 1;
 
 /// Hex string length (`64` ASCII bytes) of a 32-byte Ed25519 public key.
@@ -50,6 +52,7 @@ pub(crate) const CPU_CACHE_LINE_SIZE: usize = 64;
 
 /// Failure returned by `decode_pubkey_hex` when parsing a hex-encoded Ed25519 public key.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PubkeyHexError {
     /// Input length differed from `PUBKEY_HEX_LEN` (carries actual byte length).
     WrongLength(usize),

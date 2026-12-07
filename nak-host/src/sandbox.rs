@@ -18,9 +18,10 @@ use sha2::{Digest, Sha256};
 use crate::layout::CacheAlignedElement;
 use crate::scale::resolve_scale_permille;
 use interpreter::Cpu;
+use nak_abi::ABI_VERSION;
 use nak_abi::element::{MAX_EXT_WORDS, TEXT_INPUT_HEADER_SIZE, UiElement};
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR};
-use nak_abi::nak_file::{EnvelopeError, NakEnvelope, OS_PAGE_SIZE, SectionLayout, parse_nak_envelope};
+use nak_abi::nak_file::{EnvelopeError, HeaderError, NakEnvelope, OS_PAGE_SIZE, SectionLayout, parse_nak_envelope};
 use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_abi::rotation::{ChainError, PublisherIdentity};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
@@ -74,6 +75,20 @@ pub enum NakVerifyError {
     InvalidPubkey,
     BadSignature,
     InvalidKeyChain(ChainError),
+}
+
+impl NakVerifyError {
+    pub fn needs_newer_nak(&self) -> bool {
+        match self {
+            Self::Envelope(EnvelopeError::Header(HeaderError::UnsupportedAbiVersion(version))) => {
+                *version > ABI_VERSION
+            }
+            Self::Envelope(
+                EnvelopeError::Header(HeaderError::UnsupportedFlags(_)) | EnvelopeError::UnsupportedCriticalTag(_),
+            ) => true,
+            _ => false,
+        }
+    }
 }
 
 /// A `.nak` image whose envelope, header caps, TLV records and Ed25519 signature were verified.

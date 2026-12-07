@@ -1,5 +1,6 @@
 use quinn_proto::{Dir, Side, StreamId};
 
+use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::NakHeader;
 use nak_abi::wire::{OUTCOME_APP_ERROR, WIRE_OP_QUERY};
 
@@ -159,6 +160,7 @@ fn a_load_with_a_cached_image_sends_its_hash_and_reads_nak_up_to_date_as_an_imag
     let request = start().build_request_head(false);
     let header = Flight1RequestHeader::from_le_bytes(request.first_chunk().unwrap());
     assert_eq!(header.cached_nak_sha256, [5; 32]);
+    assert_eq!(header.client_abi_version, ABI_VERSION);
     let up_to_date = build_head(FLIGHT1_NAK_UP_TO_DATE, 0, b"hello", 0);
     assert!(matches!(
         start().take(&up_to_date, Instant::now()),

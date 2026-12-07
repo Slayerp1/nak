@@ -10,7 +10,7 @@ use crate::nak_file::{
 use crate::rotation::{MAX_KEY_CHAIN_SIZE, MIN_KEY_CHAIN_SIZE};
 use crate::route::{RouteError, RouteParts, decode_percent, split_query_params, split_route, write_percent_encoded};
 use crate::wire::{
-    Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_LEN, MAX_REQUEST_HEADERS_BYTES,
+    CatalogItem, Flight1RequestHeader, Flight1ResponseHeader, MAX_CATALOG_PEER_URL_LEN, MAX_REQUEST_HEADERS_BYTES,
     MAX_RESPONSE_HEADERS_BYTES, MAX_RESPONSE_LEN, MAX_ROUTE_LEN, MAX_SLUG_LEN, MAX_SQE_META_LEN,
     MAX_SQE_SEND_BYTES_PER_FRAME, MAX_UPSTREAM_META_LEN, MUX_MAX_FIELD, MuxFrameHeader, REQ_FLAG_0RTT, RequestHeader,
     ResponseHeader, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug,
@@ -58,6 +58,7 @@ pub fn check_wire_headers(data: &[u8]) {
         let header = Flight1RequestHeader::from_le_bytes(bytes);
         if validate_flight1_request_header(&header).is_ok() {
             assert!((1..=MAX_ROUTE_LEN).contains(&usize::from(header.path_len)));
+            assert_ne!(header.client_abi_version, 0);
             assert!(bytes.len() + usize::from(header.path_len) <= MAX_REQUEST_HEADERS_BYTES as usize);
         }
     }
@@ -147,10 +148,17 @@ pub fn check_catalog(data: &[u8]) {
     let peer_count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
     let mut previous: Option<&str> = None;
     let mut apps = 0;
-    for entry in view.entries() {
-        assert!(is_valid_slug(entry.slug.as_bytes()));
-        assert!(previous.is_none_or(|slug| slug < entry.slug));
-        previous = Some(entry.slug);
+    for item in view.entries() {
+        let slug = item.slug();
+        assert!(is_valid_slug(slug.as_bytes()));
+        assert!(previous.is_none_or(|previous| previous < slug));
+        previous = Some(slug);
+        apps += 1;
+        let CatalogItem::Readable(entry) = item else {
+            continue;
+        };
+        assert!(SectionLayout::from_header(&entry.header).is_ok());
+        assert!(parse_trailing_tlv(entry.trailing_tlv).is_ok());
         let image_len = size_of::<NakHeader>() as u64
             + u64::from(entry.header.code_size)
             + u64::from(entry.header.rodata_size)
@@ -158,9 +166,8 @@ pub fn check_catalog(data: &[u8]) {
             + entry.trailing_tlv.len() as u64;
         assert_eq!(u64::from(entry.image_size()), image_len);
         assert!(image_len <= MAX_IMAGE_SIZE);
-        apps += 1;
     }
-    assert!(apps <= app_count);
+    assert_eq!(apps, app_count);
     let mut peers = 0;
     for peer in view.peers() {
         assert!(!peer.is_empty() && peer.len() <= MAX_CATALOG_PEER_URL_LEN);

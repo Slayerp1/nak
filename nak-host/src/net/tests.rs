@@ -11,8 +11,9 @@ use rustls::{ServerConnection, StreamOwned};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use nak_abi::delegation::DelegationSan;
-use nak_abi::nak_file::{NakHeader, SYM_TAG_PREFIX, SYM_TAG_SIZE};
+use nak_abi::nak_file::{EnvelopeError, HeaderError, NakHeader, SYM_TAG_PREFIX, SYM_TAG_SIZE};
 use nak_abi::rotation::{MAX_KEY_ROTATIONS, PublisherIdentity};
+use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, build_server_tls_config};
 
@@ -441,6 +442,24 @@ fn every_corpus_input_passes_the_fuzz_targets_of_nak_host() {
             crate::layout::sqe_fuzz::play_sqes(data);
         }),
     ]);
+}
+
+// Catches an app of a newer nak that reaches the person as the error of a broken image, and an image below the oldest ABI
+// that asks for a newer nak
+#[test]
+fn an_image_of_a_newer_abi_asks_for_a_newer_nak() {
+    let header = |error| NakVerifyError::Envelope(EnvelopeError::Header(error));
+    let newer = [
+        header(HeaderError::UnsupportedAbiVersion(ABI_VERSION + 1)),
+        header(HeaderError::UnsupportedFlags(1)),
+        NakVerifyError::Envelope(EnvelopeError::UnsupportedCriticalTag(0x8100)),
+    ];
+    for error in newer {
+        assert!(error.needs_newer_nak(), "{error:?}");
+        assert!(!LoadError::Verify(error).to_string().contains("Envelope"));
+    }
+    assert!(!header(HeaderError::UnsupportedAbiVersion(MIN_ABI_VERSION - 1)).needs_newer_nak());
+    assert!(!header(HeaderError::BadMagic).needs_newer_nak());
 }
 
 // A TCP socket bound without listen refuses a connect, and its port stays out of every other bind until the test drops it

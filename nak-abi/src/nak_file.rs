@@ -215,6 +215,7 @@ impl NakManifestSection {
 
 /// Why a title or a description of an app fails validation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MetadataTextError {
     /// Metadata string had zero bytes.
     Empty,
@@ -271,6 +272,7 @@ pub struct NakHeader {
 
 /// Rejection reasons for a `NakHeader` whose sizes violate the protocol caps or alignment rules.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HeaderError {
     /// Leading 4 bytes did not match `NAK_MAGIC`.
     BadMagic,
@@ -298,6 +300,7 @@ pub enum HeaderError {
 
 /// Why the bytes of a `.nak` image fail `parse_nak_envelope`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EnvelopeError {
     /// Image buffer was shorter than the 160-byte `NakHeader`.
     TooShort {
@@ -336,6 +339,7 @@ pub enum EnvelopeError {
 /// The parts of a `.nak` image that `parse_nak_envelope` checked, borrowed from the image.
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug)]
+#[non_exhaustive]
 pub struct NakEnvelope<'a> {
     /// Validated 160-byte `NakHeader` copied from the image prefix.
     pub header           : NakHeader,
@@ -363,6 +367,7 @@ pub struct NakEnvelope<'a> {
 
 /// Validated optional app metadata extracted from trailing TLV records by `parse_trailing_tlv`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TlvMetadata<'a> {
     /// App title from `TLV_TAG_TITLE`, if present.
     pub title: Option<&'a str>,
@@ -394,6 +399,7 @@ pub struct TlvMetadata<'a> {
 // and `nak-pack` verifies every section VMA against these offsets.
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SectionLayout {
     /// Guest virtual entry PC (`ARENA_CODE_OFFSET + entry_offset`).
     pub entry_pc           : u32,
@@ -486,11 +492,11 @@ impl SectionLayout {
 }
 
 /// Whether `ch` is a character a title or a description of an app does not hold. These are the C0 and C1 controls,
-/// DEL, the BiDi controls, the line and paragraph separators, the characters that draw no mark (the soft hyphen, the
-/// Hangul fillers, the Mongolian vowel separator, the zero width space, the word joiner, the invisible operators and the
-/// byte order mark) and the three Private Use ranges, where the `icon::*` characters of the Host lie. The zero width
-/// joiner and non-joiner and the tag characters stay, since emoji sequences and scripts such as Persian need them, and
-/// a check of confusable text that needs the font belongs to the display of the text.
+/// DEL, the line and paragraph separators, the interlinear annotation controls, the three Private Use ranges, where the
+/// `icon::*` characters of the Host lie, and the `Default_Ignorable_Code_Point` characters of Unicode, which draw no
+/// mark and hold the BiDi controls. The ignorable characters that emoji sequences and scripts need stay, the combining
+/// grapheme joiner, the Mongolian free variation selectors, the zero width joiner and non-joiner, the variation selectors
+/// and the tag characters. A check of confusable text that needs the font belongs to the display of the text.
 pub const fn is_forbidden_metadata_char(ch: char) -> bool {
     matches!(
         ch,
@@ -500,16 +506,21 @@ pub const fn is_forbidden_metadata_char(ch: char) -> bool {
             | '\u{00AD}'
             | '\u{061C}'
             | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
             | '\u{180E}'
             | '\u{200B}'
             | '\u{200E}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{2028}'..='\u{2029}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
             | '\u{3164}'
             | '\u{FEFF}'
             | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E001F}'
+            | '\u{E0080}'..='\u{E00FF}'
+            | '\u{E01F0}'..='\u{E0FFF}'
             | '\u{E000}'..='\u{F8FF}'
             | '\u{F0000}'..='\u{FFFFD}'
             | '\u{100000}'..='\u{10FFFD}'

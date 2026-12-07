@@ -6,7 +6,8 @@ use std::vec::Vec;
 use super::*;
 use crate::ABI_VERSION;
 use crate::nak_file::{
-    MIN_FRAME_ARENA_SIZE, NAK_MAGIC, OS_PAGE_SIZE, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
+    MAX_TRAILING_TLV_SIZE, MIN_FRAME_ARENA_SIZE, NAK_MAGIC, OS_PAGE_SIZE, TLV_CRITICAL_BIT, TLV_TAG_DESCRIPTION,
+    TLV_TAG_TITLE,
 };
 
 const PEERS: [&str; 2] = ["nak://peer.example", "nak://192.0.2.7:9000"];
@@ -47,7 +48,10 @@ fn a_catalog_returns_its_apps_in_slug_order_with_their_sizes_and_its_peers() {
     let catalog = parse_catalog(&bytes).unwrap();
     let read: Vec<_> = catalog
         .entries()
-        .map(|entry| (entry.slug, entry.title, entry.description, entry.image_size()))
+        .map(|item| match item {
+            CatalogItem::Readable(entry) => (entry.slug, entry.title, entry.description, entry.image_size()),
+            CatalogItem::Unreadable { slug } => (slug, None, None, 0),
+        })
         .collect();
     assert_eq!(
         read,
@@ -60,8 +64,9 @@ fn a_catalog_returns_its_apps_in_slug_order_with_their_sizes_and_its_peers() {
     assert_eq!(catalog.peers().collect::<Vec<_>>(), PEERS);
 }
 
+// Catches an app this client cannot read that refuses the whole catalog, or that comes out readable
 #[test]
-fn a_catalog_skips_an_app_of_an_abi_a_header_flag_or_a_critical_tag_the_client_does_not_know() {
+fn a_catalog_keeps_only_the_slug_of_an_app_this_client_cannot_read() {
     let app = |slug, header, records: &[(u16, &[u8])]| TestApp {
         slug,
         header,
@@ -69,22 +74,43 @@ fn a_catalog_skips_an_app_of_an_abi_a_header_flag_or_a_critical_tag_the_client_d
     };
     let mut newer = build_header();
     newer.abi_version = ABI_VERSION + 1;
+    newer.code_size = 0;
+    let mut abi_0 = build_header();
+    abi_0.abi_version = 0;
     let mut flagged = build_header();
     flagged.flags = 1;
+    let mut no_code = build_header();
+    no_code.code_size = 0;
+    let long_record = vec![b'x'; MAX_TRAILING_TLV_SIZE];
     let apps = [
         app("a", build_header(), &[(TLV_TAG_TITLE, b"Known")]),
         app("b", newer, &[]),
-        app("c", flagged, &[]),
-        app("d", build_header(), &[(TLV_CRITICAL_BIT | 0x0100, b"x")]),
-        app("e", build_header(), &[]),
+        app("c", abi_0, &[]),
+        app("d", flagged, &[]),
+        app("e", build_header(), &[(TLV_CRITICAL_BIT | 0x0100, b"x")]),
+        app("f", no_code, &[]),
+        app("g", build_header(), &[(TLV_TAG_TITLE, "left\u{202E}right".as_bytes())]),
+        app("h", build_header(), &[(0x0100, &long_record)]),
+        app("i", build_header(), &[]),
     ];
     let bytes = build_catalog(&apps, &[]);
-    let slugs: Vec<_> = parse_catalog(&bytes)
+    let read: Vec<_> = parse_catalog(&bytes)
         .unwrap()
         .entries()
-        .map(|entry| entry.slug)
+        .map(|item| (item.slug(), matches!(item, CatalogItem::Readable(_))))
         .collect();
-    assert_eq!(slugs, ["a", "e"]);
+    let expected = [
+        ("a", true),
+        ("b", false),
+        ("c", false),
+        ("d", false),
+        ("e", false),
+        ("f", false),
+        ("g", false),
+        ("h", false),
+        ("i", true),
+    ];
+    assert_eq!(read, expected);
 }
 
 #[test]
@@ -96,14 +122,12 @@ fn a_hostile_catalog_is_refused() {
     };
     let mut newer = build_header();
     newer.abi_version = ABI_VERSION + 1;
-    let mut no_code = build_header();
-    no_code.code_size = 0;
     let valid = build_catalog(&[app("a"), app("b")], &PEERS);
     let mut reserved = valid.clone();
     reserved[10] = 1;
     let mut trailing = valid.clone();
     trailing.push(0);
-    let rows: [(&str, Vec<u8>, CatalogError); 13] = [
+    let rows: [(&str, Vec<u8>, CatalogError); 12] = [
         (
             "cut by one byte",
             valid[..valid.len() - 1].to_vec(),
@@ -149,17 +173,6 @@ fn a_hostile_catalog_is_refused() {
             build_catalog(&[app("..")], &[]),
             CatalogError::InvalidSlug,
         ),
-        (
-            "a header without code",
-            build_catalog(
-                &[TestApp {
-                    header: no_code,
-                    ..app("a")
-                }],
-                &[],
-            ),
-            CatalogError::Header(HeaderError::InvalidCodeSize(0)),
-        ),
         ("an empty peer URL", build_catalog(&[], &[""]), CatalogError::PeerUrl),
         (
             "a BiDi control in a peer URL",
@@ -187,24 +200,16 @@ fn a_mux_frame_header_holds_its_kind_above_a_28_bit_field() {
 }
 
 // Catches a client-local code that a server could send, which the guest would read as a failure on its own side, and a
-// code of a server that the client would refuse as a broken header
+// code a later server adds that the client would refuse as a broken header
 #[test]
-fn a_gateway_error_carries_only_the_codes_a_server_sends() {
-    let server_codes = [
-        TRANSPORT_ERR_INVALID_ARG,
-        TRANSPORT_ERR_TOO_MANY_OPS,
-        TRANSPORT_ERR_BUSY,
-        TRANSPORT_ERR_CONNECT_FAILED,
-        TRANSPORT_ERR_TIMEOUT,
-        TRANSPORT_ERR_OVERSIZED,
-        TRANSPORT_ERR_RESET_OR_TRUNCATED,
-        TRANSPORT_ERR_NOT_FOUND,
-        TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
-        TRANSPORT_ERR_RATE_LIMITED,
-        TRANSPORT_ERR_PROTOCOL_ERROR,
-        TRANSPORT_ERR_REQUEST_TOO_LARGE,
+fn a_gateway_error_carries_any_code_but_the_ones_of_the_client() {
+    let client_codes = [
+        0,
+        TRANSPORT_ERR_NO_NETWORK_ORIGIN,
+        TRANSPORT_ERR_OUT_OF_MEMORY,
+        TRANSPORT_ERR_QUIC_UNAVAILABLE,
     ];
-    for code in 0..=20 {
+    for code in (0..=20).chain([u32::MAX]) {
         let header = ResponseHeader {
             outcome: OUTCOME_GATEWAY_ERROR,
             reserved: 0,
@@ -212,10 +217,10 @@ fn a_gateway_error_carries_only_the_codes_a_server_sends() {
             code,
             body_len_hint: 0,
         };
-        let expected = if server_codes.contains(&code) {
-            Ok(())
-        } else {
+        let expected = if client_codes.contains(&code) {
             Err(WireError::TransportCode(code))
+        } else {
+            Ok(())
         };
         assert_eq!(validate_response_header(&header), expected, "code {code}");
     }
@@ -370,17 +375,44 @@ fn the_header_validators_refuse_what_the_wire_does_not_allow() {
         code: TRANSPORT_ERR_NOT_FOUND,
         ..ok
     };
-    let responses: [(&str, ResponseHeader, Result<(), WireError>); 7] = [
+    let retry = ResponseHeader {
+        outcome: OUTCOME_RETRY_1RTT,
+        code: 0,
+        body_len_hint: 0,
+        ..ok
+    };
+    let responses: [(&str, ResponseHeader, Result<(), WireError>); 11] = [
         ("a body of unknown length", ok, Ok(())),
         ("a gateway error", gateway, Ok(())),
         (
+            "a gateway error with a content type",
+            ResponseHeader {
+                content_type: CONTENT_UTF8,
+                ..gateway
+            },
+            Err(WireError::ContentType(CONTENT_UTF8)),
+        ),
+        ("a retry", retry, Ok(())),
+        (
             "a retry with a body",
             ResponseHeader {
-                outcome: OUTCOME_RETRY_1RTT,
                 body_len_hint: 5,
-                ..ok
+                ..retry
             },
             Err(WireError::BodyLengthHint(5)),
+        ),
+        (
+            "a retry with a code",
+            ResponseHeader { code: 200, ..retry },
+            Err(WireError::TransportCode(200)),
+        ),
+        (
+            "a retry with a content type",
+            ResponseHeader {
+                content_type: CONTENT_UTF8,
+                ..retry
+            },
+            Err(WireError::ContentType(CONTENT_UTF8)),
         ),
         (
             "a body of the largest response",

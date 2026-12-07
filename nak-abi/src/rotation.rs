@@ -39,6 +39,7 @@ impl PublisherIdentity {
 
 /// A key chain that fails its shape or its signatures.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChainError {
     /// The bytes do not hold a genesis key and between 1 and `MAX_KEY_ROTATIONS` whole links.
     BadLength(usize),

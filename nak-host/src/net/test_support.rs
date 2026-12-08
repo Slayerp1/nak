@@ -288,6 +288,29 @@ pub(crate) fn connect_client(transports: Transports) -> (NetClient, Receiver<Net
     (net, loads)
 }
 
+/// Sends the commands of `client` to a network thread that reaches the port of each address on 127.0.0.1, so the store
+/// keeps the pins of a public name while its server runs on this computer.
+pub(crate) fn redirect_to_loopback(client: &mut NetClient) {
+    let loopback = NetClient::with_transports(client.results.clone(), Arc::clone(&client.wake), client.transports);
+    let (commands, received) = mpsc::channel();
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
+    thread::spawn(move || {
+        let _poll = poll;
+        for command in received {
+            match command {
+                Command::Stop => return,
+                command => loopback.send(point_at_loopback(command)),
+            }
+        }
+    });
+    client.worker = Arc::new(OnceLock::from(Some(Worker {
+        commands,
+        waker,
+        thread: None,
+    })));
+}
+
 pub(crate) fn create_folder(label: &str, files: &[(&str, &[u8])]) -> TempDir {
     let folder = TempDir::create(&format!("net-{label}"));
     for (name, bytes) in files {
@@ -381,8 +404,6 @@ pub(crate) fn bind_port_pair<T>(bind_tcp: impl Fn(u16) -> io::Result<T>) -> (Udp
     panic!("a free port on both UDP and TCP");
 }
 
-/// One loopback port that forwards the datagrams of one client and every TCP connection to the server it points at, so
-/// a client keeps one address while the server behind it changes.
 pub(crate) struct Relay {
     socket: Arc<UdpSocket>,
     target: Arc<Mutex<SocketAddr>>,
@@ -665,6 +686,39 @@ fn pump_bytes(from: &TcpStream, to: &TcpStream, earliest: Instant, is_stopped: A
             }
         }
     });
+}
+
+fn point_at_loopback(command: Command) -> Command {
+    let redirect = |remote: RemoteAddress| {
+        RemoteAddress::parse(&format_link_at(remote.port(), remote.route(), remote.key())).expect("a loopback address")
+    };
+    match command {
+        Command::Load {
+            ticket,
+            remote,
+            pin,
+            kind,
+            cached_image,
+        } => Command::Load {
+            ticket,
+            remote: redirect(remote),
+            pin,
+            kind,
+            cached_image,
+        },
+        Command::Call {
+            ticket,
+            remote,
+            pin,
+            request,
+        } => Command::Call {
+            ticket,
+            remote: redirect(remote),
+            pin,
+            request,
+        },
+        command => command,
+    }
 }
 
 fn pipe_tcp(client: TcpStream, server: TcpStream) {

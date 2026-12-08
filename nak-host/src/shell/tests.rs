@@ -12720,4 +12720,5 @@ fn a_short_path_names_the_open_nak_only_while_no_file_of_that_name_exists() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+mod publisher_lifecycle;
 mod route_prefetch;

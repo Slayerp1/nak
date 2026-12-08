@@ -581,6 +581,11 @@ impl NetClient {
     pub fn close_connections(&self) {
         self.send(Command::CloseConnections);
     }
+
+    #[cfg(test)]
+    pub fn map_host(&self, name: &str, ip: std::net::IpAddr) {
+        self.send(Command::MapHost(name.to_owned(), ip));
+    }
 }
 
 struct Worker {

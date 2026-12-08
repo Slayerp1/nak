@@ -113,6 +113,8 @@ pub(super) enum Command {
     Stop,
     #[cfg(test)]
     CloseConnections,
+    #[cfg(test)]
+    MapHost(String, IpAddr),
 }
 
 #[rustfmt::skip]
@@ -143,6 +145,9 @@ pub(crate) struct NetLoop {
     /// Set on a simulated network, whose races wait for the attempt a test hands in between turns.
     #[cfg(test)]
     is_simulated     : bool,
+    /// Names a test reaches at a fixed address, past the lookup and `filter_resolved`, with the name kept for TLS.
+    #[cfg(test)]
+    mapped_hosts     : HashMap<String, IpAddr>,
 }
 
 impl NetLoop {
@@ -184,6 +189,8 @@ impl NetLoop {
             is_stopping: false,
             #[cfg(test)]
             is_simulated: false,
+            #[cfg(test)]
+            mapped_hosts: HashMap::new(),
         })
     }
 
@@ -282,6 +289,10 @@ impl NetLoop {
                 Err(TryRecvError::Empty) => return,
                 #[cfg(test)]
                 Ok(Command::CloseConnections) => self.close_idle_connections(now),
+                #[cfg(test)]
+                Ok(Command::MapHost(name, ip)) => {
+                    self.mapped_hosts.insert(name, ip);
+                }
             }
         }
     }
@@ -376,6 +387,13 @@ impl NetLoop {
             }
             Host::Name(name) => name.clone(),
         };
+        #[cfg(test)]
+        if let Some(&ip) = self.mapped_hosts.get(&name) {
+            let address = SocketAddr::new(ip, key.port);
+            return self
+                .start_race(key, address, VecDeque::new(), None, now)
+                .map(Phase::Racing);
+        }
         let sender = self.lookup_sender.clone();
         let waker = Arc::clone(&self.waker);
         let port = key.port;

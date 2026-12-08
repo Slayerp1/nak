@@ -11,7 +11,7 @@ use nak_transport::{Clock, SystemClock};
 use nakd::{KeyFiles, ServeOptions, ServerLimits, Site};
 
 use super::*;
-use crate::net::test_support::{Relay, SECS_PER_DAY, redirect_to_loopback};
+use crate::net::test_support::{Relay, SECS_PER_DAY};
 use crate::pipeline::find_section_offset;
 
 const PUBLIC_HOST: &str = "publisher.example";
@@ -53,7 +53,7 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
     };
     let data = TempDir::create("publisher-lifecycle-data");
     let mut shell = Shell::new(View::from_page(HostPage::Home));
-    redirect_to_loopback(&mut shell.net);
+    shell.net.map_host(PUBLIC_HOST, IpAddr::V4(Ipv4Addr::LOCALHOST));
     shell.pins = PinStore::new(Some(data.path.clone()), shell.clone_wake());
     shell.tabs[0].views[0] = View::open_remote(link("/app", None), &shell.net, &mut shell.pins);
     shell.fonts = HostFonts::with_empty_system();
@@ -285,7 +285,7 @@ impl StageServer {
             unix_secs - SECS_PER_DAY,
             unix_secs + SECS_PER_DAY,
             derive_pubkey(&server_seed),
-            &[DelegationSan::Ipv4([127, 0, 0, 1])],
+            &[DelegationSan::Dns(PUBLIC_HOST)],
             release.key.key_chain(),
         )
         .expect("the publisher signs the delegation");
@@ -378,6 +378,8 @@ fn check_stopped_pane_ignores_input(shell: &mut Shell, buffers: &mut FrameBuffer
     assert_eq!(shell.view(0).input.pressed_id, 0);
     release_left(shell);
     check(shell, buffers, "a click");
+    assert!(!shell.route_wheel(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now()));
+    check(shell, buffers, "the wheel");
     shell.move_keyboard_focus(false);
     check(shell, buffers, "Tab");
     let enter = Key::Named(NamedKey::Enter);

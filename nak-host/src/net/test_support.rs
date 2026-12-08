@@ -288,29 +288,6 @@ pub(crate) fn connect_client(transports: Transports) -> (NetClient, Receiver<Net
     (net, loads)
 }
 
-/// Sends the commands of `client` to a network thread that reaches the port of each address on 127.0.0.1, so the store
-/// keeps the pins of a public name while its server runs on this computer.
-pub(crate) fn redirect_to_loopback(client: &mut NetClient) {
-    let loopback = NetClient::with_transports(client.results.clone(), Arc::clone(&client.wake), client.transports);
-    let (commands, received) = mpsc::channel();
-    let poll = Poll::new().unwrap();
-    let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
-    thread::spawn(move || {
-        let _poll = poll;
-        for command in received {
-            match command {
-                Command::Stop => return,
-                command => loopback.send(point_at_loopback(command)),
-            }
-        }
-    });
-    client.worker = Arc::new(OnceLock::from(Some(Worker {
-        commands,
-        waker,
-        thread: None,
-    })));
-}
-
 pub(crate) fn create_folder(label: &str, files: &[(&str, &[u8])]) -> TempDir {
     let folder = TempDir::create(&format!("net-{label}"));
     for (name, bytes) in files {
@@ -427,6 +404,7 @@ pub(crate) struct Relay {
 impl Relay {
     pub(crate) fn start(server_port: u16) -> Self {
         let (socket, listener) = bind_silent_port();
+        size_proxy_buffers(&socket).unwrap();
         let socket = Arc::new(socket);
         let target = Arc::new(Mutex::new(SocketAddr::from((Ipv4Addr::LOCALHOST, server_port))));
         let is_stopped = Arc::new(AtomicBool::new(false));
@@ -699,39 +677,6 @@ fn pump_bytes(from: &TcpStream, to: &TcpStream, earliest: Instant, is_stopped: A
             }
         }
     });
-}
-
-fn point_at_loopback(command: Command) -> Command {
-    let redirect = |remote: RemoteAddress| {
-        RemoteAddress::parse(&format_link_at(remote.port(), remote.route(), remote.key())).expect("a loopback address")
-    };
-    match command {
-        Command::Load {
-            ticket,
-            remote,
-            pin,
-            kind,
-            cached_image,
-        } => Command::Load {
-            ticket,
-            remote: redirect(remote),
-            pin,
-            kind,
-            cached_image,
-        },
-        Command::Call {
-            ticket,
-            remote,
-            pin,
-            request,
-        } => Command::Call {
-            ticket,
-            remote: redirect(remote),
-            pin,
-            request,
-        },
-        command => command,
-    }
 }
 
 fn spawn_delay_line<T: Send + 'static>(mut deliver: impl FnMut(T) + Send + 'static) -> Sender<Delayed<T>> {

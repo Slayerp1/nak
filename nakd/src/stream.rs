@@ -12,7 +12,7 @@ use bytes::Bytes;
 
 use nak_abi::wire::MAX_STREAM_CHUNK_BYTES;
 
-use crate::core::{Completion, CompletionSender, ExchangeTarget, RESPONSE_CHUNK_BYTES};
+use crate::core::{Completion, CompletionSender, ExchangeId, RESPONSE_CHUNK_BYTES};
 use crate::limits::MemoryGuard;
 
 const MAX_QUEUE_BYTES: usize = MAX_STREAM_CHUNK_BYTES as usize;
@@ -132,7 +132,7 @@ pub(crate) struct DrainedChunk {
 /// hub before the handler returns send their `StreamReady` only after the I/O thread drains the queue once.
 pub(crate) fn open_stream(
     memory: MemoryGuard,
-    target: ExchangeTarget,
+    exchange_id: ExchangeId,
     ready: CompletionSender,
 ) -> (StreamWriter, StreamFeed) {
     let queue = Arc::new(StreamQueue {
@@ -144,7 +144,7 @@ pub(crate) fn open_stream(
             is_writer_gone: false,
             is_cancelled: false,
         }),
-        target,
+        exchange_id,
         ready,
     });
     (StreamWriter(queue.clone()), StreamFeed(queue))
@@ -152,7 +152,7 @@ pub(crate) fn open_stream(
 
 struct StreamQueue {
     state: Mutex<QueueState>,
-    target: ExchangeTarget,
+    exchange_id: ExchangeId,
     ready: CompletionSender,
 }
 
@@ -162,7 +162,7 @@ impl StreamQueue {
     }
 
     fn notify(&self) {
-        self.ready.send(Completion::StreamReady(self.target));
+        self.ready.send(Completion::StreamReady(self.exchange_id));
     }
 
     fn push(&self, payload: Bytes, is_message: bool) -> Result<(), SendError> {

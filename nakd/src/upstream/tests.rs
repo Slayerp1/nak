@@ -297,8 +297,11 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     assert_eq!(finite.read_len(), RESPONSE_BYTES - 4);
     assert!(matches!(finite.feed_head(&head(5)[4..]), Some(Ok(_))));
     assert_eq!(finite.read_len(), 6);
-    assert!(matches!(finite.feed_body(3), BodyStep::Chunk { len: 3, is_end: false }));
-    assert!(matches!(finite.feed_body(3), BodyStep::PastEnd { len: 2 }));
+    assert!(matches!(
+        finite.feed_body(3),
+        BodyProgress::Chunk { len: 3, is_end: false }
+    ));
+    assert!(matches!(finite.feed_body(3), BodyProgress::PastEnd { len: 2 }));
     assert!(finite.is_body_done() && !finite.ends_on_eof());
 
     let mut capped = ResponseReader::new(MAX_RESPONSE_BYTES);
@@ -307,17 +310,17 @@ fn a_response_reads_its_head_then_its_body_to_the_hint_or_the_cap() {
     let cap = MAX_RESPONSE_BYTES as usize;
     assert!(matches!(
         capped.feed_body(cap - 1),
-        BodyStep::Chunk { is_end: false, .. }
+        BodyProgress::Chunk { is_end: false, .. }
     ));
     assert_eq!(capped.read_len(), 2);
-    assert!(matches!(capped.feed_body(1), BodyStep::Chunk { .. }));
+    assert!(matches!(capped.feed_body(1), BodyProgress::Chunk { .. }));
     assert_eq!(capped.read_len(), 1);
-    assert!(matches!(capped.feed_body(1), BodyStep::PastCap));
+    assert!(matches!(capped.feed_body(1), BodyProgress::PastCap));
 
     let mut live = ResponseReader::new(MAX_RESPONSE_BYTES);
     assert!(matches!(live.feed_head(&head(u32::MAX)), Some(Ok(_))));
     live.lift_cap();
-    assert!(matches!(live.feed_body(cap + 1), BodyStep::Chunk { .. }));
+    assert!(matches!(live.feed_body(cap + 1), BodyProgress::Chunk { .. }));
     assert_eq!(live.read_len(), MAX_READ_BYTES);
     assert!(live.ends_on_eof());
 

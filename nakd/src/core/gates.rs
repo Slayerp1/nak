@@ -18,7 +18,7 @@ use crate::router::{ReadyRouterRequest, RouteBound};
 use crate::static_files::DiskRequest;
 
 use super::exchange::{BodyFlow, ExchangeMap, ReadyRequest, ReadyUpstreamRequest};
-use super::{CallOp, ExchangeTarget, GATE_COUNT, Job, JobQueues, RequestHead};
+use super::{CallOp, ExchangeId, GATE_COUNT, Job, JobQueues, RequestHead};
 
 /// The address key of a gateway socket between two requests, which every request replaces with its client before its
 /// first gate.
@@ -53,7 +53,7 @@ impl Gate {
 pub(crate) struct Ask {
     pub(crate) worker      : usize,
     pub(crate) id          : AskId,
-    pub(crate) target      : ExchangeTarget,
+    pub(crate) exchange_id : ExchangeId,
     pub(crate) test        : AskTest,
     pub(crate) ip_counters : Option<Arc<IpCounters>>,
 }
@@ -123,7 +123,7 @@ impl PeerGates {
     pub(super) fn arrive<P>(
         &self,
         test: AskTest,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         guard: &PeerGuard,
         jobs: &mut JobQueues,
         now: Instant,
@@ -148,7 +148,7 @@ impl PeerGates {
         };
         jobs.shared.record_queued(gate, now);
         let id = jobs.create_ask_id(gate, self.ip_key);
-        Err(jobs.park(id, target, test, ip, refusal, now))
+        Err(jobs.park(id, exchange_id, test, ip, refusal, now))
     }
 
     /// Returns `true` when the exchange holds its answer at once.
@@ -156,7 +156,7 @@ impl PeerGates {
         &self,
         exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         stream_id: S,
         start: Option<ReadyRequest>,
         jobs: &mut JobQueues,
@@ -164,15 +164,15 @@ impl PeerGates {
     ) -> bool {
         match start {
             Some(ReadyRequest::Static(head)) => {
-                self.start_open(exchanges, guard, target, stream_id, head, jobs, now);
+                self.start_open(exchanges, guard, exchange_id, stream_id, head, jobs, now);
                 false
             }
             Some(ReadyRequest::Router(start)) => {
-                self.start_job(exchanges, guard, target, stream_id, start, jobs, now);
+                self.start_job(exchanges, guard, exchange_id, stream_id, start, jobs, now);
                 false
             }
             Some(ReadyRequest::Upstream(start)) => {
-                self.start_upstream(exchanges, guard, target, stream_id, start, jobs, now)
+                self.start_upstream(exchanges, guard, exchange_id, stream_id, start, jobs, now)
             }
             None => true,
         }
@@ -182,7 +182,7 @@ impl PeerGates {
         &self,
         exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         stream_id: S,
         jobs: &mut JobQueues,
         now: Instant,
@@ -197,14 +197,14 @@ impl PeerGates {
         let BodyFlow::Idle(reader) = mem::replace(&mut exchange.body_flow, BodyFlow::None) else {
             return;
         };
-        let arrival = self.arrive(AskTest::Read, target, guard, jobs, now, |shared, ip| {
+        let arrival = self.arrive(AskTest::Read, exchange_id, guard, jobs, now, |shared, ip| {
             shared.passes_memory_gates(ip)
         });
         match arrival {
             Ok(()) => {
                 exchange.body_flow = BodyFlow::InFlight(None);
                 jobs.pending
-                    .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
+                    .push_back(Job::Disk(DiskRequest::ReadChunk { exchange_id, reader }));
             }
             Err(ticket) => exchange.body_flow = BodyFlow::PausedRead(reader, ticket),
         }
@@ -214,7 +214,7 @@ impl PeerGates {
         &self,
         exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         stream_id: S,
         start: Box<ReadyRouterRequest>,
         jobs: &mut JobQueues,
@@ -225,11 +225,13 @@ impl PeerGates {
         };
         let test = AskTest::Start(start.route.route_bound().clone());
         let bound = test.read_need();
-        let arrival = self.arrive(test, target, guard, jobs, now, |shared, ip| {
+        let arrival = self.arrive(test, exchange_id, guard, jobs, now, |shared, ip| {
             shared.try_acquire_router_job(ip, bound)
         });
         match arrival {
-            Ok(slot) => exchange.body_flow = BodyFlow::InRouter(jobs.enqueue_router_job(*start, target, slot), None),
+            Ok(slot) => {
+                exchange.body_flow = BodyFlow::InRouter(jobs.enqueue_router_job(*start, exchange_id, slot), None)
+            }
             Err(ticket) => exchange.body_flow = BodyFlow::PausedStart(start, ticket),
         }
     }
@@ -238,7 +240,7 @@ impl PeerGates {
         &self,
         exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         stream_id: S,
         head: RequestHead,
         jobs: &mut JobQueues,
@@ -247,14 +249,14 @@ impl PeerGates {
         let Some(exchange) = exchanges.get_mut(&stream_id) else {
             return;
         };
-        let arrival = self.arrive(AskTest::Open, target, guard, jobs, now, |shared, ip| {
+        let arrival = self.arrive(AskTest::Open, exchange_id, guard, jobs, now, |shared, ip| {
             shared.try_acquire_file(ip)
         });
         match arrival {
             Ok(file_guard) => {
                 exchange.body_flow = BodyFlow::InFlight(None);
                 jobs.pending.push_back(Job::Disk(DiskRequest::Open {
-                    target,
+                    exchange_id,
                     head,
                     guard: file_guard,
                 }));
@@ -268,7 +270,7 @@ impl PeerGates {
         &self,
         exchanges: &mut ExchangeMap<S>,
         guard: &PeerGuard,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         stream_id: S,
         start: Box<ReadyUpstreamRequest>,
         jobs: &mut JobQueues,
@@ -284,12 +286,12 @@ impl PeerGates {
             return true;
         }
         let test = AskTest::Upstream { is_stream };
-        let arrival = self.arrive(test, target, guard, jobs, now, |shared, ip| {
+        let arrival = self.arrive(test, exchange_id, guard, jobs, now, |shared, ip| {
             shared.try_acquire_upstream_socket(ip, is_stream)
         });
         match arrival {
             Ok(Some(slot)) => {
-                exchange.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
+                exchange.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, exchange_id, slot, now));
                 false
             }
             Ok(None) => {

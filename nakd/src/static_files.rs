@@ -13,7 +13,7 @@ use bytes::Bytes;
 use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
 
 use crate::catalog::is_windows_device_name;
-use crate::core::{BodyOutcome, Completion, ExchangeTarget, RequestHead};
+use crate::core::{BodyOutcome, Completion, ExchangeId, RequestHead};
 use crate::limits::OpenFileGuard;
 use crate::upstream::is_under_prefix;
 
@@ -63,12 +63,12 @@ impl StaticReader {
 
 pub(crate) enum DiskRequest {
     Open {
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         head: RequestHead,
         guard: OpenFileGuard,
     },
     ReadChunk {
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         reader: StaticReader,
     },
 }
@@ -76,7 +76,11 @@ pub(crate) enum DiskRequest {
 impl DiskRequest {
     pub(crate) fn execute(self, static_files: &StaticFiles) -> Completion {
         match self {
-            Self::Open { target, head, guard } => {
+            Self::Open {
+                exchange_id,
+                head,
+                guard,
+            } => {
                 let outcome = match static_files.open_and_read_first(&head.slug, &head.route, guard) {
                     Ok(opened) => BodyOutcome::Head {
                         outcome: OUTCOME_OK,
@@ -88,10 +92,10 @@ impl DiskRequest {
                     },
                     Err(error) => BodyOutcome::Failed(error.transport_code()),
                 };
-                Completion::Disk { target, outcome }
+                Completion::Disk { exchange_id, outcome }
             }
-            Self::ReadChunk { target, reader } => Completion::Disk {
-                target,
+            Self::ReadChunk { exchange_id, reader } => Completion::Disk {
+                exchange_id,
                 outcome: reader.read_next_chunk(),
             },
         }

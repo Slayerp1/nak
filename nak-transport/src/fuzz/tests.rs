@@ -6,7 +6,7 @@ use super::*;
 
 const CORPUS_VARIABLE: &str = "NAK_FUZZ_CORPUS";
 
-type Target<'a> = (&'a str, &'a dyn Fn(&[u8]));
+type FuzzTarget<'a> = (&'a str, &'a dyn Fn(&[u8]));
 
 #[test]
 fn every_corpus_input_passes_the_fuzz_targets_of_nak_transport() {
@@ -18,7 +18,7 @@ fn every_corpus_input_passes_the_fuzz_targets_of_nak_transport() {
 }
 
 /// A missing or empty folder fails, so a renamed target is not skipped.
-fn replay_corpus(targets: &[Target]) {
+fn replay_corpus(targets: &[FuzzTarget]) {
     let Some(corpus) = env::var_os(CORPUS_VARIABLE) else {
         println!("{CORPUS_VARIABLE} is not set, so the corpus is not replayed");
         return;

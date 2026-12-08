@@ -377,19 +377,19 @@ impl ResponseReader {
         self.body_len_hint == u32::MAX
     }
 
-    pub(crate) fn feed_body(&mut self, len: usize) -> BodyStep {
+    pub(crate) fn feed_body(&mut self, len: usize) -> BodyProgress {
         match self.find_remaining() {
             Some(remaining) if len > remaining => {
                 if self.body_len_hint == u32::MAX {
-                    BodyStep::PastCap
+                    BodyProgress::PastCap
                 } else {
                     self.received += remaining;
-                    BodyStep::PastEnd { len: remaining }
+                    BodyProgress::PastEnd { len: remaining }
                 }
             }
             _ => {
                 self.received += len;
-                BodyStep::Chunk {
+                BodyProgress::Chunk {
                     len,
                     is_end: self.is_body_done(),
                 }
@@ -408,7 +408,7 @@ impl ResponseReader {
     }
 }
 
-pub(crate) enum BodyStep {
+pub(crate) enum BodyProgress {
     Chunk { len: usize, is_end: bool },
     PastEnd { len: usize },
     PastCap,

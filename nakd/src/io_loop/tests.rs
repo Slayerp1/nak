@@ -13,7 +13,7 @@ use nak_abi::wire::{
 };
 use nak_transport::{Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_BYTES, TlsMux, build_client_tls_config};
 
-use crate::core::{ExchangeTarget, Gate};
+use crate::core::{ExchangeId, Gate};
 use crate::counting_allocator::read_live_bytes;
 use crate::limits::{CounterSnapshot, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{AppError, Reply};
@@ -1038,7 +1038,7 @@ fn a_sender_with_a_wait_flag_wakes_its_loop_once_while_the_flag_is_up_and_queues
     let is_waiting = Arc::new(AtomicBool::new(true));
     let sender = CompletionSender::with_wait_flag(tx, waker, is_waiting.clone());
     let ready = || {
-        Completion::StreamReady(ExchangeTarget::Link {
+        Completion::StreamReady(ExchangeId::Link {
             id: LinkId(0),
             stream_id: 1,
         })

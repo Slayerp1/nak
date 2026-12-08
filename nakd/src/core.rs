@@ -46,10 +46,10 @@ use crate::startup::{BackendLimits, ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticReader};
 use crate::stream::StreamFeed;
 use crate::sync::{AtomicBool, Receiver, Sender, TryRecvError, Waker};
-use crate::upstream::{BodyStep, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
+use crate::upstream::{BodyProgress, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 
 use exchange::{
-    BodyFlow, Exchange, ExchangeMap, IdHasher, Origin, PaceJudge, Response, Violation, answer_gate_timeouts,
+    BodyFlow, Exchange, ExchangeMap, IdHasher, Origin, PaceJudge, Violation, WireResponse, answer_gate_timeouts,
     calculate_counted_bytes, can_park_body, find_body_deadline, find_header_deadline, find_next_deadline,
     find_send_deadline, remove_if_done,
 };
@@ -141,7 +141,7 @@ pub(crate) enum UpstreamReady {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExchangeTarget {
+pub(crate) enum ExchangeId {
     Quic {
         handle: ConnectionHandle,
         generation: u64,
@@ -192,16 +192,16 @@ pub(crate) enum Job {
 
 pub(crate) enum Completion {
     Disk {
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         outcome: BodyOutcome,
     },
     Router {
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         outcome: BodyOutcome,
         reply: MemoryGuard,
     },
     /// The queue of an open stream took bytes after a drain to empty, or lost its writer.
-    StreamReady(ExchangeTarget),
+    StreamReady(ExchangeId),
 }
 
 /// The channel of the I/O thread that handed out a job, with the `Waker` of its loop.
@@ -328,7 +328,7 @@ impl BodyOutcome {
 #[derive(Clone)]
 pub(crate) struct ServerConfigs {
     pub(crate) endpoint  : Arc<EndpointConfig>,
-    pub(crate) kind      : ServerKind,
+    pub(crate) public    : Option<PublicConfigs>,
     pub(crate) router    : Arc<Router>,
     pub(crate) upstreams : Arc<Upstreams>,
     pub(crate) shared    : Arc<SharedLimits>,
@@ -359,7 +359,7 @@ impl ServerConfigs {
         let shared = SharedLimits::new(site.limits, sizing, site.not_after, site.startup_secs);
         Ok(Self {
             endpoint: Arc::new(EndpointConfig::default()),
-            kind: ServerKind::Front(PublicConfigs { quic, tcp }),
+            public: Some(PublicConfigs { quic, tcp }),
             router,
             upstreams: site.upstreams.clone(),
             shared,
@@ -380,7 +380,7 @@ impl ServerConfigs {
         let sizing = ServerSizing::calculate_backend(&limits, io_workers, open_file_limit, router_workers)?;
         let configs = Self {
             endpoint: Arc::new(EndpointConfig::default()),
-            kind: ServerKind::Backend,
+            public: None,
             router: Arc::new(router),
             upstreams: Arc::default(),
             shared: SharedLimits::new(limits.server, &sizing, NO_EXPIRATION_SECS, startup_secs),
@@ -395,14 +395,8 @@ pub(crate) struct BackendSetup {
     pub(crate) sizing: ServerSizing,
 }
 
-/// What a server serves, the links it accepts and the configs they take. `Front` faces clients over QUIC and over a TLS
-/// mux on TCP. `Backend` serves a `Router` behind `nakd --upstream`, whose links are the sockets of the gateway.
-#[derive(Clone)]
-pub(crate) enum ServerKind {
-    Front(PublicConfigs),
-    Backend,
-}
-
+/// The configs of a server that faces clients over QUIC and over a TLS mux on TCP. A server without them serves a
+/// `Router` behind `nakd --upstream`, whose links are the sockets of the gateway.
 #[derive(Clone)]
 pub(crate) struct PublicConfigs {
     pub(crate) quic: Arc<quinn_proto::ServerConfig>,
@@ -412,7 +406,7 @@ pub(crate) struct PublicConfigs {
 #[rustfmt::skip]
 pub(crate) struct ServerCore {
     backends           : Backends,
-    kind               : ServerKind,
+    public             : Option<PublicConfigs>,
     jobs               : JobQueues,
     endpoint           : Endpoint,
     quic               : HashMap<ConnectionHandle, QuicPeer, BuildHasherDefault<IdHasher>>,
@@ -424,7 +418,7 @@ pub(crate) struct ServerCore {
     next_link_id       : usize,
     ready_links        : VecDeque<LinkId>,
     credit_paused      : BTreeSet<LinkId>,
-    timers             : BTreeSet<(Instant, PeerTarget)>,
+    timers             : BTreeSet<(Instant, PeerId)>,
     endpoint_replies   : VecDeque<(Transmit, Vec<u8>)>,
     next_from_endpoint : bool,
     scratch            : Box<[u8]>,
@@ -441,7 +435,7 @@ impl ServerCore {
                 router: configs.router.clone(),
                 upstreams: configs.upstreams.clone(),
             },
-            kind: configs.kind.clone(),
+            public: configs.public.clone(),
             jobs: JobQueues {
                 shared: configs.shared.clone(),
                 worker,
@@ -459,10 +453,7 @@ impl ServerCore {
             },
             endpoint: Endpoint::new(
                 configs.endpoint.clone(),
-                match &configs.kind {
-                    ServerKind::Front(public) => Some(public.quic.clone()),
-                    ServerKind::Backend => None,
-                },
+                configs.public.as_ref().map(|public| public.quic.clone()),
                 allow_mtud,
                 None,
             ),
@@ -672,16 +663,14 @@ impl ServerCore {
     /// gateway on a `Router` served as a backend. A socket of a Unix listener comes without `remote`, and a server that
     /// faces clients drops a socket without `remote`.
     pub(crate) fn accept_link(&mut self, remote: Option<SocketAddr>, now: Instant) -> Option<AcceptedLink> {
-        let admitted = match &self.kind {
-            ServerKind::Front(public) => {
+        let admitted = match &self.public {
+            Some(public) => {
                 let remote = remote?;
                 let tcp_config = public.tcp.clone();
                 (self.jobs.shared.admit_tcp(IpKey::from_ip(remote.ip()), now))
                     .map(|guard| LinkKind::Mux(MuxPeer::new(tcp_config, guard, remote.ip(), now)))
             }
-            ServerKind::Backend => {
-                (self.jobs.shared.admit_gateway()).map(|guard| LinkKind::Gateway(GatewayPeer::new(guard)))
-            }
+            None => (self.jobs.shared.admit_gateway()).map(|guard| LinkKind::Gateway(GatewayPeer::new(guard))),
         };
         let kind = match admitted {
             Ok(kind) => kind,
@@ -788,13 +777,17 @@ impl ServerCore {
 
     pub(crate) fn handle_completion(&mut self, completion: Completion, now: Instant) {
         match completion {
-            Completion::Disk { target, outcome } => self.apply_completion(target, outcome, None, now),
-            Completion::Router { target, outcome, reply } => {
+            Completion::Disk { exchange_id, outcome } => self.apply_completion(exchange_id, outcome, None, now),
+            Completion::Router {
+                exchange_id,
+                outcome,
+                reply,
+            } => {
                 let out = self.jobs.router_jobs_out.fetch_sub(1, Ordering::Relaxed);
                 debug_assert!(out > 0, "a router completion without a job out");
-                self.apply_completion(target, outcome, Some(reply), now)
+                self.apply_completion(exchange_id, outcome, Some(reply), now)
             }
-            Completion::StreamReady(target) => self.resume_stream(target, now),
+            Completion::StreamReady(exchange_id) => self.resume_stream(exchange_id, now),
         }
     }
 
@@ -885,8 +878,8 @@ impl ServerCore {
         if conn.is_parked_at_gate() {
             return 0;
         }
-        let (target, has_read_pass) = (conn.target, conn.has_read_pass);
-        let park = self.find_client_park(target, has_read_pass, now);
+        let (exchange_id, has_read_pass) = (conn.exchange_id, conn.has_read_pass);
+        let park = self.find_client_park(exchange_id, has_read_pass, now);
         let Some(conn) = self.jobs.upstreams.conns.get_mut(&id) else {
             return 0;
         };
@@ -909,7 +902,7 @@ impl ServerCore {
             return;
         };
         conn.restart_clock(now);
-        let target = conn.target;
+        let exchange_id = conn.exchange_id;
         if !conn.response.has_head() {
             if !conn.response.has_bytes()
                 && conn
@@ -934,23 +927,23 @@ impl ServerCore {
             }
         } else {
             conn.has_read_pass = false;
-            let step = conn.response.feed_body(bytes.len());
+            let progress = conn.response.feed_body(bytes.len());
             self.jobs.upstreams.sync_deadline(id);
-            match step {
-                BodyStep::Chunk { len, is_end } => {
-                    self.deliver_upstream(target, &bytes[..len], is_end);
+            match progress {
+                BodyProgress::Chunk { len, is_end } => {
+                    self.deliver_upstream(exchange_id, &bytes[..len], is_end);
                     if is_end {
                         self.end_upstream(id, UpstreamEnd::Exact, now);
                     } else {
-                        self.flush_client(target, now, None);
+                        self.flush_client(exchange_id, now, None);
                     }
                 }
-                BodyStep::PastEnd { len } => {
-                    self.deliver_upstream(target, &bytes[..len], true);
+                BodyProgress::PastEnd { len } => {
+                    self.deliver_upstream(exchange_id, &bytes[..len], true);
                     self.record_upstream_failure(id, PAST_BODY_TEXT, now);
                     self.end_upstream(id, UpstreamEnd::Done, now);
                 }
-                BodyStep::PastCap => {
+                BodyProgress::PastCap => {
                     self.record_upstream_failure(id, "a response body past 512 MiB", now);
                     self.end_upstream(id, UpstreamEnd::Cancelled, now);
                 }
@@ -972,8 +965,8 @@ impl ServerCore {
                 self.fail_upstream(id, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, text, now);
             }
         } else if conn.response.ends_on_eof() {
-            let target = conn.target;
-            self.deliver_upstream(target, &[], true);
+            let exchange_id = conn.exchange_id;
+            self.deliver_upstream(exchange_id, &[], true);
             self.end_upstream(id, UpstreamEnd::Done, now);
         } else {
             let text = "an EOF before the end of the response body".to_owned();
@@ -1050,13 +1043,13 @@ impl ServerCore {
         // @INVARIANT `quinn-proto` advances `last_ack_eliciting` inside `poll_transmit`, so floor post-timeout deadlines
         // to `now + 1 ms` so each peer runs at most once per tick and blocked UDP sockets sleep between retries
         let floor = now.checked_add(TIMER_FLOOR);
-        while let Some(&(at, target)) = self.timers.first() {
+        while let Some(&(at, peer_id)) = self.timers.first() {
             if at > now {
                 break;
             }
             self.timers.pop_first();
-            match target {
-                PeerTarget::Quic(handle, generation) => {
+            match peer_id {
+                PeerId::Quic(handle, generation) => {
                     if let Some(peer) = self.quic.get_mut(&handle)
                         && peer.generation == generation
                     {
@@ -1091,7 +1084,7 @@ impl ServerCore {
                         self.drive_quic(handle, now, floor);
                     }
                 }
-                PeerTarget::Link(id) => self.handle_link_timeout(id, now),
+                PeerId::Link(id) => self.handle_link_timeout(id, now),
             }
         }
         while let Some(&(at, id)) = self.jobs.upstreams.deadlines.first() {
@@ -1149,13 +1142,13 @@ impl ServerCore {
     /// the bytes count once and stay counted across the hand from the router thread.
     fn apply_completion(
         &mut self,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         outcome: BodyOutcome,
         mut reply: Option<MemoryGuard>,
         now: Instant,
     ) {
-        match target {
-            ExchangeTarget::Quic {
+        match exchange_id {
+            ExchangeId::Quic {
                 handle,
                 generation,
                 stream_id,
@@ -1182,7 +1175,7 @@ impl ServerCore {
                     self.resume_memory_paused(now);
                 }
             }
-            ExchangeTarget::Link { id, stream_id } => {
+            ExchangeId::Link { id, stream_id } => {
                 let closes = match self.links.get_mut(&id).filter(|link| link.is_live()) {
                     Some(link) => {
                         if let Some(reply) = &mut reply {
@@ -1215,9 +1208,9 @@ impl ServerCore {
         }
     }
 
-    fn resume_stream(&mut self, target: ExchangeTarget, now: Instant) {
-        match target {
-            ExchangeTarget::Quic {
+    fn resume_stream(&mut self, exchange_id: ExchangeId, now: Instant) {
+        match exchange_id {
+            ExchangeId::Quic {
                 handle,
                 generation,
                 stream_id,
@@ -1231,7 +1224,7 @@ impl ServerCore {
                 peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
                 self.drive_quic_and_resume(handle, now);
             }
-            ExchangeTarget::Link { id, .. } => self.enqueue_link(id),
+            ExchangeId::Link { id, .. } => self.enqueue_link(id),
         }
     }
 
@@ -1279,7 +1272,7 @@ impl ServerCore {
                     break shared.install_head(gate, &line);
                 };
                 let ask = &head.payload;
-                let (key, owner, id, target) = (head.key, ask.worker, ask.id, ask.target);
+                let (key, owner, id, exchange_id) = (head.key, ask.worker, ask.id, ask.exchange_id);
                 if owner != worker && idle_keys.contains(&key) {
                     break shared.install_head(gate, &line);
                 }
@@ -1304,7 +1297,7 @@ impl ServerCore {
                         let ip_counters = ask.ip_counters;
                         let grant = Grant {
                             id,
-                            target,
+                            exchange_id,
                             kind,
                             ip_counters,
                         };
@@ -1368,26 +1361,26 @@ impl ServerCore {
     fn apply_grant(&mut self, grant: Grant, now: Instant, floor: Option<Instant>) {
         let Grant {
             id,
-            target,
+            exchange_id,
             kind,
             ip_counters,
         } = grant;
         let pass = self.jobs.shared.create_pass(kind, ip_counters);
         if self
-            .find_ticket_mut(target, id.gate)
+            .find_ticket_mut(exchange_id, id.gate)
             .is_some_and(|ticket| ticket.id() == id)
         {
-            self.apply_pass(target, pass, now, floor);
+            self.apply_pass(exchange_id, pass, now, floor);
         }
     }
 
     /// Applies a pass to the flow of its exchange, which defuses its ticket, and sends an answer or reads a promoted
     /// body in the same turn.
-    fn apply_pass(&mut self, target: ExchangeTarget, pass: GatePass, now: Instant, floor: Option<Instant>) {
+    fn apply_pass(&mut self, exchange_id: ExchangeId, pass: GatePass, now: Instant, floor: Option<Instant>) {
         let is_answer = matches!(pass, GatePass::StreamShareFull);
         let is_body = matches!(pass, GatePass::Body(_));
-        match target {
-            ExchangeTarget::Quic {
+        match exchange_id {
+            ExchangeId::Quic {
                 handle,
                 generation,
                 stream_id,
@@ -1399,24 +1392,24 @@ impl ServerCore {
                     return;
                 }
                 if let Some(exchange) = peer.exchanges.get_mut(&stream_id) {
-                    exchange.apply_gate_pass(pass, target, &mut self.jobs, now);
+                    exchange.apply_gate_pass(pass, exchange_id, &mut self.jobs, now);
                 }
                 peer.sync_memory();
             }
-            ExchangeTarget::Link { id, stream_id } => {
+            ExchangeId::Link { id, stream_id } => {
                 let Some(link) = self.links.get_mut(&id).filter(|link| link.is_live()) else {
                     return;
                 };
                 if let Some(exchange) = link.exchanges_mut().get_mut(&stream_id) {
-                    exchange.apply_gate_pass(pass, target, &mut self.jobs, now);
+                    exchange.apply_gate_pass(pass, exchange_id, &mut self.jobs, now);
                 }
                 link.sync_memory();
             }
         }
         if is_answer {
-            self.flush_client(target, now, floor);
+            self.flush_client(exchange_id, now, floor);
         } else if is_body {
-            self.resume_promoted_body(target, now, floor);
+            self.resume_promoted_body(exchange_id, now, floor);
         }
     }
 
@@ -1426,21 +1419,21 @@ impl ServerCore {
     fn hold_at_address(&mut self, ask: Ask) {
         let Ask {
             id,
-            target,
+            exchange_id,
             test,
             ip_counters,
             ..
         } = ask;
         if self
-            .find_ticket_mut(target, id.gate)
+            .find_ticket_mut(exchange_id, id.gate)
             .is_none_or(|ticket| ticket.id() != id)
         {
             return;
         }
         let place = self
             .jobs
-            .place_ask(id, target, test, ip_counters.as_ref(), Refusal::Address);
-        if let Some(ticket) = self.find_ticket_mut(target, id.gate) {
+            .place_ask(id, exchange_id, test, ip_counters.as_ref(), Refusal::Address);
+        if let Some(ticket) = self.find_ticket_mut(exchange_id, id.gate) {
             ticket.move_to(place);
         }
     }
@@ -1467,9 +1460,9 @@ impl ServerCore {
     /// with the bit of this thread set before that last read, and steps its paused TCP connections.
     fn drain_address(&mut self, key: IpKey, now: Instant, floor: Option<Instant>) {
         for gate in Gate::ALL {
-            while let Some((seq, target)) = self.jobs.find_front_address_ask(key, gate) {
+            while let Some((seq, exchange_id)) = self.jobs.find_front_address_ask(key, gate) {
                 let AddressTry::Held { is_behind_idle_waiter } =
-                    self.try_address_ask(key, gate, seq, target, now, floor)
+                    self.try_address_ask(key, gate, seq, exchange_id, now, floor)
                 else {
                     continue;
                 };
@@ -1478,11 +1471,11 @@ impl ServerCore {
                 let next = is_behind_idle_waiter
                     .then(|| self.find_idle_waiting_ask(key, gate))
                     .flatten();
-                let Some((seq, target)) = next else {
+                let Some((seq, exchange_id)) = next else {
                     break;
                 };
                 if matches!(
-                    self.try_address_ask(key, gate, seq, target, now, floor),
+                    self.try_address_ask(key, gate, seq, exchange_id, now, floor),
                     AddressTry::Held { .. }
                 ) {
                     break;
@@ -1508,7 +1501,7 @@ impl ServerCore {
         key: IpKey,
         gate: Gate,
         seq: u64,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         now: Instant,
         floor: Option<Instant>,
     ) -> AddressTry {
@@ -1517,7 +1510,7 @@ impl ServerCore {
             test,
             ip_counters: Some(ip),
             ..
-        }) = self.find_parked_ask(target, gate)
+        }) = self.find_parked_ask(exchange_id, gate)
         else {
             self.jobs.remove_address_ask(key, gate, seq);
             return AddressTry::Moved;
@@ -1527,10 +1520,10 @@ impl ServerCore {
         let need = test.read_need();
         if !shared.has_ip_room(gate, need, &ip, Ordering::Relaxed) {
             let is_marked = self
-                .find_ticket_mut(target, gate)
+                .find_ticket_mut(exchange_id, gate)
                 .is_none_or(|ticket| ticket.place().waits_for_idle());
             if let Some(is_raised) = self.jobs.try_hold(gate, need, &ip, is_marked) {
-                if is_raised && let Some(ticket) = self.find_ticket_mut(target, gate) {
+                if is_raised && let Some(ticket) = self.find_ticket_mut(exchange_id, gate) {
                     ticket.move_to(TicketPlace::Address { waits_for_idle: true });
                 }
                 return AddressTry::Held {
@@ -1542,7 +1535,7 @@ impl ServerCore {
         let refusal = if shared.line_count(gate) == 0 {
             match try_pass(&shared, &test, Some(&ip)) {
                 Ok(pass) => {
-                    self.apply_pass(target, pass, now, floor);
+                    self.apply_pass(exchange_id, pass, now, floor);
                     return AddressTry::Moved;
                 }
                 Err(refusal) => {
@@ -1553,8 +1546,8 @@ impl ServerCore {
         } else {
             Refusal::Server
         };
-        let place = self.jobs.place_ask(id, target, test, Some(&ip), refusal);
-        if let Some(ticket) = self.find_ticket_mut(target, gate) {
+        let place = self.jobs.place_ask(id, exchange_id, test, Some(&ip), refusal);
+        if let Some(ticket) = self.find_ticket_mut(exchange_id, gate) {
             ticket.move_to(place);
         }
         if place.is_held() {
@@ -1565,16 +1558,16 @@ impl ServerCore {
         AddressTry::Moved
     }
 
-    fn find_idle_waiting_ask(&mut self, key: IpKey, gate: Gate) -> Option<(u64, ExchangeTarget)> {
+    fn find_idle_waiting_ask(&mut self, key: IpKey, gate: Gate) -> Option<(u64, ExchangeId)> {
         if gate != Gate::Start {
             return None;
         }
-        let asks: Vec<(u64, ExchangeTarget)> = (self.jobs.addresses.get(&key)?.asks[gate as usize].iter())
+        let asks: Vec<(u64, ExchangeId)> = (self.jobs.addresses.get(&key)?.asks[gate as usize].iter())
             .skip(1)
-            .map(|(&seq, &target)| (seq, target))
+            .map(|(&seq, &exchange_id)| (seq, exchange_id))
             .collect();
-        asks.into_iter().find(|&(_, target)| {
-            self.find_ticket_mut(target, gate)
+        asks.into_iter().find(|&(_, exchange_id)| {
+            self.find_ticket_mut(exchange_id, gate)
                 .is_some_and(|ticket| ticket.place().waits_for_idle())
         })
     }
@@ -1728,9 +1721,9 @@ impl ServerCore {
 
     /// The ask of an exchange that waits at `gate`, read in one lookup of its exchange, or `None` when its peer or its
     /// exchange is gone.
-    fn find_parked_ask(&self, target: ExchangeTarget, gate: Gate) -> Option<Ask> {
-        let (exchange, guard) = match target {
-            ExchangeTarget::Quic {
+    fn find_parked_ask(&self, exchange_id: ExchangeId, gate: Gate) -> Option<Ask> {
+        let (exchange, guard) = match exchange_id {
+            ExchangeId::Quic {
                 handle,
                 generation,
                 stream_id,
@@ -1741,7 +1734,7 @@ impl ServerCore {
                     .filter(|peer| peer.generation == generation && !peer.connection.is_closed())?;
                 (peer.exchanges.get(&stream_id)?, &peer.guard)
             }
-            ExchangeTarget::Link { id, stream_id } => {
+            ExchangeId::Link { id, stream_id } => {
                 let link = self.links.get(&id).filter(|link| link.is_live())?;
                 (link.exchanges().get(&stream_id)?, link.guard())
             }
@@ -1751,7 +1744,7 @@ impl ServerCore {
         Some(Ask {
             worker: self.jobs.worker,
             id,
-            target,
+            exchange_id,
             test: exchange.find_ask_test()?,
             ip_counters: guard.ip_counters().cloned(),
         })
@@ -1768,9 +1761,9 @@ impl ServerCore {
     }
 
     /// The ticket of an ask that waits at `gate`, inside the flow of its exchange or on its upstream socket at `Read`.
-    fn find_ticket_mut(&mut self, target: ExchangeTarget, gate: Gate) -> Option<&mut LineTicket> {
-        let exchange = match target {
-            ExchangeTarget::Quic {
+    fn find_ticket_mut(&mut self, exchange_id: ExchangeId, gate: Gate) -> Option<&mut LineTicket> {
+        let exchange = match exchange_id {
+            ExchangeId::Quic {
                 handle,
                 generation,
                 stream_id,
@@ -1780,7 +1773,7 @@ impl ServerCore {
                 .filter(|peer| peer.generation == generation)?
                 .exchanges
                 .get_mut(&stream_id)?,
-            ExchangeTarget::Link { id, stream_id } => self.links.get_mut(&id)?.exchanges_mut().get_mut(&stream_id)?,
+            ExchangeId::Link { id, stream_id } => self.links.get_mut(&id)?.exchanges_mut().get_mut(&stream_id)?,
         };
         if let BodyFlow::Upstream(handle) = &exchange.body_flow {
             let conn = self.jobs.upstreams.conns.get_mut(&handle.id)?;
@@ -1794,9 +1787,9 @@ impl ServerCore {
 
     /// Resumes a body that the gate of bodies promoted. QUIC reads the bytes that `quinn-proto` held and drives the
     /// connection, so their window leaves in the same turn, and TCP returns the credit of the bytes it buffered.
-    fn resume_promoted_body(&mut self, target: ExchangeTarget, now: Instant, floor: Option<Instant>) {
-        match target {
-            ExchangeTarget::Quic {
+    fn resume_promoted_body(&mut self, exchange_id: ExchangeId, now: Instant, floor: Option<Instant>) {
+        match exchange_id {
+            ExchangeId::Quic {
                 handle,
                 generation,
                 stream_id,
@@ -1816,7 +1809,7 @@ impl ServerCore {
                 }
                 self.drive_quic(handle, now, floor);
             }
-            ExchangeTarget::Link { id, stream_id } => {
+            ExchangeId::Link { id, stream_id } => {
                 match self.links.get_mut(&id).map(|link| &mut link.kind) {
                     Some(LinkKind::Mux(peer)) if !peer.link.is_closing() => {
                         peer.resume_promoted_body(id, stream_id, &mut self.jobs, now);
@@ -1895,7 +1888,7 @@ impl ServerCore {
                     if let Some(removed) = self.quic.remove(&handle)
                         && let Some(at) = removed.armed_deadline
                     {
-                        self.timers.remove(&(at, PeerTarget::Quic(handle, removed.generation)));
+                        self.timers.remove(&(at, PeerId::Quic(handle, removed.generation)));
                     }
                     return;
                 }
@@ -1937,7 +1930,7 @@ impl ServerCore {
     fn remove_link(&mut self, id: LinkId) -> Option<LinkPeer> {
         let removed = self.links.remove(&id)?;
         if let Some(at) = removed.armed_deadline {
-            self.timers.remove(&(at, PeerTarget::Link(id)));
+            self.timers.remove(&(at, PeerId::Link(id)));
         }
         if let LinkKind::Mux(peer) = &removed.kind {
             self.credit_paused.remove(&id);
@@ -1954,9 +1947,9 @@ impl ServerCore {
 
     /// Reads where a socket after its head waits for its read. A socket with the pass of `Read` reads one chunk
     /// without an ask, and every other read asks `Read` as a new arrival.
-    fn find_client_park(&mut self, target: ExchangeTarget, has_read_pass: bool, now: Instant) -> Option<Park> {
-        let (exchange, guard, gates) = match target {
-            ExchangeTarget::Quic {
+    fn find_client_park(&mut self, exchange_id: ExchangeId, has_read_pass: bool, now: Instant) -> Option<Park> {
+        let (exchange, guard, gates) = match exchange_id {
+            ExchangeId::Quic {
                 handle,
                 generation,
                 stream_id,
@@ -1970,7 +1963,7 @@ impl ServerCore {
                 let exchange = peer.exchanges.get(&stream_id);
                 (exchange, &peer.guard, &peer.gates)
             }
-            ExchangeTarget::Link { id, stream_id } => {
+            ExchangeId::Link { id, stream_id } => {
                 let Some(peer) = self.links.get_mut(&id).and_then(LinkPeer::mux_mut) else {
                     return Some(Park::Client);
                 };
@@ -1987,7 +1980,7 @@ impl ServerCore {
         if has_read_pass {
             return None;
         }
-        let arrival = gates.arrive(AskTest::Read, target, guard, &mut self.jobs, now, |shared, ip| {
+        let arrival = gates.arrive(AskTest::Read, exchange_id, guard, &mut self.jobs, now, |shared, ip| {
             shared.passes_memory_gates(ip)
         });
         arrival.err().map(Park::Gate)
@@ -2011,7 +2004,7 @@ impl ServerCore {
             conn.response.lift_cap();
         }
         conn.restart_clock(now);
-        let target = conn.target;
+        let exchange_id = conn.exchange_id;
         // Rewrite upstream `Busy` on an `ACTION` to `UpstreamUnavailable` so clients do not retry an action the upstream
         // may already have started
         let head = if conn.op == CallOp::Action
@@ -2028,28 +2021,28 @@ impl ServerCore {
         };
         let is_end = conn.response.is_body_done();
         self.jobs.upstreams.sync_deadline(id);
-        if let Some(exchange) = self.find_exchange(target) {
-            exchange.install_counted_body(Response::body_head(head, Bytes::new(), is_end));
+        if let Some(exchange) = self.find_exchange(exchange_id) {
+            exchange.install_counted_body(WireResponse::body_head(head, Bytes::new(), is_end));
         }
         if is_end {
             self.end_upstream(id, UpstreamEnd::Exact, now);
         } else {
-            self.flush_client(target, now, None);
+            self.flush_client(exchange_id, now, None);
         }
     }
 
-    fn deliver_upstream(&mut self, target: ExchangeTarget, chunk: &[u8], is_fin: bool) {
-        if let Some(exchange) = self.find_exchange(target)
+    fn deliver_upstream(&mut self, exchange_id: ExchangeId, chunk: &[u8], is_fin: bool) {
+        if let Some(exchange) = self.find_exchange(exchange_id)
             && !exchange.is_send_done
         {
             debug_assert!(exchange.response.is_none(), "a read past a chunk the exchange holds");
-            exchange.install_counted_body(Response::body_chunk(Bytes::copy_from_slice(chunk), is_fin));
+            exchange.install_counted_body(WireResponse::body_chunk(Bytes::copy_from_slice(chunk), is_fin));
         }
     }
 
-    fn find_exchange(&mut self, target: ExchangeTarget) -> Option<&mut Exchange> {
-        match target {
-            ExchangeTarget::Quic {
+    fn find_exchange(&mut self, exchange_id: ExchangeId) -> Option<&mut Exchange> {
+        match exchange_id {
+            ExchangeId::Quic {
                 handle,
                 generation,
                 stream_id,
@@ -2059,7 +2052,7 @@ impl ServerCore {
                 .filter(|peer| peer.generation == generation && !peer.connection.is_closed())?
                 .exchanges
                 .get_mut(&stream_id),
-            ExchangeTarget::Link { id, stream_id } => self
+            ExchangeId::Link { id, stream_id } => self
                 .links
                 .get_mut(&id)
                 .filter(|link| link.is_live())?
@@ -2124,9 +2117,9 @@ impl ServerCore {
             return;
         };
         conn.retry(now);
-        let target = conn.target;
+        let exchange_id = conn.exchange_id;
         let handle = self.jobs.upstreams.insert(conn);
-        if let Some(exchange) = self.find_exchange(target)
+        if let Some(exchange) = self.find_exchange(exchange_id)
             && matches!(&exchange.body_flow, BodyFlow::Upstream(old) if old.id == id)
         {
             exchange.body_flow = BodyFlow::Upstream(handle);
@@ -2150,8 +2143,8 @@ impl ServerCore {
             (_, UpstreamEnd::Cancelled) => Some(VarInt::from_u32(ERR_CANCELLED)),
             _ => None,
         };
-        let target = conn.target;
-        let Some(exchange) = self.find_exchange(target) else {
+        let exchange_id = conn.exchange_id;
+        let Some(exchange) = self.find_exchange(exchange_id) else {
             return;
         };
         if matches!(&exchange.body_flow, BodyFlow::Upstream(handle) if handle.id == id) {
@@ -2160,12 +2153,12 @@ impl ServerCore {
         match (reset, end) {
             (Some(_), _) => exchange.end_send(),
             (None, UpstreamEnd::Error(code)) if !exchange.is_send_done => {
-                exchange.response = Some(Response::gateway_error(code));
+                exchange.response = Some(WireResponse::gateway_error(code));
             }
             _ => {}
         }
-        match target {
-            ExchangeTarget::Quic { handle, stream_id, .. } => {
+        match exchange_id {
+            ExchangeId::Quic { handle, stream_id, .. } => {
                 if let Some(peer) = self.quic.get_mut(&handle) {
                     if let Some(code) = reset {
                         let in_flight = (peer.exchanges.get(&stream_id)).map_or(0, Exchange::in_flight_len);
@@ -2177,7 +2170,7 @@ impl ServerCore {
                 }
                 self.drive_quic(handle, now, None);
             }
-            ExchangeTarget::Link { id, stream_id } => {
+            ExchangeId::Link { id, stream_id } => {
                 if let Some(link) = self.links.get_mut(&id) {
                     if let (Some(code), LinkKind::Mux(peer)) = (reset, &mut link.kind) {
                         peer.link.mux_mut().reset_send(stream_id, code.into_inner() as u32);
@@ -2190,9 +2183,9 @@ impl ServerCore {
         }
     }
 
-    fn flush_client(&mut self, target: ExchangeTarget, now: Instant, floor: Option<Instant>) {
-        match target {
-            ExchangeTarget::Quic {
+    fn flush_client(&mut self, exchange_id: ExchangeId, now: Instant, floor: Option<Instant>) {
+        match exchange_id {
+            ExchangeId::Quic {
                 handle,
                 generation,
                 stream_id,
@@ -2206,7 +2199,7 @@ impl ServerCore {
                 peer.write_stream(handle, stream_id, &mut self.jobs, now, false);
                 self.drive_quic(handle, now, floor);
             }
-            ExchangeTarget::Link { id, .. } => {
+            ExchangeId::Link { id, .. } => {
                 if let Some(link) = self.links.get_mut(&id) {
                     link.sync_memory();
                 }
@@ -2236,7 +2229,7 @@ impl ServerCore {
             &mut self.timers,
             &mut peer.armed_deadline,
             next,
-            PeerTarget::Quic(handle, peer.generation),
+            PeerId::Quic(handle, peer.generation),
         );
     }
 
@@ -2245,12 +2238,12 @@ impl ServerCore {
             return;
         };
         let next = link.find_next_deadline();
-        update_timer(&mut self.timers, &mut link.armed_deadline, next, PeerTarget::Link(id));
+        update_timer(&mut self.timers, &mut link.armed_deadline, next, PeerId::Link(id));
     }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PeerTarget {
+enum PeerId {
     Quic(ConnectionHandle, u64),
     Link(LinkId),
 }
@@ -2290,10 +2283,10 @@ impl JobQueues {
     fn enqueue_router_job(
         &mut self,
         start: ReadyRouterRequest,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         slot: RouterJobSlot,
     ) -> LeaseHandle {
-        let (job, lease) = start.into_job(target, slot, &self.router_jobs_out);
+        let (job, lease) = start.into_job(exchange_id, slot, &self.router_jobs_out);
         self.pending.push_back(Job::Router(job));
         lease
     }
@@ -2313,7 +2306,7 @@ impl JobQueues {
     fn park(
         &mut self,
         id: AskId,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         test: AskTest,
         ip: Option<&Arc<IpCounters>>,
         refusal: Refusal,
@@ -2322,7 +2315,7 @@ impl JobQueues {
         let started = self.shared.started();
         self.next_tick
             .get_or_insert_with(|| calculate_boundary(started, calculate_window(started, now)));
-        let place = self.place_ask(id, target, test, ip, refusal);
+        let place = self.place_ask(id, exchange_id, test, ip, refusal);
         self.shared.create_ticket(self.worker, id, place, ip, now)
     }
 
@@ -2333,17 +2326,17 @@ impl JobQueues {
     fn place_ask(
         &mut self,
         id: AskId,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         test: AskTest,
         ip: Option<&Arc<IpCounters>>,
         refusal: Refusal,
     ) -> TicketPlace {
         if self.has_older_address_ask(id.key, id.gate, id.seq) {
-            self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, target);
+            self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, exchange_id);
             return TicketPlace::Address { waits_for_idle: false };
         }
         let held = match ip {
-            Some(ip) if refusal == Refusal::Address => self.try_hold_at_address(id, target, test.read_need(), ip),
+            Some(ip) if refusal == Refusal::Address => self.try_hold_at_address(id, exchange_id, test.read_need(), ip),
             _ => None,
         };
         if let Some(waits_for_idle) = held {
@@ -2352,7 +2345,7 @@ impl JobQueues {
         TicketPlace::Server(self.shared.enter_line(Ask {
             worker: self.worker,
             id,
-            target,
+            exchange_id,
             test,
             ip_counters: ip.cloned(),
         }))
@@ -2360,8 +2353,14 @@ impl JobQueues {
 
     /// Puts an ask in the line of its address and holds it there. Returns whether it waits for the address to go idle,
     /// and `None`, with the ask taken back, when the address lets it go.
-    fn try_hold_at_address(&mut self, id: AskId, target: ExchangeTarget, need: usize, ip: &IpCounters) -> Option<bool> {
-        self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, target);
+    fn try_hold_at_address(
+        &mut self,
+        id: AskId,
+        exchange_id: ExchangeId,
+        need: usize,
+        ip: &IpCounters,
+    ) -> Option<bool> {
+        self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, exchange_id);
         let held = self.try_hold(id.gate, need, ip, false);
         if held.is_none() {
             self.remove_address_ask(id.key, id.gate, id.seq);
@@ -2383,9 +2382,9 @@ impl JobQueues {
         Some(is_raised)
     }
 
-    fn find_front_address_ask(&self, key: IpKey, gate: Gate) -> Option<(u64, ExchangeTarget)> {
-        let (&seq, &target) = self.addresses.get(&key)?.asks[gate as usize].first_key_value()?;
-        Some((seq, target))
+    fn find_front_address_ask(&self, key: IpKey, gate: Gate) -> Option<(u64, ExchangeId)> {
+        let (&seq, &exchange_id) = self.addresses.get(&key)?.asks[gate as usize].first_key_value()?;
+        Some((seq, exchange_id))
     }
 
     /// Takes one ask out of the line of its address, and the entry of the address once it is empty. Returns whether
@@ -2415,7 +2414,7 @@ impl JobQueues {
 /// the share of that address.
 #[derive(Default)]
 struct AddressEntry {
-    asks: [BTreeMap<u64, ExchangeTarget>; GATE_COUNT],
+    asks: [BTreeMap<u64, ExchangeId>; GATE_COUNT],
     paused_mux: BTreeSet<LinkId>,
 }
 
@@ -2654,7 +2653,7 @@ impl QuicPeer {
         if exchange.expected_len.is_none() && matches!(self.connection.send_stream(id).stopped(), Ok(Some(_))) {
             exchange.is_send_done = true;
         }
-        let target = ExchangeTarget::Quic {
+        let exchange_id = ExchangeId::Quic {
             handle,
             generation: self.generation,
             stream_id: id,
@@ -2680,7 +2679,7 @@ impl QuicPeer {
                         backends,
                         &mut self.gates,
                         &mut self.guard,
-                        target,
+                        exchange_id,
                         jobs,
                         now,
                     ) {
@@ -2728,9 +2727,15 @@ impl QuicPeer {
                 let _ = self.connection.recv_stream(id).stop(VarInt::from_u32(ERR_BODY_IGNORED));
                 exchange.end_recv();
             }
-            let has_answer =
-                self.gates
-                    .dispatch_start(&mut self.exchanges, &self.guard, target, id, parsed.start, jobs, now);
+            let has_answer = self.gates.dispatch_start(
+                &mut self.exchanges,
+                &self.guard,
+                exchange_id,
+                id,
+                parsed.start,
+                jobs,
+                now,
+            );
             // The image of a Flight-1 leaves while the backend of its route runs
             if has_answer || parsed.has_lead {
                 self.write_stream(handle, id, jobs, now, false);
@@ -2962,13 +2967,13 @@ impl QuicPeer {
                 (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
             }
         }
-        let target = ExchangeTarget::Quic {
+        let exchange_id = ExchangeId::Quic {
             handle,
             generation: self.generation,
             stream_id: id,
         };
         self.gates
-            .schedule_next_chunk(&mut self.exchanges, &self.guard, target, id, jobs, now);
+            .schedule_next_chunk(&mut self.exchanges, &self.guard, exchange_id, id, jobs, now);
         self.sync_memory();
         remove_if_done(&mut self.exchanges, id);
     }
@@ -3504,7 +3509,7 @@ impl MuxPeer {
             backends,
             &mut self.gates,
             &mut self.guard,
-            ExchangeTarget::Link { id, stream_id },
+            ExchangeId::Link { id, stream_id },
             jobs,
             now,
         )?;
@@ -3534,7 +3539,7 @@ impl MuxPeer {
         self.gates.dispatch_start(
             &mut self.exchanges,
             &self.guard,
-            ExchangeTarget::Link { id, stream_id },
+            ExchangeId::Link { id, stream_id },
             stream_id,
             start,
             jobs,
@@ -3558,7 +3563,7 @@ impl MuxPeer {
         self.gates.dispatch_start(
             &mut self.exchanges,
             &self.guard,
-            ExchangeTarget::Link { id, stream_id },
+            ExchangeId::Link { id, stream_id },
             stream_id,
             start,
             jobs,
@@ -3692,7 +3697,7 @@ impl MuxPeer {
             self.gates.schedule_next_chunk(
                 &mut self.exchanges,
                 &self.guard,
-                ExchangeTarget::Link { id, stream_id },
+                ExchangeId::Link { id, stream_id },
                 stream_id,
                 jobs,
                 now,

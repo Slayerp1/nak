@@ -329,11 +329,11 @@ fn a_pass_in_the_mailbox_for_an_ask_that_the_ticket_of_its_exchange_no_longer_ca
     let Key::Tcp(stream_id) = key else {
         unreachable!("a TCP client")
     };
-    let target = ExchangeTarget::Link {
+    let exchange_id = ExchangeId::Link {
         id: *harness.core.links.keys().next().unwrap(),
         stream_id,
     };
-    let ticket = harness.core.find_ticket_mut(target, Gate::Open).unwrap();
+    let ticket = harness.core.find_ticket_mut(exchange_id, Gate::Open).unwrap();
     assert!(ticket.place().is_held(), "the open waits at the share of its address");
     let id = ticket.id();
     let count_free = || {
@@ -347,7 +347,7 @@ fn a_pass_in_the_mailbox_for_an_ask_that_the_ticket_of_its_exchange_no_longer_ca
         0,
         Grant {
             id: stale,
-            target,
+            exchange_id,
             kind: GrantKind::File,
             ip_counters: None,
         },

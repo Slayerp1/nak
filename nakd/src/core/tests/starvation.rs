@@ -248,7 +248,7 @@ fn a_look_that_resets_no_stream_of_a_tls_mux_leaves_it_off_the_ready_queue_with_
     while core.poll_ready_link().is_some() {}
     let link = core.links.get_mut(&id).unwrap();
     let at = link.armed_deadline.take().unwrap();
-    core.timers.remove(&(at, PeerTarget::Link(id)));
+    core.timers.remove(&(at, PeerId::Link(id)));
     let last_look = core.jobs.last_look_window;
     tick(&mut scene.harness, 1);
     assert!(holder.find_exchange(&scene.harness).is_some());
@@ -257,7 +257,7 @@ fn a_look_that_resets_no_stream_of_a_tls_mux_leaves_it_off_the_ready_queue_with_
     assert!(!core.links[&id].queued_flush);
     assert!(!core.ready_links.contains(&id));
     assert_eq!(core.links[&id].armed_deadline, None);
-    assert!(!core.timers.iter().any(|(_, target)| *target == PeerTarget::Link(id)));
+    assert!(!core.timers.iter().any(|(_, peer_id)| *peer_id == PeerId::Link(id)));
 }
 
 #[test]

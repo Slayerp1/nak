@@ -15,7 +15,7 @@ use crate::limits::{HANDSHAKE_TIMEOUT, LineTicket, MemoryGuard, UPSTREAM_TIMEOUT
 use crate::upstream::ResponseReader;
 
 use super::exchange::ReadyUpstreamRequest;
-use super::{CallOp, ExchangeTarget, UpstreamId, update_timer};
+use super::{CallOp, ExchangeId, UpstreamId, update_timer};
 
 const FIRST_DIAL_RETRY_DELAY: Duration = Duration::from_millis(10);
 
@@ -49,7 +49,7 @@ impl UpstreamTable {
     pub(super) fn open(
         &mut self,
         start: ReadyUpstreamRequest,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         slot: UpstreamSlot,
         now: Instant,
     ) -> UpstreamHandle {
@@ -57,7 +57,7 @@ impl UpstreamTable {
         guard.pass_gate();
         self.insert(UpstreamConn {
             upstream: call.upstream,
-            target,
+            exchange_id,
             op: call.op,
             request: Some(ForwardedRequest {
                 head: call.head,
@@ -204,7 +204,7 @@ impl UpstreamTable {
 #[rustfmt::skip]
 pub(super) struct UpstreamConn {
     pub(super) upstream                : usize,
-    pub(super) target                  : ExchangeTarget,
+    pub(super) exchange_id             : ExchangeId,
     pub(super) op                      : CallOp,
     pub(super) request                 : Option<ForwardedRequest>,
     pub(super) response                : ResponseReader,

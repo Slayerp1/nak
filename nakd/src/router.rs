@@ -23,7 +23,7 @@ use nak_abi::wire::{
 };
 
 use crate::catalog::Catalog;
-use crate::core::{BodyOutcome, CallOp, Completion, CompletionSender, ExchangeTarget, RequestHead};
+use crate::core::{BodyOutcome, CallOp, Completion, CompletionSender, ExchangeId, RequestHead};
 use crate::limits::{MemoryGuard, RouterJobSlot};
 use crate::static_files::STATIC_CHUNK_BYTES;
 use crate::stream::{StreamWriter, open_stream};
@@ -430,14 +430,14 @@ impl ReadyRouterRequest {
     /// The job counts in `jobs_out` until its completion is handled or a cancel takes it before a router thread does.
     pub(crate) fn into_job(
         mut self,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         slot: RouterJobSlot,
         jobs_out: &Arc<AtomicUsize>,
     ) -> (RouterJob, LeaseHandle) {
         self.guard.pass_gate();
         let lease = Arc::new(JobLease(AtomicU8::new(JOB_QUEUED)));
         let job = RouterJob {
-            target,
+            exchange_id,
             lease: lease.clone(),
             handler: self.route.handler,
             request: Request {
@@ -461,7 +461,7 @@ impl ReadyRouterRequest {
 /// A job on its way to a router thread, which carries the memory of its request and its job slot.
 #[rustfmt::skip]
 pub(crate) struct RouterJob {
-    target      : ExchangeTarget,
+    exchange_id : ExchangeId,
     lease       : Arc<JobLease>,
     handler     : RouteHandler,
     request     : Request,
@@ -492,7 +492,7 @@ impl StartedJob {
                 run_handler(|| handler(&job.request)).map(|result| build_outcome(result, job.request.is_0rtt()))
             }
             RouteHandler::Stream { content_type, handler } => {
-                let (writer, feed) = open_stream(job.guard.split_off(0), job.target, ready.clone());
+                let (writer, feed) = open_stream(job.guard.split_off(0), job.exchange_id, ready.clone());
                 run_handler(|| handler(&job.request, writer)).map(|result| match result {
                     Ok(()) => BodyOutcome::Stream {
                         content_type: *content_type,
@@ -519,7 +519,7 @@ impl StartedJob {
             );
         }
         let RouterJob {
-            target,
+            exchange_id,
             request,
             guard,
             slot,
@@ -528,7 +528,11 @@ impl StartedJob {
         drop(request);
         drop(guard);
         drop(slot);
-        Completion::Router { target, outcome, reply }
+        Completion::Router {
+            exchange_id,
+            outcome,
+            reply,
+        }
     }
 }
 

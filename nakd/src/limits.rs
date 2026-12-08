@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS};
 use nak_transport::MAX_SERVER_SEND_WINDOW;
 
-use crate::core::{Ask, ExchangeTarget, GATE_COUNT, Gate};
+use crate::core::{Ask, ExchangeId, GATE_COUNT, Gate};
 use crate::startup::{
     SECS_PER_DAY, ServerLimits, ServerSizing, first_expiry_warning_secs, format_count, format_expiry_warning,
 };
@@ -164,7 +164,7 @@ pub(crate) enum GrantKind {
 /// alive past shut down.
 pub(crate) struct Grant {
     pub(crate) id: AskId,
-    pub(crate) target: ExchangeTarget,
+    pub(crate) exchange_id: ExchangeId,
     pub(crate) kind: GrantKind,
     pub(crate) ip_counters: Option<Arc<IpCounters>>,
 }

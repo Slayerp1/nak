@@ -39,7 +39,7 @@ use crate::upstream::{ForwardedHead, encode_request, parse_gateway_pairs};
 use super::gates::{AskTest, PeerGates};
 use super::upstream_table::{UpstreamHandle, UpstreamTable};
 use super::{
-    Backends, BodyOutcome, CallOp, ExchangeTarget, Job, JobQueues, RESPONSE_CHUNK_BYTES, RequestHead, track_bytes,
+    Backends, BodyOutcome, CallOp, ExchangeId, Job, JobQueues, RESPONSE_CHUNK_BYTES, RequestHead, track_bytes,
 };
 
 pub(super) const FLIGHT1_REQUEST_BYTES: usize = size_of::<Flight1RequestHeader>();
@@ -151,8 +151,8 @@ pub(super) struct Exchange {
     pub(super) is_counted_reply   : bool,
     pub(super) counted_reply_len  : usize,
     /// The head and the image of a Flight-1 whose route reply waits in `response` behind it.
-    pub(super) lead               : Option<Response>,
-    pub(super) response           : Option<Response>,
+    pub(super) lead               : Option<WireResponse>,
+    pub(super) response           : Option<WireResponse>,
     pub(super) body_flow          : BodyFlow,
     pub(super) is_recv_done       : bool,
     pub(super) is_send_done       : bool,
@@ -307,7 +307,7 @@ impl Exchange {
 
     pub(super) fn answer_gate(&mut self, code: u32) {
         self.body_flow = BodyFlow::None;
-        self.response = Some(Response::gateway_error(code));
+        self.response = Some(WireResponse::gateway_error(code));
     }
 
     pub(super) fn resume_upstream(&self, upstreams: &mut UpstreamTable, now: Instant) {
@@ -321,7 +321,7 @@ impl Exchange {
     pub(super) fn apply_gate_pass(
         &mut self,
         pass: GatePass,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         jobs: &mut JobQueues,
         now: Instant,
     ) {
@@ -332,18 +332,21 @@ impl Exchange {
             (BodyFlow::PausedRead(reader, _), GatePass::Read) => {
                 self.body_flow = BodyFlow::InFlight(None);
                 jobs.pending
-                    .push_back(Job::Disk(DiskRequest::ReadChunk { target, reader }));
+                    .push_back(Job::Disk(DiskRequest::ReadChunk { exchange_id, reader }));
             }
             (BodyFlow::PausedOpen(head, _), GatePass::File(guard)) => {
                 self.body_flow = BodyFlow::InFlight(None);
-                jobs.pending
-                    .push_back(Job::Disk(DiskRequest::Open { target, head, guard }));
+                jobs.pending.push_back(Job::Disk(DiskRequest::Open {
+                    exchange_id,
+                    head,
+                    guard,
+                }));
             }
             (BodyFlow::PausedStart(start, _), GatePass::Job(slot)) => {
-                self.body_flow = BodyFlow::InRouter(jobs.enqueue_router_job(*start, target, slot), None);
+                self.body_flow = BodyFlow::InRouter(jobs.enqueue_router_job(*start, exchange_id, slot), None);
             }
             (BodyFlow::PausedUpstream { start, .. }, GatePass::Socket(slot)) => {
-                self.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, target, slot, now));
+                self.body_flow = BodyFlow::Upstream(jobs.upstreams.open(*start, exchange_id, slot, now));
             }
             (BodyFlow::PausedUpstream { .. }, GatePass::StreamShareFull) => {
                 jobs.shared.record_busy(BusyReason::StreamShare, now);
@@ -416,7 +419,7 @@ impl Exchange {
 
     /// Feeds the bytes of a request. Returns a `Taken` when its head parses and again when the body of an upload
     /// completes, and the handler of a route starts there without a wait for the `FIN`. With `can_park_body`, a body
-    /// without room parks at the gate of bodies, its ask at `target` among the asks of `gates`.
+    /// without room parks at the gate of bodies, its ask at `exchange_id` among the asks of `gates`.
     pub(super) fn feed_bytes(
         &mut self,
         bytes: &[u8],
@@ -425,7 +428,7 @@ impl Exchange {
         backends: &Backends,
         gates: &mut PeerGates,
         guard: &mut PeerGuard,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<Option<Taken>, Violation> {
@@ -458,7 +461,7 @@ impl Exchange {
                 (request, peer_ip)
             }
             Origin::Gateway => {
-                let Some(GatewayRequest { request, client_ip }) = parse_gateway_request(&self.request)? else {
+                let Some(ParsedGatewayRequest { request, client_ip }) = parse_gateway_request(&self.request)? else {
                     return Ok(None);
                 };
                 // @INVARIANT A request of the gateway binds its client address before its first charge or gate, so
@@ -500,7 +503,7 @@ impl Exchange {
                     if call.op == CallOp::Stream && guard.is_stream_share_full() =>
                 {
                     guard.record_busy(BusyReason::StreamShare, now);
-                    self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
+                    self.response = Some(WireResponse::gateway_error(TRANSPORT_ERR_BUSY));
                     None
                 }
                 Answer::Call(destination) => Some(destination),
@@ -517,7 +520,7 @@ impl Exchange {
                         can_park_body,
                         gates,
                         guard,
-                        target,
+                        exchange_id,
                         jobs,
                         now,
                         &mut taken,
@@ -594,7 +597,7 @@ impl Exchange {
 
     /// Installs a counted body. The exchange keeps the length of the largest body it installed counted until the send
     /// ends, since the transport can still hold a slice of one body when the next is installed.
-    pub(super) fn install_counted_body(&mut self, response: Response) {
+    pub(super) fn install_counted_body(&mut self, response: WireResponse) {
         self.counted_reply_len = self.counted_reply_len.max(response.body.len());
         self.is_counted_reply = true;
         self.response = Some(response);
@@ -615,7 +618,7 @@ impl Exchange {
         if chunk.is_last {
             self.body_flow = BodyFlow::None;
         }
-        self.install_counted_body(Response::body_chunk(chunk.bytes, chunk.is_last));
+        self.install_counted_body(WireResponse::body_chunk(chunk.bytes, chunk.is_last));
         Some(chunk.memory)
     }
 
@@ -691,7 +694,7 @@ impl Exchange {
     }
 
     fn heap_response_bytes(&self) -> usize {
-        self.response.as_ref().map_or(0, Response::heap_len)
+        self.response.as_ref().map_or(0, WireResponse::heap_len)
     }
 
     // @INVARIANT `InFlight` charges the chunk a disk thread reads, while the bytes of an upload and of a router job sit
@@ -754,25 +757,25 @@ impl Exchange {
             } => {
                 let is_fin = next.is_none();
                 self.body_flow = next.map_or(BodyFlow::None, BodyFlow::Idle);
-                let head = Response::header_bytes(outcome, content_type, code, total_len);
-                self.install_counted_body(Response::body_head(head, chunk, is_fin));
+                let head = WireResponse::header_bytes(outcome, content_type, code, total_len);
+                self.install_counted_body(WireResponse::body_head(head, chunk, is_fin));
                 true
             }
             BodyOutcome::Chunk { chunk, next } => {
                 let is_fin = next.is_none();
                 self.body_flow = next.map_or(BodyFlow::None, BodyFlow::Idle);
-                self.install_counted_body(Response::body_chunk(chunk, is_fin));
+                self.install_counted_body(WireResponse::body_chunk(chunk, is_fin));
                 true
             }
             BodyOutcome::Stream { content_type, feed } => {
                 self.body_flow = BodyFlow::Streaming(feed);
-                let head = Response::header_bytes(OUTCOME_OK, content_type, 0, u32::MAX);
-                self.install_counted_body(Response::body_head(head, Bytes::new(), false));
+                let head = WireResponse::header_bytes(OUTCOME_OK, content_type, 0, u32::MAX);
+                self.install_counted_body(WireResponse::body_head(head, Bytes::new(), false));
                 true
             }
             BodyOutcome::Failed(code) => {
                 self.body_flow = BodyFlow::None;
-                self.response = Some(Response::gateway_error(code));
+                self.response = Some(WireResponse::gateway_error(code));
                 true
             }
             BodyOutcome::Aborted => false,
@@ -790,22 +793,22 @@ impl Exchange {
         can_park_body: bool,
         gates: &PeerGates,
         guard: &PeerGuard,
-        target: ExchangeTarget,
+        exchange_id: ExchangeId,
         jobs: &mut JobQueues,
         now: Instant,
         taken: &mut Taken,
     ) {
         let need = destination.head_len() + body_len;
         if guard.is_request_too_large(need) {
-            self.response = Some(Response::gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE));
+            self.response = Some(WireResponse::gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE));
             return;
         }
         if !can_park_body {
             guard.record_busy(BusyReason::Body, now);
-            self.response = Some(Response::gateway_error(TRANSPORT_ERR_BUSY));
+            self.response = Some(WireResponse::gateway_error(TRANSPORT_ERR_BUSY));
             return;
         }
-        let reserved = gates.arrive(AskTest::Body { need }, target, guard, jobs, now, |shared, ip| {
+        let reserved = gates.arrive(AskTest::Body { need }, exchange_id, guard, jobs, now, |shared, ip| {
             shared.try_acquire_body(ip, need)
         });
         taken.stops_body = false;
@@ -890,7 +893,7 @@ pub(super) struct ReadyUpstreamRequest {
     pub(super) guard: MemoryGuard,
 }
 
-pub(super) struct Response {
+pub(super) struct WireResponse {
     pub(super) head: Bytes,
     pub(super) body: Bytes,
     /// The exchange counts the body, through `heap_len` while it holds it and through each slice as it leaves. A
@@ -899,7 +902,7 @@ pub(super) struct Response {
     pub(super) is_fin: bool,
 }
 
-impl Response {
+impl WireResponse {
     /// Wraps a counted body past one chunk in one owner on `tracked_send` before its first slice. Every slice shares
     /// the allocation of the whole body, so the whole length stays counted until the last slice drops.
     pub(super) fn track_whole_body(&mut self, tracked_send: &Arc<AtomicUsize>) {
@@ -1174,22 +1177,22 @@ impl Destination {
 }
 
 enum Answer {
-    Immediate(Response),
+    Immediate(WireResponse),
     Static(RequestHead),
     Call(Destination),
     /// The Flight-1 head with the image, and the backend of the `QUERY` of its route.
-    ImageAndRoute(Response, Destination),
+    ImageAndRoute(WireResponse, Destination),
 }
 
-struct Request<'a> {
+struct ParsedRequest<'a> {
     head_len: usize,
     body_len: usize,
     op: Op<'a>,
 }
 
 /// A request of the gateway with the client address that its pairs name.
-struct GatewayRequest<'a> {
-    request: Request<'a>,
+struct ParsedGatewayRequest<'a> {
+    request: ParsedRequest<'a>,
     client_ip: IpAddr,
 }
 
@@ -1238,7 +1241,7 @@ fn calculate_head_len(bytes: &[u8]) -> usize {
 }
 
 /// Parses a stream's opening request once its header, slug, route, and metadata have arrived.
-fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<Request<'_>>, Violation> {
+fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<ParsedRequest<'_>>, Violation> {
     let Some(&op) = bytes.get(1) else {
         return Ok(None);
     };
@@ -1253,7 +1256,7 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
         let Some(path) = bytes.get(FLIGHT1_REQUEST_BYTES..head_len) else {
             return Ok(None);
         };
-        return Ok(Some(Request {
+        return Ok(Some(ParsedRequest {
             head_len,
             body_len: 0,
             op: Op::OpenApp {
@@ -1308,14 +1311,14 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
             }
         }
     };
-    Ok(Some(Request {
+    Ok(Some(ParsedRequest {
         head_len,
         body_len: header.body_len as usize,
         op,
     }))
 }
 
-fn parse_gateway_request(bytes: &[u8]) -> Result<Option<GatewayRequest<'_>>, Violation> {
+fn parse_gateway_request(bytes: &[u8]) -> Result<Option<ParsedGatewayRequest<'_>>, Violation> {
     let Some(head) = bytes.first_chunk::<REQUEST_BYTES>() else {
         return Ok(None);
     };
@@ -1339,8 +1342,8 @@ fn parse_gateway_request(bytes: &[u8]) -> Result<Option<GatewayRequest<'_>>, Vio
     if pairs.is_early && op != CallOp::Query {
         return Err(Violation);
     }
-    Ok(Some(GatewayRequest {
-        request: Request {
+    Ok(Some(ParsedGatewayRequest {
+        request: ParsedRequest {
             head_len,
             body_len: header.body_len as usize,
             op: Op::Call(Call {
@@ -1393,26 +1396,26 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
                     None => 0,
                 };
                 let lead = match *cached_sha256 == app.sha256 {
-                    true => Response::flight1(FLIGHT1_NAK_UP_TO_DATE, flags, &app.slug, Bytes::new()),
-                    false => Response::flight1(FLIGHT1_NAK_FOLLOWS, flags, &app.slug, app.image.clone()),
+                    true => WireResponse::flight1(FLIGHT1_NAK_UP_TO_DATE, flags, &app.slug, Bytes::new()),
+                    false => WireResponse::flight1(FLIGHT1_NAK_FOLLOWS, flags, &app.slug, app.image.clone()),
                 };
                 match destination {
                     Some(destination) => Answer::ImageAndRoute(lead, destination),
                     None => Answer::Immediate(lead),
                 }
             }
-            Route::Catalog => Answer::Immediate(Response::flight1(
+            Route::Catalog => Answer::Immediate(WireResponse::flight1(
                 FLIGHT1_CATALOG_FOLLOWS,
                 0,
                 "",
                 catalog.body().clone(),
             )),
-            Route::NotFound => Answer::Immediate(Response::flight1(FLIGHT1_NOT_FOUND, 0, "", Bytes::new())),
+            Route::NotFound => Answer::Immediate(WireResponse::flight1(FLIGHT1_NOT_FOUND, 0, "", Bytes::new())),
         },
-        Op::ListApps => Answer::Immediate(Response::unary(CONTENT_BYTES, catalog.body().clone())),
+        Op::ListApps => Answer::Immediate(WireResponse::unary(CONTENT_BYTES, catalog.body().clone())),
         Op::FetchSym { slug } => match catalog.find_app(slug).and_then(|app| app.symbols.clone()) {
-            Some(table) => Answer::Immediate(Response::unary(CONTENT_UTF8, table)),
-            None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            Some(table) => Answer::Immediate(WireResponse::unary(CONTENT_UTF8, table)),
+            None => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
         Op::Call(call) => match find_destination(call, backends, peer_ip) {
             Some(destination) => Answer::Call(destination),
@@ -1420,9 +1423,9 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
             None if call.op == CallOp::Query && catalog.find_app(call.slug.as_bytes()).is_some() => {
                 Answer::Static(build_request_head(call, &[], peer_ip))
             }
-            None => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            None => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
-        Op::InvalidMeta => Answer::Immediate(Response::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
+        Op::InvalidMeta => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
     }
 }
 

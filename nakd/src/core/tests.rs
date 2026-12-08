@@ -732,7 +732,7 @@ fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handl
     harness
         .core
         .timers
-        .insert((harness.now, PeerTarget::Quic(ConnectionHandle(0), 0)));
+        .insert((harness.now, PeerId::Quic(ConnectionHandle(0), 0)));
     harness.core.handle_timeout(harness.now);
     assert!(!harness.core.quic[&ConnectionHandle(0)].connection.is_closed());
     assert!(matches!(
@@ -1707,7 +1707,7 @@ fn build_ask(worker: usize, key: IpKey, test: AskTest, ip_counters: Option<&Arc<
     Ask {
         worker,
         id,
-        target: ExchangeTarget::Link {
+        exchange_id: ExchangeId::Link {
             id: LinkId(worker),
             stream_id: 0,
         },

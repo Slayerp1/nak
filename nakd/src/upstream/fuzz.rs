@@ -1,6 +1,6 @@
 use nak_abi::wire::{MAX_RESPONSE_BYTES, OUTCOME_OK, is_valid_slug};
 
-use super::{BodyStep, MAX_READ_BYTES, RESPONSE_BYTES, ResponseReader, parse_upstream};
+use super::{BodyProgress, MAX_READ_BYTES, RESPONSE_BYTES, ResponseReader, parse_upstream};
 
 const MAX_READS: usize = 100_000;
 
@@ -54,7 +54,7 @@ pub fn play_upstream_response(data: &[u8]) {
         }
         .min(want);
         match reader.feed_body(len) {
-            BodyStep::Chunk { len: taken, is_end } => {
+            BodyProgress::Chunk { len: taken, is_end } => {
                 assert_eq!(taken, len);
                 received += taken as u64;
                 if hint == u32::MAX {
@@ -68,12 +68,12 @@ pub fn play_upstream_response(data: &[u8]) {
                     return;
                 }
             }
-            BodyStep::PastEnd { len: taken } => {
+            BodyProgress::PastEnd { len: taken } => {
                 assert!(taken < len && hint != u32::MAX);
                 assert_eq!(received + taken as u64, u64::from(hint));
                 return;
             }
-            BodyStep::PastCap => {
+            BodyProgress::PastCap => {
                 assert!(is_capped && hint == u32::MAX);
                 return;
             }

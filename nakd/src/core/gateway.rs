@@ -20,7 +20,7 @@ use super::exchange::{
 };
 use super::gates::{PeerGates, UNBOUND_CLIENT};
 use super::{
-    Backends, BodyOutcome, ExchangeTarget, JobQueues, LINK_WRITE_BUDGET, LinkFlush, LinkId, LinkRead, LinkState,
+    Backends, BodyOutcome, ExchangeId, JobQueues, LINK_WRITE_BUDGET, LinkFlush, LinkId, LinkRead, LinkState,
     LinkTimeout, track_bytes,
 };
 
@@ -102,7 +102,7 @@ impl GatewayPeer {
             self.exchanges.insert(self.request, Exchange::new(false, slot));
         }
         let key = self.request;
-        let target = ExchangeTarget::Link { id, stream_id: key };
+        let exchange_id = ExchangeId::Link { id, stream_id: key };
         let can_park = can_park_body(&self.exchanges, &key);
         let exchange = self.exchanges.get_mut(&key).ok_or(Violation)?;
         let taken = exchange.feed_bytes(
@@ -112,7 +112,7 @@ impl GatewayPeer {
             backends,
             &mut self.gates,
             &mut self.guard,
-            target,
+            exchange_id,
             jobs,
             now,
         )?;
@@ -130,7 +130,7 @@ impl GatewayPeer {
         }
         exchange.arm_header_deadline(now);
         self.gates
-            .dispatch_start(&mut self.exchanges, &self.guard, target, key, start, jobs, now);
+            .dispatch_start(&mut self.exchanges, &self.guard, exchange_id, key, start, jobs, now);
         self.remove_request(key);
         Ok(())
     }
@@ -143,9 +143,9 @@ impl GatewayPeer {
         if exchange.expected_len == Some(exchange.received) {
             exchange.end_recv();
         }
-        let target = ExchangeTarget::Link { id, stream_id: key };
+        let exchange_id = ExchangeId::Link { id, stream_id: key };
         self.gates
-            .dispatch_start(&mut self.exchanges, &self.guard, target, key, start, jobs, now);
+            .dispatch_start(&mut self.exchanges, &self.guard, exchange_id, key, start, jobs, now);
         self.remove_request(key);
         self.needs_read = true;
         self.sync_memory();

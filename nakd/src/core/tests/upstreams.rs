@@ -1127,7 +1127,7 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
     }
     assert_eq!(answered.len(), keys.len());
     for id in answered {
-        let ExchangeTarget::Link { stream_id, .. } = harness.core.jobs.upstreams.conns[&id].target else {
+        let ExchangeId::Link { stream_id, .. } = harness.core.jobs.upstreams.conns[&id].exchange_id else {
             unreachable!("a TCP client");
         };
         assert_eq!(
@@ -1364,8 +1364,8 @@ fn a_handle_dropped_after_the_last_drain_of_a_turn_asks_the_loop_for_another_tur
     client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0));
     let id = harness.dial_upstream();
     assert!(!harness.core.has_ready_upstreams());
-    let target = harness.core.jobs.upstreams.conns[&id].target;
-    harness.core.find_exchange(target).unwrap().body_flow = BodyFlow::None;
+    let exchange_id = harness.core.jobs.upstreams.conns[&id].exchange_id;
+    harness.core.find_exchange(exchange_id).unwrap().body_flow = BodyFlow::None;
     assert!(harness.core.has_ready_upstreams());
     assert_eq!(harness.poll_ready_id(), Some(id));
     assert!(harness.find_upstream_address(id).is_none());

@@ -8,7 +8,7 @@ use crate::limits::SharedLimits;
 use crate::startup::ServerLimits;
 use crate::test_support::{NOW, build_test_sizing};
 
-const TARGET: ExchangeTarget = ExchangeTarget::Link {
+const EXCHANGE_ID: ExchangeId = ExchangeId::Link {
     id: LinkId(0),
     stream_id: 1,
 };
@@ -157,13 +157,15 @@ impl QueueBench {
 
     fn open(&mut self) -> (StreamWriter, StreamFeed) {
         let memory = self.shared.charge_waiting(None, 0);
-        open_stream(memory, TARGET, self.ready.clone())
+        open_stream(memory, EXCHANGE_ID, self.ready.clone())
     }
 
     fn count_ready(&mut self) -> usize {
         self.ready_rx
             .try_iter()
-            .filter(|completion| matches!(completion, Completion::StreamReady(target) if *target == TARGET))
+            .filter(
+                |completion| matches!(completion, Completion::StreamReady(exchange_id) if *exchange_id == EXCHANGE_ID),
+            )
             .count()
     }
 }

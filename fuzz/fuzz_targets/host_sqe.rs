@@ -9,8 +9,15 @@ mod layout {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) enum LayoutError {
-        InvalidSqeList { sqe_offset: u32, sqe_count: u32 },
-        InvalidSqe { index: usize },
+        InvalidSqeList {
+            sqe_offset: u32,
+            sqe_count: u32,
+        },
+        InvalidSqe {
+            index: usize,
+            op: u16,
+            reason: sqe::SqeRefusal,
+        },
         SqeBytesOverflow,
     }
 }

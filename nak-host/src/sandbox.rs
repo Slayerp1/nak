@@ -818,6 +818,11 @@ impl<'a> GuestArena<'a> {
         is_inside(offset, len, self.layout.heap_offset, self.layout.heap_size)
     }
 
+    /// Whether the `len` bytes at `offset` lie in `.data + .bss` or the heap, the sections of a text input buffer.
+    pub fn is_persistent(&self, offset: u32, len: u32) -> bool {
+        self.find_persistent(offset, len).is_some()
+    }
+
     /// Appends the `len` bytes at `offset` to `out`. The readable sections are `.rodata`, `.data + .bss`, the last
     /// `readable_tail` bytes of the Frame Arena from `calculate_readable_tail`, and the heap.
     #[inline(always)]

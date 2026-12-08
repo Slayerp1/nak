@@ -67,8 +67,16 @@ pub(crate) fn play_sqes(data: &[u8]) -> bool {
     let arena = GuestArena::from_slice(memory, &header).with_host_input_bytes(host_input_bytes);
     let readable_tail = arena.calculate_readable_tail(frame_bytes_used);
     let mut list = SqeList::default();
-    if capture_sqes(&arena, &context, readable_tail, &mut list).is_err() {
+    if let Err(error) = capture_sqes(&arena, &context, readable_tail, &mut list) {
         assert!(list.is_empty(), "a refused frame leaves no Sqe behind");
+        let is_unnamed = matches!(
+            error,
+            LayoutError::InvalidSqe {
+                reason: SqeRefusal::Unnamed,
+                ..
+            }
+        );
+        assert!(!is_unnamed, "a refused request names the rule it breaks");
         return false;
     }
     let mut sent = 0u64;

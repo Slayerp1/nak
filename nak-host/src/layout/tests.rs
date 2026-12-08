@@ -20,6 +20,7 @@ use crate::scroll::{
     THUMB_REST_FILL, VERTICAL,
 };
 use crate::settings::SettingsState;
+use crate::sim_world::SplitMix64;
 use crate::text_edit::TextEdit;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
@@ -1323,8 +1324,9 @@ fn pass0_and_a_hidden_frame_refuse_reserved_output_and_pass0_counts_the_input_re
 
 // Catches per-opcode `Sqe` violations accepted by visible Pass 0 or hidden-frame validation, oversized, unaligned, or
 // empty-at-nonzero-offset tables accepted by either path, valid lists of every opcode rejected or reordered, failed reads
-// leaving stale `SqeList` entries behind, truncated navigation paths, a navigation without a route passing, and per-frame
-// outgoing bytes exceeding `MAX_SQE_SEND_BYTES_PER_FRAME`
+// leaving stale `SqeList` entries behind, truncated navigation paths, a navigation without a route passing, per-frame
+// outgoing bytes exceeding `MAX_SQE_SEND_BYTES_PER_FRAME`, and a refused request that names a rule other than the one it
+// breaks or the index of another request
 #[test]
 fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op() {
     // 16 requests whose body fills the section with a path of 2 bytes beside it reach the limit of a frame
@@ -1406,50 +1408,169 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     let read = read_sqe_table(&mut arena, table_at, &valid, valid.len() as u16);
     assert_eq!(read, [Ok(expected.clone()), Ok(expected)]);
 
-    let refused: [(usize, SqeEdit); 32] = [
-        (0, |sqe| sqe.user_data = 0),
-        (0, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
-        (0, |sqe| sqe.recv_offset = 8),
-        (0, |sqe| sqe.path_offset = 8),
-        (0, |sqe| sqe.meta_offset = 8),
-        (0, |sqe| sqe.reserved0 = 1),
-        (0, |sqe| sqe.reserved1 = 1),
-        (0, |sqe| [sqe.recv_offset, sqe.recv_len] = [0, 0]),
-        (0, |sqe| {
-            sqe.meta_offset = sqe.path_offset;
-            sqe.meta_len = MAX_SQE_META_BYTES as u32 + 1;
-        }),
-        (1, |sqe| sqe.flags = SQE_NO_0RTT),
-        (1, |sqe| sqe.content_type = 1),
-        (2, |sqe| sqe.recv_len = MAX_SQE_RECV_BYTES + 1),
-        (2, |sqe| sqe.handle = 1),
-        (3, |sqe| sqe.handle = 0),
-        (3, |sqe| sqe.flags = SQE_QUIC_ONLY),
-        (3, |sqe| sqe.timeout_ms = 1),
-        (4, |sqe| sqe.handle = 3),
-        (4, |sqe| sqe.timeout_ms = 1),
-        (4, |sqe| sqe.user_data = 0),
-        (5, |sqe| sqe.user_data = 1),
-        (5, |sqe| sqe.path_offset = 0),
-        (5, |sqe| [sqe.path_offset, sqe.path_len] = [0, 0]),
-        (5, |sqe| sqe.path_len = MAX_ROUTE_BYTES as u32 + 1),
-        (5, |sqe| sqe.path_offset = 8),
-        (5, |sqe| sqe.flags = SQE_SCROLL_START),
-        (6, |sqe| sqe.user_data = DISABLED_ID),
-        (6, |sqe| sqe.op = OP_LOG_ERROR + 1),
-        (8, |sqe| sqe.user_data = 1),
-        (8, |sqe| sqe.flags = SQE_REPLACE_ROUTE),
-        (8, |sqe| sqe.timeout_ms = 1),
-        (8, |sqe| [sqe.path_offset, sqe.path_len] = [0, 0]),
-        (8, |sqe| sqe.path_len = MAX_LOG_BYTES as u32 + 1),
+    let refused: &[(usize, SqeEdit, SqeRefusal)] = &[
+        (0, |sqe| sqe.user_data = 0, SqeRefusal::UserDataZero),
+        (
+            0,
+            |sqe| sqe.flags = SQE_REPLACE_ROUTE,
+            SqeRefusal::Flags(SQE_REPLACE_ROUTE),
+        ),
+        (
+            0,
+            |sqe| sqe.recv_offset = 8,
+            SqeRefusal::RecvOutsideHeap { offset: 8, len: 64 },
+        ),
+        (
+            0,
+            |sqe| sqe.path_offset = 8,
+            SqeRefusal::OutsideMemory {
+                slice: SqeField::Path,
+                offset: 8,
+                len: 2,
+            },
+        ),
+        (
+            0,
+            |sqe| sqe.meta_offset = 8,
+            SqeRefusal::AddressWithoutLength {
+                slice: SqeField::Meta,
+                offset: 8,
+            },
+        ),
+        (0, |sqe| sqe.reserved0 = 1, SqeRefusal::ReservedSet(SqeField::Reserved0)),
+        (0, |sqe| sqe.reserved1 = 1, SqeRefusal::ReservedSet(SqeField::Reserved1)),
+        (
+            0,
+            |sqe| [sqe.recv_offset, sqe.recv_len] = [0, 0],
+            SqeRefusal::RecvLength { len: 0, min: 1 },
+        ),
+        (
+            0,
+            |sqe| {
+                sqe.meta_offset = sqe.path_offset;
+                sqe.meta_len = MAX_SQE_META_BYTES as u32 + 1;
+            },
+            SqeRefusal::MetaLength(MAX_SQE_META_BYTES as u32 + 1),
+        ),
+        (1, |sqe| sqe.flags = SQE_NO_0RTT, SqeRefusal::Flags(SQE_NO_0RTT)),
+        (1, |sqe| sqe.content_type = 1, SqeRefusal::ContentTypeWithoutBody(1)),
+        (
+            2,
+            |sqe| sqe.recv_len = MAX_SQE_RECV_BYTES + 1,
+            SqeRefusal::RecvOutsideHeap {
+                offset: recv_at,
+                len: MAX_SQE_RECV_BYTES + 1,
+            },
+        ),
+        (2, |sqe| sqe.handle = 1, SqeRefusal::FieldSet(SqeField::Handle)),
+        (3, |sqe| sqe.handle = 0, SqeRefusal::HandleZero),
+        (3, |sqe| sqe.flags = SQE_QUIC_ONLY, SqeRefusal::Flags(SQE_QUIC_ONLY)),
+        (3, |sqe| sqe.timeout_ms = 1, SqeRefusal::FieldSet(SqeField::TimeoutMs)),
+        (
+            3,
+            |sqe| [sqe.meta_offset, sqe.meta_len] = [sqe.recv_offset, 2],
+            SqeRefusal::LengthSet {
+                slice: SqeField::Meta,
+                len: 2,
+            },
+        ),
+        (4, |sqe| sqe.handle = 3, SqeRefusal::CancelTarget { names_both: true }),
+        (4, |sqe| sqe.timeout_ms = 1, SqeRefusal::FieldSet(SqeField::TimeoutMs)),
+        (
+            4,
+            |sqe| sqe.user_data = 0,
+            SqeRefusal::CancelTarget { names_both: false },
+        ),
+        (5, |sqe| sqe.user_data = 1, SqeRefusal::FieldSet(SqeField::UserData)),
+        (
+            5,
+            |sqe| sqe.path_offset = 0,
+            SqeRefusal::OutsideMemory {
+                slice: SqeField::Path,
+                offset: 0,
+                len: 2,
+            },
+        ),
+        (
+            5,
+            |sqe| [sqe.path_offset, sqe.path_len] = [0, 0],
+            SqeRefusal::PathLength {
+                len: 0,
+                max: MAX_ROUTE_BYTES as u32,
+            },
+        ),
+        (
+            5,
+            |sqe| sqe.path_len = MAX_ROUTE_BYTES as u32 + 1,
+            SqeRefusal::PathLength {
+                len: MAX_ROUTE_BYTES as u32 + 1,
+                max: MAX_ROUTE_BYTES as u32,
+            },
+        ),
+        (
+            5,
+            |sqe| sqe.flags = SQE_SCROLL_START,
+            SqeRefusal::Flags(SQE_SCROLL_START),
+        ),
+        (6, |sqe| sqe.user_data = 0, SqeRefusal::UserDataZero),
+        (6, |sqe| sqe.user_data = DISABLED_ID, SqeRefusal::DisabledTarget),
+        (6, |sqe| sqe.op = OP_LOG_ERROR + 1, SqeRefusal::UnknownOp),
+        (8, |sqe| sqe.user_data = 1, SqeRefusal::FieldSet(SqeField::UserData)),
+        (
+            8,
+            |sqe| sqe.flags = SQE_REPLACE_ROUTE,
+            SqeRefusal::Flags(SQE_REPLACE_ROUTE),
+        ),
+        (8, |sqe| sqe.timeout_ms = 1, SqeRefusal::FieldSet(SqeField::TimeoutMs)),
+        (
+            8,
+            |sqe| [sqe.path_offset, sqe.path_len] = [0, 0],
+            SqeRefusal::PathLength {
+                len: 0,
+                max: MAX_LOG_BYTES as u32,
+            },
+        ),
+        (
+            8,
+            |sqe| sqe.path_len = MAX_LOG_BYTES as u32 + 1,
+            SqeRefusal::PathLength {
+                len: MAX_LOG_BYTES as u32 + 1,
+                max: MAX_LOG_BYTES as u32,
+            },
+        ),
+        (
+            8,
+            |sqe| [sqe.send_offset, sqe.send_len] = [sqe.path_offset, 2],
+            SqeRefusal::LengthSet {
+                slice: SqeField::Send,
+                len: 2,
+            },
+        ),
     ];
-    for (index, refuse) in refused {
-        let mut sqes = valid;
-        refuse(&mut sqes[index]);
-        let error = Err(LayoutError::InvalidSqe { index });
-        let read = read_sqe_table(&mut arena, table_at, &sqes, sqes.len() as u16);
-        assert_eq!(read, [error.clone(), error], "{:?}", sqes[index]);
+    for &(row, refuse, reason) in refused {
+        let mut sqe = valid[row];
+        refuse(&mut sqe);
+        let error = Err(LayoutError::InvalidSqe {
+            index: 0,
+            op: sqe.op,
+            reason,
+        });
+        let read = read_sqe_table(&mut arena, table_at, &[sqe], 1);
+        assert_eq!(read, [error.clone(), error], "{sqe:?}");
     }
+    let mut late = valid;
+    late[5].path_offset = 8;
+    let error = Err(LayoutError::InvalidSqe {
+        index: 5,
+        op: OP_NAVIGATE_ROUTE,
+        reason: SqeRefusal::OutsideMemory {
+            slice: SqeField::Path,
+            offset: 8,
+            len: 2,
+        },
+    });
+    let read = read_sqe_table(&mut arena, table_at, &late, late.len() as u16);
+    assert_eq!(read, [error.clone(), error], "a refusal names the index of its request");
 
     let list_error = |sqe_offset, sqe_count| Err(LayoutError::InvalidSqeList { sqe_offset, sqe_count });
     let past_limit = read_sqe_table(&mut arena, table_at, &valid[..1], 257);
@@ -1458,6 +1579,9 @@ fn pass0_and_a_hidden_frame_read_the_requests_of_a_frame_by_the_rows_of_their_op
     assert_eq!(unaligned, [list_error(table_at + 4, 1), list_error(table_at + 4, 1)]);
     let empty = read_sqe_table(&mut arena, table_at, &[], 0);
     assert_eq!(empty, [list_error(table_at, 0), list_error(table_at, 0)]);
+    let unread = layout.frame_arena_offset + 0x1_0000;
+    let unreadable = read_sqe_table(&mut arena, unread, &valid[..1], 1);
+    assert_eq!(unreadable, [list_error(unread, 1), list_error(unread, 1)]);
     let large_body = Sqe {
         send_offset: layout.rodata_offset,
         send_len: body_section - 2,
@@ -1504,6 +1628,622 @@ fn pass0_copies_the_path_the_meta_and_the_body_of_each_call_into_its_entry() {
         (sqes[2], b"/a/body".to_vec()),
     ];
     assert_eq!(read, [Ok(expected.clone()), Ok(expected)]);
+}
+
+// Catches a cause named for a field that Pass 0 takes, a field it refuses that gets `Unnamed`, and a repeated id that names
+// another pair of fields, over a grid of fields that Pass 0 reads. `Unnamed` appears only for a field the check takes,
+// which Pass 0 meets when a guest rewrites the length of its buffer between the check and the classifier.
+#[test]
+fn the_cause_of_a_refused_text_input_is_named_exactly_when_pass0_refuses_it() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let layout = arena.layout;
+    let frame_end = layout.frame_arena_offset + layout.frame_arena_size;
+    let addresses = [
+        layout.data_offset,
+        layout.data_offset + 2,
+        layout.data_offset + layout.data_bss_size - 8,
+        layout.data_offset + layout.data_bss_size,
+        layout.heap_offset,
+        layout.rodata_offset,
+        frame_end - 64,
+    ];
+    let root = UiElement {
+        parent_index: u32::MAX,
+        ..Default::default()
+    };
+    let mut taken = 0;
+    for address in addresses {
+        for len in [0, 4, 9] {
+            arena.write_text_input(address, len, &[]);
+            for capacity in [0, 4, 8, u32::MAX - 3] {
+                for id in [0, 1, DISABLED_ID] {
+                    for wraps_password in [false, true] {
+                        let layout_flags = if wraps_password {
+                            TEXT_INPUT_LEAF | LAYOUT_TEXT_WRAP
+                        } else {
+                            TEXT_INPUT_LEAF
+                        };
+                        let a11y_flags = if wraps_password { A11Y_PASSWORD } else { 0 };
+                        let field = UiElement {
+                            id,
+                            parent_index: 0,
+                            layout_flags,
+                            a11y_flags,
+                            text_offset: address,
+                            text_len: capacity,
+                            ..Default::default()
+                        };
+                        let case = format!("{address:#x} {len} {capacity} {id} {wraps_password}");
+                        match arena.capture(&mut solver, &[root, field], 0) {
+                            Ok(()) => {
+                                taken += 1;
+                                let reason =
+                                    find_text_input_refusal(&arena.view(), id, address, capacity, wraps_password);
+                                assert_eq!(reason, TextInputRefusal::Unnamed, "{case}");
+                            }
+                            Err(LayoutError::InvalidTextInput { index: 1, reason }) => {
+                                assert_ne!(reason, TextInputRefusal::Unnamed, "{case}");
+                            }
+                            Err(error) => panic!("{case} {error:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(taken > 0, "the grid holds fields Pass 0 takes");
+
+    let field = |id| UiElement {
+        id,
+        parent_index: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        text_offset: layout.data_offset,
+        text_len: 4,
+        ..Default::default()
+    };
+    arena.write_text_input(layout.data_offset, 0, &[]);
+    let shared = arena.capture(&mut solver, &[root, field(1), field(3), field(1)], 0);
+    let error = LayoutError::InvalidTextInput {
+        index: 3,
+        reason: TextInputRefusal::SharedId { other: 1 },
+    };
+    assert_eq!(shared, Err(error));
+}
+
+// Catches an ext record or a place of a block that Pass 0 refuses with `Unnamed`, over random frames whose elements mix
+// containers, scrolls, leaves, alignments, expansions, placements, heights and texts with ext tables of every block. A rule
+// added to the record or to the visit without its cause fails here.
+#[test]
+fn every_ext_record_pass0_refuses_has_a_named_cause() {
+    let mut arena = TestArena::new();
+    let layout = arena.layout;
+    let mut solver = LayoutSolver::new();
+    let mut random = SplitMix64::new(0x1234_5678_9ABC_DEF1);
+    let lerp_flag = |flag: u8| u32::from(flag) << CQ_LERP_FLAGS_SHIFT;
+    let mask_bits = [
+        EXT_HOVER_PAINT,
+        EXT_ACTIVE_PAINT,
+        EXT_SIZING,
+        EXT_CQ_LERP,
+        EXT_OFFSET,
+        EXT_CQ_TRACK,
+        EXT_VIRTUAL_LIST,
+        EXT_IMAGE,
+        EXT_DRAG_CAPTURE,
+        1 << EXT_CURSOR_SHIFT,
+        (u32::from(MAX_CURSOR) + 1) << EXT_CURSOR_SHIFT,
+        EXT_OFFSET_X_PERMILLE,
+        EXT_OFFSET_Y_PERMILLE,
+        EXT_MORE,
+    ];
+    let words = [
+        0,
+        0,
+        0,
+        0,
+        1,
+        2,
+        5,
+        1 << 16,
+        300 << 16,
+        100 | 300 << 16,
+        300 | 100 << 16,
+        u32::from(MAX_VIEW_PERMILLE) << 16,
+        (u32::from(MAX_VIEW_PERMILLE) + 1) << 16,
+        2 << EXT_SIZING_W_WEIGHT_SHIFT,
+        3 << EXT_SIZING_H_WEIGHT_SHIFT,
+        lerp_flag(CQ_LERP_GAP),
+        lerp_flag(CQ_LERP_LINEAR),
+        MAX_VIRTUAL_PX + 1,
+        (MAX_OFFSET_PX + 1) as u32,
+        EXT_LINK,
+        layout.rodata_offset,
+        4 | 1 << 16,
+        IMAGE_FIT_NONE + 1,
+        IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT,
+        2 << IMAGE_SOURCE_SHIFT,
+        u32::MAX,
+    ];
+    let flag_bits = [
+        CONTAINER_ROW,
+        LAYOUT_SCROLL_Y,
+        PIXELS_LEAF,
+        ALIGN_CENTER << MAIN_ALIGN_SHIFT,
+        LAYOUT_EXPAND_H,
+        LAYOUT_EXPAND_W,
+        PLACEMENT_OVERLAY << PLACEMENT_SHIFT,
+    ];
+    let mut causes = HashSet::new();
+    for _ in 0..60_000 {
+        let len = 1 + random.pick(24);
+        let mut table: Vec<u32> = (0..len).map(|_| words[random.pick(words.len())]).collect();
+        for _ in 0..3 {
+            let at = random.pick(len);
+            table[at] = (mask_bits.iter()).fold(0, |mask, &bit| if random.pick(3) == 0 { mask | bit } else { mask });
+        }
+        let frame_bytes_used = arena.write_ext_table(&table);
+        let elements: Vec<UiElement> = (0..2 + random.pick(3))
+            .map(|index| {
+                let layout_flags =
+                    (flag_bits.iter()).fold(0, |flags, &bit| if random.pick(4) == 0 { flags | bit } else { flags });
+                let text_len = if random.pick(4) == 0 { 4 } else { 0 };
+                UiElement {
+                    id: index as u64 + 1,
+                    parent_index: if index == 0 {
+                        u32::MAX
+                    } else {
+                        random.pick(index) as u32
+                    },
+                    layout_flags,
+                    text_offset: if text_len > 0 { layout.rodata_offset } else { 0 },
+                    text_len,
+                    height: if random.pick(4) == 0 { 300 } else { 0 },
+                    ext_index: if random.pick(3) == 0 {
+                        0
+                    } else {
+                        1 + random.pick(len) as u32
+                    },
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let captured = arena.capture(&mut solver, &elements, frame_bytes_used);
+        if let Err(LayoutError::InvalidElementExt { reason, .. }) = captured {
+            assert_ne!(reason, ExtRefusal::Unnamed, "{table:#x?} {elements:?}");
+            causes.insert(mem::discriminant(&reason));
+        }
+    }
+    assert!(
+        causes.len() > 20,
+        "the frames reach the rules of the record and of the visit, {}",
+        causes.len()
+    );
+}
+
+// Catches a refusal of a request list, a request, a text input or an ext record whose sentence names another cause than
+// its own, or drops the value that broke the rule.
+#[test]
+fn each_refusal_of_a_request_a_field_or_an_ext_record_names_its_one_cause() {
+    let request = |op, reason| LayoutError::InvalidSqe { index: 3, op, reason };
+    let field = |reason| LayoutError::InvalidTextInput { index: 2, reason };
+    let ext = |reason| LayoutError::InvalidElementExt { index: 4, reason };
+    let list = |sqe_offset, sqe_count| LayoutError::InvalidSqeList { sqe_offset, sqe_count };
+    let sentences = [
+        (
+            list(0x1_0000, 0),
+            "the request list at 0x00010000 has 0 entries, and an empty list has the offset 0",
+        ),
+        (
+            list(0x1_0004, 2),
+            "the request list at 0x00010004 is not aligned to 8 bytes",
+        ),
+        (
+            list(0x1_0000, 257),
+            "the request list has 257 entries, past the limit of 256",
+        ),
+        (
+            list(0x1_0000, 2),
+            "the 2 requests at 0x00010000 lie outside the readable memory of the guest",
+        ),
+        (
+            list(0x1_0000, 1),
+            "the request at 0x00010000 lies outside the readable memory of the guest",
+        ),
+        (
+            request(
+                OP_QUERY,
+                SqeRefusal::AddressWithoutLength {
+                    slice: SqeField::Meta,
+                    offset: 0x2_0000,
+                },
+            ),
+            "request 3, OP_QUERY, sets meta_offset to 0x00020000 with a meta_len of 0",
+        ),
+        (
+            request(OP_QUERY, SqeRefusal::ReservedSet(SqeField::Reserved0)),
+            "request 3, OP_QUERY, sets the reserved field reserved0, which stays 0",
+        ),
+        (
+            request(OP_NAVIGATE_ROUTE, SqeRefusal::FieldSet(SqeField::UserData)),
+            "request 3, OP_NAVIGATE_ROUTE, sets user_data, which this op keeps at 0",
+        ),
+        (
+            request(OP_ACTION, SqeRefusal::ContentTypeWithoutBody(1)),
+            "request 3, OP_ACTION, sets content_type 1 with a send_len of 0",
+        ),
+        (
+            request(
+                OP_QUERY,
+                SqeRefusal::OutsideMemory {
+                    slice: SqeField::Path,
+                    offset: 8,
+                    len: 2,
+                },
+            ),
+            "request 3, OP_QUERY, has path_offset 0x00000008 and path_len 2, outside the readable memory of the guest",
+        ),
+        (
+            request(OP_QUERY, SqeRefusal::RecvOutsideHeap { offset: 8, len: 64 }),
+            "request 3, OP_QUERY, has recv_offset 0x00000008 and recv_len 64, outside the heap of the guest",
+        ),
+        (
+            request(99, SqeRefusal::UnknownOp),
+            "request 3, op 99, names an op this Host does not know",
+        ),
+        (
+            request(99, SqeRefusal::ReservedSet(SqeField::Reserved0)),
+            "request 3, op 99, sets the reserved field reserved0, which stays 0",
+        ),
+        (
+            request(OP_QUERY, SqeRefusal::UserDataZero),
+            "request 3, OP_QUERY, has user_data 0, and a completion finds its request by user_data",
+        ),
+        (
+            request(OP_SCROLL_INTO_VIEW, SqeRefusal::UserDataZero),
+            "request 3, OP_SCROLL_INTO_VIEW, names the element with the id 0",
+        ),
+        (
+            request(OP_STREAM_READ, SqeRefusal::HandleZero),
+            "request 3, OP_STREAM_READ, has handle 0, and a read takes the handle of an open stream",
+        ),
+        (
+            request(OP_CANCEL, SqeRefusal::CancelTarget { names_both: true }),
+            "request 3, OP_CANCEL, sets both user_data and handle, and a cancel names one of the two",
+        ),
+        (
+            request(OP_CANCEL, SqeRefusal::CancelTarget { names_both: false }),
+            "request 3, OP_CANCEL, sets neither user_data nor handle, and a cancel names one of the two",
+        ),
+        (
+            request(OP_SCROLL_INTO_VIEW, SqeRefusal::DisabledTarget),
+            "request 3, OP_SCROLL_INTO_VIEW, names the element with the id DISABLED_ID",
+        ),
+        (
+            request(
+                OP_NAVIGATE_ROUTE,
+                SqeRefusal::PathLength {
+                    len: 0,
+                    max: MAX_ROUTE_BYTES as u32,
+                },
+            ),
+            "request 3, OP_NAVIGATE_ROUTE, has path_len 0, outside 1..=4096",
+        ),
+        (
+            request(
+                OP_LOG_WARNING,
+                SqeRefusal::PathLength {
+                    len: 1025,
+                    max: MAX_LOG_BYTES as u32,
+                },
+            ),
+            "request 3, OP_LOG_WARNING, has path_len 1025, outside 1..=1024",
+        ),
+        (
+            request(OP_QUERY, SqeRefusal::MetaLength(4097)),
+            "request 3, OP_QUERY, has meta_len 4097, past the limit of 4096",
+        ),
+        (
+            request(OP_QUERY, SqeRefusal::RecvLength { len: 0, min: 1 }),
+            "request 3, OP_QUERY, has recv_len 0, outside 1..=16777216",
+        ),
+        (
+            request(
+                OP_ACTION,
+                SqeRefusal::RecvLength {
+                    len: MAX_SQE_RECV_BYTES + 1,
+                    min: 0,
+                },
+            ),
+            "request 3, OP_ACTION, has recv_len 16777217, outside 0..=16777216",
+        ),
+        (
+            request(
+                OP_STREAM_READ,
+                SqeRefusal::LengthSet {
+                    slice: SqeField::Meta,
+                    len: 2,
+                },
+            ),
+            "request 3, OP_STREAM_READ, sets meta_len to 2, which this op keeps at 0",
+        ),
+        (
+            request(OP_STREAM_READ, SqeRefusal::FieldSet(SqeField::TimeoutMs)),
+            "request 3, OP_STREAM_READ, sets timeout_ms, which this op keeps at 0",
+        ),
+        (
+            request(OP_QUERY, SqeRefusal::FieldSet(SqeField::Handle)),
+            "request 3, OP_QUERY, sets handle, which this op keeps at 0",
+        ),
+        (
+            request(
+                OP_CANCEL,
+                SqeRefusal::LengthSet {
+                    slice: SqeField::Recv,
+                    len: 64,
+                },
+            ),
+            "request 3, OP_CANCEL, sets recv_len to 64, which this op keeps at 0",
+        ),
+        (
+            request(OP_QUERY, SqeRefusal::Flags(SQE_REPLACE_ROUTE)),
+            "request 3, OP_QUERY, has the flags 0x0002, with a bit this op does not take",
+        ),
+        (
+            request(OP_QUERY, SqeRefusal::Unnamed),
+            "request 3, OP_QUERY, fails a check of this Host",
+        ),
+        (
+            field(TextInputRefusal::SharedId { other: 1 }),
+            "text input element 2 has the id of text input element 1",
+        ),
+        (
+            field(TextInputRefusal::IdZero),
+            "text input element 2 has the id 0, which cannot take the focus",
+        ),
+        (
+            field(TextInputRefusal::IdDisabled),
+            "text input element 2 has the id DISABLED_ID, which cannot take the focus",
+        ),
+        (
+            field(TextInputRefusal::PasswordWraps),
+            "text input element 2 sets A11Y_PASSWORD with LAYOUT_TEXT_WRAP, and a password field holds one line",
+        ),
+        (
+            field(TextInputRefusal::Unaligned { address: 0x3_0002 }),
+            "the buffer of text input element 2 at 0x00030002 is not aligned to 4 bytes",
+        ),
+        (
+            field(TextInputRefusal::CapacityZero),
+            "text input element 2 has a capacity of 0 bytes",
+        ),
+        (
+            field(TextInputRefusal::InRodata { address: 0x2_0000 }),
+            "the buffer of text input element 2 at 0x00020000 lies in .rodata, which the guest cannot write",
+        ),
+        (
+            field(TextInputRefusal::OutsideMemory {
+                address: 0x3_0000,
+                capacity: 16,
+            }),
+            "the buffer of text input element 2 at 0x00030000, the 4 bytes of its length and a capacity of 16 bytes, lies outside .data, .bss and the heap",
+        ),
+        (
+            field(TextInputRefusal::LengthPastCapacity { len: 9, capacity: 8 }),
+            "text input element 2 holds the length 9 at the start of its buffer, past its capacity of 8 bytes",
+        ),
+        (
+            field(TextInputRefusal::Unnamed),
+            "text input element 2 fails a check of this Host",
+        ),
+        (
+            ext(ExtRefusal::StartsPastTable { ext_index: 6, words: 5 }),
+            "element 4 has ext_index 6, past the 5 words of the ext table",
+        ),
+        (
+            ext(ExtRefusal::EndsPastTable { ext_index: 1, words: 5 }),
+            "the ext record of element 4 at ext_index 1 runs past the end of the ext table of 5 words",
+        ),
+        (
+            ext(ExtRefusal::WithoutBlock { mask: 4 }),
+            "the ext record of element 4 has the mask 0x00000004, which does not name a paint or a block",
+        ),
+        (
+            ext(ExtRefusal::EmptyMask2),
+            "the ext record of element 4 sets EXT_MORE with a mask2 of 0",
+        ),
+        (
+            ext(ExtRefusal::UnknownMask2(2)),
+            "the ext record of element 4 has the mask2 0x00000002, with a bit this Host does not know",
+        ),
+        (
+            ext(ExtRefusal::Cursor(13)),
+            "the ext record of element 4 has the cursor 13, past MAX_CURSOR 12",
+        ),
+        (
+            ext(ExtRefusal::WeightWithoutExpand {
+                is_height: false,
+                weight: 2,
+            }),
+            "the sizing block of element 4 has a width weight of 2 without LAYOUT_EXPAND_W",
+        ),
+        (
+            ext(ExtRefusal::WeightWithoutExpand {
+                is_height: true,
+                weight: 3,
+            }),
+            "the sizing block of element 4 has a height weight of 3 without LAYOUT_EXPAND_H",
+        ),
+        (
+            ext(ExtRefusal::ViewLength {
+                is_height: false,
+                permille: 1001,
+            }),
+            "the sizing block of element 4 has view_w 1001, past 1000 thousandths of the View",
+        ),
+        (
+            ext(ExtRefusal::ViewLength {
+                is_height: true,
+                permille: 1001,
+            }),
+            "the sizing block of element 4 has view_h 1001, past 1000 thousandths of the View",
+        ),
+        (
+            ext(ExtRefusal::LengthsWithoutFlag),
+            "the EXT_CQ_LERP block of element 4 does not set the CQ_LERP flag of a length",
+        ),
+        (
+            ext(ExtRefusal::LengthsHighBits(0x100)),
+            "the EXT_CQ_LERP block of element 4 has word 5 0x00000100, with a bit above the name of its track",
+        ),
+        (
+            ext(ExtRefusal::LengthsFontSize(0)),
+            "the EXT_CQ_LERP block of element 4 sets CQ_LERP_FONT_SIZE with a font of 0 px, outside 1..=1023",
+        ),
+        (
+            ext(ExtRefusal::LengthsSizeZero { is_height: false }),
+            "the EXT_CQ_LERP block of element 4 sets CQ_LERP_WIDTH with a width of 0",
+        ),
+        (
+            ext(ExtRefusal::LengthsSizeZero { is_height: true }),
+            "the EXT_CQ_LERP block of element 4 sets CQ_LERP_HEIGHT with a height of 0",
+        ),
+        (
+            ext(ExtRefusal::TrackBounds { floor: 300, ceil: 100 }),
+            "the EXT_CQ_TRACK block of element 4 has the floor 300 at or above its ceil 100",
+        ),
+        (
+            ext(ExtRefusal::TrackHighBits(0x100)),
+            "the EXT_CQ_TRACK block of element 4 has word 1 0x00000100, with a bit above the name of its track",
+        ),
+        (
+            ext(ExtRefusal::VirtualLength {
+                is_below: false,
+                px: MAX_VIRTUAL_PX + 1,
+            }),
+            "the EXT_VIRTUAL_LIST block of element 4 has above_h 536870913, past MAX_VIRTUAL_PX 536870912",
+        ),
+        (
+            ext(ExtRefusal::VirtualLength {
+                is_below: true,
+                px: MAX_VIRTUAL_PX + 1,
+            }),
+            "the EXT_VIRTUAL_LIST block of element 4 has below_h 536870913, past MAX_VIRTUAL_PX 536870912",
+        ),
+        (
+            ext(ExtRefusal::ImageModeBits(0x40)),
+            "the EXT_IMAGE block of element 4 has word 1 0x00000040, with a reserved bit set",
+        ),
+        (
+            ext(ExtRefusal::ImageFit(5)),
+            "the EXT_IMAGE block of element 4 has the fit 5, past IMAGE_FIT_NONE",
+        ),
+        (
+            ext(ExtRefusal::ImageSource(2)),
+            "the EXT_IMAGE block of element 4 has the source 2, which this Host does not know",
+        ),
+        (
+            ext(ExtRefusal::ImagePathSize(0x1_0001)),
+            "the EXT_IMAGE block of element 4 reads a path and has the size word 0x00010001, and a path takes its size from its file",
+        ),
+        (
+            ext(ExtRefusal::ImageReservedWord { word: 2, value: 1 }),
+            "the EXT_IMAGE block of element 4 has word 2 0x00000001, a reserved word that stays 0",
+        ),
+        (
+            ext(ExtRefusal::PermilleWithoutOffset { is_y: false }),
+            "the ext record of element 4 sets EXT_OFFSET_X_PERMILLE without an EXT_OFFSET block",
+        ),
+        (
+            ext(ExtRefusal::PermilleWithoutOffset { is_y: true }),
+            "the ext record of element 4 sets EXT_OFFSET_Y_PERMILLE without an EXT_OFFSET block",
+        ),
+        (
+            ext(ExtRefusal::OffsetRange {
+                is_y: false,
+                is_permille: false,
+                value: MAX_OFFSET_PX + 1,
+            }),
+            "the EXT_OFFSET block of element 4 has the x offset 536870913 px, outside -536870912..=536870912",
+        ),
+        (
+            ext(ExtRefusal::OffsetRange {
+                is_y: true,
+                is_permille: true,
+                value: -10_001,
+            }),
+            "the EXT_OFFSET block of element 4 has the y offset -10001 thousandths, outside -10000..=10000",
+        ),
+        (
+            LayoutError::InvalidElementExt {
+                index: 0,
+                reason: ExtRefusal::RootOffset,
+            },
+            "the root holds an EXT_OFFSET block, and the root does not move by an offset",
+        ),
+        (
+            ext(ExtRefusal::LinkFlags(1)),
+            "the link block of element 4 has the flags 0x0001, which are reserved",
+        ),
+        (
+            ext(ExtRefusal::ImageOnOtherElement),
+            "element 4 holds an EXT_IMAGE block and is not a LEAF_PIXELS element",
+        ),
+        (
+            LayoutError::InvalidElementExt {
+                index: 0,
+                reason: ExtRefusal::VirtualOnRoot,
+            },
+            "the root holds an EXT_VIRTUAL_LIST block",
+        ),
+        (
+            ext(ExtRefusal::VirtualOnOtherContainer),
+            "element 4 holds an EXT_VIRTUAL_LIST block and is not a column",
+        ),
+        (
+            ext(ExtRefusal::VirtualScrolls),
+            "element 4 holds an EXT_VIRTUAL_LIST block and scrolls",
+        ),
+        (
+            ext(ExtRefusal::VirtualOnLeaf),
+            "element 4 holds an EXT_VIRTUAL_LIST block and is a leaf",
+        ),
+        (
+            ext(ExtRefusal::VirtualMainAlign),
+            "element 4 holds an EXT_VIRTUAL_LIST block with a main alignment other than start",
+        ),
+        (
+            ext(ExtRefusal::VirtualWithText),
+            "element 4 holds an EXT_VIRTUAL_LIST block and has text",
+        ),
+        (
+            ext(ExtRefusal::VirtualHeight(300)),
+            "element 4 holds an EXT_VIRTUAL_LIST block and sets the height 300",
+        ),
+        (
+            ext(ExtRefusal::VirtualExpandH),
+            "element 4 holds an EXT_VIRTUAL_LIST block and sets LAYOUT_EXPAND_H",
+        ),
+        (
+            ext(ExtRefusal::VirtualHeightPermille),
+            "element 4 holds an EXT_VIRTUAL_LIST block and sets LAYOUT_HEIGHT_PERMILLE",
+        ),
+        (
+            ext(ExtRefusal::VirtualViewH(500)),
+            "element 4 holds an EXT_VIRTUAL_LIST block and sets view_h 500 in its sizing block",
+        ),
+        (
+            ext(ExtRefusal::VirtualMinMaxH { min_h: 0, max_h: 300 }),
+            "element 4 holds an EXT_VIRTUAL_LIST block and sets min_h 0 and max_h 300 in its sizing block",
+        ),
+        (
+            ext(ExtRefusal::Unnamed),
+            "the ext record of element 4 fails a check of this Host",
+        ),
+    ];
+    for (error, sentence) in sentences {
+        assert_eq!(error.to_string(), sentence, "{error:?}");
+    }
 }
 
 // Catches a range checked against a viewport the guest wrote into the arena, an end compared as included, an empty or
@@ -11631,10 +12371,6 @@ fn each_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_scroll_records_i
             "the encoded pictures of the frame pass the limit of 16777216 bytes",
         ),
         (
-            LayoutError::InvalidElementExt { index: 2 },
-            "the ext record of element 2 is malformed, moves an element in the flow by an offset, holds the fit, the sampling or the opacity of a picture on an element other than a picture, or sets a reserved bit of a link block",
-        ),
-        (
             LayoutError::LinkSliceOutOfBounds {
                 index: 4,
                 offset: 0x3000,
@@ -13030,7 +13766,10 @@ fn pass0_refuses_a_virtual_list_on_a_text_and_blames_the_element_after_a_list() 
     };
     assert_eq!(
         arena.capture(&mut solver, &[root, text], frame_bytes_used),
-        Err(LayoutError::InvalidElementExt { index: 1 })
+        Err(LayoutError::InvalidElementExt {
+            index: 1,
+            reason: ExtRefusal::VirtualWithText,
+        })
     );
     let refused = UiElement {
         parent_index: 0,
@@ -14188,21 +14927,30 @@ fn a_row_with_a_share_and_an_expanding_child_compacts_to_the_boxes_of_a_fresh_so
 }
 
 // Catches a width weight on an element that does not expand on the width, a height weight on one that does not expand on
-// the height, and a refusal of a weight on an expanding element or on one whose `w_permille` keeps its share
+// the height, a refusal of a weight on an expanding element or on one whose `w_permille` keeps its share, and a refusal
+// that names the weight of the other axis
 #[test]
 fn pass0_refuses_a_weight_on_an_element_that_does_not_expand_on_its_axis() {
     let mut solver = LayoutSolver::new();
     let w_weight = 2 << EXT_SIZING_W_WEIGHT_SHIFT;
     let h_weight = 3 << EXT_SIZING_H_WEIGHT_SHIFT;
+    let width_refused = Some(ExtRefusal::WeightWithoutExpand {
+        is_height: false,
+        weight: 2,
+    });
+    let height_refused = Some(ExtRefusal::WeightWithoutExpand {
+        is_height: true,
+        weight: 3,
+    });
     let cases = [
-        (w_weight, 0, false),
-        (w_weight, LAYOUT_EXPAND_H, false),
-        (w_weight, LAYOUT_EXPAND_W, true),
-        (w_weight, LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE, true),
-        (h_weight, LAYOUT_EXPAND_W, false),
-        (h_weight, LAYOUT_EXPAND_H, true),
+        (w_weight, 0, width_refused),
+        (w_weight, LAYOUT_EXPAND_H, width_refused),
+        (w_weight, LAYOUT_EXPAND_W, None),
+        (w_weight, LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE, None),
+        (h_weight, LAYOUT_EXPAND_W, height_refused),
+        (h_weight, LAYOUT_EXPAND_H, None),
     ];
-    for (word, layout_flags, is_valid) in cases {
+    for (word, layout_flags, refusal) in cases {
         let mut arena = TestArena::new();
         let frame_bytes_used = arena.write_ext_table(&[EXT_SIZING, 0, 0, word, 0]);
         let child = UiElement {
@@ -14212,10 +14960,9 @@ fn pass0_refuses_a_weight_on_an_element_that_does_not_expand_on_its_axis() {
             ..UiElement::default()
         };
         let captured = arena.capture(&mut solver, &[build_column_root(), child], frame_bytes_used);
-        let expected = if is_valid {
-            Ok(())
-        } else {
-            Err(LayoutError::InvalidElementExt { index: 1 })
+        let expected = match refusal {
+            None => Ok(()),
+            Some(reason) => Err(LayoutError::InvalidElementExt { index: 1, reason }),
         };
         assert_eq!(captured.map(|_| ()), expected, "{word:#x} {layout_flags:#x}");
     }
@@ -14643,7 +15390,10 @@ fn flow_offset_shifts_box_and_subtree_without_moving_siblings_or_double_offsetti
     };
     assert_eq!(
         arena.capture(&mut solver, &[bad_root], used),
-        Err(LayoutError::InvalidElementExt { index: 0 })
+        Err(LayoutError::InvalidElementExt {
+            index: 0,
+            reason: ExtRefusal::RootOffset,
+        })
     );
     assert_eq!(arena.capture(&mut solver, &[ok_root, ok_child], used), Ok(()));
     assert!(solver.frame.has_flow_offsets);

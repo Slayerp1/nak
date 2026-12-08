@@ -50,8 +50,8 @@ use nak_abi::element::{
     MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY,
     PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX,
     ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
-    ROLE_TEXT_INPUT, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words, count_ext_words_before,
-    count_first_mask_words, read_link_block,
+    ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words,
+    count_ext_words_before, count_first_mask_words, read_link_block,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
@@ -65,7 +65,7 @@ use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, Theme, 
 use scroll::{CLOSES_ALL, OpenScroll};
 #[cfg(test)]
 pub(crate) use sqe::fuzz as sqe_fuzz;
-pub use sqe::{SqeEntry, SqeList};
+pub use sqe::{SqeEntry, SqeField, SqeList, SqeRefusal};
 pub(crate) use sqe::{capture_panic_lines, capture_sqes};
 use sticky::StickyNode;
 pub use top_layer::{CutText, GroupStep, OpenLayer, PressDismissals, TooltipTrigger};
@@ -177,7 +177,6 @@ const EXT_COMPONENTS: u32 = EXT_HOVER_PAINT
     | EXT_CURSOR_MASK
     | EXT_BORDER_SIDES_MASK
     | EXT_MORE;
-const OFFSET_PERMILLE_BITS: u32 = EXT_OFFSET_X_PERMILLE | EXT_OFFSET_Y_PERMILLE;
 // @SECURITY The snapshot of one frame holds at most `MAX_FRAME_ARENA_BYTES` bytes of text, so a `.nak` that aliases
 // 10,000 elements onto one multi-MB string cannot turn Passes 1, 3 and 4 into gigabytes of glyph work.
 const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_BYTES as usize;
@@ -444,9 +443,11 @@ pub enum LayoutError {
     EncodedImageOverflow,
     InvalidTextInput {
         index: usize,
+        reason: TextInputRefusal,
     },
     InvalidElementExt {
         index: usize,
+        reason: ExtRefusal,
     },
     InvalidExtTable {
         ext_offset: u32,
@@ -482,6 +483,8 @@ pub enum LayoutError {
     },
     InvalidSqe {
         index: usize,
+        op: u16,
+        reason: SqeRefusal,
     },
     SqeBytesOverflow,
 }
@@ -561,14 +564,8 @@ impl fmt::Display for LayoutError {
                 f,
                 "the encoded pictures of the frame pass the limit of {MAX_ENCODED_BYTES} bytes"
             ),
-            Self::InvalidTextInput { index } => write!(
-                f,
-                "the text input element {index} has the id of another text input, an id the Host refuses, a buffer outside the memory of the guest, or A11Y_PASSWORD with LAYOUT_TEXT_WRAP"
-            ),
-            Self::InvalidElementExt { index } => write!(
-                f,
-                "the ext record of element {index} is malformed, moves an element in the flow by an offset, holds the fit, the sampling or the opacity of a picture on an element other than a picture, or sets a reserved bit of a link block"
-            ),
+            Self::InvalidTextInput { index, reason } => reason.write_text(f, index),
+            Self::InvalidElementExt { index, reason } => reason.write_text(f, index),
             Self::InvalidExtTable { ext_offset, ext_count } => write!(
                 f,
                 "the ext table of {ext_count} words at {ext_offset:#010x} is unaligned, too long or outside the readable memory of the guest"
@@ -623,14 +620,33 @@ impl fmt::Display for LayoutError {
                     write!(f, "element {index} is a top layer with DISABLED_ID")
                 }
             },
-            Self::InvalidSqeList { sqe_offset, sqe_count } => write!(
-                f,
-                "the request list of {sqe_count} entries at {sqe_offset:#010x} has a zero count at a non-zero offset, is unaligned, exceeds {MAX_SQES} entries, or lies outside readable guest memory"
-            ),
-            Self::InvalidSqe { index } => write!(
-                f,
-                "request {index} has an unknown op or flag, an invalid user_data or handle, a non-zero unused or reserved field, a non-zero pointer with zero length, a content type without a body, an out-of-range length, readable data outside guest memory, or a recv buffer outside the guest heap"
-            ),
+            // The four branches are the four rules of `read_sqe_list` and `GuestArena::read_sqes` in their order
+            Self::InvalidSqeList { sqe_offset, sqe_count } => {
+                if sqe_count == 0 {
+                    write!(
+                        f,
+                        "the request list at {sqe_offset:#010x} has 0 entries, and an empty list has the offset 0"
+                    )
+                } else if (sqe_offset & 7) != 0 {
+                    write!(f, "the request list at {sqe_offset:#010x} is not aligned to 8 bytes")
+                } else if sqe_count > MAX_SQES {
+                    write!(
+                        f,
+                        "the request list has {sqe_count} entries, past the limit of {MAX_SQES}"
+                    )
+                } else if sqe_count == 1 {
+                    write!(
+                        f,
+                        "the request at {sqe_offset:#010x} lies outside the readable memory of the guest"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the {sqe_count} requests at {sqe_offset:#010x} lie outside the readable memory of the guest"
+                    )
+                }
+            }
+            Self::InvalidSqe { index, op, reason } => reason.write_text(f, index, op),
             Self::SqeBytesOverflow => write!(
                 f,
                 "the request paths, metadata, and bodies in this frame exceed {MAX_SQE_SEND_BYTES_PER_FRAME} bytes"
@@ -664,6 +680,290 @@ impl LayoutError {
             src_h: size_word >> 16,
             offset,
             len,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_ext_record(ext_words: &[u32], index: usize, element: &UiElement) -> Self {
+        Self::InvalidElementExt {
+            index,
+            reason: find_ext_refusal(ext_words, index, element),
+        }
+    }
+}
+
+/// Why Pass 0 refuses a text input, with the value that broke the rule. `Unnamed` is the cause of a field that passes
+/// every rule when the classifier reads it, a guest that rewrote the length of its buffer after the check.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TextInputRefusal {
+    SharedId { other: u32 },
+    IdZero,
+    IdDisabled,
+    PasswordWraps,
+    Unaligned { address: u32 },
+    CapacityZero,
+    InRodata { address: u32 },
+    OutsideMemory { address: u32, capacity: u32 },
+    LengthPastCapacity { len: u32, capacity: u32 },
+    Unnamed,
+}
+
+impl TextInputRefusal {
+    #[cold]
+    fn write_text(self, f: &mut fmt::Formatter<'_>, index: usize) -> fmt::Result {
+        match self {
+            Self::SharedId { other } => {
+                write!(f, "text input element {index} has the id of text input element {other}")
+            }
+            Self::IdZero => write!(
+                f,
+                "text input element {index} has the id 0, which cannot take the focus"
+            ),
+            Self::IdDisabled => write!(
+                f,
+                "text input element {index} has the id DISABLED_ID, which cannot take the focus"
+            ),
+            Self::PasswordWraps => write!(
+                f,
+                "text input element {index} sets A11Y_PASSWORD with LAYOUT_TEXT_WRAP, and a password field holds one line"
+            ),
+            Self::Unaligned { address } => write!(
+                f,
+                "the buffer of text input element {index} at {address:#010x} is not aligned to 4 bytes"
+            ),
+            Self::CapacityZero => write!(f, "text input element {index} has a capacity of 0 bytes"),
+            Self::InRodata { address } => write!(
+                f,
+                "the buffer of text input element {index} at {address:#010x} lies in .rodata, which the guest cannot write"
+            ),
+            Self::OutsideMemory { address, capacity } => write!(
+                f,
+                "the buffer of text input element {index} at {address:#010x}, the {TEXT_INPUT_HEADER_BYTES} bytes of its length and a capacity of {capacity} bytes, lies outside .data, .bss and the heap"
+            ),
+            Self::LengthPastCapacity { len, capacity } => write!(
+                f,
+                "text input element {index} holds the length {len} at the start of its buffer, past its capacity of {capacity} bytes"
+            ),
+            Self::Unnamed => write!(f, "text input element {index} fails a check of this Host"),
+        }
+    }
+}
+
+/// Why Pass 0 refuses the ext record of an element, with the value that broke the rule. `Unnamed` is the cause of a
+/// record that passes every rule, which a refused record does not reach.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExtRefusal {
+    StartsPastTable { ext_index: u32, words: u32 },
+    EndsPastTable { ext_index: u32, words: u32 },
+    WithoutBlock { mask: u32 },
+    EmptyMask2,
+    UnknownMask2(u32),
+    Cursor(u32),
+    WeightWithoutExpand { is_height: bool, weight: u32 },
+    ViewLength { is_height: bool, permille: u32 },
+    LengthsWithoutFlag,
+    LengthsHighBits(u32),
+    LengthsFontSize(u32),
+    LengthsSizeZero { is_height: bool },
+    TrackBounds { floor: u32, ceil: u32 },
+    TrackHighBits(u32),
+    VirtualLength { is_below: bool, px: u32 },
+    ImageModeBits(u32),
+    ImageFit(u32),
+    ImageSource(u32),
+    ImagePathSize(u32),
+    ImageReservedWord { word: u32, value: u32 },
+    PermilleWithoutOffset { is_y: bool },
+    OffsetRange { is_y: bool, is_permille: bool, value: i32 },
+    RootOffset,
+    LinkFlags(u32),
+    ImageOnOtherElement,
+    VirtualOnRoot,
+    VirtualOnOtherContainer,
+    VirtualScrolls,
+    VirtualOnLeaf,
+    VirtualMainAlign,
+    VirtualWithText,
+    VirtualHeight(u16),
+    VirtualExpandH,
+    VirtualHeightPermille,
+    VirtualViewH(u32),
+    VirtualMinMaxH { min_h: u16, max_h: u16 },
+    Unnamed,
+}
+
+impl ExtRefusal {
+    #[cold]
+    fn write_text(self, f: &mut fmt::Formatter<'_>, index: usize) -> fmt::Result {
+        let axis = |is_y: bool| if is_y { "y" } else { "x" };
+        match self {
+            Self::StartsPastTable { ext_index, words } => write!(
+                f,
+                "element {index} has ext_index {ext_index}, past the {words} words of the ext table"
+            ),
+            Self::EndsPastTable { ext_index, words } => write!(
+                f,
+                "the ext record of element {index} at ext_index {ext_index} runs past the end of the ext table of {words} words"
+            ),
+            Self::WithoutBlock { mask } => write!(
+                f,
+                "the ext record of element {index} has the mask {mask:#010x}, which does not name a paint or a block"
+            ),
+            Self::EmptyMask2 => write!(f, "the ext record of element {index} sets EXT_MORE with a mask2 of 0"),
+            Self::UnknownMask2(mask2) => write!(
+                f,
+                "the ext record of element {index} has the mask2 {mask2:#010x}, with a bit this Host does not know"
+            ),
+            Self::Cursor(cursor) => write!(
+                f,
+                "the ext record of element {index} has the cursor {cursor}, past MAX_CURSOR {MAX_CURSOR}"
+            ),
+            Self::WeightWithoutExpand { is_height, weight } => {
+                let [side, flag] = if is_height {
+                    ["height", "LAYOUT_EXPAND_H"]
+                } else {
+                    ["width", "LAYOUT_EXPAND_W"]
+                };
+                write!(
+                    f,
+                    "the sizing block of element {index} has a {side} weight of {weight} without {flag}"
+                )
+            }
+            Self::ViewLength { is_height, permille } => {
+                let field = if is_height { "view_h" } else { "view_w" };
+                write!(
+                    f,
+                    "the sizing block of element {index} has {field} {permille}, past {MAX_VIEW_PERMILLE} thousandths of the View"
+                )
+            }
+            Self::LengthsWithoutFlag => write!(
+                f,
+                "the EXT_CQ_LERP block of element {index} does not set the CQ_LERP flag of a length"
+            ),
+            Self::LengthsHighBits(word) => write!(
+                f,
+                "the EXT_CQ_LERP block of element {index} has word 5 {word:#010x}, with a bit above the name of its track"
+            ),
+            Self::LengthsFontSize(font_px) => write!(
+                f,
+                "the EXT_CQ_LERP block of element {index} sets CQ_LERP_FONT_SIZE with a font of {font_px} px, outside 1..={FONT_PX_MASK}"
+            ),
+            Self::LengthsSizeZero { is_height } => {
+                let [flag, side] = if is_height {
+                    ["CQ_LERP_HEIGHT", "height"]
+                } else {
+                    ["CQ_LERP_WIDTH", "width"]
+                };
+                write!(
+                    f,
+                    "the EXT_CQ_LERP block of element {index} sets {flag} with a {side} of 0"
+                )
+            }
+            Self::TrackBounds { floor, ceil } => write!(
+                f,
+                "the EXT_CQ_TRACK block of element {index} has the floor {floor} at or above its ceil {ceil}"
+            ),
+            Self::TrackHighBits(word) => write!(
+                f,
+                "the EXT_CQ_TRACK block of element {index} has word 1 {word:#010x}, with a bit above the name of its track"
+            ),
+            Self::VirtualLength { is_below, px } => {
+                let field = if is_below { "below_h" } else { "above_h" };
+                write!(
+                    f,
+                    "the EXT_VIRTUAL_LIST block of element {index} has {field} {px}, past MAX_VIRTUAL_PX {MAX_VIRTUAL_PX}"
+                )
+            }
+            Self::ImageModeBits(mode) => write!(
+                f,
+                "the EXT_IMAGE block of element {index} has word 1 {mode:#010x}, with a reserved bit set"
+            ),
+            Self::ImageFit(fit) => write!(
+                f,
+                "the EXT_IMAGE block of element {index} has the fit {fit}, past IMAGE_FIT_NONE"
+            ),
+            Self::ImageSource(source) => write!(
+                f,
+                "the EXT_IMAGE block of element {index} has the source {source}, which this Host does not know"
+            ),
+            Self::ImagePathSize(size_word) => write!(
+                f,
+                "the EXT_IMAGE block of element {index} reads a path and has the size word {size_word:#010x}, and a path takes its size from its file"
+            ),
+            Self::ImageReservedWord { word, value } => write!(
+                f,
+                "the EXT_IMAGE block of element {index} has word {word} {value:#010x}, a reserved word that stays 0"
+            ),
+            Self::PermilleWithoutOffset { is_y } => {
+                let flag = if is_y {
+                    "EXT_OFFSET_Y_PERMILLE"
+                } else {
+                    "EXT_OFFSET_X_PERMILLE"
+                };
+                write!(
+                    f,
+                    "the ext record of element {index} sets {flag} without an EXT_OFFSET block"
+                )
+            }
+            Self::OffsetRange {
+                is_y,
+                is_permille: true,
+                value,
+            } => write!(
+                f,
+                "the EXT_OFFSET block of element {index} has the {} offset {value} thousandths, outside -{MAX_OFFSET_PERMILLE}..={MAX_OFFSET_PERMILLE}",
+                axis(is_y)
+            ),
+            Self::OffsetRange { is_y, value, .. } => write!(
+                f,
+                "the EXT_OFFSET block of element {index} has the {} offset {value} px, outside -{MAX_OFFSET_PX}..={MAX_OFFSET_PX}",
+                axis(is_y)
+            ),
+            Self::RootOffset => write!(
+                f,
+                "the root holds an EXT_OFFSET block, and the root does not move by an offset"
+            ),
+            Self::LinkFlags(flags) => write!(
+                f,
+                "the link block of element {index} has the flags {flags:#06x}, which are reserved"
+            ),
+            Self::ImageOnOtherElement => write!(
+                f,
+                "element {index} holds an EXT_IMAGE block and is not a LEAF_PIXELS element"
+            ),
+            Self::VirtualOnRoot => write!(f, "the root holds an EXT_VIRTUAL_LIST block"),
+            Self::VirtualOnOtherContainer => {
+                write!(f, "element {index} holds an EXT_VIRTUAL_LIST block and is not a column")
+            }
+            Self::VirtualScrolls => write!(f, "element {index} holds an EXT_VIRTUAL_LIST block and scrolls"),
+            Self::VirtualOnLeaf => write!(f, "element {index} holds an EXT_VIRTUAL_LIST block and is a leaf"),
+            Self::VirtualMainAlign => write!(
+                f,
+                "element {index} holds an EXT_VIRTUAL_LIST block with a main alignment other than start"
+            ),
+            Self::VirtualWithText => write!(f, "element {index} holds an EXT_VIRTUAL_LIST block and has text"),
+            Self::VirtualHeight(height) => write!(
+                f,
+                "element {index} holds an EXT_VIRTUAL_LIST block and sets the height {height}"
+            ),
+            Self::VirtualExpandH => write!(
+                f,
+                "element {index} holds an EXT_VIRTUAL_LIST block and sets LAYOUT_EXPAND_H"
+            ),
+            Self::VirtualHeightPermille => write!(
+                f,
+                "element {index} holds an EXT_VIRTUAL_LIST block and sets LAYOUT_HEIGHT_PERMILLE"
+            ),
+            Self::VirtualViewH(permille) => write!(
+                f,
+                "element {index} holds an EXT_VIRTUAL_LIST block and sets view_h {permille} in its sizing block"
+            ),
+            Self::VirtualMinMaxH { min_h, max_h } => write!(
+                f,
+                "element {index} holds an EXT_VIRTUAL_LIST block and sets min_h {min_h} and max_h {max_h} in its sizing block"
+            ),
+            Self::Unnamed => write!(f, "the ext record of element {index} fails a check of this Host"),
         }
     }
 }
@@ -1286,6 +1586,9 @@ impl CapturedFrame {
             cold_path();
             return Err(LayoutError::InvalidTextInput {
                 index: pair[0].index.max(pair[1].index),
+                reason: TextInputRefusal::SharedId {
+                    other: pair[0].index.min(pair[1].index) as u32,
+                },
             });
         }
         self.text_inputs.sort_unstable_by_key(|input| input.index);
@@ -6889,13 +7192,13 @@ impl ElementVisitor for Pass0Visitor<'_> {
         if ext_index != 0 {
             let Some(record) = read_valid_ext_record(self.ext_words, ext_index as usize, element.layout_flags) else {
                 cold_path();
-                return Err(LayoutError::InvalidElementExt { index });
+                return Err(LayoutError::from_ext_record(self.ext_words, index, element));
             };
             let mask = record.mask;
             if (mask & EXT_OFFSET) != 0 && (element.layout_flags & PLACEMENT_MASK) == 0 {
                 if index == 0 {
                     cold_path();
-                    return Err(LayoutError::InvalidElementExt { index });
+                    return Err(LayoutError::from_ext_record(self.ext_words, index, element));
                 }
                 self.has_flow_offsets = true;
             }
@@ -6982,7 +7285,7 @@ impl Pass0Visitor<'_> {
             return Ok(());
         };
         if (len >> 16) != 0 {
-            return Err(LayoutError::InvalidElementExt { index });
+            return Err(LayoutError::from_ext_record(self.ext_words, index, element));
         }
         let invalid = find_target_len_error(len);
         let out_of_bounds = LayoutError::LinkSliceOutOfBounds { index, offset, len };
@@ -7024,7 +7327,7 @@ impl Pass0Visitor<'_> {
             // @SECURITY An image block sizes and draws the pixels of a picture, so a block on any other element fails the
             // frame
             if (flags & LEAF_KIND_MASK) != PIXELS_LEAF {
-                return Err(LayoutError::InvalidElementExt { index });
+                return Err(LayoutError::from_ext_record(self.ext_words, index, element));
             }
             if (mask & EXT_VIRTUAL_LIST) == 0 {
                 return Ok(());
@@ -7049,7 +7352,7 @@ impl Pass0Visitor<'_> {
             || element.text_len > 0
             || sets_height
         {
-            return Err(LayoutError::InvalidElementExt { index });
+            return Err(LayoutError::from_ext_record(self.ext_words, index, element));
         }
         element.layout_flags |= LAYOUT_HOST_VIRTUAL;
         let block = record + count_ext_words_before(mask, EXT_VIRTUAL_LIST);
@@ -7365,7 +7668,10 @@ impl Pass0Visitor<'_> {
         if let Err(error) = copied {
             cold_path();
             return Err(match error {
-                AppendError::InvalidRange => LayoutError::InvalidTextInput { index },
+                AppendError::InvalidRange => LayoutError::InvalidTextInput {
+                    index,
+                    reason: find_text_input_refusal(arena, id, address, capacity, is_masked && is_multiline),
+                },
                 AppendError::OutputFull => LayoutError::TextScratchOverflow,
             });
         }
@@ -7518,44 +7824,73 @@ fn read_valid_ext_record(ext_words: &[u32], ext_index: usize, layout_flags: u32)
 #[cold]
 #[inline(never)]
 fn read_valid_layout_record(ext_words: &[u32], start: usize, mask: u32, layout_flags: u32) -> Option<CheckedRecord> {
-    let end = start + count_ext_record_words(&ext_words[start..])?;
-    if (mask & EXT_COMPONENTS) == 0 || end > ext_words.len() {
-        return None;
-    }
-    let record = &ext_words[start..end];
-    if (mask & EXT_MORE) != 0 {
-        let mask2 = record[count_first_mask_words(mask)];
-        if mask2 == 0 || (mask2 & !EXT_MORE_BITS) != 0 {
-            return None;
-        }
-    }
-    let view = if (mask & EXT_SIZING) != 0 {
-        record[count_ext_words_before(mask, EXT_SIZING) + 3]
-    } else {
-        0
-    };
-    has_valid_layout_blocks(record, layout_flags).then_some(CheckedRecord { mask, view })
+    check_layout_record(ext_words, start, mask, layout_flags).ok()
 }
 
 // An offset reads an axis in thousandths only with its offset block there, and a weight shares the free length of the
 // axis its element expands on
-fn has_valid_layout_blocks(record: &[u32], layout_flags: u32) -> bool {
-    let mask = record[0];
-    if ((mask & EXT_CURSOR_MASK) >> EXT_CURSOR_SHIFT) > u32::from(MAX_CURSOR) {
-        return false;
+fn check_layout_record(
+    ext_words: &[u32],
+    start: usize,
+    mask: u32,
+    layout_flags: u32,
+) -> Result<CheckedRecord, ExtRefusal> {
+    let ends_past = ExtRefusal::EndsPastTable {
+        ext_index: start as u32 + 1,
+        words: ext_words.len() as u32,
+    };
+    let Some(words) = count_ext_record_words(&ext_words[start..]) else {
+        return Err(ends_past);
+    };
+    if (mask & EXT_COMPONENTS) == 0 {
+        return Err(ExtRefusal::WithoutBlock { mask });
     }
+    let Some(record) = ext_words.get(start..start + words) else {
+        return Err(ends_past);
+    };
+    if (mask & EXT_MORE) != 0 {
+        let mask2 = record[count_first_mask_words(mask)];
+        if mask2 == 0 {
+            return Err(ExtRefusal::EmptyMask2);
+        }
+        if (mask2 & !EXT_MORE_BITS) != 0 {
+            return Err(ExtRefusal::UnknownMask2(mask2));
+        }
+    }
+    let cursor = (mask & EXT_CURSOR_MASK) >> EXT_CURSOR_SHIFT;
+    if cursor > u32::from(MAX_CURSOR) {
+        return Err(ExtRefusal::Cursor(cursor));
+    }
+    let mut view = 0;
     if (mask & EXT_SIZING) != 0 {
         let block = count_ext_words_before(mask, EXT_SIZING);
-        let view = record[block + 3];
+        view = record[block + 3];
         let max_view = u32::from(MAX_VIEW_PERMILLE);
         let w_weight = (record[block + 2] >> EXT_SIZING_W_WEIGHT_SHIFT) & 0xFF;
         let h_weight = record[block + 2] >> EXT_SIZING_H_WEIGHT_SHIFT;
-        if (w_weight != 0 && (layout_flags & LAYOUT_EXPAND_W) == 0)
-            || (h_weight != 0 && (layout_flags & LAYOUT_EXPAND_H) == 0)
-            || (view & 0xFFFF) > max_view
-            || (view >> 16) > max_view
-        {
-            return false;
+        if w_weight != 0 && (layout_flags & LAYOUT_EXPAND_W) == 0 {
+            return Err(ExtRefusal::WeightWithoutExpand {
+                is_height: false,
+                weight: w_weight,
+            });
+        }
+        if h_weight != 0 && (layout_flags & LAYOUT_EXPAND_H) == 0 {
+            return Err(ExtRefusal::WeightWithoutExpand {
+                is_height: true,
+                weight: h_weight,
+            });
+        }
+        if (view & 0xFFFF) > max_view {
+            return Err(ExtRefusal::ViewLength {
+                is_height: false,
+                permille: view & 0xFFFF,
+            });
+        }
+        if (view >> 16) > max_view {
+            return Err(ExtRefusal::ViewLength {
+                is_height: true,
+                permille: view >> 16,
+            });
         }
     }
     if (mask & EXT_CQ_LERP) != 0 {
@@ -7564,26 +7899,38 @@ fn has_valid_layout_blocks(record: &[u32], layout_flags: u32) -> bool {
         let has = |flag: u8| (flags & u32::from(flag)) != 0;
         let font_px = record[block + 2] >> 16;
         let [width, height] = [record[block + 4] & 0xFFFF, record[block + 4] >> 16];
-        if !has(CQ_LERP_LENGTH_FLAGS)
-            || (record[block + 5] >> 8) != 0
-            || (has(CQ_LERP_FONT_SIZE) && !(1..=u32::from(FONT_PX_MASK)).contains(&font_px))
-            || (has(CQ_LERP_WIDTH) && width == 0)
-            || (has(CQ_LERP_HEIGHT) && height == 0)
-        {
-            return false;
+        if !has(CQ_LERP_LENGTH_FLAGS) {
+            return Err(ExtRefusal::LengthsWithoutFlag);
+        }
+        if (record[block + 5] >> 8) != 0 {
+            return Err(ExtRefusal::LengthsHighBits(record[block + 5]));
+        }
+        if has(CQ_LERP_FONT_SIZE) && !(1..=u32::from(FONT_PX_MASK)).contains(&font_px) {
+            return Err(ExtRefusal::LengthsFontSize(font_px));
+        }
+        if has(CQ_LERP_WIDTH) && width == 0 {
+            return Err(ExtRefusal::LengthsSizeZero { is_height: false });
+        }
+        if has(CQ_LERP_HEIGHT) && height == 0 {
+            return Err(ExtRefusal::LengthsSizeZero { is_height: true });
         }
     }
     if (mask & EXT_CQ_TRACK) != 0 {
         let block = count_ext_words_before(mask, EXT_CQ_TRACK);
-        let bounds = record[block];
-        if (bounds & 0xFFFF) >= (bounds >> 16) || (record[block + 1] >> 8) != 0 {
-            return false;
+        let [floor, ceil] = [record[block] & 0xFFFF, record[block] >> 16];
+        if floor >= ceil {
+            return Err(ExtRefusal::TrackBounds { floor, ceil });
+        }
+        if (record[block + 1] >> 8) != 0 {
+            return Err(ExtRefusal::TrackHighBits(record[block + 1]));
         }
     }
     if (mask & EXT_VIRTUAL_LIST) != 0 {
         let block = count_ext_words_before(mask, EXT_VIRTUAL_LIST);
-        if record[block] > MAX_VIRTUAL_PX || record[block + 1] > MAX_VIRTUAL_PX {
-            return false;
+        for (is_below, px) in [(false, record[block]), (true, record[block + 1])] {
+            if px > MAX_VIRTUAL_PX {
+                return Err(ExtRefusal::VirtualLength { is_below, px });
+            }
         }
     }
     if (mask & EXT_IMAGE) != 0 {
@@ -7591,28 +7938,139 @@ fn has_valid_layout_blocks(record: &[u32], layout_flags: u32) -> bool {
         let mode = record[block + 1];
         // A path takes its size from the file the Host fetches, so a path with a size word fails, as do the reserved sources
         let source = (mode & IMAGE_SOURCE_MASK) >> IMAGE_SOURCE_SHIFT;
-        if (mode & !(IMAGE_MODE_BITS | IMAGE_SOURCE_MASK)) != 0
-            || (mode & IMAGE_FIT_MASK) > IMAGE_FIT_NONE
-            || source > IMAGE_SOURCE_PATH
-            || (source == IMAGE_SOURCE_PATH && record[block] != 0)
-            || (record[block + 2] | record[block + 3]) != 0
-        {
-            return false;
+        if (mode & !(IMAGE_MODE_BITS | IMAGE_SOURCE_MASK)) != 0 {
+            return Err(ExtRefusal::ImageModeBits(mode));
+        }
+        if (mode & IMAGE_FIT_MASK) > IMAGE_FIT_NONE {
+            return Err(ExtRefusal::ImageFit(mode & IMAGE_FIT_MASK));
+        }
+        if source > IMAGE_SOURCE_PATH {
+            return Err(ExtRefusal::ImageSource(source));
+        }
+        if source == IMAGE_SOURCE_PATH && record[block] != 0 {
+            return Err(ExtRefusal::ImagePathSize(record[block]));
+        }
+        for word in [2, 3] {
+            if record[block + word] != 0 {
+                return Err(ExtRefusal::ImageReservedWord {
+                    word: word as u32,
+                    value: record[block + word],
+                });
+            }
         }
     }
+    let axes = [(false, EXT_OFFSET_X_PERMILLE), (true, EXT_OFFSET_Y_PERMILLE)];
     if (mask & EXT_OFFSET) == 0 {
-        return (mask & OFFSET_PERMILLE_BITS) == 0;
+        if let Some((is_y, _)) = axes.into_iter().find(|&(_, permille_bit)| (mask & permille_bit) != 0) {
+            return Err(ExtRefusal::PermilleWithoutOffset { is_y });
+        }
+        return Ok(CheckedRecord { mask, view });
     }
     let block = count_ext_words_before(mask, EXT_OFFSET);
-    let is_inside = |word: u32, permille_bit: u32| {
-        let most = if (mask & permille_bit) != 0 {
+    for (is_y, permille_bit) in axes {
+        let value = record[block + usize::from(is_y)] as i32;
+        let is_permille = (mask & permille_bit) != 0;
+        let most = if is_permille {
             MAX_OFFSET_PERMILLE
         } else {
             MAX_OFFSET_PX
         };
-        (word as i32).unsigned_abs() <= most.unsigned_abs()
+        if value.unsigned_abs() > most.unsigned_abs() {
+            return Err(ExtRefusal::OffsetRange {
+                is_y,
+                is_permille,
+                value,
+            });
+        }
+    }
+    Ok(CheckedRecord { mask, view })
+}
+
+// Names the first rule that the ext record of `element` breaks, in the order of `read_valid_ext_record` and then of the
+// visit of Pass 0, which checks the place of an offset, a link block, an image block and a virtual block after the record
+fn find_ext_refusal(ext_words: &[u32], index: usize, element: &UiElement) -> ExtRefusal {
+    let ext_index = element.ext_index as usize;
+    let flags = element.layout_flags;
+    let words = ext_words.len() as u32;
+    let Some(&mask) = ext_words.get(ext_index - 1) else {
+        return ExtRefusal::StartsPastTable {
+            ext_index: ext_index as u32,
+            words,
+        };
     };
-    is_inside(record[block], EXT_OFFSET_X_PERMILLE) && is_inside(record[block + 1], EXT_OFFSET_Y_PERMILLE)
+    let mut view = 0;
+    if (mask & !EXT_PAINT_BITS) != 0 {
+        match check_layout_record(ext_words, ext_index - 1, mask, flags) {
+            Ok(checked) => view = checked.view,
+            Err(refusal) => return refusal,
+        }
+    } else {
+        let paints = usize::from((mask & EXT_HOVER_PAINT) != 0) + usize::from((mask & EXT_ACTIVE_PAINT) != 0);
+        if paints == 0 {
+            return ExtRefusal::WithoutBlock { mask };
+        }
+        if ext_index + EXT_PAINT_BLOCK_WORDS * paints > ext_words.len() {
+            return ExtRefusal::EndsPastTable {
+                ext_index: ext_index as u32,
+                words,
+            };
+        }
+    }
+    let record = &ext_words[ext_index - 1..];
+    if (mask & EXT_OFFSET) != 0 && (flags & PLACEMENT_MASK) == 0 && index == 0 {
+        return ExtRefusal::RootOffset;
+    }
+    if let Some([_, len]) = read_link_block(record)
+        && (len >> 16) != 0
+    {
+        return ExtRefusal::LinkFlags(len >> 16);
+    }
+    if (mask & EXT_IMAGE) != 0 && (flags & LEAF_KIND_MASK) != PIXELS_LEAF {
+        return ExtRefusal::ImageOnOtherElement;
+    }
+    if (mask & EXT_VIRTUAL_LIST) == 0 {
+        return ExtRefusal::Unnamed;
+    }
+    if index == 0 {
+        return ExtRefusal::VirtualOnRoot;
+    }
+    if (flags & CONTAINER_MODE_MASK) != CONTAINER_COL {
+        return ExtRefusal::VirtualOnOtherContainer;
+    }
+    if (flags & SCROLL_BITS) != 0 {
+        return ExtRefusal::VirtualScrolls;
+    }
+    if (flags & LEAF_KIND_MASK) != 0 {
+        return ExtRefusal::VirtualOnLeaf;
+    }
+    if (flags & MAIN_ALIGN_MASK) != 0 {
+        return ExtRefusal::VirtualMainAlign;
+    }
+    if element.text_len > 0 {
+        return ExtRefusal::VirtualWithText;
+    }
+    if element.height != 0 {
+        return ExtRefusal::VirtualHeight(element.height);
+    }
+    if (flags & LAYOUT_EXPAND_H) != 0 {
+        return ExtRefusal::VirtualExpandH;
+    }
+    if (flags & LAYOUT_HEIGHT_PERMILLE) != 0 {
+        return ExtRefusal::VirtualHeightPermille;
+    }
+    if (view >> 16) != 0 {
+        return ExtRefusal::VirtualViewH(view >> 16);
+    }
+    if (mask & EXT_SIZING) != 0 {
+        let min_max_h = record[count_ext_words_before(mask, EXT_SIZING) + 1];
+        if min_max_h != 0 {
+            return ExtRefusal::VirtualMinMaxH {
+                min_h: min_max_h as u16,
+                max_h: (min_max_h >> 16) as u16,
+            };
+        }
+    }
+    ExtRefusal::Unnamed
 }
 
 fn is_host_link(element: &UiElement) -> bool {
@@ -7990,6 +8448,52 @@ fn has_unsupported_semantics(element: &UiElement) -> bool {
 // @INVARIANT No field has `DISABLED_ID`, so the focused field never has the id that every disabled control answers for
 fn is_text_input_id(id: u64) -> bool {
     id != 0 && id != DISABLED_ID
+}
+
+// Names the first rule of `capture_text_input` and `GuestArena::append_text_input` that the field breaks. The length is
+// read again from the buffer the check read it from, and a guest that rewrote it in between gets `Unnamed`.
+#[cold]
+#[inline(never)]
+fn find_text_input_refusal(
+    arena: &GuestArena,
+    id: u64,
+    address: u32,
+    capacity: u32,
+    wraps_password: bool,
+) -> TextInputRefusal {
+    if id == 0 {
+        return TextInputRefusal::IdZero;
+    }
+    if id == DISABLED_ID {
+        return TextInputRefusal::IdDisabled;
+    }
+    if wraps_password {
+        return TextInputRefusal::PasswordWraps;
+    }
+    if (address & 3) != 0 {
+        return TextInputRefusal::Unaligned { address };
+    }
+    if capacity == 0 {
+        return TextInputRefusal::CapacityZero;
+    }
+    let outside = TextInputRefusal::OutsideMemory { address, capacity };
+    let Some(field_bytes) = capacity.checked_add(TEXT_INPUT_HEADER_BYTES as u32) else {
+        return outside;
+    };
+    if !arena.is_persistent(address, field_bytes) {
+        if arena.is_rodata(address, field_bytes) {
+            return TextInputRefusal::InRodata { address };
+        }
+        return outside;
+    }
+    let mut header = [0; TEXT_INPUT_HEADER_BYTES];
+    let len = arena
+        .read_prefix(address, field_bytes, 0, &mut header)
+        .map(|_| u32::from_le_bytes(header));
+    match len {
+        Some(len) if len > capacity => TextInputRefusal::LengthPastCapacity { len, capacity },
+        _ => TextInputRefusal::Unnamed,
+    }
 }
 
 // @SECURITY One check after the loop covers the whole buffer, and a text that starts on a continuation byte passes it when

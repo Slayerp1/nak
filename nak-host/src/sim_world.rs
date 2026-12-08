@@ -3,6 +3,8 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub(crate) use network::SplitMix64;
+
 mod boundary;
 mod guest;
 mod network;

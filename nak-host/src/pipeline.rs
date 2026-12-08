@@ -23,8 +23,8 @@ use crate::layout::tests::{
     find_element, scroll_root,
 };
 use crate::layout::{
-    ClipRect, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver, NodeRect, OVERLAY,
-    PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF, takes_pointer,
+    ClipRect, ExtRefusal, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver, NodeRect,
+    OVERLAY, PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF, TextInputRefusal, takes_pointer,
 };
 use crate::link::{ResolvedTarget, resolve_target};
 use crate::net::test_support::{LOAD_WAIT, LocalServer, build_recording_client, connect_client, wait_for_event};
@@ -1033,15 +1033,15 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         offset,
         len,
     };
-    let invalid_field = LayoutError::InvalidTextInput { index: 0 };
+    let invalid_field = |reason| LayoutError::InvalidTextInput { index: 0, reason };
     let input = |text_offset: u32, capacity: u32| UiElement {
         id: 1,
         layout_flags: TEXT_INPUT_LEAF,
         ..text(text_offset, capacity)
     };
-    let field = |name: &str, offset: u32, capacity: u32, frame_bytes_used: u32| {
+    let field = |name: &str, offset: u32, capacity: u32, frame_bytes_used: u32, reason| {
         let elements = [input(offset, capacity)];
-        row(name, &elements, frame_bytes_used, invalid_field.clone())
+        row(name, &elements, frame_bytes_used, invalid_field(reason))
     };
     let scroll_list = |id: u64| UiElement {
         id,
@@ -1412,10 +1412,70 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             encoded_bytes,
             LayoutError::EncodedImageOverflow,
         ),
-        field("text input in .rodata", l.rodata_offset, 8, 0),
-        field("text input in the frame tail", frame_end - 16, 8, 16),
-        field("text input past .data and .bss", l.data_offset + 48, 16, 0),
-        field("text input that wraps u32", l.data_offset, u32::MAX - 3, 0),
+        field(
+            "text input in .rodata",
+            l.rodata_offset,
+            8,
+            0,
+            TextInputRefusal::InRodata {
+                address: l.rodata_offset,
+            },
+        ),
+        field(
+            "text input in the frame tail",
+            frame_end - 16,
+            8,
+            16,
+            TextInputRefusal::OutsideMemory {
+                address: frame_end - 16,
+                capacity: 8,
+            },
+        ),
+        field(
+            "text input past .data and .bss",
+            l.data_offset + 48,
+            16,
+            0,
+            TextInputRefusal::OutsideMemory {
+                address: l.data_offset + 48,
+                capacity: 16,
+            },
+        ),
+        field(
+            "text input that wraps u32",
+            l.data_offset,
+            u32::MAX - 3,
+            0,
+            TextInputRefusal::OutsideMemory {
+                address: l.data_offset,
+                capacity: u32::MAX - 3,
+            },
+        ),
+        field(
+            "text input at an odd address",
+            l.data_offset + 2,
+            8,
+            0,
+            TextInputRefusal::Unaligned {
+                address: l.data_offset + 2,
+            },
+        ),
+        field(
+            "text input with a capacity of 0",
+            l.data_offset,
+            0,
+            0,
+            TextInputRefusal::CapacityZero,
+        ),
+        row(
+            "text input with the id 0",
+            &[UiElement {
+                id: 0,
+                ..input(l.data_offset, 8)
+            }],
+            0,
+            invalid_field(TextInputRefusal::IdZero),
+        ),
         row(
             "text input with the id of a disabled control",
             &[UiElement {
@@ -1423,7 +1483,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 ..input(l.data_offset, 8)
             }],
             0,
-            invalid_field.clone(),
+            invalid_field(TextInputRefusal::IdDisabled),
         ),
         row(
             "password field that wraps",
@@ -1433,12 +1493,15 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 ..input(l.data_offset, 8)
             }],
             0,
-            invalid_field.clone(),
+            invalid_field(TextInputRefusal::PasswordWraps),
         ),
         HostileImage::new(
             "text input longer than its capacity",
             image(&frame(&[input(l.data_offset + 16, 8)], 0), long_text),
-            ViewError::Layout(invalid_field.clone()),
+            ViewError::Layout(invalid_field(TextInputRefusal::LengthPastCapacity {
+                len: 9,
+                capacity: 8,
+            })),
         ),
     ];
     let ext_bytes = (MAX_EXT_RECORD_WORDS * size_of::<u32>()) as u32;
@@ -1457,14 +1520,14 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         frame[start..start + record.len()].copy_from_slice(record);
         image(&frame, [0; PASS0_DATA_BYTES])
     };
-    let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_index: u32| {
-        let error = LayoutError::InvalidElementExt { index: 2 };
+    let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_index: u32, reason| {
+        let error = LayoutError::InvalidElementExt { index: 2, reason };
         let painted = UiElement { ext_index, ..child };
         let image = ext_image(ext_offset, ext_count, record, &[root, child, painted]);
         HostileImage::new(name, image, ViewError::Layout(error))
     };
-    let offset = |name: &str, record: &[u32]| {
-        let error = LayoutError::InvalidElementExt { index: 2 };
+    let offset = |name: &str, record: &[u32], reason| {
+        let error = LayoutError::InvalidElementExt { index: 2, reason };
         let overlay = UiElement {
             layout_flags: OVERLAY,
             ext_index: 1,
@@ -1509,17 +1572,17 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ..child
     };
     let virtual_block = |words: [u32; 2]| [EXT_VIRTUAL_LIST, words[0], words[1]];
-    let virtual_list = |name: &str, list: UiElement, record: &[u32]| {
-        let error = LayoutError::InvalidElementExt { index: 2 };
+    let virtual_list = |name: &str, list: UiElement, record: &[u32], reason| {
+        let error = LayoutError::InvalidElementExt { index: 2, reason };
         virtual_frame(name, &[root, child, list], record, error)
     };
-    let refused_list = |name: &str, layout_flags: u32, text_len: u32| {
+    let refused_list = |name: &str, layout_flags: u32, text_len: u32, reason| {
         let list = UiElement {
             layout_flags,
             text_len,
             ..column
         };
-        virtual_list(name, list, &virtual_block([0; 2]))
+        virtual_list(name, list, &virtual_block([0; 2]), reason)
     };
     let virtual_px_past = MAX_VIRTUAL_PX + 1;
     let picture = |name: &str, len: u32, src_w: u32, src_h: u32| {
@@ -1531,13 +1594,13 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         let error = invalid_pixels(l.rodata_offset, len, src_w, src_h);
         HostileImage::new(name, image, ViewError::Layout(error))
     };
-    let picture_ext = |name: &str, record: &[u32]| {
+    let picture_ext = |name: &str, record: &[u32], reason| {
         let element = UiElement {
             ext_index: 1,
             ..rgba(l.rodata_offset, 4)
         };
         let image = ext_image(table, record.len() as u32, record, &[element]);
-        let error = LayoutError::InvalidElementExt { index: 0 };
+        let error = LayoutError::InvalidElementExt { index: 0, reason };
         HostileImage::new(name, image, ViewError::Layout(error))
     };
     let stack = l.stack_offset;
@@ -1563,22 +1626,27 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         picture_ext(
             "picture with a fit past IMAGE_FIT_NONE",
             &build_image_record(1, 1, IMAGE_FIT_NONE + 1),
+            ExtRefusal::ImageFit(IMAGE_FIT_NONE + 1),
         ),
         picture_ext(
             "picture with a free bit in its mode",
             &build_image_record(1, 1, IMAGE_PIXELATED << 3),
+            ExtRefusal::ImageModeBits(IMAGE_PIXELATED << 3),
         ),
         picture_ext(
             "picture with the source 2",
             &build_image_record(0, 0, 2 << IMAGE_SOURCE_SHIFT),
+            ExtRefusal::ImageSource(2),
         ),
         picture_ext(
             "picture with the source 3",
             &build_image_record(0, 0, 3 << IMAGE_SOURCE_SHIFT),
+            ExtRefusal::ImageSource(3),
         ),
         picture_ext(
             "picture by path with a size word",
             &build_image_record(1, 1, IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT),
+            ExtRefusal::ImagePathSize(1 | 1 << 16),
         ),
         HostileImage::new(
             "picture path outside the readable sections",
@@ -1600,10 +1668,12 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         picture_ext(
             "picture with a first alt word other than 0",
             &[EXT_IMAGE, 1 | 1 << 16, 0, 1, 0],
+            ExtRefusal::ImageReservedWord { word: 2, value: 1 },
         ),
         picture_ext(
             "picture with a second alt word other than 0",
             &[EXT_IMAGE, 1 | 1 << 16, 0, 0, 1],
+            ExtRefusal::ImageReservedWord { word: 3, value: 1 },
         ),
         ext(
             "image block on an element that is no picture",
@@ -1611,16 +1681,32 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             5,
             &build_image_record(1, 1, 0),
             1,
+            ExtRefusal::ImageOnOtherElement,
         ),
-        ext("ext_index past the table", table, 5, &[hover], 6),
-        ext("unknown bit in an ext mask2", table, 2, &[EXT_MORE, unknown_more], 1),
-        ext("ext mask2 of 0", table, 2, &[EXT_MORE, 0], 1),
+        ext(
+            "ext_index past the table",
+            table,
+            5,
+            &[hover],
+            6,
+            ExtRefusal::StartsPastTable { ext_index: 6, words: 5 },
+        ),
+        ext(
+            "unknown bit in an ext mask2",
+            table,
+            2,
+            &[EXT_MORE, unknown_more],
+            1,
+            ExtRefusal::UnknownMask2(unknown_more),
+        ),
+        ext("ext mask2 of 0", table, 2, &[EXT_MORE, 0], 1, ExtRefusal::EmptyMask2),
         ext(
             "link block with a flag bit",
             table,
             4,
             &[EXT_MORE, EXT_LINK, l.data_offset, 1 | 1 << 16],
             1,
+            ExtRefusal::LinkFlags(1),
         ),
         HostileImage::new(
             "link target outside the readable sections",
@@ -1636,19 +1722,44 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 len: 4,
             }),
         ),
-        ext("ext mask with no component", table, 5, &[bg], 1),
-        ext("ext record past the table", table, 5, &[active], 1),
+        ext(
+            "ext mask with no component",
+            table,
+            5,
+            &[bg],
+            1,
+            ExtRefusal::WithoutBlock { mask: bg },
+        ),
+        ext(
+            "ext record past the table",
+            table,
+            5,
+            &[active],
+            1,
+            ExtRefusal::EndsPastTable { ext_index: 1, words: 5 },
+        ),
         ext_table("unaligned ext table", table + 1, 5),
         ext_table("ext table too long", table, MAX_EXT_WORDS + 1),
         ext_table("ext table in the Call Stack", stack, 5),
         ext_table("ext offset with no table", table, 0),
-        ext("Sizing record past the table", table, 4, &sized, 1),
+        ext(
+            "Sizing record past the table",
+            table,
+            4,
+            &sized,
+            1,
+            ExtRefusal::EndsPastTable { ext_index: 1, words: 4 },
+        ),
         ext(
             "Sizing record with a width of the View past 1000",
             table,
             5,
             &view_w_past,
             1,
+            ExtRefusal::ViewLength {
+                is_height: false,
+                permille: view_past,
+            },
         ),
         ext(
             "Sizing record with a height of the View past 1000",
@@ -1656,6 +1767,10 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             5,
             &view_h_past,
             1,
+            ExtRefusal::ViewLength {
+                is_height: true,
+                permille: view_past,
+            },
         ),
         ext(
             "Sizing record with a width weight on an element that does not expand",
@@ -1663,6 +1778,10 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             5,
             &weight_without_expand,
             1,
+            ExtRefusal::WeightWithoutExpand {
+                is_height: false,
+                weight: 2,
+            },
         ),
         HostileImage::new(
             "text input with bounds that scrolls",
@@ -1688,7 +1807,10 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         HostileImage::new(
             "offset on the root",
             ext_image(table, 3, &shifted, &[UiElement { ext_index: 1, ..root }]),
-            ViewError::Layout(LayoutError::InvalidElementExt { index: 0 }),
+            ViewError::Layout(LayoutError::InvalidElementExt {
+                index: 0,
+                reason: ExtRefusal::RootOffset,
+            }),
         ),
         ext(
             "thousandths with no offset",
@@ -1696,19 +1818,42 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             5,
             &[hover | EXT_OFFSET_X_PERMILLE],
             1,
+            ExtRefusal::PermilleWithoutOffset { is_y: false },
         ),
-        offset("offset past the bounds of a position", &[EXT_OFFSET, px_past, 0]),
+        offset(
+            "offset past the bounds of a position",
+            &[EXT_OFFSET, px_past, 0],
+            ExtRefusal::OffsetRange {
+                is_y: false,
+                is_permille: false,
+                value: px_past as i32,
+            },
+        ),
         offset(
             "offset past -(1 << 29) pixels",
             &[EXT_OFFSET, 0, px_past.wrapping_neg()],
+            ExtRefusal::OffsetRange {
+                is_y: true,
+                is_permille: false,
+                value: -(px_past as i32),
+            },
         ),
-        offset("offset past 10,000 thousandths", &permille_past),
+        offset(
+            "offset past 10,000 thousandths",
+            &permille_past,
+            ExtRefusal::OffsetRange {
+                is_y: true,
+                is_permille: true,
+                value: 10_001,
+            },
+        ),
         ext(
             "track with its floor at its ceil",
             table,
             3,
             &track(300 | 300 << 16, 0),
             1,
+            ExtRefusal::TrackBounds { floor: 300, ceil: 300 },
         ),
         ext(
             "track with a high bit in its name",
@@ -1716,14 +1861,23 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             3,
             &track(100 | 300 << 16, 1 << 8),
             1,
+            ExtRefusal::TrackHighBits(1 << 8),
         ),
-        ext("track record past the table", table, 2, &track(100 | 300 << 16, 0), 1),
+        ext(
+            "track record past the table",
+            table,
+            2,
+            &track(100 | 300 << 16, 0),
+            1,
+            ExtRefusal::EndsPastTable { ext_index: 1, words: 2 },
+        ),
         ext(
             "hover and a track with its floor above its ceil",
             table,
             7,
             &hover_and_track,
             1,
+            ExtRefusal::TrackBounds { floor: 300, ceil: 100 },
         ),
         ext(
             "hover and lengths with no flag of a length",
@@ -1731,15 +1885,28 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             11,
             &hover_and_lengths,
             1,
+            ExtRefusal::LengthsWithoutFlag,
         ),
-        offset("offset and a track with its floor above its ceil", &offset_and_track),
-        ext("lengths with a width of 0", table, 7, &lengths(0, CQ_LERP_WIDTH, 0), 1),
+        offset(
+            "offset and a track with its floor above its ceil",
+            &offset_and_track,
+            ExtRefusal::TrackBounds { floor: 300, ceil: 100 },
+        ),
+        ext(
+            "lengths with a width of 0",
+            table,
+            7,
+            &lengths(0, CQ_LERP_WIDTH, 0),
+            1,
+            ExtRefusal::LengthsSizeZero { is_height: false },
+        ),
         ext(
             "lengths with a height of 0",
             table,
             7,
             &lengths(0, CQ_LERP_HEIGHT, 0),
             1,
+            ExtRefusal::LengthsSizeZero { is_height: true },
         ),
         ext(
             "lengths with no flag of a length",
@@ -1747,6 +1914,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             7,
             &lengths(0, CQ_LERP_LINEAR, 0),
             1,
+            ExtRefusal::LengthsWithoutFlag,
         ),
         ext(
             "lengths with a high bit in the name of their track",
@@ -1754,6 +1922,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             7,
             &lengths(0, CQ_LERP_PADDING, 1 << 8),
             1,
+            ExtRefusal::LengthsHighBits(1 << 8),
         ),
         ext(
             "lengths with a font of 0",
@@ -1761,6 +1930,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             7,
             &lengths(0, CQ_LERP_FONT_SIZE, 0),
             1,
+            ExtRefusal::LengthsFontSize(0),
         ),
         ext(
             "lengths with a font past FONT_PX_MASK",
@@ -1768,6 +1938,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             7,
             &lengths(font_past, CQ_LERP_FONT_SIZE, 0),
             1,
+            ExtRefusal::LengthsFontSize(font_past),
         ),
         ext(
             "lengths record past the table",
@@ -1775,44 +1946,92 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             6,
             &lengths(0, CQ_LERP_PADDING, 0),
             1,
+            ExtRefusal::EndsPastTable { ext_index: 1, words: 6 },
         ),
-        ext("cursor hint past MAX_CURSOR", table, 1, &[cursor_past], 1),
+        ext(
+            "cursor hint past MAX_CURSOR",
+            table,
+            1,
+            &[cursor_past],
+            1,
+            ExtRefusal::Cursor(u32::from(MAX_CURSOR) + 1),
+        ),
         virtual_list(
             "virtual list with above_h past MAX_VIRTUAL_PX",
             column,
             &virtual_block([virtual_px_past, 0]),
+            ExtRefusal::VirtualLength {
+                is_below: false,
+                px: virtual_px_past,
+            },
         ),
         virtual_list(
             "virtual list with below_h past MAX_VIRTUAL_PX",
             column,
             &virtual_block([0, virtual_px_past]),
+            ExtRefusal::VirtualLength {
+                is_below: true,
+                px: virtual_px_past,
+            },
         ),
         virtual_frame(
             "virtual list on the root",
             &[UiElement { ext_index: 1, ..root }, child, child],
             &virtual_block([0; 2]),
-            LayoutError::InvalidElementExt { index: 0 },
+            LayoutError::InvalidElementExt {
+                index: 0,
+                reason: ExtRefusal::VirtualOnRoot,
+            },
         ),
-        refused_list("virtual list on a column that scrolls", LAYOUT_SCROLL_Y, 0),
-        refused_list("virtual list on a row", CONTAINER_ROW, 0),
-        refused_list("virtual list on a text that scrolls", LAYOUT_SCROLL_Y, 4),
-        refused_list("virtual list on a leaf", TEXT_INPUT_LEAF, 0),
-        refused_list("virtual list on a centered column", ALIGN_CENTER << MAIN_ALIGN_SHIFT, 0),
-        refused_list("virtual list with expand_h", LAYOUT_EXPAND_H, 0),
+        refused_list(
+            "virtual list on a column that scrolls",
+            LAYOUT_SCROLL_Y,
+            0,
+            ExtRefusal::VirtualScrolls,
+        ),
+        refused_list(
+            "virtual list on a row",
+            CONTAINER_ROW,
+            0,
+            ExtRefusal::VirtualOnOtherContainer,
+        ),
+        refused_list(
+            "virtual list on a text that scrolls",
+            LAYOUT_SCROLL_Y,
+            4,
+            ExtRefusal::VirtualScrolls,
+        ),
+        refused_list("virtual list on a leaf", TEXT_INPUT_LEAF, 0, ExtRefusal::VirtualOnLeaf),
+        refused_list(
+            "virtual list on a centered column",
+            ALIGN_CENTER << MAIN_ALIGN_SHIFT,
+            0,
+            ExtRefusal::VirtualMainAlign,
+        ),
+        refused_list("virtual list with text", 0, 4, ExtRefusal::VirtualWithText),
+        refused_list(
+            "virtual list with expand_h",
+            LAYOUT_EXPAND_H,
+            0,
+            ExtRefusal::VirtualExpandH,
+        ),
         virtual_list(
             "virtual list with a height",
             UiElement { height: 300, ..column },
             &virtual_block([0; 2]),
+            ExtRefusal::VirtualHeight(300),
         ),
         virtual_list(
             "virtual list with max_h",
             column,
             &[EXT_SIZING | EXT_VIRTUAL_LIST, 0, 300 << 16, 0, 0, 0, 0],
+            ExtRefusal::VirtualMinMaxH { min_h: 0, max_h: 300 },
         ),
         virtual_list(
             "virtual list with a height of the View",
             column,
             &[EXT_SIZING | EXT_VIRTUAL_LIST, 0, 0, 0, 500 << 16, 0, 0],
+            ExtRefusal::VirtualViewH(500),
         ),
         virtual_frame(
             "virtual list with a height in thousandths",

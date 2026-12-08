@@ -135,7 +135,7 @@ pub(crate) enum StagedStrips {
 /// Does not hold a GPU object, so the Shell and its tests can place pictures without a device.
 #[rustfmt::skip]
 pub struct ImageTable {
-    entries               : Vec<Option<TableEntry>>,
+    entries               : Vec<Option<ImageEntry>>,
     slots                 : HashMap<ImageKey, u32>,
     free_slots            : Vec<u32>,
     views                 : HashMap<u64, ViewSlots>,
@@ -766,7 +766,7 @@ impl ImageTable {
         Some((slot, entry.content.is_some()))
     }
 
-    fn read_entry(&self, slot: u32) -> &TableEntry {
+    fn read_entry(&self, slot: u32) -> &ImageEntry {
         self.entries[slot as usize]
             .as_ref()
             .expect("a slot of a key holds its entry")
@@ -833,7 +833,7 @@ impl ImageTable {
         });
         self.views.entry(key.view_serial).or_default().held += 1;
         let gpu_bytes = key.calculate_gpu_bytes();
-        self.entries[slot as usize] = Some(TableEntry {
+        self.entries[slot as usize] = Some(ImageEntry {
             key,
             content: None,
             last_attempt: 0,
@@ -942,7 +942,7 @@ impl ImageTable {
                     .expect("a View at its share holds its slots");
                 let cached = (view.cached_evictions.as_mut()).expect("the candidates were collected above");
                 let oldest = pop_candidate(cached, is_cached);
-                let is_margin_image = |slot| find_held(slot).is_some_and(TableEntry::is_margin_image);
+                let is_margin_image = |slot| find_held(slot).is_some_and(ImageEntry::is_margin_image);
                 oldest.or_else(|| {
                     is_drawn
                         .then(|| pop_candidate(&mut view.margin_evictions, is_margin_image))
@@ -1009,7 +1009,7 @@ impl ImageTable {
 
     #[cold]
     #[inline(never)]
-    fn retire_matching(&mut self, is_retired: impl Fn(&TableEntry) -> bool) {
+    fn retire_matching(&mut self, is_retired: impl Fn(&ImageEntry) -> bool) {
         let retired: Vec<u32> = (self.slots.values().copied())
             .filter(|&slot| is_retired(self.read_entry(slot)))
             .collect();
@@ -1637,7 +1637,7 @@ struct RetiredStagingBuffer {
 }
 
 #[rustfmt::skip]
-struct TableEntry {
+struct ImageEntry {
     key            : ImageKey,
     content        : Option<u64>,
     last_attempt   : u64,
@@ -1648,7 +1648,7 @@ struct TableEntry {
     gpu_bytes      : u64,
 }
 
-impl TableEntry {
+impl ImageEntry {
     // A clock that started for an image the attempt has not placed or kept in the margin
     fn find_cached_clock(&self, attempt: u64) -> Option<Instant> {
         self.clock
@@ -1884,7 +1884,7 @@ fn release_empty_blocks(
 // Starts the clock of a complete image a frame left out and adds its bytes to `cached_bytes`, or retires an image still in
 // its strips with its levels, and returns whether the image stays
 fn leave_out(
-    entry: &mut TableEntry,
+    entry: &mut ImageEntry,
     slot: u32,
     retires: bool,
     retiring: &mut Vec<u32>,

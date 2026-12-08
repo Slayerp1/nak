@@ -40,7 +40,7 @@ const FETCH_BLOCK_BYTES: usize = 64;
 const MAX_KEPT_LOOP_INSTRUCTIONS: u32 = 9;
 const SAMPLE_WEIGHT: u64 = 65_536;
 // @INVARIANT `jump_through_table` reads `count` at entry + 4 and scales the index by 8
-const _: () = assert!(offset_of!(TableEntry, count) == 4 && size_of::<TableEntry>() == 8);
+const _: () = assert!(offset_of!(InstructionEntry, count) == 4 && size_of::<InstructionEntry>() == 8);
 const ISSUES_URL: &str = "https://github.com/nak-labs/nak/issues";
 const REPORTED_CODE_BYTES: usize = 64;
 const REPORTED_SIGNATURE_BYTES: usize = 8;
@@ -361,7 +361,7 @@ impl NativeCode {
             .checked_sub(1)
     }
 
-    fn table(&self) -> &[TableEntry] {
+    fn table(&self) -> &[InstructionEntry] {
         // @SAFETY `new` committed `table_len` entries at the page aligned `table_offset` and sealed them read only
         // for the life of `self`
         unsafe { core::slice::from_raw_parts(self.base.as_ptr().add(self.table_offset).cast(), self.table_len) }
@@ -428,7 +428,7 @@ struct NativeRun {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-struct TableEntry {
+struct InstructionEntry {
     code_offset: u32,
     count: u32,
 }
@@ -441,7 +441,7 @@ struct Translator {
     is_block_start   : Vec<bool>,
     loop_lengths     : Vec<u32>,
     labels           : Vec<usize>,
-    entries          : Vec<TableEntry>,
+    entries          : Vec<InstructionEntry>,
     jumps            : Vec<Fixup>,
     exits            : Vec<Fixup>,
     charges          : Vec<Fixup>,
@@ -518,7 +518,7 @@ impl Translator {
         }
         // @INVARIANT Entries are pushed in pc order at growing positions, so `code_offset` never decreases and
         // `partition_point` finds the instruction of a fault
-        self.entries.push(TableEntry {
+        self.entries.push(InstructionEntry {
             code_offset: self.encoder.position() as u32,
             count: 0,
         });
@@ -792,7 +792,7 @@ impl Translator {
     }
 
     fn finish(&mut self) {
-        let end = TableEntry {
+        let end = InstructionEntry {
             code_offset: self.encoder.position() as u32,
             count: 0,
         };

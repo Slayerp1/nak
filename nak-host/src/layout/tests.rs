@@ -5863,9 +5863,9 @@ fn refused_paths_share_one_broken_slot_per_kind_without_failing_the_frame() {
     arena.capture(&mut solver, &elements, table_bytes).unwrap();
     let paths: Vec<_> = solver.path_pictures().collect();
     let refused = [
-        (0, Err(InvalidTarget::Empty)),
-        (1, Err(InvalidTarget::TooLong)),
-        (2, Err(InvalidTarget::NotUtf8)),
+        (0, Err(TargetError::Empty)),
+        (1, Err(TargetError::TooLong)),
+        (2, Err(TargetError::NotUtf8)),
     ];
     assert_eq!(paths, refused);
     let slots = (1..elements.len()).map(|index| solver.frame.snap_text_offsets[index]);
@@ -7484,9 +7484,9 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
         [
             None,
             Some(Ok("/gallery")),
-            invalid(InvalidTarget::Empty),
-            invalid(InvalidTarget::TooLong),
-            invalid(InvalidTarget::NotUtf8),
+            invalid(TargetError::Empty),
+            invalid(TargetError::TooLong),
+            invalid(TargetError::NotUtf8),
             None,
             None,
             None,
@@ -7497,7 +7497,7 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
     let mut ui = solver.begin_host_frame(0);
     ui.link_to(id("long"), "Long", &"a".repeat(MAX_ROUTE_BYTES + 1));
     let long = find_element(&solver, id("long"));
-    assert_eq!(solver.find_link(long), invalid(InvalidTarget::TooLong));
+    assert_eq!(solver.find_link(long), invalid(TargetError::TooLong));
 }
 
 // Catches Pass 0 that copies the target of an element other than a link of the Host, and a target that fails UTF-8 whose

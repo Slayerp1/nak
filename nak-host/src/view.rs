@@ -1714,13 +1714,13 @@ impl View {
             self.solve_cache.forget();
         }
         let scrolls = &self.input.scrolls;
-        let target = self.solver.find_pointer_target(pointer_x, pointer_y, scrolls);
-        let hot_index = target.hot_index;
+        let hit = self.solver.find_pointer_hit(pointer_x, pointer_y, scrolls);
+        let hot_index = hit.hot_index;
         let hot_id = hot_index.map_or(0, |index| self.solver.elements()[index].id);
         let key = SolveKey {
             view_rect,
             scroll_epoch: self.input.scrolls.epoch(),
-            active_bar: scrolls.dragged_bar.or(target.bar),
+            active_bar: scrolls.dragged_bar.or(hit.bar),
             chrome_scale_permille: self.input.scrolls.chrome_scale_permille,
             selection: self.input.selection,
             focused_field,

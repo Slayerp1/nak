@@ -158,9 +158,9 @@ impl TextEdit {
         mem::take(&mut self.has_changed)
     }
 
-    /// A field that turns masked drops its composition, so the solver never draws the composed text of a password. A text the
-    /// guest wrote, a new capacity or a new line mode drops the undo steps, so an undo never puts back a text the buffer
-    /// cannot hold.
+    /// A field that turns masked drops its composition, so the solver never draws the composed text of a password. A
+    /// text the guest wrote, a new capacity or a new line mode drops the undo edits, so an undo never puts back a text
+    /// the buffer cannot hold.
     pub fn sync(&mut self, text: &str, max_bytes: usize, is_multiline: bool, is_masked: bool, keeps_text: bool) {
         if max_bytes != self.max_bytes || is_multiline != self.is_multiline {
             self.history = History::default();
@@ -213,54 +213,54 @@ impl TextEdit {
         Some(&self.text[range])
     }
 
-    /// Types `typed`, which joins the undo step of the text typed right before it.
+    /// Types `typed`, which joins the undo edit of the text typed right before it.
     pub fn insert(&mut self, typed: &str) {
         self.insert_with(typed, Some(EditKind::Typing));
     }
 
     /// Keeps the line breaks of a field of many lines as `\n`, turns a tab and an inner line break of a field of one line into a
     /// space, and drops the line breaks that end the text of one line and every other control character. A paste is one undo
-    /// step.
+    /// edit.
     pub fn paste(&mut self, text: &str) {
         let kept = self.filter_pasted_text(text);
         self.insert_with(&kept, None);
     }
 
-    /// Deletes the selection as one undo step, which a cut needs.
+    /// Deletes the selection as one undo edit, which a cut needs.
     pub fn delete_selection(&mut self) {
         if let Some(range) = self.selection() {
             self.replace(range, "", None);
         }
     }
 
-    /// Puts back the text and the selection from before the last undo step.
+    /// Puts back the text and the selection from before the last undo edit.
     pub fn undo(&mut self) -> bool {
-        let Some(step) = self.history.undo.pop_back() else {
+        let Some(edit) = self.history.undo.pop_back() else {
             return false;
         };
-        self.splice(step.start..step.start + step.inserted.len(), &step.removed);
-        self.caret = step.caret_before;
-        self.anchor = step.anchor_before;
+        self.splice(edit.start..edit.start + edit.inserted.len(), &edit.removed);
+        self.caret = edit.caret_before;
+        self.anchor = edit.anchor_before;
         self.preedit.clear();
-        self.history.redo.push(step);
+        self.history.redo.push(edit);
         self.history.open_kind = None;
         true
     }
 
-    /// Puts back the text of the last undone step, with the caret after it.
+    /// Puts back the text of the last undone edit, with the caret after it.
     pub fn redo(&mut self) -> bool {
-        let Some(step) = self.history.redo.pop() else {
+        let Some(edit) = self.history.redo.pop() else {
             return false;
         };
-        self.splice(step.start..step.start + step.removed.len(), &step.inserted);
+        self.splice(edit.start..edit.start + edit.removed.len(), &edit.inserted);
         self.preedit.clear();
-        self.history.undo.push_back(step);
+        self.history.undo.push_back(edit);
         self.history.open_kind = None;
         true
     }
 
     /// The time of the key or the IME event applied next. An edit that comes `TYPING_PAUSE` or more after the edit before it
-    /// starts a new undo step.
+    /// starts a new undo edit.
     pub fn note_input_time(&mut self, now: Instant) {
         self.history.input_at = Some(now);
     }
@@ -442,14 +442,14 @@ impl TextEdit {
 
     fn replace(&mut self, range: Range<usize>, typed: &str, kind: Option<EditKind>) {
         if !range.is_empty() || !typed.is_empty() {
-            let step = Step {
+            let edit = Edit {
                 start: range.start,
                 removed: self.text[range.clone()].to_owned(),
                 inserted: typed.to_owned(),
                 caret_before: self.caret,
                 anchor_before: self.anchor,
             };
-            self.history.record(step, kind);
+            self.history.record(edit, kind);
         }
         self.splice(range, typed);
     }
@@ -531,7 +531,7 @@ enum EditKind {
 }
 
 #[rustfmt::skip]
-struct Step {
+struct Edit {
     start         : usize,
     removed       : String,
     inserted      : String,
@@ -539,12 +539,12 @@ struct Step {
     anchor_before : Option<usize>,
 }
 
-impl Step {
+impl Edit {
     fn calculate_bytes(&self) -> usize {
         mem::size_of::<Self>() + self.removed.len() + self.inserted.len()
     }
 
-    fn join(&mut self, next: &Step, kind: EditKind) -> bool {
+    fn join(&mut self, next: &Edit, kind: EditKind) -> bool {
         let is_delete = next.inserted.is_empty() && self.inserted.is_empty();
         match kind {
             EditKind::Typing if next.removed.is_empty() && next.start == self.start + self.inserted.len() => {
@@ -566,8 +566,8 @@ impl Step {
 #[rustfmt::skip]
 #[derive(Default)]
 struct History {
-    undo      : VecDeque<Step>,
-    redo      : Vec<Step>,
+    undo      : VecDeque<Edit>,
+    redo      : Vec<Edit>,
     bytes     : usize,
     open_kind : Option<EditKind>,
     input_at  : Option<Instant>,
@@ -575,22 +575,22 @@ struct History {
 }
 
 impl History {
-    fn record(&mut self, step: Step, kind: Option<EditKind>) {
+    fn record(&mut self, edit: Edit, kind: Option<EditKind>) {
         let is_paused = match (self.input_at, self.edit_at) {
             (Some(input_at), Some(edit_at)) => input_at.saturating_duration_since(edit_at) >= TYPING_PAUSE,
             _ => false,
         };
         self.edit_at = self.input_at;
-        let dropped: usize = self.redo.drain(..).map(|step| step.calculate_bytes()).sum();
+        let dropped: usize = self.redo.drain(..).map(|edit| edit.calculate_bytes()).sum();
         self.bytes -= dropped;
         let joined_kind = kind.filter(|&kind| !is_paused && self.open_kind == Some(kind));
         let last = self.undo.back_mut();
-        let is_joined = joined_kind.zip(last).is_some_and(|(kind, last)| last.join(&step, kind));
+        let is_joined = joined_kind.zip(last).is_some_and(|(kind, last)| last.join(&edit, kind));
         if is_joined {
-            self.bytes += step.removed.len() + step.inserted.len();
+            self.bytes += edit.removed.len() + edit.inserted.len();
         } else {
-            self.bytes += step.calculate_bytes();
-            self.undo.push_back(step);
+            self.bytes += edit.calculate_bytes();
+            self.undo.push_back(edit);
         }
         self.open_kind = kind;
         while self.bytes > HISTORY_BYTES
@@ -783,9 +783,9 @@ mod tests {
         assert_eq!((shown.preedit(), shown.unit), ("", TextUnit::Char));
     }
 
-    // Catches typing, an IME commit or a run of deletes that undo a character at a time, a preedit that leaves a step, a
-    // caret move, a paste, a change between typing and deleting or a pause that leave typing joined, and a Shift during a
-    // pause that keeps typing joined.
+    // Catches typing, an IME commit or a run of deletes that undo a character at a time, a preedit that leaves an edit,
+    // a caret move, a paste, a change between typing and deleting or a pause that leave typing joined, and a Shift
+    // during a pause that keeps typing joined.
     #[test]
     fn typing_and_deleting_undo_as_runs_that_end_on_a_move_a_paste_a_change_of_kind_and_a_pause() {
         let start = Instant::now();
@@ -830,9 +830,9 @@ mod tests {
         assert_eq!(undone, expected);
     }
 
-    // Catches an undo that loses the selection a delete took, a redo that leaves the caret before its text, a deleted selection
-    // that joins the delete after it, an edit that does not change the text and still drops the redo steps, an edit that keeps
-    // them, and an undo that leaves a preedit behind.
+    // Catches an undo that loses the selection a delete took, a redo that leaves the caret before its text, a deleted
+    // selection that joins the delete after it, an edit that does not change the text and still drops the redo edits,
+    // an edit that keeps them, and an undo that leaves a preedit behind.
     #[test]
     fn an_undo_brings_back_the_selection_a_redo_the_caret_and_only_a_change_drops_the_redo() {
         let mut edit = TextEdit::new("hello world", usize::MAX, false, false);
@@ -866,14 +866,14 @@ mod tests {
         assert_eq!((edit.text.as_str(), edit.selection()), ("!hello world", Some(0..7)));
     }
 
-    // Catches a history that grows past its cap after a new step or a step that grew, a count of bytes that keeps the redo
-    // steps an edit dropped, a step past the cap left to undo, and a text of the guest, a new capacity or a new line mode
-    // that leaves steps an undo would put back.
+    // Catches a history that grows past its cap after a new edit or an edit that grew, a count of bytes that keeps the
+    // redo edits an edit dropped, an edit past the cap left to undo, and a text of the guest, a new capacity or a new
+    // line mode that leaves edits an undo would put back.
     #[test]
     fn the_history_stays_under_its_cap_and_goes_when_the_guest_writes_the_text_or_the_field_changes() {
         let counted = |edit: &TextEdit| {
-            let steps = edit.history.undo.iter().chain(&edit.history.redo);
-            (edit.history.bytes, steps.map(Step::calculate_bytes).sum::<usize>())
+            let edits = edit.history.undo.iter().chain(&edit.history.redo);
+            (edit.history.bytes, edits.map(Edit::calculate_bytes).sum::<usize>())
         };
         let mut edit = TextEdit::new("", usize::MAX, false, false);
         edit.paste(&"a".repeat(HISTORY_BYTES * 3 / 10));

@@ -4,7 +4,7 @@
 
 use super::{
     Anchor, CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, IdRefusal, LAYOUT_OPTIONAL, LayoutError, LayoutSolver,
-    MAX_PX, PointerTarget, ScrollContainer, StickyNode, TopLayer, VirtualList, WrapLine, align_wrap_line,
+    MAX_PX, PointerHit, ScrollContainer, StickyNode, TopLayer, VirtualList, WrapLine, align_wrap_line,
     build_box_primitive, clamp_to_px, container_mode, is_baseline_row, is_fit_content_box, is_hover_layer, is_overlay,
     is_pixels, is_sticky, is_top_layer, measure_unwrapped_text, read_border_sides, read_size_bounds, takes_pointer,
 };
@@ -123,11 +123,11 @@ impl LayoutSolver {
 
     /// What the pointer takes in the next solve on the boxes of the last placement, the bar under it when `scrolls` lets it
     /// take one, and else the top element under it that takes the pointer.
-    pub fn find_pointer_target(&self, pointer_x: i32, pointer_y: i32, scrolls: &ScrollStates) -> PointerTarget {
+    pub fn find_pointer_hit(&self, pointer_x: i32, pointer_y: i32, scrolls: &ScrollStates) -> PointerHit {
         let takes_bar = scrolls.hovers_bars && scrolls.draws_scrollbars && !self.frame.scroll_containers.is_empty();
         if !takes_bar {
             let hot_index = self.find_hot_index(pointer_x, pointer_y);
-            return PointerTarget { bar: None, hot_index };
+            return PointerHit { bar: None, hot_index };
         }
         // @PERF One walk of the visible elements from the top finds the top element and the hot element, so a solve with the
         // pointer in a View with a scroll container walks them once
@@ -146,7 +146,7 @@ impl LayoutSolver {
             }
         }
         let bar = top.and_then(|top| self.find_scrollbar_around(top, pointer_x, pointer_y, scrolls));
-        PointerTarget {
+        PointerHit {
             bar,
             hot_index: hot_index.filter(|_| bar.is_none()),
         }

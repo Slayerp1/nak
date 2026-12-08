@@ -7,7 +7,7 @@ use super::guest_net::{GuestNet, RequestLog, is_valid_request_path};
 use crate::encoded_images::{
     BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES, PrefixSize, parse_prefix_size,
 };
-use crate::layout::{InvalidTarget, LayoutSolver};
+use crate::layout::{LayoutSolver, TargetError};
 use crate::net::CallResult;
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR};
 use nak_abi::wire::{
@@ -413,7 +413,7 @@ impl PathImages {
     }
 
     // A refusal of Pass 0 does not have a path to show, so each kind logs one row for the instance
-    fn log_refusal(&mut self, refusal: InvalidTarget, log: &mut RequestLog) {
+    fn log_refusal(&mut self, refusal: TargetError, log: &mut RequestLog) {
         let logged = &mut self.logged_refusals[refusal as usize];
         if !mem::replace(logged, true) {
             let text = refusal.to_string();

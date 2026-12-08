@@ -768,7 +768,7 @@ pub struct VirtualList {
 
 /// What the pointer takes in a solve, a bar or else the element it hovers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct PointerTarget {
+pub struct PointerHit {
     pub bar: Option<Scrollbar>,
     pub hot_index: Option<usize>,
 }
@@ -861,13 +861,13 @@ pub struct TextInput {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum InvalidTarget {
+pub enum TargetError {
     Empty,
     TooLong,
     NotUtf8,
 }
 
-impl fmt::Display for InvalidTarget {
+impl fmt::Display for TargetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("the target is empty"),
@@ -1120,7 +1120,7 @@ impl CapturedFrame {
         if !is_host_link(element) {
             return;
         }
-        let target = match find_invalid_target_len(len) {
+        let target = match find_target_len_error(len) {
             Some(invalid) => LinkTarget::Invalid(invalid),
             None => LinkTarget::Valid { start, len },
         };
@@ -2188,12 +2188,12 @@ impl LayoutSolver {
         // @INVARIANT The bar under the pointer is found on the boxes this solve places and draws, so a new frame, a page built
         // again or a scroll that moves a band under a still pointer draws the bar the pointer lies on. A pointer on a bar
         // hovers no element under it
-        let target = self.find_pointer_target(pointer_x, pointer_y, scrolls);
-        let active_bar = scrolls.dragged_bar.or(target.bar);
+        let hit = self.find_pointer_hit(pointer_x, pointer_y, scrolls);
+        let active_bar = scrolls.dragged_bar.or(hit.bar);
         if !self.frame.scroll_containers.is_empty() {
             self.mark_active_bar(active_bar);
         }
-        let hot_index = target.hot_index;
+        let hot_index = hit.hot_index;
         let hot_id = hot_index.map_or(0, |index| self.frame.elements()[index].id);
         let is_pressed = pressed_id != 0 && hot_id == pressed_id;
         let emitted = if out_primitives.is_empty() {
@@ -2259,7 +2259,7 @@ impl LayoutSolver {
     }
 
     #[cfg_attr(not(test), expect(dead_code))]
-    pub(crate) fn path_pictures(&self) -> impl Iterator<Item = (u32, Result<&str, InvalidTarget>)> {
+    pub(crate) fn path_pictures(&self) -> impl Iterator<Item = (u32, Result<&str, TargetError>)> {
         let text = &self.frame.text_scratch;
         (self.frame.path_pictures.iter()).map(move |path| {
             let read = |[start, len]: [u32; 2]| &text[start as usize..(start + len) as usize];
@@ -2291,7 +2291,7 @@ impl LayoutSolver {
     /// A slot of id 0 draws the broken image, and a changed slot forgets the solve.
     pub(crate) fn bind_path_pictures(
         &mut self,
-        mut find: impl FnMut(Result<&str, InvalidTarget>) -> (EncodedId, u32),
+        mut find: impl FnMut(Result<&str, TargetError>) -> (EncodedId, u32),
     ) -> bool {
         let CapturedFrame {
             path_pictures,
@@ -2353,7 +2353,7 @@ impl LayoutSolver {
         })
     }
 
-    pub fn find_link(&self, index: usize) -> Option<Result<&str, InvalidTarget>> {
+    pub fn find_link(&self, index: usize) -> Option<Result<&str, TargetError>> {
         let links = &self.frame.links;
         let at = links.binary_search_by_key(&(index as u32), |link| link.index).ok()?;
         Some(match links[at].target {
@@ -2362,7 +2362,7 @@ impl LayoutSolver {
         })
     }
 
-    pub fn find_link_at(&self, pointer_x: i32, pointer_y: i32) -> Option<(usize, Result<&str, InvalidTarget>)> {
+    pub fn find_link_at(&self, pointer_x: i32, pointer_y: i32) -> Option<(usize, Result<&str, TargetError>)> {
         let index = self.find_hot_index(pointer_x, pointer_y)?;
         Some((index, self.find_link(index)?))
     }
@@ -3779,91 +3779,91 @@ impl LayoutSolver {
         }
         let undo_mark = self.compact.undo.len();
         let hidden_mark = self.compact.hidden.len();
-        let mut steps = mem::take(&mut self.compact.steps);
-        steps.clear();
-        steps.push(self.start_compact_step(row));
+        let mut visits = mem::take(&mut self.compact.visits);
+        visits.clear();
+        visits.push(self.start_compact_visit(row));
         let skipped = if counts_min_gain {
             MARK_MIN_DONE
         } else {
             MARK_COMPACTED | MARK_NO_GAIN
         };
-        while let Some(&top) = steps.last() {
-            let mut step = top;
-            let child = step.next_child as usize;
+        while let Some(&top) = visits.last() {
+            let mut visit = top;
+            let child = visit.next_child as usize;
             if child == 0 {
-                steps.pop();
-                self.finish_compact_step(&step, steps.is_empty(), counts_min_gain);
-                if let Some(parent) = steps.last_mut() {
-                    self.add_visible_child(parent, step.node as usize);
+                visits.pop();
+                self.finish_compact_visit(&visit, visits.is_empty(), counts_min_gain);
+                if let Some(parent) = visits.last_mut() {
+                    self.add_visible_child(parent, visit.node as usize);
                 }
                 continue;
             }
-            step.next_child = self.intrinsic[child].next_sibling;
+            visit.next_child = self.intrinsic[child].next_sibling;
             let child_mark = self.compact.marks[child];
-            let last = steps.len() - 1;
+            let last = visits.len() - 1;
             if (child_mark & MARK_OPTIONAL) != 0 {
                 self.hide_subtree(child);
-                steps[last] = step;
+                visits[last] = visit;
             } else if (child_mark & (MARK_COMPACTABLE | skipped)) == MARK_COMPACTABLE {
-                steps[last] = step;
-                steps.push(self.start_compact_step(child));
+                visits[last] = visit;
+                visits.push(self.start_compact_visit(child));
             } else {
-                self.add_visible_child(&mut step, child);
-                steps[last] = step;
+                self.add_visible_child(&mut visit, child);
+                visits[last] = visit;
             }
         }
-        self.compact.steps = steps;
+        self.compact.visits = visits;
         self.compact.undo.len() != undo_mark || self.compact.hidden.len() != hidden_mark
     }
 
     #[inline(never)]
-    fn start_compact_step(&self, node: usize) -> CompactStep {
-        CompactStep {
+    fn start_compact_visit(&self, node: usize) -> CompactVisit {
+        CompactVisit {
             node: node as u32,
             next_child: self.intrinsic[node].first_child,
             undo_mark: self.compact.undo.len() as u32,
             hidden_mark: self.compact.hidden.len() as u32,
-            ..CompactStep::default()
+            ..CompactVisit::default()
         }
     }
 
     #[inline(never)]
-    fn add_visible_child(&mut self, step: &mut CompactStep, child: usize) {
-        let last = step.last_visible as usize;
+    fn add_visible_child(&mut self, visit: &mut CompactVisit, child: usize) {
+        let last = visit.last_visible as usize;
         if last == 0 {
-            step.first_visible = child as u32;
+            visit.first_visible = child as u32;
         } else if self.intrinsic[last].next_sibling != child as u32 {
             self.log_compact_undo(last);
             self.intrinsic[last].next_sibling = child as u32;
         }
-        step.last_visible = child as u32;
-        step.visible_count += 1;
-        let parent_flags = self.frame.elements()[step.node as usize].layout_flags;
+        visit.last_visible = child as u32;
+        visit.visible_count += 1;
+        let parent_flags = self.frame.elements()[visit.node as usize].layout_flags;
         let element = self.frame.elements()[child];
         let pref_w = i64::from(self.intrinsic[child].pref_w);
         let min_w = i64::from(self.min_widths[child].min_w);
         if is_expanding_w(&element) && container_mode(parent_flags) == CONTAINER_ROW {
             let basis = read_size_bounds(&self.frame.ext_words, &element).calculate_basis(&element);
-            step.used_w += basis;
-            step.min_sum_w += basis;
+            visit.used_w += basis;
+            visit.min_sum_w += basis;
         } else {
-            step.used_w += pref_w;
-            step.min_sum_w += min_w;
+            visit.used_w += pref_w;
+            visit.min_sum_w += min_w;
         }
-        step.max_w = step.max_w.max(pref_w);
-        step.min_max_w = step.min_max_w.max(min_w);
+        visit.max_w = visit.max_w.max(pref_w);
+        visit.min_max_w = visit.min_max_w.max(min_w);
     }
 
     #[inline(never)]
-    fn finish_compact_step(&mut self, step: &CompactStep, is_deciding_row: bool, counts_min_gain: bool) {
-        let node = step.node as usize;
-        let last = step.last_visible as usize;
+    fn finish_compact_visit(&mut self, visit: &CompactVisit, is_deciding_row: bool, counts_min_gain: bool) {
+        let node = visit.node as usize;
+        let last = visit.last_visible as usize;
         if last != 0 && self.intrinsic[last].next_sibling != 0 {
             self.log_compact_undo(last);
             self.intrinsic[last].next_sibling = 0;
         }
-        let is_changed = self.compact.undo.len() != step.undo_mark as usize
-            || self.compact.hidden.len() != step.hidden_mark as usize;
+        let is_changed = self.compact.undo.len() != visit.undo_mark as usize
+            || self.compact.hidden.len() != visit.hidden_mark as usize;
         let no_gain = if counts_min_gain { MARK_MIN_DONE } else { MARK_NO_GAIN };
         if !is_changed {
             if !is_deciding_row {
@@ -3875,41 +3875,41 @@ impl LayoutSolver {
         let flags = element.layout_flags;
         let is_row = container_mode(flags) == CONTAINER_ROW;
         let old = self.intrinsic[node];
-        let gaps = i64::from(step.visible_count.saturating_sub(1)) * i64::from(element.gap);
+        let gaps = i64::from(visit.visible_count.saturating_sub(1)) * i64::from(element.gap);
         let pad_h = i64::from(element.padding[1]) + i64::from(element.padding[3]);
         let content_w = if is_row {
             let max_extra_per_weight = self.child_width_maxima[node].max_extra_per_weight;
             let expand_extra = i64::from(old.expand_w_weight) * i64::from(max_extra_per_weight);
-            step.used_w + expand_extra + gaps
+            visit.used_w + expand_extra + gaps
         } else if is_row_axis(flags) {
-            step.used_w + gaps
+            visit.used_w + gaps
         } else {
-            step.max_w
+            visit.max_w
         };
         let bounds = read_size_bounds(&self.frame.ext_words, &element);
         let pref_w = bounds.cut_width((content_w + pad_h).min(MAX_PX.into()));
         if !is_deciding_row && !counts_min_gain && pref_w >= i64::from(old.pref_w) {
-            self.roll_back_compaction(step.undo_mark as usize, step.hidden_mark as usize);
+            self.roll_back_compaction(visit.undo_mark as usize, visit.hidden_mark as usize);
             self.mark_compact_result(node, MARK_NO_GAIN);
             return;
         }
         self.log_compact_undo(node);
-        self.intrinsic[node].first_child = step.first_visible;
-        self.intrinsic[node].child_count = step.visible_count;
-        self.intrinsic[node].used_child_w = step.used_w.min(i32::MAX.into()) as i32;
+        self.intrinsic[node].first_child = visit.first_visible;
+        self.intrinsic[node].child_count = visit.visible_count;
+        self.intrinsic[node].used_child_w = visit.used_w.min(i32::MAX.into()) as i32;
         if is_deciding_row {
             return;
         }
-        let child_min_w = if is_row { step.min_sum_w } else { step.min_max_w };
+        let child_min_w = if is_row { visit.min_sum_w } else { visit.min_max_w };
         self.intrinsic[node].pref_w = pref_w as i32;
-        self.child_width_maxima[node].max_child_w = clamp_to_px(step.max_w);
+        self.child_width_maxima[node].max_child_w = clamp_to_px(visit.max_w);
         let row_gaps = if is_row { gaps } else { 0 };
         let mut min_w = (child_min_w + row_gaps + pad_h).min(pref_w);
         if (flags & (LAYOUT_HOST_SIZED | LAYOUT_SCROLL_X)) != 0 {
             min_w = self.cut_min_width(node, min_w);
         }
         if pref_w >= i64::from(old.pref_w) && min_w >= i64::from(self.min_widths[node].min_w) {
-            self.roll_back_compaction(step.undo_mark as usize, step.hidden_mark as usize);
+            self.roll_back_compaction(visit.undo_mark as usize, visit.hidden_mark as usize);
             self.mark_compact_result(node, MARK_MIN_DONE);
             return;
         }
@@ -3926,7 +3926,8 @@ impl LayoutSolver {
     }
 
     // @INVARIANT The elements of a subtree follow its root in tree order, overlays and top layers included, which the
-    // intrinsic nodes do not link. A step records only the bits it sets, so its roll back keeps the bits of a step it holds
+    // intrinsic nodes do not link. A visit records only the bits it sets, so its roll back keeps the bits of a visit it
+    // holds
     #[inline(never)]
     fn hide_subtree(&mut self, root: usize) {
         let end = find_subtree_end(self.frame.elements(), root);
@@ -6466,7 +6467,7 @@ struct CompactUndo {
 
 #[rustfmt::skip]
 #[derive(Copy, Clone, Default)]
-struct CompactStep {
+struct CompactVisit {
     node          : u32,
     next_child    : u32,
     first_visible : u32,
@@ -6487,7 +6488,7 @@ struct CompactState {
     undo         : Vec<CompactUndo>,
     hidden       : Vec<u32>,
     solve_marked : Vec<u32>,
-    steps        : Vec<CompactStep>,
+    visits       : Vec<CompactVisit>,
     fixups       : Vec<CompactFixup>,
 }
 
@@ -6501,7 +6502,7 @@ impl CompactState {
         self.undo.clear();
         self.hidden.clear();
         self.solve_marked.clear();
-        self.steps.clear();
+        self.visits.clear();
         self.fixups.clear();
     }
 }
@@ -6809,7 +6810,7 @@ struct FrameLink {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum LinkTarget {
     Valid { start: u32, len: u32 },
-    Invalid(InvalidTarget),
+    Invalid(TargetError),
 }
 
 /// A distinct path of the pictures of a frame, with the slot its leaves share in `encoded_pictures`. A path Pass 0 kept is
@@ -6817,7 +6818,7 @@ enum LinkTarget {
 #[derive(Copy, Clone)]
 struct PathPicture {
     slot: u32,
-    target: Result<[u32; 2], InvalidTarget>,
+    target: Result<[u32; 2], TargetError>,
 }
 
 /// The mask of a record Pass 0 checked, with word 3 of its sizing block, the lengths of the View, or 0 when it lacks the block.
@@ -6983,7 +6984,7 @@ impl Pass0Visitor<'_> {
         if (len >> 16) != 0 {
             return Err(LayoutError::InvalidElementExt { index });
         }
-        let invalid = find_invalid_target_len(len);
+        let invalid = find_target_len_error(len);
         let out_of_bounds = LayoutError::LinkSliceOutOfBounds { index, offset, len };
         if !is_host_link(element) {
             let is_readable =
@@ -7242,8 +7243,8 @@ impl Pass0Visitor<'_> {
     ) -> Result<u32, LayoutError> {
         let out_of_bounds = LayoutError::EncodedImageOutOfBounds { index, offset, len };
         let start = self.text_bytes.len();
-        let (key_slot, target) = match find_invalid_target_len(len) {
-            Some(InvalidTarget::TooLong) if !arena.is_readable(offset, len, self.readable_tail) => {
+        let (key_slot, target) = match find_target_len_error(len) {
+            Some(TargetError::TooLong) if !arena.is_readable(offset, len, self.readable_tail) => {
                 return Err(out_of_bounds);
             }
             Some(refusal) => (None, Err(refusal)),
@@ -7621,10 +7622,10 @@ fn is_host_link(element: &UiElement) -> bool {
         && (element.a11y_flags & A11Y_TAKES_POINTER) != 0
 }
 
-fn find_invalid_target_len(len: u32) -> Option<InvalidTarget> {
+fn find_target_len_error(len: u32) -> Option<TargetError> {
     match len {
-        0 => Some(InvalidTarget::Empty),
-        len if len as usize > MAX_ROUTE_BYTES => Some(InvalidTarget::TooLong),
+        0 => Some(TargetError::Empty),
+        len if len as usize > MAX_ROUTE_BYTES => Some(TargetError::TooLong),
         _ => None,
     }
 }
@@ -7637,7 +7638,7 @@ fn copy_target(
     text_bytes: &mut Vec<u8>,
     dropped_text_bytes: &mut usize,
     out_of_bounds: LayoutError,
-) -> Result<Result<[u32; 2], InvalidTarget>, LayoutError> {
+) -> Result<Result<[u32; 2], TargetError>, LayoutError> {
     let start = text_bytes.len();
     let budget = MAX_TEXT_BYTES.saturating_sub(*dropped_text_bytes);
     let copied = arena.append_slice(offset, len, readable_tail, budget, text_bytes);
@@ -7647,7 +7648,7 @@ fn copy_target(
     })?;
     if str::from_utf8(&text_bytes[start..]).is_err() {
         drop_text_copy(text_bytes, dropped_text_bytes, start);
-        return Ok(Err(InvalidTarget::NotUtf8));
+        return Ok(Err(TargetError::NotUtf8));
     }
     Ok(Ok([start as u32, len]))
 }
@@ -7660,7 +7661,7 @@ fn drop_text_copy(text_bytes: &mut Vec<u8>, dropped_text_bytes: &mut usize, star
 fn push_path_slot(
     pictures: &mut Vec<EncodedPicture>,
     paths: &mut Vec<PathPicture>,
-    target: Result<[u32; 2], InvalidTarget>,
+    target: Result<[u32; 2], TargetError>,
 ) -> u32 {
     let slot = pictures.len() as u32;
     pictures.push(EncodedPicture {

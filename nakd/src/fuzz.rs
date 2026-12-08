@@ -18,8 +18,8 @@ use crate::router::{Reply, Router, install_panic_hook};
 use crate::startup::{BackendOptions, KeyFiles, ServeOptions, ServerLimits, Site};
 use crate::static_files::StaticFiles;
 use crate::test_support::{
-    LoopSocket, PUBLISHER_KEY, TempDir, build_image, build_symbols, build_test_backend, build_test_sizing,
-    flush_ready_links,
+    LoopSocket, PUBLISHER_KEY, SYMBOL_TABLE, TempDir, build_image, build_image_with_symbols, build_test_backend,
+    build_test_sizing, flush_ready_links,
 };
 use crate::upstream::{ForwardedHead, encode_request};
 
@@ -60,9 +60,9 @@ pub struct TcpCore {
 impl TcpCore {
     pub fn new() -> Self {
         let dir = TempDir::create("fuzz-site");
-        let index = build_image(&PUBLISHER_KEY, None);
+        let index = build_image_with_symbols(&PUBLISHER_KEY, None, SYMBOL_TABLE);
         dir.write("index.nak", &index);
-        dir.write("index.sym", &build_symbols(&index));
+        dir.write("index.sym", SYMBOL_TABLE.as_bytes());
         dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
         dir.write("a.txt", b"static file");
         dir.write("secret.key", b"k");

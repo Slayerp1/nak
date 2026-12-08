@@ -1,5 +1,5 @@
 //! Packages an `rv32im` ELF32 binary into an Ed25519 signed `.nak` image with its title and description as signed
-//! TLV records, and an optional `.sym` symbol table.
+//! TLV records, and the `.sym` symbol table of its functions, whose SHA-256 the signed image holds.
 //! Rejects an ELF flagged for compressed instructions or a hardware float ABI and checks every allocatable section VMA
 //! against `SectionLayout`.
 
@@ -14,11 +14,12 @@ use nak_abi::delegation::{
     encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
 use nak_abi::nak_file::{
-    ARENA_CODE_OFFSET, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE, MAX_DESCRIPTION_BYTES,
-    MAX_TITLE_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError, NAK_MAGIC, NakHeader, NakManifestSection, OS_PAGE_BYTES,
-    SIG_DOMAIN, SIGNED_HEADER_BYTES, SYM_NAME_BYTE_RANGE, SYM_TAG_BYTES, SYM_TAG_PREFIX, SectionLayout,
-    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE, parse_nak_envelope,
-    parse_padded_metadata, validate_metadata_str,
+    ARENA_CODE_OFFSET, EnvelopeError, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE,
+    MAX_DESCRIPTION_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError, NAK_MAGIC,
+    NakEnvelope, NakHeader, NakManifestSection, OS_PAGE_BYTES, SIGNED_HEADER_BYTES, SIGNED_PREFIX_BYTES, SectionLayout,
+    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
+    encode_build_id_hex, is_symbol_name, parse_nak_envelope, parse_padded_metadata, validate_metadata_str,
+    write_signed_message,
 };
 use nak_abi::rotation::{
     ChainError, MAX_KEY_CHAIN_BYTES, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_BYTES, PublisherIdentity, build_rotation_message,
@@ -39,17 +40,12 @@ const STT_FUNC: u8 = 2;
 const STB_LOCAL: u8 = 0;
 const ALLOC_SECTIONS: [&[u8]; 4] = [b".text", b".rodata", b".data", b".bss"];
 const SEED_BYTES: usize = 32;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Symbol {
-    pub addr: u32,
-    pub size: u32,
-    pub name: String,
-}
+const RUST_MANGLING_PREFIXES: [&str; 2] = ["_R", "_ZN"];
 
 pub struct Packed {
     pub image: Vec<u8>,
-    pub symbols: Vec<Symbol>,
+    /// The text of the `.sym` symbol table whose SHA-256 the image holds, or `None` for an ELF without functions.
+    pub symbol_table: Option<String>,
 }
 
 /// Optional CLI title and description overrides replacing the values in the ELF `.nak_manifest` section.
@@ -63,19 +59,6 @@ pub struct PackOptions<'a> {
 impl Packed {
     pub fn header(&self) -> NakHeader {
         bytemuck::pod_read_unaligned(&self.image[..size_of::<NakHeader>()])
-    }
-
-    pub fn format_symbols(&self) -> String {
-        let header = self.header();
-        let mut text = String::from(SYM_TAG_PREFIX);
-        for byte in &header.signature[..SYM_TAG_BYTES] {
-            write!(text, "{byte:02x}").expect("writing to a String");
-        }
-        text.push('\n');
-        for s in &self.symbols {
-            writeln!(text, "{:08x} {} {}", s.addr, s.size, s.name).expect("writing to a String");
-        }
-        text
     }
 }
 
@@ -117,6 +100,25 @@ pub enum PackError {
         elf: u32,
         header: u32,
     },
+    SymbolTableTooLarge {
+        size: usize,
+        limit: u64,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    Envelope(EnvelopeError),
+    InvalidPublisherKey,
+    BadSignature,
+    InvalidKeyChain(ChainError),
+}
+
+/// An image whose signature and key chain verify, with the publisher the chain names.
+#[derive(Copy, Clone, Debug)]
+pub struct VerifiedImage<'a> {
+    pub envelope: NakEnvelope<'a>,
+    pub identity: PublisherIdentity,
 }
 
 /// The ELF must be linked with the `link.x` of `nak-sdk`, or the layout cross-check rejects it.
@@ -152,16 +154,45 @@ pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) 
     }
     let header = build_header(&guest, pubkey)?;
     let mut image = build_image(&header, &guest);
+    let symbol_table = format_symbol_table(&guest.symbols)?;
+    let sym_hash = symbol_table.as_ref().map(Sha256::digest);
     write_tlv_record(&mut image, TLV_TAG_TITLE, title.map(str::as_bytes));
     write_tlv_record(&mut image, TLV_TAG_DESCRIPTION, description.map(str::as_bytes));
     let prefetches_route = guest.manifest.flags & MANIFEST_PREFETCH_ROUTE != 0;
     write_tlv_record(&mut image, TLV_TAG_PREFETCH_ROUTE, prefetches_route.then_some(&[][..]));
+    write_tlv_record(&mut image, TLV_TAG_SYM_HASH, sym_hash.as_deref());
     write_tlv_record(&mut image, TLV_TAG_KEY_CHAIN, options.key_chain);
     sign_image(&mut image, &signing_key);
-    Ok(Packed {
-        image,
-        symbols: guest.symbols,
-    })
+    Ok(Packed { image, symbol_table })
+}
+
+/// Parses `image`, checks its Ed25519 signature with `verify_strict` over the message `pack` signs, and verifies the key
+/// chain of the image from the genesis key of its publisher to the key that signed it.
+pub fn verify_image(image: &[u8]) -> Result<VerifiedImage<'_>, VerifyError> {
+    let envelope = parse_nak_envelope(image).map_err(VerifyError::Envelope)?;
+    let key = VerifyingKey::from_bytes(&envelope.header.pubkey).map_err(|_| VerifyError::InvalidPublisherKey)?;
+    let signature = Signature::from_bytes(&envelope.header.signature);
+    let mut message = vec![0; SIGNED_PREFIX_BYTES + envelope.trailing_tlv.len()];
+    let payload_hash = Sha256::digest(envelope.payload).into();
+    write_signed_message(&envelope.header, &payload_hash, envelope.trailing_tlv, &mut message);
+    key.verify_strict(&message, &signature)
+        .map_err(|_| VerifyError::BadSignature)?;
+    let identity = match envelope.key_chain {
+        Some(chain) => verify_ed25519_chain(chain, &envelope.header.pubkey).map_err(VerifyError::InvalidKeyChain)?,
+        None => PublisherIdentity::unrotated(envelope.header.pubkey),
+    };
+    Ok(VerifiedImage { envelope, identity })
+}
+
+pub fn is_symbol_table_of(envelope: &NakEnvelope<'_>, table: &[u8]) -> bool {
+    envelope
+        .sym_hash
+        .is_some_and(|hash| Sha256::digest(table)[..] == hash[..])
+}
+
+/// The first `BUILD_ID_BYTES` of the signature of an image in lowercase hex, the build id of the crash banner.
+pub fn format_build_id(header: &NakHeader) -> String {
+    String::from_utf8(encode_build_id_hex(&header.signature).to_vec()).expect("ASCII hex digits")
 }
 
 /// Panics when the operating system random number generator fails.
@@ -328,6 +359,12 @@ struct Section<'a> {
     addr: u32,
     size: u32,
     bytes: &'a [u8],
+}
+
+struct Symbol {
+    addr: u32,
+    size: u32,
+    name: String,
 }
 
 #[rustfmt::skip]
@@ -508,6 +545,23 @@ fn build_image(header: &NakHeader, guest: &GuestElf<'_>) -> Vec<u8> {
     image
 }
 
+fn format_symbol_table(symbols: &[Symbol]) -> Result<Option<String>, PackError> {
+    if symbols.is_empty() {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    for s in symbols {
+        writeln!(text, "{:08x} {} {}", s.addr, s.size, s.name).expect("writing to a String");
+    }
+    if text.len() as u64 > MAX_SYM_BYTES {
+        return Err(PackError::SymbolTableTooLarge {
+            size: text.len(),
+            limit: MAX_SYM_BYTES,
+        });
+    }
+    Ok(Some(text))
+}
+
 fn write_tlv_record(image: &mut Vec<u8>, tag: u16, value: Option<&[u8]>) {
     if let Some(value) = value {
         image.extend_from_slice(&tag.to_le_bytes());
@@ -516,17 +570,12 @@ fn write_tlv_record(image: &mut Vec<u8>, tag: u16, value: Option<&[u8]>) {
     }
 }
 
-/// Signs `SIG_DOMAIN || image[0..96] || SHA-256(payload) || trailing TLV`, with the payload and the TLV records as
-/// `parse_nak_envelope` finds them.
+/// Signs the message of `write_signed_message`, with the payload and the TLV records as `parse_nak_envelope` finds them.
 fn sign_image(image: &mut [u8], key: &SigningKey) {
     let envelope = parse_nak_envelope(image).expect("an image nak-pack built parses");
-    let message = [
-        &SIG_DOMAIN[..],
-        &image[..SIGNED_HEADER_BYTES],
-        &Sha256::digest(envelope.payload)[..],
-        envelope.trailing_tlv,
-    ]
-    .concat();
+    let mut message = vec![0; SIGNED_PREFIX_BYTES + envelope.trailing_tlv.len()];
+    let payload_hash = Sha256::digest(envelope.payload).into();
+    write_signed_message(&envelope.header, &payload_hash, envelope.trailing_tlv, &mut message);
     let signature = key.sign(&message);
     image[SIGNED_HEADER_BYTES..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
 }
@@ -550,14 +599,13 @@ fn collect_functions(symtab: &[u8], strings: &[u8], text: &Section<'_>) -> Resul
         if sym.st_info & 0xF != STT_FUNC || sym.st_value & 3 != 0 || sym.st_size == 0 || !is_in_text {
             continue;
         }
-        let name = read_name(strings, sym.st_name, "symbol name")?;
-        if name.is_empty() || !name.iter().all(|byte| SYM_NAME_BYTE_RANGE.contains(byte)) {
+        let Some(name) = format_symbol_name(read_name(strings, sym.st_name, "symbol name")?) else {
             continue;
-        }
+        };
         let symbol = Symbol {
             addr: sym.st_value,
             size: sym.st_size,
-            name: String::from_utf8_lossy(name).into_owned(),
+            name,
         };
         if sym.st_info >> 4 == STB_LOCAL {
             locals.push(symbol);
@@ -570,6 +618,21 @@ fn collect_functions(symtab: &[u8], strings: &[u8], text: &Section<'_>) -> Resul
     functions.sort_by_key(|s| s.addr);
     functions.dedup_by_key(|s| s.addr);
     Ok(functions)
+}
+
+/// The name a `.sym` line holds for the ELF symbol `raw`, demangled without the crate hashes when it is a Rust name
+/// that passes `is_symbol_name`, else `raw` itself when that passes, else `None`.
+fn format_symbol_name(raw: &[u8]) -> Option<String> {
+    let raw = str::from_utf8(raw).ok()?;
+    let is_rust_name = RUST_MANGLING_PREFIXES.iter().any(|prefix| raw.starts_with(prefix));
+    let demangled = is_rust_name
+        .then(|| rustc_demangle::try_demangle(raw).ok())
+        .flatten()
+        .map(|name| format!("{name:#}"));
+    match demangled {
+        Some(name) if is_symbol_name(name.as_bytes()) => Some(name),
+        _ => is_symbol_name(raw.as_bytes()).then(|| raw.to_owned()),
+    }
 }
 
 fn read_section<'a>(elf: &'a [u8], h: &Elf32Shdr) -> Result<Section<'a>, PackError> {
@@ -621,11 +684,12 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use nak_abi::nak_file::{MAX_HEAP_BYTES, TLV_HEADER_BYTES};
+    use nak_abi::nak_file::{MAX_HEAP_BYTES, SYM_HASH_BYTES, TLV_HEADER_BYTES};
 
     const TEST_KEY: [u8; 32] = [0x15; 32];
     const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
     const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
+    const SYM_RECORD_BYTES: usize = TLV_HEADER_BYTES + SYM_HASH_BYTES;
 
     #[test]
     fn pack_rejects_rvc_float_abi_unknown_alloc_sections_bad_entry_and_layout_mismatch() {
@@ -784,10 +848,10 @@ mod tests {
         };
         assert_eq!(
             read_back(&elf, PackOptions::default()),
-            (None, 0),
+            (None, SYM_RECORD_BYTES),
             "an ELF without a title"
         );
-        let records = 2 * TLV_HEADER_BYTES + "Hello".len() + "Demo".len();
+        let records = 2 * TLV_HEADER_BYTES + "Hello".len() + "Demo".len() + SYM_RECORD_BYTES;
         assert_eq!(
             read_back(&titled, PackOptions::default()),
             (Some(("Hello".to_owned(), "Demo".to_owned())), records),
@@ -797,7 +861,7 @@ mod tests {
             title: Some("Γεια"),
             ..PackOptions::default()
         };
-        let records = 2 * TLV_HEADER_BYTES + "Γεια".len() + "Demo".len();
+        let records = 2 * TLV_HEADER_BYTES + "Γεια".len() + "Demo".len() + SYM_RECORD_BYTES;
         assert_eq!(
             read_back(&titled, options),
             (Some(("Γεια".to_owned(), "Demo".to_owned())), records),
@@ -895,6 +959,7 @@ mod tests {
             TLV_TAG_TITLE,
             TLV_TAG_DESCRIPTION,
             TLV_TAG_PREFETCH_ROUTE,
+            TLV_TAG_SYM_HASH,
             TLV_TAG_KEY_CHAIN,
         ];
         assert_eq!(tags, expected);
@@ -902,6 +967,88 @@ mod tests {
         let unknown = MANIFEST_PREFETCH_ROUTE | 1 << 1;
         elf[flags_at..flags_at + 4].copy_from_slice(&unknown.to_le_bytes());
         assert_eq!(pack(&elf, &TEST_KEY).err(), Some(PackError::ManifestFlags(unknown)));
+    }
+
+    #[test]
+    fn the_signed_image_holds_the_hash_of_its_symbol_table_and_an_elf_without_functions_gets_neither() {
+        build_guests();
+        let elf = read_guest_elf("hello");
+        let packed = pack(&elf, &TEST_KEY).unwrap();
+        let table = packed.symbol_table.expect("hello has functions");
+        let envelope = verify_image(&packed.image).unwrap().envelope;
+        assert!(is_symbol_table_of(&envelope, table.as_bytes()));
+        let renamed = table.replacen("nak_render", "nak_paint", 1);
+        assert_ne!(renamed, table);
+        assert!(!is_symbol_table_of(&envelope, renamed.as_bytes()));
+
+        let mut tampered = packed.image.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(verify_image(&tampered).err(), Some(VerifyError::BadSignature));
+
+        let symtab = find_section_header(&elf, ".symtab");
+        let mut stripped = elf.clone();
+        let sh_type = symtab + offset_of!(Elf32Shdr, sh_type);
+        stripped[sh_type..sh_type + 4].copy_from_slice(&0u32.to_le_bytes());
+        let bare = pack(&stripped, &TEST_KEY).unwrap();
+        assert_eq!(bare.symbol_table, None);
+        assert_eq!(verify_image(&bare.image).unwrap().envelope.sym_hash, None);
+    }
+
+    #[test]
+    fn a_symbol_table_over_the_limit_fails_the_pack() {
+        let name = "n".repeat(MAX_SYM_BYTES as usize / 2);
+        let symbols = [0, 4].map(|addr| Symbol {
+            addr: ARENA_CODE_OFFSET + addr,
+            size: 4,
+            name: name.clone(),
+        });
+        assert!(matches!(
+            format_symbol_table(&symbols),
+            Err(PackError::SymbolTableTooLarge {
+                limit: MAX_SYM_BYTES,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_rust_name_is_demangled_without_its_hash_and_a_name_that_fails_the_rule_keeps_its_mangled_form() {
+        build_guests();
+        let packed = pack(&read_guest_elf("crash"), &TEST_KEY).unwrap();
+        let table = packed.symbol_table.expect("crash has functions");
+        let names: Vec<&str> = table.lines().filter_map(|line| line.splitn(3, ' ').nth(2)).collect();
+        assert!(names.contains(&"crash::write_through_null_pointer"), "{names:?}");
+        assert!(names.contains(&"nak_render"), "{names:?}");
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with("_ZN") || name.starts_with("_R")),
+            "{names:?}"
+        );
+
+        let rows = [
+            ("_ZN5crash5trace17h0123456789abcdefE", Some("crash::trace")),
+            (
+                "_ZN41_$LT$app..Card$u20$as$u20$app..Widget$GT$4draw17h0123456789abcdefE",
+                Some("<app::Card as app::Widget>::draw"),
+            ),
+            ("_RNvCs1234_7mycrate3foo", Some("mycrate::foo")),
+            ("_RNvCs1234_7mycrateu7caf_dma", Some("_RNvCs1234_7mycrateu7caf_dma")),
+            (
+                "_ZN3app13trailing$u20$17h0123456789abcdefE",
+                Some("_ZN3app13trailing$u20$17h0123456789abcdefE"),
+            ),
+            ("memcpy", Some("memcpy")),
+            ("RC4init", Some("RC4init")),
+            (
+                "ZN5crash5trace17h0123456789abcdefE",
+                Some("ZN5crash5trace17h0123456789abcdefE"),
+            ),
+            ("bad\u{7}name", None),
+        ];
+        for (raw, expected) in rows {
+            assert_eq!(format_symbol_name(raw.as_bytes()).as_deref(), expected, "{raw}");
+        }
     }
 
     fn build_guests() {

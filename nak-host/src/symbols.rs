@@ -1,22 +1,22 @@
-//! Untrusted `.sym` symbol table reader and guest fault `pc` resolver.
-//! Accepts a local or fetched table only when it fits within the ABI size bound and its header tag
-//! matches the loaded image signature, requires printable ASCII symbol names, and resolves the
-//! innermost function covering the faulting `pc`.
+//! Untrusted `.sym` symbol table reader for the banner of a guest fault.
+//! Accepts a local or fetched table only when it fits the ABI size bound and its SHA-256 equals the hash the signed
+//! image holds, and cuts the name of the function that `nak_abi::nak_file::find_symbol` finds.
 #![forbid(unsafe_code)]
 
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::str;
 
-use nak_abi::nak_file::{MAX_SYM_BYTES, SYM_FILE_SUFFIX, SYM_NAME_BYTE_RANGE, strip_sym_tag};
+use sha2::{Digest, Sha256};
+
+use nak_abi::nak_file::{MAX_SYM_BYTES, SYM_FILE_SUFFIX, SYM_HASH_BYTES, find_symbol};
 
 const MAX_SHOWN_NAME_BYTES: usize = 256;
 const CUT_NAME_MARK: &str = "...";
 
 #[derive(Copy, Clone)]
 pub struct FaultLookup {
-    pub signature: [u8; 64],
+    pub sym_hash: [u8; SYM_HASH_BYTES],
     pub pc: u32,
 }
 
@@ -28,113 +28,47 @@ pub fn read_fault_symbol(nak_path: &Path, lookup: &FaultLookup) -> Option<String
     find_fault_symbol(&table, lookup)
 }
 
-// @SECURITY The table is unsigned and may come from any server, so it reaches the banner only when its tag
-// names the loaded image and it stays within MAX_SYM_BYTES, and the name it gives is printable ASCII with no
-// space, cut at MAX_SHOWN_NAME_BYTES
+// @SECURITY The table may come from any server, so it reaches the banner only when it stays within MAX_SYM_BYTES and
+// its SHA-256 equals the hash of the signed image, and the name it gives is cut at MAX_SHOWN_NAME_BYTES
 pub fn find_fault_symbol(table: &[u8], lookup: &FaultLookup) -> Option<String> {
-    if table.len() as u64 > MAX_SYM_BYTES {
+    if table.len() as u64 > MAX_SYM_BYTES || Sha256::digest(table)[..] != lookup.sym_hash[..] {
         return None;
     }
-    let body = strip_sym_tag(table, &lookup.signature)?;
-    let mut innermost: Option<SymbolLine<'_>> = None;
-    for line in str::from_utf8(body).ok()?.lines() {
-        let Some(symbol) = parse_symbol_line(line) else {
-            continue;
-        };
-        let contains_pc = lookup
-            .pc
-            .checked_sub(symbol.addr)
-            .is_some_and(|offset| offset < symbol.size);
-        if contains_pc && innermost.is_none_or(|kept| symbol.is_inside(&kept)) {
-            innermost = Some(symbol);
-        }
-    }
-    innermost.map(|symbol| symbol.format_location(lookup.pc))
-}
-
-#[derive(Copy, Clone)]
-struct SymbolLine<'a> {
-    addr: u32,
-    size: u32,
-    name: &'a str,
-}
-
-impl SymbolLine<'_> {
-    fn is_inside(&self, other: &Self) -> bool {
-        self.size < other.size || (self.size == other.size && self.addr > other.addr)
-    }
-
-    fn format_location(&self, pc: u32) -> String {
-        let offset = pc - self.addr;
-        if self.name.len() > MAX_SHOWN_NAME_BYTES {
-            let shown = &self.name[..MAX_SHOWN_NAME_BYTES];
+    let found = find_symbol(table, lookup.pc)?;
+    let offset = found.offset;
+    Some(match found.name.get(..MAX_SHOWN_NAME_BYTES) {
+        Some(shown) if shown.len() < found.name.len() => {
             format!("{shown}{CUT_NAME_MARK}+0x{offset:x}")
-        } else {
-            format!("{}+0x{offset:x}", self.name)
         }
-    }
-}
-
-fn parse_symbol_line(line: &str) -> Option<SymbolLine<'_>> {
-    let mut fields = line.splitn(3, ' ');
-    let addr = u32::from_str_radix(fields.next()?, 16).ok()?;
-    let size = fields.next()?.parse().ok().filter(|&size: &u32| size > 0)?;
-    let name = fields
-        .next()
-        .filter(|name| !name.is_empty() && name.bytes().all(|byte| SYM_NAME_BYTE_RANGE.contains(&byte)))?;
-    Some(SymbolLine { addr, size, name })
+        _ => format!("{}+0x{offset:x}", found.name),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nak_abi::nak_file::{SYM_TAG_BYTES, SYM_TAG_PREFIX};
 
-    const SIGNATURE: [u8; 64] = [0xA5; 64];
     const PC: u32 = 0x1010;
 
-    // Catches a table that reaches the banner with a control character, a space or the tag of another build, a
-    // tag line ended by CRLF that is turned away, an outer function shown where an inner one holds the pc, and
-    // a long name shown whole.
     #[test]
-    fn only_a_bounded_printable_table_of_this_build_names_the_innermost_function() {
-        let lookup = FaultLookup {
-            signature: SIGNATURE,
+    fn only_a_table_of_this_build_names_the_function_and_a_long_name_is_cut() {
+        let lookup_of = |table: &str| FaultLookup {
+            sym_hash: Sha256::digest(table).into(),
             pc: PC,
         };
-        let build = |tag: &[u8], lines: &[&str]| {
-            let mut table = String::from(SYM_TAG_PREFIX);
-            for byte in &tag[..SYM_TAG_BYTES] {
-                table.push_str(&format!("{byte:02x}"));
-            }
-            table.push('\n');
-            for line in lines {
-                table.push_str(line);
-                table.push('\n');
-            }
-            table.into_bytes()
-        };
-        let find = |table: Vec<u8>| find_fault_symbol(&table, &lookup);
-
-        let nested = ["00001000 64 outer", "00001008 16 inner", "00001010 0 empty"];
-        assert_eq!(find(build(&SIGNATURE, &nested)).as_deref(), Some("inner+0x8"));
-        assert_eq!(find(build(&[0; 64], &nested)), None);
-        let crlf = String::from_utf8(build(&SIGNATURE, &nested))
-            .unwrap()
-            .replace('\n', "\r\n");
-        assert_eq!(find(crlf.into_bytes()).as_deref(), Some("inner+0x8"));
-        assert_eq!(find(build(&SIGNATURE, &["00001000 64 out\u{1b}[31mer"])), None);
-        assert_eq!(find(build(&SIGNATURE, &["00001000 64 out\u{202e}er"])), None);
-        assert_eq!(find(build(&SIGNATURE, &["00002000 16 elsewhere"])), None);
-
-        assert_eq!(find(build(&SIGNATURE, &["00001000 64 out er"])), None);
+        let table = "00001000 64 outer\n00001008 16 inner\n";
+        assert_eq!(
+            find_fault_symbol(table.as_bytes(), &lookup_of(table)).as_deref(),
+            Some("inner+0x8")
+        );
+        let renamed = table.replace("inner", "other");
+        assert_eq!(find_fault_symbol(renamed.as_bytes(), &lookup_of(table)), None);
 
         let long_name = "n".repeat(MAX_SHOWN_NAME_BYTES + 1);
-        let long_line = format!("00001000 64 {long_name}");
-        let shown = find(build(&SIGNATURE, &[&long_line])).unwrap();
+        let long_table = format!("00001000 64 {long_name}\n");
         assert_eq!(
-            shown,
-            format!("{}{CUT_NAME_MARK}+0x10", &long_name[..MAX_SHOWN_NAME_BYTES])
+            find_fault_symbol(long_table.as_bytes(), &lookup_of(&long_table)),
+            Some(format!("{}{CUT_NAME_MARK}+0x10", &long_name[..MAX_SHOWN_NAME_BYTES]))
         );
     }
 }

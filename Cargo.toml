@@ -35,6 +35,9 @@ ed25519-dalek = { version = "2.2", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 getrandom = { version = "0.3", default-features = false }
 
+# Symbol names
+rustc-demangle = "0.1.28"
+
 # Networking and transport
 # quinn-proto 0.11.19 with quinn-rs/quinn#3040, the backport of #3032 that adds RecvStream::set_window. The git source
 # goes once a 0.11 release carries it.

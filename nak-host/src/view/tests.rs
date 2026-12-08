@@ -33,7 +33,7 @@ use crate::pins::{PINS_FILE_NAME, PinStoreError};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::MAX_KEPT_BYTES;
 use crate::sandbox::test_support::{
-    DATA_PICTURE, RODATA_PICTURE, TEST_KEY, build_blinking_picture_frame_image, build_ext_frame_image,
+    DATA_PICTURE, RODATA_PICTURE, TEST_KEY, add_sym_hash, build_blinking_picture_frame_image, build_ext_frame_image,
     build_false_viewport_frame_image, build_holding_frame_image, build_overlapping_frame_image, build_panic_image,
     build_panic_lines_image, build_picture_frame_image, build_ranged_frame_image, build_request,
     build_requesting_frame_image, build_rescaling_frame_image, build_rotated_key, build_static_frame_image,
@@ -159,6 +159,13 @@ pub(crate) struct SentSplice {
     pub(crate) inserted: String,
 }
 
+pub(crate) fn create_test_instance(image: &[u8], static_title: Option<String>, verify_us: f64) -> CreatedInstance {
+    let mut created = create_instance(image, None).unwrap();
+    created.static_title = static_title;
+    created.verify_us = verify_us;
+    created
+}
+
 pub(crate) fn build_fetched_app(publisher: [u8; 32], slug: &str) -> FetchedApp {
     let publisher = PublisherIdentity::unrotated(publisher);
     build_fetched_image(counted_loop_image(1), publisher, slug)
@@ -273,6 +280,14 @@ pub(crate) fn build_hidden_job() -> RenderJob {
 }
 
 impl View {
+    /// Whether the guest of this View waits for a symbol table it asked a server for.
+    pub(crate) fn is_fetching_symbols(&self) -> bool {
+        matches!(
+            &self.source,
+            ViewSource::Guest(guest) if matches!(guest.fault_symbol, FaultSymbol::LookingUp { .. })
+        )
+    }
+
     /// Scrolls the root to `offset` inside the range of its last solve, as a drag of its thumb would.
     pub(crate) fn scroll_root_to(&mut self, offset: i32) {
         let bar = self.find_root_bar(VERTICAL).expect("the root scrolls");
@@ -829,18 +844,10 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
     let titled = build_static_frame_image(&[root], "E1M1\u{202E}: Hangar");
     let untitled = build_static_frame_image(&[root], "");
     let open = |static_title: Option<&str>| {
-        let instance = NakInstance::new(&verify_nak(&untitled).unwrap()).unwrap();
         let address = GuestAddress::file(PathBuf::from("guests/level.nak"));
         let static_title = static_title.map(str::to_owned);
-        View::new(
-            address,
-            untitled.clone(),
-            instance,
-            static_title,
-            0.0,
-            None,
-            KeyStatus::File,
-        )
+        let created = create_test_instance(&untitled, static_title, 0.0);
+        View::new(address, untitled.clone(), created, None, KeyStatus::File)
     };
     let render = |view: &mut View, image: &[u8]| {
         view.replace_guest_instance(image);
@@ -865,18 +872,10 @@ fn the_label_of_a_view_on_stderr_is_its_manifest_title_its_file_or_its_slug() {
     };
     let titled = build_static_frame_image(&[root], "E1M1: Hangar");
     let open = |static_title: Option<&str>| {
-        let instance = NakInstance::new(&verify_nak(&titled).unwrap()).unwrap();
         let address = GuestAddress::file(PathBuf::from("guests/level.nak"));
         let static_title = static_title.map(str::to_owned);
-        View::new(
-            address,
-            titled.clone(),
-            instance,
-            static_title,
-            0.0,
-            None,
-            KeyStatus::File,
-        )
+        let created = create_test_instance(&titled, static_title, 0.0);
+        View::new(address, titled.clone(), created, None, KeyStatus::File)
     };
     for (static_title, label) in [(Some("Level"), "Level"), (None, "level")] {
         let mut view = open(static_title);
@@ -2522,7 +2521,9 @@ fn a_symbol_fetch_of_a_pinned_host_carries_the_saved_key_and_leaves_the_store_as
     let (net, sent) = build_recording_client();
     let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
     sent.take_pin(false);
-    view.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false);
+    let image = add_sym_hash(counted_loop_image(1), b"00010000 4 nak_render\n");
+    let fetched = build_fetched_image(image, PublisherIdentity::unrotated(publisher), "app");
+    view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false);
     pins.wait_for_writes();
     let before = fs::read(dir.path.join(PINS_FILE_NAME)).unwrap();
     view.request_symbol_table(&net, &mut pins);
@@ -2531,6 +2532,60 @@ fn a_symbol_fetch_of_a_pinned_host_carries_the_saved_key_and_leaves_the_store_as
     assert_eq!(sent.take_pin(true), saved);
     view.finish_symbol_table(None);
     assert_eq!(fs::read(dir.path.join(PINS_FILE_NAME)).unwrap(), before);
+}
+
+#[test]
+fn an_image_without_a_symbol_hash_does_not_fetch_a_symbol_table() {
+    let dir = TempDir::create("view-symbols-bare");
+    let mut pins = open_store(&dir);
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let (net, sent) = build_recording_client();
+    let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
+    sent.take_pin(false);
+    view.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false);
+    view.request_symbol_table(&net, &mut pins);
+    assert!(!sent.has_command());
+}
+
+#[test]
+fn a_fetched_symbol_table_names_the_fault_only_when_it_is_of_the_build_of_the_image() {
+    const TABLE: &str = "00010000 4 nak_render\n";
+    const OTHER_BUILD: &str = "00010000 4 nak_paint\n";
+    let image = add_sym_hash(build_panic_image(), TABLE.as_bytes());
+    let publisher = PublisherIdentity::unrotated(nak_pack::derive_pubkey(&TEST_KEY));
+    let (net, _sent) = build_recording_client();
+    let open = || {
+        let mut pins = build_memory_pins();
+        let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
+        let fetched = build_fetched_image(image.clone(), publisher, "app");
+        view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false);
+        view
+    };
+    let crash = |view: &mut View| view.render(FrameContext::default(), &mut FrameTimings::default());
+    let read_banner = |view: &View| view.build_banner().expect("the guest stopped").text;
+    let on_fault = |table: &str| {
+        let mut view = open();
+        crash(&mut view);
+        view.request_fault_symbol(&net, &mut build_memory_pins());
+        assert!(view.is_fetching_symbols());
+        view.finish_symbol_table(Some(table.as_bytes().to_vec()));
+        read_banner(&view)
+    };
+    let on_load = |table: &str| {
+        let mut view = open();
+        view.request_symbol_table(&net, &mut build_memory_pins());
+        assert!(view.is_fetching_symbols());
+        view.finish_symbol_table(Some(table.as_bytes().to_vec()));
+        crash(&mut view);
+        view.request_fault_symbol(&net, &mut build_memory_pins());
+        read_banner(&view)
+    };
+    for (label, banner) in [("on fault", on_fault(TABLE)), ("on load", on_load(TABLE))] {
+        assert!(banner.contains("(nak_render+0x0) in build "), "{label}: {banner}");
+    }
+    for (label, banner) in [("on fault", on_fault(OTHER_BUILD)), ("on load", on_load(OTHER_BUILD))] {
+        assert!(banner.contains("pc 0x") && !banner.contains("+0x"), "{label}: {banner}");
+    }
 }
 
 // Catches a link that replaces a saved key without a handshake, and a link mismatch that offers to trust its key
@@ -4271,13 +4326,11 @@ fn open_file_guest() -> View {
 }
 
 fn open_image(image: Vec<u8>) -> View {
-    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+    let created = create_test_instance(&image, None, 0.0);
     View::new(
         GuestAddress::file(PathBuf::new()),
         image,
-        instance,
-        None,
-        0.0,
+        created,
         None,
         KeyStatus::File,
     )

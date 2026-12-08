@@ -68,6 +68,11 @@ impl SentCommands {
         cached_image.map(|cached| cached.sha256)
     }
 
+    /// Whether the client sent a command since the last read, which this read takes.
+    pub(crate) fn has_command(&self) -> bool {
+        self.commands.try_recv().is_ok()
+    }
+
     /// The tickets of the cancels the client sent since the last read.
     pub(crate) fn collect_cancels(&self) -> Vec<u64> {
         self.collect().cancels

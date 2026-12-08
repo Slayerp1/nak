@@ -43,6 +43,9 @@ pub const TLV_TAG_DESCRIPTION: u16 = 0x0002;
 /// The tag of the empty TLV record of an app whose first frame asks for its route, so a server that holds a backend
 /// for that route sends its reply behind the image.
 pub const TLV_TAG_PREFETCH_ROUTE: u16 = 0x0005;
+/// The tag of the TLV record that holds the SHA-256 of the `.sym` symbol table written with the image.
+/// A Host without the tag skips it, and an image without the record does not take a symbol table.
+pub const TLV_TAG_SYM_HASH: u16 = 0x0006;
 /// The tag of the TLV record that holds the key chain from the genesis key of the publisher to `NakHeader::pubkey`.
 // @SECURITY The tag is critical, since a reader that skips the chain takes the signing key for the identity
 pub const TLV_TAG_KEY_CHAIN: u16 = 0x8003;
@@ -55,13 +58,14 @@ pub const MANIFEST_PREFETCH_ROUTE: u32 = 1 << 0;
 pub const NAK_FILE_SUFFIX: &str = ".nak";
 /// Suffix of the symbol table beside an image.
 pub const SYM_FILE_SUFFIX: &str = ".sym";
-/// First line of a symbol table, followed by the first `SYM_TAG_BYTES` of the image's `NakHeader::signature` in
-/// lowercase hex.
-pub const SYM_TAG_PREFIX: &str = "sig ";
-/// Leading byte count (`16`) of `NakHeader` signature encoded as lowercase hex on a `.sym` tag line.
-pub const SYM_TAG_BYTES: usize = 16;
-/// Allowed printable ASCII byte range (`0x21..=0x7E`) for symbol names inside a `.sym` file.
-pub const SYM_NAME_BYTE_RANGE: RangeInclusive<u8> = 0x21..=0x7E;
+/// The bytes of the SHA-256 of a symbol table in the `TLV_TAG_SYM_HASH` record.
+pub const SYM_HASH_BYTES: usize = 32;
+/// The leading bytes of `NakHeader::signature` that name a build in lowercase hex, in the crash banner and in
+/// `nak-pack symbolize --build`.
+pub const BUILD_ID_BYTES: usize = 4;
+/// Printable ASCII byte range (`0x20..=0x7E`) of a symbol name inside a `.sym` file, where `is_symbol_name` also
+/// refuses a leading, trailing or doubled space.
+pub const SYM_NAME_BYTE_RANGE: RangeInclusive<u8> = 0x20..=0x7E;
 
 /// Arena section page granularity (16 KB), a multiple of both 4 KB x86-64 pages and 16 KB ARM64 pages.
 /// Every section starts on a 16 KB boundary, and the stack, Frame Arena, and heap sizes are multiples of it.
@@ -339,6 +343,8 @@ pub enum EnvelopeError {
     InvalidKeyChain(ChainError),
     /// `TLV_TAG_PREFETCH_ROUTE` carried a value, where the record is empty.
     PrefetchRouteValue,
+    /// The value of a `TLV_TAG_SYM_HASH` record was not `SYM_HASH_BYTES` long (carries its byte length).
+    InvalidSymHashSize(usize),
 }
 
 /// The parts of a `.nak` image that `parse_nak_envelope` checked, borrowed from the image.
@@ -368,20 +374,35 @@ pub struct NakEnvelope<'a> {
     pub key_chain        : Option<&'a [u8]>,
     /// Whether the image carries `TLV_TAG_PREFETCH_ROUTE`.
     pub prefetches_route : bool,
+    /// Optional SHA-256 of the `.sym` symbol table of this build from `TLV_TAG_SYM_HASH`.
+    pub sym_hash         : Option<&'a [u8; SYM_HASH_BYTES]>,
 }
 
 /// Validated optional app metadata extracted from trailing TLV records by `parse_trailing_tlv`.
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TlvMetadata<'a> {
     /// App title from `TLV_TAG_TITLE`, if present.
-    pub title: Option<&'a str>,
+    pub title            : Option<&'a str>,
     /// App description from `TLV_TAG_DESCRIPTION`, if present.
-    pub description: Option<&'a str>,
+    pub description      : Option<&'a str>,
     /// Key chain from `TLV_TAG_KEY_CHAIN`, if present, with its shape checked and its signatures unverified.
-    pub key_chain: Option<&'a [u8]>,
+    pub key_chain        : Option<&'a [u8]>,
     /// Whether `TLV_TAG_PREFETCH_ROUTE` is present.
-    pub prefetches_route: bool,
+    pub prefetches_route : bool,
+    /// SHA-256 of the `.sym` symbol table from `TLV_TAG_SYM_HASH`, if present.
+    pub sym_hash         : Option<&'a [u8; SYM_HASH_BYTES]>,
+}
+
+/// The function of a `.sym` symbol table that `find_symbol` found for an address.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FoundSymbol<'a> {
+    /// The name of the function, printable ASCII that `is_symbol_name` accepts.
+    pub name: &'a str,
+    /// The bytes from the start of the function to the address.
+    pub offset: u32,
 }
 
 /// Byte offsets of every guest section inside the 4 GB Arena, derived only from `NakHeader` sizes.
@@ -613,6 +634,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         description: metadata.description,
         key_chain: metadata.key_chain,
         prefetches_route: metadata.prefetches_route,
+        sym_hash: metadata.sym_hash,
     })
 }
 
@@ -627,6 +649,7 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
         description: None,
         key_chain: None,
         prefetches_route: false,
+        sym_hash: None,
     };
     let mut previous_tag = 0;
     let mut records = trailing_tlv;
@@ -662,6 +685,10 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
                 }
                 metadata.prefetches_route = true;
             }
+            TLV_TAG_SYM_HASH => {
+                let hash = value.try_into();
+                metadata.sym_hash = Some(hash.map_err(|_| EnvelopeError::InvalidSymHashSize(value.len()))?);
+            }
             TLV_TAG_KEY_CHAIN => {
                 validate_chain_shape(value).map_err(EnvelopeError::InvalidKeyChain)?;
                 metadata.key_chain = Some(value);
@@ -676,22 +703,61 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
     Ok(metadata)
 }
 
-/// Checks that the leading `sig <hex>` line of a `.sym` table matches `signature` and returns the remaining body bytes.
-pub fn strip_sym_tag<'a>(table: &'a [u8], signature: &[u8; 64]) -> Option<&'a [u8]> {
-    let (line, body) = match table.iter().position(|&byte| byte == b'\n') {
-        Some(end) => (&table[..end], &table[end + 1..]),
-        None => (table, &table[table.len()..]),
-    };
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let digits = line.strip_prefix(SYM_TAG_PREFIX.as_bytes())?;
-    let is_this_build = digits.len() == 2 * SYM_TAG_BYTES
-        && digits
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(&signature[..SYM_TAG_BYTES])
-            .all(|(pair, &byte)| *pair == [encode_hex_nibble(byte >> 4), encode_hex_nibble(byte & 0xF)]);
-    is_this_build.then_some(body)
+/// Writes the message that the Ed25519 signature of an image covers, `SIG_DOMAIN`, `header[0..96]`, `payload_hash`
+/// and `trailing_tlv`, into `out`, and panics when `out` is other than `SIGNED_PREFIX_BYTES + trailing_tlv.len()` bytes.
+pub fn write_signed_message(
+    header: &NakHeader,
+    payload_hash: &[u8; PAYLOAD_HASH_BYTES],
+    trailing_tlv: &[u8],
+    out: &mut [u8],
+) {
+    let (domain, rest) = out.split_at_mut(SIG_DOMAIN.len());
+    let (signed_header, rest) = rest.split_at_mut(SIGNED_HEADER_BYTES);
+    let (hash, tlv) = rest.split_at_mut(PAYLOAD_HASH_BYTES);
+    domain.copy_from_slice(SIG_DOMAIN);
+    signed_header.copy_from_slice(&bytemuck::bytes_of(header)[..SIGNED_HEADER_BYTES]);
+    hash.copy_from_slice(payload_hash);
+    tlv.copy_from_slice(trailing_tlv);
+}
+
+/// Encodes the first `BUILD_ID_BYTES` of `signature` as lowercase ASCII hex, the build id of a crash banner.
+pub fn encode_build_id_hex(signature: &[u8; 64]) -> [u8; 2 * BUILD_ID_BYTES] {
+    let mut out = [0; 2 * BUILD_ID_BYTES];
+    for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(signature) {
+        *pair = [encode_hex_nibble(byte >> 4), encode_hex_nibble(byte & 0xF)];
+    }
+    out
+}
+
+/// Whether `name` is a symbol name a `.sym` table may hold, one or more bytes of `SYM_NAME_BYTE_RANGE` with single
+/// spaces between words and no space at either end.
+// @SECURITY The publisher of the app writes the table, so a name with a control or BiDi byte, or with a run of spaces
+// that lays out a sentence, does not reach the banner of the Host
+pub fn is_symbol_name(name: &[u8]) -> bool {
+    name.first().is_some_and(|&byte| byte != b' ')
+        && name.last().is_some_and(|&byte| byte != b' ')
+        && name.iter().all(|byte| SYM_NAME_BYTE_RANGE.contains(byte))
+        && !name.windows(2).any(|pair| pair == b"  ")
+}
+
+/// Finds the innermost function of a `.sym` symbol table whose range covers `pc`. A line that does not parse as
+/// `<hex addr> <dec size> <name>` with a name that `is_symbol_name` accepts is skipped. It does not check which build
+/// the table belongs to, so the caller compares its SHA-256 with `NakEnvelope::sym_hash` first.
+pub fn find_symbol(table: &[u8], pc: u32) -> Option<FoundSymbol<'_>> {
+    let mut innermost: Option<SymbolLine<'_>> = None;
+    for line in core::str::from_utf8(table).ok()?.lines() {
+        let Some(symbol) = parse_symbol_line(line) else {
+            continue;
+        };
+        let contains_pc = (pc.checked_sub(symbol.addr)).is_some_and(|offset| offset < symbol.size);
+        if contains_pc && innermost.is_none_or(|kept| symbol.is_inside(&kept)) {
+            innermost = Some(symbol);
+        }
+    }
+    innermost.map(|symbol| FoundSymbol {
+        name: symbol.name,
+        offset: pc - symbol.addr,
+    })
 }
 
 const fn align_up(x: u32, alignment: u32) -> u32 {
@@ -734,6 +800,27 @@ const fn write_padded_metadata(field: &mut [u8], text: &str) {
         field[i] = if i < bytes.len() { bytes[i] } else { 0 };
         i += 1;
     }
+}
+
+#[derive(Copy, Clone)]
+struct SymbolLine<'a> {
+    addr: u32,
+    size: u32,
+    name: &'a str,
+}
+
+impl SymbolLine<'_> {
+    fn is_inside(&self, other: &Self) -> bool {
+        self.size < other.size || (self.size == other.size && self.addr > other.addr)
+    }
+}
+
+fn parse_symbol_line(line: &str) -> Option<SymbolLine<'_>> {
+    let mut fields = line.splitn(3, ' ');
+    let addr = u32::from_str_radix(fields.next()?, 16).ok()?;
+    let size = fields.next()?.parse().ok().filter(|&size: &u32| size > 0)?;
+    let name = fields.next().filter(|name| is_symbol_name(name.as_bytes()))?;
+    Some(SymbolLine { addr, size, name })
 }
 
 const _: () = {

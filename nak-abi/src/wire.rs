@@ -21,7 +21,7 @@ pub const DEFAULT_DEV_PORT: u16 = 9000;
 pub const WIRE_OP_OPEN_APP: u8 = 1;
 /// Control operation (`2`) requesting the signed `CatalogBody` of apps and peers.
 pub const WIRE_OP_LIST_APPS: u8 = 2;
-/// Debug operation (`3`) requesting the tagged `.sym` table for one app slug.
+/// Debug operation (`3`) requesting the `.sym` table for one app slug.
 pub const WIRE_OP_FETCH_SYM: u8 = 3;
 /// Idempotent unary gateway read (`4`), eligible for 0-RTT early data and idle upstream reuse.
 pub const WIRE_OP_QUERY: u8 = 4;

@@ -138,7 +138,7 @@ cargo run --release -p nak-pack -- pack guests/target/riscv32im-unknown-none-elf
 cargo run --release -p nak-host -- <name>.nak
 ```
 
-Packing also writes a matching `<name>.sym` symbol table next to the `.nak` file for readable crash reports (pass `--title` or `--description` to override metadata). To serve packed apps over `nak://`, run `nakd` as shown in the [Quick Start](../README.md#quick-start).
+Packing also writes a `<name>.sym` symbol table next to the `.nak` file. The host reads function names from it for the crash banner. The signed `.nak` holds the SHA-256 of the table. Pass `--title` or `--description` to override metadata. `nak-pack verify <name>.nak` checks the signature and the `.sym`. With a private `.sym`, `nak-pack symbolize <name>.nak <pc>` gives the function of a crash address. To serve packed apps over `nak://`, run `nakd` as shown in the [Quick Start](../README.md#quick-start).
 
 ## How NAK Apps Work
 

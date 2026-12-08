@@ -33,6 +33,7 @@ use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, build_test_image
 use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
 use crate::pipeline::{build_guests, filter_primitives, find_sticky_bar, read_guest_elf};
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
+use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
 use crate::sandbox::test_support::{
     DATA_PICTURE, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
     build_field_steps_image, build_filled_field_image, build_flagged_requesting_frame_image,
@@ -42,7 +43,6 @@ use crate::sandbox::test_support::{
     build_timed_redraw_image, build_waking_frame_image, counted_loop_image, counted_output_loop_image, rotate_image,
     signed_image, test_header,
 };
-use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
 use crate::screenshot::solve_and_decode_pictures;
 use crate::scroll::{
@@ -54,9 +54,9 @@ use crate::settings::{FirstRun, HeldDataDir, Settings, SettingsAction, SettingsS
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
     PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched, build_fetched_app, build_fetched_image,
-    build_image_table, build_picture_file, build_rotated_app, count_catalog_links, find_pin_failure_button,
-    open_catalog_view, open_path_picture_view, open_picture_view, open_rodata_picture_view, parse_public_remote,
-    parse_public_remote_with_key,
+    build_image_table, build_picture_file, build_rotated_app, count_catalog_links, create_test_instance,
+    find_pin_failure_button, open_catalog_view, open_path_picture_view, open_picture_view, open_rodata_picture_view,
+    parse_public_remote, parse_public_remote_with_key,
 };
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, US_PER_SECOND, calculate_hot_frame_instructions};
 use decode_threads::{DecodeReply, DecodeResult};
@@ -2266,7 +2266,7 @@ fn the_symbol_table_of_a_served_crash_reaches_the_banner_through_the_load_channe
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("hang.nak"), &packed.image).unwrap();
-    fs::write(dir.join("hang.sym"), packed.format_symbols()).unwrap();
+    fs::write(dir.join("hang.sym"), packed.symbol_table.unwrap()).unwrap();
     let server = LocalServer::start(&dir, &TEST_KEY);
 
     let remote = RemoteAddress::parse(&server.format_link("/hang", None)).unwrap();
@@ -2289,7 +2289,7 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
     let packed = nak_pack::pack(&read_guest_elf("hang"), &TEST_KEY).unwrap();
     let dir = TempDir::create("shell-symbol-fetch");
     let table_path = dir.path.join("hang.sym");
-    let table = packed.format_symbols();
+    let table = packed.symbol_table.unwrap();
     fs::write(dir.path.join("hang.nak"), &packed.image).unwrap();
     fs::write(&table_path, &table).unwrap();
     let server = LocalServer::start(&dir.path, &TEST_KEY);
@@ -7900,7 +7900,6 @@ fn the_capture_hint_takes_its_room_from_the_tabs() {
 fn a_split_tab_lists_every_view_inside_its_label() {
     let open_remote_guest = |link: &str| {
         let image = counted_loop_image(1);
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let remote = RemoteAddress::parse(link).unwrap();
         let key_status = if remote.key().is_some() {
             KeyStatus::Verified
@@ -7908,7 +7907,8 @@ fn a_split_tab_lists_every_view_inside_its_label() {
             KeyStatus::Unsaved
         };
         let address = GuestAddress::Remote(remote);
-        View::new(address, image, instance, None, 0.0, None, key_status)
+        let created = create_test_instance(&image, None, 0.0);
+        View::new(address, image, created, None, key_status)
     };
     let key = "8f".repeat(32);
     let verified = format!("nak://127.0.0.1:65535/verified_guest_with_a_long_name?nak-key={key}");

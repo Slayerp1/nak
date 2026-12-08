@@ -21,7 +21,9 @@ use interpreter::Cpu;
 use nak_abi::ABI_VERSION;
 use nak_abi::element::{MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement};
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR};
-use nak_abi::nak_file::{EnvelopeError, HeaderError, NakEnvelope, OS_PAGE_BYTES, SectionLayout, parse_nak_envelope};
+use nak_abi::nak_file::{
+    EnvelopeError, HeaderError, NakEnvelope, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, parse_nak_envelope,
+};
 use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_abi::rotation::{ChainError, PublisherIdentity};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
@@ -110,6 +112,10 @@ impl VerifiedNak<'_> {
     /// Whether the image carries the record that asks a server for the reply of its route behind it.
     pub fn prefetches_route(&self) -> bool {
         self.envelope.prefetches_route
+    }
+
+    pub fn sym_hash(&self) -> Option<[u8; SYM_HASH_BYTES]> {
+        self.envelope.sym_hash.copied()
     }
 }
 

@@ -894,9 +894,9 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
     let outside = TempDir::create("static-outside");
     outside.write("secret.txt", b"outside-root");
 
-    let index = build_image(&PUBLISHER_KEY, None);
+    let index = build_image_with_symbols(&PUBLISHER_KEY, None, SYMBOL_TABLE);
     dir.write("index.nak", &index);
-    dir.write("index.sym", &build_symbols(&index));
+    dir.write("index.sym", SYMBOL_TABLE.as_bytes());
     dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
     dir.write("escaped_slug.nak", &build_image(&PUBLISHER_KEY, Some("escaped_slug")));
     dir.write("dot_slug.nak", &build_image(&PUBLISHER_KEY, Some("dot_slug")));

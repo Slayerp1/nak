@@ -8,16 +8,17 @@ use ed25519_dalek::{Signature, VerifyingKey};
 
 use nak_abi::delegation::{DelegationError, ParsedDelegation, parse_delegation_cert};
 use nak_abi::nak_file::{
-    MAX_DESCRIPTION_BYTES, MAX_TITLE_BYTES, NakHeader, PAYLOAD_HASH_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES,
-    SIGNED_PREFIX_BYTES, TLV_HEADER_BYTES,
+    MAX_DESCRIPTION_BYTES, MAX_TITLE_BYTES, NakHeader, PAYLOAD_HASH_BYTES, SIGNED_PREFIX_BYTES, SYM_HASH_BYTES,
+    TLV_HEADER_BYTES, write_signed_message,
 };
 use nak_abi::rotation::{ChainError, PublisherIdentity, verify_key_chain};
 
 const SIGNED_MESSAGE_STACK_BYTES: usize = 1024;
 
 const _: () = assert!(
-    SIGNED_PREFIX_BYTES + 2 * TLV_HEADER_BYTES + MAX_TITLE_BYTES + MAX_DESCRIPTION_BYTES <= SIGNED_MESSAGE_STACK_BYTES,
-    "the signed message of an app with the longest title and description fits the stack buffer"
+    SIGNED_PREFIX_BYTES + 4 * TLV_HEADER_BYTES + MAX_TITLE_BYTES + MAX_DESCRIPTION_BYTES + SYM_HASH_BYTES
+        <= SIGNED_MESSAGE_STACK_BYTES,
+    "the signed message of an app with the longest title and description, the prefetch record and a symbol hash fits the stack buffer"
 );
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -75,7 +76,7 @@ pub fn verify_signed_manifest(
 ) -> Result<PublisherIdentity, ManifestCheckError> {
     let key = VerifyingKey::from_bytes(&header.pubkey).map_err(|_| ManifestCheckError::InvalidPublisherKey)?;
     let signature = Signature::from_bytes(&header.signature);
-    // @PERF Verify manifests with max-length titles and descriptions on the stack, allocating only for larger custom TLVs
+    // @PERF Verify manifests with the longest title, description and symbol hash on the stack, allocating for larger TLVs
     let mut on_stack = [0; SIGNED_MESSAGE_STACK_BYTES];
     let mut on_heap = Vec::new();
     let message_len = SIGNED_PREFIX_BYTES + trailing_tlv.len();
@@ -87,13 +88,7 @@ pub fn verify_signed_manifest(
             &mut on_heap[..]
         }
     };
-    let (domain, rest) = message.split_at_mut(SIG_DOMAIN.len());
-    let (signed_header, rest) = rest.split_at_mut(SIGNED_HEADER_BYTES);
-    let (hash, tlv) = rest.split_at_mut(PAYLOAD_HASH_BYTES);
-    domain.copy_from_slice(SIG_DOMAIN);
-    signed_header.copy_from_slice(&bytemuck::bytes_of(header)[..SIGNED_HEADER_BYTES]);
-    hash.copy_from_slice(payload_hash);
-    tlv.copy_from_slice(trailing_tlv);
+    write_signed_message(header, payload_hash, trailing_tlv, message);
     key.verify_strict(message, &signature)
         .map_err(|_| ManifestCheckError::BadSignature)?;
     verify_publisher_identity(key_chain, &header.pubkey).map_err(ManifestCheckError::InvalidKeyChain)

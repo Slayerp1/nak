@@ -16,7 +16,7 @@ const SHOP_CODE_BYTES: usize = 4096;
 #[test]
 fn a_load_with_the_hash_of_its_routed_app_gets_nak_up_to_date_and_any_other_hash_gets_the_image() {
     let hello = build_image(&PUBLISHER_KEY, Some("hello"));
-    let index = build_image(&PUBLISHER_KEY, None);
+    let index = build_image_with_symbols(&PUBLISHER_KEY, None, SYMBOL_TABLE);
     let hello_whole = [build_head(FLIGHT1_NAK_FOLLOWS, 0, "hello", &hello), hello.clone()].concat();
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::new();

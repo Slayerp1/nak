@@ -8,7 +8,9 @@ use nak_abi::wire::{CatalogItem, parse_catalog};
 use nak_pack::derive_pubkey;
 
 use super::*;
-use crate::test_support::{PUBLISHER_KEY, TempDir, build_image, build_large_image, build_symbols};
+use crate::test_support::{
+    PUBLISHER_KEY, SYMBOL_TABLE, TempDir, build_image, build_image_with_symbols, build_large_image,
+};
 
 #[test]
 fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
@@ -97,11 +99,19 @@ fn a_path_opens_the_app_of_its_first_segment_then_the_root_app() {
 #[test]
 fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
     let dir = TempDir::create("symbols");
-    let image = build_image(&PUBLISHER_KEY, None);
-    dir.write("index.nak", &image);
-    dir.write("index.sym", &build_symbols(&image));
-    dir.write("stale.nak", &build_image(&PUBLISHER_KEY, Some("stale")));
-    dir.write("stale.sym", &build_symbols(&build_image(&PUBLISHER_KEY, Some("Other"))));
+    let renamed = SYMBOL_TABLE.replacen("nak_render", "nak_paint", 1);
+    dir.write(
+        "index.nak",
+        &build_image_with_symbols(&PUBLISHER_KEY, None, SYMBOL_TABLE),
+    );
+    dir.write("index.sym", SYMBOL_TABLE.as_bytes());
+    dir.write(
+        "renamed.nak",
+        &build_image_with_symbols(&PUBLISHER_KEY, Some("renamed"), SYMBOL_TABLE),
+    );
+    dir.write("renamed.sym", renamed.as_bytes());
+    dir.write("bare.nak", &build_image(&PUBLISHER_KEY, Some("bare")));
+    dir.write("bare.sym", SYMBOL_TABLE.as_bytes());
     let mut notices = Vec::new();
     let catalog = Catalog::load_folder(
         dir.path(),
@@ -111,13 +121,16 @@ fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
     .unwrap();
     assert_eq!(
         catalog.find_app(b"").unwrap().symbols.as_deref(),
-        Some(&build_symbols(&image)[..])
+        Some(SYMBOL_TABLE.as_bytes())
     );
-    assert!(catalog.find_app(b"stale").unwrap().symbols.is_none());
-    assert!(
-        notices.iter().any(|notice| notice.starts_with("Skipped stale.sym")),
-        "{notices:?}"
-    );
+    assert!(catalog.find_app(b"renamed").unwrap().symbols.is_none());
+    assert!(catalog.find_app(b"bare").unwrap().symbols.is_none());
+    for skipped in [
+        "Skipped renamed.sym (from another build)",
+        "Skipped bare.sym (its .nak does not hold a symbol hash)",
+    ] {
+        assert!(notices.iter().any(|notice| notice == skipped), "{notices:?}");
+    }
 }
 
 #[test]

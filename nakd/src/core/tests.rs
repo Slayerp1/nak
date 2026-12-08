@@ -33,8 +33,8 @@ use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::static_files::{STATIC_CHUNK_BYTES, StaticFiles};
 use crate::test_support::{
-    PUBLISHER_KEY, TEST_IO_WORKERS, TempDir, build_image, build_large_image, build_open, build_request, build_symbols,
-    build_test_sizing, build_test_sizing_for, mark_early,
+    PUBLISHER_KEY, SYMBOL_TABLE, TEST_IO_WORKERS, TempDir, build_image, build_image_with_symbols, build_large_image,
+    build_open, build_request, build_test_sizing, build_test_sizing_for, mark_early,
 };
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
@@ -81,11 +81,11 @@ fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transport
             reserved: 0,
             content_type: CONTENT_UTF8,
             code: 0,
-            body_len_hint: build_symbols(&index).len() as u32,
+            body_len_hint: SYMBOL_TABLE.len() as u32,
         }
         .to_le_bytes()
         .to_vec();
-        expected.extend_from_slice(&build_symbols(&index));
+        expected.extend_from_slice(SYMBOL_TABLE.as_bytes());
         assert_eq!(symbols, Reply::Bytes(expected), "{transport:?}");
 
         let not_found = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND));
@@ -1076,9 +1076,9 @@ impl Harness {
         io_workers: usize,
     ) -> Self {
         let dir = TempDir::create("core");
-        let index = build_image(&PUBLISHER_KEY, None);
+        let index = build_image_with_symbols(&PUBLISHER_KEY, None, SYMBOL_TABLE);
         dir.write("index.nak", &index);
-        dir.write("index.sym", &build_symbols(&index));
+        dir.write("index.sym", SYMBOL_TABLE.as_bytes());
         dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
         dir.write("large.nak", &build_large_image(&PUBLISHER_KEY, LARGE_IMAGE_CODE_BYTES));
         let keys = TempDir::create("core-keys");

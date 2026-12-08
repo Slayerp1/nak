@@ -916,6 +916,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
  "nak-abi",
+ "rustc-demangle",
  "sha2",
 ]
 
@@ -942,6 +943,7 @@ dependencies = [
  "quinn-udp",
  "rustls",
  "rustls-pki-types",
+ "sha2",
 ]
 
 [[package]]
@@ -1516,6 +1518,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"

@@ -50,7 +50,7 @@ use nak_abi::frame::{
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
     FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
 };
-use nak_abi::nak_file::{MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader};
+use nak_abi::nak_file::{MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex};
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
@@ -285,15 +285,20 @@ pub struct View {
 }
 
 impl View {
-    pub fn new(
+    pub(crate) fn new(
         address: GuestAddress,
         image: Vec<u8>,
-        instance: NakInstance,
-        static_title: Option<String>,
-        verify_us: f64,
+        created: CreatedInstance,
         remote_load: Option<RemoteLoad>,
         key_status: KeyStatus,
     ) -> Self {
+        let CreatedInstance {
+            instance,
+            static_title,
+            sym_hash,
+            verify_us,
+            prefetches_route: _,
+        } = created;
         let identity = parse_app_identity(&image).map_or_else(
             || PublisherIdentity::unrotated(read_header(&image).pubkey),
             |chain| chain.id,
@@ -320,6 +325,7 @@ impl View {
             static_title,
             dynamic_title: String::new(),
             fault_symbol: FaultSymbol::Unresolved,
+            sym_hash,
             verify_us,
             remote_load,
             broken_images: 0,
@@ -2363,6 +2369,7 @@ impl View {
     pub fn request_symbol_table(&mut self, net: &NetClient, pins: &mut PinStore) {
         if let ViewSource::Guest(guest) = &mut self.source
             && guest.fault_symbol == FaultSymbol::Unresolved
+            && guest.sym_hash.is_some()
             && let GuestAddress::Remote(remote) = &guest.address
         {
             guest.fault_symbol = start_symbol_fetch(remote, guest.slug(), net, pins);
@@ -2662,15 +2669,7 @@ impl View {
             path: path.to_path_buf(),
             route: route.to_owned(),
         };
-        let mut view = Self::new(
-            address,
-            image,
-            created.instance,
-            created.static_title,
-            created.verify_us,
-            None,
-            KeyStatus::File,
-        );
+        let mut view = Self::new(address, image, created, None, KeyStatus::File);
         view.set_fragment_scroll();
         Ok(view)
     }
@@ -2731,15 +2730,7 @@ impl View {
         let FetchedApp {
             body, load, publisher, ..
         } = fetched;
-        let mut view = Self::new(
-            GuestAddress::Remote(remote),
-            body,
-            created.instance,
-            created.static_title,
-            created.verify_us,
-            Some(load),
-            key_status,
-        );
+        let mut view = Self::new(GuestAddress::Remote(remote), body, created, Some(load), key_status);
         if let ViewSource::Guest(guest) = &mut view.source {
             guest.route = route;
             guest.rtt_us = guest.remote_load.as_ref().map_or(0, |load| load.rtt_us);
@@ -3546,18 +3537,20 @@ impl View {
             return None;
         };
         Some(FaultLookup {
-            signature: guest.read_header().signature,
+            sym_hash: guest.sym_hash?,
             pc: fault.pc,
         })
     }
 
     fn format_location(&self, pc: u32) -> String {
-        match &self.source {
-            ViewSource::Guest(Guest {
-                fault_symbol: FaultSymbol::Found(symbol),
-                ..
-            }) => format!("pc 0x{pc:08x} ({symbol})"),
-            _ => format!("pc 0x{pc:08x}"),
+        let ViewSource::Guest(guest) = &self.source else {
+            return format!("pc 0x{pc:08x}");
+        };
+        let build_id = encode_build_id_hex(&guest.read_header().signature);
+        let build_id = std::str::from_utf8(&build_id).expect("ASCII hex digits");
+        match &guest.fault_symbol {
+            FaultSymbol::Found(symbol) => format!("pc 0x{pc:08x} ({symbol}) in build {build_id}"),
+            _ => format!("pc 0x{pc:08x} in build {build_id}"),
         }
     }
 }
@@ -3599,6 +3592,7 @@ pub struct Guest {
     static_title    : Option<String>,
     dynamic_title   : String,
     fault_symbol    : FaultSymbol,
+    sym_hash        : Option<[u8; SYM_HASH_BYTES]>,
     verify_us       : f64,
     remote_load     : Option<RemoteLoad>,
     uses_jit        : bool,
@@ -3861,11 +3855,13 @@ impl RenderJob {
     }
 }
 
+#[rustfmt::skip]
 pub(crate) struct CreatedInstance {
-    pub(crate) instance: NakInstance,
-    static_title: Option<String>,
-    verify_us: f64,
-    prefetches_route: bool,
+    pub(crate) instance : NakInstance,
+    static_title     : Option<String>,
+    sym_hash         : Option<[u8; SYM_HASH_BYTES]>,
+    verify_us        : f64,
+    prefetches_route : bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3891,6 +3887,7 @@ pub(crate) fn create_instance(
     Ok(CreatedInstance {
         instance,
         static_title: verified.title().map(str::to_owned),
+        sym_hash: verified.sym_hash(),
         verify_us,
         prefetches_route: verified.prefetches_route(),
     })

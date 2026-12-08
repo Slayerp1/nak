@@ -1,7 +1,14 @@
+use std::mem::offset_of;
+
 use bytemuck::Zeroable;
 use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
 
-use nak_abi::nak_file::{TLV_TAG_KEY_CHAIN, parse_trailing_tlv};
+use nak_abi::ABI_VERSION;
+use nak_abi::nak_file::{
+    MIN_FRAME_ARENA_BYTES, NAK_MAGIC, OS_PAGE_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES, TLV_TAG_KEY_CHAIN,
+    TLV_TAG_SYM_HASH, TLV_TAG_TITLE, parse_nak_envelope, parse_trailing_tlv,
+};
 use nak_abi::rotation::{MAX_KEY_ROTATIONS, ROTATION_LINK_BYTES, build_rotation_message};
 use nak_pack::{build_delegation_with_chain, derive_pubkey};
 
@@ -9,6 +16,16 @@ use super::*;
 use crate::test_support::{
     NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, build_leaf, build_rotated_key, build_rotated_leaf,
 };
+
+const IDENTITY_POINT: [u8; 32] = {
+    let mut point = [0; 32];
+    point[0] = 1;
+    point
+};
+const GROUP_ORDER: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+];
 
 #[test]
 fn every_single_bit_flip_of_a_signed_delegation_is_refused() {
@@ -181,4 +198,91 @@ fn build_signed_header(seed: &[u8; 32], trailing_tlv: &[u8]) -> (NakHeader, [u8;
     .concat();
     header.signature = SigningKey::from_bytes(seed).sign(&message).to_bytes();
     (header, payload_hash)
+}
+
+#[test]
+fn the_packager_and_the_client_agree_on_a_signed_image_and_on_each_tampered_part() {
+    let image = build_signed_image(&PUBLISHER_KEY, None);
+    let header_end = size_of::<NakHeader>();
+    let check = |image: &[u8]| {
+        let by_packager = nak_pack::verify_image(image).is_ok();
+        let by_client = parse_nak_envelope(image).is_ok_and(|envelope| {
+            let payload_hash = Sha256::digest(envelope.payload).into();
+            verify_signed_manifest(
+                &envelope.header,
+                &payload_hash,
+                envelope.trailing_tlv,
+                envelope.key_chain,
+            )
+            .is_ok()
+        });
+        assert_eq!(by_packager, by_client);
+        by_client
+    };
+    assert!(check(&image));
+    let app_id = 16;
+    for (part, at) in [("header", app_id), ("payload", header_end), ("TLV", image.len() - 1)] {
+        let mut tampered = image.clone();
+        tampered[at] ^= 1;
+        assert!(!check(&tampered), "{part}");
+    }
+
+    let pubkey = offset_of!(NakHeader, pubkey);
+    let signature = offset_of!(NakHeader, signature);
+    let mut small_order = image.clone();
+    small_order[pubkey..pubkey + 32].copy_from_slice(&IDENTITY_POINT);
+    small_order[signature..signature + 64].copy_from_slice(&[IDENTITY_POINT, [0; 32]].concat());
+    assert!(!check(&small_order), "small-order publisher key");
+    let mut non_canonical = image.clone();
+    add_group_order(&mut non_canonical[signature + 32..signature + 64]);
+    assert!(!check(&non_canonical), "signature scalar above the group order");
+
+    let seeds = [PUBLISHER_KEY, [0x40; 32]];
+    let chain = build_chain(&seeds);
+    assert!(
+        check(&build_signed_image(&seeds[1], Some(&chain))),
+        "an honest rotation"
+    );
+    let mut forged = chain.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert!(
+        !check(&build_signed_image(&seeds[1], Some(&forged))),
+        "a forged key chain"
+    );
+}
+
+fn build_signed_image(seed: &[u8; 32], key_chain: Option<&[u8]>) -> Vec<u8> {
+    let signing_key = SigningKey::from_bytes(seed);
+    let code = [0x13, 0, 0, 0];
+    let mut header = NakHeader {
+        magic: NAK_MAGIC,
+        abi_version: ABI_VERSION,
+        code_size: code.len() as u32,
+        stack_size: OS_PAGE_BYTES,
+        frame_arena_size: MIN_FRAME_ARENA_BYTES,
+        pubkey: signing_key.verifying_key().to_bytes(),
+        ..NakHeader::zeroed()
+    };
+    let mut tlv = Vec::new();
+    for (tag, value) in [(TLV_TAG_TITLE, &b"Hello"[..]), (TLV_TAG_SYM_HASH, &[7; SYM_HASH_BYTES])] {
+        tlv.extend_from_slice(&tag.to_le_bytes());
+        tlv.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        tlv.extend_from_slice(value);
+    }
+    if let Some(chain) = key_chain {
+        tlv.extend_from_slice(&build_key_chain_record(chain));
+    }
+    let mut message = vec![0; SIGNED_PREFIX_BYTES + tlv.len()];
+    write_signed_message(&header, &Sha256::digest(code).into(), &tlv, &mut message);
+    header.signature = signing_key.sign(&message).to_bytes();
+    [bytemuck::bytes_of(&header), &code, &tlv].concat()
+}
+
+fn add_group_order(scalar: &mut [u8]) {
+    let mut carry = 0;
+    for (byte, order) in scalar.iter_mut().zip(GROUP_ORDER) {
+        let sum = u16::from(*byte) + u16::from(order) + carry;
+        *byte = sum as u8;
+        carry = sum >> 8;
+    }
 }

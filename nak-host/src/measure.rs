@@ -26,6 +26,7 @@ use crate::sandbox::test_support::{
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL};
 use crate::text_edit::TextEdit;
+use crate::view::tests::create_test_instance;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::element::{
     CONTAINER_COL, CONTAINER_ROW, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
@@ -396,13 +397,11 @@ fn calculate_scroll_y(content_h: i32, scroll_share: i32) -> i32 {
 
 fn open_dashboard_view() -> View {
     let image = nak_pack::pack(&read_guest_elf("dashboard"), &TEST_KEY).unwrap().image;
-    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+    let created = create_test_instance(&image, None, 0.0);
     let mut view = View::new(
         GuestAddress::file(PathBuf::new()),
         image,
-        instance,
-        None,
-        0.0,
+        created,
         None,
         KeyStatus::File,
     );
@@ -1424,13 +1423,11 @@ fn measure_doom_place_images() {
     let Some(image) = read_doom_image() else {
         return;
     };
-    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+    let created = create_test_instance(&image, None, 0.0);
     let mut view = View::new(
         GuestAddress::file(PathBuf::new()),
         image,
-        instance,
-        None,
-        0.0,
+        created,
         None,
         KeyStatus::File,
     );
@@ -1445,13 +1442,11 @@ fn measure_doom_place_images() {
 #[ignore]
 fn measure_showcase_canvas_place_images() {
     let image = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap().image;
-    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+    let created = create_test_instance(&image, None, 0.0);
     let mut view = View::new(
         GuestAddress::file(PathBuf::new()),
         image,
-        instance,
-        None,
-        0.0,
+        created,
         None,
         KeyStatus::File,
     );

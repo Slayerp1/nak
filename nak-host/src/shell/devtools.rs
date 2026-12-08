@@ -945,11 +945,12 @@ mod tests {
     use crate::pins::KeyStatus;
     use crate::pins::tests::build_memory_pins;
     use crate::sandbox::test_support::{build_ranged_frame_image, build_static_frame_image, counted_loop_image};
-    use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
+    use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
     use crate::scale::DEFAULT_ZOOM_PCT;
     use crate::scroll::ScrollStates;
     use crate::shell::BODY_PADDING;
     use crate::view::GuestAddress;
+    use crate::view::tests::create_test_instance;
     use nak_abi::frame::{DEFAULT_SCALE_PERMILLE, FrameContext};
 
     const LONG_NAME_OF_GPU: &str = "NVIDIA GeForce RTX 4090 Laptop GPU";
@@ -999,12 +1000,12 @@ mod tests {
         assert_tabs_fit(failed);
         for (address, remote_load) in guests {
             let image = counted_loop_image(1);
-            let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
             let key_status = match &address {
                 GuestAddress::File { .. } => KeyStatus::File,
                 GuestAddress::Remote(_) => KeyStatus::Unsaved,
             };
-            let mut guest = View::new(address, image, instance, None, 12.3, remote_load, key_status);
+            let created = create_test_instance(&image, None, 12.3);
+            let mut guest = View::new(address, image, created, remote_load, key_status);
             guest.fill_test_request_log();
             assert_tabs_fit(guest);
         }
@@ -1014,9 +1015,9 @@ mod tests {
         };
         let longest_ranges = [[u16::MAX - 1, u16::MAX]; 2];
         let image = build_ranged_frame_image(&[root], longest_ranges);
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::file(PathBuf::from("ranged.nak"));
-        let mut ranged = View::new(address, image, instance, None, 12.3, None, KeyStatus::File);
+        let created = create_test_instance(&image, None, 12.3);
+        let mut ranged = View::new(address, image, created, None, KeyStatus::File);
         let at_the_ranges = FrameContext {
             viewport_width: u16::MAX - 1,
             viewport_height: u16::MAX - 1,
@@ -1130,12 +1131,9 @@ mod tests {
     fn the_panel_is_as_wide_as_its_tabs_on_every_window_and_the_gauge_follows() {
         let rest = ScrollStates::default();
         let image = counted_loop_image(1);
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
-        let tab = Tab::new(
-            0,
-            View::new(address, image, instance, None, 12.3, None, KeyStatus::File),
-        );
+        let created = create_test_instance(&image, None, 12.3);
+        let tab = Tab::new(0, View::new(address, image, created, None, KeyStatus::File));
         let mut devtools = DevTools::new();
         devtools.tab = DevToolsTab::Memory;
         let body = i32::from(BODY_PADDING);
@@ -1199,9 +1197,9 @@ mod tests {
             ..UiElement::default()
         };
         let image = build_static_frame_image(&[root, card], "");
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
         let address = GuestAddress::file(PathBuf::from("card.nak"));
-        let mut tab = Tab::new(0, View::new(address, image, instance, None, 0.0, None, KeyStatus::File));
+        let created = create_test_instance(&image, None, 0.0);
+        let mut tab = Tab::new(0, View::new(address, image, created, None, KeyStatus::File));
         let pane = ClipRect::from_viewport(801, 38, 500, 400);
         let mut fonts = HostFonts::new();
         let scaled = FrameContext {
@@ -1374,9 +1372,9 @@ mod tests {
     #[test]
     fn a_console_of_one_row_lines_fits_inside_the_panel() {
         let image = counted_loop_image(1);
-        let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+        let created = create_test_instance(&image, None, 0.0);
         let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
-        let mut view = View::new(address, image, instance, None, 0.0, None, KeyStatus::File);
+        let mut view = View::new(address, image, created, None, KeyStatus::File);
         for index in 0..CONSOLE_LINES {
             view.console_mut()
                 .push_app(LineKind::Info, format!("line {index}").as_bytes());

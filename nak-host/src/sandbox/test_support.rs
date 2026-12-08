@@ -21,8 +21,8 @@ use nak_abi::frame::{
     FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
 };
 use nak_abi::nak_file::{
-    MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES, SectionLayout,
-    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_TITLE,
+    MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES, SYM_HASH_BYTES,
+    SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
 };
 use nak_abi::queue::{OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY, Sqe};
 use nak_pack::{PublisherKeyFile, build_rotated_key_file, parse_publisher_key_file};
@@ -196,6 +196,14 @@ pub(crate) fn rotate_image(image: &[u8], key: &PublisherKeyFile) -> Vec<u8> {
         image.extend_from_slice(chain);
     }
     resign_with(&mut image, &key.seed);
+    image
+}
+
+pub(crate) fn add_sym_hash(mut image: Vec<u8>, table: &[u8]) -> Vec<u8> {
+    image.extend_from_slice(&TLV_TAG_SYM_HASH.to_le_bytes());
+    image.extend_from_slice(&(SYM_HASH_BYTES as u32).to_le_bytes());
+    image.extend_from_slice(&Sha256::digest(table));
+    resign(&mut image);
     image
 }
 

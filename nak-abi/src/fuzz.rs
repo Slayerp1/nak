@@ -4,8 +4,8 @@ use std::string::{String, ToString};
 use std::vec;
 
 use crate::nak_file::{
-    MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_TITLE_BYTES, NakHeader, SectionLayout, is_forbidden_metadata_char,
-    parse_nak_envelope, parse_trailing_tlv, strip_sym_tag,
+    MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_TITLE_BYTES, NakHeader, SectionLayout, find_symbol,
+    is_forbidden_metadata_char, is_symbol_name, parse_nak_envelope, parse_trailing_tlv,
 };
 use crate::rotation::{MAX_KEY_CHAIN_BYTES, MIN_KEY_CHAIN_BYTES};
 use crate::route::{RouteError, RouteParts, decode_percent, split_query_params, split_route, write_percent_encoded};
@@ -209,12 +209,10 @@ pub fn check_envelope(data: &[u8]) {
             }
         }
         2 => {
-            let signature: [u8; 64] = core::array::from_fn(|index| (index as u8).wrapping_mul(17));
-            if let Some(body) = strip_sym_tag(rest, &signature) {
-                assert!(body.len() < rest.len());
-            }
-            if let Some((signature, table)) = rest.split_first_chunk() {
-                let _ = strip_sym_tag(table, signature);
+            if let Some((pc, table)) = rest.split_first_chunk()
+                && let Some(found) = find_symbol(table, u32::from_le_bytes(*pc))
+            {
+                assert!(is_symbol_name(found.name.as_bytes()));
             }
         }
         _ => {

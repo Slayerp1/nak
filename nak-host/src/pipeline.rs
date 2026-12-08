@@ -48,7 +48,7 @@ use crate::settings::SettingsState;
 use crate::shell::HiddenBudget;
 use crate::view::history::HistoryWrite;
 use crate::view::image_decodes::ImageDecodes;
-use crate::view::tests::{build_picture_file, open_path_picture_view};
+use crate::view::tests::{build_picture_file, create_test_instance, open_path_picture_view};
 use crate::view::{
     FrameTimings, GuestAddress, LoadRequest, ROOT_ROUTE, View, ViewError, calculate_hot_frame_instructions,
     create_instance,
@@ -75,8 +75,8 @@ use nak_abi::frame::{
 use nak_abi::nak_file::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_BYTES, EnvelopeError, HeaderError, MAX_DESCRIPTION_BYTES,
     MAX_FRAME_ARENA_BYTES, MAX_TITLE_BYTES, MAX_TRAILING_TLV_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError,
-    NakHeader, NakManifestSection, OS_PAGE_BYTES, SectionLayout, TLV_HEADER_BYTES, TLV_TAG_DESCRIPTION, TLV_TAG_TITLE,
-    parse_nak_envelope,
+    NakHeader, NakManifestSection, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, TLV_HEADER_BYTES, TLV_TAG_DESCRIPTION,
+    TLV_TAG_SYM_HASH, TLV_TAG_TITLE, parse_nak_envelope,
 };
 use nak_abi::queue::{CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, OP_STREAM_OPEN};
 use nak_abi::wire::{CONTENT_UTF8, Flight1RequestHeader, Flight1ResponseHeader};
@@ -843,6 +843,11 @@ fn build_tlv_rows(header: NakHeader, payload: &[u8]) -> Vec<HostileImage> {
             "description past 512 bytes",
             &[&build_tlv_record(TLV_TAG_DESCRIPTION, &long_description)],
             EnvelopeError::InvalidDescription(MetadataTextError::TooLong(MAX_DESCRIPTION_BYTES + 1)),
+        ),
+        trailed(
+            "symbol table hash one byte short",
+            &[&build_tlv_record(TLV_TAG_SYM_HASH, &[0; SYM_HASH_BYTES - 1])],
+            EnvelopeError::InvalidSymHashSize(SYM_HASH_BYTES - 1),
         ),
         HostileImage::new(
             "unknown informational TLV tag that fills the 64 KB, skipped",
@@ -1973,12 +1978,16 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
         }))
     );
 
-    let entry = packed
-        .symbols
-        .iter()
-        .find(|s| s.name == "nak_render")
+    let table = packed.symbol_table.as_deref().expect("hello has functions");
+    let entry = table
+        .lines()
+        .find_map(|line| line.strip_suffix(" nak_render"))
+        .and_then(|fields| fields.split(' ').next())
         .expect("nak_render is in the symbols");
-    assert_eq!(entry.addr, ARENA_CODE_OFFSET + header.entry_offset);
+    assert_eq!(
+        u32::from_str_radix(entry, 16),
+        Ok(ARENA_CODE_OFFSET + header.entry_offset)
+    );
 }
 
 // Catches a hostile .nak that verifies, runs or passes Pass 0, or that stops at another guard or
@@ -2606,39 +2615,48 @@ fn a_folder_without_index_served_by_nakd_lists_its_apps_and_a_row_loads_its_app(
     drop(server);
 }
 
-// Catches a crash banner that does not name the faulting function, a table of another build or with a control
-// character in a name that reaches the banner, and a result of the View a Reload replaced that the new View takes.
+// Catches a crash banner that does not name the faulting function or its build, a table of another build or with a
+// renamed function over unchanged code that reaches the banner, a table read beside an image without the hash of a
+// table, and a result of the View a Reload replaced that the new View takes.
 #[test]
 fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     build_guests();
     let hang = nak_pack::pack(&read_guest_elf("hang"), &TEST_KEY).expect("pack the hang ELF");
     let hello = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
-    let build_hang = |app_id: u8| {
+    let table = hang.symbol_table.clone().expect("hang has functions");
+    let build_hang = |app_id: u8, has_sym_hash: bool| {
         let mut image = hang.image.clone();
+        if !has_sym_hash {
+            image.truncate(image.len() - TLV_HEADER_BYTES - SYM_HASH_BYTES);
+        }
         image[offset_of!(NakHeader, app_id)] = app_id;
         resign(&mut image);
-        nak_pack::Packed {
-            image,
-            symbols: hang.symbols.clone(),
-        }
+        image
     };
-    let (named, flipped, foreign) = (build_hang(1), build_hang(2), build_hang(3));
+    let named = build_hang(1, true);
     let images = [
-        ("named", &named, named.format_symbols()),
+        ("named", named.clone(), table.clone()),
         (
-            "flipped",
-            &flipped,
-            flipped.format_symbols().replacen("nak_render", "nak_\u{7}render", 1),
+            "renamed",
+            build_hang(2, true),
+            table.replacen("nak_render", "nak_paint", 1),
         ),
-        ("foreign", &foreign, hello.format_symbols()),
+        (
+            "foreign",
+            build_hang(3, true),
+            hello.symbol_table.expect("hello has functions"),
+        ),
+        ("bare", build_hang(4, false), table.clone()),
     ];
     let dir = env::temp_dir().join(format!("nak-pipeline-symbols-{}", process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create the served directory");
-    for (stem, packed, table) in &images {
-        fs::write(dir.join(format!("{stem}.nak")), &packed.image).expect("write the image");
+    for (stem, image, table) in &images {
+        fs::write(dir.join(format!("{stem}.nak")), image).expect("write the image");
         fs::write(dir.join(format!("{stem}.sym")), table).expect("write the symbol table");
     }
+    let header: NakHeader = bytemuck::pod_read_unaligned(&named[..HEADER_BYTES]);
+    let in_build = format!("in build {}", nak_pack::format_build_id(&header));
     let server = LocalServer::start(&dir, &TEST_KEY);
 
     let (net, loads) = connect_client(Transports::BOTH);
@@ -2678,23 +2696,32 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     let mut local = View::open_file(&dir.join("named.nak"), ROOT_ROUTE).expect("open the local guest");
     crash(&mut local);
     assert!(names_render(&local), "{}", read_banner(&local));
+    assert!(read_banner(&local).contains(&in_build), "{}", read_banner(&local));
 
     let mut served = open("named");
     assert!(!names_render(&served), "{}", read_banner(&served));
+    assert!(read_banner(&served).contains(&in_build), "{}", read_banner(&served));
     assert!(deliver(&mut served));
     assert!(names_render(&served), "{}", read_banner(&served));
 
-    let mut local_foreign = View::open_file(&dir.join("foreign.nak"), ROOT_ROUTE).expect("open the local guest");
-    crash(&mut local_foreign);
-    let mut bare_views = vec![("local foreign", local_foreign)];
-    for stem in ["flipped", "foreign"] {
+    let mut bare_views = Vec::new();
+    for stem in ["renamed", "foreign", "bare"] {
+        let mut local = View::open_file(&dir.join(format!("{stem}.nak")), ROOT_ROUTE).expect("open the guest");
+        crash(&mut local);
+        bare_views.push((format!("local {stem}"), local));
         let mut view = open(stem);
-        assert!(deliver(&mut view));
-        bare_views.push((stem, view));
+        assert_eq!(view.is_fetching_symbols(), stem != "bare", "served {stem}");
+        if stem != "bare" {
+            assert!(deliver(&mut view));
+        }
+        bare_views.push((format!("served {stem}"), view));
     }
     for (label, view) in &bare_views {
         let banner = read_banner(view);
-        assert!(banner.contains("pc 0x") && !banner.contains("+0x"), "{label}: {banner}");
+        assert!(
+            banner.contains("pc 0x") && !banner.contains("+0x") && banner.contains(" in build "),
+            "{label}: {banner}"
+        );
     }
 
     let mut reloaded = open("named");
@@ -4175,9 +4202,9 @@ fn pipeline_c_a_screenshot_draws_a_rodata_picture_and_a_data_picture_in_its_firs
         picture(DATA_PICTURE, FILES[1]),
     ];
     let image = build_picture_frame_image(&elements, FILES[1], PNG);
-    let instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
     let address = GuestAddress::file(PathBuf::new());
-    let mut view = View::new(address, image, instance, None, 0.0, None, KeyStatus::File);
+    let created = create_test_instance(&image, None, 0.0);
+    let mut view = View::new(address, image, created, None, KeyStatus::File);
     let dir = env::temp_dir().join(format!("nak-pipeline-encoded-screenshot-{}", process::id()));
     fs::create_dir_all(&dir).unwrap();
     let png_path = dir.join("pictures.png");

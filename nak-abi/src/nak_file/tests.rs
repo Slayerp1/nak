@@ -1,8 +1,11 @@
 extern crate std;
 
+use std::borrow::ToOwned;
 use std::format;
 
 use super::*;
+
+const PC: u32 = 0x1010;
 
 #[test]
 fn metadata_refuses_ignorable_characters_and_keeps_the_ones_emoji_and_scripts_need() {
@@ -48,4 +51,30 @@ fn metadata_refuses_ignorable_characters_and_keeps_the_ones_emoji_and_scripts_ne
     for text in kept {
         assert_eq!(validate_metadata_str(text.as_bytes(), MAX_TITLE_BYTES), Ok(text));
     }
+}
+
+#[test]
+fn only_a_printable_name_of_the_innermost_function_over_the_pc_is_found() {
+    let find = |lines: &[&str]| {
+        let mut table = lines.join("\n");
+        table.push('\n');
+        find_symbol(table.as_bytes(), PC).map(|found| (found.name.to_owned(), found.offset))
+    };
+    let nested = ["00001000 64 outer", "00001008 16 inner", "00001010 0 empty"];
+    assert_eq!(find(&nested), Some(("inner".to_owned(), 8)));
+    let crlf = nested.join("\r\n");
+    let found = find_symbol(crlf.as_bytes(), PC).map(|found| found.name);
+    assert_eq!(found, Some("inner"));
+    let trait_method = "<app::Card as app::Widget>::draw";
+    assert_eq!(
+        find(&[&format!("00001000 64 {trait_method}")]),
+        Some((trait_method.to_owned(), 16))
+    );
+    assert_eq!(find(&["00001000 64 out\u{1b}[31mer"]), None);
+    assert_eq!(find(&["00001000 64 out\u{202e}er"]), None);
+    assert_eq!(find(&["00001000 64 out\ter"]), None);
+    assert_eq!(find(&["00001000 64 out  er"]), None);
+    assert_eq!(find(&["00001000 64  outer"]), None);
+    assert_eq!(find(&["00001000 64 outer "]), None);
+    assert_eq!(find(&["00002000 16 elsewhere"]), None);
 }

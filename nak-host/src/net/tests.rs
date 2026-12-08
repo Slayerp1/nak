@@ -11,7 +11,7 @@ use rustls::{ServerConnection, StreamOwned};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use nak_abi::delegation::DelegationSan;
-use nak_abi::nak_file::{EnvelopeError, HeaderError, NakHeader, SYM_TAG_BYTES, SYM_TAG_PREFIX};
+use nak_abi::nak_file::{EnvelopeError, HeaderError};
 use nak_abi::rotation::{MAX_KEY_ROTATIONS, PublisherIdentity};
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 use nak_pack::{build_delegation, derive_pubkey};
@@ -22,7 +22,9 @@ use super::test_support::{
     create_folder, format_link_at, wait_for_event,
 };
 use super::*;
-use crate::sandbox::test_support::{NOP, TEST_KEY, build_rotated_key, counted_loop_image, rotate_image, sign_code};
+use crate::sandbox::test_support::{
+    NOP, TEST_KEY, add_sym_hash, build_rotated_key, counted_loop_image, rotate_image, sign_code,
+};
 
 mod calls;
 mod prefetch;
@@ -204,13 +206,8 @@ fn localhost_resolves_on_a_lookup_thread_to_its_loopback_addresses_and_loads() {
 
 #[test]
 fn the_root_app_answers_the_symbol_table_beside_index_nak() {
-    let image = counted_loop_image(1);
-    let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
-    let tag: String = header.signature[..SYM_TAG_BYTES]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let table = format!("{SYM_TAG_PREFIX}{tag}\n00000000 4 nak_render\n").into_bytes();
+    let table = b"00010000 4 nak_render\n".to_vec();
+    let image = add_sym_hash(counted_loop_image(1), &table);
     let folder = create_folder("symbols", &[("index.nak", &image), ("index.sym", &table)]);
     let server = LocalServer::start(&folder.path, &TEST_KEY);
     let (net, loads) = connect_client(Transports::BOTH);

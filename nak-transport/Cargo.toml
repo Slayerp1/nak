@@ -23,6 +23,7 @@ quinn-udp.workspace = true
 
 [dev-dependencies]
 nak-pack.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

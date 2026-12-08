@@ -12,7 +12,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::{
-    MAX_IMAGE_BYTES, MAX_SYM_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, parse_nak_envelope, strip_sym_tag,
+    MAX_IMAGE_BYTES, MAX_SYM_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, SYM_HASH_BYTES, parse_nak_envelope,
 };
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{MAX_CATALOG_BYTES, is_valid_slug};
@@ -271,7 +271,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
     let sym_path = path.with_file_name(format!("{stem}{SYM_FILE_SUFFIX}"));
     let symbols = match sym_path.is_file() {
         false => None,
-        true => match read_symbol_table(&sym_path, &header.signature) {
+        true => match read_symbol_table(&sym_path, envelope.sym_hash) {
             Ok(table) => Some(table.into()),
             Err(reason) => {
                 notices.push(format!("Skipped {stem}{SYM_FILE_SUFFIX} ({reason})"));
@@ -295,7 +295,10 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
     })
 }
 
-fn read_symbol_table(path: &Path, signature: &[u8; 64]) -> Result<Vec<u8>, String> {
+fn read_symbol_table(path: &Path, sym_hash: Option<&[u8; SYM_HASH_BYTES]>) -> Result<Vec<u8>, String> {
+    let Some(sym_hash) = sym_hash else {
+        return Err(format!("its {NAK_FILE_SUFFIX} does not hold a symbol hash"));
+    };
     let mut table = Vec::new();
     File::open(path)
         .and_then(|file| file.take(MAX_SYM_BYTES + 1).read_to_end(&mut table))
@@ -303,8 +306,10 @@ fn read_symbol_table(path: &Path, signature: &[u8; 64]) -> Result<Vec<u8>, Strin
     if table.len() as u64 > MAX_SYM_BYTES {
         return Err(format!("exceeds the {MAX_SYM_BYTES} B symbol table limit"));
     }
-    if strip_sym_tag(&table, signature).is_none() {
-        return Err("missing or mismatched build signature tag".to_owned());
+    // @SECURITY A table reaches the clients only when the signed image names its SHA-256, so a stale table or one
+    // with renamed functions over unchanged code stays out of the catalog
+    if Sha256::digest(&table)[..] != sym_hash[..] {
+        return Err("from another build".to_owned());
     }
     Ok(table)
 }

@@ -488,7 +488,7 @@ impl TestArena {
         let layout = SectionLayout::from_header(&header).unwrap();
         let len = (layout.heap_offset + layout.heap_size) as usize;
         Self {
-            lines: vec![Line([0; 64]); len.div_ceil(64)],
+            lines: bytemuck::zeroed_vec(len.div_ceil(64)),
             header,
             layout,
             ext: [0, 0],

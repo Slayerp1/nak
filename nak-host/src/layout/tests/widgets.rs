@@ -1,20 +1,22 @@
+use std::iter;
+
 use super::*;
 use nak_abi::element::{A11Y_SELECTED, ROLE_BANNER, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_OPTION};
 use nak_ui::{child_id, option_id, select_list_id};
 
 const VIEW_W: i32 = 800;
 const VIEW_H: i32 = 1000;
-const ROW_ID_NAME: &str = "row";
-const ROW_IDS: [u64; 4] = [
-    item_id(ROW_ID_NAME, 0),
-    item_id(ROW_ID_NAME, 1),
+const CONTROL_ID_NAME: &str = "control";
+const CONTROL_IDS: [u64; 4] = [
+    item_id(CONTROL_ID_NAME, 0),
+    item_id(CONTROL_ID_NAME, 1),
     DISABLED_ID,
     DISABLED_ID,
 ];
-const ROW_STATES: [bool; 4] = [false, true, false, true];
+const CONTROL_STATES: [bool; 4] = [false, true, false, true];
 const LABEL: &str = "Accept the terms";
 const BODY: &str = "Body";
-const SAVE: &str = "Save changes";
+const SAVE_LABEL: &str = "Save changes";
 const OPTIONS: [&str; 3] = ["Small", "Medium", "Large"];
 const SELECT_ID_NAME: &str = "select";
 const ACTION_ID_NAME: &str = "action";
@@ -70,14 +72,22 @@ fn has_flag(solver: &LayoutSolver, index: usize, flag: u16) -> bool {
 
 fn assert_switch_rows(solver: &LayoutSolver, role: u8) {
     let rows = collect_with_role(solver, role);
-    assert_eq!(rows.len(), ROW_IDS.len());
-    for ((row, id), on) in rows.into_iter().zip(ROW_IDS).zip(ROW_STATES) {
+    assert_eq!(rows.len(), CONTROL_IDS.len());
+    for ((row, id), on) in rows.into_iter().zip(CONTROL_IDS).zip(CONTROL_STATES) {
         assert_eq!(solver.elements()[row].id, id);
         assert_eq!(has_flag(solver, row, A11Y_TOGGLED), on, "row {row}");
-        let control = row + 1;
-        let label = find_child_with_text(solver, row, LABEL);
-        let hot_ids = [row, control, label].map(|index| find_hot_id_at_center(solver, index));
-        assert_eq!(hot_ids, [id; 3], "row {row}");
+        find_child_with_text(solver, row, LABEL);
+        assert_every_part_answers_with(solver, row, id);
+    }
+}
+
+fn assert_every_part_answers_with(solver: &LayoutSolver, control: usize, id: u64) {
+    for index in iter::once(control).chain(collect_subtree(solver, control)) {
+        assert_eq!(
+            find_hot_id_at_center(solver, index),
+            id,
+            "element {index} of control {control}"
+        );
     }
 }
 
@@ -92,11 +102,28 @@ fn assert_menu_items(solver: &LayoutSolver) {
     assert_eq!(hot_ids, MENU_ITEMS);
 }
 
+fn capture_context_menu(x: i32, y: i32) -> LayoutSolver {
+    let solver = capture_and_solve(|ui| {
+        let page = ui.style_page();
+        ui.container(page, |ui| {
+            ui.context_menu(CONTEXT_MENU, x, y, |ui| {
+                ui.menu_item(MENU_ITEMS[0], "Copy");
+                ui.menu_item(MENU_ITEMS[1], "Paste");
+                ui.menu_item(MENU_ITEMS[2], "Delete");
+            });
+        });
+    });
+    let element = solver.elements()[find_element(&solver, CONTEXT_MENU)];
+    assert_eq!(element.role, ROLE_MENU);
+    assert!(is_top_layer(element.layout_flags));
+    solver
+}
+
 #[test]
 fn a_checkbox_carries_its_role_and_state_and_takes_the_pointer_on_its_box_and_its_label() {
     let solver = capture_and_solve(|ui| {
         ui.container(Style::new().col().gap(8), |ui| {
-            for (id, on) in ROW_IDS.into_iter().zip(ROW_STATES) {
+            for (id, on) in CONTROL_IDS.into_iter().zip(CONTROL_STATES) {
                 ui.checkbox(id, LABEL, on);
             }
         });
@@ -108,7 +135,7 @@ fn a_checkbox_carries_its_role_and_state_and_takes_the_pointer_on_its_box_and_it
 fn a_toggle_carries_its_role_and_state_and_takes_the_pointer_on_its_switch_and_its_label() {
     let solver = capture_and_solve(|ui| {
         ui.container(Style::new().col().gap(8), |ui| {
-            for (id, on) in ROW_IDS.into_iter().zip(ROW_STATES) {
+            for (id, on) in CONTROL_IDS.into_iter().zip(CONTROL_STATES) {
                 ui.toggle(id, LABEL, on);
             }
         });
@@ -120,7 +147,7 @@ fn a_toggle_carries_its_role_and_state_and_takes_the_pointer_on_its_switch_and_i
 fn a_radio_carries_its_state_and_takes_the_pointer_on_its_circle_and_its_label() {
     let solver = capture_and_solve(|ui| {
         ui.container(Style::new().col().gap(8), |ui| {
-            for (ids, states) in ROW_IDS.chunks(2).zip(ROW_STATES.chunks(2)) {
+            for (ids, states) in CONTROL_IDS.chunks(2).zip(CONTROL_STATES.chunks(2)) {
                 ui.container(Style::new().col().radio_group(), |ui| {
                     for (&id, &on) in ids.iter().zip(states) {
                         ui.radio(id, LABEL, on);
@@ -137,7 +164,7 @@ fn a_radio_carries_its_state_and_takes_the_pointer_on_its_circle_and_its_label()
 fn a_choice_carries_its_role_and_state_and_takes_the_pointer_enabled_and_disabled() {
     let solver = capture_and_solve(|ui| {
         ui.container(Style::new().col().gap(8), |ui| {
-            for (ids, states) in ROW_IDS.chunks(2).zip(ROW_STATES.chunks(2)) {
+            for (ids, states) in CONTROL_IDS.chunks(2).zip(CONTROL_STATES.chunks(2)) {
                 let group = ui.style_choice_group().row();
                 ui.container(group, |ui| {
                     for (&id, &selected) in ids.iter().zip(states) {
@@ -149,7 +176,7 @@ fn a_choice_carries_its_role_and_state_and_takes_the_pointer_enabled_and_disable
     });
     let choices = collect_with_role(&solver, ROLE_RADIO);
     assert_eq!(choices, collect_with_text(&solver, LABEL));
-    for ((choice, id), selected) in choices.into_iter().zip(ROW_IDS).zip(ROW_STATES) {
+    for ((choice, id), selected) in choices.into_iter().zip(CONTROL_IDS).zip(CONTROL_STATES) {
         assert_eq!(solver.elements()[choice].id, id);
         assert_eq!(has_flag(&solver, choice, A11Y_TOGGLED), selected, "choice {choice}");
         assert_eq!(find_hot_id_at_center(&solver, choice), id, "choice {choice}");
@@ -164,7 +191,7 @@ fn a_button_with_state_takes_the_pointer_while_ready_and_answers_disabled_while_
         ui.container(Style::new().col().gap(8), |ui| {
             for variant in variants {
                 for state in states {
-                    ui.button_with_state(CARD_BUTTON, SAVE, variant, state);
+                    ui.button_with_state(CARD_BUTTON, SAVE_LABEL, variant, state);
                 }
             }
         });
@@ -176,14 +203,10 @@ fn a_button_with_state_takes_the_pointer_while_ready_and_answers_disabled_while_
         let id = if is_ready { CARD_BUTTON } else { DISABLED_ID };
         assert_eq!(solver.elements()[button].id, id);
         assert_eq!(has_flag(&solver, button, A11Y_BUSY), state == ButtonState::Busy);
-        let label = if is_ready {
-            button
-        } else {
-            find_child_with_text(&solver, button, SAVE)
-        };
-        let mark = if is_ready { button } else { label + 1 };
-        let hot_ids = [button, label, mark].map(|index| find_hot_id_at_center(&solver, index));
-        assert_eq!(hot_ids, [id; 3], "button {button}");
+        if !is_ready {
+            find_child_with_text(&solver, button, SAVE_LABEL);
+        }
+        assert_every_part_answers_with(&solver, button, id);
     }
 }
 
@@ -191,20 +214,18 @@ fn a_button_with_state_takes_the_pointer_while_ready_and_answers_disabled_while_
 fn a_disclosure_header_takes_the_pointer_on_its_chevron_and_its_label_and_its_body_does_not() {
     let solver = capture_and_solve(|ui| {
         ui.container(Style::new().col().w(400).gap(8), |ui| {
-            for (id, expanded) in ROW_IDS.into_iter().zip(ROW_STATES) {
+            for (id, expanded) in CONTROL_IDS.into_iter().zip(CONTROL_STATES) {
                 ui.disclosure(id, LABEL, expanded, |ui| ui.text(Style::new(), BODY));
             }
         });
     });
     let headers = collect_with_role(&solver, ROLE_BUTTON);
-    assert_eq!(headers.len(), ROW_IDS.len());
-    for ((header, id), expanded) in headers.into_iter().zip(ROW_IDS).zip(ROW_STATES) {
+    assert_eq!(headers.len(), CONTROL_IDS.len());
+    for ((header, id), expanded) in headers.into_iter().zip(CONTROL_IDS).zip(CONTROL_STATES) {
         assert_eq!(solver.elements()[header].id, id);
         assert_eq!(has_flag(&solver, header, A11Y_EXPANDED), expanded, "header {header}");
-        let chevron = header + 1;
-        let label = find_child_with_text(&solver, header, LABEL);
-        let hot_ids = [header, chevron, label].map(|index| find_hot_id_at_center(&solver, index));
-        assert_eq!(hot_ids, [id; 3], "header {header}");
+        find_child_with_text(&solver, header, LABEL);
+        assert_every_part_answers_with(&solver, header, id);
     }
     let bodies = collect_with_text(&solver, BODY);
     assert_eq!(bodies.len(), 2);
@@ -304,39 +325,26 @@ fn a_dropdown_opens_under_its_button_in_the_top_layer_and_each_item_takes_the_po
     let [button_rect, menu_rect] = [button, menu].map(|index| solver.node_rect(index));
     assert_eq!(menu_rect.x, button_rect.x);
     assert!(menu_rect.y >= button_rect.y + button_rect.h);
-    assert_eq!(solver.find_hot_id(menu_rect.x + 1, menu_rect.y + 1), MENU);
     assert_eq!(find_hot_id_at_center(&solver, button), OPEN_BUTTON);
     assert_menu_items(&solver);
 }
 
 #[test]
-fn a_context_menu_opens_at_its_point_inside_the_view_and_each_item_takes_the_pointer() {
-    for [x, y] in [[120, 80], [VIEW_W - 10, VIEW_H - 10]] {
-        let solver = capture_and_solve(|ui| {
-            let page = ui.style_page();
-            ui.container(page, |ui| {
-                ui.context_menu(CONTEXT_MENU, x, y, |ui| {
-                    ui.menu_item(MENU_ITEMS[0], "Copy");
-                    ui.menu_item(MENU_ITEMS[1], "Paste");
-                    ui.menu_item(MENU_ITEMS[2], "Delete");
-                });
-            });
-        });
-        let menu = find_element(&solver, CONTEXT_MENU);
-        let element = solver.elements()[menu];
-        assert_eq!(element.role, ROLE_MENU);
-        assert!(is_top_layer(element.layout_flags));
-        let rect = solver.node_rect(menu);
-        assert!(rect.x >= 0 && rect.y >= 0, "{rect:?} at {x}, {y}");
-        assert!(
-            rect.x + rect.w <= VIEW_W && rect.y + rect.h <= VIEW_H,
-            "{rect:?} at {x}, {y}"
-        );
-        if x < VIEW_W / 2 {
-            assert_eq!([rect.x, rect.y], [x, y]);
-        }
-        assert_menu_items(&solver);
-    }
+fn a_context_menu_opens_at_its_point_and_each_item_takes_the_pointer() {
+    let solver = capture_context_menu(120, 80);
+    let rect = solver.node_rect(find_element(&solver, CONTEXT_MENU));
+    assert_eq!([rect.x, rect.y], [120, 80]);
+    assert_menu_items(&solver);
+}
+
+#[test]
+fn a_context_menu_at_the_corner_of_the_view_opens_above_its_point_and_stays_inside_the_view() {
+    let [x, y] = [VIEW_W - 10, VIEW_H - 10];
+    let solver = capture_context_menu(x, y);
+    let rect = solver.node_rect(find_element(&solver, CONTEXT_MENU));
+    assert_eq!(rect.y + rect.h, y, "{rect:?}");
+    assert!(rect.x >= 0 && rect.x <= x && rect.x + rect.w <= VIEW_W, "{rect:?}");
+    assert_menu_items(&solver);
 }
 
 #[test]

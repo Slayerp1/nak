@@ -27,7 +27,7 @@ use crate::layout::{
     PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF, takes_pointer,
 };
 use crate::link::{ResolvedTarget, resolve_target};
-use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_event};
+use crate::net::test_support::{LOAD_WAIT, LocalServer, build_recording_client, connect_client, wait_for_event};
 use crate::net::{Fetched, LoadError, NetEvent, NetEventKind, RemoteAddress, Transports};
 use crate::os::startup::StartupTimer;
 use crate::pins::tests::build_memory_pins;
@@ -2738,6 +2738,110 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     assert!(names_render(&reloaded), "{}", read_banner(&reloaded));
     drop(server);
     fs::remove_dir_all(&dir).expect("remove the served directory");
+}
+
+// Catches a panic banner that names the panic handler where the function that panicked belongs, a chain that lists a
+// call the faulting function made and that returned, a fault in a function of the app that loses its own name, a
+// banner without a .sym that drops the callers of the fault, a Console without the callers, and an engine that leaves
+// other registers or another stack at the fault than the other one.
+#[test]
+fn a_crash_names_the_caller_of_the_panic_and_lists_the_callers_on_both_engines_with_and_without_its_sym() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("crash"), &TEST_KEY).expect("pack the crash ELF");
+    let table = packed.symbol_table.expect("crash has functions");
+    let functions: Vec<(u32, u32, &str)> = (table.lines())
+        .filter_map(|line| {
+            let (address, rest) = line.split_once(' ')?;
+            let (size, name) = rest.split_once(' ')?;
+            Some((u32::from_str_radix(address, 16).ok()?, size.parse().ok()?, name))
+        })
+        .collect();
+    let find_holder = |pc: u32| {
+        (functions.iter())
+            .filter(|&&(address, size, _)| pc.wrapping_sub(address) < size)
+            .min_by_key(|&&(_, size, _)| size)
+            .map(|&(_, _, name)| name)
+    };
+    let dir = env::temp_dir().join(format!("nak-pipeline-fault-callers-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create the guest directory");
+    fs::write(dir.join("named.nak"), &packed.image).expect("write the image");
+    fs::write(dir.join("named.sym"), &table).expect("write the symbol table");
+    fs::write(dir.join("bare.nak"), &packed.image).expect("write the image without its table");
+
+    let (net, _sent) = build_recording_client();
+    let read_hex = |text: &str| u32::from_str_radix(&text[2..10], 16).expect("8 hex digits after 0x");
+    let crash = |file: &str, route: &str, uses_interpreter: bool| {
+        let mut view = View::open_file(&dir.join(file), route).expect("open the crash guest");
+        if uses_interpreter {
+            view.switch_engine();
+        }
+        let uses_jit = view.guest().expect("a guest View").uses_jit();
+        assert_eq!(uses_jit, cfg!(target_arch = "x86_64") && !uses_interpreter);
+        view.render(FrameContext::default(), &mut FrameTimings::default());
+        view.request_fault_symbol(&net, &mut build_memory_pins());
+        let banner = view.build_banner().expect("the guest stopped").text;
+        let pc = read_hex(banner.split_once(" at pc ").expect(&banner).1);
+        let lines = view.console().lines().iter().map(|line| line.text.clone());
+        let callers = lines
+            .filter_map(|line| Some((read_hex(line.strip_prefix("Called from ")?), line)))
+            .collect::<Vec<_>>();
+        let fault_function = find_holder(pc).expect("the fault lies in a function");
+        for (caller, line) in &callers {
+            assert_ne!(find_holder(*caller), Some(fault_function), "{route}: {line}");
+        }
+        (banner, pc, callers)
+    };
+    let panicking = "crash::unwrap_missing_value";
+    let writing = "crash::write_through_null_pointer";
+    let mut banners = [Vec::new(), Vec::new()];
+    for (uses_interpreter, banners) in [false, true].into_iter().zip(&mut banners) {
+        let (banner, pc, callers) = crash("named.nak", "/panic", uses_interpreter);
+        let caller = banner.split_once(", called from ").expect(&banner).1;
+        assert_ne!(find_holder(pc), Some(panicking), "{banner}");
+        assert_eq!(find_holder(read_hex(caller)), Some(panicking), "{banner}");
+        assert!(caller.contains(&format!(" ({panicking}+0x")), "{banner}");
+        let names_panicking = |(_, line): &(u32, String)| line.contains(&format!(" ({panicking}+0x"));
+        assert!(callers.iter().any(names_panicking), "{callers:?}");
+        banners.push(banner);
+
+        let (banner, pc, callers) = crash("named.nak", "/null-write", uses_interpreter);
+        assert_eq!(find_holder(pc), Some(writing), "{banner}");
+        assert!(
+            banner.contains(&format!(" ({writing}+0x")) && !banner.contains("called from"),
+            "{banner}"
+        );
+        let (caller, line) = callers.first().expect("the null write has a caller");
+        let caller_function = find_holder(*caller).expect("the caller lies in a function");
+        assert!(line.contains(&format!(" ({caller_function}+0x")), "{line}");
+        banners.push(banner);
+
+        for (route, fault_function) in [("/panic", panicking), ("/null-write", writing)] {
+            let (banner, _, callers) = crash("bare.nak", route, uses_interpreter);
+            let chain = banner
+                .split_once(" at pc ")
+                .and_then(|(_, at)| at.split_once(" in build "));
+            let pcs = chain.expect(&banner).0.split(" < ").map(read_hex).collect::<Vec<_>>();
+            let holders = pcs[1..].iter().map(|&pc| find_holder(pc)).collect::<Vec<_>>();
+            assert!(holders.iter().all(Option::is_some), "{route}: {banner}");
+            if route == "/panic" {
+                assert!(holders.contains(&Some(fault_function)), "{route}: {banner}");
+            } else {
+                assert!(
+                    !holders.is_empty() && !holders.contains(&Some(fault_function)),
+                    "{route}: {banner}"
+                );
+            }
+            assert_eq!(callers.len(), pcs.len() - 1, "{route}: {callers:?}");
+            assert!(
+                callers.iter().all(|(_, line)| !line.contains('(')),
+                "{route}: {callers:?}"
+            );
+            banners.push(banner);
+        }
+    }
+    assert_eq!(banners[0], banners[1]);
+    fs::remove_dir_all(&dir).expect("remove the guest directory");
 }
 
 // Catches an overflow that leaves half an element or text behind, a heap counter that starts again between frames, a

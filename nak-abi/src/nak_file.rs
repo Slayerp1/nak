@@ -395,7 +395,7 @@ pub struct TlvMetadata<'a> {
     pub sym_hash         : Option<&'a [u8; SYM_HASH_BYTES]>,
 }
 
-/// The function of a `.sym` symbol table that `find_symbol` found for an address.
+/// The function of a `.sym` symbol table that `find_symbols` found for an address.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FoundSymbol<'a> {
@@ -403,6 +403,8 @@ pub struct FoundSymbol<'a> {
     pub name: &'a str,
     /// The bytes from the start of the function to the address.
     pub offset: u32,
+    /// The bytes the function covers.
+    pub size: u32,
 }
 
 /// Byte offsets of every guest section inside the 4 GB Arena, derived only from `NakHeader` sizes.
@@ -740,24 +742,29 @@ pub fn is_symbol_name(name: &[u8]) -> bool {
         && !name.windows(2).any(|pair| pair == b"  ")
 }
 
-/// Finds the innermost function of a `.sym` symbol table whose range covers `pc`. A line that does not parse as
-/// `<hex addr> <dec size> <name>` with a name that `is_symbol_name` accepts is skipped. It does not check which build
+/// Writes into `found[i]` the innermost function of a `.sym` symbol table whose range covers `pcs[i]`, or `None`, in
+/// one pass over the table. A line that does not parse as `<hex addr> <dec size> <name>` with a name that
+/// `is_symbol_name` accepts is skipped, and a table that is not UTF-8 finds no function. It does not check which build
 /// the table belongs to, so the caller compares its SHA-256 with `NakEnvelope::sym_hash` first.
-pub fn find_symbol(table: &[u8], pc: u32) -> Option<FoundSymbol<'_>> {
-    let mut innermost: Option<SymbolLine<'_>> = None;
-    for line in core::str::from_utf8(table).ok()?.lines() {
-        let Some(symbol) = parse_symbol_line(line) else {
-            continue;
-        };
-        let contains_pc = (pc.checked_sub(symbol.addr)).is_some_and(|offset| offset < symbol.size);
-        if contains_pc && innermost.is_none_or(|kept| symbol.is_inside(&kept)) {
-            innermost = Some(symbol);
+pub fn find_symbols<'a>(table: &'a [u8], pcs: &[u32], found: &mut [Option<FoundSymbol<'a>>]) {
+    found.fill(None);
+    let Ok(text) = core::str::from_utf8(table) else {
+        return;
+    };
+    for symbol in text.lines().filter_map(parse_symbol_line) {
+        for (&pc, kept) in pcs.iter().zip(found.iter_mut()) {
+            let Some(offset) = pc.checked_sub(symbol.addr).filter(|&offset| offset < symbol.size) else {
+                continue;
+            };
+            if kept.is_none_or(|kept| symbol.is_inside(kept.size, pc - kept.offset)) {
+                *kept = Some(FoundSymbol {
+                    name: symbol.name,
+                    offset,
+                    size: symbol.size,
+                });
+            }
         }
     }
-    innermost.map(|symbol| FoundSymbol {
-        name: symbol.name,
-        offset: pc - symbol.addr,
-    })
 }
 
 const fn align_up(x: u32, alignment: u32) -> u32 {
@@ -810,8 +817,8 @@ struct SymbolLine<'a> {
 }
 
 impl SymbolLine<'_> {
-    fn is_inside(&self, other: &Self) -> bool {
-        self.size < other.size || (self.size == other.size && self.addr > other.addr)
+    fn is_inside(&self, other_size: u32, other_addr: u32) -> bool {
+        self.size < other_size || (self.size == other_size && self.addr > other_addr)
     }
 }
 

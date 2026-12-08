@@ -4,7 +4,7 @@ use std::string::{String, ToString};
 use std::vec;
 
 use crate::nak_file::{
-    MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_TITLE_BYTES, NakHeader, SectionLayout, find_symbol,
+    MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_TITLE_BYTES, NakHeader, SectionLayout, find_symbols,
     is_forbidden_metadata_char, is_symbol_name, parse_nak_envelope, parse_trailing_tlv,
 };
 use crate::rotation::{MAX_KEY_CHAIN_BYTES, MIN_KEY_CHAIN_BYTES};
@@ -209,10 +209,15 @@ pub fn check_envelope(data: &[u8]) {
             }
         }
         2 => {
-            if let Some((pc, table)) = rest.split_first_chunk()
-                && let Some(found) = find_symbol(table, u32::from_le_bytes(*pc))
+            if let Some((first, rest)) = rest.split_first_chunk()
+                && let Some((second, table)) = rest.split_first_chunk()
             {
-                assert!(is_symbol_name(found.name.as_bytes()));
+                let pcs = [u32::from_le_bytes(*first), u32::from_le_bytes(*second)];
+                let mut found = [None; 2];
+                find_symbols(table, &pcs, &mut found);
+                for found in found.iter().flatten() {
+                    assert!(is_symbol_name(found.name.as_bytes()) && found.offset < found.size);
+                }
             }
         }
         _ => {

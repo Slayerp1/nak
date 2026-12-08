@@ -15,7 +15,7 @@ use std::vec;
 use ed25519_dalek::VerifyingKey;
 
 use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name};
-use nak_abi::nak_file::{BUILD_ID_BYTES, MAX_IMAGE_BYTES, MAX_SYM_BYTES, NakEnvelope, SYM_FILE_SUFFIX, find_symbol};
+use nak_abi::nak_file::{BUILD_ID_BYTES, MAX_IMAGE_BYTES, MAX_SYM_BYTES, NakEnvelope, SYM_FILE_SUFFIX, find_symbols};
 use nak_abi::rotation::has_chain_key;
 use nak_pack::{
     PackOptions, Packed, PublisherKeyFile, VerifiedImage, VerifyError, build_delegation_with_chain,
@@ -62,7 +62,7 @@ fn main() -> ExitCode {
         Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
         Ok(Action::WriteRotate { key, out }) => write_rotate(&key, &out),
         Ok(Action::Verify { nak, sym }) => verify_nak(&nak, sym.as_deref()),
-        Ok(Action::Symbolize { nak, pc, build, sym }) => symbolize(&nak, pc, build.as_deref(), sym.as_deref()),
+        Ok(Action::Symbolize { nak, pcs, build, sym }) => symbolize(&nak, &pcs, build.as_deref(), sym.as_deref()),
         Ok(Action::PrintHelp) => {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(format_help(supports_colors(&stdout)).as_bytes());
@@ -212,7 +212,7 @@ fn verify_nak(nak_path: &Path, sym_path: Option<&Path>) -> Result<String, String
     Ok(report)
 }
 
-fn symbolize(nak_path: &Path, pc: u32, build: Option<&str>, sym_path: Option<&Path>) -> Result<String, String> {
+fn symbolize(nak_path: &Path, pcs: &[u32], build: Option<&str>, sym_path: Option<&Path>) -> Result<String, String> {
     let image = read_nak(nak_path)?;
     let envelope = verify_image(&image)
         .map_err(|e| format_verify_error(nak_path, e))?
@@ -236,9 +236,13 @@ fn symbolize(nak_path: &Path, pc: u32, build: Option<&str>, sym_path: Option<&Pa
         Err(e) => return Err(format!("cannot read {}: {e}", sym_path.display())),
     };
     check_symbol_table(&envelope, &table, &sym_path)?;
-    let found = find_symbol(&table, pc)
-        .ok_or_else(|| format!("pc 0x{pc:08x} is outside the functions of {}", sym_path.display()))?;
-    Ok(format!("{}+0x{:x}", found.name, found.offset))
+    let mut found = vec![None; pcs.len()];
+    find_symbols(&table, pcs, &mut found);
+    let lines = pcs.iter().zip(found).map(|(&pc, found)| {
+        let found = found.ok_or_else(|| format!("pc 0x{pc:08x} is outside the functions of {}", sym_path.display()))?;
+        Ok(format!("{}+0x{:x}", found.name, found.offset))
+    });
+    Ok(lines.collect::<Result<Vec<_>, String>>()?.join("\n"))
 }
 
 fn check_symbol_table(envelope: &NakEnvelope<'_>, table: &[u8], sym_path: &Path) -> Result<(), String> {
@@ -424,7 +428,7 @@ enum Action {
     },
     Symbolize {
         nak: PathBuf,
-        pc: u32,
+        pcs: Vec<u32>,
         build: Option<String>,
         sym: Option<PathBuf>,
     },
@@ -562,12 +566,22 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
             nak: words.next().ok_or("verify requires a .nak path")?,
             sym: options.sym,
         },
-        Some("symbolize") => Action::Symbolize {
-            nak: words.next().ok_or("symbolize requires a .nak path")?,
-            pc: parse_pc(&words.next().ok_or("symbolize requires a pc")?)?,
-            build: options.build.map(|text| parse_build_id(&text)).transpose()?,
-            sym: options.sym,
-        },
+        Some("symbolize") => {
+            let nak = words.next().ok_or("symbolize requires a .nak path")?;
+            let mut pcs = Vec::new();
+            for word in words.by_ref() {
+                parse_pcs(&word, &mut pcs)?;
+            }
+            if pcs.is_empty() {
+                return Err("symbolize requires a pc".to_owned());
+            }
+            Action::Symbolize {
+                nak,
+                pcs,
+                build: options.build.map(|text| parse_build_id(&text)).transpose()?,
+                sym: options.sym,
+            }
+        }
         _ => Action::WriteDelegate(parse_delegate(options)?),
     };
     match words.next() {
@@ -612,13 +626,20 @@ fn parse_delegate(options: Options) -> Result<Delegate, String> {
     })
 }
 
-fn parse_pc(word: &Path) -> Result<u32, String> {
+fn parse_pcs(word: &Path, pcs: &mut Vec<u32>) -> Result<(), String> {
     let text = word.to_string_lossy();
-    let digits = (text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))).unwrap_or(&text);
-    u32::from_str_radix(digits, 16)
-        .ok()
-        .filter(|_| !digits.starts_with('+'))
-        .ok_or_else(|| format!("expected a hex pc such as 0x0001a2c4, got '{text}'"))
+    for token in text
+        .split(|c: char| c.is_whitespace() || c == '<')
+        .filter(|token| !token.is_empty())
+    {
+        let digits = (token.strip_prefix("0x").or_else(|| token.strip_prefix("0X"))).unwrap_or(token);
+        let pc = u32::from_str_radix(digits, 16)
+            .ok()
+            .filter(|_| !digits.starts_with('+'))
+            .ok_or_else(|| format!("expected a hex pc such as 0x0001a2c4, got '{token}'"))?;
+        pcs.push(pc);
+    }
+    Ok(())
 }
 
 fn parse_build_id(text: &str) -> Result<String, String> {
@@ -716,8 +737,12 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {}              Print the function and offset of <pc> from the .sym of <nak>",
+        "  {}              Print the function and offset of each <pc> from the .sym of <nak>, one line each",
         name("symbolize")
+    );
+    let _ = writeln!(
+        help,
+        "                         Quote a chain from the crash banner as one argument, such as \"0x00010010 < 0x00010044\""
     );
     let _ = writeln!(help);
     let _ = writeln!(help, "{}", heading("OPTIONS"));
@@ -769,7 +794,7 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc> [{build} <id>] [{sym} <file>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
@@ -989,12 +1014,12 @@ mod tests {
         fs::write(&sym.0, SYMBOL_TABLE).unwrap();
         let without_record = format!("{}: its .nak does not hold a symbol hash", sym.0.display());
         assert_eq!(verify_nak(&nak.0, None), Err(without_record.clone()));
-        assert_eq!(symbolize(&nak.0, ARENA_CODE_OFFSET, None, None), Err(without_record));
+        assert_eq!(symbolize(&nak.0, &[ARENA_CODE_OFFSET], None, None), Err(without_record));
         fs::remove_file(&sym.0).unwrap();
         let line = verify_nak(&nak.0, None).unwrap();
         let without_hash = format!("{}: does not hold a symbol hash", nak.0.display());
         assert!(line.ends_with(&without_hash), "{line}");
-        assert_eq!(symbolize(&nak.0, ARENA_CODE_OFFSET, None, None), Err(without_hash));
+        assert_eq!(symbolize(&nak.0, &[ARENA_CODE_OFFSET], None, None), Err(without_hash));
     }
 
     #[test]
@@ -1102,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn symbolize_names_the_function_of_a_pc_only_for_the_build_and_the_table_of_the_nak() {
+    fn symbolize_names_the_function_of_each_pc_only_for_the_build_and_the_table_of_the_nak() {
         let nak = TempFile::new("symbolize.nak");
         let sym = TempFile::new("symbolize.sym");
         let kept = TempFile::new("kept-elsewhere.sym");
@@ -1113,19 +1138,19 @@ mod tests {
         let build_id = format_build_id(&header);
         let pc = ARENA_CODE_OFFSET + 2;
         assert_eq!(
-            symbolize(&nak.0, pc, Some(&build_id), None).as_deref(),
-            Ok("nak_render+0x2")
+            symbolize(&nak.0, &[pc, ARENA_CODE_OFFSET], Some(&build_id), None).as_deref(),
+            Ok("nak_render+0x2\nnak_render+0x0")
         );
         let other_id = format!("{:08x}", u32::from_str_radix(&build_id, 16).unwrap() ^ 1);
         assert_eq!(
-            symbolize(&nak.0, pc, Some(&other_id), None),
+            symbolize(&nak.0, &[pc], Some(&other_id), None),
             Err(format!(
                 "--build {other_id} does not match {}, which is build {build_id}",
                 nak.0.display()
             ))
         );
         assert_eq!(
-            symbolize(&nak.0, pc + 0x100, None, None),
+            symbolize(&nak.0, &[pc, pc + 0x100], None, None),
             Err(format!(
                 "pc 0x{:08x} is outside the functions of {}",
                 pc + 0x100,
@@ -1134,33 +1159,37 @@ mod tests {
         );
         fs::write(&sym.0, SYMBOL_TABLE.replace("nak_render", "nak_paint")).unwrap();
         assert_eq!(
-            symbolize(&nak.0, pc, None, None),
+            symbolize(&nak.0, &[pc], None, None),
             Err(format!("{}: from another build", sym.0.display()))
         );
         fs::remove_file(&sym.0).unwrap();
         fs::write(&kept.0, SYMBOL_TABLE).unwrap();
         assert_eq!(
-            symbolize(&nak.0, pc, None, Some(&kept.0)).as_deref(),
+            symbolize(&nak.0, &[pc], None, Some(&kept.0)).as_deref(),
             Ok("nak_render+0x2")
         );
         let absent = TempFile::new("absent-symbolize.sym");
-        let named_missing = symbolize(&nak.0, pc, None, Some(&absent.0)).unwrap_err();
+        let named_missing = symbolize(&nak.0, &[pc], None, Some(&absent.0)).unwrap_err();
         let cannot_read = format!("cannot read {}", absent.0.display());
         assert!(named_missing.starts_with(&cannot_read), "{named_missing}");
 
         assert!(matches!(
             parse(&["symbolize", "a.nak", "0x0001A2C4", "--build", "3F9A12C0", "--sym", "kept.sym"]),
-            Ok(Action::Symbolize { pc: 0x1a2c4, build: Some(build), sym: Some(sym), .. })
-                if build == "3f9a12c0" && sym.as_os_str() == "kept.sym"
+            Ok(Action::Symbolize { pcs, build: Some(build), sym: Some(sym), .. })
+                if pcs == [0x1a2c4] && build == "3f9a12c0" && sym.as_os_str() == "kept.sym"
         ));
         assert!(matches!(
-            parse(&["symbolize", "a.nak", "1a2c4"]),
+            parse(&["symbolize", "a.nak", "1a2c4", "0x00010010 < 0x0001000c<0x00010044"]),
             Ok(Action::Symbolize {
-                pc: 0x1a2c4,
+                pcs,
                 build: None,
                 sym: None,
                 ..
-            })
+            }) if pcs == [0x1a2c4, 0x10010, 0x1000c, 0x10044]
+        ));
+        assert!(matches!(
+            parse(&["symbolize", "a.nak"]),
+            Err(message) if message == "symbolize requires a pc"
         ));
         assert!(matches!(
             parse(&["symbolize", "a.nak", "0x1a2c4", "--build", "3f9a"]),

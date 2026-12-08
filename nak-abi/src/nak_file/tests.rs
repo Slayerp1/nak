@@ -54,17 +54,25 @@ fn metadata_refuses_ignorable_characters_and_keeps_the_ones_emoji_and_scripts_ne
 }
 
 #[test]
-fn only_a_printable_name_of_the_innermost_function_over_the_pc_is_found() {
+fn only_a_printable_name_of_the_innermost_function_over_each_pc_is_found() {
+    let find_all = |table: &str, pcs: &[u32]| {
+        let mut found = [None; 3];
+        find_symbols(table.as_bytes(), pcs, &mut found[..pcs.len()]);
+        found.map(|found| found.map(|found| (found.name.to_owned(), found.offset)))
+    };
     let find = |lines: &[&str]| {
         let mut table = lines.join("\n");
         table.push('\n');
-        find_symbol(table.as_bytes(), PC).map(|found| (found.name.to_owned(), found.offset))
+        find_all(&table, &[PC])[0].clone()
     };
     let nested = ["00001000 64 outer", "00001008 16 inner", "00001010 0 empty"];
     assert_eq!(find(&nested), Some(("inner".to_owned(), 8)));
+    assert_eq!(
+        find_all(&nested.join("\n"), &[PC, 0x1004, 0x2000]),
+        [Some(("inner".to_owned(), 8)), Some(("outer".to_owned(), 4)), None]
+    );
     let crlf = nested.join("\r\n");
-    let found = find_symbol(crlf.as_bytes(), PC).map(|found| found.name);
-    assert_eq!(found, Some("inner"));
+    assert_eq!(find_all(&crlf, &[PC])[0], Some(("inner".to_owned(), 8)));
     let trait_method = "<app::Card as app::Widget>::draw";
     assert_eq!(
         find(&[&format!("00001000 64 {trait_method}")]),

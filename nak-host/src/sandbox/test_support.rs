@@ -8,8 +8,8 @@ use std::mem::offset_of;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
-pub(crate) use super::interpreter::{A0, A7, EBREAK, ECALL, UNIMP};
-use super::interpreter::{Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_REG, OP_STORE, RA};
+pub(crate) use super::interpreter::{A0, A7, EBREAK, ECALL, RA, UNIMP};
+use super::interpreter::{Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_REG, OP_STORE};
 #[cfg(target_arch = "x86_64")]
 use super::jit::NativeCode;
 use super::{GuestFault, MmuSandbox, VerifiedNak, verify_nak};

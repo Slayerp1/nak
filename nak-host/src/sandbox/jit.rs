@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::interpreter::{
     Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_MISC_MEM, OP_REG, OP_STORE, decode_opcode,
-    find_target_index, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u, rd, rs1, rs2,
+    find_paired_jump_target, find_target_index, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u, rd, rs1, rs2,
 };
 use super::os::{self, native_code};
 use super::{CRASH_DIR, GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
@@ -867,19 +867,6 @@ fn calculate_loop_lengths(words: &[u32]) -> Vec<u32> {
         }
     }
     loop_lengths
-}
-
-fn find_paired_jump_target(words: &[u32], index: u32) -> Option<u32> {
-    let at = index as usize;
-    let [auipc, jalr]: [u32; 2] = words.get(at..at + 2)?.try_into().ok()?;
-    let is_pair = decode_opcode(auipc) == OP_AUIPC
-        && rd(auipc) != 0
-        && decode_opcode(jalr) == OP_JALR
-        && funct3(jalr) == 0
-        && rs1(jalr) == rd(auipc);
-    let pc = ARENA_CODE_OFFSET + 4 * index;
-    let target = pc.wrapping_add(imm_u(auipc)).wrapping_add(imm_i(jalr)) & !1;
-    find_target_index(target, words.len() as u32).filter(|_| is_pair)
 }
 
 fn rank_registers(words: &[u32]) -> Vec<usize> {

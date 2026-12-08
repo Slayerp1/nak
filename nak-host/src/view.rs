@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read};
+use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,14 +32,14 @@ use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{CatalogPage, HostPage, build_pin_failure_page, build_status_page};
 use crate::pins::{HostPin, KeyStatus, PinExpectation, PinStore, PublisherKey, parse_app_identity};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
-use crate::sandbox::{GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
+use crate::sandbox::{FaultCallers, GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
 use crate::scroll::{
     HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SavedScroll, ScrollStates, ScrollTarget, ScrollThumb, Scrollbar,
     VERTICAL, calculate_glide_start,
 };
 use crate::settings::SettingsState;
-use crate::symbols::{FaultLookup, find_fault_symbol, read_fault_symbol};
+use crate::symbols::{FaultLookup, FrameSymbol, find_fault_symbols, read_fault_symbols};
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TooltipState;
 use crate::typed_address::TypedAddress;
@@ -2390,16 +2391,22 @@ impl View {
         let ViewSource::Guest(guest) = &mut self.source else {
             return;
         };
-        guest.fault_symbol = match (&guest.fault_symbol, &guest.address) {
-            (FaultSymbol::Fetched(table), _) => FaultSymbol::from(find_fault_symbol(table, &lookup)),
-            (FaultSymbol::Unresolved, GuestAddress::File { path, .. }) => {
-                FaultSymbol::from(read_fault_symbol(path, &lookup))
+        let symbols = match (&guest.fault_symbol, &guest.address) {
+            (FaultSymbol::Fetched(table), _) => find_fault_symbols(table, &lookup),
+            (FaultSymbol::Unresolved, GuestAddress::File { path, .. }) => read_fault_symbols(path, &lookup),
+            (FaultSymbol::Unresolved, GuestAddress::Remote(remote)) if lookup.sym_hash.is_some() => {
+                match start_symbol_fetch(remote, guest.slug(), net, pins) {
+                    FaultSymbol::Missing => Vec::new(),
+                    fetching => {
+                        guest.fault_symbol = fetching;
+                        return;
+                    }
+                }
             }
-            (FaultSymbol::Unresolved, GuestAddress::Remote(remote)) => {
-                start_symbol_fetch(remote, guest.slug(), net, pins)
-            }
-            _ => return,
+            (FaultSymbol::Unresolved | FaultSymbol::Missing, _) => Vec::new(),
+            (FaultSymbol::LookingUp { .. } | FaultSymbol::Resolved(_), _) => return,
         };
+        self.apply_fault_symbols(&lookup.pcs, symbols);
     }
 
     /// Queues the completed call for `ticket` on this View's guest and returns `true` if the ticket belonged to it. The
@@ -2549,14 +2556,19 @@ impl View {
 
     pub fn finish_symbol_table(&mut self, table: Option<Vec<u8>>) {
         let lookup = self.find_fault_lookup();
-        if let ViewSource::Guest(guest) = &mut self.source
-            && matches!(guest.fault_symbol, FaultSymbol::LookingUp { .. })
-        {
-            guest.fault_symbol = match (table, lookup) {
-                (Some(table), Some(lookup)) => FaultSymbol::from(find_fault_symbol(&table, &lookup)),
-                (Some(table), None) => FaultSymbol::Fetched(table),
-                (None, _) => FaultSymbol::Missing,
-            };
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return;
+        };
+        if !matches!(guest.fault_symbol, FaultSymbol::LookingUp { .. }) {
+            return;
+        }
+        match (table, lookup) {
+            (table, Some(lookup)) => {
+                let symbols = table.map_or_else(Vec::new, |table| find_fault_symbols(&table, &lookup));
+                self.apply_fault_symbols(&lookup.pcs, symbols);
+            }
+            (Some(table), None) => guest.fault_symbol = FaultSymbol::Fetched(table),
+            (None, None) => guest.fault_symbol = FaultSymbol::Missing,
         }
     }
 
@@ -3559,22 +3571,56 @@ impl View {
         let (ViewSource::Guest(guest), ViewState::Failed(ViewError::Guest(fault))) = (&self.source, &self.state) else {
             return None;
         };
+        let callers = guest.fault_callers().map_or(&[][..], |callers| &callers.pcs);
         Some(FaultLookup {
-            sym_hash: guest.sym_hash?,
-            pc: fault.pc,
+            sym_hash: guest.sym_hash,
+            pcs: iter::once(fault.pc).chain(callers.iter().copied()).collect(),
         })
+    }
+
+    fn apply_fault_symbols(&mut self, pcs: &[u32], symbols: Vec<Option<FrameSymbol>>) {
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return;
+        };
+        let symbols = symbols.into_iter().chain(iter::repeat_with(|| None));
+        let mut frames: Vec<FaultFrame> = (pcs.iter().zip(symbols))
+            .map(|(&pc, symbol)| FaultFrame { pc, symbol })
+            .collect();
+        let leaf_call_target = guest.fault_callers().and_then(|callers| callers.leaf_call_target);
+        if let Some(target) = leaf_call_target
+            && let Some(FaultFrame {
+                pc,
+                symbol: Some(symbol),
+            }) = frames.first()
+            && target != pc - symbol.offset()
+            && frames.len() > 1
+        {
+            frames.remove(1);
+        }
+        let Some((at, callers)) = frames.split_first() else {
+            return;
+        };
+        guest.fault_symbol = FaultSymbol::Resolved(format_fault_place(at, callers));
+        self.console.push_host(&format!("Stopped at pc {}", at.format()));
+        for caller in callers {
+            self.console.push_host(&format!("Called from {}", caller.format()));
+        }
     }
 
     fn format_location(&self, pc: u32) -> String {
         let ViewSource::Guest(guest) = &self.source else {
-            return format!("pc 0x{pc:08x}");
+            return format_call_chain(pc, iter::empty());
         };
         let build_id = encode_build_id_hex(&guest.read_header().signature);
         let build_id = std::str::from_utf8(&build_id).expect("ASCII hex digits");
-        match &guest.fault_symbol {
-            FaultSymbol::Found(symbol) => format!("pc 0x{pc:08x} ({symbol}) in build {build_id}"),
-            _ => format!("pc 0x{pc:08x} in build {build_id}"),
-        }
+        let place = match &guest.fault_symbol {
+            FaultSymbol::Resolved(place) => Cow::Borrowed(place.as_str()),
+            _ => {
+                let callers = guest.fault_callers().map_or(&[][..], |callers| &callers.pcs);
+                Cow::Owned(format_call_chain(pc, callers.iter().copied()))
+            }
+        };
+        format!("{place} in build {build_id}")
     }
 }
 
@@ -3753,6 +3799,13 @@ impl Guest {
             route_count: None,
             has_push_activation: false,
             completion_writes: Vec::new(),
+        }
+    }
+
+    fn fault_callers(&self) -> Option<&FaultCallers> {
+        match &self.instance {
+            InstanceState::Ready { instance, .. } => Some(instance.fault_callers()),
+            _ => None,
         }
     }
 }
@@ -4138,13 +4191,21 @@ enum FaultSymbol {
     Unresolved,
     LookingUp { ticket: u64 },
     Fetched(Vec<u8>),
-    Found(String),
     Missing,
+    Resolved(String),
 }
 
-impl From<Option<String>> for FaultSymbol {
-    fn from(symbol: Option<String>) -> Self {
-        symbol.map_or(Self::Missing, Self::Found)
+struct FaultFrame {
+    pc: u32,
+    symbol: Option<FrameSymbol>,
+}
+
+impl FaultFrame {
+    fn format(&self) -> String {
+        match &self.symbol {
+            Some(symbol) => format!("{} ({symbol})", format_address(self.pc)),
+            None => format_address(self.pc),
+        }
     }
 }
 
@@ -4184,6 +4245,35 @@ fn start_symbol_fetch(remote: &RemoteAddress, slug: &str, net: &NetClient, pins:
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
     net.fetch_symbols(remote, pin, slug, ticket);
     FaultSymbol::LookingUp { ticket }
+}
+
+fn format_fault_place(at: &FaultFrame, callers: &[FaultFrame]) -> String {
+    let Some(symbol) = &at.symbol else {
+        return format_call_chain(at.pc, callers.iter().map(|caller| caller.pc));
+    };
+    let first_app_caller = callers
+        .iter()
+        .find(|caller| (caller.symbol.as_ref()).is_none_or(|symbol| !symbol.is_runtime()));
+    match first_app_caller {
+        Some(caller) if symbol.is_runtime() => {
+            format!(
+                "{}, called from {}",
+                format_call_chain(at.pc, iter::empty()),
+                caller.format()
+            )
+        }
+        _ => format!("pc {}", at.format()),
+    }
+}
+
+fn format_call_chain(pc: u32, callers: impl Iterator<Item = u32>) -> String {
+    callers.fold(format!("pc {}", format_address(pc)), |chain, caller| {
+        format!("{chain} < {}", format_address(caller))
+    })
+}
+
+fn format_address(pc: u32) -> String {
+    format!("0x{pc:08x}")
 }
 
 fn strip_image_extension(name: Cow<'_, str>) -> Cow<'_, str> {

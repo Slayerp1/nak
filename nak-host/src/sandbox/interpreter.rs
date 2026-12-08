@@ -10,8 +10,9 @@ use core::hint::cold_path;
 use super::{GuestFault, MmuSandbox, RETURN_SENTINEL_PC, SandboxTrap, VerifiedNak};
 use nak_abi::nak_file::ARENA_CODE_OFFSET;
 
-pub(super) const RA: usize = 1;
+pub(crate) const RA: usize = 1;
 pub(super) const SP: usize = 2;
+pub(super) const FP: usize = 8;
 pub(crate) const A0: usize = 10;
 pub(crate) const A7: usize = 17;
 pub(super) const OP_LUI: u32 = 0x37;
@@ -41,7 +42,6 @@ pub(super) struct Cpu {
 }
 
 impl Cpu {
-    #[cfg(target_arch = "x86_64")]
     pub(super) fn code_words(&self) -> &[u32] {
         &self.code[..self.code_len as usize]
     }
@@ -109,6 +109,28 @@ impl Cpu {
         self.registers[RA] = RETURN_SENTINEL_PC;
         self.registers[SP] = mem.layout.stack_top;
         self.registers[A0] = a0;
+    }
+
+    pub(super) fn is_call_at(&self, pc: u32) -> bool {
+        find_target_index(pc, self.code_len).is_some_and(|index| {
+            let insn = self.code[index as usize];
+            let is_link = match decode_opcode(insn) {
+                OP_JAL => true,
+                OP_JALR => funct3(insn) == 0,
+                _ => false,
+            };
+            is_link && rd(insn) == RA
+        })
+    }
+
+    pub(super) fn find_call_target(&self, call_pc: u32) -> Option<u32> {
+        let index = find_target_index(call_pc, self.code_len)?;
+        let insn = self.code[index as usize];
+        if decode_opcode(insn) == OP_JAL {
+            return Some(call_pc.wrapping_add(imm_j(insn)));
+        }
+        let target_index = find_paired_jump_target(self.code_words(), index.checked_sub(1)?)?;
+        Some(ARENA_CODE_OFFSET + 4 * target_index)
     }
 
     #[inline(always)]
@@ -317,6 +339,19 @@ pub(super) const fn imm_j(insn: u32) -> u32 {
 pub(super) fn find_target_index(target: u32, code_len: u32) -> Option<u32> {
     let index = target.wrapping_sub(ARENA_CODE_OFFSET) >> 2;
     (target & 3 == 0 && target >= ARENA_CODE_OFFSET && index < code_len).then_some(index)
+}
+
+pub(super) fn find_paired_jump_target(words: &[u32], index: u32) -> Option<u32> {
+    let at = index as usize;
+    let [auipc, jalr]: [u32; 2] = words.get(at..at + 2)?.try_into().ok()?;
+    let is_pair = decode_opcode(auipc) == OP_AUIPC
+        && rd(auipc) != 0
+        && decode_opcode(jalr) == OP_JALR
+        && funct3(jalr) == 0
+        && rs1(jalr) == rd(auipc);
+    let pc = ARENA_CODE_OFFSET + 4 * index;
+    let target = pc.wrapping_add(imm_u(auipc)).wrapping_add(imm_i(jalr)) & !1;
+    find_target_index(target, words.len() as u32).filter(|_| is_pair)
 }
 
 /// `M` extension with the RISC-V results for division by zero and `i32::MIN / -1` (no trap).

@@ -15,8 +15,8 @@ use nak_pack::derive_pubkey;
 use nakd::{BackendOptions, Reply, Router, Server, ServerLimits};
 
 use super::net_loop::{BUSY_RETRIES, LOWEST_BUSY_TOKEN_HALVES};
-use super::test_support::{DelayProxy, LocalServer, connect_client, create_folder, wait_for_result};
-use super::{CallRequest, CallResult, Fetched, LoadPayload, LoadResult, NetClient, RemoteAddress, Transports};
+use super::test_support::{DelayProxy, LocalServer, connect_client, create_folder, wait_for_event};
+use super::{CallRequest, CallResult, Fetched, NetClient, NetEvent, NetEventKind, RemoteAddress, Transports};
 use crate::measure::{measure, measure_timed_batch};
 use crate::pipeline::read_guest_elf;
 use crate::sandbox::test_support::{NOP, TEST_KEY, add_prefetch_record, sign_code};
@@ -97,7 +97,7 @@ fn measure_net_first_load_on_a_new_connection() {
                 .map(|_| {
                     // @INVARIANT A load to another origin starts the thread of each client, so the timed load holds
                     // the race and the whole handshake of its origin
-                    let clients: Vec<(NetClient, Receiver<LoadResult>)> = (0..NEW_CONNECTION_LOADS)
+                    let clients: Vec<(NetClient, Receiver<NetEvent>)> = (0..NEW_CONNECTION_LOADS)
                         .map(|_| {
                             let (net, loads) = connect_client(transports);
                             load(&net, &loads, &warm_remote, 1, image.len());
@@ -192,7 +192,7 @@ fn measure_net_busy_retries_of_a_page_of_16_actions() {
                 }
                 let mut failed = 0;
                 for _ in 0..PAGE_ACTIONS {
-                    let LoadPayload::Call(result) = wait_for_result(&loads).1 else {
+                    let NetEventKind::Call(result) = wait_for_event(&loads).1 else {
                         panic!("a call ends with the result of a call");
                     };
                     if result.outcome != CQE_OUTCOME_OK {
@@ -261,7 +261,7 @@ fn measure_net_an_action_of_16_mib_at_a_round_trip_of_120_ms() {
             net.call(&path.link, None, request, ticket);
             let result = loads.recv_timeout(UPLOAD_WAIT).expect("the action ends");
             assert_eq!(result.ticket, ticket);
-            let LoadPayload::Call(result) = result.payload else {
+            let NetEventKind::Call(result) = result.kind else {
                 panic!("an action ends with the result of a call");
             };
             assert_eq!(result.outcome, CQE_OUTCOME_OK);
@@ -476,7 +476,7 @@ fn measure_net_router_queries_embedded_and_behind_an_upstream() {
                 for _ in 0..UPSTREAM_QUERIES {
                     ticket += 1;
                     send_route_query(&net, &remote, ticket);
-                    let LoadPayload::Call(result) = wait_for_result(&loads).1 else {
+                    let NetEventKind::Call(result) = wait_for_event(&loads).1 else {
                         panic!("a call ends with the result of a call");
                     };
                     assert_eq!(result.outcome, CQE_OUTCOME_OK);
@@ -488,15 +488,15 @@ fn measure_net_router_queries_embedded_and_behind_an_upstream() {
 }
 
 /// Loads `remote` once and checks that the image of `len` bytes arrived.
-fn load(net: &NetClient, loads: &Receiver<LoadResult>, remote: &RemoteAddress, ticket: u64, len: usize) -> Loaded {
+fn load(net: &NetClient, loads: &Receiver<NetEvent>, remote: &RemoteAddress, ticket: u64, len: usize) -> Loaded {
     net.load(remote, None, ticket);
-    let (received, payload) = wait_for_result(loads);
+    let (received, kind) = wait_for_event(loads);
     assert_eq!(received, ticket);
-    let fetched = match payload {
-        LoadPayload::Load(Ok(Fetched::App(fetched))) => fetched,
-        LoadPayload::Load(Ok(Fetched::Catalog(_))) => panic!("load {ticket} returns a catalog"),
-        LoadPayload::Load(Err(error)) => panic!("load {ticket} fails with {error}"),
-        LoadPayload::Symbol(_) | LoadPayload::Call(_) | LoadPayload::PicturePrefix(_) => {
+    let fetched = match kind {
+        NetEventKind::Load(Ok(Fetched::App(fetched))) => fetched,
+        NetEventKind::Load(Ok(Fetched::Catalog(_))) => panic!("load {ticket} returns a catalog"),
+        NetEventKind::Load(Err(error)) => panic!("load {ticket} fails with {error}"),
+        NetEventKind::Symbols(_) | NetEventKind::Call(_) | NetEventKind::PicturePrefix(_) => {
             panic!("load {ticket} returns another kind of result")
         }
     };
@@ -509,17 +509,11 @@ fn load(net: &NetClient, loads: &Receiver<LoadResult>, remote: &RemoteAddress, t
 
 /// Loads `remote` and waits for the reply of its route, which comes with the ticket of the load for the app with the
 /// record and takes a `QUERY` sent when the image arrives for the app without it.
-fn load_with_route(
-    net: &NetClient,
-    loads: &Receiver<LoadResult>,
-    remote: &RemoteAddress,
-    ticket: u64,
-    has_record: bool,
-) {
+fn load_with_route(net: &NetClient, loads: &Receiver<NetEvent>, remote: &RemoteAddress, ticket: u64, has_record: bool) {
     net.load(remote, None, ticket);
-    let (received, payload) = wait_for_result(loads);
+    let (received, kind) = wait_for_event(loads);
     assert_eq!(received, ticket);
-    let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+    let NetEventKind::Load(Ok(Fetched::App(fetched))) = kind else {
         panic!("load {ticket} fails");
     };
     assert_eq!(fetched.has_route_payload, has_record);
@@ -527,9 +521,9 @@ fn load_with_route(
     if !has_record {
         send_route_query(net, remote, call_ticket);
     }
-    let (received, payload) = wait_for_result(loads);
+    let (received, kind) = wait_for_event(loads);
     assert_eq!(received, call_ticket);
-    let LoadPayload::Call(result) = payload else {
+    let NetEventKind::Call(result) = kind else {
         panic!("the query of the route ends with the result of a call");
     };
     assert_eq!((result.outcome, result.body.len()), (CQE_OUTCOME_OK, ROUTE_REPLY_BYTES));
@@ -586,9 +580,9 @@ fn fetch_page(site: &PictureSite, row: &PictureRow) -> PageTimes {
             held += pictures[next].len;
             next += 1;
         }
-        let (ticket, payload) = wait_for_result(&loads);
+        let (ticket, kind) = wait_for_event(&loads);
         let picture = &pictures[(ticket - FIRST_PAGE_TICKET) as usize];
-        let LoadPayload::Call(result) = payload else {
+        let NetEventKind::Call(result) = kind else {
             panic!("a picture ends with the result of a call");
         };
         if result.outcome != CQE_OUTCOME_OK || result.body.len() != picture.len {
@@ -609,16 +603,16 @@ fn fetch_page(site: &PictureSite, row: &PictureRow) -> PageTimes {
 
 fn fetch_picture(
     net: &NetClient,
-    loads: &Receiver<LoadResult>,
+    loads: &Receiver<NetEvent>,
     remote: &RemoteAddress,
     path: &str,
     len: usize,
     ticket: u64,
 ) -> CallResult {
     net.call(remote, None, build_picture_query(path), ticket);
-    let (received, payload) = wait_for_result(loads);
+    let (received, kind) = wait_for_event(loads);
     assert_eq!(received, ticket);
-    let LoadPayload::Call(result) = payload else {
+    let NetEventKind::Call(result) = kind else {
         panic!("a picture ends with the result of a call");
     };
     assert_eq!((result.outcome, result.body.len()), (CQE_OUTCOME_OK, len));

@@ -30,7 +30,7 @@ use crate::layout::{
 };
 use crate::link::address_preview::AddressParts;
 use crate::link::{ResolvedTarget, escape_target, resolve_target};
-use crate::net::{KeySource, LoadError, LoadPayload, LoadResult, NetClient, RemoteAddress, WakeProxy};
+use crate::net::{KeySource, LoadError, NetClient, NetEvent, NetEventKind, RemoteAddress, WakeProxy};
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
@@ -245,7 +245,7 @@ pub struct Shell {
     zoom_wheel_remainder   : f64,
     net                    : NetClient,
     pins                   : PinStore,
-    loads                  : Receiver<LoadResult>,
+    loads                  : Receiver<NetEvent>,
     pending_external       : Option<PendingExternal>,
     held_address           : Option<RemoteAddress>,
     external_sender        : Sender<ExternalFailure>,
@@ -496,10 +496,10 @@ impl Shell {
                 let Some(view_index) = views.iter().position(|view| view.holds_load_ticket(result.ticket)) else {
                     continue;
                 };
-                match result.payload {
+                match result.kind {
                     // @INVARIANT Only a View the load replaced gets an opening frame, so a plain failure and a route change
                     // of the same instance keep the inspected element and do not send a second environment event
-                    LoadPayload::Load(outcome) => {
+                    NetEventKind::Load(outcome) => {
                         let is_active = tab_index == self.active;
                         let view = &mut views[view_index];
                         let stages = self.has_drawn_frame;
@@ -517,8 +517,8 @@ impl Shell {
                             break;
                         }
                     }
-                    LoadPayload::Symbol(table) => views[view_index].finish_symbol_table(table),
-                    LoadPayload::Call(call) => {
+                    NetEventKind::Symbols(table) => views[view_index].finish_symbol_table(table),
+                    NetEventKind::Call(call) => {
                         let view = &mut views[view_index];
                         let is_staged = view
                             .staged()
@@ -530,7 +530,7 @@ impl Shell {
                         break;
                     }
                     // A prefix asks for a frame only when it changed the size of a picture
-                    LoadPayload::PicturePrefix(prefix) => {
+                    NetEventKind::PicturePrefix(prefix) => {
                         let view = &mut views[view_index];
                         let has_new_size = view.complete_picture_prefix(result.ticket, &prefix);
                         has_call_answer |= has_new_size && !view.is_hidden();

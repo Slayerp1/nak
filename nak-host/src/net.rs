@@ -1,5 +1,5 @@
 //! Background `nak/1` client running on a single `mio` thread over QUIC with TCP fallback, spawned on first remote load.
-//! Delivers `LoadResult` items over an `mpsc` channel and wakes the `winit` event loop through `WakeProxy`.
+//! Delivers `NetEvent` items over an `mpsc` channel and wakes the `winit` event loop through `WakeProxy`.
 #![forbid(unsafe_code)]
 
 use std::fmt;
@@ -141,7 +141,7 @@ impl CallResult {
 
 #[rustfmt::skip]
 #[derive(Debug)]
-pub struct FetchedBody {
+pub struct FetchedApp {
     pub body              : Vec<u8>,
     pub publisher         : PublisherIdentity,
     /// True when the request was sent in 0-RTT early data and accepted by the server.
@@ -228,7 +228,7 @@ impl CatalogApp {
 
 #[derive(Debug)]
 pub enum Fetched {
-    App(FetchedBody),
+    App(FetchedApp),
     Catalog(FetchedCatalog),
 }
 
@@ -356,14 +356,14 @@ pub enum KeySource {
     Server,
 }
 
-pub struct LoadResult {
+pub struct NetEvent {
     pub ticket: u64,
-    pub payload: LoadPayload,
+    pub kind: NetEventKind,
 }
 
-pub enum LoadPayload {
+pub enum NetEventKind {
     Load(Result<Fetched, LoadError>),
-    Symbol(Option<Vec<u8>>),
+    Symbols(Option<Vec<u8>>),
     Call(CallResult),
     /// Leading bytes of an in-flight path picture, emitted once past 64 KiB and again past 512 KiB so the main thread
     /// can read its dimensions early.
@@ -388,7 +388,7 @@ impl Transports {
 #[rustfmt::skip]
 #[derive(Clone)]
 pub struct NetClient {
-    results    : Sender<LoadResult>,
+    results    : Sender<NetEvent>,
     wake       : WakeProxy,
     transports : Transports,
     worker     : Arc<OnceLock<Option<Worker>>>,
@@ -396,7 +396,7 @@ pub struct NetClient {
 }
 
 impl NetClient {
-    pub fn new(results: Sender<LoadResult>, wake: WakeProxy) -> Self {
+    pub fn new(results: Sender<NetEvent>, wake: WakeProxy) -> Self {
         Self {
             results,
             wake,
@@ -436,8 +436,8 @@ impl NetClient {
         });
     }
 
-    /// Fetches a picture by path for a guest, delivering any early `LoadPayload::PicturePrefix` before the final
-    /// `LoadPayload::Call`.
+    /// Fetches a picture by path for a guest, delivering any early `NetEventKind::PicturePrefix` before the final
+    /// `NetEventKind::Call`.
     pub fn fetch_picture(
         &self,
         remote: &RemoteAddress,
@@ -526,7 +526,7 @@ impl NetClient {
     }
 
     #[cfg(test)]
-    pub fn with_transports(results: Sender<LoadResult>, wake: WakeProxy, transports: Transports) -> Self {
+    pub fn with_transports(results: Sender<NetEvent>, wake: WakeProxy, transports: Transports) -> Self {
         Self {
             results,
             wake,
@@ -540,7 +540,7 @@ impl NetClient {
     /// or a socket.
     #[cfg(test)]
     pub(crate) fn with_simulated_loop(
-        results: Sender<LoadResult>,
+        results: Sender<NetEvent>,
         clock: Arc<dyn Clock>,
         draw_wait: fn(Duration) -> Duration,
         transports: Transports,
@@ -564,7 +564,7 @@ impl NetClient {
     }
 
     #[cfg(test)]
-    pub fn idle(results: Sender<LoadResult>, wake: WakeProxy) -> Self {
+    pub fn idle(results: Sender<NetEvent>, wake: WakeProxy) -> Self {
         let client = Self::new(results, wake);
         let _ = client.worker.set(None);
         client
@@ -583,7 +583,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(results: Sender<LoadResult>, wake: WakeProxy, transports: Transports) -> Option<Self> {
+    fn spawn(results: Sender<NetEvent>, wake: WakeProxy, transports: Transports) -> Option<Self> {
         let (commands, received) = mpsc::channel();
         let net_loop = match NetLoop::new(received, results, wake, transports) {
             Ok(net_loop) => net_loop,
@@ -619,20 +619,20 @@ impl Drop for Worker {
     }
 }
 
-fn notify(results: &Sender<LoadResult>, wake: &WakeProxy, result: LoadResult) {
+fn notify(results: &Sender<NetEvent>, wake: &WakeProxy, result: NetEvent) {
     let _ = results.send(result);
     if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
         let _ = proxy.send_event(());
     }
 }
 
-fn build_failure(ticket: u64, kind: &JobKind, error: &LoadError) -> LoadResult {
-    let payload = match kind {
-        JobKind::Load => LoadPayload::Load(Err(error.clone())),
-        JobKind::Symbols { .. } => LoadPayload::Symbol(None),
+fn build_failure(ticket: u64, job_kind: &JobKind, error: &LoadError) -> NetEvent {
+    let kind = match job_kind {
+        JobKind::Load => NetEventKind::Load(Err(error.clone())),
+        JobKind::Symbols { .. } => NetEventKind::Symbols(None),
         JobKind::Query(_) | JobKind::Action(_) | JobKind::Stream(_) | JobKind::Picture(_) => {
-            LoadPayload::Call(CallResult::fail(error.to_transport_code()))
+            NetEventKind::Call(CallResult::fail(error.to_transport_code()))
         }
     };
-    LoadResult { ticket, payload }
+    NetEvent { ticket, kind }
 }

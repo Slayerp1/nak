@@ -325,9 +325,9 @@ fn load_with_reply(image: Vec<u8>, has_route_payload: bool) -> (View, SentComman
     (view, sent, ticket)
 }
 
-fn build_app_body(image: Vec<u8>, has_route_payload: bool) -> FetchedBody {
+fn build_app_body(image: Vec<u8>, has_route_payload: bool) -> FetchedApp {
     let publisher = PublisherIdentity::unrotated(nak_pack::derive_pubkey(&TEST_KEY));
-    FetchedBody {
+    FetchedApp {
         has_route_payload,
         was_tcp: false,
         ..build_fetched_image(image, publisher, "")

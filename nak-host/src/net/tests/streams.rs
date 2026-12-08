@@ -43,7 +43,7 @@ fn a_stream_hands_on_only_what_each_read_asks_on_each_transport() {
             net.call(&remote, None, build_open(path, open_len), 1);
             let mut chunks = Vec::new();
             loop {
-                let LoadPayload::Call(result) = wait_for_result(&loads).1 else {
+                let NetEventKind::Call(result) = wait_for_event(&loads).1 else {
                     panic!("a stream ends with results of a call");
                 };
                 assert_eq!(result.outcome, CQE_OUTCOME_OK);
@@ -126,7 +126,7 @@ fn a_stream_of_4_mib_arrives_whole_through_its_window_on_each_transport() {
         let mut has_more = true;
         let mut is_first = true;
         while has_more {
-            let LoadPayload::Call(result) = wait_for_result(&loads).1 else {
+            let NetEventKind::Call(result) = wait_for_event(&loads).1 else {
                 panic!("a stream ends with results of a call");
             };
             assert_eq!(result.outcome, CQE_OUTCOME_OK, "{transports:?} after {read} bytes");

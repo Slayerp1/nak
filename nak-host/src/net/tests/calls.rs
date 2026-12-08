@@ -35,8 +35,8 @@ fn a_query_and_an_action_return_their_body_content_type_and_code_on_each_transpo
         let (net, loads) = connect_client(transports);
         let call = |request: CallRequest| {
             net.call(&remote, None, request, 1);
-            let (_, payload) = wait_for_result(&loads);
-            let LoadPayload::Call(result) = payload else {
+            let (_, kind) = wait_for_event(&loads);
+            let NetEventKind::Call(result) = kind else {
                 panic!("a call ends with the result of a call");
             };
             result
@@ -105,7 +105,7 @@ fn a_resumed_query_goes_out_in_0rtt_and_a_query_with_meta_in_1rtt() {
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     let call = |request: CallRequest| {
         net.call(&remote, None, request, 1);
-        let LoadPayload::Call(result) = wait_for_result(&loads).1 else {
+        let NetEventKind::Call(result) = wait_for_event(&loads).1 else {
             panic!("a call ends with the result of a call");
         };
         assert_eq!(result.body, TEXT.as_bytes());
@@ -156,7 +156,7 @@ fn a_dropped_instance_reports_no_result_for_an_action_the_server_took() {
             ..build_call(WIRE_OP_QUERY, "/ping", 64)
         };
         net.call(&remote, None, only_quic, ticket);
-        assert_eq!(wait_for_result(&loads).0, ticket);
+        assert_eq!(wait_for_event(&loads).0, ticket);
     };
 
     net.call(&remote, None, save(7), 1);
@@ -165,7 +165,7 @@ fn a_dropped_instance_reports_no_result_for_an_action_the_server_took() {
     barrier(2);
     release.send(()).unwrap();
     net.call(&remote, None, build_call(WIRE_OP_QUERY, "/ping", 64), 3);
-    assert_eq!(wait_for_result(&loads).0, 3);
+    assert_eq!(wait_for_event(&loads).0, 3);
     assert_eq!(ran.load(Ordering::SeqCst), 1);
 }
 
@@ -176,7 +176,7 @@ fn a_call_a_client_without_its_network_thread_refuses_ends_with_connect_failed()
     let net = NetClient::idle(results, WakeProxy::default());
     let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
     net.call(&remote, None, build_call(WIRE_OP_QUERY, "/items", 64), 1);
-    let LoadPayload::Call(result) = loads.try_recv().unwrap().payload else {
+    let NetEventKind::Call(result) = loads.try_recv().unwrap().kind else {
         panic!("a call ends with the result of a call");
     };
     assert_eq!(result.code, TRANSPORT_ERR_CONNECT_FAILED);

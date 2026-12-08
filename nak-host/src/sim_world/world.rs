@@ -18,7 +18,7 @@ use super::guest::{RawGuest, SdkGuest};
 use super::lock_sdk_statics;
 use super::network::{Answer, SimNet, SplitMix64};
 use super::oracles::{WORK_WITHOUT_WAKE, check_held_bytes, check_text};
-use crate::net::LoadPayload;
+use crate::net::NetEventKind;
 use crate::view::CallOrigin;
 
 const FRAMES: usize = 60;
@@ -213,8 +213,8 @@ impl World {
     }
 
     fn hand_out_results(&mut self) {
-        for result in self.sim.take_results() {
-            let LoadPayload::Call(call) = result.payload else {
+        for result in self.sim.take_events() {
+            let NetEventKind::Call(call) = result.kind else {
                 continue;
             };
             if call.flags & CQE_MORE == 0 {

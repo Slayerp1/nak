@@ -203,7 +203,7 @@ pub(super) struct ClientRig {
     pub(super) net_loop : NetLoop,
     /// Open command sender preventing premature channel-disconnect `Stop`, also used to inject `Command::Stop`.
     pub(super) commands : Sender<Command>,
-    loads               : Receiver<LoadResult>,
+    loads               : Receiver<NetEvent>,
     pub(super) results  : Vec<(u64, Result<(), LoadError>)>,
     pub(super) calls    : Vec<(u64, CallResult)>,
     pub(super) tcp      : TcpPeer,
@@ -323,13 +323,13 @@ impl ClientRig {
 
     fn collect_results(&mut self) {
         for result in self.loads.try_iter() {
-            let outcome = match result.payload {
-                LoadPayload::Load(outcome) => outcome.map(|_| ()),
-                LoadPayload::Call(call) => {
+            let outcome = match result.kind {
+                NetEventKind::Load(outcome) => outcome.map(|_| ()),
+                NetEventKind::Call(call) => {
                     self.calls.push((result.ticket, call));
                     continue;
                 }
-                LoadPayload::Symbol(_) | LoadPayload::PicturePrefix(_) => {
+                NetEventKind::Symbols(_) | NetEventKind::PicturePrefix(_) => {
                     unreachable!("the rows load images")
                 }
             };

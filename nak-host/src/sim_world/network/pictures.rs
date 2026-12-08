@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::{Answer, SimNet};
-use crate::net::{CallRequest, CallResult, LoadPayload, LoadResult, PICTURE_BYTES_BUDGET};
+use crate::net::{CallRequest, CallResult, NetEvent, NetEventKind, PICTURE_BYTES_BUDGET};
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, SQE_DROP_ERROR_BODY};
 use nak_abi::wire::{
     MAX_RESPONSE_BYTES, MUX_FILE_INITIAL_CREDIT, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_RESET_OR_TRUNCATED,
@@ -50,15 +50,15 @@ fn a_picture_past_the_budget_of_its_instance_holds_one_window_until_the_admitted
         assert!(open.is_admitted, "{transport:?} {open:?}");
         assert!(held.is_held, "{transport:?} {held:?}");
         assert!(held.rx_bytes <= HELD_WINDOW, "{transport:?} {held:?}");
-        let results = sim.take_results();
+        let results = sim.take_events();
         assert!(
             results.iter().any(|result| result.ticket == 2
-                && matches!(&result.payload, LoadPayload::PicturePrefix(prefix) if prefix.len() >= 64 * 1024)),
+                && matches!(&result.kind, NetEventKind::PicturePrefix(prefix) if prefix.len() >= 64 * 1024)),
             "{transport:?} the held picture hands its prefix"
         );
         sim.client().cancel(1);
         sim.settle();
-        let results = sim.take_results();
+        let results = sim.take_events();
         let answer = find_answer(&results, 2);
         assert_eq!(answer.outcome, CQE_OUTCOME_OK, "{transport:?}");
         assert!(answer.body == photo, "{transport:?} the whole body arrives");
@@ -85,9 +85,9 @@ fn a_held_picture_goes_back_unsent_after_30_s_and_opens_again_once_the_admitted_
         sim.settle();
         fetch_picture(&sim, "/photo.jpg", 2);
         sim.settle();
-        sim.take_results();
+        sim.take_events();
         sim.advance(PICTURE_TIMEOUT);
-        let results = sim.take_results();
+        let results = sim.take_events();
         let open = find_answer(&results, 1);
         assert_eq!(
             (open.outcome, open.code),
@@ -117,7 +117,7 @@ fn a_picture_ends_at_a_gateway_busy_and_at_a_busy_reset_without_a_retry() {
         fetch_picture(&sim, "/busy.png", 1);
         fetch_picture(&sim, "/reset.png", 2);
         sim.settle();
-        let results = sim.take_results();
+        let results = sim.take_events();
         let codes = [1, 2].map(|ticket| find_answer(&results, ticket).code);
         let expected = [TRANSPORT_ERR_BUSY, TRANSPORT_ERR_RESET_OR_TRUNCATED];
         assert_eq!(codes, expected, "{transport:?}");
@@ -148,9 +148,9 @@ fn pictures_leave_sixteen_streams_of_a_connection_to_the_calls_and_loads_that_co
         sim.client().load(sim.remote(), None, LOAD_TICKET);
         sim.settle();
         assert_eq!(sim.server().count_held("/q"), 1, "{transport:?}");
-        let results = sim.take_results();
+        let results = sim.take_events();
         let has_loaded = (results.iter())
-            .any(|result| result.ticket == LOAD_TICKET && matches!(result.payload, LoadPayload::Load(Ok(_))));
+            .any(|result| result.ticket == LOAD_TICKET && matches!(result.kind, NetEventKind::Load(Ok(_))));
         assert!(has_loaded, "{transport:?}");
     }
 }
@@ -182,9 +182,9 @@ fn a_picture_past_the_budget_reads_its_whole_body_before_the_next_held_one_opens
         );
         sim.client().cancel(1);
         sim.settle();
-        let results = sim.take_results();
+        let results = sim.take_events();
         let ends: Vec<u64> = (results.iter())
-            .filter(|result| matches!(result.payload, LoadPayload::Call(_)) && result.ticket > 1)
+            .filter(|result| matches!(result.kind, NetEventKind::Call(_)) && result.ticket > 1)
             .map(|result| result.ticket)
             .collect();
         assert_eq!(ends, [2, 3], "{transport:?}");
@@ -200,7 +200,7 @@ fn a_picture_past_the_budget_reads_its_whole_body_before_the_next_held_one_opens
         sim.server().script("/unsized.jpg", [unsized_body]);
         fetch_picture(&sim, "/unsized.jpg", 4);
         sim.settle();
-        let results = sim.take_results();
+        let results = sim.take_events();
         let unsized_answer = find_answer(&results, 4);
         assert!(unsized_answer.body == small, "{transport:?}");
         assert_eq!(unsized_answer.body.capacity(), small.len(), "{transport:?}");
@@ -236,12 +236,12 @@ fn a_picture_sent_back_after_its_hold_times_out_when_it_cannot_open_again() {
             sim.client().call(sim.remote(), None, call, CALL_TICKET + ticket);
         }
         sim.settle();
-        sim.take_results();
+        sim.take_events();
         sim.advance(PICTURE_TIMEOUT);
-        let results = sim.take_results();
+        let results = sim.take_events();
         assert!(results.iter().all(|result| result.ticket != 2), "{transport:?}");
         sim.advance(PICTURE_TIMEOUT);
-        let results = sim.take_results();
+        let results = sim.take_events();
         let photo = find_answer(&results, 2);
         assert_eq!(
             (photo.outcome, photo.code),
@@ -304,10 +304,10 @@ fn build_picture_request(sim: &SimNet, path: &str) -> CallRequest {
     }
 }
 
-fn find_answer(results: &[LoadResult], ticket: u64) -> &CallResult {
+fn find_answer(results: &[NetEvent], ticket: u64) -> &CallResult {
     (results.iter())
-        .find_map(|result| match &result.payload {
-            LoadPayload::Call(answer) if result.ticket == ticket => Some(answer),
+        .find_map(|result| match &result.kind {
+            NetEventKind::Call(answer) if result.ticket == ticket => Some(answer),
             _ => None,
         })
         .unwrap_or_else(|| panic!("the picture of ticket {ticket} ends"))

@@ -649,7 +649,7 @@ impl Job {
             self.head.extend_from_slice(into_head);
             rest = after_head;
             let may_retry = self.sent.is_some_and(|sent| sent.is_early) && !self.has_retried;
-            let step = match &self.kind {
+            let progress = match &self.kind {
                 JobKind::Load => {
                     let is_root = split_route(&self.route).path == ROOT_PATH;
                     parse_load_head(&self.head, may_retry, is_root, self.cached_image.is_some())
@@ -665,13 +665,13 @@ impl Job {
                 }
                 JobKind::Picture(picture) => parse_call_head(&self.head, &picture.call, may_retry, true, usize::MAX),
             };
-            let body = match step {
-                HeadStep::Waiting => return JobProgress::Waiting,
-                HeadStep::Resend => return JobProgress::Resend,
-                HeadStep::Busy => return JobProgress::Busy,
-                HeadStep::Failed(error) => return self.build_failed_progress(error),
-                HeadStep::Done(reply) => return JobProgress::Done(reply),
-                HeadStep::Body(body) => body,
+            let body = match progress {
+                HeadProgress::Waiting => return JobProgress::Waiting,
+                HeadProgress::Resend => return JobProgress::Resend,
+                HeadProgress::Busy => return JobProgress::Busy,
+                HeadProgress::Failed(error) => return self.build_failed_progress(error),
+                HeadProgress::Done(reply) => return JobProgress::Done(reply),
+                HeadProgress::Body(body) => body,
             };
             match (&body.kind, &mut self.kind) {
                 (BodyKind::Stream { .. }, _) => self.deadline = None,
@@ -896,7 +896,7 @@ impl Reply {
     }
 }
 
-enum HeadStep {
+enum HeadProgress {
     Waiting,
     Resend,
     Busy,
@@ -916,8 +916,8 @@ struct Body {
 }
 
 impl Body {
-    fn build_body_step(head_len: usize, len: usize, kind: BodyKind) -> HeadStep {
-        HeadStep::Body(Self {
+    fn build_body_progress(head_len: usize, len: usize, kind: BodyKind) -> HeadProgress {
+        HeadProgress::Body(Self {
             head_len,
             len,
             ends_at_fin: false,
@@ -981,74 +981,74 @@ impl ReadGrowth {
 }
 
 // `nakd` answers a catalog only for the path `/`, so a catalog for any other path fails before its body is read
-fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image: bool) -> HeadStep {
+fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image: bool) -> HeadProgress {
     let Some(header) = head.first_chunk::<FLIGHT1_RESPONSE_BYTES>() else {
-        return HeadStep::Waiting;
+        return HeadProgress::Waiting;
     };
     let header = Flight1ResponseHeader::from_le_bytes(header);
     if let Err(error) = validate_flight1_response_header(&header) {
-        return HeadStep::Failed(LoadError::Protocol(format!("{error:?}")));
+        return HeadProgress::Failed(LoadError::Protocol(format!("{error:?}")));
     }
     match header.status {
         FLIGHT1_NAK_FOLLOWS => {}
         FLIGHT1_NAK_UP_TO_DATE if has_cached_image => {}
         FLIGHT1_CATALOG_FOLLOWS if is_root => {
             let len = header.nak_len as usize;
-            return Body::build_body_step(FLIGHT1_RESPONSE_BYTES, len, BodyKind::Catalog);
+            return Body::build_body_progress(FLIGHT1_RESPONSE_BYTES, len, BodyKind::Catalog);
         }
         FLIGHT1_CATALOG_FOLLOWS => {
-            return HeadStep::Failed(LoadError::Protocol(
+            return HeadProgress::Failed(LoadError::Protocol(
                 "server returned an app catalog for a path other than /".to_owned(),
             ));
         }
-        FLIGHT1_NOT_FOUND => return HeadStep::Failed(LoadError::NotFound),
-        FLIGHT1_RETRY_1RTT if may_retry => return HeadStep::Resend,
+        FLIGHT1_NOT_FOUND => return HeadProgress::Failed(LoadError::NotFound),
+        FLIGHT1_RETRY_1RTT if may_retry => return HeadProgress::Resend,
         FLIGHT1_RETRY_1RTT => {
-            return HeadStep::Failed(LoadError::Protocol(
+            return HeadProgress::Failed(LoadError::Protocol(
                 "server requested 0-RTT retry on a 1-RTT request".to_owned(),
             ));
         }
         FLIGHT1_NAK_UP_TO_DATE => {
-            return HeadStep::Failed(LoadError::Protocol(
+            return HeadProgress::Failed(LoadError::Protocol(
                 "unexpected NakUpToDate response without a cached image".to_owned(),
             ));
         }
         status => {
-            return HeadStep::Failed(LoadError::Protocol(format!("unknown Flight 1 status {status}")));
+            return HeadProgress::Failed(LoadError::Protocol(format!("unknown Flight 1 status {status}")));
         }
     }
     let head_len = FLIGHT1_RESPONSE_BYTES + usize::from(header.slug_len);
     if head_len > HEAD_CAPACITY {
-        return HeadStep::Failed(LoadError::Protocol(format!("slug exceeds {MAX_SLUG_BYTES} bytes")));
+        return HeadProgress::Failed(LoadError::Protocol(format!("slug exceeds {MAX_SLUG_BYTES} bytes")));
     }
     let Some(slug) = head.get(FLIGHT1_RESPONSE_BYTES..head_len) else {
-        return HeadStep::Waiting;
+        return HeadProgress::Waiting;
     };
     // @SECURITY Validate the slug before reading the body since it feeds tab titles and `FETCH_SYM` requests
     if !is_valid_slug(slug) {
-        return HeadStep::Failed(LoadError::Protocol("invalid app slug in response".to_owned()));
+        return HeadProgress::Failed(LoadError::Protocol("invalid app slug in response".to_owned()));
     }
     let slug = String::from_utf8_lossy(slug).into_owned();
     let kind = BodyKind::Image {
         slug,
         has_route_payload: header.flags & FLIGHT1_HAS_ROUTE_PAYLOAD != 0,
     };
-    Body::build_body_step(head_len, header.nak_len as usize, kind)
+    Body::build_body_progress(head_len, header.nak_len as usize, kind)
 }
 
-fn parse_symbols_head(head: &[u8], may_retry: bool) -> HeadStep {
+fn parse_symbols_head(head: &[u8], may_retry: bool) -> HeadProgress {
     let Some(header) = head.first_chunk::<RESPONSE_BYTES>() else {
-        return HeadStep::Waiting;
+        return HeadProgress::Waiting;
     };
     let header = ResponseHeader::from_le_bytes(header);
-    let refused = |reason: &str| HeadStep::Failed(LoadError::Protocol(reason.to_owned()));
+    let refused = |reason: &str| HeadProgress::Failed(LoadError::Protocol(reason.to_owned()));
     if validate_response_header(&header).is_err() {
         return refused("invalid symbol response header");
     }
     match header.outcome {
-        OUTCOME_RETRY_1RTT if may_retry => HeadStep::Resend,
+        OUTCOME_RETRY_1RTT if may_retry => HeadProgress::Resend,
         OUTCOME_OK if u64::from(header.body_len_hint) <= MAX_SYM_BYTES => {
-            Body::build_body_step(RESPONSE_BYTES, header.body_len_hint as usize, BodyKind::Symbols)
+            Body::build_body_progress(RESPONSE_BYTES, header.body_len_hint as usize, BodyKind::Symbols)
         }
         _ => refused("symbol table unavailable"),
     }
@@ -1066,24 +1066,24 @@ fn parse_call_head(
     may_retry: bool,
     is_picture: bool,
     max_reserved: usize,
-) -> HeadStep {
+) -> HeadProgress {
     let Some(header) = head.first_chunk::<RESPONSE_BYTES>() else {
-        return HeadStep::Waiting;
+        return HeadProgress::Waiting;
     };
     let header = ResponseHeader::from_le_bytes(header);
     if validate_response_header(&header).is_err() {
-        return HeadStep::Failed(LoadError::Protocol("invalid response header".to_owned()));
+        return HeadProgress::Failed(LoadError::Protocol("invalid response header".to_owned()));
     }
     let hint = header.body_len_hint;
-    let done = |result: CallResult, stop_code: u32| HeadStep::Done(Reply::Call { result, stop_code });
+    let done = |result: CallResult, stop_code: u32| HeadProgress::Done(Reply::Call { result, stop_code });
     match header.outcome {
-        OUTCOME_RETRY_1RTT if may_retry => return HeadStep::Resend,
+        OUTCOME_RETRY_1RTT if may_retry => return HeadProgress::Resend,
         OUTCOME_RETRY_1RTT => {
-            return HeadStep::Failed(LoadError::Protocol(
+            return HeadProgress::Failed(LoadError::Protocol(
                 "server requested 0-RTT retry on a 1-RTT request".to_owned(),
             ));
         }
-        OUTCOME_GATEWAY_ERROR if header.code == TRANSPORT_ERR_BUSY => return HeadStep::Busy,
+        OUTCOME_GATEWAY_ERROR if header.code == TRANSPORT_ERR_BUSY => return HeadProgress::Busy,
         OUTCOME_GATEWAY_ERROR => {
             let result = CallResult {
                 outcome: CQE_OUTCOME_TRANSPORT_ERROR,
@@ -1108,7 +1108,7 @@ fn parse_call_head(
             has_handed_head: false,
             has_fin: false,
         };
-        return HeadStep::Body(Body {
+        return HeadProgress::Body(Body {
             head_len: RESPONSE_BYTES,
             len: MAX_STREAM_CHUNK_BYTES as usize,
             ends_at_fin: false,
@@ -1117,11 +1117,11 @@ fn parse_call_head(
         });
     }
     if let Some(reply) = find_early_reply(&header, call, recv_len) {
-        return HeadStep::Done(reply);
+        return HeadProgress::Done(reply);
     }
     if is_picture {
         let len = if hint == u32::MAX { recv_len } else { hint };
-        return HeadStep::Body(Body {
+        return HeadProgress::Body(Body {
             head_len: RESPONSE_BYTES,
             len: len as usize,
             ends_at_fin: hint == u32::MAX,
@@ -1134,7 +1134,7 @@ fn parse_call_head(
     }
     let kind = BodyKind::Call { header };
     if hint != u32::MAX {
-        return HeadStep::Body(Body {
+        return HeadProgress::Body(Body {
             head_len: RESPONSE_BYTES,
             len: hint as usize,
             ends_at_fin: false,
@@ -1142,7 +1142,7 @@ fn parse_call_head(
             bytes: Vec::with_capacity((hint as usize).min(max_reserved)),
         });
     }
-    HeadStep::Body(Body {
+    HeadProgress::Body(Body {
         head_len: RESPONSE_BYTES,
         len: recv_len as usize,
         ends_at_fin: true,

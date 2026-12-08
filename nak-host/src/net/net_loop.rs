@@ -39,7 +39,7 @@ use super::connection::{
 use super::image_cache::CachedImage;
 use super::job::{Job, JobKind, JobProgress, LOAD_TIMEOUT, PICTURE_BYTES_BUDGET, Reply, SEND_TIERS, Sent};
 use super::{
-    CallRequest, CallResult, Fetched, FetchedBody, KeySource, LoadError, LoadPayload, LoadResult, LoadTimings,
+    CallRequest, CallResult, Fetched, FetchedApp, KeySource, LoadError, LoadTimings, NetEvent, NetEventKind,
     PublisherChain, RemoteLoad, RouteClaim, Transports, WakeProxy, build_failure, notify,
 };
 use crate::os::socket::connect_tcp_socket;
@@ -122,7 +122,7 @@ pub(crate) struct NetLoop {
     commands         : Receiver<Command>,
     lookups          : Receiver<Lookup>,
     lookup_sender    : Sender<Lookup>,
-    results          : Sender<LoadResult>,
+    results          : Sender<NetEvent>,
     wake             : WakeProxy,
     transports       : Transports,
     udp              : [Option<UdpEndpoint>; 2],
@@ -148,7 +148,7 @@ pub(crate) struct NetLoop {
 impl NetLoop {
     pub(super) fn new(
         commands: Receiver<Command>,
-        results: Sender<LoadResult>,
+        results: Sender<NetEvent>,
         wake: WakeProxy,
         transports: Transports,
     ) -> io::Result<Self> {
@@ -806,9 +806,9 @@ impl NetLoop {
         let phase = match mem::replace(&mut origin.phase, Phase::Resolving) {
             Phase::Resolving => Some(Phase::Resolving),
             Phase::Racing(race) => match self.step_race(key, origin, race, now, unix_secs) {
-                RaceStep::Racing(race) => Some(Phase::Racing(race)),
-                RaceStep::Won { main, side } => Some(Phase::Live { main, side }),
-                RaceStep::Lost(race) => self.race_next_address(key, origin, *race, now),
+                RaceProgress::Racing(race) => Some(Phase::Racing(race)),
+                RaceProgress::Won { main, side } => Some(Phase::Live { main, side }),
+                RaceProgress::Lost(race) => self.race_next_address(key, origin, *race, now),
             },
             Phase::Live { main, side } => self.step_live(key, origin, main, side, now, unix_secs),
         };
@@ -846,7 +846,7 @@ impl NetLoop {
         mut race: Box<Race>,
         now: Instant,
         unix_secs: u64,
-    ) -> RaceStep {
+    ) -> RaceProgress {
         if race.racer.poll_timeout().is_some_and(|at| at <= now) {
             let action = race.racer.handle_timeout(now);
             self.apply_racer_action(key, &mut race, action, now);
@@ -928,10 +928,10 @@ impl NetLoop {
                     origin.restore_sent(quic);
                 }
                 origin.send_jobs(&mut main, None, now, false);
-                RaceStep::Won { main, side }
+                RaceProgress::Won { main, side }
             }
-            ConnectRacer::Lost => RaceStep::Lost(race),
-            _ => RaceStep::Racing(race),
+            ConnectRacer::Lost => RaceProgress::Lost(race),
+            _ => RaceProgress::Racing(race),
         }
     }
 
@@ -944,7 +944,7 @@ impl NetLoop {
         error: AttemptError,
         conn: Conn,
         now: Instant,
-    ) -> RaceStep {
+    ) -> RaceProgress {
         for conn in [Some(conn), race.quic.take(), race.tcp.take()].into_iter().flatten() {
             self.retire_conn(key, conn, now);
         }
@@ -953,7 +953,7 @@ impl NetLoop {
             Transport::Quic => race.quic_error = Some(error),
             Transport::Tcp => race.tcp_error = Some(error),
         }
-        RaceStep::Lost(race)
+        RaceProgress::Lost(race)
     }
 
     fn race_next_address(&mut self, key: &OriginKey, origin: &mut Origin, race: Race, now: Instant) -> Option<Phase> {
@@ -965,11 +965,11 @@ impl NetLoop {
             ..
         } = race;
         let last_error = match decide_after_lost(quic_error, tcp_error, last_error) {
-            LostStep::Fail(error) => {
+            LossVerdict::Fail(error) => {
                 origin.fail_jobs(&error, &self.results, &self.wake);
                 return None;
             }
-            LostStep::TryNext(last_error) => last_error,
+            LossVerdict::TryNext(last_error) => last_error,
         };
         let Some(next) = remaining.pop_front() else {
             origin.fail_jobs(&last_error, &self.results, &self.wake);
@@ -1405,30 +1405,34 @@ impl NetLoop {
 
 /// Chooses the terminal error or next-address fallback once both transports fail on an address.
 /// `KeyMismatch` takes priority over other TLS alerts, while connect errors advance to the next address.
-fn decide_after_lost(quic: Option<AttemptError>, tcp: Option<AttemptError>, last_error: Option<LoadError>) -> LostStep {
+fn decide_after_lost(
+    quic: Option<AttemptError>,
+    tcp: Option<AttemptError>,
+    last_error: Option<LoadError>,
+) -> LossVerdict {
     let errors = [tcp, quic];
     if let Some(error) = errors
         .iter()
         .flatten()
         .find(|error| matches!(error, AttemptError::PinRefused(_)))
     {
-        return LostStep::Fail(error.clone().into_load_error());
+        return LossVerdict::Fail(error.clone().into_load_error());
     }
     if errors.iter().flatten().any(|error| *error == AttemptError::KeyMismatch) {
-        return LostStep::Fail(LoadError::KeyMismatch);
+        return LossVerdict::Fail(LoadError::KeyMismatch);
     }
     if let Some(AttemptError::Tls(alert)) = errors
         .iter()
         .flatten()
         .find(|error| matches!(error, AttemptError::Tls(_)))
     {
-        return LostStep::Fail(LoadError::Tls(alert.clone()));
+        return LossVerdict::Fail(LoadError::Tls(alert.clone()));
     }
     let connect = errors.into_iter().flatten().find_map(|error| match error {
         AttemptError::Connect(reason) | AttemptError::Refused(reason) => Some(LoadError::Connect(reason)),
         _ => None,
     });
-    LostStep::TryNext(
+    LossVerdict::TryNext(
         connect
             .or(last_error)
             .unwrap_or_else(|| LoadError::Connect("server did not respond".to_owned())),
@@ -1529,18 +1533,18 @@ fn find_admitted_picture(jobs: &[Job], transport: Transport) -> Option<usize> {
 }
 
 /// An empty body comes only from `NakUpToDate`, since the image of `FLIGHT1_NAK_FOLLOWS` holds at least its header.
-fn build_image_payload(
+fn build_image_kind(
     job: &mut Job,
     conn: &Conn,
     body: Vec<u8>,
     slug: String,
     has_route_payload: bool,
     now: Instant,
-) -> LoadPayload {
+) -> NetEventKind {
     let cached_image = job.cached_image.take().filter(|_| body.is_empty());
     let is_cached = cached_image.is_some();
     let body = cached_image.map_or(body, |cached| cached.image.to_vec());
-    LoadPayload::Load(Ok(Fetched::App(FetchedBody {
+    NetEventKind::Load(Ok(Fetched::App(FetchedApp {
         body,
         publisher: read_shown_identity(conn),
         sent_early: job.sent.is_some_and(|sent| sent.is_early),
@@ -1570,12 +1574,12 @@ fn find_stop_code(job: &Job) -> u32 {
 }
 
 /// Sends a terminal job failure unless `job` is an orphaned `ACTION` whose instance already dropped.
-fn report_failure(results: &Sender<LoadResult>, wake: &WakeProxy, job: &Job, error: &LoadError) {
+fn report_failure(results: &Sender<NetEvent>, wake: &WakeProxy, job: &Job, error: &LoadError) {
     if job.is_orphaned {
         return;
     }
     let mut failure = build_failure(job.ticket, &job.kind, error);
-    if let LoadPayload::Call(result) = &mut failure.payload {
+    if let NetEventKind::Call(result) = &mut failure.kind {
         mark_call_result(job, result);
     }
     notify(results, wake, failure);
@@ -1631,12 +1635,12 @@ struct TurnBudget {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum LostStep {
+enum LossVerdict {
     Fail(LoadError),
     TryNext(LoadError),
 }
 
-enum RaceStep {
+enum RaceProgress {
     Racing(Box<Race>),
     Won { main: Conn, side: Option<Conn> },
     Lost(Box<Race>),
@@ -1771,7 +1775,7 @@ impl Origin {
 
     /// Fails the streams that wait while the live connection carries `MAX_STREAM_JOBS` streams, so the calls and loads of
     /// every View on the origin keep the other slots of the connection.
-    fn fail_crowded_streams(&mut self, unix_secs: u64, results: &Sender<LoadResult>, wake: &WakeProxy) {
+    fn fail_crowded_streams(&mut self, unix_secs: u64, results: &Sender<NetEvent>, wake: &WakeProxy) {
         let Phase::Live { main, .. } = &self.phase else {
             return;
         };
@@ -1786,13 +1790,13 @@ impl Origin {
             }
             let mut result = CallResult::fail(TRANSPORT_ERR_TOO_MANY_OPS);
             mark_call_result(job, &mut result);
-            let payload = LoadPayload::Call(result);
+            let kind = NetEventKind::Call(result);
             notify(
                 results,
                 wake,
-                LoadResult {
+                NetEvent {
                     ticket: job.ticket,
-                    payload,
+                    kind,
                 },
             );
             false
@@ -1821,7 +1825,7 @@ impl Origin {
 
     /// Immediately fails unsent `quic_only` jobs when QUIC is disabled or the origin has neither a live QUIC connection
     /// nor a QUIC handshake in progress.
-    fn fail_quic_only_jobs(&mut self, has_quic: bool, results: &Sender<LoadResult>, wake: &WakeProxy) {
+    fn fail_quic_only_jobs(&mut self, has_quic: bool, results: &Sender<NetEvent>, wake: &WakeProxy) {
         let has_quic_conn = |conn: &Conn| conn.transport() == Transport::Quic;
         let can_reach_quic = has_quic
             && match &self.phase {
@@ -1838,16 +1842,16 @@ impl Origin {
             }
             let mut result = CallResult::fail(TRANSPORT_ERR_QUIC_UNAVAILABLE);
             mark_call_result(job, &mut result);
-            let payload = LoadPayload::Call(result);
+            let kind = NetEventKind::Call(result);
             let ticket = job.ticket;
-            notify(results, wake, LoadResult { ticket, payload });
+            notify(results, wake, NetEvent { ticket, kind });
             false
         });
     }
 
     /// Fails unsent calls whose pinned guest key differs from the live `main` connection's publisher key (`step_quic_side`
     /// retires any `side` connection that presents a different key).
-    fn fail_other_key_calls(&mut self, results: &Sender<LoadResult>, wake: &WakeProxy) {
+    fn fail_other_key_calls(&mut self, results: &Sender<NetEvent>, wake: &WakeProxy) {
         let Origin { jobs, phase, .. } = self;
         let Phase::Live { main, .. } = phase else {
             return;
@@ -1891,7 +1895,7 @@ impl Origin {
         &mut self,
         index: usize,
         now: Instant,
-        results: &Sender<LoadResult>,
+        results: &Sender<NetEvent>,
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
@@ -1936,7 +1940,7 @@ impl Origin {
         conn: &mut Conn,
         signal: Signal,
         now: Instant,
-        results: &Sender<LoadResult>,
+        results: &Sender<NetEvent>,
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
@@ -1979,7 +1983,7 @@ impl Origin {
         bytes_len: usize,
         progress: JobProgress,
         now: Instant,
-        results: &Sender<LoadResult>,
+        results: &Sender<NetEvent>,
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
@@ -1993,9 +1997,9 @@ impl Origin {
                     conn.consume(stream, bytes_len, job.read_window(bytes_len, now), now);
                 }
                 if let Some(prefix) = job.take_picture_prefix() {
-                    let payload = LoadPayload::PicturePrefix(prefix);
+                    let kind = NetEventKind::PicturePrefix(prefix);
                     let ticket = job.ticket;
-                    notify(results, wake, LoadResult { ticket, payload });
+                    notify(results, wake, NetEvent { ticket, kind });
                 }
             }
             JobProgress::Resend => {
@@ -2013,9 +2017,9 @@ impl Origin {
                 slug,
                 route: Some(route),
             }) => {
-                let payload = build_image_payload(job, conn, body, slug.clone(), true, now);
+                let kind = build_image_kind(job, conn, body, slug.clone(), true, now);
                 let ticket = job.ticket;
-                notify(results, wake, LoadResult { ticket, payload });
+                notify(results, wake, NetEvent { ticket, kind });
                 let pin = (conn.publisher.as_ref()).and_then(|chain| PinExpectation::new(None, Some(chain.id)));
                 job.start_route_query(slug, pin, now);
                 let progress = job.feed_bytes(&route, now);
@@ -2028,27 +2032,27 @@ impl Origin {
                     let returned = if job.busy_retries > 0 { BUSY_TOKEN_HALVES } else { 0 };
                     self.busy_tokens = (self.busy_tokens + BUSY_ANSWER_HALVES + returned).min(BUSY_BUCKET_HALVES);
                 }
-                let payload = match reply {
-                    Reply::Image { body, slug, .. } => build_image_payload(&mut job, conn, body, slug, false, now),
+                let kind = match reply {
+                    Reply::Image { body, slug, .. } => build_image_kind(&mut job, conn, body, slug, false, now),
                     Reply::Catalog { body } => {
                         let publisher = copy_shown_chain(conn);
                         match spawn_catalog_check(job.ticket, body, publisher, results, wake) {
                             Ok(()) => return,
-                            Err(error) => LoadPayload::Load(Err(error)),
+                            Err(error) => NetEventKind::Load(Err(error)),
                         }
                     }
-                    Reply::Symbols(table) => LoadPayload::Symbol(table),
+                    Reply::Symbols(table) => NetEventKind::Symbols(table),
                     Reply::Call { mut result, .. } => {
                         mark_call_result(&job, &mut result);
-                        LoadPayload::Call(result)
+                        NetEventKind::Call(result)
                     }
                 };
                 notify(
                     results,
                     wake,
-                    LoadResult {
+                    NetEvent {
                         ticket: job.ticket,
-                        payload,
+                        kind,
                     },
                 );
             }
@@ -2065,7 +2069,7 @@ impl Origin {
         &mut self,
         conn: &mut Conn,
         now: Instant,
-        results: &Sender<LoadResult>,
+        results: &Sender<NetEvent>,
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
@@ -2090,7 +2094,7 @@ impl Origin {
         &mut self,
         conn: &mut Conn,
         now: Instant,
-        results: &Sender<LoadResult>,
+        results: &Sender<NetEvent>,
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
@@ -2105,13 +2109,13 @@ impl Origin {
                 let job = self.jobs.remove(index);
                 let mut result = CallResult::fail(TRANSPORT_ERR_OUT_OF_MEMORY);
                 mark_call_result(&job, &mut result);
-                let payload = LoadPayload::Call(result);
+                let kind = NetEventKind::Call(result);
                 notify(
                     results,
                     wake,
-                    LoadResult {
+                    NetEvent {
                         ticket: job.ticket,
-                        payload,
+                        kind,
                     },
                 );
                 continue;
@@ -2130,7 +2134,7 @@ impl Origin {
         index: usize,
         conn: &mut Conn,
         now: Instant,
-        results: &Sender<LoadResult>,
+        results: &Sender<NetEvent>,
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
@@ -2149,13 +2153,13 @@ impl Origin {
             conn.consume(sent.stream, result.body.len(), MAX_STREAM_CHUNK_BYTES, now);
             mark_call_result(job, &mut result);
             let has_more = result.flags & CQE_MORE != 0;
-            let payload = LoadPayload::Call(result);
+            let kind = NetEventKind::Call(result);
             notify(
                 results,
                 wake,
-                LoadResult {
+                NetEvent {
                     ticket: job.ticket,
-                    payload,
+                    kind,
                 },
             );
             if !has_more {
@@ -2176,7 +2180,7 @@ impl Origin {
         stream: StreamKey,
         conn: &mut Conn,
         now: Instant,
-        results: &Sender<LoadResult>,
+        results: &Sender<NetEvent>,
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
@@ -2187,7 +2191,7 @@ impl Origin {
 
     // A connection that retires or expires ends the streams past their head on it with `ResetOrTruncated`, so it waits
     // on none of them, and the guest opens them again on the next connection
-    fn end_streams(&mut self, conn: &mut Conn, results: &Sender<LoadResult>, wake: &WakeProxy) {
+    fn end_streams(&mut self, conn: &mut Conn, results: &Sender<NetEvent>, wake: &WakeProxy) {
         let transport = conn.transport();
         self.jobs.retain(|job| {
             let Some(sent) = job.sent.filter(|sent| sent.stream.transport() == transport) else {
@@ -2204,7 +2208,7 @@ impl Origin {
 
     /// Fails expired jobs and clears due `Busy` backoff timestamps so jobs waiting for a connection do not leave stale
     /// retry deadlines in `find_next_deadline`.
-    fn expire_jobs(&mut self, now: Instant, results: &Sender<LoadResult>, wake: &WakeProxy) {
+    fn expire_jobs(&mut self, now: Instant, results: &Sender<NetEvent>, wake: &WakeProxy) {
         let mut index = 0;
         while index < self.jobs.len() {
             let job = &mut self.jobs[index];
@@ -2234,7 +2238,7 @@ impl Origin {
         }
     }
 
-    fn keep_jobs_to_race_again(&mut self, error: &LoadError, results: &Sender<LoadResult>, wake: &WakeProxy) {
+    fn keep_jobs_to_race_again(&mut self, error: &LoadError, results: &Sender<NetEvent>, wake: &WakeProxy) {
         for mut job in mem::take(&mut self.jobs) {
             if job.spend_retry() {
                 self.jobs.push(job);
@@ -2248,7 +2252,7 @@ impl Origin {
         &mut self,
         transport: Transport,
         error: &LoadError,
-        results: &Sender<LoadResult>,
+        results: &Sender<NetEvent>,
         wake: &WakeProxy,
     ) {
         for mut job in mem::take(&mut self.jobs) {
@@ -2261,7 +2265,7 @@ impl Origin {
         }
     }
 
-    fn fail_jobs(&mut self, error: &LoadError, results: &Sender<LoadResult>, wake: &WakeProxy) {
+    fn fail_jobs(&mut self, error: &LoadError, results: &Sender<NetEvent>, wake: &WakeProxy) {
         for job in self.jobs.drain(..) {
             report_failure(results, wake, &job, error);
         }
@@ -2446,7 +2450,7 @@ impl NetLoop {
     /// without a socket and wait for the attempt the test hands in.
     pub(super) fn new_simulated(
         commands: Receiver<Command>,
-        results: Sender<LoadResult>,
+        results: Sender<NetEvent>,
         clock: Arc<dyn Clock>,
         draw_wait: fn(Duration) -> Duration,
         transports: Transports,

@@ -27,8 +27,8 @@ use crate::layout::{
     PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF, takes_pointer,
 };
 use crate::link::{ResolvedTarget, resolve_target};
-use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_result};
-use crate::net::{Fetched, LoadError, LoadPayload, LoadResult, RemoteAddress, Transports};
+use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_event};
+use crate::net::{Fetched, LoadError, NetEvent, NetEventKind, RemoteAddress, Transports};
 use crate::os::startup::StartupTimer;
 use crate::pins::tests::build_memory_pins;
 use crate::pins::{KeyStatus, PinStore};
@@ -2032,9 +2032,9 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
         let (net, loads) = connect_client(transports);
         let mut view = View::open_remote(remote, &net, &mut build_memory_pins());
         assert_eq!(view.format_title(), "hello");
-        let (ticket, payload) = wait_for_result(&loads);
+        let (ticket, kind) = wait_for_event(&loads);
         assert!(view.holds_load_ticket(ticket));
-        let LoadPayload::Load(outcome) = payload else {
+        let NetEventKind::Load(outcome) = kind else {
             panic!("the network thread reports an image");
         };
         view.complete_load(outcome, &mut build_memory_pins(), false);
@@ -2110,9 +2110,9 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
     let (net, loads) = connect_client(Transports::TCP_ONLY);
     let mut pins = build_memory_pins();
     let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
-    let (ticket, payload) = wait_for_result(&loads);
+    let (ticket, kind) = wait_for_event(&loads);
     assert!(view.holds_load_ticket(ticket));
-    let LoadPayload::Load(outcome) = payload else {
+    let NetEventKind::Load(outcome) = kind else {
         panic!("the network thread reports an image");
     };
     assert!(view.complete_load(outcome, &mut pins, false));
@@ -2131,7 +2131,7 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
     let wanted = ["page 2", big.as_str(), "hello", "taken 1", "m1m2m3m4m5", "msgs 5"];
     while !wanted.iter().all(|text| has_text(&view, text)) {
         let result = (loads.recv_timeout(LOAD_WAIT)).expect("the network thread answers a call");
-        let LoadPayload::Call(call) = result.payload else {
+        let NetEventKind::Call(call) = result.kind else {
             panic!("a call ends with the result of a call");
         };
         view.complete_call(result.ticket, call);
@@ -2181,8 +2181,8 @@ fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_th
         let (net, loads) = connect_client(transports);
         let mut pins = build_memory_pins();
         let mut view = View::open_remote(server.parse_link("/items/7"), &net, &mut pins);
-        let (ticket, payload) = wait_for_result(&loads);
-        let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+        let (ticket, kind) = wait_for_event(&loads);
+        let NetEventKind::Load(Ok(Fetched::App(fetched))) = kind else {
             panic!("{transports:?} the network thread reports an image");
         };
         assert!(fetched.has_route_payload, "{transports:?}");
@@ -2203,7 +2203,7 @@ fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_th
             let result = loads
                 .recv_timeout(LOAD_WAIT)
                 .expect("the network thread answers a call");
-            let LoadPayload::Call(call) = result.payload else {
+            let NetEventKind::Call(call) = result.kind else {
                 panic!("{transports:?} a call ends with the result of a call");
             };
             has_claimed |= result.ticket == ticket;
@@ -2240,7 +2240,7 @@ fn a_second_load_of_a_served_app_takes_its_image_from_the_cache_and_draws_the_sa
             let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
             // @ORDERING The calls of the first View can answer after its drop, ahead of the second load
             let outcome = loop {
-                if let (_, LoadPayload::Load(outcome)) = wait_for_result(&loads) {
+                if let (_, NetEventKind::Load(outcome)) = wait_for_event(&loads) {
                     break outcome;
                 }
             };
@@ -2347,19 +2347,19 @@ fn measure_hidden_views_with_a_stream() {
         .collect();
     let mut loaded = 0;
     while loaded < views.len() {
-        let (ticket, payload) = wait_for_result(&loads);
+        let (ticket, kind) = wait_for_event(&loads);
         let Some(view) = views.iter_mut().find(|view| view.holds_load_ticket(ticket)) else {
             continue;
         };
-        match payload {
-            LoadPayload::Load(outcome) => {
+        match kind {
+            NetEventKind::Load(outcome) => {
                 assert!(view.complete_load(outcome, &mut pins, false));
                 loaded += 1;
             }
-            LoadPayload::Call(call) => {
+            NetEventKind::Call(call) => {
                 view.complete_call(ticket, call);
             }
-            LoadPayload::Symbol(_) | LoadPayload::PicturePrefix(_) => {}
+            NetEventKind::Symbols(_) | NetEventKind::PicturePrefix(_) => {}
         }
     }
     for view in &mut views {
@@ -2407,7 +2407,7 @@ fn measure_hidden_views_with_a_stream() {
             continue;
         };
         for result in iter::once(first).chain(loads.try_iter()) {
-            let LoadPayload::Call(call) = result.payload else {
+            let NetEventKind::Call(call) = result.kind else {
                 continue;
             };
             if let Some(view) = views.iter_mut().find(|view| view.holds_load_ticket(result.ticket)) {
@@ -2472,9 +2472,9 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
         ..FrameContext::default()
     };
     let finish = |view: &mut View, pins: &mut PinStore| {
-        let (ticket, payload) = wait_for_result(&loads);
+        let (ticket, kind) = wait_for_event(&loads);
         assert!(view.holds_load_ticket(ticket));
-        let LoadPayload::Load(outcome) = payload else {
+        let NetEventKind::Load(outcome) = kind else {
             panic!("the network thread reports an image");
         };
         view.complete_load(outcome, pins, false)
@@ -2538,9 +2538,9 @@ fn showcase_served_by_nakd_at_a_fragment_draws_that_section_under_its_bar_in_its
     let mut pins = build_memory_pins();
     let link = server.format_link("/showcase#gallery", None);
     let mut view = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net, &mut pins);
-    let (ticket, payload) = wait_for_result(&loads);
+    let (ticket, kind) = wait_for_event(&loads);
     assert!(view.holds_load_ticket(ticket));
-    let LoadPayload::Load(outcome) = payload else {
+    let NetEventKind::Load(outcome) = kind else {
         panic!("the network thread reports an image");
     };
     assert!(view.complete_load(outcome, &mut pins, false));
@@ -2650,15 +2650,15 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         let result = loads.recv_timeout(LOAD_WAIT).expect("the fetch thread reports");
         let is_held = view.holds_load_ticket(result.ticket);
         if is_held {
-            match result.payload {
-                LoadPayload::Load(outcome) => {
+            match result.kind {
+                NetEventKind::Load(outcome) => {
                     view.complete_load(outcome, &mut build_memory_pins(), false);
                 }
-                LoadPayload::Symbol(table) => view.finish_symbol_table(table),
-                LoadPayload::Call(call) => {
+                NetEventKind::Symbols(table) => view.finish_symbol_table(table),
+                NetEventKind::Call(call) => {
                     view.complete_call(result.ticket, call);
                 }
-                LoadPayload::PicturePrefix(prefix) => {
+                NetEventKind::PicturePrefix(prefix) => {
                     view.complete_picture_prefix(result.ticket, &prefix);
                 }
             }
@@ -4236,8 +4236,8 @@ fn pipeline_c_a_screenshot_waits_for_the_pictures_by_path_of_its_page() {
     let (mut view, sent) = open_path_picture_view(&["/a.jpg"]);
     let (results, loads) = mpsc::channel();
     let ticket = sent.collect().pictures[0].0;
-    let payload = LoadPayload::Call(build_picture_file(file));
-    results.send(LoadResult { ticket, payload }).unwrap();
+    let kind = NetEventKind::Call(build_picture_file(file));
+    results.send(NetEvent { ticket, kind }).unwrap();
     let dir = env::temp_dir().join(format!("nak-pipeline-path-screenshot-{}", process::id()));
     fs::create_dir_all(&dir).unwrap();
     let settings = SettingsState::default();

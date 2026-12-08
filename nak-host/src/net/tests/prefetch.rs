@@ -107,20 +107,20 @@ fn count_calls(
     }
 }
 
-fn load_app(net: &NetClient, loads: &Receiver<LoadResult>, remote: &RemoteAddress, ticket: u64) -> FetchedBody {
+fn load_app(net: &NetClient, loads: &Receiver<NetEvent>, remote: &RemoteAddress, ticket: u64) -> FetchedApp {
     net.load(remote, None, ticket);
-    let (received, payload) = wait_for_result(loads);
+    let (received, kind) = wait_for_event(loads);
     assert_eq!(received, ticket);
-    let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+    let NetEventKind::Load(Ok(Fetched::App(fetched))) = kind else {
         panic!("load {ticket} fails");
     };
     fetched
 }
 
-fn wait_for_call(loads: &Receiver<LoadResult>, ticket: u64) -> CallResult {
-    let (received, payload) = wait_for_result(loads);
+fn wait_for_call(loads: &Receiver<NetEvent>, ticket: u64) -> CallResult {
+    let (received, kind) = wait_for_event(loads);
     assert_eq!(received, ticket);
-    let LoadPayload::Call(result) = payload else {
+    let NetEventKind::Call(result) = kind else {
         panic!("the reply of the route of {ticket} ends with the result of a call");
     };
     result

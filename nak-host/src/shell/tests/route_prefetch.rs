@@ -207,11 +207,11 @@ fn a_navigation_keeps_the_home_page_until_the_data_of_an_app_without_the_reply_o
 /// answers while `holds_calls`. With `drops_route_payload` a load reads as one of an app without the reply of its route.
 #[rustfmt::skip]
 struct RouteLoads {
-    fetched             : Receiver<LoadResult>,
-    handed              : Sender<LoadResult>,
+    fetched             : Receiver<NetEvent>,
+    handed              : Sender<NetEvent>,
     route_ticket        : Option<u64>,
     route_replies       : usize,
-    held                : Vec<LoadResult>,
+    held                : Vec<NetEvent>,
     holds_route_reply   : bool,
     holds_calls         : bool,
     drops_route_payload : bool,
@@ -237,14 +237,14 @@ impl RouteLoads {
 
     fn forward(&mut self, shell: &mut Shell) {
         while let Ok(mut result) = self.fetched.try_recv() {
-            if let LoadPayload::Load(Ok(Fetched::App(body))) = &mut result.payload
+            if let NetEventKind::Load(Ok(Fetched::App(body))) = &mut result.kind
                 && body.has_route_payload
             {
                 self.route_ticket = Some(result.ticket);
                 body.load.rtt_us = self.route_rtt_us.unwrap_or(body.load.rtt_us);
                 body.has_route_payload = !self.drops_route_payload;
             }
-            let is_call = matches!(result.payload, LoadPayload::Call(_));
+            let is_call = matches!(result.kind, NetEventKind::Call(_));
             let is_route_reply = is_call && self.route_ticket == Some(result.ticket);
             self.route_replies += usize::from(is_route_reply);
             if is_route_reply && self.drops_route_payload {

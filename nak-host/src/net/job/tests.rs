@@ -44,8 +44,8 @@ fn a_retry_answers_a_0rtt_request_once_and_fails_a_1rtt_request() {
         ..ResponseHeader::default()
     }
     .to_le_bytes();
-    assert!(matches!(parse_symbols_head(&retry, true), HeadStep::Resend));
-    assert!(matches!(parse_symbols_head(&retry, false), HeadStep::Failed(_)));
+    assert!(matches!(parse_symbols_head(&retry, true), HeadProgress::Resend));
+    assert!(matches!(parse_symbols_head(&retry, false), HeadProgress::Failed(_)));
 }
 
 #[test]

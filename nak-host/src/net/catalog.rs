@@ -9,7 +9,7 @@ use nak_abi::wire::{CatalogEntry, CatalogItem, parse_catalog};
 use nak_transport::verify_signed_manifest;
 
 use super::{
-    CatalogApp, Fetched, FetchedCatalog, LoadError, LoadPayload, LoadResult, PublisherChain, WakeProxy, notify,
+    CatalogApp, Fetched, FetchedCatalog, LoadError, NetEvent, NetEventKind, PublisherChain, WakeProxy, notify,
 };
 
 const THREAD_NAME: &str = "nak-catalog";
@@ -20,7 +20,7 @@ pub(super) fn spawn_catalog_check(
     ticket: u64,
     body: Vec<u8>,
     publisher: PublisherChain,
-    results: &Sender<LoadResult>,
+    results: &Sender<NetEvent>,
     wake: &WakeProxy,
 ) -> Result<(), LoadError> {
     let results = results.clone();
@@ -29,8 +29,8 @@ pub(super) fn spawn_catalog_check(
         .name(THREAD_NAME.to_owned())
         .spawn(move || {
             let outcome = verify_catalog(&body, publisher).map(Fetched::Catalog);
-            let payload = LoadPayload::Load(outcome);
-            notify(&results, &wake, LoadResult { ticket, payload });
+            let kind = NetEventKind::Load(outcome);
+            notify(&results, &wake, NetEvent { ticket, kind });
         })
         .map(|_| ())
         .map_err(|error| LoadError::Io(error.to_string()))

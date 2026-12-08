@@ -92,8 +92,8 @@ fn the_bucket_stops_the_retries_at_16_tokens_and_a_retry_past_the_deadline_fails
     let failed = loads.try_recv().unwrap();
     assert_eq!(failed.ticket, 17);
     assert!(matches!(
-        failed.payload,
-        LoadPayload::Call(CallResult {
+        failed.kind,
+        NetEventKind::Call(CallResult {
             code: TRANSPORT_ERR_BUSY,
             ..
         })
@@ -147,8 +147,8 @@ fn a_call_ends_with_timeout_at_its_own_deadline() {
     let expired = loads.try_recv().unwrap();
     assert_eq!(expired.ticket, 1);
     assert!(matches!(
-        expired.payload,
-        LoadPayload::Call(CallResult {
+        expired.kind,
+        NetEventKind::Call(CallResult {
             code: TRANSPORT_ERR_TIMEOUT,
             ..
         })

@@ -13,7 +13,7 @@ use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
 use crate::layout::{ClipRect, LayoutSolveResult};
-use crate::net::{LoadPayload, LoadResult};
+use crate::net::{NetEvent, NetEventKind};
 use crate::pins::PinStore;
 use crate::renderer::{FrameSlot, ImageTable, VulkanBase};
 use crate::scale::to_logical_size;
@@ -61,12 +61,12 @@ impl PageSize {
     }
 }
 
-pub fn wait_for_load(view: &mut View, loads: &Receiver<LoadResult>, pins: &mut PinStore) {
+pub fn wait_for_load(view: &mut View, loads: &Receiver<NetEvent>, pins: &mut PinStore) {
     while view.is_loading() {
         let Ok(result) = loads.recv() else {
             return;
         };
-        if let LoadPayload::Load(outcome) = result.payload
+        if let NetEventKind::Load(outcome) = result.kind
             && view.holds_load_ticket(result.ticket)
         {
             view.complete_load(outcome, pins, false);
@@ -80,7 +80,7 @@ pub fn write_screenshot(
     view: &mut View,
     base: &mut VulkanBase,
     settings: &SettingsState,
-    loads: &Receiver<LoadResult>,
+    loads: &Receiver<NetEvent>,
     page_size: PageSize,
     scale_permille: u16,
     path: &Path,
@@ -146,7 +146,7 @@ pub fn write_screenshot(
                 let metrics = &mut fonts.metrics;
                 view.render_without_hold(context, false, settings, metrics, &mut timings);
             }
-            Settle::Wait => is_connected = take_network_results(view, loads, now, settle_until),
+            Settle::Wait => is_connected = take_network_events(view, loads, now, settle_until),
             Settle::Draw => {}
             Settle::Done => break,
         }
@@ -179,7 +179,7 @@ fn find_settle(view: &View, has_deferred_pictures: bool, is_connected: bool, now
 }
 
 // Returns whether the network thread still holds the sender, since a dropped one answers every wait at once
-fn take_network_results(view: &mut View, loads: &Receiver<LoadResult>, now: Instant, until: Instant) -> bool {
+fn take_network_events(view: &mut View, loads: &Receiver<NetEvent>, now: Instant, until: Instant) -> bool {
     let wait_until = view.find_picture_retry().map_or(until, |retry| retry.min(until));
     let (first, waited_to) = match loads.recv_timeout(wait_until.saturating_duration_since(now)) {
         Ok(result) => (Some(result), now),
@@ -190,14 +190,14 @@ fn take_network_results(view: &mut View, loads: &Receiver<LoadResult>, now: Inst
         if !view.holds_load_ticket(result.ticket) {
             continue;
         }
-        match result.payload {
-            LoadPayload::Call(call) => {
+        match result.kind {
+            NetEventKind::Call(call) => {
                 view.complete_call(result.ticket, call);
             }
-            LoadPayload::PicturePrefix(prefix) => {
+            NetEventKind::PicturePrefix(prefix) => {
                 view.complete_picture_prefix(result.ticket, &prefix);
             }
-            LoadPayload::Load(_) | LoadPayload::Symbol(_) => {}
+            NetEventKind::Load(_) | NetEventKind::Symbols(_) => {}
         }
     }
     for job in view.take_path_headers(usize::MAX) {

@@ -32,8 +32,8 @@ fn a_dropped_sender_ends_the_waits_and_a_due_retry_wakes_after_a_timeout() {
     view.complete_call(ticket, CallResult::fail(TRANSPORT_ERR_BUSY));
     let later = Instant::now() + SETTLE;
     let (results, loads) = mpsc::channel();
-    assert!(take_network_results(&mut view, &loads, later, later + SETTLE));
+    assert!(take_network_events(&mut view, &loads, later, later + SETTLE));
     assert_eq!(view.find_picture_retry(), None);
     drop(results);
-    assert!(!take_network_results(&mut view, &loads, later, later + SETTLE));
+    assert!(!take_network_events(&mut view, &loads, later, later + SETTLE));
 }

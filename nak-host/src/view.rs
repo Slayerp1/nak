@@ -25,7 +25,7 @@ use crate::layout::{
 };
 use crate::link::{escape_target, resolve_route};
 use crate::net::{
-    CallResult, Fetched, FetchedBody, FetchedCatalog, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad,
+    CallResult, Fetched, FetchedApp, FetchedCatalog, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad,
 };
 use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{CatalogPage, HostPage, build_pin_failure_page, build_status_page};
@@ -2711,7 +2711,7 @@ impl View {
 
     fn create_loaded(
         remote: RemoteAddress,
-        fetched: FetchedBody,
+        fetched: FetchedApp,
         pins: &mut PinStore,
         link: Option<&LoadLink>,
         route_payload: Option<RoutePayload>,
@@ -2728,7 +2728,7 @@ impl View {
             link.net
                 .insert_image(&remote, &fetched.load.slug, fetched.publisher.genesis, &fetched.body);
         }
-        let FetchedBody {
+        let FetchedApp {
             body, load, publisher, ..
         } = fetched;
         let mut view = Self::new(

@@ -9,7 +9,7 @@ use rustls::time_provider::TimeProvider;
 use rustls_pki_types::UnixTime;
 
 use crate::net::{
-    Fetched, LoadPayload, LoadResult, MemorySocket, NetClient, NetLoop, PictureProbe, RemoteAddress, Transports,
+    Fetched, MemorySocket, NetClient, NetEvent, NetEventKind, NetLoop, PictureProbe, RemoteAddress, Transports,
 };
 use nak_transport::Transport;
 
@@ -45,8 +45,8 @@ pub(crate) struct SimNet {
     clock     : Arc<SimClock>,
     client    : NetClient,
     net_loop  : NetLoop,
-    results   : Receiver<LoadResult>,
-    delivered : Vec<LoadResult>,
+    results   : Receiver<NetEvent>,
+    delivered : Vec<NetEvent>,
     server    : SimServer,
     remote    : RemoteAddress,
     transport : Transport,
@@ -147,8 +147,8 @@ impl SimNet {
             .min()
     }
 
-    /// The results the loop delivered since the last take, in order.
-    pub(crate) fn take_results(&mut self) -> Vec<LoadResult> {
+    /// The events the loop delivered since the last take, in order.
+    pub(crate) fn take_events(&mut self) -> Vec<NetEvent> {
         std::mem::take(&mut self.delivered)
     }
 
@@ -205,7 +205,7 @@ impl SimNet {
     }
 
     fn collect_results(&mut self) -> usize {
-        let arrived: Vec<LoadResult> = self.results.try_iter().collect();
+        let arrived: Vec<NetEvent> = self.results.try_iter().collect();
         for result in &arrived {
             let line = format_result(result);
             self.record(line);
@@ -331,24 +331,24 @@ fn draw_seeded_wait(cap: Duration) -> Duration {
     Duration::from_nanos(random % (cap_nanos + 1))
 }
 
-fn format_result(result: &LoadResult) -> String {
+fn format_result(result: &NetEvent) -> String {
     let ticket = result.ticket;
-    match &result.payload {
-        LoadPayload::Load(Ok(Fetched::App(app))) => {
+    match &result.kind {
+        NetEventKind::Load(Ok(Fetched::App(app))) => {
             format!("load {ticket} ok {}", hash_bytes(&app.body))
         }
-        LoadPayload::Load(Ok(Fetched::Catalog(catalog))) => {
+        NetEventKind::Load(Ok(Fetched::Catalog(catalog))) => {
             format!("load {ticket} catalog {}", catalog.apps.len())
         }
-        LoadPayload::Load(Err(error)) => format!("load {ticket} failed {error}"),
-        LoadPayload::Symbol(table) => {
+        NetEventKind::Load(Err(error)) => format!("load {ticket} failed {error}"),
+        NetEventKind::Symbols(table) => {
             let table = table.as_deref().map(hash_bytes);
             format!("symbols {ticket} {table:?}")
         }
-        LoadPayload::PicturePrefix(prefix) => {
+        NetEventKind::PicturePrefix(prefix) => {
             format!("prefix {ticket} {}", hash_bytes(prefix))
         }
-        LoadPayload::Call(call) => format!(
+        NetEventKind::Call(call) => format!(
             "call {ticket} outcome {} code {} flags {:#x} hint {} body {}",
             call.outcome,
             call.code,

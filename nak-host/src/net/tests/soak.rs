@@ -81,7 +81,7 @@ fn a_soak_over_loopback_ends_every_request_once_and_runs_every_action_at_most_on
 #[rustfmt::skip]
 struct Soak {
     net         : NetClient,
-    loads       : mpsc::Receiver<LoadResult>,
+    loads       : mpsc::Receiver<NetEvent>,
     remote      : RemoteAddress,
     seed        : u64,
     tickets     : HashMap<u64, Ticket>,
@@ -186,11 +186,11 @@ impl Soak {
         let Ok(first) = self.loads.recv_timeout(wait) else {
             return;
         };
-        let rest: Vec<LoadResult> = self.loads.try_iter().collect();
+        let rest: Vec<NetEvent> = self.loads.try_iter().collect();
         for result in [first].into_iter().chain(rest) {
             let kept = (self.tickets.get_mut(&result.ticket))
                 .unwrap_or_else(|| panic!("a result of ticket {} that was not sent", result.ticket));
-            let LoadPayload::Call(call) = result.payload else {
+            let NetEventKind::Call(call) = result.kind else {
                 panic!("a call ends with the result of a call");
             };
             if call.flags & CQE_MORE == 0 {

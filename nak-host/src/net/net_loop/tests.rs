@@ -15,7 +15,7 @@ use nak_transport::{FALLBACK_DELAY, build_server_tls_config};
 use super::*;
 use crate::net::job::LOAD_TIMEOUT;
 use crate::net::test_support::{bind_silent_port, build_host_pin, build_pin};
-use crate::net::{KeySource, LoadPayload};
+use crate::net::{KeySource, NetEventKind};
 use crate::sandbox::test_support::TEST_KEY;
 
 use tcp_peer::{ClientRig, TcpPeer};
@@ -53,42 +53,42 @@ fn a_lost_address_reports_a_tls_failure_and_moves_on_with_the_tcp_error_after_a_
             Some(AttemptError::PinRefused(refused.clone())),
             Some(AttemptError::KeyMismatch),
             None,
-            LostStep::Fail(refused),
+            LossVerdict::Fail(refused),
         ),
         (
             "a key mismatch before another TLS error",
             tls("DecryptError"),
             Some(AttemptError::KeyMismatch),
             None,
-            LostStep::Fail(LoadError::KeyMismatch),
+            LossVerdict::Fail(LoadError::KeyMismatch),
         ),
         (
             "a TLS error before a connect error",
             connect("refused"),
             tls("CertificateExpired"),
             None,
-            LostStep::Fail(LoadError::Tls("CertificateExpired".to_owned())),
+            LossVerdict::Fail(LoadError::Tls("CertificateExpired".to_owned())),
         ),
         (
             "a TLS error on QUIC",
             tls("NoApplicationProtocol"),
             connect("refused"),
             earlier.clone(),
-            LostStep::Fail(LoadError::Tls("NoApplicationProtocol".to_owned())),
+            LossVerdict::Fail(LoadError::Tls("NoApplicationProtocol".to_owned())),
         ),
         (
             "the refusal of TCP over the timeout of QUIC",
             connect("the handshake timed out"),
             Some(AttemptError::Refused("refused".to_owned())),
             earlier.clone(),
-            LostStep::TryNext(LoadError::Connect("refused".to_owned())),
+            LossVerdict::TryNext(LoadError::Connect("refused".to_owned())),
         ),
         (
             "an earlier connect error kept",
             None,
             None,
             earlier.clone(),
-            LostStep::TryNext(LoadError::Connect("earlier".to_owned())),
+            LossVerdict::TryNext(LoadError::Connect("earlier".to_owned())),
         ),
     ];
     for (name, quic, tcp, last_error, expected) in rows {
@@ -181,7 +181,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
     origin.expire_jobs(now + LOAD_TIMEOUT, &results, &WakeProxy::default());
     let expired = loads.try_recv().unwrap();
     assert_eq!(expired.ticket, 7);
-    assert!(matches!(expired.payload, LoadPayload::Load(Err(LoadError::TimedOut))));
+    assert!(matches!(expired.kind, NetEventKind::Load(Err(LoadError::TimedOut))));
     let Phase::Live { main: conn, .. } = &mut origin.phase else {
         unreachable!("the phase stays live");
     };
@@ -245,9 +245,9 @@ fn a_loop_that_stops_on_a_poll_error_fails_what_did_not_leave_as_a_connect_failu
     let mut ended: Vec<(u64, String)> = loads
         .try_iter()
         .map(|result| {
-            let ended = match result.payload {
-                LoadPayload::Load(Err(error)) => error.to_string(),
-                LoadPayload::Call(call) => call.code.to_string(),
+            let ended = match result.kind {
+                NetEventKind::Load(Err(error)) => error.to_string(),
+                NetEventKind::Call(call) => call.code.to_string(),
                 _ => panic!("a load or a call fails"),
             };
             (result.ticket, ended)
@@ -308,7 +308,7 @@ fn a_load_times_out_at_its_bound_while_its_socket_stays_readable() {
     assert!(net_loop.run_turn(&events, started + LOAD_TIMEOUT, TEST_BUDGET));
     let expired = loads.try_recv().unwrap();
     assert_eq!(expired.ticket, 1);
-    assert!(matches!(expired.payload, LoadPayload::Load(Err(LoadError::TimedOut))));
+    assert!(matches!(expired.kind, NetEventKind::Load(Err(LoadError::TimedOut))));
     assert_eq!(Vec::from(net_loop.ready_reads.clone()), [token]);
 }
 
@@ -564,7 +564,7 @@ fn build_tcp_conn(now: Instant) -> (Conn, TcpListener) {
     (Conn::new(Link::Tcp(Box::new(tcp)), now), listener)
 }
 
-fn build_loop() -> (NetLoop, Sender<Command>, Receiver<LoadResult>) {
+fn build_loop() -> (NetLoop, Sender<Command>, Receiver<NetEvent>) {
     let (commands, received) = mpsc::channel();
     let (results, loads) = mpsc::channel();
     let net_loop = NetLoop::new(received, results, WakeProxy::default(), Transports::TCP_ONLY).unwrap();

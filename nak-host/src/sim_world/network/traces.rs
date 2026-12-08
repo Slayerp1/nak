@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::{Answer, SimNet};
-use crate::net::{CallRequest, Fetched, FetchedBody, LoadPayload, LoadResult, MAX_IMAGES, RemoteAddress, RouteClaim};
+use crate::net::{CallRequest, Fetched, FetchedApp, MAX_IMAGES, NetEvent, NetEventKind, RemoteAddress, RouteClaim};
 use nak_abi::queue::{CQE_MORE, CQE_OUTCOME_OK};
 use nak_abi::wire::{TRANSPORT_ERR_BUSY, WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM};
 use nak_transport::{FALLBACK_DELAY, KEEP_ALIVE_INTERVAL, Transport};
@@ -50,12 +50,12 @@ fn a_load_finishes_within_its_deadline_while_128_guest_calls_wait_on_the_connect
         sim.client().call(sim.remote(), None, request, ticket);
     }
     sim.settle();
-    assert!(sim.take_results().is_empty());
+    assert!(sim.take_events().is_empty());
     sim.server().script("/", [Answer::ok(IMAGE)]);
     let ticket = MUX_SLOTS + 1;
     sim.client().load(sim.remote(), None, ticket);
     sim.advance(LOAD_WAIT);
-    let results = sim.take_results();
+    let results = sim.take_events();
     let has_loaded = has_loaded(&results, ticket);
     check_oracle(&mut sim, has_loaded, ANTI_STARVATION);
 }
@@ -76,7 +76,7 @@ fn a_load_and_a_symbol_fetch_retry_a_busy_reset_after_another_view_spent_the_bus
         sim.client().call(sim.remote(), None, request, ticket);
     }
     sim.advance(BUSY_STORM_WAIT);
-    let storm = sim.take_results();
+    let storm = sim.take_events();
     assert_eq!(storm.len(), BUSY_STORM_CALLS as usize);
     let reset_then_ok = |answer: &[u8]| [Answer::BusyReset { after_head: false }, Answer::ok(answer)];
     sim.server().script("/", reset_then_ok(IMAGE));
@@ -85,9 +85,9 @@ fn a_load_and_a_symbol_fetch_retry_a_busy_reset_after_another_view_spent_the_bus
     sim.client().load(sim.remote(), None, load);
     sim.client().fetch_symbols(sim.remote(), None, SLUG, symbols);
     sim.advance(LOAD_WAIT);
-    let results = sim.take_results();
+    let results = sim.take_events();
     let has_table = (results.iter())
-        .any(|result| result.ticket == symbols && matches!(result.payload, LoadPayload::Symbol(Some(_))));
+        .any(|result| result.ticket == symbols && matches!(result.kind, NetEventKind::Symbols(Some(_))));
     let has_loaded = has_loaded(&results, load);
     check_oracle(&mut sim, has_loaded && has_table, ANTI_STARVATION);
 }
@@ -122,7 +122,7 @@ fn an_ack_gap_of_300_ms_leaves_the_quic_connection_of_an_open_stream_and_a_call_
     let stream = build_call(&sim, WIRE_OP_STREAM, "/feed", CALL_TIMEOUT);
     sim.client().call(sim.remote(), None, stream, 1);
     sim.settle();
-    let head = sim.take_results();
+    let head = sim.take_events();
     assert!(head.iter().any(|result| is_stream_chunk(result, 1)));
     sim.server().hold_datagrams(ACK_GAP);
     let query = build_call(&sim, WIRE_OP_QUERY, "/query", CALL_TIMEOUT);
@@ -156,7 +156,7 @@ fn a_load_after_the_delegation_ends_waits_at_most_5_s_behind_a_slow_query() {
     sim.server().script("/", [Answer::ok(IMAGE)]);
     sim.client().load(sim.remote(), None, 2);
     sim.advance(EXPIRY_DRAIN_WAIT + Duration::from_millis(1));
-    let results = sim.take_results();
+    let results = sim.take_events();
     let has_loaded = has_loaded(&results, 2);
     check_oracle(&mut sim, has_loaded, EXPIRY_DRAIN);
 }
@@ -181,9 +181,9 @@ fn a_call_of_another_view_goes_out_beside_the_orphan_actions_of_a_dropped_view()
     query.instance = 2;
     sim.client().call(sim.remote(), None, query, ticket);
     sim.advance(ANSWER_WAIT);
-    let results = sim.take_results();
+    let results = sim.take_events();
     let has_answer = (results.iter()).any(|result| {
-        result.ticket == ticket && matches!(&result.payload, LoadPayload::Call(call) if call.body == b"items")
+        result.ticket == ticket && matches!(&result.kind, NetEventKind::Call(call) if call.body == b"items")
     });
     check_oracle(&mut sim, has_answer, ORPHAN_SHARE);
 }
@@ -195,7 +195,7 @@ fn a_rejected_0rtt_leaves_no_request_bytes_or_read_allowance_of_its_early_stream
     let mut sim = SimNet::new(9, Transport::Quic);
     sim.client().load(sim.remote(), None, 1);
     sim.settle();
-    assert!(has_loaded(&sim.take_results(), 1));
+    assert!(has_loaded(&sim.take_events(), 1));
     sim.server().kill_connections();
     sim.settle();
     sim.server().reject_next_early_data();
@@ -239,12 +239,12 @@ fn a_claimed_route_reply_finishes_across_flow_control_boundaries_on_quic_and_tcp
                 let ticket = 1;
                 sim.client().load(sim.remote(), None, ticket);
                 sim.settle();
-                let results = sim.take_results();
+                let results = sim.take_events();
                 let has_app = results.iter().any(|result| {
                     result.ticket == ticket
                         && matches!(
-                            &result.payload,
-                            LoadPayload::Load(Ok(Fetched::App(app))) if app.has_route_payload
+                            &result.kind,
+                            NetEventKind::Load(Ok(Fetched::App(app))) if app.has_route_payload
                         )
                 });
                 check_oracle(
@@ -254,9 +254,9 @@ fn a_claimed_route_reply_finishes_across_flow_control_boundaries_on_quic_and_tcp
                 );
                 let mut route_result = results.into_iter().find_map(|result| {
                     (result.ticket == ticket)
-                        .then_some(result.payload)
-                        .and_then(|payload| match payload {
-                            LoadPayload::Call(call) => Some(call),
+                        .then_some(result.kind)
+                        .and_then(|kind| match kind {
+                            NetEventKind::Call(call) => Some(call),
                             _ => None,
                         })
                 });
@@ -270,11 +270,11 @@ fn a_claimed_route_reply_finishes_across_flow_control_boundaries_on_quic_and_tcp
                     };
                     sim.client().claim_route(ticket, claim);
                     sim.advance(CALL_TIMEOUT);
-                    route_result = sim.take_results().into_iter().find_map(|result| {
+                    route_result = sim.take_events().into_iter().find_map(|result| {
                         (result.ticket == ticket)
-                            .then_some(result.payload)
-                            .and_then(|payload| match payload {
-                                LoadPayload::Call(call) => Some(call),
+                            .then_some(result.kind)
+                            .and_then(|kind| match kind {
+                                NetEventKind::Call(call) => Some(call),
                                 _ => None,
                             })
                     });
@@ -350,10 +350,10 @@ fn nak_up_to_date_with_the_reply_of_the_route_hands_the_reply_to_its_claim_on_qu
         sim.settle();
         let mut cached = None;
         let mut reply = None;
-        for result in sim.take_results() {
-            match result.payload {
-                LoadPayload::Load(Ok(Fetched::App(app))) if result.ticket == 2 => cached = Some(app),
-                LoadPayload::Call(call) if result.ticket == 2 => reply = Some(call),
+        for result in sim.take_events() {
+            match result.kind {
+                NetEventKind::Load(Ok(Fetched::App(app))) if result.ticket == 2 => cached = Some(app),
+                NetEventKind::Call(call) if result.ticket == 2 => reply = Some(call),
                 _ => {}
             }
         }
@@ -370,8 +370,8 @@ fn nak_up_to_date_with_the_reply_of_the_route_hands_the_reply_to_its_claim_on_qu
             };
             sim.client().claim_route(2, claim);
             sim.advance(CALL_TIMEOUT);
-            reply = (sim.take_results().into_iter()).find_map(|result| match result.payload {
-                LoadPayload::Call(call) if result.ticket == 2 => Some(call),
+            reply = (sim.take_events().into_iter()).find_map(|result| match result.kind {
+                NetEventKind::Call(call) if result.ticket == 2 => Some(call),
                 _ => None,
             });
         }
@@ -419,24 +419,24 @@ pub(super) fn check_oracle(sim: &mut SimNet, holds: bool, message: &str) {
     }
 }
 
-fn has_loaded(results: &[LoadResult], ticket: u64) -> bool {
-    (results.iter()).any(|result| result.ticket == ticket && matches!(result.payload, LoadPayload::Load(Ok(_))))
+fn has_loaded(results: &[NetEvent], ticket: u64) -> bool {
+    (results.iter()).any(|result| result.ticket == ticket && matches!(result.kind, NetEventKind::Load(Ok(_))))
 }
 
-fn load_app(sim: &mut SimNet, ticket: u64) -> FetchedBody {
+fn load_app(sim: &mut SimNet, ticket: u64) -> FetchedApp {
     sim.client().load(sim.remote(), None, ticket);
     sim.settle();
     take_app(sim, ticket)
 }
 
-fn take_app(sim: &mut SimNet, ticket: u64) -> FetchedBody {
-    let app = (sim.take_results().into_iter()).find_map(|result| match result.payload {
-        LoadPayload::Load(Ok(Fetched::App(app))) if result.ticket == ticket => Some(app),
+fn take_app(sim: &mut SimNet, ticket: u64) -> FetchedApp {
+    let app = (sim.take_events().into_iter()).find_map(|result| match result.kind {
+        NetEventKind::Load(Ok(Fetched::App(app))) if result.ticket == ticket => Some(app),
         _ => None,
     });
     app.unwrap_or_else(|| panic!("the load {ticket} fetches an app"))
 }
 
-fn is_stream_chunk(result: &LoadResult, ticket: u64) -> bool {
-    result.ticket == ticket && matches!(&result.payload, LoadPayload::Call(call) if call.flags & CQE_MORE != 0)
+fn is_stream_chunk(result: &NetEvent, ticket: u64) -> bool {
+    result.ticket == ticket && matches!(&result.kind, NetEventKind::Call(call) if call.flags & CQE_MORE != 0)
 }

@@ -471,8 +471,8 @@ fn a_quic_side_that_does_not_start_fails_its_call_in_that_turn_and_starts_the_pa
     assert!(matches!(origin.phase, Phase::Live { side: None, .. }));
     assert_eq!(origin.quic_lost_at, Some(now));
     let ended: Vec<_> = (loads.try_iter())
-        .map(|result| match result.payload {
-            LoadPayload::Call(call) => (result.ticket, call.code),
+        .map(|result| match result.kind {
+            NetEventKind::Call(call) => (result.ticket, call.code),
             _ => panic!("the row sends a call"),
         })
         .collect();

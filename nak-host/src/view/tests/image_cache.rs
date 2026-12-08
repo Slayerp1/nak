@@ -11,7 +11,7 @@ const KEPT_ADDRESS: &str = "nak://example.org/app/other";
 #[test]
 fn only_an_image_that_passes_its_pin_enters_the_cache() {
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    let fetched = build_fetched_body(publisher, "app");
+    let fetched = build_fetched_app(publisher, "app");
     let sha256 = hash(&fetched.body);
     let (net, sent) = build_recording_client();
     let mut pinned = build_memory_pins();
@@ -29,7 +29,7 @@ fn only_an_image_that_passes_its_pin_enters_the_cache() {
     let mut pins = build_memory_pins();
     let mut passed = View::open_remote(parse_public_remote(), &net, &mut pins);
     assert_eq!(sent.take_cached_sha256(), None, "the refused image stays out");
-    passed.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
+    passed.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false);
     assert!(passed.find_running_guest().is_some());
     let _next = View::open_remote(parse_public_remote(), &net, &mut pins);
     assert_eq!(sent.take_cached_sha256(), Some(sha256));
@@ -40,12 +40,12 @@ fn only_an_image_that_passes_its_pin_enters_the_cache() {
 #[test]
 fn an_answer_that_keeps_the_instance_puts_its_image_back_into_the_cache_and_a_cached_one_keeps_it_too() {
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    let sha256 = hash(&build_fetched_body(publisher, "app").body);
+    let sha256 = hash(&build_fetched_app(publisher, "app").body);
     let (net, sent) = build_recording_client();
     let mut pins = build_memory_pins();
     let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
     sent.take_cached_sha256();
-    view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
+    view.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false);
     let serial = view.serial();
     let other = RemoteAddress::parse(OTHER_ADDRESS).unwrap();
     for at in 0..MAX_IMAGES {
@@ -53,7 +53,7 @@ fn an_answer_that_keeps_the_instance_puts_its_image_back_into_the_cache_and_a_ca
     }
     assert!(!view.start_load(build_kept_request(), &net, &mut pins));
     assert_eq!(sent.take_cached_sha256(), None, "the image is evicted");
-    assert!(!view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false));
+    assert!(!view.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false));
     assert_eq!(view.serial(), serial);
 
     assert!(!view.start_load(build_kept_request(), &net, &mut pins));
@@ -62,7 +62,7 @@ fn an_answer_that_keeps_the_instance_puts_its_image_back_into_the_cache_and_a_ca
         Some(sha256),
         "the kept answer puts the image back"
     );
-    let mut cached = build_fetched_body(publisher, "app");
+    let mut cached = build_fetched_app(publisher, "app");
     cached.load.is_cached = true;
     assert!(!view.complete_load(Ok(Fetched::App(cached)), &mut pins, false));
     assert_eq!(view.serial(), serial);

@@ -19,7 +19,7 @@ use nak_transport::{Clock, SystemClock, build_server_tls_config};
 
 use super::test_support::{
     LocalServer, SECS_PER_DAY, bind_port_pair, bind_silent_port, build_host_pin, build_pin, connect_client,
-    create_folder, format_link_at, wait_for_result,
+    create_folder, format_link_at, wait_for_event,
 };
 use super::*;
 use crate::sandbox::test_support::{NOP, TEST_KEY, build_rotated_key, counted_loop_image, rotate_image, sign_code};
@@ -102,9 +102,9 @@ fn a_second_load_resumes_in_0rtt_and_a_server_that_lost_the_connection_takes_the
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     let load = |ticket: u64| {
         net.load(&remote, None, ticket);
-        let (received, payload) = wait_for_result(&loads);
+        let (received, kind) = wait_for_event(&loads);
         assert_eq!(received, ticket);
-        let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+        let NetEventKind::Load(Ok(Fetched::App(fetched))) = kind else {
             panic!("load {ticket} fails");
         };
         assert_eq!(fetched.body, image);
@@ -134,8 +134,8 @@ fn the_fallback_to_tcp_runs_after_the_300_ms_of_a_silent_udp_port() {
     let link = format_link_at(port, "/", Some(&derive_pubkey(&TEST_KEY)));
     let (net, loads) = connect_client(Transports::BOTH);
     net.load(&RemoteAddress::parse(&link).unwrap(), None, 1);
-    let (_, payload) = wait_for_result(&loads);
-    let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+    let (_, kind) = wait_for_event(&loads);
+    let NetEventKind::Load(Ok(Fetched::App(fetched))) = kind else {
         panic!("the load fails over TCP");
     };
     assert_eq!(fetched.body, image);
@@ -157,8 +157,8 @@ fn an_image_past_512_kb_loads_over_each_transport_through_the_credit_the_client_
     for transports in [Transports::TCP_ONLY, Transports::QUIC_ONLY] {
         let (net, loads) = connect_client(transports);
         net.load(&server.parse_link("/"), None, 1);
-        let (_, payload) = wait_for_result(&loads);
-        let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+        let (_, kind) = wait_for_event(&loads);
+        let NetEventKind::Load(Ok(Fetched::App(fetched))) = kind else {
             panic!("{transports:?} fails the large image");
         };
         assert!(fetched.body == image, "{transports:?}");
@@ -172,8 +172,8 @@ fn a_folder_without_index_answers_the_root_with_its_catalog_and_a_missing_app_wi
     let server = LocalServer::start(&folder.path, &TEST_KEY);
     let (net, loads) = connect_client(Transports::BOTH);
     net.load(&server.parse_link("/"), None, 1);
-    let (_, payload) = wait_for_result(&loads);
-    let LoadPayload::Load(Ok(Fetched::Catalog(catalog))) = payload else {
+    let (_, kind) = wait_for_event(&loads);
+    let NetEventKind::Load(Ok(Fetched::Catalog(catalog))) = kind else {
         panic!("the root of a folder without index.nak gives its catalog");
     };
     assert_eq!(catalog.publisher.id.genesis, derive_pubkey(&TEST_KEY));
@@ -181,8 +181,8 @@ fn a_folder_without_index_answers_the_root_with_its_catalog_and_a_missing_app_wi
     assert_eq!(slugs, ["hello"]);
     assert_eq!(catalog.apps[0].size, image.len() as u32);
     net.load(&server.parse_link("/absent"), None, 2);
-    let (_, payload) = wait_for_result(&loads);
-    assert!(matches!(payload, LoadPayload::Load(Err(LoadError::NotFound))));
+    let (_, kind) = wait_for_event(&loads);
+    assert!(matches!(kind, NetEventKind::Load(Err(LoadError::NotFound))));
 }
 
 #[test]
@@ -195,9 +195,9 @@ fn localhost_resolves_on_a_lookup_thread_to_its_loopback_addresses_and_loads() {
         .replace("127.0.0.1", "localhost");
     let (net, loads) = connect_client(Transports::BOTH);
     net.load(&RemoteAddress::parse(&link).unwrap(), None, 1);
-    let (_, payload) = wait_for_result(&loads);
+    let (_, kind) = wait_for_event(&loads);
     assert!(
-        matches!(payload, LoadPayload::Load(Ok(Fetched::App(ref fetched))) if fetched.body == image),
+        matches!(kind, NetEventKind::Load(Ok(Fetched::App(ref fetched))) if fetched.body == image),
         "{link}"
     );
 }
@@ -216,20 +216,20 @@ fn the_root_app_answers_the_symbol_table_beside_index_nak() {
     let (net, loads) = connect_client(Transports::BOTH);
     let remote = server.parse_link("/docs/page");
     net.load(&remote, None, 1);
-    let (_, payload) = wait_for_result(&loads);
-    let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+    let (_, kind) = wait_for_event(&loads);
+    let NetEventKind::Load(Ok(Fetched::App(fetched))) = kind else {
         panic!("the root app loads");
     };
     assert_eq!(fetched.load.slug, "");
     let other = build_pin([0x5c; 32]);
     net.fetch_symbols(&remote, Some(other), &fetched.load.slug, 3);
-    let (ticket, payload) = wait_for_result(&loads);
+    let (ticket, kind) = wait_for_event(&loads);
     assert_eq!(ticket, 3);
-    assert!(matches!(payload, LoadPayload::Symbol(None)));
+    assert!(matches!(kind, NetEventKind::Symbols(None)));
     net.fetch_symbols(&remote, None, &fetched.load.slug, 2);
-    let (ticket, payload) = wait_for_result(&loads);
+    let (ticket, kind) = wait_for_event(&loads);
     assert_eq!(ticket, 2);
-    assert!(matches!(payload, LoadPayload::Symbol(Some(ref found)) if *found == table));
+    assert!(matches!(kind, NetEventKind::Symbols(Some(ref found)) if *found == table));
 }
 
 #[test]
@@ -240,9 +240,9 @@ fn an_expired_delegation_fails_each_transport_with_the_tls_alert() {
     for transports in [Transports::BOTH, Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let (net, loads) = connect_client(transports);
         net.load(&server.parse_link("/"), None, 1);
-        let (_, payload) = wait_for_result(&loads);
+        let (_, kind) = wait_for_event(&loads);
         assert!(
-            matches!(payload, LoadPayload::Load(Err(ref error)) if *error == expired),
+            matches!(kind, NetEventKind::Load(Err(ref error)) if *error == expired),
             "{transports:?}"
         );
     }
@@ -280,9 +280,9 @@ fn a_tcp_server_that_does_not_select_nak_1_is_refused() {
         None,
         1,
     );
-    let (_, payload) = wait_for_result(&loads);
+    let (_, kind) = wait_for_event(&loads);
     let refused = LoadError::Tls("NoApplicationProtocol".to_owned());
-    assert!(matches!(payload, LoadPayload::Load(Err(ref error)) if *error == refused));
+    assert!(matches!(kind, NetEventKind::Load(Err(ref error)) if *error == refused));
 }
 
 // Catches a load of a closed port that does not end in the refusal of the OS, and a check of that text in English only
@@ -298,8 +298,8 @@ fn a_port_without_a_server_fails_the_load_with_the_refusal_of_its_tcp_connect() 
         None,
         1,
     );
-    let (_, payload) = wait_for_result(&loads);
-    let LoadPayload::Load(Err(LoadError::Connect(reason))) = payload else {
+    let (_, kind) = wait_for_event(&loads);
+    let NetEventKind::Load(Err(LoadError::Connect(reason))) = kind else {
         panic!("the load of a closed port fails to connect");
     };
     assert_eq!(reason, refusal.to_string());
@@ -315,10 +315,10 @@ fn a_cancelled_load_leaves_without_a_result() {
     net.load(&remote, None, 1);
     net.cancel(1);
     net.load(&remote, None, 2);
-    let (ticket, payload) = wait_for_result(&loads);
+    let (ticket, kind) = wait_for_event(&loads);
     assert_eq!(ticket, 2);
     assert!(
-        matches!(payload, LoadPayload::Load(Err(LoadError::Connect(ref reason))) if reason.contains("timed out")),
+        matches!(kind, NetEventKind::Load(Err(LoadError::Connect(ref reason))) if reason.contains("timed out")),
         "the QUIC error of a client without TCP"
     );
     drop((silent_udp, listener));
@@ -337,9 +337,9 @@ fn a_load_after_the_network_thread_ended_fails_at_once_and_a_cancel_does_not_sta
         worker.stop();
     }
     net.load(&remote, None, 2);
-    let (ticket, payload) = wait_for_result(&loads);
+    let (ticket, kind) = wait_for_event(&loads);
     assert_eq!(ticket, 2);
-    assert!(matches!(payload, LoadPayload::Load(Err(LoadError::Io(_)))));
+    assert!(matches!(kind, NetEventKind::Load(Err(LoadError::Io(_)))));
     drop((silent_udp, listener));
 }
 
@@ -354,8 +354,8 @@ fn a_second_load_pinned_to_the_key_of_the_server_resumes_in_0rtt() {
     let pin = build_pin(derive_pubkey(&TEST_KEY));
     let load = |pin: Option<PinExpectation>, ticket: u64| {
         net.load(&remote, pin, ticket);
-        let (_, payload) = wait_for_result(&loads);
-        let LoadPayload::Load(Ok(Fetched::App(fetched))) = payload else {
+        let (_, kind) = wait_for_event(&loads);
+        let NetEventKind::Load(Ok(Fetched::App(fetched))) = kind else {
             panic!("load {ticket} fails");
         };
         fetched.sent_early
@@ -391,9 +391,9 @@ fn a_rotated_server_proves_its_genesis_key_and_the_saved_key_position_before_a_r
         let (net, loads) = connect_client(transports);
         let load = |remote: &RemoteAddress, pin: Option<PinExpectation>, ticket: u64| {
             net.load(remote, pin, ticket);
-            match wait_for_result(&loads).1 {
-                LoadPayload::Load(Ok(Fetched::App(fetched))) => Ok(fetched),
-                LoadPayload::Load(Err(error)) => Err(error),
+            match wait_for_event(&loads).1 {
+                NetEventKind::Load(Ok(Fetched::App(fetched))) => Ok(fetched),
+                NetEventKind::Load(Err(error)) => Err(error),
                 _ => panic!("load {ticket} answers with an app or an error"),
             }
         };
@@ -418,7 +418,7 @@ fn a_rotated_server_proves_its_genesis_key_and_the_saved_key_position_before_a_r
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     let load = |pin: Option<PinExpectation>, ticket: u64| {
         net.load(&unlinked, pin, ticket);
-        let LoadPayload::Load(Ok(Fetched::App(fetched))) = wait_for_result(&loads).1 else {
+        let NetEventKind::Load(Ok(Fetched::App(fetched))) = wait_for_event(&loads).1 else {
             panic!("load {ticket} fails");
         };
         fetched.sent_early

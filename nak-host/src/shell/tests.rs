@@ -25,7 +25,7 @@ use crate::layout::tests::{
 use crate::layout::{LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client};
-use crate::net::{CallResult, Fetched, FetchedBody, LoadError, LoadTimings, PublisherChain, RemoteLoad};
+use crate::net::{CallResult, Fetched, FetchedApp, LoadError, LoadTimings, PublisherChain, RemoteLoad};
 use crate::os::clipboard::take_copied_text;
 use crate::os::files::{FolderOwner, take_opened_urls};
 use crate::pages::pick_key_colors;
@@ -53,7 +53,7 @@ use crate::settings::tests::read_temp_settings;
 use crate::settings::{FirstRun, HeldDataDir, Settings, SettingsAction, SettingsState};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::tests::{
-    PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched_app, build_fetched_body, build_fetched_image,
+    PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched, build_fetched_app, build_fetched_image,
     build_image_table, build_picture_file, build_rotated_app, count_catalog_links, find_pin_failure_button,
     open_catalog_view, open_path_picture_view, open_picture_view, open_rodata_picture_view, parse_public_remote,
     parse_public_remote_with_key,
@@ -645,8 +645,8 @@ fn the_answer_of_a_call_asks_for_a_paced_draw_and_a_hidden_view_asks_for_none() 
         shell.is_window_hidden = is_window_hidden;
         shell.update_visibility();
         let ticket = sent.collect().calls[0].0;
-        let payload = LoadPayload::Call(CallResult::default());
-        answers.send(LoadResult { ticket, payload }).unwrap();
+        let kind = NetEventKind::Call(CallResult::default());
+        answers.send(NetEvent { ticket, kind }).unwrap();
         assert_eq!(shell.apply_loads(1280, 800), applied);
     }
     fs::remove_dir_all(&directory).unwrap();
@@ -668,8 +668,8 @@ fn an_answer_to_a_hidden_view_sends_its_hidden_frame_from_the_loads() {
     wait_for_arrivals(&mut shell);
     assert!(!shell.tabs[0].views[0].is_in_flight());
     let ticket = sent.collect().calls[0].0;
-    let payload = LoadPayload::Call(CallResult::default());
-    answers.send(LoadResult { ticket, payload }).unwrap();
+    let kind = NetEventKind::Call(CallResult::default());
+    answers.send(NetEvent { ticket, kind }).unwrap();
     shell.apply_loads(1280, 800);
     assert!(shell.tabs[0].views[0].is_in_flight());
 }
@@ -805,7 +805,7 @@ fn a_press_on_open_without_the_link_key_sends_one_load_that_reads_pinned() {
     assert_eq!(loads.try_iter().count(), 1);
     assert_eq!(shell.view(0).format_address(), PUBLIC_ADDRESS);
     let Shell { tabs, pins, .. } = &mut shell;
-    tabs[0].views[0].complete_load(Ok(build_fetched_app(publisher, "app")), pins, false);
+    tabs[0].views[0].complete_load(Ok(build_fetched(publisher, "app")), pins, false);
     assert!(shell.view(0).guest().is_some(), "the address loads");
     assert_eq!(shell.view(0).publisher_key().unwrap().status, KeyStatus::Pinned);
 }
@@ -1235,7 +1235,7 @@ fn a_press_on_a_loading_page_keeps_the_offsets_it_carries() {
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
     let app = RemoteAddress::parse("nak://example.org/app").unwrap();
     let mut view = View::open_remote(app.clone(), &net, &mut pins);
-    view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
+    view.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     view.scroll_page_frame_to(300);
     let other = RemoteAddress::parse("nak://example.org/other").unwrap();
@@ -1247,7 +1247,7 @@ fn a_press_on_a_loading_page_keeps_the_offsets_it_carries() {
     press_left(&mut shell);
     release_left(&mut shell);
     let view = shell.view_mut(0);
-    view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut pins, false);
+    view.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false);
     view.render(FrameContext::default(), &mut FrameTimings::default());
     let target = view.scroll_target();
     let keeps_page = |saved: &SavedScroll| saved.offsets.iter().any(|pair| pair.offset == [0, 300]);
@@ -8387,7 +8387,7 @@ fn the_key_popover_stays_inside_a_narrow_window_and_inside_the_window_from_the_l
 fn the_bar_of_a_nak_load_closes_at_its_deadline_or_on_a_click_in_its_pane_and_stays_under_the_pointer() {
     let t0 = Instant::now();
     let t1 = t0 + BAR_REVEAL_DURATION;
-    let fetch_body = || FetchedBody {
+    let fetch_body = || FetchedApp {
         body: counted_loop_image(1),
         publisher: PublisherIdentity::unrotated(nak_pack::derive_pubkey(&TEST_KEY)),
         sent_early: false,
@@ -11047,8 +11047,8 @@ impl ShownInput {
 }
 
 struct HeldLoads {
-    fetched: Receiver<LoadResult>,
-    handed: Sender<LoadResult>,
+    fetched: Receiver<NetEvent>,
+    handed: Sender<NetEvent>,
 }
 
 impl HeldLoads {
@@ -11060,7 +11060,7 @@ impl HeldLoads {
 
     fn apply_next_load(&self, shell: &mut Shell) -> bool {
         let result = self.fetched.recv_timeout(LOAD_WAIT).unwrap();
-        let is_table = matches!(result.payload, LoadPayload::Symbol(_));
+        let is_table = matches!(result.kind, NetEventKind::Symbols(_));
         self.handed.send(result).unwrap();
         assert_ne!(shell.apply_loads(1280, 800), AppliedLoads::Unchanged);
         is_table
@@ -11615,9 +11615,9 @@ fn pack_guest(name: &str, signing_key: &[u8; 32]) -> Vec<u8> {
 fn open_remote_app(shell: &mut Shell, image: Vec<u8>, signing_key: &[u8; 32]) -> View {
     let mut view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
     let publisher = nak_pack::derive_pubkey(signing_key);
-    let fetched = FetchedBody {
+    let fetched = FetchedApp {
         body: image,
-        ..build_fetched_body(publisher, "app")
+        ..build_fetched_app(publisher, "app")
     };
     view.complete_load(Ok(Fetched::App(fetched)), &mut shell.pins, false);
     view
@@ -12134,7 +12134,7 @@ fn only_a_frame_with_an_input_of_the_person_and_the_frame_after_it_start_a_hold(
 }
 
 /// A shell whose loads go to an idle client, so a command that leaves comes back on the returned channel as an error.
-fn open_idle_shell(dir: Option<&TempDir>) -> (Shell, Receiver<LoadResult>) {
+fn open_idle_shell(dir: Option<&TempDir>) -> (Shell, Receiver<NetEvent>) {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     let (results, loads) = mpsc::channel();
     shell.net = NetClient::idle(results, shell.clone_wake());
@@ -12142,11 +12142,11 @@ fn open_idle_shell(dir: Option<&TempDir>) -> (Shell, Receiver<LoadResult>) {
     (shell, loads)
 }
 
-fn open_failed_load(shell: &mut Shell, loads: &Receiver<LoadResult>) {
+fn open_failed_load(shell: &mut Shell, loads: &Receiver<NetEvent>) {
     let mut view = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
     loads.try_recv().expect("the load leaves");
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    view.complete_load(Ok(build_fetched_app(publisher, "app")), &mut shell.pins, false);
+    view.complete_load(Ok(build_fetched(publisher, "app")), &mut shell.pins, false);
     shell.tabs[0].views[0] = view;
     shell.render_opening_frame(1280, 800);
 }
@@ -12159,8 +12159,8 @@ fn press_pin_failure_button(shell: &mut Shell, action: PinFailureAction) {
 
 /// The loads that left an idle client, and the channel `apply_loads` reads the answers from.
 struct AnsweredLoads {
-    left: Receiver<LoadResult>,
-    answers: Sender<LoadResult>,
+    left: Receiver<NetEvent>,
+    answers: Sender<NetEvent>,
 }
 
 impl AnsweredLoads {
@@ -12169,9 +12169,9 @@ impl AnsweredLoads {
     fn answer(&self, shell: &mut Shell, outcome: Result<&str, LoadError>) -> bool {
         let ticket = self.left.try_recv().expect("a load left").ticket;
         let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-        let outcome = outcome.map(|slug| build_fetched_app(publisher, slug));
-        let payload = LoadPayload::Load(outcome);
-        self.answers.send(LoadResult { ticket, payload }).unwrap();
+        let outcome = outcome.map(|slug| build_fetched(publisher, slug));
+        let kind = NetEventKind::Load(outcome);
+        self.answers.send(NetEvent { ticket, kind }).unwrap();
         let mut applied = shell.apply_loads(1280, 800) != AppliedLoads::Unchanged;
         for _ in 0..MAX_STAGED_JOBS {
             let views = &shell.tab().views;

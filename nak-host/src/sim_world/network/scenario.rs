@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use super::traces::{EARLY_DATA_CLEANUP, SLUG, build_call, check_handler_ran_at_most_once, check_oracle};
 use super::{Answer, SimNet, SplitMix64};
-use crate::net::{Fetched, LoadPayload, RouteClaim};
+use crate::net::{Fetched, NetEventKind, RouteClaim};
 use nak_abi::queue::CQE_MORE;
 use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY,
@@ -323,16 +323,16 @@ impl Scenario {
     }
 
     fn collect(&mut self) {
-        for result in self.sim.take_results() {
+        for result in self.sim.take_events() {
             let Some(ticket) = self.tickets.iter_mut().find(|ticket| ticket.ticket == result.ticket) else {
                 continue;
             };
-            match &result.payload {
-                LoadPayload::Call(call) if call.flags & CQE_MORE != 0 => ticket.has_head = true,
-                LoadPayload::Call(_) if ticket.kind == TicketKind::Load => {
+            match &result.kind {
+                NetEventKind::Call(call) if call.flags & CQE_MORE != 0 => ticket.has_head = true,
+                NetEventKind::Call(_) if ticket.kind == TicketKind::Load => {
                     ticket.route_endings += 1;
                 }
-                LoadPayload::Load(Ok(Fetched::App(app))) => {
+                NetEventKind::Load(Ok(Fetched::App(app))) => {
                     ticket.has_route_payload = app.has_route_payload;
                     ticket.endings += 1;
                 }

@@ -21,9 +21,7 @@ use nakd::{KeyFiles, ServeOptions, Server, ServerLimits, Site};
 
 use super::job::JobKind;
 use super::net_loop::Command;
-use super::{
-    CallRequest, LoadPayload, LoadResult, NetClient, RemoteAddress, RouteClaim, Transports, WakeProxy, Worker,
-};
+use super::{CallRequest, NetClient, NetEvent, NetEventKind, RemoteAddress, RouteClaim, Transports, WakeProxy, Worker};
 use crate::data_dir::tests::TempDir;
 use crate::pins::{HostPin, PinExpectation};
 
@@ -278,7 +276,7 @@ pub(crate) fn format_link_at(port: u16, route: &str, key: Option<&[u8; 32]>) -> 
     }
 }
 
-pub(crate) fn connect_client(transports: Transports) -> (NetClient, Receiver<LoadResult>) {
+pub(crate) fn connect_client(transports: Transports) -> (NetClient, Receiver<NetEvent>) {
     let (results, loads) = mpsc::channel();
     let net = NetClient::with_transports(results, WakeProxy::default(), transports);
     (net, loads)
@@ -297,9 +295,9 @@ pub(crate) fn build_idle_client() -> NetClient {
     NetClient::idle(results, WakeProxy::default())
 }
 
-pub(crate) fn wait_for_result(loads: &Receiver<LoadResult>) -> (u64, LoadPayload) {
+pub(crate) fn wait_for_event(loads: &Receiver<NetEvent>) -> (u64, NetEventKind) {
     let result = loads.recv_timeout(LOAD_WAIT).expect("the network thread reports");
-    (result.ticket, result.payload)
+    (result.ticket, result.kind)
 }
 
 pub(crate) fn build_recording_client() -> (NetClient, SentCommands) {

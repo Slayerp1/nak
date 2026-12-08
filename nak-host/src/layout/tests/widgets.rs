@@ -284,9 +284,21 @@ fn a_select_opens_its_options_in_the_top_layer_and_a_disabled_select_stays_close
             id == open,
             "select {trigger}"
         );
-        let label = find_child_with_text(&solver, trigger, OPTIONS[1]);
-        let hot_ids = [trigger, label].map(|index| find_hot_id_at_center(&solver, index));
-        assert_eq!(hot_ids, [id; 2], "select {trigger}");
+        find_child_with_text(&solver, trigger, OPTIONS[1]);
+        let elements = solver.elements();
+        let parts: Vec<usize> = (0..elements.len())
+            .filter(|&index| {
+                elements[index].parent_index as usize == trigger && !is_top_layer(elements[index].layout_flags)
+            })
+            .collect();
+        assert_eq!(parts.len(), 2, "the label and the chevron of select {trigger}");
+        for index in iter::once(trigger).chain(parts) {
+            assert_eq!(
+                find_hot_id_at_center(&solver, index),
+                id,
+                "element {index} of select {trigger}"
+            );
+        }
     }
     let list = find_element(&solver, select_list_id(open));
     assert_eq!(collect_with_role(&solver, ROLE_LISTBOX), [list]);

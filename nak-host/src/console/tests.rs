@@ -112,6 +112,21 @@ fn the_label_of_a_view_loses_the_characters_a_title_does_not_hold() {
     assert_eq!(console.label(), "cl [2Jock");
 }
 
+#[test]
+fn a_full_console_writes_a_new_line_into_the_string_of_the_line_that_leaves() {
+    let mut console = ConsoleLog::default();
+    for index in 0..CONSOLE_LINES {
+        console.push_host(&format!("line {index:04} of the Console"));
+    }
+    let oldest = console.lines()[0].text.capacity();
+    console.push_host("a new line");
+    let lines = console.lines();
+    assert_eq!(lines.len(), CONSOLE_LINES);
+    let newest = lines.back().expect("the Console holds lines");
+    assert_eq!(newest.text, "a new line");
+    assert_eq!(newest.text.capacity(), oldest);
+}
+
 struct SharedSink(Arc<Mutex<Vec<u8>>>);
 
 impl Write for SharedSink {

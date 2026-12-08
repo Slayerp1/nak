@@ -897,15 +897,20 @@ impl RequestLog {
     }
 
     fn push(&mut self, op: u16, path: &str) -> u64 {
-        if self.rows.len() == LOGGED_REQUESTS {
-            self.rows.pop_front();
+        let mut kept_path = String::new();
+        if self.rows.len() == LOGGED_REQUESTS
+            && let Some(oldest) = self.rows.pop_front()
+        {
+            kept_path = oldest.path;
             self.older_count += 1;
         }
+        kept_path.clear();
+        kept_path.push_str(path);
         self.last_id += 1;
         self.rows.push_back(RequestRow {
             id: self.last_id,
             op,
-            path: path.to_owned(),
+            path: kept_path,
             started: Instant::now(),
             outcome: 0,
             code: 0,

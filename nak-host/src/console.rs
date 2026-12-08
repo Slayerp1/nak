@@ -112,14 +112,21 @@ impl ConsoleLog {
             newest.count = newest.count.saturating_add(1);
             return;
         }
-        if self.lines.len() == CONSOLE_LINES {
-            self.lines.pop_front();
-        }
-        self.lines.push_back(ConsoleLine {
-            kind,
-            text: text.into_owned(),
-            count: 1,
-        });
+        let oldest = if self.lines.len() == CONSOLE_LINES {
+            self.lines.pop_front()
+        } else {
+            None
+        };
+        let text = match (text, oldest) {
+            (Cow::Borrowed(text), Some(oldest)) => {
+                let mut kept = oldest.text;
+                kept.clear();
+                kept.push_str(text);
+                kept
+            }
+            (text, _) => text.into_owned(),
+        };
+        self.lines.push_back(ConsoleLine { kind, text, count: 1 });
     }
 }
 

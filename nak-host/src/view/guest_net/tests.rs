@@ -1160,6 +1160,21 @@ fn build_answer(len: usize) -> CallResult {
     }
 }
 
+#[test]
+fn a_full_log_writes_the_path_of_a_new_call_into_the_string_of_the_row_that_leaves() {
+    let mut log = RequestLog::default();
+    for index in 0..LOGGED_REQUESTS {
+        log.push(OP_QUERY, &format!("/rows/{index:04}"));
+    }
+    let oldest = log.rows()[0].path.capacity();
+    log.push(OP_QUERY, "/new");
+    let rows = log.rows();
+    assert_eq!((rows.len(), log.older_count()), (LOGGED_REQUESTS, 1));
+    let newest = rows.back().expect("the log holds rows");
+    assert_eq!(newest.path, "/new");
+    assert_eq!(newest.path.capacity(), oldest);
+}
+
 fn submit(net: &mut GuestNet, sqe: Sqe, path: &[u8], meta: &[u8], body: Vec<u8>) -> Result<(), RequestError> {
     let mut body = body;
     let entry = SqeEntry {

@@ -1,6 +1,7 @@
 //! The PNG, JPEG and WebP pictures a guest hands as encoded bytes. Reads their headers in Pass 0, keeps their copies
 //! outside `.rodata` for `IMAGE_CLOCK`, and decodes them into premultiplied mip chains under the limits of the Host.
 #![forbid(unsafe_code)]
+#![warn(clippy::indexing_slicing)]
 
 use std::any::Any;
 use std::cell::Cell;
@@ -403,14 +404,14 @@ impl EncodedImages {
             .filter(|(_, image)| image.frame != frame)
             .map(|(&key, _)| key)
             .collect();
-        let seen = |key: &[u32; 2]| self.entries[key].frame;
+        let seen = |key: &[u32; 2]| self.entries.get(key).map(|image| image.frame);
         unseen.sort_unstable_by(|a, b| seen(a).cmp(&seen(b)).then(a.cmp(b)));
         for (rank, key) in unseen.into_iter().enumerate() {
             if rank < count {
                 self.drop_entry(key);
             } else if self.held_bytes <= MAX_ENCODED_BYTES {
                 return;
-            } else if !self.entries[&key].is_rodata {
+            } else if self.entries.get(&key).is_some_and(|image| !image.is_rodata) {
                 self.drop_entry(key);
             }
         }
@@ -648,6 +649,10 @@ pub(crate) fn decode_levels(bytes: &[u8], header: ImageHeader, level: u8) -> Res
         }
         let kept_start = chain_bytes - calculate_chain_bytes(size, level);
         let mut kept = reserve_bytes(chain_bytes - kept_start)?;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the chain holds chain_bytes and kept_start sits below them"
+        )]
         kept.extend_from_slice(&chain[kept_start..]);
         Ok(DecodedLevels {
             size: calculate_level_size(size, level),
@@ -1016,9 +1021,11 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
     loop {
         // A marker starts at most the bytes left under the cap past `at`, so the gap stops at its second byte there
         let rest = bytes.get(at..).unwrap_or_default();
-        let gap = &rest[..rest.len().min(MAX_JPEG_STRAY_BYTES - stray_bytes + 2)];
-        let found = (gap.windows(2)).position(|pair| pair[0] == 0xFF && pair[1] != 0xFF && pair[1] != 0);
-        let Some(fill) = found else {
+        let gap = rest.get(..MAX_JPEG_STRAY_BYTES - stray_bytes + 2).unwrap_or(rest);
+        let found = (gap.array_windows().enumerate()).find_map(|(fill, &[first, second])| {
+            (first == 0xFF && second != 0xFF && second != 0).then_some((fill, second))
+        });
+        let Some((fill, marker)) = found else {
             if gap.len() < rest.len() {
                 return Err(BrokenImage::BadHeader(format!(
                     "more than {MAX_JPEG_STRAY_BYTES} B outside segments ahead of the first scan"
@@ -1028,7 +1035,6 @@ fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenImage> {
         };
         stray_bytes += fill;
         let code = at + fill + 1;
-        let marker = bytes[code];
         if marker == JPEG_EOI {
             return Ok(markers);
         }
@@ -1099,7 +1105,7 @@ fn count_tables(mut body: &[u8], most: usize, read_len: fn(&[u8]) -> Option<usiz
         && let Some(len) = read_len(body)
     {
         tables += 1;
-        body = &body[len..];
+        body = body.get(len..).unwrap_or_default();
     }
     tables
 }
@@ -1176,10 +1182,10 @@ fn parse_riff_chunk(bytes: &[u8], at: usize) -> Option<RiffChunk<'_>> {
         return None;
     };
     let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
-    let rest = &bytes[at + CHUNK_HEADER_BYTES..];
+    let rest = bytes.get(at + CHUNK_HEADER_BYTES..)?;
     Some(RiffChunk {
         kind: [k0, k1, k2, k3],
-        payload: &rest[..len.min(rest.len())],
+        payload: rest.get(..len).unwrap_or(rest),
         end: (at + CHUNK_HEADER_BYTES).saturating_add(len).saturating_add(len & 1),
     })
 }
@@ -1387,6 +1393,7 @@ fn decode_png(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
             "its rows decode to {color_type:?} at {bit_depth:?}"
         )));
     }
+    #[expect(clippy::indexing_slicing, reason = "len counts the pixels in at most 4 channels")]
     reader.next_frame(&mut pixels[..len]).map_err(to_bad_body)?;
     expand_to_rgba(pixels, channels);
     Ok(())
@@ -1459,7 +1466,7 @@ fn validate_jpeg_tables(bytes: &[u8], markers: &JpegMarkers) -> Result<(), Broke
         return Ok(());
     };
     let mut tables = markers.huffman_tables;
-    for found in memchr::memmem::find_iter(&bytes[scan_start..], &[0xFF, JPEG_DHT]) {
+    for found in memchr::memmem::find_iter(bytes.get(scan_start..).unwrap_or_default(), &[0xFF, JPEG_DHT]) {
         let len_at = scan_start + found + 2;
         let Some(&[high, low]) = bytes.get(len_at..len_at + 2) else {
             break;
@@ -1486,7 +1493,7 @@ fn validate_jpeg_metadata(bytes: &[u8], markers: &JpegMarkers) -> Result<(), Bro
     };
     let mut metadata = markers.metadata;
     for marker in [JPEG_APP1, JPEG_APP2] {
-        for found in memchr::memmem::find_iter(&bytes[scan_start..], &[0xFF, marker]) {
+        for found in memchr::memmem::find_iter(bytes.get(scan_start..).unwrap_or_default(), &[0xFF, marker]) {
             let len_at = scan_start + found + 2;
             let Some(&[high, low]) = bytes.get(len_at..len_at + 2) else {
                 break;
@@ -1508,25 +1515,58 @@ fn decode_webp(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
     if decoder.output_buffer_size() != Some(len) {
         return Err(BrokenImage::BadBody("its frame differs from its header".to_owned()));
     }
+    #[expect(clippy::indexing_slicing, reason = "len counts the pixels in 3 or 4 channels")]
     decoder.read_image(&mut pixels[..len]).map_err(to_bad_body)?;
     expand_to_rgba(pixels, channels);
     Ok(())
 }
 
-// The pixels of `channels` bytes sit packed at the front, so each pixel moves out from the back and lands at or past
-// the bytes it was read from
 fn expand_to_rgba(pixels: &mut [u8], channels: usize) {
-    if channels == RGBA_BYTES {
-        return;
+    match channels {
+        1 => expand_pixels(pixels, |[gray]: [u8; 1]| [gray, gray, gray, u8::MAX]),
+        2 => expand_pixels(pixels, |[gray, alpha]: [u8; 2]| [gray, gray, gray, alpha]),
+        3 => expand_pixels(pixels, |[red, green, blue]: [u8; 3]| [red, green, blue, u8::MAX]),
+        _ => {}
     }
-    for index in (0..pixels.len() / RGBA_BYTES).rev() {
-        let at = index * channels;
-        let rgba = match channels {
-            1 => [pixels[at], pixels[at], pixels[at], u8::MAX],
-            2 => [pixels[at], pixels[at], pixels[at], pixels[at + 1]],
-            _ => [pixels[at], pixels[at + 1], pixels[at + 2], u8::MAX],
+}
+
+// The pixels of `CHANNELS` bytes sit packed at the front. Each round expands the back pixels whose packed bytes lie in
+// front of the bytes they fill, and the last pixels, at most 3, expand from a copy of their packed bytes
+fn expand_pixels<const CHANNELS: usize>(pixels: &mut [u8], to_rgba: impl Fn([u8; CHANNELS]) -> [u8; RGBA_BYTES]) {
+    let mut count = pixels.len() / RGBA_BYTES;
+    loop {
+        let split = (count * CHANNELS).div_ceil(RGBA_BYTES);
+        let Some((front, back)) = pixels.split_at_mut_checked(split * RGBA_BYTES) else {
+            return;
         };
-        pixels[index * RGBA_BYTES..][..RGBA_BYTES].copy_from_slice(&rgba);
+        if split == count {
+            break;
+        }
+        let packed = front.as_chunks::<CHANNELS>().0.iter().skip(split);
+        for (pixel, packed) in back
+            .as_chunks_mut::<RGBA_BYTES>()
+            .0
+            .iter_mut()
+            .zip(packed)
+            .take(count - split)
+        {
+            *pixel = to_rgba(*packed);
+        }
+        count = split;
+    }
+    let mut copy = [0; 3 * RGBA_BYTES];
+    for (copied, byte) in copy.iter_mut().zip(&*pixels) {
+        *copied = *byte;
+    }
+    let packed = copy.as_chunks::<CHANNELS>().0;
+    for (pixel, packed) in pixels
+        .as_chunks_mut::<RGBA_BYTES>()
+        .0
+        .iter_mut()
+        .zip(packed)
+        .take(count)
+    {
+        *pixel = to_rgba(*packed);
     }
 }
 
@@ -1549,7 +1589,12 @@ fn turn_by_orientation(pixels: Vec<u8>, header: ImageHeader, capacity: usize) ->
     for (y, row) in turned.chunks_exact_mut(turned_w * RGBA_BYTES).enumerate() {
         let mut at = start + y as isize * step_y;
         for pixel in row.as_chunks_mut::<RGBA_BYTES>().0 {
-            *pixel = source[at as usize];
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "the start and the steps of each orientation walk the pixels of source"
+            )]
+            let from = source[at as usize];
+            *pixel = from;
             at += step_x;
         }
     }
@@ -1575,52 +1620,61 @@ fn append_half_level(chain: &mut Vec<u8>, start: usize, size: [u16; 2]) {
     let [half_w, half_h] = half.map(usize::from);
     let half_start = chain.len();
     chain.resize(half_start + calculate_level_bytes(half), 0);
-    let (source, half_level) = chain.split_at_mut(half_start);
-    let source = &source[start..];
-    let row_bytes = width * RGBA_BYTES;
+    let (levels, half_level) = chain.split_at_mut(half_start);
+    let source = levels.as_chunks::<RGBA_BYTES>().0.split_at(start / RGBA_BYTES).1;
     let [fast_w, fast_h] = [width, height].map(|side| if side == 1 { 0 } else { side / 2 - side % 2 });
-    for (y, row) in half_level.chunks_exact_mut(half_w * RGBA_BYTES).enumerate() {
+    let mut row_pairs = source.chunks_exact(2 * width);
+    for (y, row) in half_level
+        .as_chunks_mut::<RGBA_BYTES>()
+        .0
+        .chunks_exact_mut(half_w)
+        .enumerate()
+    {
         let mut x = 0;
-        if y < fast_h {
-            let top = &source[2 * y * row_bytes..][..fast_w * 2 * RGBA_BYTES];
-            let bottom = &source[(2 * y + 1) * row_bytes..][..fast_w * 2 * RGBA_BYTES];
-            let pairs = (top.as_chunks::<8>().0.iter()).zip(bottom.as_chunks::<8>().0);
-            for (pixel, (top, bottom)) in row.as_chunks_mut::<RGBA_BYTES>().0.iter_mut().zip(pairs) {
-                for channel in 0..RGBA_BYTES {
-                    let sum = u16::from(top[channel])
-                        + u16::from(top[channel + RGBA_BYTES])
-                        + u16::from(bottom[channel])
-                        + u16::from(bottom[channel + RGBA_BYTES]);
-                    pixel[channel] = ((sum + 2) >> 2) as u8;
+        if y < fast_h
+            && let Some(pair) = row_pairs.next()
+        {
+            let (top, bottom) = pair.split_at(width);
+            let blocks = (top.as_chunks::<2>().0.iter())
+                .zip(bottom.as_chunks::<2>().0)
+                .take(fast_w);
+            for (pixel, ([top_left, top_right], [bottom_left, bottom_right])) in row.iter_mut().zip(blocks) {
+                let corners = top_left.iter().zip(top_right).zip(bottom_left).zip(bottom_right);
+                for (out, (((top_left, top_right), bottom_left), bottom_right)) in pixel.iter_mut().zip(corners) {
+                    let sum = u16::from(*top_left)
+                        + u16::from(*top_right)
+                        + u16::from(*bottom_left)
+                        + u16::from(*bottom_right);
+                    *out = ((sum + 2) >> 2) as u8;
                 }
             }
             x = fast_w;
         }
-        for x in x..half_w {
-            let pixel = &mut row[x * RGBA_BYTES..][..RGBA_BYTES];
+        for (x, pixel) in row.iter_mut().enumerate().skip(x) {
             write_weighted_pixel(source, [width, height], [x, y], [half_w, half_h], pixel);
         }
     }
 }
 
 fn write_weighted_pixel(
-    source: &[u8],
+    source: &[[u8; RGBA_BYTES]],
     [width, height]: [usize; 2],
     [x, y]: [usize; 2],
     [half_w, half_h]: [usize; 2],
-    pixel: &mut [u8],
+    pixel: &mut [u8; RGBA_BYTES],
 ) {
     let (first_x, weights_x, shift_x) = find_taps(width, x, half_w);
     let (first_y, weights_y, shift_y) = find_taps(height, y, half_h);
     let shift = shift_x + shift_y;
-    for (channel, out) in pixel.iter_mut().enumerate() {
-        let mut sum = 0;
-        for (dy, weight_y) in weights_y.iter().enumerate() {
-            for (dx, weight_x) in weights_x.iter().enumerate() {
-                let at = ((first_y + dy) * width + first_x + dx) * RGBA_BYTES + channel;
-                sum += weight_y * weight_x * u32::from(source[at]);
+    let mut sums = [0; RGBA_BYTES];
+    for (line, weight_y) in source.chunks_exact(width).skip(first_y).zip(weights_y) {
+        for (from, weight_x) in line.iter().skip(first_x).zip(weights_x) {
+            for (sum, channel) in sums.iter_mut().zip(from) {
+                *sum += weight_y * weight_x * u32::from(*channel);
             }
         }
+    }
+    for (out, sum) in pixel.iter_mut().zip(sums) {
         *out = ((sum + (1 << shift >> 1)) >> shift) as u8;
     }
 }

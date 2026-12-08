@@ -53,7 +53,7 @@ use exchange::{
     calculate_counted_bytes, can_park_body, find_body_deadline, find_header_deadline, find_next_deadline,
     find_send_deadline, remove_if_done,
 };
-pub(crate) use gates::{Ask, Gate};
+pub(crate) use gates::{Ask, Gate, PerGate};
 use gates::{AskTest, PeerGates, try_pass, try_take_grant};
 use gateway::GatewayPeer;
 use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, UpstreamTable};
@@ -62,7 +62,6 @@ use upstream_table::{ConnPhase, DialState, Park, UpstreamConn, UpstreamEnd, Upst
 pub use exchange::fuzz::check_request_head;
 
 pub(crate) const RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
-pub(crate) const GATE_COUNT: usize = 5;
 const LINK_WRITE_BUDGET: usize = 256 * 1024;
 const MAX_ENDPOINT_REPLIES: usize = 512;
 const TIMER_FLOOR: Duration = Duration::from_millis(1);
@@ -931,6 +930,7 @@ impl ServerCore {
             self.jobs.upstreams.sync_deadline(id);
             match progress {
                 BodyProgress::Chunk { len, is_end } => {
+                    #[expect(clippy::indexing_slicing, reason = "feed_body returns at most bytes.len()")]
                     self.deliver_upstream(exchange_id, &bytes[..len], is_end);
                     if is_end {
                         self.end_upstream(id, UpstreamEnd::Exact, now);
@@ -939,6 +939,7 @@ impl ServerCore {
                     }
                 }
                 BodyProgress::PastEnd { len } => {
+                    #[expect(clippy::indexing_slicing, reason = "feed_body returns at most bytes.len()")]
                     self.deliver_upstream(exchange_id, &bytes[..len], true);
                     self.record_upstream_failure(id, PAST_BODY_TEXT, now);
                     self.end_upstream(id, UpstreamEnd::Done, now);
@@ -1563,7 +1564,7 @@ impl ServerCore {
         if gate != Gate::Start {
             return None;
         }
-        let asks: Vec<(u64, ExchangeId)> = (self.jobs.addresses.get(&key)?.asks[gate as usize].iter())
+        let asks: Vec<(u64, ExchangeId)> = (self.jobs.addresses.get(&key)?.asks[gate].iter())
             .skip(1)
             .map(|(&seq, &exchange_id)| (seq, exchange_id))
             .collect();
@@ -1618,13 +1619,12 @@ impl ServerCore {
         let worker = self.jobs.worker;
         if needs_tick {
             shared.step_clocks(window);
-            let parked = Gate::ALL.map(|gate| shared.parked_count(worker, gate) > 0);
-            if parked.contains(&true) {
+            let parked = PerGate::from_fn(|gate| shared.parked_count(worker, gate) > 0);
+            if parked.iter().any(|&is_parked| is_parked) {
                 let demands = self.check_parked_asks(&parked, now, window);
                 for gate in Gate::ALL {
-                    let index = gate as usize;
-                    if parked[index]
-                        && let Some(passing) = shared.check_head(gate, window, demands[index])
+                    if parked[gate]
+                        && let Some(passing) = shared.check_head(gate, window, demands[gate])
                         && passing != worker
                     {
                         shared.wake_worker(passing);
@@ -1648,9 +1648,9 @@ impl ServerCore {
         !self.quic.is_empty() || !self.links.is_empty()
     }
 
-    fn check_parked_asks(&self, parked: &[bool; GATE_COUNT], now: Instant, window: u64) -> [Option<usize>; GATE_COUNT] {
+    fn check_parked_asks(&self, parked: &PerGate<bool>, now: Instant, window: u64) -> PerGate<Option<usize>> {
         let rules = self.jobs.shared.rules();
-        let mut demands: [Option<usize>; GATE_COUNT] = [None; GATE_COUNT];
+        let mut demands: PerGate<Option<usize>> = PerGate::default();
         let quic = self
             .quic
             .values()
@@ -1666,7 +1666,7 @@ impl ServerCore {
                 continue;
             };
             let gate = ticket.id().gate;
-            if !parked[gate as usize] {
+            if !parked[gate] {
                 continue;
             }
             let is_aged = now.saturating_duration_since(ticket.parked_at()) >= WINDOW_LEN;
@@ -1675,7 +1675,7 @@ impl ServerCore {
                     let need = exchange
                         .find_ask_test()
                         .map_or(0, |test| rules.calculate_server_need(gate, test.read_need()));
-                    let demand = &mut demands[gate as usize];
+                    let demand = &mut demands[gate];
                     *demand = Some(demand.unwrap_or(0).saturating_add(need));
                 }
                 TicketPlace::Address { .. } => {
@@ -2297,7 +2297,7 @@ impl JobQueues {
     fn has_older_address_ask(&self, key: IpKey, gate: Gate, seq: u64) -> bool {
         !self.addresses.is_empty()
             && self.addresses.get(&key).is_some_and(|entry| {
-                entry.asks[gate as usize]
+                entry.asks[gate]
                     .first_key_value()
                     .is_some_and(|(&oldest, _)| oldest < seq)
             })
@@ -2333,7 +2333,7 @@ impl JobQueues {
         refusal: Refusal,
     ) -> TicketPlace {
         if self.has_older_address_ask(id.key, id.gate, id.seq) {
-            self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, exchange_id);
+            self.addresses.entry(id.key).or_default().asks[id.gate].insert(id.seq, exchange_id);
             return TicketPlace::Address { waits_for_idle: false };
         }
         let held = match ip {
@@ -2361,7 +2361,7 @@ impl JobQueues {
         need: usize,
         ip: &IpCounters,
     ) -> Option<bool> {
-        self.addresses.entry(id.key).or_default().asks[id.gate as usize].insert(id.seq, exchange_id);
+        self.addresses.entry(id.key).or_default().asks[id.gate].insert(id.seq, exchange_id);
         let held = self.try_hold(id.gate, need, ip, false);
         if held.is_none() {
             self.remove_address_ask(id.key, id.gate, id.seq);
@@ -2384,7 +2384,7 @@ impl JobQueues {
     }
 
     fn find_front_address_ask(&self, key: IpKey, gate: Gate) -> Option<(u64, ExchangeId)> {
-        let (&seq, &exchange_id) = self.addresses.get(&key)?.asks[gate as usize].first_key_value()?;
+        let (&seq, &exchange_id) = self.addresses.get(&key)?.asks[gate].first_key_value()?;
         Some((seq, exchange_id))
     }
 
@@ -2394,7 +2394,7 @@ impl JobQueues {
         let Some(entry) = self.addresses.get_mut(&key) else {
             return false;
         };
-        entry.asks[gate as usize].remove(&seq);
+        entry.asks[gate].remove(&seq);
         if entry.is_empty() {
             self.addresses.remove(&key);
             return false;
@@ -2415,7 +2415,7 @@ impl JobQueues {
 /// the share of that address.
 #[derive(Default)]
 struct AddressEntry {
-    asks: [BTreeMap<u64, ExchangeId>; GATE_COUNT],
+    asks: PerGate<BTreeMap<u64, ExchangeId>>,
     paused_mux: BTreeSet<LinkId>,
 }
 

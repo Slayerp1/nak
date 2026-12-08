@@ -481,17 +481,10 @@ impl<'a> Iterator for MetaPairs<'a> {
             return None;
         }
         let rest = core::mem::take(&mut self.rest);
-        let pair = rest
-            .split_first_chunk::<META_PAIR_PREFIX_BYTES>()
-            .and_then(|(lens, tail)| {
-                let (key, tail) = tail.split_at_checked(usize::from(read_u16(lens, 0)))?;
-                let (value, tail) = tail.split_at_checked(usize::from(read_u16(lens, 2)))?;
-                Some((key, value, tail))
-            });
-        Some(match pair {
-            Some((key, value, tail)) => {
-                self.rest = tail;
-                Ok((key, value))
+        Some(match split_meta_pair(rest) {
+            Some(split) => {
+                self.rest = split.rest;
+                Ok((split.key, split.value))
             }
             None => Err(MetaError::Truncated),
         })
@@ -835,8 +828,9 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
     let Some((counts, mut rest)) = bytes.split_first_chunk::<CATALOG_COUNTS_BYTES>() else {
         return Err(CatalogError::Truncated);
     };
-    let app_count = read_u32(counts, 0);
-    let peer_count = read_u32(counts, 4);
+    let &[app0, app1, app2, app3, peer0, peer1, peer2, peer3] = counts;
+    let app_count = u32::from_le_bytes([app0, app1, app2, app3]);
+    let peer_count = u32::from_le_bytes([peer0, peer1, peer2, peer3]);
     let apps_start = rest;
     let mut previous_slug: Option<&str> = None;
     for _ in 0..app_count {
@@ -847,11 +841,13 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogView<'_>, CatalogError> {
         previous_slug = Some(split.entry.slug());
         rest = split.rest;
     }
+    #[expect(clippy::indexing_slicing, reason = "rest is a tail of apps_start")]
     let apps = &apps_start[..apps_start.len() - rest.len()];
     let peers_start = rest;
     for _ in 0..peer_count {
         rest = split_catalog_peer(rest)?.rest;
     }
+    #[expect(clippy::indexing_slicing, reason = "rest is a tail of peers_start")]
     let peers = &peers_start[..peers_start.len() - rest.len()];
     if !rest.is_empty() {
         return Err(CatalogError::TrailingBytes);
@@ -866,6 +862,12 @@ struct SplitEntry<'a> {
 
 struct SplitPeer<'a> {
     url: &'a str,
+    rest: &'a [u8],
+}
+
+struct SplitMetaPair<'a> {
+    key: &'a [u8],
+    value: &'a [u8],
     rest: &'a [u8],
 }
 
@@ -934,9 +936,10 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
     let Some((prefix, rest)) = bytes.split_first_chunk::<CATALOG_ENTRY_PREFIX_BYTES>() else {
         return Err(CatalogError::Truncated);
     };
-    let slug_len = usize::from(read_u16(prefix, 0));
-    let tlv_len = read_u32(prefix, 4) as usize;
-    if read_u16(prefix, 2) != 0 {
+    let &[slug0, slug1, reserved0, reserved1, tlv0, tlv1, tlv2, tlv3] = prefix;
+    let slug_len = usize::from(u16::from_le_bytes([slug0, slug1]));
+    let tlv_len = u32::from_le_bytes([tlv0, tlv1, tlv2, tlv3]) as usize;
+    if u16::from_le_bytes([reserved0, reserved1]) != 0 {
         return Err(CatalogError::ReservedNotZero);
     }
     let Some((header_bytes, rest)) = rest.split_first_chunk::<{ size_of::<NakHeader>() }>() else {
@@ -982,7 +985,7 @@ fn split_catalog_peer(bytes: &[u8]) -> Result<SplitPeer<'_>, CatalogError> {
     let Some((prefix, rest)) = bytes.split_first_chunk::<CATALOG_PEER_PREFIX_BYTES>() else {
         return Err(CatalogError::Truncated);
     };
-    let url_len = usize::from(read_u16(prefix, 0));
+    let url_len = usize::from(u16::from_le_bytes(*prefix));
     if !(1..=MAX_CATALOG_PEER_URL_BYTES).contains(&url_len) {
         return Err(CatalogError::PeerUrl);
     }
@@ -993,12 +996,11 @@ fn split_catalog_peer(bytes: &[u8]) -> Result<SplitPeer<'_>, CatalogError> {
     Ok(SplitPeer { url, rest })
 }
 
-fn read_u16(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
-
-fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+fn split_meta_pair(bytes: &[u8]) -> Option<SplitMetaPair<'_>> {
+    let (&[key0, key1, value0, value1], rest) = bytes.split_first_chunk::<META_PAIR_PREFIX_BYTES>()?;
+    let (key, rest) = rest.split_at_checked(usize::from(u16::from_le_bytes([key0, key1])))?;
+    let (value, rest) = rest.split_at_checked(usize::from(u16::from_le_bytes([value0, value1])))?;
+    Some(SplitMetaPair { key, value, rest })
 }
 
 const _: () = {

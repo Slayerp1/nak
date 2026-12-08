@@ -605,7 +605,9 @@ impl Job {
         let is_text = header.content_type == CONTENT_UTF8;
         let takes_last_bytes = *has_fin && len == bytes.len();
         if is_text && *demand >= MAX_UTF8_BYTES && !takes_last_bytes {
-            len = find_whole_len(&bytes[..len]);
+            #[expect(clippy::indexing_slicing, reason = "len is at most bytes.len()")]
+            let whole_len = find_whole_len(&bytes[..len]);
+            len = whole_len;
         }
         if *has_handed_head && (len == 0 || *demand == 0) {
             return None;

@@ -407,7 +407,9 @@ fn read_full_chunk(file: &mut File, target: usize) -> io::Result<Bytes> {
     let mut buf = vec![0u8; target];
     let mut filled = 0;
     while filled < target {
-        match file.read(&mut buf[filled..]) {
+        #[expect(clippy::indexing_slicing, reason = "filled < target, the length of buf")]
+        let read = file.read(&mut buf[filled..]);
+        match read {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}

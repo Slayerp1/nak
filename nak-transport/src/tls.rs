@@ -480,6 +480,10 @@ fn lock_shard<'a>(shards: &'a [Mutex<SessionShard>], key: &[u8]) -> MutexGuard<'
         [first, second, ..] => u16::from_le_bytes([*first, *second]),
         _ => 0,
     };
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "new builds at least MIN_SESSION_SHARDS shards and the index is a remainder of shards.len()"
+    )]
     shards[usize::from(prefix) % shards.len()]
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

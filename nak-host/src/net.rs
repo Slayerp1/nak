@@ -1,6 +1,7 @@
 //! Background `nak/1` client running on a single `mio` thread over QUIC with TCP fallback, spawned on first remote load.
 //! Delivers `NetEvent` items over an `mpsc` channel and wakes the `winit` event loop through `WakeProxy`.
 #![forbid(unsafe_code)]
+#![warn(clippy::indexing_slicing)]
 
 use std::fmt;
 use std::sync::mpsc::{self, SendError, Sender};

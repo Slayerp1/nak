@@ -15,6 +15,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 #![cfg_attr(all(test, loom), allow(dead_code, unused_imports))]
+#![warn(clippy::indexing_slicing)]
 
 mod catalog;
 mod cli;

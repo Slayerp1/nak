@@ -228,8 +228,9 @@ impl NetLoop {
     fn run_turn(&mut self, events: &Events, now: Instant, budget: TurnBudget) -> bool {
         if self.udp_paused_until.is_some_and(|at| now >= at) {
             self.udp_paused_until = None;
-            for family in 0..self.udp.len() {
-                if self.udp[family].is_some() {
+            let bound = self.udp.each_ref().map(Option::is_some);
+            for (family, is_bound) in bound.into_iter().enumerate() {
+                if is_bound {
                     self.enqueue_udp(family);
                 }
             }
@@ -419,10 +420,9 @@ impl NetLoop {
     // needs to go on
     fn claim_route(&mut self, ticket: u64, claim: RouteClaim, now: Instant) {
         for origin in self.origins.values_mut() {
-            let Some(at) = origin.jobs.iter().position(|job| job.ticket == ticket) else {
+            let Some((at, job)) = (origin.jobs.iter_mut().enumerate()).find(|(_, job)| job.ticket == ticket) else {
                 continue;
             };
-            let job = &mut origin.jobs[at];
             let progress = job.claim_route(claim);
             let Some(sent) = job.sent else {
                 return;
@@ -467,10 +467,9 @@ impl NetLoop {
     // data already buffered in `job`
     fn read_stream(&mut self, ticket: u64, max_len: u32, now: Instant) {
         for origin in self.origins.values_mut() {
-            let Some(at) = origin.jobs.iter().position(|job| job.ticket == ticket) else {
+            let Some(job) = origin.jobs.iter_mut().find(|job| job.ticket == ticket) else {
                 continue;
             };
-            let job = &mut origin.jobs[at];
             let room = job.set_stream_demand(max_len);
             let Some(sent) = job.sent else {
                 return;
@@ -511,8 +510,7 @@ impl NetLoop {
             let Origin { jobs, phase, .. } = origin;
             let mut orphans = jobs.iter().filter(|job| job.is_orphaned).count();
             let mut index = 0;
-            while index < jobs.len() {
-                let job = &mut jobs[index];
+            while let Some(job) = jobs.get_mut(index) {
                 if job.is_orphaned || !is_dropped(job) {
                     index += 1;
                     continue;
@@ -643,23 +641,21 @@ impl NetLoop {
 
     /// Binds the UDP socket lazily per address family so IPv4-only machines only fail on IPv6 targets.
     fn bind_udp(&mut self, family: usize) -> Result<&mut UdpEndpoint, String> {
-        let endpoint = match self.udp[family].take() {
+        let (slot, token, any): (_, _, SocketAddr) = match family {
+            0 => (&mut self.udp[0], UDP_TOKENS[0], (Ipv4Addr::UNSPECIFIED, 0).into()),
+            _ => (&mut self.udp[1], UDP_TOKENS[1], (Ipv6Addr::UNSPECIFIED, 0).into()),
+        };
+        let endpoint = match slot.take() {
             Some(endpoint) => endpoint,
             None => {
-                let any: SocketAddr = if family == 0 {
-                    (Ipv4Addr::UNSPECIFIED, 0).into()
-                } else {
-                    (Ipv6Addr::UNSPECIFIED, 0).into()
-                };
                 let socket = UdpSocket::bind(any).map_err(|error| error.to_string())?;
-                let port = UdpPort::new(socket, self.poll.registry(), UDP_TOKENS[family])
-                    .map_err(|error| error.to_string())?;
+                let port = UdpPort::new(socket, self.poll.registry(), token).map_err(|error| error.to_string())?;
                 let allow_mtud = !port.may_fragment();
                 let endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, allow_mtud, None);
                 UdpEndpoint::new(port, endpoint)
             }
         };
-        Ok(self.udp[family].insert(endpoint))
+        Ok(slot.insert(endpoint))
     }
 
     fn apply_racer_action(&mut self, key: &OriginKey, race: &mut Race, action: Option<RacerAction>, now: Instant) {
@@ -712,7 +708,7 @@ impl NetLoop {
         if runs_read {
             self.enqueue_udp(family);
         }
-        if runs_write && let Some(udp) = &mut self.udp[family] {
+        if runs_write && let Some(udp) = self.udp.get_mut(family).and_then(Option::as_mut) {
             udp.port.flush_blocked();
         }
     }
@@ -750,7 +746,7 @@ impl NetLoop {
             buffers,
             ..
         } = self;
-        let Some(udp) = &mut udp[family] else {
+        let Some(udp) = udp.get_mut(family).and_then(Option::as_mut) else {
             return UdpRecvOutcome::Drained;
         };
         udp.port
@@ -1339,7 +1335,7 @@ impl NetLoop {
         for conn in origins.values_mut().flat_map(|origin| origin.phase.conns_mut()) {
             match &mut conn.link {
                 Link::Quic(quic) => {
-                    if let Some(udp) = &mut udp[quic.family] {
+                    if let Some(udp) = udp.get_mut(quic.family).and_then(Option::as_mut) {
                         udp.flush(quic, now, &mut buffers.send);
                     }
                 }
@@ -1350,15 +1346,15 @@ impl NetLoop {
             }
         }
         closing.retain_mut(|quic| {
-            if let Some(udp) = &mut udp[quic.family] {
+            if let Some(udp) = udp.get_mut(quic.family).and_then(Option::as_mut) {
                 udp.flush(quic, now, &mut buffers.send);
             }
             while quic.connection.poll().is_some() {}
             !quic.is_drained
         });
-        for (family, udp) in udp.iter_mut().enumerate() {
+        for (udp, token) in udp.iter_mut().zip(UDP_TOKENS) {
             if let Some(udp) = udp {
-                udp.port.rearm(poll.registry(), UDP_TOKENS[family]);
+                udp.port.rearm(poll.registry(), token);
             }
         }
     }
@@ -1954,7 +1950,9 @@ impl Origin {
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
-        let job = &mut self.jobs[index];
+        let Some(job) = self.jobs.get_mut(index) else {
+            return;
+        };
         if !job.retries_busy() {
             let job = self.jobs.remove(index);
             report_failure(results, wake, &job, &LoadError::Busy);
@@ -2004,14 +2002,11 @@ impl Origin {
             Signal::End { stream } | Signal::Reset { stream, .. } => (*stream, 0),
             Signal::Connected { .. } | Signal::Failed(_) => return,
         };
-        let Some(index) = self
-            .jobs
-            .iter()
-            .position(|job| job.sent.is_some_and(|sent| sent.stream == stream))
+        let Some((index, job)) =
+            (self.jobs.iter_mut().enumerate()).find(|(_, job)| job.sent.is_some_and(|sent| sent.stream == stream))
         else {
             return;
         };
-        let job = &mut self.jobs[index];
         if job.is_orphaned {
             conn.abandon(stream, ERR_BODY_IGNORED);
             self.jobs.remove(index);
@@ -2042,7 +2037,9 @@ impl Origin {
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
-        let job = &mut self.jobs[index];
+        let Some(job) = self.jobs.get_mut(index) else {
+            return;
+        };
         match progress {
             JobProgress::Waiting if job.is_streaming() => {}
             JobProgress::Waiting => {
@@ -2157,7 +2154,9 @@ impl Origin {
             return;
         }
         while let Some(index) = find_admitted_picture(&self.jobs, conn.transport()) {
-            let job = &mut self.jobs[index];
+            let Some(job) = self.jobs.get_mut(index) else {
+                break;
+            };
             #[expect(
                 clippy::expect_used,
                 reason = "find_admitted_picture returns held pictures, each of them sent"
@@ -2197,7 +2196,9 @@ impl Origin {
         wake: &WakeProxy,
         draw_wait: fn(Duration) -> Duration,
     ) {
-        let job = &mut self.jobs[index];
+        let Some(job) = self.jobs.get_mut(index) else {
+            return;
+        };
         let Some(sent) = job.sent else {
             return;
         };
@@ -2269,8 +2270,7 @@ impl Origin {
     /// retry deadlines in `find_next_deadline`.
     fn expire_jobs(&mut self, now: Instant, results: &Sender<NetEvent>, wake: &WakeProxy) {
         let mut index = 0;
-        while index < self.jobs.len() {
-            let job = &mut self.jobs[index];
+        while let Some(job) = self.jobs.get_mut(index) {
             let is_due = job.deadline.is_some_and(|deadline| deadline <= now);
             if is_due
                 && job.is_held_picture()

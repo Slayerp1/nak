@@ -2,7 +2,9 @@
 //! TLV records, and the `.sym` symbol table of its functions, whose SHA-256 the signed image holds.
 //! Rejects an ELF flagged for compressed instructions or a hardware float ABI and checks every allocatable section VMA
 //! against `SectionLayout`.
+#![warn(clippy::indexing_slicing)]
 
+use std::ffi::CStr;
 use std::fmt;
 use std::fmt::Write as _;
 
@@ -59,8 +61,10 @@ pub struct PackOptions<'a> {
 }
 
 impl Packed {
-    pub fn header(&self) -> NakHeader {
-        bytemuck::pod_read_unaligned(&self.image[..size_of::<NakHeader>()])
+    pub fn header(&self) -> Option<NakHeader> {
+        self.image
+            .first_chunk::<{ size_of::<NakHeader>() }>()
+            .map(|header_bytes| bytemuck::pod_read_unaligned(header_bytes))
     }
 }
 
@@ -381,9 +385,14 @@ pub fn build_delegation_with_chain(
     };
     let mut tbs = [0; MAX_DELEGATION_TBS_BYTES];
     let tbs_len = encode_delegation_tbs(&params, &mut tbs)?;
-    let signature = signing_key.sign(&tbs[..tbs_len]).to_bytes();
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "encode_delegation_tbs returns a length it wrote into tbs"
+    )]
+    let tbs = &tbs[..tbs_len];
+    let signature = signing_key.sign(tbs).to_bytes();
     let mut cert = vec![0; MAX_DELEGATION_CERT_BYTES];
-    let cert_len = encode_delegation_cert(&tbs[..tbs_len], &signature, &mut cert)?;
+    let cert_len = encode_delegation_cert(tbs, &signature, &mut cert)?;
     cert.truncate(cert_len);
     parse_delegation_cert(&cert)?;
     Ok(cert)
@@ -664,6 +673,7 @@ fn sign_image(image: &mut [u8], key: &SigningKey) {
     let payload_hash = Sha256::digest(envelope.payload).into();
     write_signed_message(&envelope.header, &payload_hash, envelope.trailing_tlv, &mut message);
     let signature = key.sign(&message);
+    #[expect(clippy::indexing_slicing, reason = "parse_nak_envelope checked the whole header")]
     image[SIGNED_HEADER_BYTES..size_of::<NakHeader>()].copy_from_slice(&signature.to_bytes());
 }
 
@@ -739,8 +749,9 @@ fn read_section<'a>(elf: &'a [u8], h: &Elf32Shdr) -> Result<Section<'a>, PackErr
 
 fn read_name<'a>(strings: &'a [u8], offset: u32, what: &'static str) -> Result<&'a [u8], PackError> {
     let tail = strings.get(offset as usize..).ok_or(PackError::MalformedElf(what))?;
-    let len = tail.iter().position(|&b| b == 0).ok_or(PackError::MalformedElf(what))?;
-    Ok(&tail[..len])
+    CStr::from_bytes_until_nul(tail)
+        .map(CStr::to_bytes)
+        .map_err(|_| PackError::MalformedElf(what))
 }
 
 fn read_pod<T: Pod>(bytes: &[u8], offset: usize, what: &'static str) -> Result<T, PackError> {

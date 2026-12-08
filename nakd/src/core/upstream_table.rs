@@ -308,13 +308,9 @@ pub(super) struct ForwardedRequest {
 
 impl ForwardedRequest {
     pub(super) fn find_unsent(&self) -> Option<&[u8]> {
-        let head_len = self.head.len();
-        if self.sent < head_len {
-            Some(&self.head[self.sent..])
-        } else if self.sent < head_len + self.body.len() {
-            Some(&self.body[self.sent - head_len..])
-        } else {
-            None
+        match self.sent.checked_sub(self.head.len()) {
+            None => self.head.get(self.sent..),
+            Some(body_sent) => self.body.get(body_sent..).filter(|rest| !rest.is_empty()),
         }
     }
 }

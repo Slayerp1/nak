@@ -2,6 +2,7 @@
 //! Accepts a local or fetched table only when it fits the ABI size bound and its SHA-256 equals the hash the signed
 //! image holds, and cuts the name of each function that `nak_abi::nak_file::find_symbols` finds.
 #![forbid(unsafe_code)]
+#![warn(clippy::indexing_slicing)]
 
 use std::fmt;
 use std::fs::File;

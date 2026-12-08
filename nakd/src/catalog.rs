@@ -169,6 +169,10 @@ impl Catalog {
         body.extend_from_slice(&(loaded.len() as u32).to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
         for app in &loaded {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "tlv_start is the image length less its trailing TLV"
+            )]
             let tlv = &app.app.image[app.tlv_start..];
             body.extend_from_slice(&(app.app.slug.len() as u16).to_le_bytes());
             body.extend_from_slice(&0u16.to_le_bytes());

@@ -176,6 +176,7 @@ impl TlsMux {
             if len == 0 {
                 return Ok(false);
             }
+            #[expect(clippy::indexing_slicing, reason = "poll_write_at returns at most scratch.len()")]
             self.tls.writer().write_all(&scratch[..len])?;
             self.tls_buffered = len;
         }
@@ -190,6 +191,7 @@ impl TlsMux {
             if consumed == 0 {
                 break;
             }
+            #[expect(clippy::indexing_slicing, reason = "read_tls took the consumed bytes out of before")]
             let completed_record = self.framer.advance(&before[..consumed]);
             let io_state = self.tls.process_new_packets().map_err(TlsMuxError::Tls)?;
             self.tls_buffered = io_state.tls_bytes_to_write();
@@ -243,12 +245,11 @@ impl RecordFramer {
 
     fn advance(&mut self, mut bytes: &[u8]) -> bool {
         let mut completed_record = false;
-        while !bytes.is_empty() {
-            if (self.header_len as usize) < TLS_RECORD_HEADER_BYTES {
-                let index = self.header_len as usize;
-                self.header[index] = bytes[0];
+        while let Some((&first, after_first)) = bytes.split_first() {
+            if let Some(header_byte) = self.header.get_mut(self.header_len as usize) {
+                *header_byte = first;
                 self.header_len += 1;
-                bytes = &bytes[1..];
+                bytes = after_first;
                 if (self.header_len as usize) == TLS_RECORD_HEADER_BYTES {
                     self.body_len = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
                     self.body_read = 0;
@@ -260,7 +261,9 @@ impl RecordFramer {
             } else {
                 let take = bytes.len().min(self.body_len - self.body_read);
                 self.body_read += take;
-                bytes = &bytes[take..];
+                #[expect(clippy::indexing_slicing, reason = "take is at most bytes.len()")]
+                let after_take = &bytes[take..];
+                bytes = after_take;
                 if self.body_read == self.body_len {
                     self.header_len = 0;
                     self.body_len = 0;

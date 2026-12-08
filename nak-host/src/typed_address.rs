@@ -1,6 +1,7 @@
 //! The text a person types into the address bar or hands to the command line, read as a page, a `.nak` file, a nak
 //! address or a search, before any access to the disk or the network. The bar refuses shares and devices on that text.
 #![forbid(unsafe_code)]
+#![warn(clippy::indexing_slicing)]
 
 use std::ffi::OsStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -127,7 +128,9 @@ pub fn make_absolute(address: ViewAddress) -> Result<ViewAddress, String> {
 
 pub(crate) fn has_nak_suffix(bytes: &[u8]) -> bool {
     let suffix = NAK_FILE_SUFFIX.as_bytes();
-    (bytes.len().checked_sub(suffix.len())).is_some_and(|start| bytes[start..].eq_ignore_ascii_case(suffix))
+    (bytes.len().checked_sub(suffix.len()))
+        .and_then(|start| bytes.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 fn strip_path_quotes(text: &str) -> &str {

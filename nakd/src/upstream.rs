@@ -179,6 +179,7 @@ impl Upstreams {
             .position(|upstream| upstream.slug.as_ref() == slug && upstream.matches(route))
     }
 
+    #[expect(clippy::indexing_slicing, reason = "an upstream index comes from find over entries")]
     pub(crate) fn address(&self, index: usize) -> &UpstreamAddress {
         &self.entries[index].address
     }
@@ -226,13 +227,12 @@ pub(crate) struct ForwardedHead<'a> {
 /// pairs are `nak-client-ip`, and `nak-early-data` set to `1` on an early `QUERY`.
 pub(crate) fn encode_request(head: &ForwardedHead<'_>) -> Bytes {
     let client_ip = head.peer_ip.to_canonical().to_string();
-    let mut pairs: [(&[u8], &[u8]); 2] = [(CLIENT_IP_KEY, client_ip.as_bytes()), (b"", b"")];
-    let mut pair_count = 1;
-    if head.is_early {
-        pairs[1] = (EARLY_DATA_KEY, b"1");
-        pair_count = 2;
-    }
-    let pairs = &pairs[..pair_count];
+    let client_pair: (&[u8], &[u8]) = (CLIENT_IP_KEY, client_ip.as_bytes());
+    let pairs: &[(&[u8], &[u8])] = if head.is_early {
+        &[client_pair, (EARLY_DATA_KEY, b"1")]
+    } else {
+        &[client_pair]
+    };
     let gateway_len: usize = pairs
         .iter()
         .map(|(key, value)| META_PAIR_PREFIX_BYTES + key.len() + value.len())
@@ -364,6 +364,10 @@ impl ResponseReader {
     }
 
     pub(crate) fn feed_head(&mut self, bytes: &[u8]) -> Option<Result<ResponseHeader, WireError>> {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "read_len caps a read of the head at RESPONSE_BYTES - head_len"
+        )]
         self.head[self.head_len..self.head_len + bytes.len()].copy_from_slice(bytes);
         self.head_len += bytes.len();
         if !self.has_head() {

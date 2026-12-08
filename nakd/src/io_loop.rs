@@ -777,10 +777,10 @@ impl IdlePool {
 
     fn handle_event(&mut self, registry: &Registry, token: Token, shared: &SharedLimits, now: Instant) {
         for (address, sockets) in &mut self.sockets {
-            let Some(index) = sockets.iter().position(|idle| idle.token == token) else {
+            let Some((index, idle)) = sockets.iter_mut().enumerate().find(|(_, idle)| idle.token == token) else {
                 continue;
             };
-            if let Some(end) = probe_idle(&mut sockets[index].socket) {
+            if let Some(end) = probe_idle(&mut idle.socket) {
                 let idle = sockets.remove(index);
                 end_idle(registry, idle.socket, end, address, shared, now);
             }
@@ -1098,8 +1098,8 @@ impl IoLoop {
         if runs_read && self.udp_paused_until.is_none() {
             self.enqueue_udp(port);
         }
-        if runs_write {
-            self.udp[port].flush_blocked();
+        if runs_write && let Some(udp) = self.udp.get_mut(port) {
+            udp.flush_blocked();
         }
     }
 
@@ -1120,7 +1120,10 @@ impl IoLoop {
             let Some(port) = self.ready_udp.pop_front() else {
                 break;
             };
-            self.udp_queued[port] = false;
+            let Some(queued) = self.udp_queued.get_mut(port) else {
+                break;
+            };
+            *queued = false;
             match self.receive(port, now) {
                 UdpRecvOutcome::Drained => {}
                 UdpRecvOutcome::BudgetReached => self.enqueue_udp(port),
@@ -1135,7 +1138,10 @@ impl IoLoop {
         let Self {
             udp, core, recv_buffer, ..
         } = self;
-        let outcome = udp[port].receive_bounded(recv_buffer, UDP_RECV_BATCH_BUDGET, |addr, dst_ip, ecn, datagram| {
+        let Some(udp) = udp.get_mut(port) else {
+            return UdpRecvOutcome::Drained;
+        };
+        let outcome = udp.receive_bounded(recv_buffer, UDP_RECV_BATCH_BUDGET, |addr, dst_ip, ecn, datagram| {
             core.receive_datagram(now, addr, dst_ip, ecn, datagram);
         });
         core.drive_received(now);
@@ -1148,9 +1154,12 @@ impl IoLoop {
             let Some(transmit) = self.core.poll_transmit(now, max_datagrams, &mut self.send_buffer) else {
                 break;
             };
-            let port = pick_port(&self.udp, &transmit);
+            let Some(port) = pick_port(&self.udp, &transmit).and_then(|port| self.udp.get_mut(port)) else {
+                break;
+            };
+            #[expect(clippy::indexing_slicing, reason = "poll_transmit wrote transmit.size bytes")]
             let bytes = &self.send_buffer[..transmit.size];
-            if !self.udp[port].send(transmit, bytes) {
+            if !port.send(transmit, bytes) {
                 break;
             }
         }
@@ -1176,7 +1185,9 @@ impl IoLoop {
             let Some(listener) = self.ready_listeners.pop_front() else {
                 break;
             };
-            self.listener_queued[listener] = false;
+            #[expect(clippy::indexing_slicing, reason = "enqueue_listener queues only listeners it holds")]
+            let queued = &mut self.listener_queued[listener];
+            *queued = false;
             if self.accept_from(listener, now, LINK_ACCEPT_BUDGET, Listener::accept) {
                 self.enqueue_listener(listener);
             }
@@ -1192,7 +1203,9 @@ impl IoLoop {
     ) -> bool {
         let mut accepted_attempts = 0;
         while accepted_attempts < budget {
-            let (mut socket, remote) = match next_socket(&self.listeners[listener]) {
+            #[expect(clippy::indexing_slicing, reason = "enqueue_listener queues only listeners it holds")]
+            let accepted = next_socket(&self.listeners[listener]);
+            let (mut socket, remote) = match accepted {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
                 Err(error) if is_skipped_accept_error(&error) => {
@@ -1284,11 +1297,11 @@ impl IoLoop {
                 }
                 break;
             }
-            match link.socket.read(&mut self.stream_buffer[..room]) {
-                Ok(0) => break,
-                Ok(len) => {
-                    total_read += len;
-                    match self.core.handle_link_bytes(link.id, &self.stream_buffer[..len], now) {
+            match read_socket(&mut link.socket, &mut self.stream_buffer, room) {
+                Ok([]) => break,
+                Ok(bytes) => {
+                    total_read += bytes.len();
+                    match self.core.handle_link_bytes(link.id, bytes, now) {
                         Some(read_room) => link.read_room = read_room,
                         None => return false,
                     }
@@ -1491,15 +1504,15 @@ impl IoLoop {
             if room == 0 {
                 return;
             }
-            match link.socket.read(&mut self.stream_buffer[..room]) {
-                Ok(0) => {
+            match read_socket(&mut link.socket, &mut self.stream_buffer, room) {
+                Ok([]) => {
                     self.core.handle_upstream_eof(id, now);
                     self.close_upstream(token, CloseKind::Fin);
                     return;
                 }
-                Ok(len) => {
-                    total_read += len;
-                    self.core.handle_upstream_bytes(id, &self.stream_buffer[..len], now);
+                Ok(bytes) => {
+                    total_read += bytes.len();
+                    self.core.handle_upstream_bytes(id, bytes, now);
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     if is_after_write_error {
@@ -1732,14 +1745,25 @@ fn read_panic_message(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
-/// Selects the UDP socket matching `transmit.src_ip`, falling back to a wildcard or same-family socket.
-fn pick_port(ports: &[UdpPort], transmit: &quinn_proto::Transmit) -> usize {
+/// Selects the UDP socket matching `transmit.src_ip`, falling back to a wildcard or same-family socket and then to the
+/// first socket. Returns `None` for an empty `ports`.
+fn pick_port(ports: &[UdpPort], transmit: &quinn_proto::Transmit) -> Option<usize> {
     let is_v6 = transmit.destination.is_ipv6();
     let find = |is_match: &dyn Fn(&UdpPort) -> bool| ports.iter().position(is_match);
     find(&|port| Some(port.local_addr().ip()) == transmit.src_ip)
         .or_else(|| find(&|port| port.local_addr().is_ipv6() == is_v6 && port.local_addr().ip().is_unspecified()))
         .or_else(|| find(&|port| port.local_addr().is_ipv6() == is_v6))
-        .unwrap_or(0)
+        .or_else(|| (!ports.is_empty()).then_some(0))
+}
+
+/// Reads from `socket` into the first `room` bytes of `buffer` and returns the bytes it read.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "callers cap room at buffer.len(), and a read returns at most room bytes"
+)]
+fn read_socket<'a>(socket: &mut impl Read, buffer: &'a mut [u8], room: usize) -> io::Result<&'a [u8]> {
+    let len = socket.read(&mut buffer[..room])?;
+    Ok(&buffer[..len])
 }
 
 fn bind_worker_sockets(binds: &[IpAddr], port: u16, worker_count: usize) -> io::Result<(Vec<Sockets>, u16)> {

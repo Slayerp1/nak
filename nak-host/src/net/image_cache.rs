@@ -47,7 +47,8 @@ impl ImageCache {
             .then(|| find_slug(segment))
             .flatten()
             .or_else(|| find_slug(""))?;
-        if !(genesis_keys.iter().flatten()).all(|genesis| *genesis == self.entries[index].genesis) {
+        let cached = self.entries.get(index)?;
+        if !(genesis_keys.iter().flatten()).all(|genesis| *genesis == cached.genesis) {
             return None;
         }
         let entry = self.entries.remove(index);

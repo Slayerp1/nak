@@ -257,6 +257,10 @@ impl FrameContext {
 
     /// Whether the key at `scancode`, a `key::*` HID usage, is held.
     #[inline]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "scancode / 64 is at most 3 for a u8, within the four words"
+    )]
     pub const fn is_scancode_down(&self, scancode: u8) -> bool {
         (self.scancodes_down[(scancode / 64) as usize] >> (scancode % 64)) & 1 != 0
     }

@@ -563,7 +563,9 @@ impl TcpConn {
         let mut total_read = 0;
         while total_read < budget {
             let room = (budget - total_read).min(buffer.len());
-            let len = match self.socket.read(&mut buffer[..room]) {
+            #[expect(clippy::indexing_slicing, reason = "room is at most buffer.len()")]
+            let read = self.socket.read(&mut buffer[..room]);
+            let len = match read {
                 Ok(0) => {
                     self.fail(AttemptError::Connect("server closed the connection".to_owned()));
                     return false;
@@ -579,6 +581,7 @@ impl TcpConn {
             total_read += len;
             let was_ready = self.link.is_ready();
             let mut events = Vec::new();
+            #[expect(clippy::indexing_slicing, reason = "a read returns at most room bytes")]
             let fed = self.link.feed_tls(&buffer[..len], now, &mut events);
             if !was_ready && self.link.is_ready() {
                 self.inbox.push_back(TcpInput::HandshakeDone);
@@ -700,6 +703,10 @@ impl UdpEndpoint {
             let Some(transmit) = quic.connection.poll_transmit(now, max_datagrams, buffer) else {
                 return;
             };
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "poll_transmit wrote transmit.size bytes into buffer"
+            )]
             let bytes = &buffer[..transmit.size];
             if !self.port.send(transmit, bytes) {
                 return;

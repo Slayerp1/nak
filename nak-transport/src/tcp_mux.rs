@@ -345,16 +345,17 @@ impl TcpMux {
         let mut inbound = std::mem::take(&mut self.inbound);
         inbound.extend_from_slice(bytes);
         let mut events = Vec::new();
-        let mut at = 0;
-        while let Some((header_bytes, rest)) = inbound[at..].split_first_chunk::<FRAME_HEADER_BYTES>() {
+        let mut unread = inbound.as_slice();
+        while let Some((header_bytes, rest)) = unread.split_first_chunk::<FRAME_HEADER_BYTES>() {
             let header = MuxFrameHeader::from_le_bytes(header_bytes);
             let payload_len = self.validate_frame_header(&header)?;
-            let Some(payload) = rest.get(..payload_len) else {
+            let Some((payload, after)) = rest.split_at_checked(payload_len) else {
                 break;
             };
             self.handle_frame(header, payload, &mut events)?;
-            at += FRAME_HEADER_BYTES + payload_len;
+            unread = after;
         }
+        let at = inbound.len() - unread.len();
         inbound.drain(..at);
         if inbound.is_empty() {
             self.partial_since = None;
@@ -436,20 +437,20 @@ impl TcpMux {
             (&mut self.pending_ping, MUX_KIND_PING),
         ] {
             if *is_pending && out.len() - written >= FRAME_HEADER_BYTES {
-                written += write_frame(&mut out[written..], build_frame(0, kind, 0), &[]);
+                written += write_frame(out, written, build_frame(0, kind, 0), &[]);
                 *is_pending = false;
             }
         }
         if self.conn_credit.pending > 0 && out.len() - written >= FRAME_HEADER_BYTES {
             let frame = build_frame(0, MUX_KIND_CREDIT, self.conn_credit.pending);
-            written += write_frame(&mut out[written..], frame, &[]);
+            written += write_frame(out, written, frame, &[]);
             self.conn_credit.pending = 0;
         }
         while let Some(&frame) = self.control.front() {
             if out.len() - written < FRAME_HEADER_BYTES {
                 return written;
             }
-            written += write_frame(&mut out[written..], frame, &[]);
+            written += write_frame(out, written, frame, &[]);
             self.control.pop_front();
         }
         while let Some(stream_id) = self.ready.pop_front() {
@@ -457,6 +458,10 @@ impl TcpMux {
                 continue;
             };
             stream.is_queued = false;
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "each frame written above checked its room in out"
+            )]
             let slice = self.write_slice(stream_id, &mut out[written..], now);
             written += slice.written;
             match slice.next {
@@ -519,9 +524,11 @@ impl TcpMux {
             .map(|(&stream_id, _)| stream_id);
         self.reset_sends.extend(stalled);
         self.reset_sends.sort_unstable();
-        for at in 0..self.reset_sends.len() {
-            self.reset_send(self.reset_sends[at], ERR_BUSY);
+        let reset_sends = std::mem::take(&mut self.reset_sends);
+        for &stream_id in &reset_sends {
+            self.reset_send(stream_id, ERR_BUSY);
         }
+        self.reset_sends = reset_sends;
     }
 
     fn find_data_stall_deadline(&self) -> Option<Instant> {
@@ -760,7 +767,7 @@ impl TcpMux {
                         return Slice::new(written, SliceEnd::WaitsForConnCredit);
                     }
                     let frame = build_frame(stream_id, MUX_KIND_HEADERS, len as u32);
-                    written += write_frame(&mut out[written..], frame, headers);
+                    written += write_frame(out, written, frame, headers);
                     if is_client {
                         stream.send_credit -= len as u32;
                         self.conn_credit.send -= len as u32;
@@ -774,11 +781,10 @@ impl TcpMux {
                         self.unopened.pop_front();
                         if stream.opening_credit > 0 && stream.recv == RecvHalf::Open {
                             let frame = build_frame(stream_id, MUX_KIND_CREDIT, stream.opening_credit);
-                            written += write_frame(&mut out[written..], frame, &[]);
+                            written += write_frame(out, written, frame, &[]);
                         }
                         if let Some(code) = stream.opening_stop.take() {
-                            written +=
-                                write_frame(&mut out[written..], build_frame(stream_id, MUX_KIND_STOP, code), &[]);
+                            written += write_frame(out, written, build_frame(stream_id, MUX_KIND_STOP, code), &[]);
                         }
                     }
                 }
@@ -809,7 +815,9 @@ impl TcpMux {
                         return Slice::new(written, end);
                     }
                     let frame = build_frame(stream_id, MUX_KIND_DATA, allowed as u32);
-                    written += write_frame(&mut out[written..], frame, &bytes[*sent..*sent + allowed]);
+                    #[expect(clippy::indexing_slicing, reason = "allowed is at most the unsent bytes")]
+                    let payload = &bytes[*sent..*sent + allowed];
+                    written += write_frame(out, written, frame, payload);
                     *sent += allowed;
                     stream.send_credit -= allowed as u32;
                     if is_client {
@@ -833,7 +841,7 @@ impl TcpMux {
             if out.len() - written < FRAME_HEADER_BYTES {
                 return Slice::new(written, SliceEnd::OutOfRoom);
             }
-            written += write_frame(&mut out[written..], build_frame(stream_id, MUX_KIND_FIN, 0), &[]);
+            written += write_frame(out, written, build_frame(stream_id, MUX_KIND_FIN, 0), &[]);
             stream.is_fin_queued = false;
             stream.send = SendHalf::FinSent;
             self.remove_if_closed(stream_id);
@@ -1042,9 +1050,14 @@ fn build_frame(stream_id: u32, kind: u8, field: u32) -> MuxFrameHeader {
     MuxFrameHeader::new(stream_id, kind, field.min(MUX_MAX_FIELD)).expect("a mux kind fits 4 bits")
 }
 
-fn write_frame(out: &mut [u8], header: MuxFrameHeader, payload: &[u8]) -> usize {
-    out[..FRAME_HEADER_BYTES].copy_from_slice(&header.to_le_bytes());
-    out[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + payload.len()].copy_from_slice(payload);
+#[expect(
+    clippy::indexing_slicing,
+    reason = "every caller checked room in out for the frame from start"
+)]
+fn write_frame(out: &mut [u8], start: usize, header: MuxFrameHeader, payload: &[u8]) -> usize {
+    let payload_at = start + FRAME_HEADER_BYTES;
+    out[start..payload_at].copy_from_slice(&header.to_le_bytes());
+    out[payload_at..payload_at + payload.len()].copy_from_slice(payload);
     FRAME_HEADER_BYTES + payload.len()
 }
 

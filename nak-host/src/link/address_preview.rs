@@ -178,11 +178,12 @@ impl AddressParts {
                 return text;
             }
             PathCut::Middle(count) => {
+                let mut segments = segments.iter();
                 text.push('/');
-                text.push_str(segments[0]);
+                text.push_str(segments.next().copied().unwrap_or_default());
                 text.push('/');
                 text.push_str(ELISION);
-                for segment in &segments[1 + count..] {
+                for segment in segments.skip(count) {
                     text.push('/');
                     text.push_str(segment);
                 }

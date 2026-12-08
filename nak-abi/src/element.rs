@@ -590,6 +590,10 @@ const EXT_LAYOUT_COMPONENTS: u32 = EXT_SIZING | EXT_CQ_LERP | EXT_OFFSET | EXT_C
 const EXT_LAYOUT_SHIFT: u32 = EXT_LAYOUT_COMPONENTS.trailing_zeros();
 const EXT_LAYOUT_SETS: usize = 1 << EXT_LAYOUT_COMPONENTS.count_ones();
 // The words of the layout blocks of every set of layout components, at the bits of the set from `EXT_LAYOUT_SHIFT` up
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const evaluation checks every index when it builds the crate"
+)]
 static EXT_LAYOUT_WORDS: [u8; EXT_LAYOUT_SETS] = {
     let mut words = [0; EXT_LAYOUT_SETS];
     let mut set = 0;
@@ -679,6 +683,10 @@ pub struct UiElement {
 // new layout component does not add work to any record. As a sum with one term for each component, the two `cq` blocks
 // made the render of the dashboard guest 3 % slower, and with the short path it measured 7 % faster than before them
 #[cfg_attr(not(target_arch = "riscv32"), inline(always))]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the test of first against record.len() comes before its index"
+)]
 pub const fn count_ext_record_words(record: &[u32]) -> Option<usize> {
     let Some(&mask) = record.first() else {
         return None;
@@ -699,6 +707,10 @@ pub const fn count_ext_record_words(record: &[u32]) -> Option<usize> {
 
 /// The two words of the `EXT_LINK` block of the ext record at the start of `record`, the offset and the length of its
 /// target, or `None` when the record does not hold a link block or ends before it.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "each index follows its test against record.len()"
+)]
 pub const fn read_link_block(record: &[u32]) -> Option<[u32; 2]> {
     let Some(&mask) = record.first() else {
         return None;
@@ -723,6 +735,10 @@ pub const fn read_link_block(record: &[u32]) -> Option<[u32; 2]> {
 // components folds away for the sizing block. Out of line, the solve of 10,000 cards with a baked `max_w` measured 3 %
 // slower
 #[cfg_attr(not(target_arch = "riscv32"), inline(always))]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the const assert on EXT_LAYOUT_SETS covers every shifted set of layout components"
+)]
 pub const fn count_first_mask_words(mask: u32) -> usize {
     let words = count_paint_words(mask);
     if mask & EXT_LAYOUT_COMPONENTS == 0 {
@@ -756,6 +772,10 @@ const fn count_more_words(mask2: u32) -> usize {
     1 + EXT_LINK_BLOCK_WORDS * (mask2 & EXT_LINK != 0) as usize
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const evaluation checks every index when it builds the crate"
+)]
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
 

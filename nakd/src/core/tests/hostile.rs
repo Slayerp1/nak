@@ -1706,7 +1706,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         .jobs
         .addresses
         .values()
-        .map(|entry| entry.asks[Gate::Open as usize].len())
+        .map(|entry| entry.asks[Gate::Open].len())
         .sum();
     assert_eq!(
         harness.core.shared().line_count(Gate::Open) + held,

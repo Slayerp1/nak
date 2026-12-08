@@ -22,6 +22,10 @@ impl Bins {
 
     /// Pops a free block from `class` or the next two classes above it, falling back to allocating a fresh block of
     /// `class` from `links`. Returns the block's guest address and actual size class.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "taken lies in class..=last and last is below CLASS_COUNT"
+    )]
     pub(super) fn take(&mut self, links: &mut impl Links, class: usize) -> Option<(u32, usize)> {
         let last = (class + LOOKAHEAD_CLASSES).min(CLASS_COUNT - 1);
         if let Some(taken) = (class..=last).find(|&taken| self.heads[taken] != 0) {
@@ -33,6 +37,10 @@ impl Bins {
         Some((block, class))
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "class is the class take returned for block, below CLASS_COUNT"
+    )]
     pub(super) fn free(&mut self, links: &mut impl Links, block: u32, class: usize) {
         links.write_next(block, self.heads[class]);
         self.heads[class] = block;

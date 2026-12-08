@@ -1663,7 +1663,7 @@ fn holds_parked_ask<K>(exchanges: &ExchangeMap<K>, gate: Gate) -> bool {
 /// The asks that the thread of the core of `harness` holds at their addresses, over every gate.
 fn count_address_asks(harness: &Harness) -> usize {
     (harness.core.jobs.addresses.values())
-        .flat_map(|entry| &entry.asks)
+        .flat_map(|entry| entry.asks.iter())
         .map(|asks| asks.len())
         .sum()
 }

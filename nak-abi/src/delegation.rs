@@ -2,6 +2,7 @@
 //! Parsing round-trips against the encoder so every valid delegation has one unique byte representation.
 
 use core::fmt;
+use core::num::NonZeroU64;
 
 use crate::rotation::{ChainError, MAX_KEY_CHAIN_BYTES, validate_chain_signer};
 
@@ -162,6 +163,10 @@ pub struct ParsedDelegation<'a> {
 
 impl<'a> ParsedDelegation<'a> {
     /// Returns the parsed Subject Alternative Name slice (1 to `MAX_DELEGATION_SANS` entries).
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the parse keeps san_count at most MAX_DELEGATION_SANS"
+    )]
     pub fn sans(&self) -> &[DelegationSan<'a>] {
         &self.sans[..self.san_count]
     }
@@ -243,9 +248,9 @@ pub fn validate_dns_name(name: &str) -> Result<(), DelegationError> {
 
 /// Encodes canonical DER `tbsCertificate` bytes from `params` into `out` and returns the written byte length.
 pub fn encode_delegation_tbs(params: &DelegationParams<'_>, out: &mut [u8]) -> Result<usize, DelegationError> {
-    if params.serial == 0 {
+    let Some(serial) = NonZeroU64::new(params.serial) else {
         return Err(DelegationError::SerialZero);
-    }
+    };
     if params.not_before >= params.not_after {
         return Err(DelegationError::InvalidValidity);
     }
@@ -259,7 +264,7 @@ pub fn encode_delegation_tbs(params: &DelegationParams<'_>, out: &mut [u8]) -> R
         }
         names_len += calculate_tlv_size(san.as_bytes().len());
     }
-    let serial = SerialBytes::new(params.serial);
+    let serial = SerialBytes::new(serial);
     let not_before = DerTime::new(params.not_before)?;
     let not_after = DerTime::new(params.not_after)?;
     let validity_len = calculate_tlv_size(not_before.bytes().len()) + calculate_tlv_size(not_after.bytes().len());
@@ -397,10 +402,10 @@ pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, Delegat
     let mut sans = [SAN_FILLER; MAX_DELEGATION_SANS];
     let mut san_count = 0;
     while !names.rest.is_empty() {
-        if san_count == MAX_DELEGATION_SANS {
+        let Some(slot) = sans.get_mut(san_count) else {
             return Err(DelegationError::SanCount(san_count + 1));
-        }
-        sans[san_count] = parse_san(names.read_element()?)?;
+        };
+        *slot = parse_san(names.read_element()?)?;
         san_count += 1;
     }
     extensions.expect_bytes(&AKI_PREFIX)?;
@@ -439,7 +444,7 @@ pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, Delegat
     };
     let mut canonical = [0; MAX_DELEGATION_TBS_BYTES];
     let canonical_len = encode_delegation_tbs(&params, &mut canonical)?;
-    if canonical[..canonical_len] != *tbs.encoded {
+    if canonical.get(..canonical_len) != Some(tbs.encoded) {
         return Err(DelegationError::NotCanonical);
     }
     Ok(parsed)
@@ -552,9 +557,13 @@ struct SerialBytes {
 }
 
 impl SerialBytes {
-    fn new(serial: u64) -> Self {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "a nonzero serial has at most 63 leading zeros, so start stays at most 8"
+    )]
+    fn new(serial: NonZeroU64) -> Self {
         let mut bytes = [0; 9];
-        bytes[1..].copy_from_slice(&serial.to_be_bytes());
+        bytes[1..].copy_from_slice(&serial.get().to_be_bytes());
         let mut start = 1 + serial.leading_zeros() as usize / 8;
         if bytes[start] & 0x80 != 0 {
             start -= 1;
@@ -562,6 +571,7 @@ impl SerialBytes {
         Self { bytes, start }
     }
 
+    #[expect(clippy::indexing_slicing, reason = "new keeps start at most 8")]
     fn bytes(&self) -> &[u8] {
         &self.bytes[self.start..]
     }
@@ -576,6 +586,10 @@ struct DerTime {
 }
 
 impl DerTime {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "at most seven two digit fields and the Z fill the 15 byte text"
+    )]
     fn new(unix_secs: u64) -> Result<Self, DelegationError> {
         if unix_secs > NO_EXPIRATION_SECS {
             return Err(DelegationError::TimeOutOfRange(unix_secs));
@@ -607,6 +621,7 @@ impl DerTime {
         })
     }
 
+    #[expect(clippy::indexing_slicing, reason = "new keeps len within text")]
     fn bytes(&self) -> &[u8] {
         &self.text[..self.len]
     }
@@ -673,6 +688,7 @@ fn calculate_tlv_size(content_len: usize) -> usize {
     1 + len_size + content_len
 }
 
+#[expect(clippy::indexing_slicing, reason = "the match keeps digits at 1 to 8 bytes")]
 fn parse_serial(value: &[u8]) -> Result<u64, DelegationError> {
     let digits = match value {
         [0, rest @ ..] if rest.len() == 8 => rest,

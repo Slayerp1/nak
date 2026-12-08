@@ -1,6 +1,7 @@
 //! Shared `nak/1` TLS, QUIC, TCP credit mux, connect-racing state machines, and non-blocking UDP socket helpers.
 //! Connections trust peers only through publisher-signed delegation leaves checked against a caller-supplied clock.
 #![forbid(unsafe_code)]
+#![warn(clippy::indexing_slicing)]
 
 mod quic;
 mod racer;

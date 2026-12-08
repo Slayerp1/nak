@@ -163,6 +163,10 @@ pub fn split_query_params(query: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// Decodes the `%XX` escapes of `raw` into `out` and returns the decoded bytes, or `None` when `out` is shorter than
 /// `raw`. A `%` without two hex digits after it stays a literal byte, the rule of the WHATWG URL standard.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "written stays at most read, below bytes.len(), the length of out"
+)]
 pub fn decode_percent<'a>(raw: &str, out: &'a mut [u8]) -> Option<&'a [u8]> {
     let bytes = raw.as_bytes();
     let out = out.get_mut(..bytes.len())?;
@@ -170,7 +174,10 @@ pub fn decode_percent<'a>(raw: &str, out: &'a mut [u8]) -> Option<&'a [u8]> {
     let mut written = 0;
     while let Some(&byte) = bytes.get(read) {
         let escaped = if byte == b'%' {
-            bytes.get(read + 1..read + 3).and_then(parse_hex_pair)
+            bytes
+                .get(read + 1..)
+                .and_then(<[u8]>::first_chunk)
+                .and_then(parse_hex_pair)
         } else {
             None
         };
@@ -210,9 +217,9 @@ fn is_dot_segment(segment: &str) -> bool {
             .any(|at| segment.get(..at).is_some_and(is_dot) && segment.get(at..).is_some_and(is_dot))
 }
 
-fn parse_hex_pair(pair: &[u8]) -> Option<u8> {
-    let high = char::from(pair[0]).to_digit(16)?;
-    let low = char::from(pair[1]).to_digit(16)?;
+fn parse_hex_pair(&[high, low]: &[u8; 2]) -> Option<u8> {
+    let high = char::from(high).to_digit(16)?;
+    let low = char::from(low).to_digit(16)?;
     Some((high * 16 + low) as u8)
 }
 

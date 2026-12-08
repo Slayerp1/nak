@@ -39,12 +39,11 @@ pub const fn child_id(parent_id: u64, part_id: u64) -> u64 {
     replace_zero(hash_fnv1a_64(parent_id, &part_id.to_le_bytes()) & ID_PLAIN_MASK)
 }
 
-const fn hash_fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u64;
+const fn hash_fnv1a_64(mut hash: u64, mut bytes: &[u8]) -> u64 {
+    while let [byte, tail @ ..] = bytes {
+        hash ^= *byte as u64;
         hash = hash.wrapping_mul(FNV64_PRIME);
-        i += 1;
+        bytes = tail;
     }
     hash
 }

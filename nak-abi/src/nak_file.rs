@@ -676,6 +676,10 @@ pub const fn validate_metadata_str(bytes: &[u8], max_len: usize) -> Result<&str,
 /// The text of a title or a description field of `NakManifestSection`, or `None` for an all zero field.
 // @SECURITY Every byte after the first zero byte is zero too, so two manifests that show the same text never differ
 // in hidden bytes.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "each loop condition keeps its index below field.len()"
+)]
 pub const fn parse_padded_metadata(field: &[u8]) -> Result<Option<&str>, MetadataTextError> {
     let mut len = 0;
     while len < field.len() && field[len] != 0 {
@@ -703,33 +707,35 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
     if bytes.iter().zip(NAK_MAGIC).any(|(byte, magic)| *byte != magic) {
         return Err(EnvelopeError::Header(HeaderError::BadMagic));
     }
-    let Some(header_bytes) = bytes.get(..size_of::<NakHeader>()) else {
+    let Some((header_bytes, body)) = bytes.split_at_checked(size_of::<NakHeader>()) else {
         return Err(EnvelopeError::TooShort { len: bytes.len() });
     };
     // @SECURITY `pod_read_unaligned` copies out of the buffer, and `bytemuck::from_bytes` would panic on a network
     // buffer that is not aligned for the `u32` fields of `NakHeader`.
     let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
     let layout = SectionLayout::from_header(&header).map_err(EnvelopeError::Header)?;
-    let code_end = size_of::<NakHeader>() as u64 + header.code_size as u64;
-    let rodata_end = code_end + header.rodata_size as u64;
-    let payload_end = rodata_end + header.data_size as u64;
-    if (bytes.len() as u64) < payload_end {
-        return Err(EnvelopeError::TruncatedPayload {
-            expected: payload_end,
-            actual: bytes.len() as u64,
-        });
-    }
-    // Every end is at most `bytes.len()`, so the casts are exact
-    let (code_end, rodata_end, payload_end) = (code_end as usize, rodata_end as usize, payload_end as usize);
-    let trailing_tlv = &bytes[payload_end..];
+    let payload_end =
+        size_of::<NakHeader>() as u64 + header.code_size as u64 + header.rodata_size as u64 + header.data_size as u64;
+    let truncated = || EnvelopeError::TruncatedPayload {
+        expected: payload_end,
+        actual: bytes.len() as u64,
+    };
+    let (code, rest) = body.split_at_checked(header.code_size as usize).ok_or_else(truncated)?;
+    let (rodata, rest) = rest
+        .split_at_checked(header.rodata_size as usize)
+        .ok_or_else(truncated)?;
+    let (data, trailing_tlv) = rest.split_at_checked(header.data_size as usize).ok_or_else(truncated)?;
+    let payload = body
+        .get(..code.len() + rodata.len() + data.len())
+        .ok_or_else(truncated)?;
     let metadata = parse_trailing_tlv(trailing_tlv)?;
     Ok(NakEnvelope {
         header,
         layout,
-        code: &bytes[size_of::<NakHeader>()..code_end],
-        rodata: &bytes[code_end..rodata_end],
-        data: &bytes[rodata_end..payload_end],
-        payload: &bytes[size_of::<NakHeader>()..payload_end],
+        code,
+        rodata,
+        data,
+        payload,
         trailing_tlv,
         title: metadata.title,
         description: metadata.description,
@@ -816,7 +822,12 @@ pub fn write_signed_message(
     let (signed_header, rest) = rest.split_at_mut(SIGNED_HEADER_BYTES);
     let (hash, tlv) = rest.split_at_mut(PAYLOAD_HASH_BYTES);
     domain.copy_from_slice(SIG_DOMAIN);
-    signed_header.copy_from_slice(&bytemuck::bytes_of(header)[..SIGNED_HEADER_BYTES]);
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the signature of NakHeader starts at SIGNED_HEADER_BYTES"
+    )]
+    let header_bytes = &bytemuck::bytes_of(header)[..SIGNED_HEADER_BYTES];
+    signed_header.copy_from_slice(header_bytes);
     hash.copy_from_slice(payload_hash);
     tlv.copy_from_slice(trailing_tlv);
 }
@@ -875,6 +886,10 @@ const fn is_page_multiple_in(size: u32, min: u32, max: u32) -> bool {
 }
 
 /// The character that starts at `bytes[at]` and its length in bytes, in text that is already valid UTF-8.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the caller passes valid UTF-8 and the start of a character"
+)]
 const fn decode_valid_char(bytes: &[u8], at: usize) -> (char, usize) {
     let lead = bytes[at] as u32;
     let (len, mut code) = match lead {
@@ -897,6 +912,10 @@ const fn decode_valid_char(bytes: &[u8], at: usize) -> (char, usize) {
 #[expect(
     clippy::panic,
     reason = "inside a const a panic fails the build of the guest with this text"
+)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the loop condition and the test against bytes.len() bound each index"
 )]
 const fn write_padded_metadata(field: &mut [u8], text: &str) {
     if validate_metadata_str(text.as_bytes(), field.len()).is_err() {
@@ -933,6 +952,10 @@ fn parse_symbol_line(line: &str) -> Option<SymbolLine<'_>> {
     Some(SymbolLine { addr, size, name })
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const evaluation checks every index when it builds the crate"
+)]
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
 

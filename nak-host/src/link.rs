@@ -2,6 +2,7 @@
 //! A target becomes a checked nak address, a local file at a checked route, or a rebuilt address of the web or of mail,
 //! and every other target is refused with a line for the Console.
 #![forbid(unsafe_code)]
+#![warn(clippy::indexing_slicing)]
 
 use nak_abi::nak_file::is_forbidden_metadata_char;
 use nak_abi::route::{LinkKind, RouteParts, classify_link_target, split_route};

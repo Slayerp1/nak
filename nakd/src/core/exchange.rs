@@ -452,6 +452,7 @@ impl Exchange {
             let target = needed.max(self.request.capacity().saturating_mul(2)).min(max_head);
             self.request.reserve_exact(target - self.request.len());
         }
+        #[expect(clippy::indexing_slicing, reason = "slice_len is at most bytes.len()")]
         self.request.extend_from_slice(&bytes[..slice_len]);
         let (request, peer_ip) = match origin {
             Origin::Quic(peer_ip) | Origin::Tcp(peer_ip) => {
@@ -529,7 +530,9 @@ impl Exchange {
             }
         }
         let head_buffer = mem::take(&mut self.request);
+        #[expect(clippy::indexing_slicing, reason = "the parse found head_len bytes in head_buffer")]
         self.append_upload(&head_buffer[head_len..], now);
+        #[expect(clippy::indexing_slicing, reason = "slice_len is at most bytes.len()")]
         self.append_upload(&bytes[slice_len..], now);
         if let Some(start) = self.finish_upload() {
             taken.start = Some(start);
@@ -1272,13 +1275,18 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
     let header = RequestHeader::from_le_bytes(head);
     validate_early_flag(header.flags, is_early, origin)?;
     validate_request_header(&header).map_err(|_| Violation)?;
-    let slug_end = REQUEST_BYTES + usize::from(header.slug_len);
-    let path_end = slug_end + usize::from(header.path_len);
-    let head_len = path_end + usize::from(header.meta_len);
-    if bytes.len() < head_len {
+    let slug_len = usize::from(header.slug_len);
+    let path_len = usize::from(header.path_len);
+    let head_len = REQUEST_BYTES + slug_len + path_len + usize::from(header.meta_len);
+    let Some(head) = bytes.get(REQUEST_BYTES..head_len) else {
         return Ok(None);
-    }
-    let slug = &bytes[REQUEST_BYTES..slug_end];
+    };
+    let Some((slug, path_and_meta)) = head.split_at_checked(slug_len) else {
+        return Ok(None);
+    };
+    let Some((path, meta)) = path_and_meta.split_at_checked(path_len) else {
+        return Ok(None);
+    };
     if !is_valid_slug(slug) {
         return Err(Violation);
     }
@@ -1287,8 +1295,7 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
         WIRE_OP_FETCH_SYM => Op::FetchSym { slug },
         wire_op => {
             let slug_str = core::str::from_utf8(slug).map_err(|_| Violation)?;
-            let path = parse_path(&bytes[slug_end..path_end])?;
-            let meta = &bytes[path_end..head_len];
+            let path = parse_path(path)?;
             let call_op = match wire_op {
                 WIRE_OP_QUERY => CallOp::Query,
                 WIRE_OP_ACTION => CallOp::Action,
@@ -1324,15 +1331,18 @@ fn parse_gateway_request(bytes: &[u8]) -> Result<Option<ParsedGatewayRequest<'_>
     };
     let header = RequestHeader::from_le_bytes(head);
     validate_upstream_request_header(&header).map_err(|_| Violation)?;
-    let path_end = REQUEST_BYTES + usize::from(header.path_len);
-    let head_len = path_end + usize::from(header.meta_len);
-    if bytes.len() < head_len {
+    let path_len = usize::from(header.path_len);
+    let head_len = REQUEST_BYTES + path_len + usize::from(header.meta_len);
+    let Some(head) = bytes.get(REQUEST_BYTES..head_len) else {
         return Ok(None);
-    }
-    let path = parse_path(&bytes[REQUEST_BYTES..path_end])?;
-    let meta = &bytes[path_end..head_len];
+    };
+    let Some((path, meta)) = head.split_at_checked(path_len) else {
+        return Ok(None);
+    };
+    let path = parse_path(path)?;
     validate_meta_bytes(meta, MAX_UPSTREAM_META_PAIRS, false).map_err(|_| Violation)?;
     let pairs = parse_gateway_pairs(meta).ok_or(Violation)?;
+    let client_meta = meta.get(..pairs.client_len).ok_or(Violation)?;
     let op = match header.wire_op {
         WIRE_OP_QUERY => CallOp::Query,
         WIRE_OP_ACTION => CallOp::Action,
@@ -1351,7 +1361,7 @@ fn parse_gateway_request(bytes: &[u8]) -> Result<Option<ParsedGatewayRequest<'_>
                 wire_op: header.wire_op,
                 slug: "",
                 path,
-                meta: &meta[..pairs.client_len],
+                meta: client_meta,
                 content_type: header.content_type,
                 body_len: header.body_len,
                 is_0rtt: pairs.is_early,

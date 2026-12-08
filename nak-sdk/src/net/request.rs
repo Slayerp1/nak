@@ -62,11 +62,11 @@ impl<'a> Request<'a> {
     /// Appends a percent-encoded `key=value` query parameter ahead of any `#fragment`, up to 32 parameters per request
     /// (`InvalidArg` past 32 or when the encoded route exceeds 4096 bytes).
     pub fn param(mut self, key: &'a str, value: &'a str) -> Self {
-        if self.param_count == MAX_PARAMS {
+        let Some(param) = self.params.get_mut(self.param_count) else {
             self.is_invalid = true;
             return self;
-        }
-        self.params[self.param_count] = (key, value);
+        };
+        *param = (key, value);
         self.param_count += 1;
         self
     }
@@ -74,11 +74,11 @@ impl<'a> Request<'a> {
     /// Appends a request metadata pair (`key` restricted to ASCII `a-z`, `0-9`, and `'-'`), up to 32 pairs and 4096
     /// packed bytes (`InvalidArg` when exceeded or malformed).
     pub fn meta(mut self, key: &'a str, value: &'a (impl AsRef<[u8]> + ?Sized)) -> Self {
-        if self.meta_count == MAX_SQE_META_PAIRS {
+        let Some(pair) = self.meta.get_mut(self.meta_count) else {
             self.is_invalid = true;
             return self;
-        }
-        self.meta[self.meta_count] = (key, value.as_ref());
+        };
+        *pair = (key, value.as_ref());
         self.meta_count += 1;
         self
     }
@@ -117,7 +117,7 @@ impl<'a> Request<'a> {
             return Err(WriteError::Invalid);
         }
         let mut meta_len = 0usize;
-        for (key, value) in &self.meta[..self.meta_count] {
+        for (key, value) in self.meta_pairs() {
             if key.len() > usize::from(u16::MAX) || value.len() > usize::from(u16::MAX) {
                 return Err(WriteError::Invalid);
             }
@@ -136,7 +136,7 @@ impl<'a> Request<'a> {
         if path_len == 0 || path_len as usize > MAX_ROUTE_BYTES {
             return Err(WriteError::Invalid);
         }
-        for (key, value) in &self.meta[..self.meta_count] {
+        for (key, value) in self.meta_pairs() {
             writer
                 .write_bytes(&(key.len() as u16).to_le_bytes())
                 .map_err(|_| WriteError::Full)?;
@@ -186,13 +186,14 @@ impl<'a> Request<'a> {
         let path = writer.written_bytes_mut();
         let fragment_at = path.iter().position(|&byte| byte == b'#');
         let path_end = fragment_at.unwrap_or(path.len()) as u32;
+        #[expect(clippy::indexing_slicing, reason = "path_end is at most path.len()")]
         let mut separator = if path[..path_end as usize].contains(&b'?') {
             '&'
         } else {
             '?'
         };
         let before = writer.written;
-        for (key, value) in &self.params[..self.param_count] {
+        for (key, value) in self.query_params() {
             writer.write_char(separator)?;
             write_percent_encoded(writer, key.as_bytes())?;
             writer.write_char('=')?;
@@ -200,9 +201,29 @@ impl<'a> Request<'a> {
             separator = '&';
         }
         if fragment_at.is_some() {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "path_end lies within the bytes written before the parameters"
+            )]
             writer.written_bytes_mut()[path_end as usize..].rotate_left((before - path_end) as usize);
         }
         Ok(())
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Request::meta adds a pair only while meta_count is below the length of meta"
+    )]
+    fn meta_pairs(&self) -> &[(&'a str, &'a [u8])] {
+        &self.meta[..self.meta_count]
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Request::param adds a parameter only while param_count is below the length of params"
+    )]
+    fn query_params(&self) -> &[(&'a str, &'a str)] {
+        &self.params[..self.param_count]
     }
 }
 

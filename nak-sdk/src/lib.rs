@@ -19,6 +19,7 @@
 #![doc = concat!("```rust,ignore\n", include_str!("../../guests/hello/src/main.rs"), "```")]
 #![no_std]
 #![deny(missing_docs)]
+#![warn(clippy::indexing_slicing)]
 
 use core::fmt;
 use core::mem::offset_of;
@@ -513,6 +514,7 @@ impl<const N: usize> TextBuffer<N> {
     }
 
     /// Creates an `N`-byte buffer holding `text` (`text.len() > N` fails to compile), which puts the `App` into `.data`.
+    #[expect(clippy::indexing_slicing, reason = "the assert holds source.len() at most N")]
     pub const fn from_text(text: &str) -> Self {
         let source = text.as_bytes();
         assert!(source.len() <= N, "the text of a TextBuffer is longer than N bytes");
@@ -552,6 +554,10 @@ impl<const N: usize> TextBuffer<N> {
     /// Replaces the text of the buffer with `text`, cut to the last UTF-8 character boundary within `N` bytes.
     pub fn set(&mut self, text: &str) {
         let len = text.floor_char_boundary(N);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "floor_char_boundary keeps len within N and text.len()"
+        )]
         self.bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
         self.len = len as u32;
         self.wrote_gen = FRAME_GEN.load(Ordering::Relaxed);
@@ -977,13 +983,12 @@ pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]
 
 #[doc(hidden)]
 pub const fn calculate_app_id(name: &str) -> [u8; 16] {
-    let bytes = name.as_bytes();
+    let mut rest = name.as_bytes();
     let mut hash = FNV128_OFFSET_BASIS;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u128;
+    while let [byte, tail @ ..] = rest {
+        hash ^= *byte as u128;
         hash = hash.wrapping_mul(FNV128_PRIME);
-        i += 1;
+        rest = tail;
     }
     hash.to_le_bytes()
 }

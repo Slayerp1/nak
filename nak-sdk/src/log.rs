@@ -228,6 +228,7 @@ impl LineWriter {
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
+        #[expect(clippy::indexing_slicing, reason = "cut is at most text.len()")]
         self.push_bytes(&text.as_bytes()[..cut]);
         self.is_cut |= cut < text.len();
         cut == text.len()
@@ -241,6 +242,7 @@ impl LineWriter {
         self.len += cut;
     }
 
+    #[expect(clippy::indexing_slicing, reason = "U32_DIGITS holds the ten digits of any u32")]
     fn push_u32(&mut self, mut value: u32) {
         let mut digits = [0; U32_DIGITS];
         let mut at = U32_DIGITS;

@@ -2,6 +2,7 @@
 //! kept in `known_origins.bin` of the data folder.
 //! The file is read by length, magic, reader version, checksum and records in turn, and only a missing file reads as empty.
 #![forbid(unsafe_code)]
+#![warn(clippy::indexing_slicing)]
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -131,13 +132,8 @@ impl PublisherKey {
             KeyStatus::Verified => Some(Cow::Borrowed(VERIFIED_STATUS)),
             KeyStatus::Pinned => Some(Cow::Borrowed(PINNED_STATUS)),
             KeyStatus::Unsaved | KeyStatus::FirstVisit => {
-                let genesis = &self.genesis;
-                Some(Cow::Owned(format!(
-                    "Key {:02x}{:02x}..{:02x}",
-                    genesis[0],
-                    genesis[1],
-                    genesis[genesis.len() - 1]
-                )))
+                let [first, second, .., last] = self.genesis;
+                Some(Cow::Owned(format!("Key {first:02x}{second:02x}..{last:02x}")))
             }
         }
     }
@@ -613,26 +609,28 @@ impl Pins {
         if bytes.len() > MAX_FILE_BYTES {
             return damaged("the file is larger than 16 MiB");
         }
-        if bytes[..8] != MAGIC {
+        if bytes.first_chunk() != Some(&MAGIC) {
             return damaged("the file does not start with the bytes of a pin store");
         }
-        let min_reader_version = read_u16(bytes, 8);
-        let writer_version = read_u16(bytes, 10);
+        let (Some(min_reader_version), Some(writer_version)) = (read_u16(bytes, 8), read_u16(bytes, 10)) else {
+            return damaged("the file is shorter than its header");
+        };
         if min_reader_version == 0 {
             return damaged("the reader version of the file is 0");
         }
         if min_reader_version > READER_VERSION {
             return Err(PinStoreError::Newer);
         }
-        if bytes.len() < HEADER_BYTES + TRAILER_BYTES {
+        let Some((body, trailer)) =
+            (bytes.split_last_chunk::<TRAILER_BYTES>()).filter(|(body, _)| body.len() >= HEADER_BYTES)
+        else {
             return damaged("the file is shorter than its header and checksum");
-        }
+        };
         if writer_version < min_reader_version {
             return damaged("the writer version of the file is below its reader version");
         }
-        let end = bytes.len() - TRAILER_BYTES;
-        let checksum: [u8; 32] = Sha256::digest(&bytes[..end]).into();
-        if checksum[..] != bytes[end..] {
+        let checksum: [u8; 32] = Sha256::digest(body).into();
+        if checksum != *trailer {
             return damaged("the checksum of the file does not match its bytes");
         }
         let mut pins = Self {
@@ -641,49 +639,44 @@ impl Pins {
             ..Self::empty()
         };
         let mut at = HEADER_BYTES;
-        while at < end {
-            if end - at < RECORD_HEAD_BYTES {
+        while at < body.len() {
+            let (Some(kind), Some(len)) = (read_u16(body, at), read_u16(body, at + 2)) else {
                 return damaged("a record runs past the checksum");
-            }
-            let kind = read_u16(bytes, at);
-            let len = usize::from(read_u16(bytes, at + 2));
+            };
             let payload_at = at + RECORD_HEAD_BYTES;
-            if end - payload_at < len {
+            let end = payload_at + usize::from(len);
+            let (Some(record), Some(payload)) = (body.get(at..end), body.get(payload_at..end)) else {
                 return damaged("a record runs past the checksum");
-            }
-            let payload = &bytes[payload_at..payload_at + len];
+            };
             match kind {
                 0 => return damaged("a record has kind 0"),
                 KIND_HOST_PIN => pins.parse_host_pin(payload)?,
                 KIND_APP_FLOOR => pins.parse_app_floor(payload)?,
                 KIND_KEY_POSITION => pins.parse_key_position(payload)?,
-                _ => pins.unknown.extend_from_slice(&bytes[at..payload_at + len]),
+                _ => pins.unknown.extend_from_slice(record),
             }
-            at = payload_at + len;
+            at = end;
         }
         Ok(pins)
     }
 
     fn parse_host_pin(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
         let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
-        let (Some(genesis), Some(pinned_at), Some(&host_len)) = (
+        let (Some(genesis), Some(port), Some(pinned_at), Some(&host_len)) = (
             read_array(payload, 0),
+            read_u16(payload, 32),
             read_array(payload, 34),
             payload.get(HOST_PIN_FIELDS_BYTES - 1),
         ) else {
             return damaged("a host pin is shorter than its fields");
         };
         let host_end = HOST_PIN_FIELDS_BYTES + usize::from(host_len);
-        if payload.len() < host_end {
+        let (Some(host), Some(extra)) = (payload.get(HOST_PIN_FIELDS_BYTES..host_end), payload.get(host_end..)) else {
             return damaged("a host pin is shorter than its fields");
-        }
-        let Some(host) = std::str::from_utf8(&payload[HOST_PIN_FIELDS_BYTES..host_end])
-            .ok()
-            .filter(|host| is_canonical_host(host))
-        else {
+        };
+        let Some(host) = std::str::from_utf8(host).ok().filter(|host| is_canonical_host(host)) else {
             return damaged("a host pin holds a host in another spelling than its canonical one");
         };
-        let port = read_u16(payload, 32);
         if port == 0 {
             return damaged("a host pin has port 0");
         }
@@ -696,7 +689,7 @@ impl Pins {
                 genesis,
                 pinned_at: u64::from_le_bytes(pinned_at),
             },
-            extra: payload[host_end..].to_vec(),
+            extra: extra.to_vec(),
         };
         if self.hosts.insert(key, saved).is_some() {
             return damaged("two host pins name one host and port");
@@ -706,9 +699,12 @@ impl Pins {
 
     fn parse_app_floor(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
         let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
-        let (Some(genesis), Some(app_id), Some(version)) =
-            (read_array(payload, 0), read_array(payload, 32), read_array(payload, 48))
-        else {
+        let (Some(genesis), Some(app_id), Some(version), Some(extra)) = (
+            read_array(payload, 0),
+            read_array(payload, 32),
+            read_array(payload, 48),
+            payload.get(APP_FLOOR_FIELDS_BYTES..),
+        ) else {
             return damaged("an app floor is shorter than its fields");
         };
         let version = u32::from_le_bytes(version);
@@ -718,7 +714,7 @@ impl Pins {
         let key = AppKey { genesis, app_id };
         let saved = Saved {
             value: version,
-            extra: payload[APP_FLOOR_FIELDS_BYTES..].to_vec(),
+            extra: extra.to_vec(),
         };
         if self.floors.insert(key, saved).is_some() {
             return damaged("two app floors name one app");
@@ -729,9 +725,12 @@ impl Pins {
     // A count of links above the limit of this build parses, so a later nak that allows more keeps this store readable
     fn parse_key_position(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
         let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
-        let (Some(genesis), Some(active), Some(chain_len)) =
-            (read_array(payload, 0), read_array(payload, 32), read_array(payload, 64))
-        else {
+        let (Some(genesis), Some(active), Some(chain_len), Some(extra)) = (
+            read_array(payload, 0),
+            read_array(payload, 32),
+            read_array(payload, 64),
+            payload.get(KEY_POSITION_FIELDS_BYTES..),
+        ) else {
             return damaged("a key position is shorter than its fields");
         };
         let position = PublisherIdentity {
@@ -747,7 +746,7 @@ impl Pins {
         }
         let saved = Saved {
             value: position,
-            extra: payload[KEY_POSITION_FIELDS_BYTES..].to_vec(),
+            extra: extra.to_vec(),
         };
         if self.positions.insert(position.genesis, saved).is_some() {
             return damaged("two key positions name one genesis key");
@@ -1067,8 +1066,8 @@ fn read_array<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     bytes.get(at..)?.first_chunk().copied()
 }
 
-fn read_u16(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    read_array(bytes, at).map(u16::from_le_bytes)
 }
 
 /// The year, month and day of a count of days since 1970-01-01, by the algorithm of Howard Hinnant.

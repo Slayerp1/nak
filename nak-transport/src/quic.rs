@@ -135,6 +135,7 @@ impl TokenLog for ShardedTokenLog {
     fn check_and_insert(&self, nonce: u128, issued: SystemTime, lifetime: Duration) -> Result<(), TokenReuseError> {
         // `quinn-proto` keeps the low 64 bits of the random nonce in the filter, so the shard reads the high 64
         let shard = ((nonce >> 64) as u64 % self.shards.len() as u64) as usize;
+        #[expect(clippy::indexing_slicing, reason = "shard is a remainder of shards.len()")]
         self.shards[shard].check_and_insert(nonce, issued, lifetime)
     }
 }

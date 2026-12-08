@@ -19,6 +19,7 @@
 //! The crate root holds `ABI_VERSION`, `MIN_ABI_VERSION` and the Ed25519 hex key helpers.
 #![no_std]
 #![deny(missing_docs)]
+#![warn(clippy::indexing_slicing)]
 
 pub mod delegation;
 pub mod element;

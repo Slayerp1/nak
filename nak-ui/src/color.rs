@@ -19,11 +19,15 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
 
 /// The color of a CSS hex string `#RGB`, `#RGBA`, `#RRGGBB` or `#RRGGBBAA` as `0xRRGGBBAA`, opaque when the string does not
 /// give an alpha. Inside a `const` a string of another shape fails the build, and at run time it panics.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the loop condition keeps index below bytes.len()"
+)]
 pub const fn hex(text: &str) -> u32 {
     let bytes = text.as_bytes();
     let digits = bytes.len().wrapping_sub(1);
     assert!(
-        !bytes.is_empty() && bytes[0] == b'#' && matches!(digits, 3 | 4 | 6 | 8),
+        matches!(bytes, [b'#', ..]) && matches!(digits, 3 | 4 | 6 | 8),
         "a hex color is a `#` and 3, 4, 6 or 8 hex digits"
     );
     let mut value = 0;

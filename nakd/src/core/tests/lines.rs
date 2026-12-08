@@ -747,7 +747,7 @@ fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_qui
             .addresses
             .values()
             .map(|entry| match transport {
-                Transport::Quic => entry.asks[Gate::Open as usize].len(),
+                Transport::Quic => entry.asks[Gate::Open].len(),
                 Transport::Tcp => entry.paused_mux.len(),
             })
             .sum();

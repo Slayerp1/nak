@@ -1,3 +1,5 @@
+#![warn(clippy::indexing_slicing)]
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -161,7 +163,7 @@ fn write_packed(packed: &Packed, out_path: &Path) -> Result<String, String> {
         ));
     };
     fs::write(&sym_path, table).map_err(|e| format!("cannot write {}: {e}", sym_path.display()))?;
-    let header = packed.header();
+    let header = packed.header().unwrap_or_else(bytemuck::Zeroable::zeroed);
     Ok(format!(
         "wrote {} ({} bytes: code {}, rodata {}, data {}, bss {}) and {} ({} symbols)",
         out_path.display(),

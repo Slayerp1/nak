@@ -76,6 +76,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![warn(clippy::indexing_slicing)]
 
 mod color;
 
@@ -540,11 +541,11 @@ impl<S: ElementSink> Ui<S> {
         } else {
             let merged = merge_ext_record(self.sink.ext_table(), base_ext_index, ext);
             match merged.words.get(..merged.len) {
-                Some(record) if !record.is_empty() && !self.overflow => {
+                Some(record @ [mask, ..]) if !self.overflow => {
                     let ext_index = self.sink.write_ext(record);
                     if ext_index == 0 {
                         core::hint::cold_path();
-                        self.overflow |= (record[0] & EXT_MORE) != 0;
+                        self.overflow |= (*mask & EXT_MORE) != 0;
                     }
                     ext_index
                 }
@@ -1318,17 +1319,19 @@ impl<S: ElementSink> Ui<S> {
             && let Some(first) = base.first().map(|&mask| count_first_mask_words(mask))
             && let Some(blocks) = base.get(..first)
         {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "count_first_mask_words is at most MAX_EXT_RECORD_WORDS"
+            )]
             words[..first].copy_from_slice(blocks);
             len = first;
         }
         let pointer = u32::from(CURSOR_POINTER) << EXT_CURSOR_SHIFT;
         words[0] = (words[0] & !EXT_CURSOR_MASK) | pointer;
         let len = append_link_block(&mut words, len, link);
-        let ext_index = if self.overflow {
-            0
-        } else {
-            self.sink.write_ext(&words[..len])
-        };
+        #[expect(clippy::indexing_slicing, reason = "append_link_block returns a length within words")]
+        let record = &words[..len];
+        let ext_index = if self.overflow { 0 } else { self.sink.write_ext(record) };
         self.overflow |= ext_index == 0;
         style.ext(ext_index)
     }
@@ -1935,6 +1938,10 @@ impl<S: ElementSink> Ui<S> {
     // @INVARIANT A guest that sets another theme between two components gets the paints of that theme, because the kept
     // indices belong to the theme they were written for
     #[inline(always)]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "every caller passes a slot constant below COMPONENT_PAINTS"
+    )]
     fn declare_component_paint(&mut self, slot: usize, hover: Paint, active: Paint) -> u32 {
         let has_theme = core::ptr::eq(self.theme, self.painted_theme);
         let ext_index = self.component_paints[slot];
@@ -1973,6 +1980,7 @@ impl<S: ElementSink> Ui<S> {
             (true, false) => ([hover_mask, h0, h1, h2, h3, 0, 0, 0, 0], 5),
             _ => ([active_mask, a0, a1, a2, a3, 0, 0, 0, 0], 5),
         };
+        #[expect(clippy::indexing_slicing, reason = "len is 5 or 9, within the nine words of record")]
         let record = &record[..len];
         if finds_inline {
             let ext_index = self.sink.find_ext_index(record);
@@ -3730,11 +3738,11 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
         let (id, values, labels, suffix, evenly) = (self.id, self.values, self.labels, self.suffix, self.evenly);
         let shows_value = self.shows_value;
         let ui = &mut *self.ui;
-        let Some(last) = values.len().checked_sub(1) else {
+        let &[first, ..] = values else {
             ui.emit_slider(id, 0, iter::empty());
             return;
         };
-        let index = self.index.min(last);
+        let index = self.index.min(values.len() - 1);
         let permille = calculate_step_places(values, evenly).nth(index).unwrap_or(0);
         let marks = calculate_step_places(values, evenly);
         if labels.is_empty() && !shows_value {
@@ -3756,7 +3764,7 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
                 }
                 let scale = Style::new().expand_w().pad_xy(SLIDER_THUMB_SIZE / 2, 0).no_select();
                 ui.container(scale, |ui| {
-                    let first: i32 = values[0].into();
+                    let first: i32 = first.into();
                     ui.text(Style::new().text_color(TRANSPARENT), (first, suffix));
                     for (place, &value) in calculate_step_places(values, evenly).zip(values) {
                         let value: i32 = value.into();
@@ -3787,7 +3795,10 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
                     .anchor_right()
                     .anchor_center_y()
                     .text_color(text_color);
-                let value: i32 = values[index].into();
+                let Some(&value) = values.get(index) else {
+                    return;
+                };
+                let value: i32 = value.into();
                 ui.text(chosen, (value, suffix));
             });
         });
@@ -4136,6 +4147,10 @@ pub const fn calculate_tab_label_width(width: u16, active: bool, has_dots: bool)
 }
 
 /// The single-character string that `Ui::text` draws as `ch`, or `""` if `ch` is not an `icon::*` constant.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "ICON_TEXTS holds icon::COUNT texts and index is below icon::COUNT"
+)]
 pub const fn icon_text(ch: char) -> &'static str {
     let index = (ch as u32).wrapping_sub(icon::CLOSE as u32);
     if index < icon::COUNT {
@@ -4254,6 +4269,10 @@ impl ExtIndex {
         let frame = self.previous_frame.load(Ordering::Relaxed) + 1;
         let mut slot = calculate_ext_hash(record) >> EXT_INDEX_SHIFT;
         loop {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "the shift and the mask keep slot below EXT_INDEX_SLOTS"
+            )]
             let entry = self.slots[slot as usize].load(Ordering::Relaxed);
             if entry >> EXT_INDEX_IDX_BITS != frame {
                 self.free_slot.store(slot, Ordering::Relaxed);
@@ -4279,6 +4298,7 @@ impl ExtIndex {
         }
         let frame = self.previous_frame.load(Ordering::Relaxed) + 1;
         let slot = self.free_slot.load(Ordering::Relaxed) as usize & (EXT_INDEX_SLOTS - 1);
+        #[expect(clippy::indexing_slicing, reason = "the mask keeps slot below EXT_INDEX_SLOTS")]
         self.slots[slot].store(frame << EXT_INDEX_IDX_BITS | ext_index, Ordering::Relaxed);
         self.records.store(records + 1, Ordering::Relaxed);
     }
@@ -4374,6 +4394,10 @@ struct MergedRecord {
 // sink inside a loop of the guest keeps their fields in memory for every element of that loop
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "each block goes in once, so len stays within MAX_EXT_RECORD_WORDS, and pick reads words 0 to 4 of cq_lengths"
+)]
 fn merge_ext_record(table: &[u32], base_ext_index: u32, ext: Ext) -> MergedRecord {
     let base: &[u32] = match base_ext_index {
         0 => &[],
@@ -4522,6 +4546,10 @@ fn merge_ext_record(table: &[u32], base_ext_index: u32, ext: Ext) -> MergedRecor
     MergedRecord { words, len }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "len ends the first mask words, which leave room for mask2 and the link block"
+)]
 fn append_link_block(words: &mut [u32; MAX_EXT_RECORD_WORDS], len: usize, link: [u32; 2]) -> usize {
     words[0] |= EXT_MORE;
     words[len] = EXT_LINK;

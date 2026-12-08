@@ -4,6 +4,8 @@
 use std::hash::Hash;
 use std::mem;
 use std::net::IpAddr;
+use std::ops::{Index, IndexMut};
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -18,7 +20,9 @@ use crate::router::{ReadyRouterRequest, RouteBound};
 use crate::static_files::DiskRequest;
 
 use super::exchange::{BodyFlow, ExchangeMap, ReadyRequest, ReadyUpstreamRequest};
-use super::{CallOp, ExchangeId, GATE_COUNT, Job, JobQueues, RequestHead};
+use super::{CallOp, ExchangeId, Job, JobQueues, RequestHead};
+
+const GATE_COUNT: usize = 5;
 
 /// The address key of a gateway socket between two requests, which every request replaces with its client before its
 /// first gate.
@@ -43,6 +47,53 @@ impl Gate {
             Self::Start => "router_job",
             Self::Upstream => "upstream_socket",
             Self::Body => "request_body",
+        }
+    }
+}
+
+/// One value for each gate.
+pub(crate) struct PerGate<T>([T; GATE_COUNT]);
+
+impl<T> PerGate<T> {
+    pub(crate) fn from_fn(value: impl FnMut(Gate) -> T) -> Self {
+        Self(Gate::ALL.map(value))
+    }
+
+    pub(crate) fn iter(&self) -> slice::Iter<'_, T> {
+        self.0.iter()
+    }
+}
+
+impl<T: Default> Default for PerGate<T> {
+    fn default() -> Self {
+        Self::from_fn(|_| T::default())
+    }
+}
+
+impl<T> Index<Gate> for PerGate<T> {
+    type Output = T;
+
+    fn index(&self, gate: Gate) -> &T {
+        let [read, open, start, upstream, body] = &self.0;
+        match gate {
+            Gate::Read => read,
+            Gate::Open => open,
+            Gate::Start => start,
+            Gate::Upstream => upstream,
+            Gate::Body => body,
+        }
+    }
+}
+
+impl<T> IndexMut<Gate> for PerGate<T> {
+    fn index_mut(&mut self, gate: Gate) -> &mut T {
+        let [read, open, start, upstream, body] = &mut self.0;
+        match gate {
+            Gate::Read => read,
+            Gate::Open => open,
+            Gate::Start => start,
+            Gate::Upstream => upstream,
+            Gate::Body => body,
         }
     }
 }

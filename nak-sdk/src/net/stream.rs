@@ -332,6 +332,7 @@ fn take_message<'a>(ui: &mut Ui, index: usize, slot: &mut Slot) -> Option<Result
             .payload
             .read_bytes(slot.block, at, MESSAGE_PREFIX_BYTES, false)
             .bytes;
+        #[expect(clippy::indexing_slicing, reason = "read_bytes returns MESSAGE_PREFIX_BYTES bytes")]
         let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
         if len > calculate_class_size(usize::from(slot.class)) - MESSAGE_PREFIX_BYTES {
             cancel_op(slot);

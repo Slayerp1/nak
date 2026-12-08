@@ -78,14 +78,15 @@ impl GatewayPeer {
     pub(super) fn feed_bytes(
         &mut self,
         id: LinkId,
-        mut bytes: &[u8],
+        bytes: &[u8],
         backends: &Backends,
         jobs: &mut JobQueues,
         now: Instant,
     ) -> Result<(), Violation> {
         let discarded = bytes.len().min(self.discard_len);
         self.discard_len -= discarded;
-        bytes = &bytes[discarded..];
+        #[expect(clippy::indexing_slicing, reason = "discarded is at most bytes.len()")]
+        let bytes = &bytes[discarded..];
         if bytes.is_empty() {
             return Ok(());
         }
@@ -277,7 +278,9 @@ impl GatewayPeer {
                 return Ok(true);
             }
             let len = front.len().min(budget);
-            match socket.write(&front[..len]) {
+            #[expect(clippy::indexing_slicing, reason = "len is at most front.len()")]
+            let write = socket.write(&front[..len]);
+            match write {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
                 Ok(written) => {
                     budget -= written;

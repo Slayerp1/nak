@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use nak_abi::wire::{MAX_SQE_SEND_BYTES_PER_FRAME, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS};
 use nak_transport::MAX_SERVER_SEND_WINDOW;
 
-use crate::core::{Ask, ExchangeId, GATE_COUNT, Gate};
+use crate::core::{Ask, ExchangeId, Gate, PerGate};
 use crate::startup::{
     SECS_PER_DAY, ServerLimits, ServerSizing, first_expiry_warning_secs, format_count, format_expiry_warning,
 };
@@ -323,7 +323,7 @@ pub(crate) struct SharedLimits {
     slots                  : SlotCounts,
     router_reserved_bytes  : AtomicUsize,
     request_windows        : AtomicUsize,
-    lines                  : [CacheAligned<ServerLine>; GATE_COUNT],
+    lines                  : PerGate<CacheAligned<ServerLine>>,
     active_heads           : AtomicU8,
     server_clock           : Clock,
     waiting_clock          : Clock,
@@ -341,7 +341,7 @@ pub(crate) struct SharedLimits {
     reset_replies          : AtomicU64,
     reset_bodies           : AtomicU64,
     gate_timeouts          : [AtomicU64; GATE_TIMEOUT_COUNT],
-    queued                 : [AtomicU64; GATE_COUNT],
+    queued                 : PerGate<AtomicU64>,
     upstream_failures      : Mutex<Vec<UpstreamFailures>>,
     bound_rises            : Mutex<Vec<BoundRise>>,
     wakers                 : OnceLock<Vec<Arc<Waker>>>,
@@ -406,7 +406,7 @@ impl SharedLimits {
             slots: SlotCounts::default(),
             router_reserved_bytes: AtomicUsize::new(0),
             request_windows: AtomicUsize::new(0),
-            lines: std::array::from_fn(|_| CacheAligned(ServerLine::new(tracked_ips))),
+            lines: PerGate::from_fn(|_| CacheAligned(ServerLine::new(tracked_ips))),
             active_heads: AtomicU8::new(0),
             server_clock: Clock::new(),
             waiting_clock: Clock::new(),
@@ -431,7 +431,7 @@ impl SharedLimits {
             reset_replies: AtomicU64::new(0),
             reset_bodies: AtomicU64::new(0),
             gate_timeouts: Default::default(),
-            queued: std::array::from_fn(|_| AtomicU64::new(0)),
+            queued: PerGate::from_fn(|_| AtomicU64::new(0)),
             upstream_failures: Mutex::new(Vec::new()),
             bound_rises: Mutex::new(Vec::new()),
             wakers: OnceLock::new(),
@@ -681,7 +681,7 @@ impl SharedLimits {
 
     /// The count of asks in the line of the server at `gate`, one load on the path of a server with free room.
     pub(crate) fn line_count(&self, gate: Gate) -> usize {
-        self.server_line(gate).count.load(Ordering::SeqCst)
+        self.lines[gate].0.count.load(Ordering::SeqCst)
     }
 
     #[expect(
@@ -689,7 +689,7 @@ impl SharedLimits {
         reason = "a holder that panicked between its writes leaves the count of the line off its asks"
     )]
     pub(crate) fn lock_line(&self, gate: Gate) -> MutexGuard<'_, GateLine<Ask>> {
-        self.server_line(gate).line.lock().expect("server line poisoned")
+        self.lines[gate].0.line.lock().expect("server line poisoned")
     }
 
     /// Enters `ask` in the line of its gate with the need of its test and whether its address runs work at the gate,
@@ -819,7 +819,7 @@ impl SharedLimits {
         line: &GateLine<Ask>,
         between: impl FnOnce(),
     ) -> Option<usize> {
-        let server_line = self.server_line(gate);
+        let server_line = &self.lines[gate].0;
         let bit = gate_bit(gate);
         server_line.count.store(line.len(), Ordering::SeqCst);
         let Some(head) = line.head() else {
@@ -870,7 +870,7 @@ impl SharedLimits {
 
     /// The thread of the head of the line at `gate`, `usize::MAX` for an empty line.
     pub(crate) fn head_worker(&self, gate: Gate) -> usize {
-        self.server_line(gate).head_worker.load(Ordering::SeqCst)
+        self.lines[gate].0.head_worker.load(Ordering::SeqCst)
     }
 
     /// Whether the head of the line at `gate` waits for a wake with its bit set.
@@ -955,7 +955,7 @@ impl SharedLimits {
         ip: Option<&Arc<IpCounters>>,
         now: Instant,
     ) -> LineTicket {
-        self.worker_waits[worker].0.parked[id.gate as usize].fetch_add(1, Ordering::SeqCst);
+        self.waits(worker).parked[id.gate].fetch_add(1, Ordering::SeqCst);
         let mut ticket = LineTicket {
             shared: self.clone(),
             worker,
@@ -982,31 +982,31 @@ impl SharedLimits {
 
     /// Hands `key` to the list of ready addresses of `worker`, which its next resume serves.
     pub(crate) fn add_ready_address(&self, worker: usize, key: IpKey) {
-        self.worker_waits[worker].0.ready_keys.push(key);
+        self.waits(worker).ready_keys.push(key);
     }
 
     /// Takes the addresses whose release woke `worker`.
     pub(crate) fn take_ready_addresses(&self, worker: usize) -> Vec<IpKey> {
-        self.worker_waits[worker].0.ready_keys.take()
+        self.waits(worker).ready_keys.take()
     }
 
     /// Takes the asks that the tickets of `worker` dropped while they were held at their address.
     pub(crate) fn take_dropped_asks(&self, worker: usize) -> Vec<AskId> {
-        self.worker_waits[worker].0.dropped.take()
+        self.waits(worker).dropped.take()
     }
 
     /// Leaves `grant` in the mailbox of `worker`, under the lock of the line of its gate and before the head of that
     /// line is installed, so the drop of the ticket of the ask finds it once the ask is out of the line.
     pub(crate) fn post_grant(&self, worker: usize, grant: Grant) {
-        self.worker_waits[worker].0.grants.push(grant);
+        self.waits(worker).grants.push(grant);
     }
 
     pub(crate) fn take_grants(&self, worker: usize) -> Vec<Grant> {
-        self.worker_waits[worker].0.grants.take()
+        self.waits(worker).grants.take()
     }
 
     pub(crate) fn parked_count(&self, worker: usize, gate: Gate) -> usize {
-        self.worker_waits[worker].0.parked[gate as usize].load(Ordering::SeqCst)
+        self.waits(worker).parked[gate].load(Ordering::SeqCst)
     }
 
     pub(crate) fn record_reply_failure(&self, text: String, now: Instant) {
@@ -1019,6 +1019,7 @@ impl SharedLimits {
     }
 
     pub(crate) fn record_busy(&self, reason: BusyReason, now: Instant) {
+        #[expect(clippy::indexing_slicing, reason = "busy holds one counter per BusyReason")]
         self.busy[reason as usize].fetch_add(1, Ordering::SeqCst);
         self.arm_summary(now);
     }
@@ -1043,7 +1044,7 @@ impl SharedLimits {
     }
 
     pub(crate) fn record_queued(&self, gate: Gate, now: Instant) {
-        self.queued[gate as usize].fetch_add(1, Ordering::SeqCst);
+        self.queued[gate].fetch_add(1, Ordering::SeqCst);
         self.arm_summary(now);
     }
 
@@ -1139,6 +1140,10 @@ impl SharedLimits {
 
     /// Counts one rejection on the cache line of `worker`, so workers rejecting a flood do not share a written line.
     pub(crate) fn record_rejection(&self, worker: usize, reason: RejectionReason, now: Instant) {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "rejections holds one row per I/O thread and one counter per RejectionReason"
+        )]
         self.rejections[worker].0[reason as usize].fetch_add(1, Ordering::SeqCst);
         self.arm_summary(now);
     }
@@ -1306,7 +1311,7 @@ impl SharedLimits {
         match counts {
             [0, 0] => None,
             [count, 0] | [0, count] => {
-                let reason = reasons[usize::from(counts[0] == 0)];
+                let reason = if counts[0] == 0 { reasons[1] } else { reasons[0] };
                 let requests = format_count(count as usize, "request");
                 Some(format!("{prefix} {requests}{window} ({reason})"))
             }
@@ -1315,7 +1320,7 @@ impl SharedLimits {
     }
 
     fn take_queued_summary(&self, window: &str) -> Option<String> {
-        let counts = self.queued.each_ref().map(|counter| counter.swap(0, Ordering::SeqCst));
+        let counts = Gate::ALL.map(|gate| self.queued[gate].swap(0, Ordering::SeqCst));
         let labels = Gate::ALL.map(Gate::label);
         format_reason_line("queued", "operation", window, &labels, &counts)
     }
@@ -1489,6 +1494,7 @@ impl SharedLimits {
 
     fn lock_ip_shard(&self, ip_key: IpKey) -> MutexGuard<'_, HashMap<IpKey, IpEntry>> {
         let shard = self.ip_hasher.hash_one(ip_key) as usize % IP_SHARDS;
+        #[expect(clippy::indexing_slicing, reason = "shard is taken modulo IP_SHARDS")]
         lock_ip_table(&self.per_ip[shard].0)
     }
 
@@ -1596,8 +1602,7 @@ impl SharedLimits {
                 let waiting = self.waiting_request_bytes.load(Ordering::SeqCst);
                 let gated = calculate_gated(used, waiting, cap);
                 for gate in [Gate::Read, Gate::Open, Gate::Start, Gate::Upstream] {
-                    if active & gate_bit(gate) != 0
-                        && gated < self.server_line(gate).gate_wake_below.load(Ordering::SeqCst)
+                    if active & gate_bit(gate) != 0 && gated < self.lines[gate].0.gate_wake_below.load(Ordering::SeqCst)
                     {
                         self.wake_head(gate);
                     }
@@ -1782,7 +1787,7 @@ impl SharedLimits {
 
     /// Takes the head of bodies when `used` and `waiting` are both under its values.
     fn wake_body_head_below(&self, used: usize, waiting: usize) {
-        let line = self.server_line(Gate::Body);
+        let line = &self.lines[Gate::Body].0;
         if used < line.memory_wake_below.load(Ordering::SeqCst)
             && waiting < line.waiting_wake_below.load(Ordering::SeqCst)
         {
@@ -1832,7 +1837,7 @@ impl SharedLimits {
     }
 
     fn drop_grant(self: &Arc<Self>, worker: usize, id: AskId) {
-        if let Some(grant) = self.worker_waits[worker].0.grants.remove_first(|grant| grant.id == id) {
+        if let Some(grant) = self.waits(worker).grants.remove_first(|grant| grant.id == id) {
             drop(self.create_pass(grant.kind, grant.ip_counters));
         }
     }
@@ -1861,12 +1866,16 @@ impl SharedLimits {
         if changes_head {
             return self.install_head(gate, line);
         }
-        self.server_line(gate).count.store(line.len(), Ordering::SeqCst);
+        self.lines[gate].0.count.store(line.len(), Ordering::SeqCst);
         None
     }
 
-    fn server_line(&self, gate: Gate) -> &ServerLine {
-        &self.lines[gate as usize].0
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "worker ids run below io_workers, the count of worker_waits"
+    )]
+    fn waits(&self, worker: usize) -> &WorkerWaits {
+        &self.worker_waits[worker].0
     }
 }
 
@@ -2253,7 +2262,7 @@ impl Drop for LineTicket {
     fn drop(&mut self) {
         let place = self.place;
         self.move_to(TicketPlace::Left);
-        let waits = &self.shared.worker_waits[self.worker].0;
+        let waits = self.shared.waits(self.worker);
         match place {
             TicketPlace::Server(seq) => {
                 if !self.shared.leave_line(self.id.gate, self.id.key, seq) {
@@ -2263,7 +2272,7 @@ impl Drop for LineTicket {
             TicketPlace::Address { .. } => waits.dropped.push(self.id),
             TicketPlace::Left => {}
         }
-        waits.parked[self.id.gate as usize].fetch_sub(1, Ordering::SeqCst);
+        waits.parked[self.id.gate].fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -2367,7 +2376,7 @@ struct WorkerWaits {
     ready_keys: Mailbox<IpKey>,
     dropped: Mailbox<AskId>,
     grants: Mailbox<Grant>,
-    parked: [AtomicUsize; GATE_COUNT],
+    parked: PerGate<AtomicUsize>,
 }
 
 impl WorkerWaits {
@@ -2376,7 +2385,7 @@ impl WorkerWaits {
             ready_keys: Mailbox::new(),
             dropped: Mailbox::new(),
             grants: Mailbox::new(),
-            parked: std::array::from_fn(|_| AtomicUsize::new(0)),
+            parked: PerGate::from_fn(|_| AtomicUsize::new(0)),
         }
     }
 }

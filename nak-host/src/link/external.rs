@@ -101,9 +101,10 @@ fn parse_mail_address(rest: &str) -> Result<String, String> {
             .split_once('=')
             .ok_or("holds a field of a mail address without a value")?;
         let name = name.to_ascii_lowercase();
-        let slot = (MAIL_FIELDS.iter().position(|&field| field == name))
+        let (_, is_seen) = (MAIL_FIELDS.iter().zip(&mut seen))
+            .find(|(field, _)| **field == name)
             .ok_or_else(|| format!("holds the field '{name}' that this Host does not pass on"))?;
-        if mem::replace(&mut seen[slot], true) {
+        if mem::replace(is_seen, true) {
             return Err(format!("holds the field '{name}' twice"));
         }
         url.push(mem::replace(&mut separator, '&'));
@@ -127,10 +128,10 @@ fn write_recipients(out: &mut String, list: &str) -> Result<(), String> {
         }
         let decoded = decode_text(recipient);
         let refused = || format!("holds a recipient that is not a mail address ({recipient})");
-        let split = decoded.iter().rposition(|&byte| byte == b'@');
-        let (local, domain) = split
-            .map(|at| (&decoded[..at], &decoded[at + 1..]))
-            .ok_or_else(refused)?;
+        let mut parts = decoded.rsplitn(2, |&byte| byte == b'@');
+        let (Some(domain), Some(local)) = (parts.next(), parts.next()) else {
+            return Err(refused());
+        };
         let is_local_valid = !local.is_empty()
             && local.first() != Some(&b'-')
             && local

@@ -114,6 +114,10 @@ impl UdpPort {
             for (meta, slice) in metas.iter().zip(&slices).take(count) {
                 let ecn = meta.ecn.and_then(|ecn| quinn_proto::EcnCodepoint::from_bits(ecn as u8));
                 let slots = &mut self.datagram_slots;
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "quinn-udp reports meta.len bytes received into this slice"
+                )]
                 split_datagrams(&slice[..meta.len], meta.stride, slots, |datagram| {
                     on_datagram(meta.addr, meta.dst_ip, ecn, datagram);
                 });
@@ -186,9 +190,9 @@ impl UdpPort {
     }
 
     fn send_segments(&mut self, transmit: &quinn_proto::Transmit, bytes: &[u8], seg: usize) -> bool {
-        let mut offset = 0;
-        while offset < bytes.len() {
-            let chunk = &bytes[offset..(offset + seg).min(bytes.len())];
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (chunk, after) = rest.split_at_checked(seg).unwrap_or((rest, &[]));
             let single = quinn_proto::Transmit {
                 destination: transmit.destination,
                 ecn: transmit.ecn,
@@ -197,9 +201,8 @@ impl UdpPort {
                 src_ip: transmit.src_ip,
             };
             match self.try_send(&single, chunk) {
-                Ok(()) => offset += chunk.len(),
+                Ok(()) => rest = after,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    let rest = &bytes[offset..];
                     let remaining = quinn_proto::Transmit {
                         destination: transmit.destination,
                         ecn: transmit.ecn,
@@ -282,6 +285,10 @@ impl DatagramSlots {
     /// datagram. A slot takes its buffer back once `quinn-proto` dropped the datagram in it, so a GRO batch of 64 KiB
     /// costs one allocation per datagram only while the datagrams before it are held.
     fn copy(&mut self, datagram: &[u8]) -> BytesMut {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "next is a remainder of DATAGRAM_SLOTS, the length of slots"
+        )]
         let slot = &mut self.slots[self.next];
         self.next = (self.next + 1) % DATAGRAM_SLOTS;
         let len = datagram.len();

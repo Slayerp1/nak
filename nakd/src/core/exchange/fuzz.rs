@@ -1,3 +1,5 @@
+#![expect(clippy::indexing_slicing, reason = "a fuzz harness reports a finding by panicking")]
+
 use std::mem::{self, Discriminant};
 use std::net::{IpAddr, Ipv4Addr};
 

@@ -2,6 +2,7 @@
 #![cfg_attr(fuzzing, allow(dead_code))]
 #![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::unwrap_used,
     reason = "the setup of a test or a fuzz target fails by panicking"
 )]

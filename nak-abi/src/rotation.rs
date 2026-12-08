@@ -128,8 +128,11 @@ where
     F: FnMut(&[u8; 32], &[u8; ROTATION_MESSAGE_BYTES], &[u8; 64]) -> Result<(), ChainError>,
 {
     let (genesis, chain_len) = validate_chain_signer(chain, active)?;
+    let Some((_, links)) = chain.split_first_chunk::<32>() else {
+        return Err(ChainError::BadLength(chain.len()));
+    };
     let mut signer = genesis;
-    for (link, index) in chain[32..].as_chunks::<ROTATION_LINK_BYTES>().0.iter().zip(1..) {
+    for (link, index) in links.as_chunks::<ROTATION_LINK_BYTES>().0.iter().zip(1..) {
         let (new_pubkey, signature) = link.split_first_chunk::<32>().expect("a link of 96 bytes");
         let signature = signature.first_chunk::<64>().expect("a link of 96 bytes");
         verify(&signer, &build_rotation_message(&genesis, index, new_pubkey), signature)?;

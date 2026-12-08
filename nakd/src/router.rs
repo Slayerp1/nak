@@ -150,7 +150,7 @@ impl Router {
             if slug.is_empty() {
                 return Err(".app(\"\", ..) names the root app, whose routes go on the top Router".to_owned());
             }
-            if self.apps[..index].iter().any(|(other, _)| other == slug) {
+            if self.apps.iter().take(index).any(|(other, _)| other == slug) {
                 return Err(format!("the app '{slug}' is mounted twice"));
             }
             if let Some(error) = app.errors.first() {

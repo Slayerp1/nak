@@ -135,8 +135,8 @@ fn a_fetched_file_takes_the_size_of_its_leading_bytes_and_a_refused_prefix_stops
     let jobs = images.take_header_jobs(usize::MAX);
     assert_eq!(jobs.len(), 1);
     assert!(*jobs[0].bytes == PNG);
-    assert!(images.accept_header(jobs[0].id, Ok(header), &mut log, Some(&net)));
-    assert!(!images.accept_header(jobs[0].id, Ok(header), &mut log, Some(&net)));
+    assert!(images.accept_header(jobs[0].id, read_job_header(&jobs[0], Ok(header)), &mut log, Some(&net)));
+    assert!(!images.accept_header(jobs[0].id, read_job_header(&jobs[0], Ok(header)), &mut log, Some(&net)));
     let refused = log.rows().iter().find(|row| row.path == "/bad.png");
     assert_eq!(refused.map(|row| row.bytes), Some(20));
     assert!(images.find_source(jobs[0].id).is_some());
@@ -202,7 +202,12 @@ fn a_copy_past_the_budget_leaves_and_its_picture_fetches_again_when_a_decode_ask
     large.resize(LARGE_COPY, 0);
     images.copy_budget = LARGE_COPY;
     images.finish(tickets[0], build_file(large.clone()), &mut log, now);
-    images.accept_header(old_id, parse_header(PNG), &mut log, Some(&net));
+    images.accept_header(
+        old_id,
+        read_current_header(&images, old_id, parse_header(PNG)),
+        &mut log,
+        Some(&net),
+    );
     let mut solver = build_gallery(&["/new.png"]);
     images.bind(&mut solver, Some(&net), &mut log, now);
     images.finish(tickets[1], build_file(large.clone()), &mut log, now);
@@ -214,7 +219,12 @@ fn a_copy_past_the_budget_leaves_and_its_picture_fetches_again_when_a_decode_ask
     assert_eq!(&again[0].1.path[..], b"/old.png");
     images.finish(again[0].0, build_file(large), &mut log, now);
     assert!(images.find_source(old_id).is_none());
-    images.accept_header(old_id, parse_header(PNG), &mut log, Some(&net));
+    images.accept_header(
+        old_id,
+        read_current_header(&images, old_id, parse_header(PNG)),
+        &mut log,
+        Some(&net),
+    );
     assert!(images.find_source(old_id).is_some());
 }
 
@@ -279,7 +289,12 @@ fn a_broken_picture_stops_its_fetch_and_a_file_whose_header_is_out_does_not_fetc
     images.break_entry(ids[0], &BrokenImage::UnknownFormat, &mut log, Some(&net));
     assert_eq!(sent.collect().cancels, [tickets[0]]);
     assert!(!images.finish(tickets[0], CallResult::fail(TRANSPORT_ERR_BUSY), &mut log, now));
-    assert!(!images.accept_header(ids[0], parse_header(PNG), &mut log, Some(&net)));
+    assert!(!images.accept_header(
+        ids[0],
+        read_current_header(&images, ids[0], parse_header(PNG)),
+        &mut log,
+        Some(&net)
+    ));
     assert_eq!(images.find_next_retry(), None);
     images.finish(tickets[1], build_file(build_dnl_jpeg()), &mut log, now);
     bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
@@ -331,7 +346,12 @@ fn a_header_that_renews_the_generation_keeps_the_fetch_in_flight_on_the_new_one(
     large.resize(LARGE_COPY, 0);
     images.finish(tickets[0], build_file(large.clone()), &mut log, now);
     images.copy_budget = LARGE_COPY;
-    images.accept_header(old_id, parse_header(PNG), &mut log, Some(&net));
+    images.accept_header(
+        old_id,
+        read_current_header(&images, old_id, parse_header(PNG)),
+        &mut log,
+        Some(&net),
+    );
     let mut solver = build_gallery(&["/new.png"]);
     images.bind(&mut solver, Some(&net), &mut log, now);
     images.finish(tickets[1], build_file(large), &mut log, now);
@@ -339,13 +359,55 @@ fn a_header_that_renews_the_generation_keeps_the_fetch_in_flight_on_the_new_one(
     images.start_fetches(&solver, iter::once(old_id), &mut net, now);
     let again = sent.collect().pictures[0].0;
     let other = encode_png([2, 2], &[9; 16]);
-    assert!(images.accept_header(old_id, parse_header(&other), &mut log, Some(&net)));
+    assert!(images.accept_header(
+        old_id,
+        read_current_header(&images, old_id, parse_header(&other)),
+        &mut log,
+        Some(&net)
+    ));
     images.finish(again, build_file(other.clone()), &mut log, now);
     assert!(!images.has_fetches());
     let renewed = build_id(images.generations["/old.png"]);
     assert_ne!(renewed, old_id);
     let jobs = images.take_header_jobs(usize::MAX);
     assert!(jobs.iter().any(|job| job.id == renewed && *job.bytes == other));
+}
+
+// Catches the header of a copy that left for the budget while its job ran, which lands on the copy a refetch brought and
+// breaks the picture, sets the header of other bytes, or renews the generation with the header of the old file
+#[test]
+fn the_header_of_a_copy_a_refetch_replaced_leaves_the_picture_as_it_is() {
+    let mut solver = build_gallery(&["/old.png", "/new.png"]);
+    let (mut net, sent) = build_net();
+    let mut images = PathImages::default();
+    let mut log = RequestLog::default();
+    let now = Instant::now();
+    bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
+    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
+    let old_id = solver.encoded_pictures()[0].id;
+    let mut large = PNG.to_vec();
+    large.resize(LARGE_COPY, 0);
+    images.copy_budget = LARGE_COPY;
+    images.finish(tickets[0], build_file(large.clone()), &mut log, now);
+    let first = images.take_header_jobs(usize::MAX);
+    let mut solver = build_gallery(&["/new.png"]);
+    images.bind(&mut solver, Some(&net), &mut log, now);
+    images.finish(tickets[1], build_file(large.clone()), &mut log, now);
+    images.drop_copies(&solver, iter::empty());
+    images.start_fetches(&solver, iter::once(old_id), &mut net, now);
+    let again = sent.collect().pictures[0].0;
+    images.finish(again, build_file(large), &mut log, now);
+    let stale = read_job_header(&first[0], Err(BrokenImage::UnknownFormat));
+    assert!(!images.accept_header(old_id, stale, &mut log, Some(&net)));
+    let second = images.take_header_jobs(usize::MAX);
+    let current = (second.iter()).find(|job| job.id == old_id).unwrap();
+    assert!(images.accept_header(
+        old_id,
+        read_job_header(current, parse_header(PNG)),
+        &mut log,
+        Some(&net)
+    ));
+    assert!(images.find_source(old_id).is_some());
 }
 
 // Catches an entry the frames leave out that stays past `IMAGE_CLOCK` and keeps its decoded levels and its GPU image.
@@ -467,4 +529,18 @@ fn count_broken_slots(solver: &LayoutSolver) -> usize {
     (solver.encoded_pictures().iter())
         .filter(|picture| picture.id.generation == 0)
         .count()
+}
+
+fn read_job_header(job: &HeaderJob, header: Result<ImageHeader, BrokenImage>) -> CopyHeader {
+    CopyHeader {
+        copy_serial: job.copy_serial,
+        header,
+    }
+}
+
+fn read_current_header(images: &PathImages, id: EncodedId, header: Result<ImageHeader, BrokenImage>) -> CopyHeader {
+    CopyHeader {
+        copy_serial: images.entries[&id.generation].copy_serial,
+        header,
+    }
 }

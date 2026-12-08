@@ -248,6 +248,54 @@ fn a_late_decode_of_a_smaller_level_leaves_the_larger_levels_held() {
     assert_eq!(uploads, [picture.build_key(0)]);
 }
 
+// Catches levels of another size than the picture, which a refetched path picture gets from a decode of its old file,
+// staged as the levels of the new size past the end of their bytes
+#[test]
+fn levels_of_another_size_than_the_picture_decode_again() {
+    let mut frames = PictureFrames::new(TestArena::new());
+    let heap = frames.arena.layout.heap_offset;
+    frames.arena.write_bytes(heap, PNG);
+    frames.solve(&[build_column_root(), build_encoded_picture(heap, PNG)]);
+    let picture = frames.find_picture();
+    let other = encode_png([4, 4], &[u8::MAX; 4 * 4 * 4]);
+    let levels = decode_levels(&other, parse_header(&other).unwrap(), 0).unwrap();
+    (frames.image_decodes).keep_levels(picture.id, levels);
+    frames.table.start_frame(1);
+    (frames.image_decodes).place(&frames.solver, VIEW_SERIAL, &mut frames.table, &mut frames.primitives);
+    assert!(frames.image_decodes.uploads.is_empty());
+    let requests: Vec<_> = (frames.image_decodes.requests().iter())
+        .map(|request| request.id)
+        .collect();
+    assert_eq!(requests, [picture.id]);
+}
+
+// Catches two pictures of one key in a frame, as one path under two fragments, that stage the key twice and count two
+// stalled frames in one frame, so its image retires at half its wait
+#[test]
+fn two_uploads_of_one_key_in_a_frame_count_one_stalled_frame() {
+    let mut frames = PictureFrames::new(TestArena::new());
+    let heap = frames.arena.layout.heap_offset;
+    frames.arena.write_bytes(heap, PNG);
+    frames.solve(&[build_column_root(), build_encoded_picture(heap, PNG)]);
+    let picture = frames.find_picture();
+    let levels = decode_levels(PNG, parse_header(PNG).unwrap(), 0).unwrap();
+    (frames.image_decodes).keep_levels(picture.id, levels);
+    for frame in 1..=u64::from(MAX_STALLED_FRAMES) / 2 + 1 {
+        frames.table.start_frame(frame);
+        (frames.image_decodes).place(&frames.solver, VIEW_SERIAL, &mut frames.table, &mut frames.primitives);
+        assert!(
+            frames.image_decodes.requests().is_empty(),
+            "the image retired before frame {frame}"
+        );
+        let [ImageUpload { index, key }] = frames.image_decodes.uploads[..] else {
+            panic!("one upload of the picture");
+        };
+        frames.image_decodes.uploads.push(ImageUpload { index, key });
+        (frames.image_decodes).stage(&frames.solver, &mut frames.table, &mut [], &mut frames.primitives);
+        frames.table.finish_frame(Instant::now());
+    }
+}
+
 // Catches a picture in the decode margin that waits for its decode until it shows, which a scroll then meets as an empty
 // box, and a margin picture past the share that a scroll decodes again once it shows.
 #[test]

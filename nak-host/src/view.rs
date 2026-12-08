@@ -13,9 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::console::{ConsoleLog, LineKind};
-use crate::encoded_images::{
-    BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, ImageHeader, decode_levels,
-};
+use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels};
 use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region};
@@ -56,7 +54,7 @@ use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, 
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
-use path_images::{HeaderJob, PathImages, is_path_id};
+use path_images::{CopyHeader, HeaderJob, PathImages, is_path_id};
 
 mod guest_net;
 pub mod history;
@@ -2468,14 +2466,14 @@ impl View {
         paths.take_prefix(ticket, prefix, net, requests) && self.bind_path_pictures(Instant::now())
     }
 
-    pub(crate) fn accept_path_header(&mut self, id: EncodedId, header: Result<ImageHeader, BrokenImage>) -> bool {
+    pub(crate) fn accept_path_header(&mut self, id: EncodedId, copy: CopyHeader) -> bool {
         let ViewSource::Guest(Guest {
             paths, requests, net, ..
         }) = &mut self.source
         else {
             return false;
         };
-        let needs_frame = paths.accept_header(id, header, requests, net.as_ref());
+        let needs_frame = paths.accept_header(id, copy, requests, net.as_ref());
         if needs_frame {
             self.bind_path_pictures(Instant::now());
         }

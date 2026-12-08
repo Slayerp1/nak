@@ -47,7 +47,14 @@ pub(crate) struct PathImages {
 
 pub(crate) struct HeaderJob {
     pub(crate) id: EncodedId,
+    pub(crate) copy_serial: u64,
     pub(crate) bytes: Arc<Vec<u8>>,
+}
+
+/// The header a decode thread read from one fetched copy of a path picture, with the serial of that copy.
+pub(crate) struct CopyHeader {
+    pub(crate) copy_serial: u64,
+    pub(crate) header: Result<ImageHeader, BrokenImage>,
 }
 
 impl Default for PathImages {
@@ -150,6 +157,7 @@ impl PathImages {
         };
         if result.outcome == CQE_OUTCOME_OK {
             entry.failures = 0;
+            entry.copy_serial += 1;
             let bytes = Arc::new(result.body);
             let old_len = entry.bytes.replace(Arc::clone(&bytes)).map_or(0, |old| old.len());
             self.copied_bytes = self.copied_bytes - old_len + bytes.len();
@@ -170,6 +178,7 @@ impl PathImages {
             }
             self.header_jobs.push(HeaderJob {
                 id: build_id(generation),
+                copy_serial: entry.copy_serial,
                 bytes,
             });
             return rebinds;
@@ -215,21 +224,21 @@ impl PathImages {
 
     /// Applies the full-file header parsed on a decode thread (the authority for dimensions and validity), renewing the
     /// generation if a re-fetched file changed header. Returns `true` when the View needs a frame for a new size or for
-    /// the first validated header of a held file.
+    /// the first validated header of a held file. The header of a copy that a later fetch replaced is dropped.
     pub(crate) fn accept_header(
         &mut self,
         id: EncodedId,
-        header: Result<ImageHeader, BrokenImage>,
+        copy: CopyHeader,
         log: &mut RequestLog,
         net: Option<&GuestNet>,
     ) -> bool {
         let Some(entry) = self.entries.get_mut(&id.generation) else {
             return false;
         };
-        if entry.fetch == Fetch::Broken {
+        if entry.fetch == Fetch::Broken || entry.copy_serial != copy.copy_serial {
             return false;
         }
-        let header = match header {
+        let header = match copy.header {
             Ok(header) => header,
             Err(broken) => {
                 self.break_generation(id.generation, &broken.to_string(), log, net, 0);
@@ -398,6 +407,7 @@ impl PathImages {
                 header: None,
                 is_header_current: false,
                 bytes: None,
+                copy_serial: 0,
                 fetch: if refusal.is_some() { Fetch::Broken } else { Fetch::Idle },
                 failures: 0,
                 last_bind: 0,
@@ -534,6 +544,7 @@ struct PathEntry {
     header            : Option<ImageHeader>,
     is_header_current : bool,
     bytes             : Option<Arc<Vec<u8>>>,
+    copy_serial       : u64,
     fetch             : Fetch,
     failures          : usize,
     last_bind         : u64,

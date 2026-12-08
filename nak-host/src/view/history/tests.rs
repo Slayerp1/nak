@@ -65,6 +65,25 @@ fn leave_returns_to_the_entry_the_person_came_from_and_drops_the_refused_one() {
     assert_eq!(forward.peek(1), Some(&file("other.nak")));
 }
 
+// Catches a Forward pressed while a Back loads, a step of 0, that a later Leave takes for a step and removes the last
+// entry while it stays on its index, or that drops the Back before it, so the Leave cuts the Forward entries
+#[test]
+fn a_step_of_0_leaves_the_entry_a_leave_returns_to_as_it_was() {
+    let mut history = build_history(&[page(HostPage::Home), file("refused.nak")]);
+    write_entry(&mut history, HistoryWrite::Step(0), file("refused.nak"));
+    assert_eq!(history.peek_leave(), Some(&page(HostPage::Home)));
+    write_entry(&mut history, HistoryWrite::Leave, page(HostPage::Home));
+    assert_eq!(history, History::new(page(HostPage::Home)));
+
+    let mut back = build_history(&[page(HostPage::Home), file("app1.nak"), file("app2.nak")]);
+    write_entry(&mut back, HistoryWrite::Step(-1), file("app1.nak"));
+    write_entry(&mut back, HistoryWrite::Step(0), file("app1.nak"));
+    assert_eq!(back.peek_leave(), Some(&file("app2.nak")));
+    write_entry(&mut back, HistoryWrite::Leave, file("app2.nak"));
+    let expected = build_history(&[page(HostPage::Home), file("app2.nak")]);
+    assert_eq!((back.entries, back.index), (expected.entries, expected.index));
+}
+
 // Catches a push or a step that does not save the offsets the View leaves with, a step or a Leave that does not give back
 // the offsets of the entry it enters, a replace that saves, and an entry that holds a save it did not make
 #[test]

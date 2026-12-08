@@ -85,7 +85,7 @@ impl History {
             self.entries[self.index].scroll = left;
         }
         let stepped = match write {
-            HistoryWrite::Replace => self.stepped,
+            HistoryWrite::Replace | HistoryWrite::Step(0) => self.stepped,
             _ => self.stepped.take(),
         };
         match write {
@@ -102,7 +102,9 @@ impl History {
             HistoryWrite::Step(delta) => {
                 if self.peek(delta).is_some() {
                     self.index = self.index.wrapping_add_signed(delta);
-                    self.stepped = Some(delta);
+                    if delta != 0 {
+                        self.stepped = Some(delta);
+                    }
                 }
             }
             HistoryWrite::Leave => match stepped {

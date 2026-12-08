@@ -5456,7 +5456,11 @@ fn a_header_that_arrives_while_a_job_is_out_sizes_the_frame_on_screen_and_the_fr
     job.may_hold = false;
     let headers = view.take_path_headers(usize::MAX);
     assert_eq!(headers.len(), 1);
-    assert!(view.accept_path_header(headers[0].id, parse_header(&headers[0].bytes)));
+    let copy = CopyHeader {
+        copy_serial: headers[0].copy_serial,
+        header: parse_header(&headers[0].bytes),
+    };
+    assert!(view.accept_path_header(headers[0].id, copy));
     assert_eq!(view.collect_picture_sizes(), [size_word]);
     job.run();
     view.adopt_render(job, None, &mut FrameTimings::default());

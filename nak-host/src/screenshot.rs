@@ -18,6 +18,7 @@ use crate::pins::PinStore;
 use crate::renderer::{FrameSlot, ImageTable, VulkanBase};
 use crate::scale::to_logical_size;
 use crate::settings::SettingsState;
+use crate::view::path_images::CopyHeader;
 use crate::view::{FrameTimings, NO_POINTER, View};
 use nak_abi::frame::{DEFAULT_SCALE_PERMILLE, FrameContext};
 
@@ -204,7 +205,11 @@ fn take_network_events(view: &mut View, loads: &Receiver<NetEvent>, now: Instant
         }
     }
     for job in view.take_path_headers(usize::MAX) {
-        view.accept_path_header(job.id, parse_header(&job.bytes));
+        let copy = CopyHeader {
+            copy_serial: job.copy_serial,
+            header: parse_header(&job.bytes),
+        };
+        view.accept_path_header(job.id, copy);
     }
     view.wake_picture_retries(waited_to);
     true

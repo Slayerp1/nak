@@ -12133,7 +12133,7 @@ fn a_view_keeps_the_headers_past_the_bound_of_the_queue_and_hands_them_once_it_h
         generation: 0,
     };
     while shell.decoders.drop_closed_headers(|_| true) >= tickets.len() {
-        shell.decoders.hand_header(serial, filler, Arc::default());
+        shell.decoders.hand_header(serial, filler, 0, Arc::default());
     }
     for &ticket in &tickets {
         shell

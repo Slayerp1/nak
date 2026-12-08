@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::mem;
 use std::ops::RangeInclusive;
 
-use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedPicture, count_levels, find_level_within};
+use crate::encoded_images::{
+    BrokenImage, DecodedLevels, EncodedId, EncodedPicture, calculate_level_size, count_levels, find_level_within,
+};
 use crate::gpu_primitive::{GpuPrimitive, IMAGE_SLOT_NONE};
 use crate::layout::{LayoutSolver, MarginPicture};
 use crate::renderer::{
@@ -201,7 +203,8 @@ impl ImageDecodes {
         }
     }
 
-    // Returns whether an image of a drawn picture got its last strip in this frame
+    // Returns whether an image of a drawn picture got its last strip in this frame. Pictures of one key, as a path under
+    // several fragments, stage it once
     fn stage_uploads(
         &mut self,
         solver: &LayoutSolver,
@@ -215,16 +218,23 @@ impl ImageDecodes {
         }
         let pictures = solver.encoded_pictures();
         let mut has_new_slot = false;
+        let mut staged_keys = HashMap::new();
         for upload in uploads {
             let picture = pictures[upload.index];
-            let staged = match self.held.get_mut(&picture.id) {
-                Some(held) => {
+            let staged = match (staged_keys.get(&upload.key), self.held.get_mut(&picture.id)) {
+                (Some(&staged), _) => staged,
+                (None, Some(held)) => {
+                    let key_size = [upload.key.width, upload.key.height];
+                    let is_held_size = held.levels.as_ref().is_some_and(|levels| levels.size == key_size);
                     let staged = images.stage_strips(staging, upload.key, &mut held.levels, is_margin);
-                    held.count_frame(staged);
+                    if is_held_size {
+                        held.count_frame(staged);
+                    }
                     staged
                 }
-                None => images.stage_strips(staging, upload.key, &mut None, is_margin),
+                (None, None) => images.stage_strips(staging, upload.key, &mut None, is_margin),
             };
+            staged_keys.insert(upload.key, staged);
             if let StagedStrips::Complete(slot) = staged
                 && !is_margin
             {
@@ -237,10 +247,17 @@ impl ImageDecodes {
     }
 
     // The key of the levels held for `decoded` when their level lies in `levels`, which a picture of this frame then keeps.
-    // Levels larger than the share of the View leaves drop at once, so the decode of a smaller level takes their place
+    // Levels larger than the share of the View leaves drop at once, so the decode of a smaller level takes their place.
+    // Levels of another size, decoded from the file a refetched path picture had before, drop too
     fn find_held_key(&mut self, decoded: DecodedImage, levels: RangeInclusive<u8>) -> Option<ImageKey> {
         let held = self.held.get_mut(&decoded.id)?;
-        let held_level = count_levels(decoded.size) - count_levels(held.levels.as_ref()?.size);
+        let held_size = held.levels.as_ref()?.size;
+        let Some(held_level) = (count_levels(decoded.size).checked_sub(count_levels(held_size)))
+            .filter(|&level| calculate_level_size(decoded.size, level) == held_size)
+        else {
+            held.levels = None;
+            return None;
+        };
         if held_level < *levels.start() {
             held.levels = None;
         }

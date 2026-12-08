@@ -8,12 +8,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 
 use crate::crash_report::ignore_poison;
-use crate::encoded_images::{
-    BrokenImage, DecodedLevels, EncodedId, EncodedSource, ImageHeader, decode_levels, parse_header,
-};
+use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedSource, decode_levels, parse_header};
 use crate::net::WakeProxy;
 use crate::os::startup::lower_thread_priority;
 use crate::view::image_decodes::DecodeRequest;
+use crate::view::path_images::CopyHeader;
 
 const MAX_DECODE_THREADS: usize = 8;
 const DECODE_BUDGET_BYTES: u64 = 384 << 20;
@@ -148,9 +147,14 @@ impl DecodeThreads {
 
     /// Queues a header parse ahead of pixel decodes (outside the decode memory budget) and spawns workers up to the cap
     /// when all existing workers are busy.
-    pub fn hand_header(&mut self, view_serial: u64, id: EncodedId, bytes: Arc<Vec<u8>>) {
+    pub fn hand_header(&mut self, view_serial: u64, id: EncodedId, copy_serial: u64, bytes: Arc<Vec<u8>>) {
         let mut queue = lock_queue(&self.shared.queue);
-        queue.headers.push_back(HeaderJob { view_serial, id, bytes });
+        queue.headers.push_back(HeaderJob {
+            view_serial,
+            id,
+            copy_serial,
+            bytes,
+        });
         let busy_threads = queue.running.len() + queue.parsing;
         let wanted_threads = queue.cap.min(busy_threads + queue.headers.len());
         notify_if_admits(&self.shared, &queue);
@@ -214,7 +218,7 @@ pub struct DecodeReply {
 
 pub enum DecodeResult {
     Levels(Result<DecodedLevels, BrokenImage>),
-    Header(Result<ImageHeader, BrokenImage>),
+    Header(CopyHeader),
 }
 
 /// The requests of the pictures every View draws, one of each View in turn from `first`, and after them, in the same
@@ -305,6 +309,7 @@ struct DecodeJob {
 struct HeaderJob {
     view_serial: u64,
     id: EncodedId,
+    copy_serial: u64,
     bytes: Arc<Vec<u8>>,
 }
 
@@ -428,7 +433,10 @@ fn run_decoder(shared: &Arc<SharedQueue>, replies: &Sender<DecodeReply>, wake: &
         let reply = match job {
             None => continue,
             Some(DecoderWork::Header(header)) => {
-                let result = DecodeResult::Header(parse_header(&header.bytes));
+                let result = DecodeResult::Header(CopyHeader {
+                    copy_serial: header.copy_serial,
+                    header: parse_header(&header.bytes),
+                });
                 lock_queue(&shared.queue).parsing -= 1;
                 DecodeReply {
                     view_serial: header.view_serial,
@@ -719,16 +727,16 @@ mod tests {
         };
         lock_queue(&threads.shared.queue).running.push(running(1));
         threads.spawned = 1;
-        threads.hand_header(5, REQUEST.id, Arc::new(PNG.to_vec()));
+        threads.hand_header(5, REQUEST.id, 0, Arc::new(PNG.to_vec()));
         assert_eq!(threads.spawned, 2);
         let reply = threads.replies.recv_timeout(REPLY_WAIT).unwrap();
         assert_eq!(reply.view_serial, 5);
         let DecodeResult::Header(header) = reply.result else {
             panic!("a header job answers with a header");
         };
-        assert_eq!(header.unwrap(), parse_header(PNG).unwrap());
+        assert_eq!(header.header.unwrap(), parse_header(PNG).unwrap());
         lock_queue(&threads.shared.queue).running.push(running(2));
-        threads.hand_header(5, REQUEST.id, Arc::new(PNG.to_vec()));
+        threads.hand_header(5, REQUEST.id, 0, Arc::new(PNG.to_vec()));
         assert_eq!(threads.spawned, 2);
     }
 
@@ -738,7 +746,7 @@ mod tests {
         let mut threads = open_threads(2);
         threads.hold_headers();
         for view_serial in [1, 2, 1] {
-            threads.hand_header(view_serial, REQUEST.id, Arc::default());
+            threads.hand_header(view_serial, REQUEST.id, 0, Arc::default());
         }
         let room = threads.drop_closed_headers(|view_serial| view_serial == 2);
         assert_eq!(room, MAX_WAITING_HEADERS - 1);

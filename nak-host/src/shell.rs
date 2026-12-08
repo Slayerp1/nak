@@ -2010,7 +2010,7 @@ impl Shell {
         for view in tabs.iter_mut().flat_map(|tab| tab.views.iter_mut()) {
             let serial = view.serial();
             for job in view.take_path_headers(room) {
-                decoders.hand_header(serial, job.id, job.bytes);
+                decoders.hand_header(serial, job.id, job.copy_serial, job.bytes);
                 room -= 1;
             }
         }

@@ -423,9 +423,10 @@ impl ImageTable {
         levels: &mut Option<DecodedLevels>,
         is_margin: bool,
     ) -> StagedStrips {
+        let key_size = [key.width, key.height];
         let slot = match self.slots.get(&key) {
             Some(&slot) => slot,
-            None if levels.is_none() => return StagedStrips::Pending,
+            None if levels.as_ref().is_none_or(|levels| levels.size != key_size) => return StagedStrips::Pending,
             None => match self.create_slot(key, !is_margin) {
                 Ok(slot) => slot,
                 Err(SlotMiss::NewImages) => return StagedStrips::Pending,
@@ -462,7 +463,7 @@ impl ImageTable {
         let strips = match entry.strips {
             Some(ref mut strips) => strips,
             None => {
-                let Some(levels) = levels.take() else {
+                let Some(levels) = levels.take_if(|levels| levels.size == key_size) else {
                     return StagedStrips::Pending;
                 };
                 entry.strips.insert(Strips {
@@ -2608,6 +2609,20 @@ mod tests {
         assert_ne!(whole_slot, small_slot);
         assert!(table.read_entry(small_slot).clock.is_some());
         assert!(table.read_entry(whole_slot).clock.is_none());
+    }
+
+    // Catches levels of another size than the key, which a picture under several fragments holds for a smaller key while
+    // the slot of a larger key retires, taken into a new slot of the larger key and copied past their end
+    #[test]
+    fn levels_of_another_size_than_the_key_stay_out_of_its_slot() {
+        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
+        let mut staging = vec![0; 1024];
+        let mut small_levels = Some(build_levels([8, 8]));
+        table.start_frame(1);
+        let staged = table.stage_strips(&mut staging, PICTURE.build_key(0), &mut small_levels, false);
+        assert_eq!(staged, StagedStrips::Pending);
+        assert_eq!(small_levels.map(|levels| levels.size), Some([8, 8]));
+        assert_eq!(table.find_entry(&PICTURE.build_key(0)), None);
     }
 
     // Catches a decoded image a frame leaves out that retires at once, a clock that keeps its start once a frame places

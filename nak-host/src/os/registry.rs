@@ -1,5 +1,6 @@
 //! Reads, writes and deletes string values under HKEY_CURRENT_USER, which a user changes without administrator rights.
 
+use std::io;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -71,7 +72,10 @@ pub fn write_value(key: &str, name: &str, data: &str) -> Result<(), String> {
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(format!("cannot write HKEY_CURRENT_USER\\{key} (error {status})"));
+        return Err(format!(
+            "cannot write HKEY_CURRENT_USER\\{key}, {}",
+            io::Error::from_raw_os_error(status as i32)
+        ));
     }
     Ok(())
 }
@@ -84,7 +88,10 @@ pub fn delete_key(key: &str) -> Result<bool, String> {
     match status {
         ERROR_SUCCESS => Ok(true),
         ERROR_FILE_NOT_FOUND => Ok(false),
-        _ => Err(format!("cannot delete HKEY_CURRENT_USER\\{key} (error {status})")),
+        _ => Err(format!(
+            "cannot delete HKEY_CURRENT_USER\\{key}, {}",
+            io::Error::from_raw_os_error(status as i32)
+        )),
     }
 }
 

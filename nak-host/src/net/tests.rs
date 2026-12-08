@@ -15,7 +15,7 @@ use nak_abi::nak_file::{EnvelopeError, HeaderError};
 use nak_abi::rotation::{MAX_KEY_ROTATIONS, PublisherIdentity};
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 use nak_pack::{build_delegation, derive_pubkey};
-use nak_transport::{Clock, SystemClock, build_server_tls_config};
+use nak_transport::{Clock, SystemClock, ValidityRefusal, build_server_tls_config};
 
 use super::test_support::{
     LocalServer, SECS_PER_DAY, bind_port_pair, bind_silent_port, build_host_pin, build_pin, connect_client,
@@ -230,16 +230,18 @@ fn the_root_app_answers_the_symbol_table_beside_index_nak() {
 }
 
 #[test]
-fn an_expired_delegation_fails_each_transport_with_the_tls_alert() {
+fn an_expired_delegation_fails_each_transport_with_the_date_it_expired() {
     let folder = create_folder("expired", &[("index.nak", &counted_loop_image(1))]);
     let server = LocalServer::start_expired(&folder.path, &TEST_KEY);
-    let expired = LoadError::Tls("CertificateExpired".to_owned());
     for transports in [Transports::BOTH, Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let (net, loads) = connect_client(transports);
         net.load(&server.parse_link("/"), None, 1);
         let (_, kind) = wait_for_event(&loads);
         assert!(
-            matches!(kind, NetEventKind::Load(Err(ref error)) if *error == expired),
+            matches!(
+                kind,
+                NetEventKind::Load(Err(LoadError::Validity(ValidityRefusal::Expired { .. })))
+            ),
             "{transports:?}"
         );
     }

@@ -52,7 +52,7 @@ pub enum BarTarget {
 }
 
 /// Reads the text of the address bar by its rules, in their order. `Ok(None)` is an empty text or a `?` without a text
-/// after it, which leaves the edit open. A file path comes back as typed with `.nak` added, for `make_absolute`.
+/// after it, which leaves the edit open. A file path comes back as typed, for `make_absolute`.
 pub fn parse_bar_text(text: &str) -> Result<Option<BarTarget>, String> {
     let text = strip_path_quotes(text.trim());
     if text.is_empty() {
@@ -94,8 +94,8 @@ pub fn parse_bar_text(text: &str) -> Result<Option<BarTarget>, String> {
     }
 }
 
-/// Reads an argument of the command line as a page, a nak address or a path with `.nak` added when it lacks one. A path
-/// on a share stays, since the file manager hands such a path over a double click.
+/// Reads an argument of the command line as a page, a nak address or a path as it was typed, which the open of the file
+/// resolves. A path on a share stays, since the file manager hands such a path over a double click.
 pub fn parse_command_line_address(arg: &OsStr) -> Result<ViewAddress, String> {
     if let Some(text) = arg.to_str() {
         if starts_with_ignore_case(text, ABOUT_SCHEME) {
@@ -108,11 +108,7 @@ pub fn parse_command_line_address(arg: &OsStr) -> Result<ViewAddress, String> {
             return Err(hint.to_owned());
         }
     }
-    let mut path = arg.to_os_string();
-    if !has_nak_suffix(arg.as_encoded_bytes()) {
-        path.push(NAK_FILE_SUFFIX);
-    }
-    Ok(ViewAddress::Guest(GuestAddress::file(PathBuf::from(path))))
+    Ok(ViewAddress::Guest(GuestAddress::file(PathBuf::from(arg))))
 }
 
 /// The path of a file made absolute against the working folder without a read of the disk, and a page or a nak address
@@ -127,6 +123,11 @@ pub fn make_absolute(address: ViewAddress) -> Result<ViewAddress, String> {
         return Err(format!("{} names a device of Windows", path.display()));
     }
     Ok(ViewAddress::Guest(GuestAddress::File { path: absolute, route }))
+}
+
+pub(crate) fn has_nak_suffix(bytes: &[u8]) -> bool {
+    let suffix = NAK_FILE_SUFFIX.as_bytes();
+    (bytes.len().checked_sub(suffix.len())).is_some_and(|start| bytes[start..].eq_ignore_ascii_case(suffix))
 }
 
 fn strip_path_quotes(text: &str) -> &str {
@@ -188,7 +189,7 @@ fn is_port(text: &str) -> bool {
 }
 
 fn find_local_path(text: &str) -> Result<Option<PathBuf>, String> {
-    let mut path = match strip_prefix_ignore_case(text, FILE_SCHEME) {
+    let path = match strip_prefix_ignore_case(text, FILE_SCHEME) {
         Some(rest) => decode_file_path(rest, text)?,
         None if is_path_form(text) || is_shared_or_device_path(text) => text.to_owned(),
         None => return Ok(None),
@@ -199,9 +200,6 @@ fn find_local_path(text: &str) -> Result<Option<PathBuf>, String> {
         return Err(format!(
             "{text} is a network path or a device, which the address bar does not open"
         ));
-    }
-    if !has_nak_suffix(path.as_bytes()) {
-        path.push_str(NAK_FILE_SUFFIX);
     }
     Ok(Some(PathBuf::from(path)))
 }
@@ -278,11 +276,6 @@ fn find_drive_or_scheme_hint(text: &str) -> Option<String> {
         .iter()
         .any(|scheme| starts_with_ignore_case(text, scheme));
     is_refused.then(|| SCHEME_HINT.to_owned())
-}
-
-fn has_nak_suffix(bytes: &[u8]) -> bool {
-    let suffix = NAK_FILE_SUFFIX.as_bytes();
-    (bytes.len().checked_sub(suffix.len())).is_some_and(|start| bytes[start..].eq_ignore_ascii_case(suffix))
 }
 
 fn is_path_form(text: &str) -> bool {

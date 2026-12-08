@@ -7,6 +7,8 @@ use std::io::{self, ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 
@@ -15,21 +17,21 @@ use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR
 use crate::catalog::is_windows_device_name;
 use crate::core::{BodyOutcome, Completion, ExchangeId, RequestHead};
 use crate::limits::OpenFileGuard;
-use crate::upstream::is_under_prefix;
+use crate::upstream::{format_app_suffix, is_under_prefix};
 
 pub(crate) const STATIC_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StaticOpenError {
     NotFound,
-    Oversized,
+    Oversized { len: u64, limit: u32 },
 }
 
 impl StaticOpenError {
     fn transport_code(self) -> u32 {
         match self {
             Self::NotFound => TRANSPORT_ERR_NOT_FOUND,
-            Self::Oversized => TRANSPORT_ERR_OVERSIZED,
+            Self::Oversized { .. } => TRANSPORT_ERR_OVERSIZED,
         }
     }
 }
@@ -81,6 +83,7 @@ impl DiskRequest {
                 head,
                 guard,
             } => {
+                let shared = Arc::clone(guard.shared());
                 let outcome = match static_files.open_and_read_first(&head.slug, &head.route, guard) {
                     Ok(opened) => BodyOutcome::Head {
                         outcome: OUTCOME_OK,
@@ -90,7 +93,17 @@ impl DiskRequest {
                         chunk: opened.first_chunk,
                         next: opened.reader,
                     },
-                    Err(error) => BodyOutcome::Failed(error.transport_code()),
+                    Err(error) => {
+                        if let StaticOpenError::Oversized { len, limit } = error {
+                            let path = head.route.split_once('?').map_or(&*head.route, |(path, _)| path);
+                            let text = format!(
+                                "the static file {path}{} is {len} bytes, above {limit}",
+                                format_app_suffix(&head.slug)
+                            );
+                            shared.record_reply_failure(text, Instant::now());
+                        }
+                        BodyOutcome::Failed(error.transport_code())
+                    }
                 };
                 Completion::Disk { exchange_id, outcome }
             }
@@ -217,7 +230,10 @@ impl StaticFiles {
 
         let total_len = post_meta.len();
         if total_len > u64::from(self.max_file_len) {
-            return Err(StaticOpenError::Oversized);
+            return Err(StaticOpenError::Oversized {
+                len: total_len,
+                limit: self.max_file_len,
+            });
         }
 
         let total_usize = total_len as usize;

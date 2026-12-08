@@ -336,8 +336,7 @@ pub(crate) struct SharedLimits {
     rejections             : Box<[CacheAligned<[AtomicU64; REJECTION_COUNT]>]>,
     accept_pauses          : AtomicU64,
     last_accept_error      : AtomicI32,
-    handler_panics         : AtomicU64,
-    last_handler_panic     : Mutex<Option<String>>,
+    reply_failures         : Mutex<ReplyFailures>,
     busy                   : [AtomicU64; BUSY_COUNT],
     reset_replies          : AtomicU64,
     reset_bodies           : AtomicU64,
@@ -427,8 +426,7 @@ impl SharedLimits {
                 .collect(),
             accept_pauses: AtomicU64::new(0),
             last_accept_error: AtomicI32::new(0),
-            handler_panics: AtomicU64::new(0),
-            last_handler_panic: Mutex::new(None),
+            reply_failures: Mutex::new(ReplyFailures::default()),
             busy: std::array::from_fn(|_| AtomicU64::new(0)),
             reset_replies: AtomicU64::new(0),
             reset_bodies: AtomicU64::new(0),
@@ -1007,9 +1005,12 @@ impl SharedLimits {
         self.worker_waits[worker].0.parked[gate as usize].load(Ordering::SeqCst)
     }
 
-    pub(crate) fn record_handler_panic(&self, text: String, now: Instant) {
-        *self.last_handler_panic.lock().expect("handler panic text poisoned") = Some(text);
-        self.handler_panics.fetch_add(1, Ordering::SeqCst);
+    pub(crate) fn record_reply_failure(&self, text: String, now: Instant) {
+        {
+            let mut failures = self.reply_failures.lock().expect("reply failures poisoned");
+            failures.count += 1;
+            failures.last = Some(text);
+        }
         self.arm_summary(now);
     }
 
@@ -1169,7 +1170,7 @@ impl SharedLimits {
                 };
                 lines.extend(self.take_rejection_summary(&window));
                 lines.extend(self.take_accept_pause_summary(&window));
-                lines.extend(self.take_handler_panic_summary(&window));
+                lines.extend(self.take_reply_failure_summary(&window));
                 lines.extend(self.take_upstream_failure_summary(&window));
                 lines.extend(self.take_busy_summary(&window));
                 lines.extend(self.take_pace_reset_summary(&window));
@@ -1250,21 +1251,19 @@ impl SharedLimits {
         Some(line)
     }
 
-    fn take_handler_panic_summary(&self, window: &str) -> Option<String> {
-        let panics = self.handler_panics.swap(0, Ordering::SeqCst);
-        if panics == 0 {
+    fn take_reply_failure_summary(&self, window: &str) -> Option<String> {
+        let ReplyFailures { count: failures, last } =
+            mem::take(&mut *self.reply_failures.lock().expect("reply failures poisoned"));
+        if failures == 0 {
             return None;
         }
-        let last = self
-            .last_handler_panic
-            .lock()
-            .expect("handler panic text poisoned")
-            .take()
-            .unwrap_or_default();
-        Some(format!(
-            "handler panicked {}{window}, last: {last}",
-            format_count(panics as usize, "time")
-        ))
+        let last = last.unwrap_or_default();
+        let replies = if failures == 1 {
+            "1 reply".to_owned()
+        } else {
+            format!("{failures} replies")
+        };
+        Some(format!("failed {replies}{window}, last: {last}"))
     }
 
     fn take_upstream_failure_summary(&self, window: &str) -> Vec<String> {
@@ -2035,6 +2034,10 @@ pub(crate) struct OpenFileGuard {
 }
 
 impl OpenFileGuard {
+    pub(crate) fn shared(&self) -> &Arc<SharedLimits> {
+        &self.shared
+    }
+
     fn new(shared: Arc<SharedLimits>, ip_counters: Option<Arc<IpCounters>>) -> Self {
         Self { shared, ip_counters }
     }
@@ -2281,6 +2284,12 @@ struct UpstreamFailures {
     address: String,
     count: u64,
     last: String,
+}
+
+#[derive(Default)]
+struct ReplyFailures {
+    count: u64,
+    last: Option<String>,
 }
 
 struct BoundRise {

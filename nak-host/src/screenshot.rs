@@ -117,6 +117,9 @@ pub fn write_screenshot(
     let mut is_connected = true;
     loop {
         if let Some(banner) = view.build_banner() {
+            if view.has_failed_load() {
+                return Err(banner.text);
+            }
             return Err(format!("{}: {}", view.format_address(), banner.text));
         }
         pixels = base

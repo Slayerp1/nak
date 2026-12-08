@@ -215,7 +215,7 @@ impl PinStore {
     /// `image` passed `verify_nak`.
     pub fn record_load(&mut self, remote: &RemoteAddress, image: &[u8]) -> Result<KeyStatus, LoadError> {
         let envelope = parse_nak_envelope(image)
-            .map_err(|error| LoadError::Protocol(format!("the app does not parse: {error:?}")))?;
+            .map_err(|error| LoadError::Protocol(format!("the app does not parse, {error}")))?;
         let chain = PublisherChain::from_chain(envelope.header.pubkey, envelope.key_chain);
         self.record_pins(remote, &chain, Some(&envelope.header))
     }

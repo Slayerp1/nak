@@ -19,7 +19,7 @@ use crate::test_support::NOW;
 #[test]
 fn an_early_stream_without_its_flag_closes_and_a_flagged_stream_after_the_handshake_is_served() {
     let mut harness = Harness::new();
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let list = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
     let mut warm = harness.connect_quic(config.clone());
     assert!(matches!(harness.ask_quic(&mut warm, &list), Reply::Bytes(_)));
@@ -50,7 +50,7 @@ fn a_router_query_in_0rtt_answers_at_once_and_a_retry_repeats_once_on_1rtt() {
         })
         .query("/stray", |_| Ok(RouteReply::retry_1rtt()));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let feed = build_request(WIRE_OP_QUERY, b"", b"/feed", b"", 0);
     let me = build_request(WIRE_OP_QUERY, b"", b"/me", b"", 0);
 
@@ -102,7 +102,7 @@ fn a_16_mib_action_reaches_its_handler_whole_before_the_fin_over_quic_and_tcp() 
     let request = build_upload(WIRE_OP_ACTION, b"/upload", &body);
     let whole = Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"whole"));
 
-    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let stream = harness.send_quic(&mut quic, &request, false);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(quic.read(stream), whole);
@@ -135,7 +135,8 @@ fn a_short_fin_closes_before_the_handler_runs_and_a_byte_past_the_body_closes_af
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let stream = client.write(&build_upload(WIRE_OP_ACTION, b"/post", b"abc"), false);
     harness.pump_quic(&mut client);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -156,7 +157,7 @@ fn a_body_past_the_cap_gets_request_too_large_with_a_stop_and_its_handler_does_n
     let head = build_request(WIRE_OP_ACTION, b"", b"/post", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
     let too_large = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE));
 
-    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let stream = quic.write(&[head.clone(), b"abc".to_vec()].concat(), false);
     harness.pump_quic(&mut quic);
     let mut stopped = None;
@@ -198,7 +199,7 @@ fn partial_bodies_at_the_global_cap_leave_an_honest_upload_able_to_finish() {
         build_counted_post(&calls),
     );
     harness.dir.write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_BYTES]);
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut partial = harness.connect_quic_at(config.clone(), ipv4_client(1, 51_100));
     let partial_head = build_request(WIRE_OP_ACTION, b"", b"/post", b"", 1 << 20);
     partial.write(&[partial_head, vec![0; 10_000]].concat(), false);
@@ -233,7 +234,8 @@ fn partial_bodies_at_the_global_cap_leave_an_honest_upload_able_to_finish() {
 fn a_stalled_body_closes_its_connection_sixty_seconds_after_its_last_byte() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut harness = Harness::with_router(ServerLimits::default(), build_counted_post(&calls));
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let head = build_request(WIRE_OP_ACTION, b"", b"/post", b"", 1000);
     let stream = client.write(&[head, vec![0; 10]].concat(), false);
     harness.pump_quic(&mut client);
@@ -264,7 +266,7 @@ fn a_reset_in_the_middle_of_a_body_frees_its_reservation_and_its_stream_slot_wit
     let head = build_request(WIRE_OP_ACTION, b"", b"/post", b"", 1 << 20);
     let ok = Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"ok"));
 
-    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let stream = quic.write(&[head.clone(), vec![0; 10]].concat(), false);
     harness.pump_quic(&mut quic);
     assert!(harness.core.shared().waiting_request_bytes() >= 1 << 20);
@@ -315,7 +317,7 @@ fn a_stop_in_the_middle_of_a_body_stops_its_receive_half_and_frees_its_reservati
     let mut harness = Harness::with_router(ServerLimits::default(), build_counted_post(&calls));
     let head = build_request(WIRE_OP_ACTION, b"", b"/post", b"", 1 << 20);
 
-    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let stream = quic.write(&[head.clone(), vec![0; 10]].concat(), false);
     harness.pump_quic(&mut quic);
     assert!(harness.core.shared().waiting_request_bytes() >= 1 << 20);
@@ -474,17 +476,40 @@ fn the_startup_refuses_a_router_that_the_folder_or_its_shape_cannot_serve() {
         (&full, route(Router::new()).router_workers(0), "at least 1"),
     ];
     for (site, router, fragment) in rows {
-        let error = router.validate(&site.catalog, site.single_file.as_deref()).unwrap_err();
+        let error = router
+            .validate(&site.catalog, site.single_file.as_deref(), &[])
+            .unwrap_err();
         assert!(error.contains(fragment), "{error}");
     }
+    let skipped = [
+        "Skipped index.nak (an empty file)".to_owned(),
+        "Skipped gone.nak (an empty file)".to_owned(),
+    ];
+    let rows = [
+        (
+            route(Router::new()),
+            &bare,
+            "index.nak, which was skipped, an empty file",
+        ),
+        (
+            Router::new().app("gone", route(Router::new())),
+            &full,
+            "gone.nak, which was skipped, an empty file",
+        ),
+    ];
+    for (router, site, fragment) in rows {
+        let error = router.validate(&site.catalog, None, &skipped).unwrap_err();
+        assert!(error.ends_with(fragment), "{error}");
+    }
     let served = route(Router::new()).app("hello", route(Router::new()));
-    assert_eq!(served.validate(&full.catalog, None), Ok(()));
+    assert_eq!(served.validate(&full.catalog, None, &[]), Ok(()));
     let refused = crate::io_loop::Server::start(&bare, route(Router::new()));
     assert!(refused.err().is_some_and(|error| error.contains("index.nak")));
 }
 
 #[test]
-fn a_reply_or_an_app_error_past_the_largest_body_answers_oversized_and_an_app_error_keeps_its_code() {
+fn a_reply_or_an_app_error_past_the_largest_body_answers_oversized_counts_in_the_summary_and_an_app_error_keeps_its_code()
+ {
     let too_large = MAX_SQE_RECV_BYTES as usize + 1;
     let router = Router::new()
         .query("/big", move |_| Ok(RouteReply::bytes(vec![0u8; too_large])))
@@ -513,6 +538,17 @@ fn a_reply_or_an_app_error_past_the_largest_body_answers_oversized_and_an_app_er
         let request = build_request(WIRE_OP_QUERY, b"", path, b"", 0);
         assert_eq!(harness.ask(Transport::Quic, &request), reply);
     }
+    let unix_secs = SystemClock.unix_secs().unwrap();
+    let lines = harness
+        .core
+        .shared()
+        .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, unix_secs);
+    assert_eq!(
+        lines,
+        [format!(
+            "failed 2 replies, last: QUERY /big-error returned a reply above {MAX_SQE_RECV_BYTES} bytes"
+        )]
+    );
 }
 
 #[test]
@@ -520,7 +556,7 @@ fn one_ip_takes_every_router_slot_and_another_ip_takes_the_first_freed_slot_ahea
     let router = Router::new().query("/slow", |_| Ok(RouteReply::text("slow")));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let slots = build_test_sizing(&ServerLimits::default()).max_router_jobs;
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let query = build_request(WIRE_OP_QUERY, b"", b"/slow", b"", 0);
     let count_parked = |harness: &Harness, client: &QuicClient| {
         (harness.core.quic.values())
@@ -565,7 +601,7 @@ fn one_ip_takes_every_router_slot_and_another_ip_takes_the_first_freed_slot_ahea
 fn a_router_job_whose_completion_is_handled_in_its_turn_leaves_no_router_job_counted_out() {
     let router = Router::new().query("/q", |_| Ok(RouteReply::text("q")));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut client = harness.connect_quic(config);
     harness.hold_jobs = true;
     let stream = client.write(&build_request(WIRE_OP_QUERY, b"", b"/q", b"", 0), true);
@@ -588,7 +624,7 @@ fn a_router_job_whose_completion_is_handled_in_its_turn_leaves_no_router_job_cou
 fn a_router_job_cancelled_before_a_router_thread_takes_it_leaves_no_job_out_and_a_started_one_keeps_it_until_its_end() {
     let router = Router::new().query("/q", |_| Ok(RouteReply::text("q")));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let query = build_request(WIRE_OP_QUERY, b"", b"/q", b"", 0);
     let mut client = harness.connect_quic(config);
     harness.hold_jobs = true;
@@ -1099,7 +1135,8 @@ fn small_handlers_run_on_every_router_thread_at_once_beside_a_file_and_an_upload
 fn a_stop_cancels_a_queued_job_and_frees_its_slot_at_once_and_waits_for_a_running_one() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut harness = Harness::with_router(ServerLimits::default(), build_counted_post(&calls));
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let upload = build_upload(WIRE_OP_ACTION, b"/post", &vec![3u8; 100_000]);
     harness.hold_jobs = true;
 
@@ -1139,7 +1176,7 @@ fn a_stop_cancels_a_queued_job_and_frees_its_slot_at_once_and_waits_for_a_runnin
 }
 
 #[test]
-fn a_panicking_handler_answers_upstream_unavailable_and_counts_once_in_the_summary_with_its_location() {
+fn a_panicking_handler_answers_upstream_unavailable_and_counts_once_in_the_summary_with_its_route_and_location() {
     let router = Router::new()
         .query("/boom", |_| -> Result<RouteReply, AppError> {
             panic!("boom on purpose")
@@ -1164,7 +1201,7 @@ fn a_panicking_handler_answers_upstream_unavailable_and_counts_once_in_the_summa
         .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, unix_secs);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0].starts_with("handler panicked 1 time, last: boom on purpose at "),
+        lines[0].starts_with("failed 1 reply, last: QUERY /boom panicked, boom on purpose at "),
         "{lines:?}"
     );
     assert!(lines[0].contains("routes.rs:"), "{lines:?}");

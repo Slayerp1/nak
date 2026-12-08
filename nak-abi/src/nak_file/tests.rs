@@ -86,3 +86,22 @@ fn only_a_printable_name_of_the_innermost_function_over_each_pc_is_found() {
     assert_eq!(find(&["00001000 64 outer "]), None);
     assert_eq!(find(&["00002000 16 elsewhere"]), None);
 }
+
+#[test]
+fn a_short_file_without_the_magic_is_no_image_and_one_with_it_is_cut_short() {
+    let mut short_image = NAK_MAGIC.to_vec();
+    short_image.extend_from_slice(b"rest");
+    let rows: [(&[u8], EnvelopeError); 5] = [
+        (b"", EnvelopeError::TooShort { len: 0 }),
+        (b"hi\n", EnvelopeError::Header(HeaderError::BadMagic)),
+        (&NAK_MAGIC[..3], EnvelopeError::TooShort { len: 3 }),
+        (
+            b"a short text file of a few words",
+            EnvelopeError::Header(HeaderError::BadMagic),
+        ),
+        (&short_image, EnvelopeError::TooShort { len: 8 }),
+    ];
+    for (bytes, expected) in rows {
+        assert_eq!(parse_nak_envelope(bytes).err(), Some(expected), "{bytes:?}");
+    }
+}

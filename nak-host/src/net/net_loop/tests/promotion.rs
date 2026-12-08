@@ -448,7 +448,7 @@ fn a_quic_side_that_does_not_start_fails_its_call_in_that_turn_and_starts_the_pa
     let mut net_loop = NetLoop::new(received, results, WakeProxy::default(), Transports::BOTH).unwrap();
     let lost_at = Instant::now();
     let now = lost_at + QUIC_RETRY_PAUSE;
-    let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let tls = ClientConnection::new(config, ServerName::try_from("127.0.0.1").unwrap()).unwrap();
     let (socket, _peer) = MemorySocket::pair();
     let tcp = TcpConn::new_in_memory(Token(FIRST_TCP), socket, TlsMux::new(tls, lost_at), lost_at);
@@ -966,11 +966,11 @@ impl Rig {
     }
 
     fn build_quic_client(&self) -> ClientConfig {
-        build_client_quic_config(self.key.expected, Arc::new(SystemClock)).unwrap()
+        build_client_quic_config(self.key.expected, Arc::new(SystemClock), Arc::default()).unwrap()
     }
 
     fn race(&mut self, jobs: Vec<Job>, quic_config: ClientConfig) {
-        let tcp_config = build_client_tls_config(self.key.expected, Arc::new(SystemClock)).unwrap();
+        let tcp_config = build_client_tls_config(self.key.expected, Arc::new(SystemClock), Arc::default()).unwrap();
         let now = self.now;
         let race = Box::new(Race {
             address: self.tcp.address,
@@ -983,6 +983,8 @@ impl Rig {
             tcp_error: None,
             last_error: None,
             tcp_config,
+            quic_refused: Arc::default(),
+            tcp_refused: Arc::default(),
         });
         let key = self.key.clone();
         self.net_loop.origins.insert(

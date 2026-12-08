@@ -76,6 +76,8 @@ const MIN_SPIN_CPUS: usize = 4;
 // a pool whose jobs take longer than this spin stays sparse, which gave 3.8 ms and 57,118
 const COMPLETION_SPIN: Duration = Duration::from_micros(30);
 const LOG_PREFIX: &str = "[nakd]";
+const TCP_LABEL: &str = "TCP";
+const UDP_LABEL: &str = "UDP";
 
 /// Running `nakd` server owning the I/O, disk-read, and optional router worker threads. Dropping `Server` signals
 /// shutdown, wakes every I/O loop, and joins all worker threads.
@@ -100,7 +102,7 @@ impl Server {
     /// When `router` holds routes, this installs a process-wide `std::panic::set_hook` once so
     /// handler panics are recorded and silenced on stderr while other panics forward to the previous hook.
     pub fn start(site: &Site, router: Router) -> Result<Self, String> {
-        router.validate(&site.catalog, site.single_file.as_deref())?;
+        router.validate(&site.catalog, site.single_file.as_deref(), site.notices())?;
         site.upstreams.validate_mounts(&router)?;
         set_allocator_thresholds();
         let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -120,6 +122,7 @@ impl Server {
         let configs = ServerConfigs::build(site, &sizing, Arc::new(SystemClock), Arc::new(router))?;
         let (worker_sockets, port) =
             bind_worker_sockets(&site.binds, site.port, sizing.io_workers).map_err(|error| match error.kind() {
+                _ if site.port == 0 => format!("cannot bind an ephemeral port: {error}"),
                 ErrorKind::AddrInUse => format!(
                     "port {} is already in use (choose another port with --port <N>): {error}",
                     site.port
@@ -1767,8 +1770,8 @@ fn bind_all_workers(
 
 #[cfg(target_os = "linux")]
 fn probe_port_available(address: SocketAddr) -> io::Result<()> {
-    probe_tcp_available(address)?;
-    probe_udp_available(address)
+    probe_tcp_available(address).map_err(|error| label_bind_error(error, TCP_LABEL, address))?;
+    probe_udp_available(address).map_err(|error| label_bind_error(error, UDP_LABEL, address))
 }
 
 #[cfg(target_os = "linux")]
@@ -1806,9 +1809,9 @@ fn bind_tcp_first(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::
         let address = SocketAddr::new(ip, port);
         #[cfg(target_os = "linux")]
         if reuse_port && initial_port == 0 && port != 0 {
-            probe_tcp_available(address)?;
+            probe_tcp_available(address).map_err(|error| label_bind_error(error, TCP_LABEL, address))?;
         }
-        let listener = bind_tcp(address, reuse_port)?;
+        let listener = bind_tcp(address, reuse_port).map_err(|error| label_bind_error(error, TCP_LABEL, address))?;
         port = listener.local_addr()?.port();
         tcp.push(listener);
     }
@@ -1817,12 +1820,14 @@ fn bind_tcp_first(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::
         // @SECURITY Probe the ephemeral UDP port without SO_REUSEPORT before worker 0 binds it so an existing same-UID
         // UDP listener on that port cannot split incoming QUIC datagrams with nakd
         for &ip in binds {
-            probe_udp_available(SocketAddr::new(ip, port))?;
+            let address = SocketAddr::new(ip, port);
+            probe_udp_available(address).map_err(|error| label_bind_error(error, UDP_LABEL, address))?;
         }
     }
     let mut udp = Vec::new();
     for &ip in binds {
-        udp.push(bind_udp(SocketAddr::new(ip, port), reuse_port)?);
+        let address = SocketAddr::new(ip, port);
+        udp.push(bind_udp(address, reuse_port).map_err(|error| label_bind_error(error, UDP_LABEL, address))?);
     }
     Ok(Sockets {
         udp,
@@ -1835,19 +1840,29 @@ fn bind_udp_first(binds: &[IpAddr], initial_port: u16, reuse_port: bool) -> io::
     let mut udp = Vec::new();
     let mut port = initial_port;
     for &ip in binds {
-        let socket = bind_udp(SocketAddr::new(ip, port), reuse_port)?;
+        let address = SocketAddr::new(ip, port);
+        let socket = bind_udp(address, reuse_port).map_err(|error| label_bind_error(error, UDP_LABEL, address))?;
         port = socket.local_addr()?.port();
         udp.push(socket);
     }
     let mut tcp = Vec::new();
     for &ip in binds {
-        tcp.push(bind_tcp(SocketAddr::new(ip, port), reuse_port)?);
+        let address = SocketAddr::new(ip, port);
+        tcp.push(bind_tcp(address, reuse_port).map_err(|error| label_bind_error(error, TCP_LABEL, address))?);
     }
     Ok(Sockets {
         udp,
         listeners: tcp.into_iter().map(Listener::Tcp).collect(),
         port,
     })
+}
+
+fn label_bind_error(error: io::Error, protocol: &str, address: SocketAddr) -> io::Error {
+    let text = match address.port() {
+        0 => format!("{protocol} on {}, {error}", address.ip()),
+        _ => format!("{protocol} on {address}, {error}"),
+    };
+    io::Error::new(error.kind(), text)
 }
 
 fn bind_udp(address: SocketAddr, reuse_port: bool) -> io::Result<UdpSocket> {

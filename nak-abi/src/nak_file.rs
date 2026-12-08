@@ -3,6 +3,7 @@
 //! Start at [`NakHeader`] and [`NakEnvelope`] for the on-disk image, [`SectionLayout`] for guest VMA placement,
 //! [`NakManifestSection`] for packager metadata, and [`parse_trailing_tlv`] for signed TLV records.
 
+use core::fmt;
 use core::ops::RangeInclusive;
 
 use bytemuck::{Pod, Zeroable};
@@ -237,6 +238,18 @@ pub enum MetadataTextError {
     BytesAfterNul,
 }
 
+impl fmt::Display for MetadataTextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("is empty"),
+            Self::TooLong(len) => write!(f, "is {len} bytes long, above its limit"),
+            Self::InvalidUtf8 => f.write_str("is not valid UTF-8"),
+            Self::ForbiddenChar(ch) => write!(f, "holds the character U+{:04X}, which nak refuses", u32::from(*ch)),
+            Self::BytesAfterNul => f.write_str("holds bytes after its terminating zero byte"),
+        }
+    }
+}
+
 /// Fixed 160-byte header at the start of every `.nak` binary image.
 // @SECURITY `signature` covers `SIG_DOMAIN`, `NakHeader[0..96]` (including `permissions`, `app_id`,
 // `app_version`, and all per-section sizes), the SHA-256 of the payload and the trailing TLV records.
@@ -307,6 +320,49 @@ pub enum HeaderError {
     InvalidHeapSize(u32),
 }
 
+impl fmt::Display for HeaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadMagic => f.write_str("not a nak app"),
+            Self::UnsupportedAbiVersion(version) if MIN_ABI_VERSION == ABI_VERSION => {
+                write!(
+                    f,
+                    "built for ABI version {version}, and this build reads ABI version {ABI_VERSION}"
+                )
+            }
+            Self::UnsupportedAbiVersion(version) => write!(
+                f,
+                "built for ABI version {version}, and this build reads ABI versions {MIN_ABI_VERSION} to {ABI_VERSION}"
+            ),
+            Self::UnsupportedFlags(flags) => write!(f, "its header sets the unknown flags 0x{flags:04x}"),
+            Self::InvalidAppVersion(version) => write!(f, "its app version 0x{version:08x} is reserved"),
+            Self::CodeRodataTooLarge => write!(f, "its code and read-only data exceed {MAX_CODE_RODATA_BYTES} bytes"),
+            Self::DataBssTooLarge => write!(f, "its data and zeroed memory exceed {MAX_DATA_BSS_BYTES} bytes"),
+            Self::InvalidCodeSize(size) => {
+                write!(f, "its code size of {size} bytes is below 4 or is not a multiple of 4")
+            }
+            Self::InvalidEntryOffset(offset) => {
+                write!(
+                    f,
+                    "its entry point at offset {offset} lies past its code or is not a multiple of 4"
+                )
+            }
+            Self::InvalidStackSize(size) => write!(
+                f,
+                "its stack size of {size} bytes lies outside {OS_PAGE_BYTES} to {MAX_STACK_BYTES} or is not a multiple of {OS_PAGE_BYTES}"
+            ),
+            Self::InvalidFrameArenaSize(size) => write!(
+                f,
+                "its frame arena size of {size} bytes lies outside {MIN_FRAME_ARENA_BYTES} to {MAX_FRAME_ARENA_BYTES} or is not a multiple of {OS_PAGE_BYTES}"
+            ),
+            Self::InvalidHeapSize(size) => write!(
+                f,
+                "its heap size of {size} bytes exceeds {MAX_HEAP_BYTES} or is not a multiple of {OS_PAGE_BYTES}"
+            ),
+        }
+    }
+}
+
 /// Why the bytes of a `.nak` image fail `parse_nak_envelope`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -345,6 +401,46 @@ pub enum EnvelopeError {
     PrefetchRouteValue,
     /// The value of a `TLV_TAG_SYM_HASH` record was not `SYM_HASH_BYTES` long (carries its byte length).
     InvalidSymHashSize(usize),
+}
+
+impl fmt::Display for EnvelopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooShort { len: 0 } => f.write_str("an empty file"),
+            Self::TooShort { len } => write!(
+                f,
+                "incomplete, its {len} bytes end inside a header of {} bytes",
+                size_of::<NakHeader>()
+            ),
+            Self::Header(error) => error.fmt(f),
+            Self::TruncatedPayload { expected, actual } => write!(f, "incomplete, {actual} of {expected} bytes"),
+            Self::TrailingTlvTooLarge(len) => {
+                write!(
+                    f,
+                    "its records after the code take {len} bytes, above {MAX_TRAILING_TLV_BYTES}"
+                )
+            }
+            Self::MalformedTlv => f.write_str("incomplete, a record after its code is cut short"),
+            Self::ReservedTlvTag(tag) => write!(f, "a record after its code has the reserved tag {tag}"),
+            Self::NonAscendingTlvTag(tag) => write!(f, "its records after the code are out of order at tag {tag}"),
+            Self::UnsupportedCriticalTag(tag) => {
+                write!(
+                    f,
+                    "it holds a required record of tag 0x{tag:04x}, which this build does not know"
+                )
+            }
+            Self::InvalidTitle(error) => write!(f, "its title {error}"),
+            Self::InvalidDescription(error) => write!(f, "its description {error}"),
+            Self::InvalidKeyChain(error) => write!(f, "its key chain {error}"),
+            Self::PrefetchRouteValue => f.write_str("its prefetch record holds a value, and the format keeps it empty"),
+            Self::InvalidSymHashSize(len) => {
+                write!(
+                    f,
+                    "its symbol hash is {len} bytes long, and a symbol hash is {SYM_HASH_BYTES} bytes"
+                )
+            }
+        }
+    }
 }
 
 /// The parts of a `.nak` image that `parse_nak_envelope` checked, borrowed from the image.
@@ -604,6 +700,9 @@ pub const fn parse_padded_metadata(field: &[u8]) -> Result<Option<&str>, Metadat
 /// Splits an untrusted `.nak` image into its header, payload sections and trailing TLV records, and checks every
 /// size of the header, the length of the image and every TLV record. It checks no signature.
 pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError> {
+    if bytes.iter().zip(NAK_MAGIC).any(|(byte, magic)| *byte != magic) {
+        return Err(EnvelopeError::Header(HeaderError::BadMagic));
+    }
     let Some(header_bytes) = bytes.get(..size_of::<NakHeader>()) else {
         return Err(EnvelopeError::TooShort { len: bytes.len() });
     };

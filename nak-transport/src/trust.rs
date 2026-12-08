@@ -2,6 +2,7 @@
 //! that either one carries from the genesis key of its publisher.
 //! Uses `ed25519-dalek` `verify_strict` to reject small-order public keys and signature `R` points.
 
+use core::fmt;
 use core::hint::cold_path;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -36,6 +37,16 @@ pub enum ManifestCheckError {
     InvalidPublisherKey,
     BadSignature,
     InvalidKeyChain(ChainError),
+}
+
+impl fmt::Display for ManifestCheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPublisherKey => f.write_str("has a publisher key that is not a valid Ed25519 key"),
+            Self::BadSignature => f.write_str("has a signature that does not match its contents"),
+            Self::InvalidKeyChain(error) => write!(f, "has a key chain that {error}"),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug)]

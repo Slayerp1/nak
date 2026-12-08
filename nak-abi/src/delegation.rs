@@ -1,6 +1,8 @@
 //! Canonical DER encoder and parser for the X.509v3 leaf delegating a server TLS key under an offline publisher key.
 //! Parsing round-trips against the encoder so every valid delegation has one unique byte representation.
 
+use core::fmt;
+
 use crate::rotation::{ChainError, MAX_KEY_CHAIN_BYTES, validate_chain_signer};
 
 /// Maximum Subject Alternative Name entries allowed in one delegation certificate.
@@ -194,6 +196,23 @@ pub enum DelegationError {
     NotCanonical,
     /// The key chain fails its shape or ends at another key than `publisher_pubkey`.
     InvalidKeyChain(ChainError),
+}
+
+impl fmt::Display for DelegationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BufferTooSmall => f.write_str("does not fit its buffer"),
+            Self::SerialZero => f.write_str("has the serial number 0"),
+            Self::InvalidValidity => f.write_str("starts at or after the time it ends"),
+            Self::TimeOutOfRange(unix_secs) => write!(f, "has the time {unix_secs}, past the year 9999"),
+            Self::SanCount(count) => write!(f, "names {count} hosts, outside 1 to {MAX_DELEGATION_SANS}"),
+            Self::InvalidDnsName => f.write_str("names a host that is not a lowercase DNS name"),
+            Self::TooLong(len) => write!(f, "is {len} bytes long, above its limit"),
+            Self::Malformed => f.write_str("is not a delegation certificate"),
+            Self::NotCanonical => f.write_str("is not in the one DER form nak writes"),
+            Self::InvalidKeyChain(error) => write!(f, "holds a key chain that {error}"),
+        }
+    }
 }
 
 /// Checks that `name` is a lowercase ASCII LDH DNS name within `MAX_DNS_NAME_BYTES` bytes whose final label

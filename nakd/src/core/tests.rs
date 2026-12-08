@@ -173,7 +173,7 @@ fn a_violation_of_the_framing_or_the_header_rules_closes_the_connection() {
 #[test]
 fn a_tcp_client_without_alpn_is_refused_after_the_handshake() {
     let mut harness = Harness::new();
-    let mut config = (*build_client_tls_config(None, Arc::new(SystemClock)).unwrap()).clone();
+    let mut config = (*build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap()).clone();
     config.alpn_protocols.clear();
     let name = ServerName::try_from(SERVER_NAME).unwrap();
     let mut tls = ClientConnection::new(Arc::new(config), name).unwrap();
@@ -238,7 +238,7 @@ fn the_most_streams_of_a_connection_with_the_largest_heads_get_their_answers() {
 #[test]
 fn early_data_takes_a_read_and_an_early_action_closes_the_connection() {
     let mut harness = Harness::new();
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut first = harness.connect_quic(config.clone());
     let list = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
     assert!(matches!(harness.ask_quic(&mut first, &list), Reply::Bytes(_)));
@@ -305,7 +305,7 @@ fn a_tcp_client_that_breaks_the_mux_or_the_tls_records_reads_its_alert_in_the_fl
     ];
     for (name, breaks_record, expected) in rows {
         let mut harness = Harness::new();
-        let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+        let config = build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
         let mut tls = ClientConnection::new(config, ServerName::try_from(SERVER_NAME).unwrap()).unwrap();
         let id = harness.core.accept_link(Some(CLIENT), harness.now).unwrap().id;
         while tls.is_handshaking() {
@@ -387,7 +387,8 @@ fn the_server_stops_an_unread_body_and_resets_a_response_its_client_stopped() {
     let open_large = build_open(b"/large", 0);
 
     let mut harness = Harness::new();
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     client.write(&body_start, false);
     harness.pump_quic(&mut client);
     let mut stopped = None;
@@ -467,7 +468,7 @@ fn the_server_stops_an_unread_body_and_resets_a_response_its_client_stopped() {
 #[test]
 fn concurrent_large_quic_responses_drain_past_the_connection_send_window() {
     let mut harness = Harness::new();
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut client = harness.connect_quic(config);
     let request = build_open(b"/large", 0);
     let count = harness.core.shared().max_send_window() as usize / LARGE_IMAGE_CODE_BYTES + 2;
@@ -508,7 +509,7 @@ fn a_request_ended_before_its_declared_body_length_closes_the_connection() {
 fn ready_quic_rotates_active_transmitters_one_batch_each_and_omits_idle_connections() {
     let mut harness = Harness::new();
     let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let config = || build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = || build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let idle = harness.connect_quic_at(config(), addr(50_001));
     let mut first = harness.connect_quic_at(config(), addr(50_002));
     let mut second = harness.connect_quic_at(config(), addr(50_003));
@@ -586,7 +587,7 @@ fn one_receive_batch_drives_each_connection_once_and_both_get_their_replies() {
     let router = Router::new().action("/upload", |_| Ok(crate::router::Reply::text("stored")));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let config = || build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = || build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut first = harness.connect_quic_at(config(), addr(50_001));
     let mut second = harness.connect_quic_at(config(), addr(50_002));
     let body = vec![7u8; 6_000];
@@ -633,7 +634,7 @@ fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections
     while harness.core.poll_ready_link().is_some() {}
 
     harness.now = t0 + std::time::Duration::from_secs(5);
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut quic = harness.connect_quic(config);
     // Advance past `quinn-proto` post-handshake `max_ack_delay` and 3-PTO key-discard timers so only `IDLE_TIMEOUT` remains
     harness.now = t0 + std::time::Duration::from_secs(8);
@@ -692,7 +693,7 @@ fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections
 fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handles() {
     let mut harness = Harness::new();
     let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let config = || build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = || build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut first = harness.connect_quic_at(config(), addr(50_010));
     let _stream = first.write(&build_open(b"/large", 0), true);
     let mut out = Vec::new();
@@ -790,7 +791,7 @@ fn large_tcp_writes_yield_at_write_budget_and_requeue_until_drained() {
 #[test]
 fn stale_disk_completion_after_quic_handle_reuse_does_not_corrupt_new_connection() {
     let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let config = || build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = || build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
 
     let mut harness = Harness::new();
     harness.dir.write("old.txt", b"stale-from-first");
@@ -885,7 +886,7 @@ fn static_files_serve_multi_chunk_empty_early_data_and_single_file_assets_while_
     // 0-RTT early-data QUERY and unread request body stopped with ERR_BODY_IGNORED
     let mut harness = Harness::new();
     harness.dir.write("asset.txt", b"early-static-payload");
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut warm = harness.connect_quic(config.clone());
     let query_with_body = build_request(WIRE_OP_QUERY, b"", b"/asset.txt", b"", 500);
     let body_stream = warm.write(&[query_with_body, b"ignored".to_vec()].concat(), false);
@@ -994,7 +995,7 @@ fn a_server_on_ports_that_may_fragment_keeps_its_packets_at_the_initial_mtu() {
     for allow_mtud in [true, false] {
         let mut harness = Harness::new();
         harness.core = ServerCore::new(harness.catalog.clone(), &harness.configs, 0, allow_mtud);
-        let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+        let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
         let mut client = harness.connect_quic(config);
         assert!(matches!(harness.ask_quic(&mut client, &list), Reply::Bytes(_)));
         let peer = harness.core.quic.values().next().expect("one connection");
@@ -1162,7 +1163,7 @@ impl Harness {
     fn ask(&mut self, transport: Transport, request: &[u8]) -> Reply {
         match transport {
             Transport::Quic => {
-                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
                 let mut client = self.connect_quic(config);
                 self.ask_quic(&mut client, request)
             }
@@ -1277,7 +1278,7 @@ impl Harness {
 
     fn connect_tcp_at(&mut self, addr: SocketAddr) -> Option<TcpClient> {
         let id = self.core.accept_link(Some(addr), self.now)?.id;
-        let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+        let config = build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
         let name = ServerName::try_from(SERVER_NAME).unwrap();
         let mut client = TcpClient {
             id,

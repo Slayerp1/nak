@@ -24,8 +24,8 @@ use nak_abi::wire::{
     MUX_MAX_STREAMS, TRANSPORT_ERR_OUT_OF_MEMORY, TRANSPORT_ERR_QUIC_UNAVAILABLE, TRANSPORT_ERR_TOO_MANY_OPS,
 };
 use nak_transport::{
-    Clock, ConnectRacer, FALLBACK_DELAY, RacerAction, SystemClock, TLS_MUX_SCRATCH_BYTES, TlsMux, Transport,
-    UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_BYTES, UdpPort, UdpRecvOutcome, build_client_quic_config,
+    Clock, ConnectRacer, FALLBACK_DELAY, RacerAction, RefusedValidity, SystemClock, TLS_MUX_SCRATCH_BYTES, TlsMux,
+    Transport, UDP_RECV_BATCH_SIZE, UDP_RECV_BUFFER_BYTES, UdpPort, UdpRecvOutcome, build_client_quic_config,
     build_client_tls_config, is_read_event, is_write_event,
 };
 
@@ -582,7 +582,11 @@ impl NetLoop {
             tcp_error: None,
             last_error,
             tcp_config: configs.tcp,
+            quic_refused: configs.quic_refused,
+            tcp_refused: configs.tcp_refused,
         });
+        race.quic_refused.take();
+        race.tcp_refused.take();
         #[cfg(test)]
         if self.is_simulated {
             return Ok(race);
@@ -1215,6 +1219,22 @@ impl NetLoop {
     ) {
         origin.clear_sent(transport);
         self.retire_conn(key, conn, now);
+        let refused = match transport {
+            Transport::Quic => race.quic_refused.take(),
+            Transport::Tcp => race.tcp_refused.take(),
+        };
+        let is_pinned = |genesis: [u8; 32]| {
+            origin.pin.is_none_or(|pin| {
+                pin.host.is_none_or(|host| host.genesis == genesis)
+                    && pin.position.is_none_or(|position| position.genesis == genesis)
+            })
+        };
+        let error = match (error, refused) {
+            (AttemptError::Tls(_), Some(refused)) if is_pinned(refused.genesis) => {
+                AttemptError::Validity(refused.refusal)
+            }
+            (error, _) => error,
+        };
         match transport {
             Transport::Quic => {
                 race.quic_error = Some(error);
@@ -1421,12 +1441,18 @@ fn decide_after_lost(
     if errors.iter().flatten().any(|error| *error == AttemptError::KeyMismatch) {
         return LossVerdict::Fail(LoadError::KeyMismatch);
     }
-    if let Some(AttemptError::Tls(alert)) = errors
+    if let Some(error) = errors
         .iter()
         .flatten()
-        .find(|error| matches!(error, AttemptError::Tls(_)))
+        .find(|error| matches!(error, AttemptError::Validity(_)))
+        .or_else(|| {
+            errors
+                .iter()
+                .flatten()
+                .find(|error| matches!(error, AttemptError::Tls(_)))
+        })
     {
-        return LossVerdict::Fail(LoadError::Tls(alert.clone()));
+        return LossVerdict::Fail(error.clone().into_load_error());
     }
     let connect = errors.into_iter().flatten().find_map(|error| match error {
         AttemptError::Connect(reason) | AttemptError::Refused(reason) => Some(LoadError::Connect(reason)),
@@ -2340,6 +2366,8 @@ struct Race {
     tcp_error   : Option<AttemptError>,
     last_error  : Option<LoadError>,
     tcp_config  : Arc<rustls::ClientConfig>,
+    quic_refused: Arc<RefusedValidity>,
+    tcp_refused : Arc<RefusedValidity>,
 }
 
 impl Race {
@@ -2381,14 +2409,21 @@ impl ConfigCache {
             {
                 self.entries.remove(&oldest);
             }
-            let quic = build_client_quic_config(key.expected, Arc::clone(&self.clock))
+            let quic_refused = Arc::new(RefusedValidity::default());
+            let tcp_refused = Arc::new(RefusedValidity::default());
+            let quic = build_client_quic_config(key.expected, Arc::clone(&self.clock), Arc::clone(&quic_refused))
                 .map_err(|error| LoadError::Tls(error.to_string()))?;
-            let tcp = build_client_tls_config(key.expected, Arc::clone(&self.clock))
+            let tcp = build_client_tls_config(key.expected, Arc::clone(&self.clock), Arc::clone(&tcp_refused))
                 .map_err(|error| LoadError::Tls(error.to_string()))?;
             self.entries.insert(
                 key.clone(),
                 CachedConfig {
-                    configs: Configs { quic, tcp },
+                    configs: Configs {
+                        quic,
+                        tcp,
+                        quic_refused,
+                        tcp_refused,
+                    },
                     not_after: None,
                     last_use: 0,
                     last_identity: None,
@@ -2441,6 +2476,8 @@ struct CachedConfig {
 struct Configs {
     quic: ClientConfig,
     tcp: Arc<rustls::ClientConfig>,
+    quic_refused: Arc<RefusedValidity>,
+    tcp_refused: Arc<RefusedValidity>,
 }
 
 /// The seam of a simulated network, whose test hands in each connection attempt and moves time by hand.

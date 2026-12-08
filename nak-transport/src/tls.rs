@@ -23,7 +23,7 @@ use nak_abi::delegation::{DelegationError, DelegationSan, ParsedDelegation, pars
 use nak_abi::rotation::ChainError;
 use nak_abi::wire::ALPN_NAK_1;
 
-use crate::{DelegationCheckError, verify_delegation};
+use crate::{DelegationCheckError, VerifiedDelegation, verify_delegation};
 
 /// Maximum lifetime `rustls` assigns to stateful TLS 1.3 tickets (24 hours).
 pub(crate) const MAX_TICKET_TTL_SECS: u64 = 86_400;
@@ -33,6 +33,7 @@ const ED25519_PKCS8_V1_PREFIX: [u8; 16] = [
 ];
 const MIN_SESSION_SHARDS: usize = 16;
 const TICKETS_PER_SHARD: usize = 1024;
+const SECS_PER_DAY: u64 = 86_400;
 
 pub trait Clock: TimeProvider + TimeSource {
     /// Unix seconds since 1970-01-01 UTC, or `None` if the clock is set before 1970.
@@ -65,7 +66,55 @@ impl TimeSource for SystemClock {
 pub enum PeerDelegationError {
     CertificateCount(usize),
     Delegation(DelegationError),
-    NotValidAt(u64),
+    Validity(ValidityRefusal),
+}
+
+/// The bound of its validity that a delegation of the server misses at the time of this computer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ValidityRefusal {
+    NotYetValid { not_before: u64, now: u64 },
+    Expired { not_after: u64, now: u64 },
+}
+
+impl fmt::Display for ValidityRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotYetValid { not_before, now } => write!(
+                f,
+                "the certificate of the server is valid from {}, and the clock of this computer reads {}",
+                format_utc(*not_before),
+                format_utc(*now)
+            ),
+            Self::Expired { not_after, now } => write!(
+                f,
+                "the certificate of the server expired at {}, and the clock of this computer reads {}",
+                format_utc(*not_after),
+                format_utc(*now)
+            ),
+        }
+    }
+}
+
+/// The last delegation that a client verifier refused for its time, kept for the attempt that failed on it, since the
+/// alert of a QUIC handshake carries no dates.
+#[derive(Debug, Default)]
+pub struct RefusedValidity(Mutex<Option<RefusedDelegation>>);
+
+impl RefusedValidity {
+    pub fn take(&self) -> Option<RefusedDelegation> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn record(&self, refused: RefusedDelegation) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(refused);
+    }
+}
+
+/// A delegation refused for its time, with the genesis key of its publisher, which the caller holds against a pin.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RefusedDelegation {
+    pub refusal: ValidityRefusal,
+    pub genesis: [u8; 32],
 }
 
 // @SECURITY `take` removes tickets atomically so each ticket resumes at most one connection across all server endpoints
@@ -152,8 +201,9 @@ pub fn build_server_tls_config(
 pub fn build_client_tls_config(
     expected_publisher_key: Option<[u8; 32]>,
     clock: Arc<dyn Clock>,
+    refused: Arc<RefusedValidity>,
 ) -> Result<Arc<ClientConfig>, Error> {
-    let mut config = build_delegation_client_config(expected_publisher_key, clock)?;
+    let mut config = build_delegation_client_config(expected_publisher_key, clock, refused)?;
     config.resumption = Resumption::disabled();
     config.enable_early_data = false;
     Ok(Arc::new(config))
@@ -168,10 +218,43 @@ pub fn parse_peer_delegation<'a>(
         return Err(PeerDelegationError::CertificateCount(certs.len()));
     };
     let delegation = parse_delegation_cert(leaf).map_err(PeerDelegationError::Delegation)?;
+    if unix_secs < delegation.not_before {
+        return Err(PeerDelegationError::Validity(ValidityRefusal::NotYetValid {
+            not_before: delegation.not_before,
+            now: unix_secs,
+        }));
+    }
     if !delegation.is_valid_at(unix_secs) {
-        return Err(PeerDelegationError::NotValidAt(unix_secs));
+        return Err(PeerDelegationError::Validity(ValidityRefusal::Expired {
+            not_after: delegation.not_after,
+            now: unix_secs,
+        }));
     }
     Ok(delegation)
+}
+
+/// A time in Unix seconds as a date and a minute in UTC.
+pub fn format_utc(secs: u64) -> String {
+    let days = (secs / SECS_PER_DAY) as i64;
+    let secs_of_day = secs % SECS_PER_DAY;
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        secs_of_day / 3600,
+        secs_of_day / 60 % 60
+    )
 }
 
 pub(crate) fn build_server_quic_tls_config(
@@ -191,8 +274,9 @@ pub(crate) fn build_server_quic_tls_config(
 pub(crate) fn build_client_quic_tls_config(
     expected_publisher_key: Option<[u8; 32]>,
     clock: Arc<dyn Clock>,
+    refused: Arc<RefusedValidity>,
 ) -> Result<Arc<ClientConfig>, Error> {
-    let mut config = build_delegation_client_config(expected_publisher_key, clock)?;
+    let mut config = build_delegation_client_config(expected_publisher_key, clock, refused)?;
     config.resumption = Resumption::in_memory_sessions(1);
     config.enable_early_data = true;
     Ok(Arc::new(config))
@@ -208,6 +292,7 @@ pub(crate) fn wrap_ed25519_pkcs8(seed: &[u8; 32]) -> PrivateKeyDer<'static> {
 #[derive(Debug)]
 struct DelegationCertVerifier {
     expected_publisher_key: Option<[u8; 32]>,
+    refused: Arc<RefusedValidity>,
 }
 
 impl ServerCertVerifier for DelegationCertVerifier {
@@ -222,29 +307,34 @@ impl ServerCertVerifier for DelegationCertVerifier {
         if !intermediates.is_empty() {
             return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
         }
-        let verified = verify_delegation(end_entity, now.as_secs()).map_err(|error| {
-            Error::InvalidCertificate(match error {
-                DelegationCheckError::Malformed(_)
-                | DelegationCheckError::InvalidPublisherKey
-                | DelegationCheckError::InvalidKeyChain(ChainError::InvalidKey) => CertificateError::BadEncoding,
-                DelegationCheckError::BadSignature | DelegationCheckError::InvalidKeyChain(_) => {
-                    CertificateError::BadSignature
-                }
-                DelegationCheckError::NotYetValid { .. } => CertificateError::NotValidYet,
-                DelegationCheckError::Expired { .. } => CertificateError::Expired,
-            })
-        })?;
-        if !is_named_by(&verified.delegation, server_name) {
-            return Err(Error::InvalidCertificate(CertificateError::NotValidForName));
-        }
-        // @SECURITY `?nak-key=` names the genesis key, so a link keeps proving a publisher across its rotations
-        if self
-            .expected_publisher_key
-            .is_some_and(|key| key != verified.identity.genesis)
-        {
-            return Err(Error::InvalidCertificate(CertificateError::UnknownIssuer));
-        }
-        Ok(ServerCertVerified::assertion())
+        let now = now.as_secs();
+        let (refusal, valid_at, refused) = match verify_delegation(end_entity, now) {
+            Ok(verified) => {
+                self.check_name_and_key(&verified, server_name)?;
+                return Ok(ServerCertVerified::assertion());
+            }
+            Err(DelegationCheckError::NotYetValid { not_before }) => (
+                ValidityRefusal::NotYetValid { not_before, now },
+                not_before,
+                CertificateError::NotValidYet,
+            ),
+            Err(DelegationCheckError::Expired { not_after }) => (
+                ValidityRefusal::Expired { not_after, now },
+                not_after.saturating_sub(1),
+                CertificateError::Expired,
+            ),
+            Err(error) => return Err(Error::InvalidCertificate(map_check_error(error))),
+        };
+        // @SECURITY The dates of a refusal reach a person only for a delegation of this host and this key, so the
+        // certificate of a stranger cannot send them to change their clock
+        let verified = verify_delegation(end_entity, valid_at)
+            .map_err(|error| Error::InvalidCertificate(map_check_error(error)))?;
+        self.check_name_and_key(&verified, server_name)?;
+        self.refused.record(RefusedDelegation {
+            refusal,
+            genesis: verified.identity.genesis,
+        });
+        Err(Error::InvalidCertificate(refused))
     }
 
     fn verify_tls12_signature(
@@ -281,6 +371,33 @@ impl ServerCertVerifier for DelegationCertVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         vec![SignatureScheme::ED25519]
+    }
+}
+
+impl DelegationCertVerifier {
+    fn check_name_and_key(&self, verified: &VerifiedDelegation<'_>, server_name: &ServerName<'_>) -> Result<(), Error> {
+        if !is_named_by(&verified.delegation, server_name) {
+            return Err(Error::InvalidCertificate(CertificateError::NotValidForName));
+        }
+        // @SECURITY `?nak-key=` names the genesis key, so a link keeps proving a publisher across its rotations
+        if self
+            .expected_publisher_key
+            .is_some_and(|key| key != verified.identity.genesis)
+        {
+            return Err(Error::InvalidCertificate(CertificateError::UnknownIssuer));
+        }
+        Ok(())
+    }
+}
+
+fn map_check_error(error: DelegationCheckError) -> CertificateError {
+    match error {
+        DelegationCheckError::Malformed(_)
+        | DelegationCheckError::InvalidPublisherKey
+        | DelegationCheckError::InvalidKeyChain(ChainError::InvalidKey) => CertificateError::BadEncoding,
+        DelegationCheckError::BadSignature | DelegationCheckError::InvalidKeyChain(_) => CertificateError::BadSignature,
+        DelegationCheckError::NotYetValid { .. } => CertificateError::NotValidYet,
+        DelegationCheckError::Expired { .. } => CertificateError::Expired,
     }
 }
 
@@ -332,8 +449,12 @@ fn build_leaf_server_config(
 fn build_delegation_client_config(
     expected_publisher_key: Option<[u8; 32]>,
     clock: Arc<dyn Clock>,
+    refused: Arc<RefusedValidity>,
 ) -> Result<ClientConfig, Error> {
-    let verifier = Arc::new(DelegationCertVerifier { expected_publisher_key });
+    let verifier = Arc::new(DelegationCertVerifier {
+        expected_publisher_key,
+        refused,
+    });
     let mut config = ClientConfig::builder_with_details(Arc::new(default_provider()), clock)
         .with_protocol_versions(&[&TLS13])?
         .dangerous()

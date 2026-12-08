@@ -920,7 +920,7 @@ impl ServerCore {
                 Some(Err(error)) => self.fail_upstream(
                     id,
                     TRANSPORT_ERR_PROTOCOL_ERROR,
-                    format!("a response head that fails its check ({error:?})"),
+                    format!("a response head with {error}"),
                     now,
                 ),
                 Some(Ok(header)) => self.answer_upstream_head(id, &header, now),

@@ -206,7 +206,7 @@ fn the_forwarded_request_carries_the_path_verbatim_the_client_ip_and_the_early_m
         assert_eq!(client.relay(&mut harness, key, id, &up), Seen::Done(up));
     }
 
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut warm = harness.connect_quic(config.clone());
     assert!(matches!(
         harness.ask_quic(&mut warm, &build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0)),
@@ -2698,5 +2698,5 @@ pub(super) fn read_forwarded_header(forwarded: &[u8]) -> RequestHeader {
 }
 
 fn build_quic_config() -> ClientConfig {
-    build_client_quic_config(None, Arc::new(SystemClock)).unwrap()
+    build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap()
 }

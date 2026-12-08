@@ -18,7 +18,7 @@ use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{MAX_CATALOG_BYTES, is_valid_slug};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
-const ROOT_STEM: &str = "index";
+pub(crate) const ROOT_STEM: &str = "index";
 const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 const NUMBERED_DEVICE_PREFIXES: [&str; 2] = ["COM", "LPT"];
 const DEVICE_NUMBERS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"];
@@ -248,7 +248,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
     }
     let image = fs::read(path).map_err(|error| error.to_string())?;
     let sha256: [u8; 32] = Sha256::digest(&image).into();
-    let envelope = parse_nak_envelope(&image).map_err(|error| format!("{error:?}"))?;
+    let envelope = parse_nak_envelope(&image).map_err(|error| error.to_string())?;
     let payload_hash: [u8; 32] = Sha256::digest(envelope.payload).into();
     let identity = verify_signed_manifest(
         &envelope.header,
@@ -257,7 +257,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         envelope.key_chain,
     )
     .map_err(|error| match error {
-        ManifestCheckError::InvalidKeyChain(error) => format!("invalid key chain ({error:?})"),
+        ManifestCheckError::InvalidKeyChain(error) => format!("its key chain {error}"),
         _ => "invalid Ed25519 signature".to_owned(),
     })?;
     let header = envelope.header;

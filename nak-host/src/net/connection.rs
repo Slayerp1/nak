@@ -22,7 +22,7 @@ use rustls_pki_types::CertificateDer;
 use nak_abi::wire::MAX_STREAM_CHUNK_BYTES;
 use nak_transport::{
     KEEP_ALIVE_INTERVAL, MuxEvent, PeerDelegationError, TcpMux, TlsMux, TlsMuxError, Transport, UdpPort,
-    parse_peer_delegation, rearm_writable,
+    ValidityRefusal, parse_peer_delegation, rearm_writable,
 };
 
 use super::{LoadError, PublisherChain};
@@ -39,6 +39,7 @@ pub(super) enum AttemptError {
     KeyMismatch,
     PinRefused(LoadError),
     Tls(String),
+    Validity(ValidityRefusal),
     Connect(String),
     Refused(String),
 }
@@ -49,6 +50,7 @@ impl AttemptError {
             Self::KeyMismatch => LoadError::KeyMismatch,
             Self::PinRefused(error) => error,
             Self::Tls(alert) => LoadError::Tls(alert),
+            Self::Validity(refusal) => LoadError::Validity(refusal),
             Self::Connect(reason) | Self::Refused(reason) => LoadError::Connect(reason),
         }
     }
@@ -809,7 +811,7 @@ fn classify_link_error(error: TlsMuxError) -> AttemptError {
     match error {
         TlsMuxError::Tls(error) => classify_tls_error(&error),
         TlsMuxError::NoApplicationProtocol => classify_tls_error(&rustls::Error::NoApplicationProtocol),
-        TlsMuxError::Mux(error) => AttemptError::Connect(format!("{error:?}")),
+        TlsMuxError::Mux(error) => AttemptError::Connect(error.to_string()),
         TlsMuxError::Closed => AttemptError::Connect("server closed the connection".to_owned()),
         TlsMuxError::Io(error) => AttemptError::Connect(error.to_string()),
     }
@@ -914,7 +916,7 @@ fn read_tcp_delegation(tls: &rustls::Connection, unix_secs: u64) -> Result<(Publ
 
 fn parse_delegation_keys(certs: &[CertificateDer<'_>], unix_secs: u64) -> Result<(PublisherChain, u64), AttemptError> {
     let delegation = parse_peer_delegation(certs, unix_secs).map_err(|error| match error {
-        PeerDelegationError::NotValidAt(_) => AttemptError::Tls("CertificateExpired".to_owned()),
+        PeerDelegationError::Validity(refusal) => AttemptError::Validity(refusal),
         _ => AttemptError::Tls("BadCertificate".to_owned()),
     })?;
     Ok((

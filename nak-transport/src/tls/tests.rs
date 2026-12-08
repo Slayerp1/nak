@@ -8,7 +8,8 @@ use nak_abi::rotation::MAX_KEY_ROTATIONS;
 
 use super::*;
 use crate::test_support::{
-    NOT_AFTER, NOW, SERVER_KEY, TICKET_CAPACITY, TestClock, build_leaf, build_rotated_key, build_rotated_leaf,
+    NOT_AFTER, NOT_BEFORE, NOW, SERVER_KEY, TICKET_CAPACITY, TestClock, build_leaf, build_rotated_key,
+    build_rotated_leaf,
 };
 
 #[test]
@@ -37,7 +38,7 @@ fn a_server_serves_a_leaf_with_a_key_chain_that_proves_the_genesis_key_and_not_t
             ),
         ];
         for (name, link_key, expected) in rows {
-            let client = build_client_tls_config(link_key, clock.clone()).unwrap();
+            let client = build_client_tls_config(link_key, clock.clone(), Arc::default()).unwrap();
             assert_eq!(
                 find_handshake_error(&client, &server),
                 expected,
@@ -82,9 +83,9 @@ fn a_repeat_tcp_connection_does_not_resume_and_a_tcp_server_does_not_issue_a_tic
         }
         .unwrap();
         let client = if is_quic_client {
-            build_client_quic_tls_config(None, clock)
+            build_client_quic_tls_config(None, clock, Arc::default())
         } else {
-            build_client_tls_config(None, clock)
+            build_client_tls_config(None, clock, Arc::default())
         }
         .unwrap();
         run_handshake(&client, &server);
@@ -154,6 +155,52 @@ fn a_store_refuses_and_drops_its_tickets_while_the_clock_reads_before_1970() {
     assert_eq!(store.take(&[1; 32]), None);
     clock.set(Some(NOW));
     assert_eq!(store.take(&[1; 32]), None);
+}
+
+#[test]
+fn a_client_keeps_the_bound_of_the_delegation_that_its_time_misses() {
+    let server = build_server_tls_config(build_leaf(), &SERVER_KEY, TestClock::new(NOW)).unwrap();
+    for (time, expected) in [
+        (
+            NOT_BEFORE - 1,
+            ValidityRefusal::NotYetValid {
+                not_before: NOT_BEFORE,
+                now: NOT_BEFORE - 1,
+            },
+        ),
+        (
+            NOT_AFTER,
+            ValidityRefusal::Expired {
+                not_after: NOT_AFTER,
+                now: NOT_AFTER,
+            },
+        ),
+    ] {
+        let refused = Arc::new(RefusedValidity::default());
+        let client = build_client_tls_config(None, TestClock::new(time), refused.clone()).unwrap();
+        assert!(find_handshake_error(&client, &server).is_some(), "{expected:?}");
+        assert_eq!(refused.take().map(|refused| refused.refusal), Some(expected));
+        assert_eq!(refused.take(), None);
+    }
+    let refused = Arc::new(RefusedValidity::default());
+    let client = build_client_tls_config(Some([0x77; 32]), TestClock::new(NOT_AFTER), refused.clone()).unwrap();
+    assert_eq!(
+        find_handshake_error(&client, &server),
+        Some(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+    );
+    assert_eq!(refused.take(), None);
+}
+
+#[test]
+fn a_utc_date_reads_the_calendar_across_leap_days() {
+    for (secs, date) in [
+        (0, "1970-01-01 00:00 UTC"),
+        (951_782_400, "2000-02-29 00:00 UTC"),
+        (1_795_741_140, "2026-11-27 00:59 UTC"),
+        (4_107_542_400, "2100-03-01 00:00 UTC"),
+    ] {
+        assert_eq!(format_utc(secs), date, "{secs}");
+    }
 }
 
 fn run_handshake(client_config: &Arc<ClientConfig>, server_config: &Arc<ServerConfig>) -> Option<HandshakeKind> {

@@ -96,6 +96,17 @@ impl NakVerifyError {
     }
 }
 
+impl fmt::Display for NakVerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Envelope(error) => error.fmt(f),
+            Self::InvalidPubkey => f.write_str("its publisher key is not a valid Ed25519 key"),
+            Self::BadSignature => f.write_str("its signature does not match its contents"),
+            Self::InvalidKeyChain(error) => write!(f, "its key chain {error}"),
+        }
+    }
+}
+
 /// A `.nak` image whose envelope, header caps, TLV records and Ed25519 signature were verified.
 // @SECURITY The fields are private, so `verify_nak` is the only constructor of this type.
 pub struct VerifiedNak<'a> {
@@ -176,11 +187,24 @@ impl fmt::Display for SandboxTrap {
                 is_write,
             } => write!(
                 f,
-                "MemoryAccessViolation {{ address: 0x{address:08x}, size: 0x{size:08x}, is_write: {is_write} }}"
+                "the app {} {size} {} at 0x{address:08x}, outside its memory",
+                if *is_write { "wrote" } else { "read" },
+                if *size == 1 { "byte" } else { "bytes" }
             ),
-            Self::InvalidCodeTarget(target) => write!(f, "InvalidCodeTarget(0x{target:08x})"),
-            Self::OutOfFuel { .. } => f.write_str("OutOfFuel"),
-            _ => write!(f, "{self:?}"),
+            Self::InvalidCodeTarget(target) => write!(f, "the app jumped to 0x{target:08x}, which is not code"),
+            Self::IllegalInstruction(word) => {
+                write!(f, "the app ran the instruction 0x{word:08x}, which nak does not run")
+            }
+            Self::GuestPanic => f.write_str("the app panicked"),
+            Self::UnsupportedSyscall(number) => {
+                write!(
+                    f,
+                    "the app asked for the system call {number}, which nak does not offer"
+                )
+            }
+            Self::OutOfFuel { instruction_limit } => {
+                write!(f, "one render() of the app ran past {instruction_limit} instructions")
+            }
         }
     }
 }

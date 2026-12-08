@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::iter;
 use std::mem;
@@ -42,7 +42,7 @@ use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, FrameSymbol, find_fault_symbols, read_fault_symbols};
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TooltipState;
-use crate::typed_address::TypedAddress;
+use crate::typed_address::{TypedAddress, has_nak_suffix};
 use guest_net::RequestError;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
@@ -366,11 +366,13 @@ impl View {
     }
 
     pub fn open_file(path: &Path, route: &str) -> Result<Self, String> {
-        Self::load_file(path, route).map_err(|error| format!("{}: {error}", path.display()))
+        let path = find_image_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::load_file(&path, route).map_err(|error| format!("{}: {error}", path.display()))
     }
 
     /// The guest of the file at `path` started at `route`, or a failure page of that address that Reload opens again.
     pub fn open_file_or_failure(path: &Path, route: &str) -> Self {
+        let path = &find_image_file(path).unwrap_or_else(|_| path.to_path_buf());
         Self::load_file(path, route).unwrap_or_else(|error| {
             let address = GuestAddress::File {
                 path: path.to_path_buf(),
@@ -415,6 +417,15 @@ impl View {
             ViewSource::Address { address, .. } => address.format(),
             ViewSource::Page(page) => Cow::Borrowed(page.address()),
             ViewSource::Catalog(catalog) => Cow::Owned(catalog.remote.to_string()),
+        }
+    }
+
+    pub fn format_address_without_key(&self) -> Cow<'_, str> {
+        match &self.source {
+            ViewSource::Guest(guest) => guest.address.format_without_key(),
+            ViewSource::Address { address, .. } => address.format_without_key(),
+            ViewSource::Page(page) => Cow::Borrowed(page.address()),
+            ViewSource::Catalog(catalog) => Cow::Owned(catalog.remote.format_without_key()),
         }
     }
 
@@ -2597,6 +2608,10 @@ impl View {
         }
     }
 
+    pub fn has_failed_load(&self) -> bool {
+        matches!(self.state, ViewState::Failed(ViewError::Load(_)))
+    }
+
     pub fn build_banner(&self) -> Option<Banner> {
         if self.find_pin_failure().is_some() {
             return None;
@@ -2604,25 +2619,17 @@ impl View {
         let text = match &self.state {
             ViewState::Running { .. } | ViewState::Loading { .. } => return None,
             ViewState::Throttled => format!(
-                "the guest is unresponsive, {HOT_FRAMES_BEFORE_THROTTLE} frames in a row used over 90 % of its instruction budget"
+                "the app is unresponsive, {HOT_FRAMES_BEFORE_THROTTLE} frames in a row used over 90 % of its instruction budget"
             ),
             ViewState::Failed(ViewError::Guest(fault)) => {
-                let stop = format!(
-                    "the guest stopped with {} at {}",
-                    fault.trap,
-                    self.format_location(fault.pc)
-                );
-                match fault.trap {
-                    SandboxTrap::OutOfFuel { instruction_limit } => {
-                        format!("{stop}, one render() ran past {instruction_limit} instructions")
-                    }
-                    _ => stop,
-                }
+                format!("{}, at {}", fault.trap, self.format_location(fault.pc))
             }
             ViewState::Failed(ViewError::Layout(error)) => {
-                format!("the guest frame fails layout: {error}")
+                format!("the frame of the app fails layout: {error}")
             }
-            ViewState::Failed(ViewError::Load(error)) => error.to_string(),
+            ViewState::Failed(ViewError::Load(error)) => {
+                format!("{} did not load, {error}", self.format_address_without_key())
+            }
             ViewState::Failed(ViewError::Request(error)) => error.to_string(),
         };
         let tone = if self.state == ViewState::Throttled {
@@ -2682,10 +2689,11 @@ impl View {
     }
 
     fn load_file(path: &Path, route: &str) -> Result<Self, LoadError> {
-        let image = read_image_file(path)?;
+        let path = find_image_file(path)?;
+        let image = read_image_file(&path)?;
         let created = create_instance(&image, None)?;
         let address = GuestAddress::File {
-            path: path.to_path_buf(),
+            path,
             route: route.to_owned(),
         };
         let mut view = Self::new(address, image, created, None, KeyStatus::File);
@@ -3645,6 +3653,13 @@ impl GuestAddress {
         }
     }
 
+    fn format_without_key(&self) -> Cow<'_, str> {
+        match self {
+            Self::File { path, .. } => path.to_string_lossy(),
+            Self::Remote(remote) => Cow::Owned(remote.format_without_key()),
+        }
+    }
+
     fn format_guest_route(&self, slug: &str) -> String {
         match self {
             Self::File { route, .. } => route.clone(),
@@ -3701,10 +3716,7 @@ impl Guest {
     }
 
     pub fn format_address_without_key(&self) -> Cow<'_, str> {
-        match &self.address {
-            GuestAddress::File { path, .. } => path.to_string_lossy(),
-            GuestAddress::Remote(remote) => Cow::Owned(remote.format_without_key()),
-        }
+        self.address.format_without_key()
     }
 
     pub fn address(&self) -> &GuestAddress {
@@ -4209,17 +4221,38 @@ impl FaultFrame {
     }
 }
 
+fn find_image_file(path: &Path) -> Result<PathBuf, LoadError> {
+    let find_with_suffix = || {
+        let mut with_suffix = path.as_os_str().to_os_string();
+        with_suffix.push(NAK_FILE_SUFFIX);
+        let with_suffix = PathBuf::from(with_suffix);
+        let has_suffix = has_nak_suffix(path.as_os_str().as_encoded_bytes());
+        (!has_suffix && with_suffix.is_file()).then_some(with_suffix)
+    };
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => find_with_suffix().ok_or(LoadError::Folder),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            find_with_suffix().ok_or_else(|| LoadError::File(error.to_string()))
+        }
+        Err(error) => Err(LoadError::File(error.to_string())),
+    }
+}
+
 fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
     let cannot_read = |error: io::Error| LoadError::File(error.to_string());
     let file = File::open(path).map_err(cannot_read)?;
+    let size = file.metadata().map_err(cannot_read)?.len();
+    if size > MAX_IMAGE_BYTES {
+        return Err(LoadError::TooLarge(size));
+    }
     let mut image = Vec::new();
     (&file)
         .take(MAX_IMAGE_BYTES + 1)
         .read_to_end(&mut image)
         .map_err(cannot_read)?;
     if image.len() as u64 > MAX_IMAGE_BYTES {
-        let size = file.metadata().map_err(cannot_read)?.len();
-        return Err(LoadError::TooLarge(size));
+        return Err(LoadError::TooLarge(image.len() as u64));
     }
     Ok(image)
 }

@@ -105,8 +105,8 @@ mod os {
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::Shell::{
-        FOLDERID_Downloads, SEE_MASK_FLAG_LOG_USAGE, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-        SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW,
+        FOLDERID_Downloads, SE_ERR_NOASSOC, SEE_MASK_FLAG_LOG_USAGE, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+        SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -116,6 +116,7 @@ mod os {
     const DATA_HOME_VARIABLE: &str = "LOCALAPPDATA";
     const SHELL_OPEN_OPERATION: &str = "open";
     const SHELL_EXECUTE_ERROR_LIMIT: usize = 32;
+    const WIN32_SHELL_CODES: [usize; 5] = [2, 3, 5, 8, 11];
     const ACCOUNT_NAME_CAPACITY: usize = 256;
     // TOKEN_USER and a SID of the largest size, 68 bytes, fit in 16 words of 8 bytes
     const TOKEN_USER_BUFFER_WORDS: usize = 16;
@@ -206,11 +207,26 @@ mod os {
                 SW_SHOWNORMAL,
             )
         };
-        if instance as usize > SHELL_EXECUTE_ERROR_LIMIT {
-            return Ok(());
+        match instance as usize {
+            code if code > SHELL_EXECUTE_ERROR_LIMIT => Ok(()),
+            code if code == SE_ERR_NOASSOC as usize => Err(format!(
+                "cannot open {}, no program is set to open this kind of file",
+                path.display()
+            )),
+            code if WIN32_SHELL_CODES.contains(&code) => Err(format!(
+                "cannot open {}: {}",
+                path.display(),
+                io::Error::from_raw_os_error(code as i32)
+            )),
+            0 => Err(format!(
+                "cannot open {}, the computer ran out of memory",
+                path.display()
+            )),
+            code => Err(format!(
+                "cannot open {}, the shell returned the code {code}",
+                path.display()
+            )),
         }
-        let error = io::Error::last_os_error();
-        Err(format!("cannot open {}: {error}", path.display()))
     }
 
     pub(in super::super) fn classify_owner(owner: &Sid, user: &Sid) -> FolderOwner {
@@ -284,6 +300,9 @@ mod os {
         }
         match (is_opened, error.raw_os_error()) {
             (true, _) => Ok(()),
+            (false, Some(0) | None) if info.hInstApp as usize == SE_ERR_NOASSOC as usize => Err(format!(
+                "cannot open {url}, no program is set to open this kind of address"
+            )),
             (false, Some(0) | None) => Err(format!(
                 "cannot open {url}, the shell returned the code {}",
                 info.hInstApp as usize

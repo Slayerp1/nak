@@ -25,6 +25,7 @@ use nak_abi::wire::{
 };
 #[cfg(test)]
 use nak_transport::Clock;
+use nak_transport::ValidityRefusal;
 use net_loop::Command;
 #[cfg(not(test))]
 use net_loop::NetLoop;
@@ -235,6 +236,7 @@ pub enum Fetched {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
     File(String),
+    Folder,
     TooLarge(u64),
     Resolve(String),
     Connect(String),
@@ -246,6 +248,7 @@ pub enum LoadError {
     NotFound,
     Protocol(String),
     Tls(String),
+    Validity(ValidityRefusal),
     KeyMismatch,
     PublisherMismatch,
     Verify(NakVerifyError),
@@ -286,10 +289,12 @@ impl LoadError {
             Self::NotFound => TRANSPORT_ERR_NOT_FOUND,
             Self::Protocol(_) => TRANSPORT_ERR_PROTOCOL_ERROR,
             Self::File(_)
+            | Self::Folder
             | Self::TooLarge(_)
             | Self::Resolve(_)
             | Self::Connect(_)
             | Self::Tls(_)
+            | Self::Validity(_)
             | Self::KeyMismatch
             | Self::PublisherMismatch
             | Self::Verify(_)
@@ -306,6 +311,7 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::File(error) => write!(f, "failed to read file: {error}"),
+            Self::Folder => f.write_str("a folder, and nak opens .nak files"),
             Self::TooLarge(size) => write!(
                 f,
                 "app image is {size} bytes, exceeding the {MAX_IMAGE_BYTES}-byte limit"
@@ -313,16 +319,17 @@ impl fmt::Display for LoadError {
             Self::Resolve(error) => write!(f, "failed to resolve host: {error}"),
             Self::Connect(error) => write!(f, "failed to connect to server: {error}"),
             Self::Io(error) => write!(f, "connection error: {error}"),
-            Self::TimedOut => f.write_str("request timed out waiting for app image"),
-            Self::Truncated => f.write_str("server closed the stream before sending the full app image"),
+            Self::TimedOut => f.write_str("the server did not answer in time"),
+            Self::Truncated => f.write_str("the server closed the stream before the whole answer"),
             Self::Busy => f.write_str("server is too busy to handle the request"),
             Self::NotFound => f.write_str("app was not found at this path"),
             Self::Protocol(error) => write!(f, "nak/1 protocol error: {error}"),
             Self::Tls(alert) => write!(f, "TLS handshake failed ({alert})"),
+            Self::Validity(refusal) => refusal.fmt(f),
             Self::KeyMismatch => f.write_str("server delegation key does not match the pinned nak-key in the URL"),
             Self::PublisherMismatch => f.write_str("app signature key does not match the server's publisher key"),
             Self::Verify(error) if error.needs_newer_nak() => f.write_str("this app requires a newer version of nak"),
-            Self::Verify(error) => write!(f, "app verification failed: {error:?}"),
+            Self::Verify(error) => error.fmt(f),
             Self::Sandbox(error) => write!(f, "failed to initialize guest sandbox: {error}"),
             Self::PinStore(PinStoreError::Damaged(reason)) => {
                 write!(f, "the saved keys cannot be read: {reason}")

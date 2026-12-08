@@ -32,7 +32,8 @@ fn a_stream_opens_with_the_chunks_its_handler_pushed_and_an_error_answers_withou
             Err(AppError::new(7).with_body(CONTENT_UTF8, "no room"))
         });
     let mut harness = Harness::with_router(ServerLimits::default(), router);
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
 
     harness.hold_jobs = true;
     let stream = client.write(&build_stream(b"/feed"), true);
@@ -67,7 +68,8 @@ fn a_stream_opens_with_the_chunks_its_handler_pushed_and_an_error_answers_withou
 fn a_writer_refuses_an_oversized_message_and_a_full_queue_and_takes_a_chunk_of_zero_bytes_without_a_wake() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let stream = open_quic_room(&mut harness, &mut client);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
@@ -109,7 +111,8 @@ fn a_writer_answers_busy_while_the_gates_are_closed_and_sends_while_its_ip_holds
         harness.core.shared().rules().ip_cap,
         MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_BYTES
     );
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     open_quic_room(&mut harness, &mut client);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
@@ -175,7 +178,7 @@ fn a_stream_chunk_passes_to_its_peer_without_a_second_count_on_the_share_of_its_
 fn a_dropped_writer_ends_its_stream_with_a_fin_after_its_queued_chunks_and_on_an_empty_queue() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
 
     let queued = open_quic_room(&mut harness, &mut quic);
     let writer = hub.lock().unwrap().pop().unwrap();
@@ -208,7 +211,7 @@ fn a_dropped_writer_ends_its_stream_with_a_fin_after_its_queued_chunks_and_on_an
 fn a_stop_after_the_stream_opened_frees_its_queue_and_its_writer_reads_closed() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let stream = open_quic_room(&mut harness, &mut quic);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
@@ -238,7 +241,7 @@ fn a_stop_after_the_stream_opened_frees_its_queue_and_its_writer_reads_closed() 
 fn a_connection_opens_130_quiet_rooms_one_after_another_and_each_room_it_leaves_frees_its_slot() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let mut tcp = harness.connect_tcp();
     for _ in 0..ROOMS {
         let stream = open_quic_room(&mut harness, &mut quic);
@@ -261,7 +264,8 @@ fn a_connection_opens_130_quiet_rooms_one_after_another_and_each_room_it_leaves_
 fn a_stop_while_the_stream_handler_runs_holds_the_stream_slot_until_the_handler_returns() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     harness.hold_jobs = true;
     let stream = client.write(&build_stream(b"/room"), true);
     harness.pump_quic(&mut client);
@@ -287,7 +291,8 @@ fn a_stop_while_the_stream_handler_runs_holds_the_stream_slot_until_the_handler_
 fn a_burst_of_pushes_sends_one_stream_ready_and_a_push_after_the_drain_sends_a_second() {
     let hub = Hub::default();
     let mut harness = Harness::with_router(ServerLimits::default(), build_hub_router(&hub));
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     let stream = open_quic_room(&mut harness, &mut client);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
@@ -318,7 +323,8 @@ fn a_writer_reads_busy_while_its_client_holds_back_its_acks_long_before_two_mib_
         },
         build_hub_router(&hub),
     );
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     open_quic_room(&mut harness, &mut client);
     let writer = hub.lock().unwrap().pop().unwrap();
     harness.hold_jobs = true;
@@ -385,7 +391,8 @@ fn a_stream_chunk_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
         let expected = [chunk.as_slice(), &chunk].concat();
 
         // Two chunks pass the window of 512 KiB, so the server keeps the rest of the second until the client reads
-        let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+        let mut quic =
+            harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
         let stream = open_quic_room(&mut harness, &mut quic);
         let writer = hub.lock().unwrap().pop().unwrap();
         for _ in 0..2 {

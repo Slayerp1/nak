@@ -11,16 +11,18 @@ use std::str;
 
 use bytes::{BufMut, Bytes, BytesMut};
 
+use nak_abi::nak_file::NAK_FILE_SUFFIX;
 use nak_abi::wire::{
     MAX_ROUTE_BYTES, META_PAIR_PREFIX_BYTES, MetaPairs, NAK_KEY_PREFIX, NAK1_WIRE_VERSION, RequestHeader,
     ResponseHeader, WireError, is_valid_slug, validate_response_header,
 };
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, ROOT_STEM};
 use crate::router::Router;
 use crate::static_files::{StaticFolder, is_safe_segment};
 
 pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response body";
+const SKIPPED_PREFIX: &str = "Skipped ";
 const REQUEST_BYTES: usize = size_of::<RequestHeader>();
 const RESPONSE_BYTES: usize = size_of::<ResponseHeader>();
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -42,11 +44,22 @@ impl Upstreams {
         static_texts: &[String],
         catalog: &Catalog,
         single_file: Option<&Path>,
+        notices: &[String],
     ) -> Result<Self, String> {
         let mut entries: Vec<Upstream> = Vec::with_capacity(texts.len());
         for text in texts {
             let upstream = parse_upstream(text)?;
             if catalog.find_app(upstream.slug.as_bytes()).is_none() {
+                let file = match &*upstream.slug {
+                    "" => format!("{ROOT_STEM}{NAK_FILE_SUFFIX}"),
+                    slug => format!("{slug}{NAK_FILE_SUFFIX}"),
+                };
+                if let Some(reason) = find_skip_reason(notices, &file) {
+                    return Err(format!(
+                        "--upstream '{text}' sends requests of {}, and {file} in the served folder was skipped, {reason}",
+                        format_app(&upstream.slug)
+                    ));
+                }
                 if upstream.slug.is_empty() {
                     return Err(format!(
                         "--upstream '{text}' sends requests of the root app, which needs index.nak in the served folder"
@@ -421,6 +434,35 @@ pub(crate) fn is_under_prefix(prefix: &str, route: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// The reason a notice of the catalog gives for skipping `file`, when the catalog skipped it.
+pub(crate) fn find_skip_reason<'a>(notices: &'a [String], file: &str) -> Option<&'a str> {
+    notices.iter().find_map(|notice| {
+        let (name, reason) = notice.strip_prefix(SKIPPED_PREFIX)?.split_once(" (")?;
+        let is_file = if cfg!(windows) {
+            name.eq_ignore_ascii_case(file)
+        } else {
+            name == file
+        };
+        is_file.then(|| reason.strip_suffix(')')).flatten()
+    })
+}
+
+pub(crate) fn format_app_suffix(slug: &str) -> String {
+    if slug.is_empty() {
+        String::new()
+    } else {
+        format!(" of the app '{slug}'")
+    }
+}
+
+pub(crate) fn format_app(slug: &str) -> String {
+    if slug.is_empty() {
+        "the root app".to_owned()
+    } else {
+        format!("the app '{slug}'")
+    }
+}
+
 struct Upstream {
     slug: Box<str>,
     prefix: Option<Box<str>>,
@@ -576,14 +618,6 @@ fn parse_unix_address(flag: &str, text: &str, _path: &str) -> Result<UpstreamAdd
     Err(format!(
         "{flag} '{text}' has a unix: address, and this system does not support Unix sockets"
     ))
-}
-
-fn format_app(slug: &str) -> String {
-    if slug.is_empty() {
-        "the root app".to_owned()
-    } else {
-        format!("the app '{slug}'")
-    }
 }
 
 #[cfg(any(test, fuzzing))]

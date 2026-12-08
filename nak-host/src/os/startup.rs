@@ -165,8 +165,8 @@ mod os {
     const PCI_VENDOR_PREFIX: &str = "PCI\\VEN_";
     const VENDOR_DIGITS: usize = 4;
 
-    pub fn report_failure(message: &str, print: impl FnOnce(bool)) {
-        if !attach_and_print(print) {
+    pub fn report_failure(message: &str, shows_dialog: bool, print: impl FnOnce(bool)) {
+        if !attach_and_print(print) && shows_dialog {
             show_failure(message);
         }
     }
@@ -455,9 +455,12 @@ mod os {
     use std::collections::HashMap;
     use std::env;
     use std::fs;
-    use std::io::{self, Write};
+    use std::io::{self, IsTerminal, Write};
     use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::fs::FileTypeExt;
     use std::path::Path;
+    #[cfg(not(debug_assertions))]
+    use std::process::Command;
     use std::thread;
 
     use super::DRIVER_FILTER_VARIABLE;
@@ -479,9 +482,14 @@ mod os {
     const SOFTWARE_VULKAN_DRIVER: &str = "*lvp*";
     const WRITEBACK_CONNECTOR: &str = "-Writeback-";
     const DISCONNECTED: &str = "disconnected";
+    const DISPLAY_VARIABLES: [&str; 2] = ["DISPLAY", "WAYLAND_DISPLAY"];
+    const STDERR_LINK: &str = "/proc/self/fd/2";
 
-    pub fn report_failure(_message: &str, print: impl FnOnce(bool)) {
+    pub fn report_failure(message: &str, shows_dialog: bool, print: impl FnOnce(bool)) {
         print(true);
+        if shows_dialog && has_display() && !has_stderr_reader() {
+            show_failure(message);
+        }
     }
 
     pub fn print_to_parent_console(print: impl FnOnce(bool)) {
@@ -553,6 +561,37 @@ mod os {
         absent: Vec<&'static str>,
         idle: Vec<&'static str>,
     }
+
+    fn has_display() -> bool {
+        DISPLAY_VARIABLES
+            .iter()
+            .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+    }
+
+    fn has_stderr_reader() -> bool {
+        io::stderr().is_terminal()
+            || fs::metadata(STDERR_LINK).is_ok_and(|metadata| {
+                let file_type = metadata.file_type();
+                let has_terminal = io::stdin().is_terminal() || io::stdout().is_terminal();
+                file_type.is_fifo() || (file_type.is_file() && has_terminal)
+            })
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn show_failure(message: &str) {
+        let text = format!("--text={message}");
+        let zenity = Command::new("zenity")
+            .args(["--error", "--no-markup", "--title=nak", &text])
+            .status();
+        if zenity.is_err() {
+            let _ = Command::new("kdialog")
+                .args(["--title", "nak", "--error", message])
+                .status();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn show_failure(_message: &str) {}
 
     fn grow_file_table() {
         let Ok(null) = fs::File::open("/dev/null") else {

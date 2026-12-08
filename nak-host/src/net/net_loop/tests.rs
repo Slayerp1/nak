@@ -10,7 +10,7 @@ use nak_abi::wire::{
     TRANSPORT_ERR_RESET_OR_TRUNCATED, WIRE_OP_QUERY,
 };
 use nak_pack::{build_delegation, derive_pubkey};
-use nak_transport::{FALLBACK_DELAY, build_server_tls_config};
+use nak_transport::{FALLBACK_DELAY, ValidityRefusal, build_server_tls_config};
 
 use super::*;
 use crate::net::job::LOAD_TIMEOUT;
@@ -18,7 +18,7 @@ use crate::net::test_support::{bind_silent_port, build_host_pin, build_pin};
 use crate::net::{KeySource, NetEventKind};
 use crate::sandbox::test_support::TEST_KEY;
 
-use tcp_peer::{ClientRig, TcpPeer};
+use tcp_peer::{ClientRig, SECS_PER_DAY, TcpPeer};
 
 mod calls;
 mod hostile;
@@ -42,6 +42,7 @@ fn a_lost_address_reports_a_tls_failure_and_moves_on_with_the_tcp_error_after_a_
     let tls = |alert: &str| Some(AttemptError::Tls(alert.to_owned()));
     let connect = |reason: &str| Some(AttemptError::Connect(reason.to_owned()));
     let earlier = Some(LoadError::Connect("earlier".to_owned()));
+    let expired = ValidityRefusal::Expired { not_after: 1, now: 2 };
     let refused = LoadError::PinMismatch {
         saved: build_host_pin(OTHER_KEY),
         shown: [3; 32],
@@ -68,6 +69,13 @@ fn a_lost_address_reports_a_tls_failure_and_moves_on_with_the_tcp_error_after_a_
             tls("CertificateExpired"),
             None,
             LossVerdict::Fail(LoadError::Tls("CertificateExpired".to_owned())),
+        ),
+        (
+            "the dates of a delegation on QUIC before another TLS error on TCP",
+            Some(AttemptError::Validity(expired)),
+            tls("BadCertificate"),
+            None,
+            LossVerdict::Fail(LoadError::Validity(expired)),
         ),
         (
             "a TLS error on QUIC",
@@ -457,6 +465,49 @@ fn a_pin_mismatch_on_the_first_address_fails_at_once_and_leaves_the_next_address
     assert_eq!(second.session_count(), 0);
 }
 
+// Catches a refusal for the time of the delegation that reaches the person without its dates, and the dates of a key
+// other than the pinned one, which would send the person to their clock on the word of a stranger
+#[test]
+fn a_delegation_outside_its_dates_fails_the_load_with_those_dates_for_the_pinned_key_only() {
+    let unix_secs = SystemClock.unix_secs().unwrap();
+    let expired = (unix_secs - 2 * SECS_PER_DAY, unix_secs - SECS_PER_DAY);
+    let rows = [
+        (expired, None),
+        ((unix_secs + SECS_PER_DAY, unix_secs + 2 * SECS_PER_DAY), None),
+        (expired, Some(build_pin(OTHER_KEY))),
+    ];
+    for ((not_before, not_after), pin) in rows {
+        let mut rig = ClientRig::start(Instant::now());
+        rig.tcp = TcpPeer::start_valid_within(not_before, not_after);
+        let key = build_peer_key(rig.tcp.address);
+        let race = (rig.net_loop)
+            .start_race(&key, rig.tcp.address, VecDeque::new(), None, rig.now)
+            .unwrap();
+        let origin = Origin {
+            jobs: vec![rig.create_job(1)],
+            phase: Phase::Racing(race),
+            pin,
+            busy_tokens: BUSY_BUCKET_HALVES,
+            quic_lost_at: None,
+        };
+        rig.net_loop.origins.insert(key, origin);
+        rig.run_until(|rig| rig.loads_len() == 1);
+        let results = rig.take_results();
+        if pin.is_some() {
+            assert!(matches!(results[..], [(1, Err(LoadError::Tls(_)))]), "{results:?}");
+            continue;
+        }
+        let is_dated = match &results[..] {
+            [(1, Err(LoadError::Validity(ValidityRefusal::Expired { not_after: bound, .. })))] => *bound == not_after,
+            [(1, Err(LoadError::Validity(ValidityRefusal::NotYetValid { not_before: bound, .. })))] => {
+                *bound == not_before
+            }
+            _ => false,
+        };
+        assert!(is_dated, "{results:?}");
+    }
+}
+
 // Catches a pin that reaches a racing origin on a config of another key and races on, and a resolving origin that a
 // pinned job sends to a second lookup
 #[test]
@@ -557,7 +608,7 @@ impl FloodingPeer {
 fn build_tcp_conn(now: Instant) -> (Conn, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let name = ServerName::try_from("127.0.0.1").unwrap();
     let tls = ClientConnection::new(config, name).unwrap();
     let tcp = TcpConn::new(Token(FIRST_TCP), socket, TlsMux::new(tls, now), now);
@@ -610,7 +661,8 @@ fn spawn_flooding_peer(flood: usize) -> FloodingPeer {
 }
 
 fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> Token {
-    let config = build_client_tls_config(Some(derive_pubkey(&TEST_KEY)), Arc::new(SystemClock)).unwrap();
+    let config =
+        build_client_tls_config(Some(derive_pubkey(&TEST_KEY)), Arc::new(SystemClock), Arc::default()).unwrap();
     let conn = net_loop
         .connect_tcp(address, config, "127.0.0.1", Instant::now())
         .unwrap();

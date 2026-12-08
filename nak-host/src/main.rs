@@ -119,6 +119,7 @@ const FLAGS: [Flag; 17] = [
 fn main() -> ExitCode {
     encoded_images::install_panic_hook();
     let timer = StartupTimer::start();
+    let mut shows_dialog = true;
     let result = match parse_options(env::args_os().skip(1).collect()) {
         Ok(Action::PrintHelp) => {
             print_text(format_help);
@@ -144,6 +145,7 @@ fn main() -> ExitCode {
         }
         Ok(Action::Uninstall) => os::install::uninstall(),
         Ok(Action::Open(options)) => {
+            shows_dialog = options.screenshot.is_none() && !options.measure_startup && !options.measure_resize;
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
             let has_display_filter = unsafe { os::startup::prepare(options.name_of_gpu.is_none()) };
             let ran = run(options, has_display_filter, timer);
@@ -151,14 +153,16 @@ fn main() -> ExitCode {
             ran
         }
         Err(error) => {
-            report_error(&error.to_string(), |has_colors| format_usage_error(&error, has_colors));
+            report_error(&error.to_string(), true, |has_colors| {
+                format_usage_error(&error, has_colors)
+            });
             return ExitCode::from(USAGE_EXIT_CODE);
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            report_error(&message, |has_colors| {
+            report_error(&message, shows_dialog, |has_colors| {
                 let label = paint(ERROR_LABEL, ERROR_STYLE, has_colors);
                 format!("{label} {message}\n")
             });
@@ -187,7 +191,14 @@ fn run(mut options: Options, has_display_filter: bool, mut timer: StartupTimer) 
     let mut shell = match address {
         None => Shell::new(View::from_page(HostPage::Home)),
         Some(ViewAddress::Page(page)) => Shell::new(View::from_page(page)),
-        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => Shell::new(open_guest(&path, &mut timer)?),
+        Some(ViewAddress::Guest(GuestAddress::File { path, .. }))
+            if options.measure_startup || options.measure_resize =>
+        {
+            Shell::new(open_guest(&path, &mut timer)?)
+        }
+        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => {
+            Shell::new(View::open_file_or_failure(&path, ROOT_ROUTE))
+        }
         Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => {
             let window_dir = resolve_window_data_dir(options.data_dir.as_deref());
             let shell = if window_dir.held.is_some() {
@@ -727,8 +738,8 @@ fn print_text(format_text: impl FnOnce(bool) -> String) {
     });
 }
 
-fn report_error(message: &str, format_report: impl FnOnce(bool) -> String) {
-    os::startup::report_failure(message, |has_vt| {
+fn report_error(message: &str, shows_dialog: bool, format_report: impl FnOnce(bool) -> String) {
+    os::startup::report_failure(message, shows_dialog, |has_vt| {
         let mut stderr = io::stderr();
         let report = format_report(has_vt && supports_colors(&stderr));
         let _ = stderr.write_all(report.as_bytes());

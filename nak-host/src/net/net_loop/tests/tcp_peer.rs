@@ -31,9 +31,15 @@ pub(super) struct TcpPeer {
 
 impl TcpPeer {
     pub(super) fn start() -> Self {
+        let unix_secs = SystemClock.unix_secs().unwrap();
+        Self::start_valid_within(unix_secs - 60, unix_secs + SECS_PER_DAY)
+    }
+
+    /// A peer whose delegation holds from `not_before` until `not_after` in Unix seconds.
+    pub(super) fn start_valid_within(not_before: u64, not_after: u64) -> Self {
         let (silent_udp, listener) = bind_silent_port();
         listener.set_nonblocking(true).unwrap();
-        let cert = build_test_delegation(&TEST_KEY);
+        let cert = build_dated_delegation(&TEST_KEY, not_before, not_after);
         let config = build_server_tls_config(cert, &SERVER_KEY, Arc::new(SystemClock)).unwrap();
         Self {
             address: listener.local_addr().unwrap(),
@@ -340,11 +346,15 @@ impl ClientRig {
 
 pub(super) fn build_test_delegation(publisher_key: &[u8; 32]) -> Vec<u8> {
     let unix_secs = SystemClock.unix_secs().unwrap();
+    build_dated_delegation(publisher_key, unix_secs - 60, unix_secs + SECS_PER_DAY)
+}
+
+pub(super) fn build_dated_delegation(publisher_key: &[u8; 32], not_before: u64, not_after: u64) -> Vec<u8> {
     build_delegation(
         publisher_key,
         9,
-        unix_secs - 60,
-        unix_secs + SECS_PER_DAY,
+        not_before,
+        not_after,
         derive_pubkey(&SERVER_KEY),
         &[DelegationSan::Ipv4([127, 0, 0, 1])],
     )

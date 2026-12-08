@@ -132,7 +132,7 @@ fn measure_net_nakd_new_connections_with_one_list_apps() {
         (0..samples)
             .map(|_| {
                 let mut harness = Harness::new();
-                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
                 let mut warm = Conn::Quic(harness.connect_quic(config.clone()));
                 assert_eq!(warm.ask(&mut harness, &list, &Bytes::new()), reply_len);
                 let started = Instant::now();
@@ -268,7 +268,7 @@ impl Conn {
     fn connect(harness: &mut Harness, transport: Transport, addr: SocketAddr) -> Self {
         match transport {
             Transport::Quic => {
-                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
                 Self::Quic(harness.connect_quic_at(config, addr))
             }
             Transport::Tcp => Self::Tcp(harness.connect_tcp_at(addr).expect("TCP client admitted")),

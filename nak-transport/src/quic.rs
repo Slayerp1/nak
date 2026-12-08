@@ -11,7 +11,10 @@ use quinn_proto::{
 
 use nak_abi::wire::{MAX_STREAM_CHUNK_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS};
 
-use crate::{Clock, IDLE_TIMEOUT, ServerSessionStore, build_client_quic_tls_config, build_server_quic_tls_config};
+use crate::{
+    Clock, IDLE_TIMEOUT, RefusedValidity, ServerSessionStore, build_client_quic_tls_config,
+    build_server_quic_tls_config,
+};
 
 /// Unacknowledged send window of a server connection until its handshake completes, and its floor after that.
 pub const MIN_SERVER_SEND_WINDOW: u64 = 2 << 20;
@@ -44,8 +47,9 @@ pub fn build_server_quic_config(
 pub fn build_client_quic_config(
     expected_publisher_key: Option<[u8; 32]>,
     clock: Arc<dyn Clock>,
+    refused: Arc<RefusedValidity>,
 ) -> Result<ClientConfig, rustls::Error> {
-    let tls = build_client_quic_tls_config(expected_publisher_key, clock)?;
+    let tls = build_client_quic_tls_config(expected_publisher_key, clock, refused)?;
     Ok(wrap_client_tls(tls))
 }
 

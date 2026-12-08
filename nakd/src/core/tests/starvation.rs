@@ -1813,7 +1813,7 @@ fn send_up_to_last_byte(harness: &mut Harness, client: &mut Client, request: &[u
 
 /// The QUIC config of a client that does not read, so the window of each stream stays at `window` bytes.
 fn build_window_config(window: usize) -> ClientConfig {
-    let mut config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let mut config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut transport = TransportConfig::default();
     transport
         .receive_window(VarInt::MAX)

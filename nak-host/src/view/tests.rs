@@ -3183,6 +3183,43 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     assert_eq!(view.focus_ring_index, None);
 }
 
+// Catches a dotted name read as a name with an extension, a View that keeps the typed path so its `.sym` and Reload look
+// beside another file, and a folder read as a file
+#[test]
+fn a_file_opens_as_typed_with_its_suffix_tried_once_and_a_folder_refused() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
+    let dir = env::temp_dir().join(format!("nak-open-as-typed-{}", process::id()));
+    fs::create_dir_all(dir.join("folder")).unwrap();
+    fs::create_dir_all(dir.join("source")).unwrap();
+    fs::write(dir.join("app-v1.2.nak"), &packed.image).unwrap();
+    fs::write(dir.join("source.nak"), &packed.image).unwrap();
+    let beside = View::open_file(&dir.join("source"), ROOT_ROUTE).expect("the file beside the folder opens");
+    let address = beside.guest().expect("a guest View").address();
+    assert_eq!(address, &GuestAddress::file(dir.join("source.nak")));
+    let opened = View::open_file(&dir.join("app-v1.2"), ROOT_ROUTE).expect("the suffix is tried");
+    let address = opened.guest().expect("a guest View").address();
+    assert_eq!(address, &GuestAddress::file(dir.join("app-v1.2.nak")));
+    assert_eq!(
+        View::load_file(&dir.join("folder"), ROOT_ROUTE).err(),
+        Some(LoadError::Folder)
+    );
+    let missing = View::open_file(&dir.join("missing"), ROOT_ROUTE).err().unwrap();
+    assert!(
+        missing.starts_with(&format!("{}: failed to read file", dir.join("missing").display())),
+        "{missing}"
+    );
+    assert!(!missing.contains("missing.nak"), "{missing}");
+    let failed = View::open_file_or_failure(&dir.join("folder"), ROOT_ROUTE);
+    let banner = failed.build_banner().expect("a failed load shows a banner").text;
+    let expected = format!(
+        "{} did not load, a folder, and nak opens .nak files",
+        dir.join("folder").display()
+    );
+    assert_eq!(banner, expected);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 // Catches a field that keeps the focus after a resize hides it in a compaction, so typing and Enter would reach a text the
 // page does not show
 #[test]
@@ -4461,6 +4498,9 @@ fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u3
         panic!("the guest runs out of fuel, the view is {:?}", view.state);
     };
     assert_eq!(fault.trap, SandboxTrap::OutOfFuel { instruction_limit });
+    let banner = view.build_banner().expect("a stopped guest shows a banner").text;
+    let sentence = format!("one render() of the app ran past {instruction_limit} instructions, at pc ");
+    assert!(banner.starts_with(&sentence), "{banner}");
     assert_eq!(
         timings.guest_fuel,
         RenderFuel {

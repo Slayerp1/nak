@@ -154,7 +154,7 @@ fn an_upstream_needs_an_app_of_the_catalog_and_is_the_one_dynamic_backend_of_its
     let bare = Catalog::load_folder(dir.path(), &publisher, &mut Vec::new()).unwrap();
     let parse = |catalog: &Catalog, texts: &[&str]| {
         let texts: Vec<String> = texts.iter().map(|text| (*text).to_owned()).collect();
-        Upstreams::parse(&texts, &[], catalog, None)
+        Upstreams::parse(&texts, &[], catalog, None, &[])
     };
     let rows: [(&[&str], &str); 5] = [
         (&["absent=127.0.0.1:9001"], "the app 'absent', which needs absent.nak"),
@@ -173,11 +173,18 @@ fn an_upstream_needs_an_app_of_the_catalog_and_is_the_one_dynamic_backend_of_its
         let error = parse(&bare, texts).err().unwrap();
         assert!(error.contains(reason), "{texts:?} {error}");
     }
+    let notices = ["Skipped absent.nak (an empty file)".to_owned()];
+    let texts = vec!["absent=127.0.0.1:9001".to_owned()];
+    let error = Upstreams::parse(&texts, &[], &bare, None, &notices).err().unwrap();
+    assert!(
+        error.ends_with("absent.nak in the served folder was skipped, an empty file"),
+        "{error}"
+    );
     let single = TempDir::create("upstream-single");
     let file = single.write("site.nak", &build_image(&PUBLISHER_KEY, None));
     let site = Catalog::load_file(&file, &publisher, &mut Vec::new()).unwrap();
     let texts = vec!["chat=127.0.0.1:9001".to_owned()];
-    let error = Upstreams::parse(&texts, &[], &site, Some(&file)).err().unwrap();
+    let error = Upstreams::parse(&texts, &[], &site, Some(&file), &[]).err().unwrap();
     assert!(
         error.contains("needs chat.nak in the served folder, and ")
             && error.ends_with("site.nak is served as the root app"),

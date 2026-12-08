@@ -58,7 +58,6 @@ pub(crate) fn check_bar_text(text: &str) {
                 ViewAddress::Guest(GuestAddress::File { path, .. }) => {
                     let path = path.to_str().expect("the bar reads UTF-8");
                     assert!(!is_shared_or_device_path(path), "{text:?}");
-                    assert!(has_nak_suffix(path.as_bytes()), "{text:?}");
                 }
                 ViewAddress::Guest(GuestAddress::Remote(remote)) => {
                     let shown = remote.to_string();
@@ -126,7 +125,7 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
         ("NAK://Example.org", remote("nak://example.org/", None)),
         ("./app.nak", path("./app.nak")),
         ("../app.nak", path("../app.nak")),
-        ("./notes", path("./notes.nak")),
+        ("./notes", path("./notes")),
         ("./APP.NAK", path("./APP.NAK")),
         ("\"./my app.nak\"", path("./my app.nak")),
         ("\"\\\\server\\share\\x.nak\"", Read::Refused),
@@ -320,10 +319,10 @@ fn the_top_level_domains_are_lowercase_ascii_in_ascending_byte_order() {
     }
 }
 
-// Catches a command line that opens about pages or a file address as files, adds a second suffix, drops the key of a link,
+// Catches a command line that opens about pages or a file address as files, changes a path, drops the key of a link,
 // or refuses a share that a double click on a file hands over
 #[test]
-fn the_command_line_opens_pages_addresses_and_paths_with_one_suffix_and_keeps_a_share() {
+fn the_command_line_opens_pages_addresses_and_paths_as_typed_and_keeps_a_share() {
     let read = |arg: &str| parse_command_line_address(OsStr::new(arg));
     assert_eq!(read("about:settings"), Ok(ViewAddress::Page(HostPage::Settings)));
     assert!(read("about:unknown").is_err());
@@ -337,7 +336,7 @@ fn the_command_line_opens_pages_addresses_and_paths_with_one_suffix_and_keeps_a_
         assert_eq!(read(arg), Err(SCHEME_HINT.to_owned()), "{arg}");
     }
     for (arg, expected) in [
-        ("hello", "hello.nak"),
+        ("hello", "hello"),
         ("hello.nak", "hello.nak"),
         ("HELLO.NAK", "HELLO.NAK"),
         ("\\\\server\\share\\x.nak", "\\\\server\\share\\x.nak"),
@@ -346,9 +345,9 @@ fn the_command_line_opens_pages_addresses_and_paths_with_one_suffix_and_keeps_a_
     }
 }
 
-// Catches an argument outside UTF-8 that loses its suffix or fails to open
+// Catches an argument outside UTF-8 that changes or fails to open
 #[test]
-fn an_argument_outside_utf8_gets_the_suffix() {
+fn an_argument_outside_utf8_stays_as_typed() {
     #[cfg(unix)]
     let arg = {
         use std::os::unix::ffi::OsStrExt;
@@ -359,9 +358,7 @@ fn an_argument_outside_utf8_gets_the_suffix() {
         use std::os::windows::ffi::OsStringExt;
         std::ffi::OsString::from_wide(&[0x61, 0xD800])
     };
-    let mut expected = arg.clone();
-    expected.push(NAK_FILE_SUFFIX);
-    let expected = ViewAddress::Guest(GuestAddress::file(PathBuf::from(expected)));
+    let expected = ViewAddress::Guest(GuestAddress::file(PathBuf::from(arg.clone())));
     assert_eq!(parse_command_line_address(&arg), Ok(expected));
 }
 

@@ -16,7 +16,7 @@ use nak_pack::{
     PublisherKeyFile, build_delegation_with_chain, derive_pubkey, format_pubkey_hex, generate_seed,
     parse_publisher_key_file,
 };
-use nak_transport::{DelegationCheckError, VerifiedDelegation, verify_delegation};
+use nak_transport::{DelegationCheckError, VerifiedDelegation, format_utc, verify_delegation};
 
 use crate::catalog::{Catalog, read_single_file_stem};
 use crate::limits::MIN_IP_MEMORY;
@@ -304,7 +304,7 @@ impl Site {
                     &sans,
                     publisher_key.key_chain(),
                 )
-                .map_err(|error| format!("failed to sign dev delegation: {error:?}"))?;
+                .map_err(|error| format!("failed to sign dev delegation, {error}"))?;
                 (cert, server_seed)
             }
             KeyFiles::Delegation { cert, server_key } => {
@@ -355,8 +355,11 @@ impl Site {
         } else {
             Catalog::load_file(target, &publisher, &mut notices)?
         };
+        if catalog.apps().is_empty() {
+            notices.push(format!("warning: {} holds no app to serve", target.display()));
+        }
         let single_file = (!metadata.is_dir()).then_some(target.as_path());
-        let upstreams = Upstreams::parse(&options.upstreams, &options.statics, &catalog, single_file)?;
+        let upstreams = Upstreams::parse(&options.upstreams, &options.statics, &catalog, single_file, &notices)?;
         if options.limits.max_upstream_sockets.is_some() && upstreams.count_addresses() == 0 {
             return Err("--max-upstream-sockets needs at least one --upstream".to_owned());
         }
@@ -715,29 +718,6 @@ fn is_local_network_address(ip: IpAddr) -> bool {
     }
 }
 
-fn format_utc(secs: u64) -> String {
-    let days = (secs / SECS_PER_DAY) as i64;
-    let secs_of_day = secs % SECS_PER_DAY;
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
-        secs_of_day / 3600,
-        secs_of_day / 60 % 60
-    )
-}
-
 fn format_host(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => v4.to_string(),
@@ -774,7 +754,7 @@ fn describe_delegation_error(error: DelegationCheckError, keys: &KeyFiles) -> St
         KeyFiles::Delegation { cert, .. } => format!("delegation {}", cert.display()),
     };
     match error {
-        DelegationCheckError::Malformed(error) => format!("invalid {name}: {error:?}"),
+        DelegationCheckError::Malformed(error) => format!("{name} {error}, write it with '{DELEGATE_COMMAND}'"),
         DelegationCheckError::InvalidPublisherKey => {
             format!("{name} contains an invalid Ed25519 publisher public key")
         }
@@ -790,7 +770,7 @@ fn describe_delegation_error(error: DelegationCheckError, keys: &KeyFiles) -> St
             format_utc(not_after)
         ),
         DelegationCheckError::InvalidKeyChain(error) => {
-            format!("{name} has an invalid key chain ({error:?})")
+            format!("{name} holds a key chain that {error}")
         }
     }
 }

@@ -379,18 +379,6 @@ fn a_folder_with_another_key_chain_than_the_delegation_stops_the_startup_with_th
 }
 
 #[test]
-fn a_utc_date_reads_the_calendar_across_leap_days() {
-    for (secs, date) in [
-        (0, "1970-01-01 00:00 UTC"),
-        (951_782_400, "2000-02-29 00:00 UTC"),
-        (NOW + 3599, "2026-11-27 00:59 UTC"),
-        (4_107_542_400, "2100-03-01 00:00 UTC"),
-    ] {
-        assert_eq!(format_utc(secs), date, "{secs}");
-    }
-}
-
-#[test]
 fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
     let small = ServerLimits::default();
     let tiny = ServerLimits {
@@ -823,6 +811,15 @@ fn a_backend_names_the_sockets_of_the_gateway_in_its_notice_its_warning_and_its_
         error.contains(&format!("fewer than {MIN_LINKS} sockets of the gateway")),
         "{error}"
     );
+}
+
+#[test]
+fn a_folder_without_an_app_starts_with_a_warning() {
+    let fixture = Fixture::new("no-app");
+    let empty = TempDir::create("no-app-site");
+    let site = prepare_target(empty.path().to_owned(), &["127.0.0.1"], fixture.publisher_key(), NOW).unwrap();
+    let warning = format!("warning: {} holds no app to serve", empty.path().display());
+    assert!(site.notices().contains(&warning), "{:?}", site.notices());
 }
 
 struct Fixture {

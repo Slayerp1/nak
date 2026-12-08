@@ -572,7 +572,8 @@ fn a_reply_is_counted_before_the_reservation_of_its_request_goes() {
     let router = Router::new().action("/grow", |req| Ok(RouteReply::bytes(vec![7u8; 2 * req.body().len()])));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let body = vec![1u8; 100_000];
-    let mut client = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+    let mut client =
+        harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     harness.hold_jobs = true;
     let stream = harness.send_quic(&mut client, &build_upload(WIRE_OP_ACTION, b"/grow", &body), true);
     let Some(Job::Router(job)) = harness.core.poll_job() else {
@@ -630,7 +631,8 @@ fn a_router_reply_past_one_chunk_stays_counted_whole_while_its_client_reads_it_o
         let expected = build_unary_ok(&vec![7u8; reply_len]);
 
         // The window of a client holds 512 KiB, so the server keeps the rest of a larger reply until the client reads
-        let mut quic = harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock)).unwrap());
+        let mut quic =
+            harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
         let stream = quic.write(&request, true);
         let mut received = Vec::new();
         loop {
@@ -680,7 +682,7 @@ fn an_action_with_a_body_at_a_full_memory_counter_parks_and_passes_when_memory_f
         let mut harness = Harness::with_router(ServerLimits::default(), router);
         let reply = match transport {
             Transport::Quic => {
-                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
                 let mut client = harness.connect_quic(config);
                 let filler = fill_memory(&harness);
                 let before = harness.core.shared().collect_counters();
@@ -773,7 +775,7 @@ fn a_reserved_body_finishes_beside_eight_bodies_at_a_full_memory_counter_where_t
         let mut harness = Harness::with_router(ServerLimits::default(), router);
         let reply = match transport {
             Transport::Quic => {
-                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
                 let mut client = harness.connect_quic(config);
                 let stream = harness.send_quic(&mut client, &upload[..first], false);
                 let _filler = fill_memory(&harness);
@@ -900,7 +902,7 @@ fn a_quic_stream_with_a_parked_body_keeps_its_bytes_in_quinn_and_its_reset_is_se
     let body = vec![3u8; 256 * 1024];
     let upload = build_upload(WIRE_OP_ACTION, b"/up", &body);
     let head_len = upload.len() - body.len();
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut client = harness.connect_quic(config);
     let filler = fill_memory(&harness);
     let before = harness.core.shared().collect_counters();
@@ -949,7 +951,7 @@ fn a_body_of_1_kib_of_another_address_passes_beside_a_parked_body_of_16_mib_and_
         let mut filler = fill_memory_of_another_ip(&harness, 1 << 20);
         match transport {
             Transport::Quic => {
-                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
                 let mut first = harness.connect_quic_at(config.clone(), first_addr);
                 first.write(&large, false);
                 let behind = first.write(&small, true);
@@ -1053,7 +1055,7 @@ fn a_promoted_body_past_64_kib_reads_and_returns_its_window_in_the_turn_of_its_p
         let mut harness = Harness::with_router(ServerLimits::default(), router);
         match transport {
             Transport::Quic => {
-                let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+                let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
                 let mut client = harness.connect_quic(config);
                 let filler = fill_memory_of_another_ip(&harness, 0);
                 let stream = client.connection.streams().open(Dir::Bi).unwrap();
@@ -1826,7 +1828,7 @@ fn fill_memory(harness: &Harness) -> MemoryGuard {
 fn ask_at_full_memory(harness: &mut Harness, transport: Transport, request: &[u8], head_len: usize) -> Reply {
     match transport {
         Transport::Quic => {
-            let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+            let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
             let mut client = harness.connect_quic(config);
             let _filler = fill_memory(harness);
             harness.ask_quic(&mut client, request)
@@ -1853,7 +1855,7 @@ fn ask_at_full_memory(harness: &mut Harness, transport: Transport, request: &[u8
 fn send_at_full_memory(harness: &mut Harness, transport: Transport, part: &[u8]) -> MemoryGuard {
     match transport {
         Transport::Quic => {
-            let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+            let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
             let mut client = harness.connect_quic(config);
             let filler = fill_memory(harness);
             let stream = client.connection.streams().open(Dir::Bi).unwrap();

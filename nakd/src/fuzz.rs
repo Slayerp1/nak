@@ -102,7 +102,7 @@ impl TcpCore {
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), CLIENT_PORT);
         let accepted = run.core.accept_link(Some(remote), run.now).expect("a first connection");
         let mut socket = LoopSocket::new(accepted);
-        let config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+        let config = build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
         let name = ServerName::try_from(SERVER_NAME).unwrap();
         let mut tls = ClientConnection::new(config, name).unwrap();
         let mut is_closed = false;

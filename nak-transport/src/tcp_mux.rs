@@ -2,6 +2,7 @@
 //! Enforces `HEADERS`-first stream opening, connection and stream credit bounds, and fatal failure on protocol errors.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -62,6 +63,15 @@ pub enum MuxError {
     /// Peer sent a disallowed frame, requiring `close_notify` and immediate TCP socket closure.
     Protocol(&'static str),
     IdleTimeout,
+}
+
+impl fmt::Display for MuxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Protocol(reason) => write!(f, "protocol error, {reason}"),
+            Self::IdleTimeout => f.write_str("the connection timed out while idle"),
+        }
+    }
 }
 
 #[rustfmt::skip]

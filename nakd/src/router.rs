@@ -16,17 +16,19 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use nak_abi::nak_file::NAK_FILE_SUFFIX;
 use nak_abi::route::{decode_percent, split_query_params};
 use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_BYTES, MetaPairs, OUTCOME_APP_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT,
     TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, ROOT_STEM};
 use crate::core::{BodyOutcome, CallOp, Completion, CompletionSender, ExchangeId, RequestHead};
 use crate::limits::{MemoryGuard, RouterJobSlot};
 use crate::static_files::STATIC_CHUNK_BYTES;
 use crate::stream::{StreamWriter, open_stream};
+use crate::upstream::{find_skip_reason, format_app_suffix};
 
 const MIN_ROUTER_WORKERS: usize = 2;
 const MAX_ROUTER_WORKERS: usize = 16;
@@ -130,10 +132,19 @@ impl Router {
             .unwrap_or(parallelism.clamp(MIN_ROUTER_WORKERS, MAX_ROUTER_WORKERS))
     }
 
-    pub(crate) fn validate(&self, catalog: &Catalog, single_file: Option<&Path>) -> Result<(), String> {
+    pub(crate) fn validate(
+        &self,
+        catalog: &Catalog,
+        single_file: Option<&Path>,
+        notices: &[String],
+    ) -> Result<(), String> {
         self.validate_top_router()?;
         if !self.routes.is_empty() && catalog.find_app(b"").is_none() {
-            return Err("the routes of the root app need index.nak in the served folder".to_owned());
+            let file = format!("{ROOT_STEM}{NAK_FILE_SUFFIX}");
+            return Err(match find_skip_reason(notices, &file) {
+                Some(reason) => format!("the routes of the root app need {file}, which was skipped, {reason}"),
+                None => format!("the routes of the root app need {file} in the served folder"),
+            });
         }
         for (index, (slug, app)) in self.apps.iter().enumerate() {
             if slug.is_empty() {
@@ -156,7 +167,13 @@ impl Router {
                 ));
             }
             if catalog.find_app(slug.as_bytes()).is_none() {
-                let mut error = format!("the routes of the app '{slug}' need {slug}.nak in the served folder");
+                let file = format!("{slug}{NAK_FILE_SUFFIX}");
+                if let Some(reason) = find_skip_reason(notices, &file) {
+                    return Err(format!(
+                        "the routes of the app '{slug}' need {file}, which was skipped, {reason}"
+                    ));
+                }
+                let mut error = format!("the routes of the app '{slug}' need {file} in the served folder");
                 if let Some(file) = single_file {
                     let _ = write!(error, ", and {} is served as the root app", file.display());
                 }
@@ -502,10 +519,33 @@ impl StartedJob {
                 })
             }
         };
-        let outcome = ran.unwrap_or_else(|text| {
-            job.guard.shared().record_handler_panic(text, now);
-            BodyOutcome::Failed(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)
-        });
+        let route = || {
+            format!(
+                "{} {}{}",
+                job.route_bound.op.label(),
+                job.route_bound.pattern,
+                format_app_suffix(&job.request.head.slug)
+            )
+        };
+        let outcome = match ran {
+            Ok(BodyOutcome::Failed(TRANSPORT_ERR_OVERSIZED)) => {
+                let text = format!("{} returned a reply above {MAX_SQE_RECV_BYTES} bytes", route());
+                job.guard.shared().record_reply_failure(text, now);
+                BodyOutcome::Failed(TRANSPORT_ERR_OVERSIZED)
+            }
+            Ok(BodyOutcome::Failed(TRANSPORT_ERR_PROTOCOL_ERROR)) => {
+                let text = format!("{} asked a request sent in 1-RTT to retry in 1-RTT", route());
+                job.guard.shared().record_reply_failure(text, now);
+                BodyOutcome::Failed(TRANSPORT_ERR_PROTOCOL_ERROR)
+            }
+            Ok(outcome) => outcome,
+            Err(text) => {
+                job.guard
+                    .shared()
+                    .record_reply_failure(format!("{} panicked, {text}", route()), now);
+                BodyOutcome::Failed(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)
+            }
+        };
         let reply = job.slot.take_reply(outcome.chunk_len());
         if reply.len() > job.slot.bound()
             && let Some(bound) = job.route_bound.raise(reply.len())

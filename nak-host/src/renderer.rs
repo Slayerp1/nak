@@ -104,7 +104,10 @@ impl fmt::Display for RendererError {
                 f,
                 "the Vulkan loader cannot be loaded, {error}, install or update the GPU driver"
             ),
-            Self::Vulkan { call, result } => write!(f, "{call} failed with {result:?}"),
+            Self::Vulkan { call, result } => match describe_vulkan_result(*result) {
+                Some(reason) => write!(f, "{reason} ({call} failed with {result:?})"),
+                None => write!(f, "{call} failed with {result:?}"),
+            },
             Self::NoSuitableGpu { summaries_of_gpus } if summaries_of_gpus.is_empty() => {
                 f.write_str("no Vulkan driver reports a GPU, install or update the GPU driver")
             }
@@ -1163,6 +1166,19 @@ fn format_present_mode_name(mode: vk::PresentModeKHR, is_paced: bool) -> &'stati
         vk::PresentModeKHR::IMMEDIATE => "IMMEDIATE",
         vk::PresentModeKHR::FIFO_RELAXED => "FIFO_RELAXED",
         _ => "other",
+    }
+}
+
+fn describe_vulkan_result(result: vk::Result) -> Option<&'static str> {
+    match result {
+        vk::Result::ERROR_DEVICE_LOST => Some("the GPU driver reset or crashed"),
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY => Some("the computer ran out of memory"),
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => Some("the GPU ran out of memory"),
+        vk::Result::ERROR_SURFACE_LOST_KHR => Some("the window lost its drawing surface"),
+        vk::Result::ERROR_INITIALIZATION_FAILED => {
+            Some("the GPU driver failed to start, install or update the GPU driver")
+        }
+        _ => None,
     }
 }
 

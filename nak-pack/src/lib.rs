@@ -3,6 +3,7 @@
 //! Rejects an ELF flagged for compressed instructions or a hardware float ABI and checks every allocatable section VMA
 //! against `SectionLayout`.
 
+use std::fmt;
 use std::fmt::Write as _;
 
 use bytemuck::{Pod, Zeroable};
@@ -27,6 +28,7 @@ use nak_abi::rotation::{
 };
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 
+const GUEST_TARGET: &str = "riscv32im-unknown-none-elf";
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
 const ELFDATA2LSB: u8 = 1;
@@ -106,12 +108,85 @@ pub enum PackError {
     },
 }
 
+impl fmt::Display for PackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotElf32Le => f.write_str("not a 32-bit little-endian ELF file"),
+            Self::NotRiscv => write!(f, "not a RISC-V ELF, build for {GUEST_TARGET}"),
+            Self::CompressedInstructions => write!(f, "holds compressed instructions, build for {GUEST_TARGET}"),
+            Self::FloatAbi => write!(f, "uses a floating-point ABI, build for {GUEST_TARGET}"),
+            Self::UnknownAllocSection(name) => {
+                write!(
+                    f,
+                    "has the section {name}, which nak does not load, link with the link.x of nak-sdk"
+                )
+            }
+            Self::MissingSection(name) => write!(f, "has no {name} section, link with the link.x of nak-sdk"),
+            Self::MissingManifest => f.write_str("has no app manifest, declare the app with nak_sdk::nak_main!"),
+            Self::MalformedElf(part) => write!(f, "is a malformed ELF file, its {part} does not parse"),
+            Self::ManifestSize(size) => {
+                write!(
+                    f,
+                    "has an app manifest of {size} bytes, which this nak-pack does not read"
+                )
+            }
+            Self::ManifestAbiVersion(version) if MIN_ABI_VERSION == ABI_VERSION => write!(
+                f,
+                "was built for ABI version {version}, and this nak-pack packs ABI version {ABI_VERSION}"
+            ),
+            Self::ManifestAbiVersion(version) => write!(
+                f,
+                "was built for ABI version {version}, and this nak-pack packs ABI versions {MIN_ABI_VERSION} to {ABI_VERSION}"
+            ),
+            Self::ManifestFlags(flags) => {
+                write!(
+                    f,
+                    "sets the unknown manifest flags 0x{:08x}",
+                    flags & !MANIFEST_PREFETCH_ROUTE
+                )
+            }
+            Self::ManifestPermissions(permissions) => {
+                write!(f, "asks for the unknown permissions 0x{permissions:08x}")
+            }
+            Self::DuplicateSection(name) => write!(f, "has the section {name} twice"),
+            Self::InvalidEntry(entry) => {
+                write!(
+                    f,
+                    "has its entry point at 0x{entry:08x}, outside its code or not a multiple of 4"
+                )
+            }
+            Self::InvalidTitle(error) => write!(f, "has a title that {error}"),
+            Self::InvalidDescription(error) => write!(f, "has a description that {error}"),
+            Self::InvalidKeyChain(error) => write!(f, "gets a key chain that {error}"),
+            Self::Header(error) => error.fmt(f),
+            Self::LayoutMismatch { section, elf, header } => write!(
+                f,
+                "links {section} at 0x{elf:08x}, and nak places it at 0x{header:08x}, link with the link.x of nak-sdk"
+            ),
+            Self::SymbolTableTooLarge { size, limit } => {
+                write!(f, "has a symbol table of {size} bytes, above {limit}")
+            }
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VerifyError {
     Envelope(EnvelopeError),
     InvalidPublisherKey,
     BadSignature,
     InvalidKeyChain(ChainError),
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Envelope(error) => error.fmt(f),
+            Self::InvalidPublisherKey => f.write_str("its publisher key is not a valid Ed25519 key"),
+            Self::BadSignature => f.write_str("its signature does not verify"),
+            Self::InvalidKeyChain(error) => write!(f, "its key chain {error}"),
+        }
+    }
 }
 
 /// An image whose signature and key chain verify, with the publisher the chain names.
@@ -239,7 +314,8 @@ pub fn parse_publisher_key_file(bytes: &[u8]) -> Result<PublisherKeyFile, String
     } else {
         verify_ed25519_chain(chain, &active).map_err(|error| match error {
             ChainError::BadLength(_) | ChainError::TooManyLinks(_) => length_error(),
-            _ => format!("the key chain does not verify ({error:?})"),
+            ChainError::ActiveMismatch => "its key chain ends at another key than the key of its seed".to_owned(),
+            _ => format!("its key chain {error}"),
         })?
     };
     Ok(PublisherKeyFile {

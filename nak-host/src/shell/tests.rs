@@ -12706,4 +12706,18 @@ fn open_held_data_dir(program: &Path, home: &Path) -> Shell {
     shell
 }
 
+// Catches a short path typed again over its open `.nak` that pushes a second history entry, and one that reloads the
+// `.nak` while a file of the typed name sits beside it
+#[test]
+fn a_short_path_names_the_open_nak_only_while_no_file_of_that_name_exists() {
+    let dir = env::temp_dir().join(format!("nak-same-entry-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| ViewAddress::Guest(GuestAddress::file(dir.join(name)));
+    assert!(names_same_entry(&file("app"), &file("app.nak")));
+    assert!(names_same_entry(&file("app.nak"), &file("app.nak")));
+    fs::write(dir.join("app"), b"").unwrap();
+    assert!(!names_same_entry(&file("app"), &file("app.nak")));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 mod route_prefetch;

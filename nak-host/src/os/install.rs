@@ -119,7 +119,7 @@ mod os {
     use std::env;
     use std::ffi::c_void;
     use std::fs;
-    use std::io::ErrorKind;
+    use std::io::{self, ErrorKind};
     use std::path::{Path, PathBuf};
     use std::process;
     use std::ptr;
@@ -149,6 +149,7 @@ mod os {
     const IID_SHELL_LINK_W: GUID = GUID::from_u128(0x000214F9_0000_0000_C000_000000000046);
     const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010B_0000_0000_C000_000000000046);
     const REMEMBERS_SAVED_FILE: i32 = 1;
+    const WIN32_FACILITY_ERROR: u32 = 0x8007;
 
     // The two interfaces that windows-sys 0.61 leaves out, as far as the methods this file calls
     #[rustfmt::skip]
@@ -295,11 +296,14 @@ mod os {
 
     fn save_shortcut(exe: &str, shortcut: &str) -> Result<(), String> {
         let check = |result: HRESULT, call: &str| {
-            if result < 0 {
+            let code = result as u32;
+            if result < 0 && code >> 16 == WIN32_FACILITY_ERROR {
                 Err(format!(
-                    "cannot write {shortcut}, {call} failed with 0x{:08X}",
-                    result as u32
+                    "cannot write {shortcut}, {}",
+                    io::Error::from_raw_os_error((code & 0xFFFF) as i32)
                 ))
+            } else if result < 0 {
+                Err(format!("cannot write {shortcut}, {call} failed with 0x{code:08X}"))
             } else {
                 Ok(())
             }

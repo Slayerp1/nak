@@ -987,7 +987,7 @@ fn parse_load_head(head: &[u8], may_retry: bool, is_root: bool, has_cached_image
     };
     let header = Flight1ResponseHeader::from_le_bytes(header);
     if let Err(error) = validate_flight1_response_header(&header) {
-        return HeadProgress::Failed(LoadError::Protocol(format!("{error:?}")));
+        return HeadProgress::Failed(LoadError::Protocol(format!("the server answered with {error}")));
     }
     match header.status {
         FLIGHT1_NAK_FOLLOWS => {}

@@ -1,6 +1,8 @@
 //! Key chain of a publisher, the signed handovers from its first key (the genesis key) to the key that signs today.
 //! The genesis key stays the identity of the publisher, and every link is signed by the key before it.
 
+use core::fmt;
+
 /// The most handovers one key chain holds.
 pub const MAX_KEY_ROTATIONS: usize = 128;
 /// The bytes of one link, the new public key followed by the Ed25519 signature of the key before it.
@@ -53,6 +55,22 @@ pub enum ChainError {
     InvalidKey,
     /// A link signature does not verify under the key before it.
     BadSignature,
+}
+
+impl fmt::Display for ChainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadLength(len) => write!(
+                f,
+                "is {len} bytes long, which is no genesis key followed by whole links"
+            ),
+            Self::TooManyLinks(count) => write!(f, "holds {count} links, above {MAX_KEY_ROTATIONS}"),
+            Self::DuplicateKey => f.write_str("holds one key twice"),
+            Self::ActiveMismatch => f.write_str("ends at another key than the key that signed it"),
+            Self::InvalidKey => f.write_str("holds a key that is not a valid Ed25519 key"),
+            Self::BadSignature => f.write_str("has a link whose signature does not verify"),
+        }
+    }
 }
 
 /// Builds the message of link `index` (from 1), which key `index - 1` of the chain of `genesis` signs.

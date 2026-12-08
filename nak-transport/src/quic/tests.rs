@@ -19,7 +19,7 @@ use super::*;
 use crate::test_support::{
     NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, TICKET_CAPACITY, TOKEN_USES, TestClock, build_leaf,
 };
-use crate::{PeerDelegationError, parse_peer_delegation, wrap_ed25519_pkcs8};
+use crate::{PeerDelegationError, ValidityRefusal, parse_peer_delegation, wrap_ed25519_pkcs8};
 
 const SERVER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
 const CLIENT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 50_000);
@@ -125,7 +125,10 @@ fn a_second_connect_on_the_same_config_resumes_with_early_data_and_a_validated_a
     let delegation = parse_peer_delegation(&certs, NOW).unwrap();
     assert_eq!(
         parse_peer_delegation(&certs, NOT_AFTER).err(),
-        Some(PeerDelegationError::NotValidAt(NOT_AFTER))
+        Some(PeerDelegationError::Validity(ValidityRefusal::Expired {
+            not_after: NOT_AFTER,
+            now: NOT_AFTER,
+        }))
     );
     assert_eq!(delegation.publisher_pubkey, derive_pubkey(&PUBLISHER_KEY));
     assert_eq!(delegation.sans(), SANS);
@@ -360,7 +363,7 @@ fn build_sessions(clock: &Arc<TestClock>) -> Arc<ServerSessionStore> {
 }
 
 fn build_client(expected: Option<[u8; 32]>, now: u64) -> quinn_proto::ClientConfig {
-    build_client_quic_config(expected, TestClock::new(now)).unwrap()
+    build_client_quic_config(expected, TestClock::new(now), Arc::default()).unwrap()
 }
 
 fn read_peer_certs(connection: &Connection) -> Vec<CertificateDer<'static>> {

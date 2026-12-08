@@ -1,6 +1,8 @@
 //! Little-endian `nak/1` wire contract, catalog and metadata parsers, and TCP mux framing for client, `nakd`, and gateways.
 //! Every reader validates untrusted bytes in `#![no_std]` without heap allocation.
 
+use core::fmt;
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::nak_file::{
@@ -407,6 +409,34 @@ pub enum WireError {
     EarlyDataNotAllowed,
 }
 
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedVersion(version) => {
+                write!(
+                    f,
+                    "wire version {version}, and this build speaks version {NAK1_WIRE_VERSION}"
+                )
+            }
+            Self::UnknownOp(op) => write!(f, "the unknown operation {op}"),
+            Self::UnknownFlags(flags) => write!(f, "the unknown flags 0x{flags:04x}"),
+            Self::UnknownOutcome(outcome) => write!(f, "the unknown outcome {outcome}"),
+            Self::UnknownStatus(status) => write!(f, "the unknown status {status}"),
+            Self::ReservedNotZero => f.write_str("a reserved field that is not zero"),
+            Self::MissingClientAbiVersion => f.write_str("a client ABI version of 0"),
+            Self::ContentType(content_type) => write!(f, "the content type {content_type} on a message without a body"),
+            Self::SlugLength(len) => write!(f, "an app name of {len} bytes, out of range"),
+            Self::PathLength(len) => write!(f, "a route of {len} bytes, out of range"),
+            Self::MetaLength(len) => write!(f, "metadata of {len} bytes, out of range"),
+            Self::BodyLength(len) => write!(f, "a body of {len} bytes, out of range"),
+            Self::BodyLengthHint(len) => write!(f, "an announced body of {len} bytes, out of range"),
+            Self::NakLength(len) => write!(f, "an app image of {len} bytes, out of range for its status"),
+            Self::TransportCode(code) => write!(f, "the transport code {code}, out of range for its outcome"),
+            Self::EarlyDataNotAllowed => f.write_str("early data on a request that allows none"),
+        }
+    }
+}
+
 /// Validation failure returned by `validate_meta_bytes` on untrusted metadata pairs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -486,6 +516,20 @@ pub enum CatalogError {
     PeerUrl,
     /// Extra bytes remained after the declared app entries and peer URLs.
     TrailingBytes,
+}
+
+impl fmt::Display for CatalogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge(len) => write!(f, "is {len} bytes long, above {MAX_CATALOG_BYTES}"),
+            Self::Truncated => f.write_str("is cut short"),
+            Self::ReservedNotZero => f.write_str("has an app entry whose reserved field is not zero"),
+            Self::InvalidSlug => f.write_str("has an app name that is not valid"),
+            Self::SlugOrder => f.write_str("has app names out of order or twice"),
+            Self::PeerUrl => f.write_str("has a peer address that is empty, too long or holds a refused character"),
+            Self::TrailingBytes => f.write_str("has bytes after its last entry"),
+        }
+    }
 }
 
 /// Zero-copy validated view over a `CatalogBody` returned by `parse_catalog`.

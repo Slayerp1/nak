@@ -399,7 +399,7 @@ impl QuicPair {
         let server_endpoint = Endpoint::new(config.clone(), Some(server_config), true, None);
         let mut client_endpoint = Endpoint::new(config, None, true, None);
         let now = Instant::now();
-        let client_config = build_client_quic_config(None, clock).unwrap();
+        let client_config = build_client_quic_config(None, clock, Arc::default()).unwrap();
         let (handle, connection) = client_endpoint
             .connect(now, client_config, SERVER, "127.0.0.1")
             .unwrap();

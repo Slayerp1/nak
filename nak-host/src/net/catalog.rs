@@ -38,7 +38,7 @@ pub(super) fn spawn_catalog_check(
 
 fn verify_catalog(body: &[u8], publisher: PublisherChain) -> Result<FetchedCatalog, LoadError> {
     let refuse = |reason: String| LoadError::Protocol(format!("app catalog {reason}"));
-    let catalog = parse_catalog(body).map_err(|error| refuse(format!("is invalid: {error:?}")))?;
+    let catalog = parse_catalog(body).map_err(|error| refuse(error.to_string()))?;
     let mut apps = Vec::new();
     let mut hidden_apps = 0;
     for item in catalog.entries() {
@@ -52,7 +52,7 @@ fn verify_catalog(body: &[u8], publisher: PublisherChain) -> Result<FetchedCatal
         };
         // @SECURITY A row shows a title and a description under a signature of the publisher that the connection proved
         let identity = verify_signed_manifest(&entry.header, &entry.payload_hash, entry.trailing_tlv, entry.key_chain)
-            .map_err(|error| refuse(format!("entry {} fails its signature: {error:?}", entry.slug)))?;
+            .map_err(|error| refuse(format!("entry {} {error}", entry.slug)))?;
         if identity != publisher.id {
             return Err(refuse(format!(
                 "entry {} is signed by another key than the server",

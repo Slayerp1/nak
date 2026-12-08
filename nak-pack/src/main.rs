@@ -15,7 +15,10 @@ use std::vec;
 use ed25519_dalek::VerifyingKey;
 
 use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name};
-use nak_abi::nak_file::{BUILD_ID_BYTES, MAX_IMAGE_BYTES, MAX_SYM_BYTES, NakEnvelope, SYM_FILE_SUFFIX, find_symbols};
+use nak_abi::nak_file::{
+    BUILD_ID_BYTES, MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES, MetadataTextError,
+    NakEnvelope, SYM_FILE_SUFFIX, find_symbols, validate_metadata_str,
+};
 use nak_abi::rotation::has_chain_key;
 use nak_pack::{
     PackOptions, Packed, PublisherKeyFile, VerifiedImage, VerifyError, build_delegation_with_chain,
@@ -132,13 +135,13 @@ fn write_pack(elf_path: &Path, key_path: &Path, out_path: &Path, options: PackOp
             out_path.display()
         ));
     }
-    let elf = fs::read(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
+    let elf = read_file(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
     let key = read_publisher_key(key_path)?;
     let options = PackOptions {
         key_chain: key.key_chain(),
         ..options
     };
-    let packed = pack_with_options(&elf, &key.seed, options).map_err(|e| format!("{}: {e:?}", elf_path.display()))?;
+    let packed = pack_with_options(&elf, &key.seed, options).map_err(|e| format!("{}: {e}", elf_path.display()))?;
     write_packed(&packed, out_path)
 }
 
@@ -256,7 +259,10 @@ fn check_symbol_table(envelope: &NakEnvelope<'_>, table: &[u8], sym_path: &Path)
     } else if is_symbol_table_of(envelope, table) {
         Ok(())
     } else {
-        Err(format!("{}: from another build", sym_path.display()))
+        Err(format!(
+            "{}: does not match this .nak, it comes from another build or is damaged",
+            sym_path.display()
+        ))
     }
 }
 
@@ -276,26 +282,29 @@ fn read_nak(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    refuse_folder(path)?;
     let mut bytes = Vec::new();
     File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-fn format_verify_error(nak_path: &Path, error: VerifyError) -> String {
-    match error {
-        VerifyError::Envelope(error) => {
-            format!("{} is not a valid .nak image: {error:?}", nak_path.display())
-        }
-        VerifyError::InvalidPublisherKey => {
-            format!("{}: the publisher key is not a valid Ed25519 key", nak_path.display())
-        }
-        VerifyError::BadSignature => {
-            format!("{}: the signature does not verify", nak_path.display())
-        }
-        VerifyError::InvalidKeyChain(error) => {
-            format!("{}: the key chain does not verify ({error:?})", nak_path.display())
-        }
+fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    refuse_folder(path)?;
+    fs::read(path)
+}
+
+fn refuse_folder(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::IsADirectory,
+            "a folder, and nak-pack reads files",
+        ));
     }
+    Ok(())
+}
+
+fn format_verify_error(nak_path: &Path, error: VerifyError) -> String {
+    format!("{}: {error}", nak_path.display())
 }
 
 fn write_delegate(delegate: &Delegate) -> Result<String, String> {
@@ -353,7 +362,7 @@ fn build_delegate(delegate: &Delegate, not_after: u64) -> Result<Vec<u8>, String
         &sans,
         publisher.key_chain(),
     )
-    .map_err(|e| format!("failed to build delegation: {e:?}"))
+    .map_err(|e| format!("failed to build delegation, {e}"))
 }
 
 fn write_key_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -369,12 +378,12 @@ fn write_key_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn read_publisher_key(path: &Path) -> Result<PublisherKeyFile, String> {
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = read_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     parse_publisher_key_file(&bytes).map_err(|e| format!("invalid key {}: {e}", path.display()))
 }
 
 fn read_key(path: &Path) -> Result<[u8; 32], String> {
-    let key = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let key = read_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     key.as_slice()
         .try_into()
         .map_err(|_| format!("invalid key {}: expected 32 bytes, got {}", path.display(), key.len()))
@@ -555,13 +564,17 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
             key: options.key.ok_or("rotate requires --key <file>")?,
             out: options.out.ok_or("rotate requires --out <file>")?,
         },
-        Some("pack") => Action::WritePack {
-            elf: words.next().ok_or("pack requires an input ELF path")?,
-            key: options.key.ok_or("pack requires --key <file>")?,
-            out: options.out.ok_or("pack requires --out <nak>")?,
-            title: options.title,
-            description: options.description,
-        },
+        Some("pack") => {
+            validate_metadata_flag("--title", options.title.as_deref(), MAX_TITLE_BYTES)?;
+            validate_metadata_flag("--description", options.description.as_deref(), MAX_DESCRIPTION_BYTES)?;
+            Action::WritePack {
+                elf: words.next().ok_or("pack requires an input ELF path")?,
+                key: options.key.ok_or("pack requires --key <file>")?,
+                out: options.out.ok_or("pack requires --out <nak>")?,
+                title: options.title,
+                description: options.description,
+            }
+        }
         Some("verify") => Action::Verify {
             nak: words.next().ok_or("verify requires a .nak path")?,
             sym: options.sym,
@@ -682,6 +695,14 @@ fn parse_text(
     match text.replace(arg) {
         Some(_) => Err(format!("cannot pass {flag} more than once")),
         None => Ok(()),
+    }
+}
+
+fn validate_metadata_flag(flag: &str, text: Option<&str>, max_bytes: usize) -> Result<(), String> {
+    match text.map(|text| validate_metadata_str(text.as_bytes(), max_bytes)) {
+        Some(Err(MetadataTextError::TooLong(len))) => Err(format!("{flag} is {len} bytes long, above {max_bytes}")),
+        Some(Err(error)) => Err(format!("{flag} {error}")),
+        _ => Ok(()),
     }
 }
 
@@ -853,17 +874,18 @@ mod tests {
     use nak_abi::ABI_VERSION;
     use nak_abi::delegation::{DelegationSan, NO_EXPIRATION_SECS, parse_delegation_cert};
     use nak_abi::nak_file::{
-        ARENA_CODE_OFFSET, MAX_IMAGE_BYTES, MAX_SYM_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES,
-        SIGNED_PREFIX_BYTES, SYM_HASH_BYTES, TLV_TAG_KEY_CHAIN, TLV_TAG_SYM_HASH, write_signed_message,
+        ARENA_CODE_OFFSET, MANIFEST_PREFETCH_ROUTE, MAX_IMAGE_BYTES, MAX_SYM_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC,
+        NakHeader, OS_PAGE_BYTES, SIGNED_PREFIX_BYTES, SYM_HASH_BYTES, TLV_TAG_KEY_CHAIN, TLV_TAG_SYM_HASH,
+        write_signed_message,
     };
     use nak_pack::{
-        PackOptions, Packed, PublisherKeyFile, build_rotated_key_file, derive_pubkey, format_build_id,
+        PackError, PackOptions, Packed, PublisherKeyFile, build_rotated_key_file, derive_pubkey, format_build_id,
         format_pubkey_hex, parse_publisher_key_file,
     };
 
     use super::{
-        Action, Delegate, ServerKey, build_delegate, parse_command, read_pubkey_line, symbolize, verify_nak,
-        write_delegate, write_key, write_pack, write_packed, write_rotate,
+        Action, Delegate, ServerKey, build_delegate, parse_command, read_pubkey_line, read_publisher_key, symbolize,
+        verify_nak, write_delegate, write_key, write_pack, write_packed, write_rotate,
     };
 
     const NOT_AFTER: u64 = 1_795_737_600;
@@ -1002,7 +1024,10 @@ mod tests {
         assert_eq!(verify_nak(&nak.0, None), Ok(matched.clone()));
         assert_eq!(verify_nak(&nak.0, Some(&sym.0)), Ok(matched));
 
-        let another_build = Err(format!("{}: from another build", sym.0.display()));
+        let another_build = Err(format!(
+            "{}: does not match this .nak, it comes from another build or is damaged",
+            sym.0.display()
+        ));
         fs::write(&sym.0, SYMBOL_TABLE.replace("nak_render", "nak_paint")).unwrap();
         assert_eq!(verify_nak(&nak.0, None), another_build);
         let absent = TempFile::new("absent.sym");
@@ -1046,7 +1071,7 @@ mod tests {
         assert_eq!(
             verify_nak(&nak.0, None),
             Err(format!(
-                "{}: the key chain does not verify (BadSignature)",
+                "{}: its key chain has a link whose signature does not verify",
                 nak.0.display()
             ))
         );
@@ -1160,7 +1185,10 @@ mod tests {
         fs::write(&sym.0, SYMBOL_TABLE.replace("nak_render", "nak_paint")).unwrap();
         assert_eq!(
             symbolize(&nak.0, &[pc], None, None),
-            Err(format!("{}: from another build", sym.0.display()))
+            Err(format!(
+                "{}: does not match this .nak, it comes from another build or is damaged",
+                sym.0.display()
+            ))
         );
         fs::remove_file(&sym.0).unwrap();
         fs::write(&kept.0, SYMBOL_TABLE).unwrap();
@@ -1417,6 +1445,26 @@ mod tests {
         for (args, expected) in rows {
             assert!(matches!(parse(args), Err(message) if message == expected), "{expected}");
         }
+    }
+
+    // Catches a folder read with the text of the OS, a key file whose seed and chain come from two rotations, and a
+    // known manifest flag named among the unknown ones
+    #[test]
+    fn a_folder_a_key_of_two_rotations_and_a_known_manifest_flag_read_as_their_causes() {
+        let error = read_publisher_key(&env::temp_dir()).unwrap_err();
+        assert!(error.ends_with(": a folder, and nak-pack reads files"), "{error}");
+        let genesis = TempFile::new("mixed-genesis.key");
+        let once = TempFile::new("mixed-once.key");
+        fs::write(&genesis.0, [0x11; 32]).unwrap();
+        write_rotate(&genesis.0, &once.0).unwrap();
+        let mut mixed = fs::read(&once.0).unwrap();
+        mixed[..32].copy_from_slice(&[0x11; 32]);
+        assert_eq!(
+            parse_publisher_key_file(&mixed).err(),
+            Some("its key chain ends at another key than the key of its seed".to_owned())
+        );
+        let flags = PackError::ManifestFlags(MANIFEST_PREFETCH_ROUTE | 2).to_string();
+        assert_eq!(flags, "sets the unknown manifest flags 0x00000002");
     }
 
     #[test]

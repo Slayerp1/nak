@@ -118,7 +118,7 @@ fn a_flight1_in_0rtt_tells_its_route_handler_and_its_retry_reaches_the_client_as
         })
     });
     let (mut harness, image) = build_shop_harness(Router::new().app("shop", shop), &[], SHOP_CODE_BYTES);
-    let config = build_client_quic_config(None, Arc::new(SystemClock)).unwrap();
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut warm = harness.connect_quic(config.clone());
     assert!(matches!(
         harness.ask_quic(&mut warm, &build_open(b"/", 0)),

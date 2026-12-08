@@ -1119,7 +1119,7 @@ impl RealClient {
     fn connect(port: u16) -> Self {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let mut socket = std::net::TcpStream::connect(addr).unwrap();
-        let tls_config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+        let tls_config = build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
         let mut link = TlsMux::new(
             ClientConnection::new(tls_config, ServerName::try_from("127.0.0.1").unwrap()).unwrap(),
             Instant::now(),
@@ -1432,6 +1432,22 @@ fn step_io_loop_with_budget(io_loop: &mut IoLoop, events: &mut Events, now: Inst
     run_checked_turn(io_loop, events, now, budget);
 }
 
+#[test]
+fn a_failed_bind_names_its_protocol_and_address_and_keeps_its_kind() {
+    let refused = || io::Error::new(ErrorKind::AddrInUse, "in use");
+    let rows = [
+        (SocketAddr::from(([10, 0, 0, 9], 9000)), "TCP on 10.0.0.9:9000, in use"),
+        (SocketAddr::from(([10, 0, 0, 9], 0)), "TCP on 10.0.0.9, in use"),
+    ];
+    for (address, text) in rows {
+        let error = label_bind_error(refused(), TCP_LABEL, address);
+        assert_eq!(
+            (error.kind(), error.to_string()),
+            (ErrorKind::AddrInUse, text.to_owned())
+        );
+    }
+}
+
 fn run_checked_turn(io_loop: &mut IoLoop, events: &Events, now: Instant, budget: usize) {
     io_loop.run_turn(events, now, budget);
     check_links(io_loop);
@@ -1461,7 +1477,7 @@ fn connect_handshaked_tcp(
 ) -> (std::net::TcpStream, TlsMux) {
     let mut socket = std::net::TcpStream::connect(addr).unwrap();
     socket.set_nonblocking(true).unwrap();
-    let tls_config = build_client_tls_config(None, Arc::new(SystemClock)).unwrap();
+    let tls_config = build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut client = TlsMux::new(
         ClientConnection::new(tls_config, ServerName::try_from("127.0.0.1").unwrap()).unwrap(),
         now,

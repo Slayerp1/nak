@@ -74,6 +74,7 @@ use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
     FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
 };
+use nak_abi::nak_file::NAK_FILE_SUFFIX;
 use nak_ui::{Style, id, item_id, item_index};
 use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
@@ -3739,7 +3740,7 @@ impl Shell {
         self.input.pending_shell_change = true;
         let view = self.view(index);
         let (address, write, keeps_same_app) = match navigation {
-            Navigation::Open(typed) if typed.address == view.to_entry().address => {
+            Navigation::Open(typed) if names_same_entry(&typed.address, &view.to_entry().address) => {
                 if !matches!(typed.address, ViewAddress::Guest(GuestAddress::Remote(_))) {
                     return self.reload_view(index, window_w, window_h);
                 }
@@ -5924,6 +5925,23 @@ fn pick_frame_cause(
         None if has_scrolled => "scroll",
         None => "other",
     }
+}
+
+fn names_same_entry(typed: &ViewAddress, current: &ViewAddress) -> bool {
+    let (
+        ViewAddress::Guest(GuestAddress::File { path, route }),
+        ViewAddress::Guest(GuestAddress::File {
+            path: current_path,
+            route: current_route,
+        }),
+    ) = (typed, current)
+    else {
+        return typed == current;
+    };
+    let mut with_suffix = path.as_os_str().to_os_string();
+    with_suffix.push(NAK_FILE_SUFFIX);
+    let opens_with_suffix = Path::new(&with_suffix) == current_path && !path.is_file();
+    route == current_route && (path == current_path || opens_with_suffix)
 }
 
 #[cfg(test)]

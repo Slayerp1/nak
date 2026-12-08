@@ -436,6 +436,13 @@ impl View {
         matches!(self.state, ViewState::Running { .. })
     }
 
+    pub fn is_stopped(&self) -> bool {
+        matches!(
+            (&self.source, &self.state),
+            (ViewSource::Guest(_), ViewState::Failed(_))
+        )
+    }
+
     pub fn find_pin_failure(&self) -> Option<(&RemoteAddress, &LoadError)> {
         match (&self.source, &self.state) {
             (
@@ -3037,7 +3044,23 @@ impl View {
         self.reset_hold();
         let dropped_field = self.update_field_edit();
         self.update_keyboard_focus(dropped_field);
+        if self.is_stopped() {
+            self.clear_frame_input();
+        }
         false
+    }
+
+    fn clear_frame_input(&mut self) {
+        let input = &mut self.input;
+        input.hover_ids = [0; FRAME_HOVER_IDS];
+        input.pressed_id = 0;
+        input.pending_click = None;
+        input.selection = None;
+        input.tooltips.clear();
+        self.solved_hot_index = None;
+        self.finish_glides();
+        self.input.scrolls.clear_target();
+        self.solve_cache.forget();
     }
 
     // A frame dispatched ahead of a press does not spend the activation of that press, which belongs to the frame the

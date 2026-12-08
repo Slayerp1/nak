@@ -823,6 +823,7 @@ impl Shell {
             }
         }
         self.wait_for_view_jobs(awaited, true);
+        self.end_stopped_drag();
         let mut is_view_hot_pressable = false;
         let mut has_image_work = false;
         let mut view_starts = [0; MAX_VIEWS];
@@ -1115,8 +1116,15 @@ impl Shell {
             }
             (MouseButton::Middle, false) => self.release_link(button, window_w, window_h),
             (MouseButton::Right, true) => {
-                let dismissed = self.dismiss_on_press(self.find_shell_hot_id());
-                let index = self.find_pointer_view(self.find_shell_hot_id());
+                let shell_hot_id = self.find_shell_hot_id();
+                let dismissed = self.dismiss_on_press(shell_hot_id);
+                if let Some(index) = self.find_stopped_view_under_pointer(shell_hot_id) {
+                    let is_activated = index != self.tab().active_view;
+                    self.activate_view(index);
+                    self.input.pending_shell_change |= is_activated;
+                    return is_activated || dismissed || tooltips_hid;
+                }
+                let index = self.find_pointer_view(shell_hot_id);
                 let acted = index.is_some_and(|index| {
                     // A right press makes its View active as a left press does, so Esc and the keys reach its context menu
                     let is_activated = index != self.tab().active_view;
@@ -1534,7 +1542,7 @@ impl Shell {
             self.input.pending_shell_change = true;
             return true;
         }
-        if shortcut_id.is_some() {
+        if shortcut_id.is_some() || (self.address_edit().is_none() && self.active_view().is_stopped()) {
             return false;
         }
         if !is_shortcut && self.address_edit().is_none() {
@@ -2766,6 +2774,7 @@ impl Shell {
         primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
         let hovers_bars = self.can_hover_bar(index);
+        let has_pointer = has_pointer && !self.view(index).is_stopped();
         let [pointer_x, pointer_y] = if has_pointer || hovers_bars {
             [self.input.pointer_x, self.input.pointer_y]
         } else {
@@ -3233,6 +3242,11 @@ impl Shell {
     }
 
     fn press_view(&mut self, unit: TextUnit, window_w: u32, window_h: u32) {
+        if let Some(index) = self.find_stopped_view_under_pointer(0) {
+            self.clear_text_selections();
+            self.activate_view(index);
+            return;
+        }
         let view_index = self.find_pointer_view(0);
         if let Some(index) = view_index {
             self.view_mut(index).bar_reveal = BarReveal::None;
@@ -3436,6 +3450,26 @@ impl Shell {
                 .get(view_index)
                 .is_some_and(|view| (bars.into_iter().flatten()).any(|bar| view.calculate_max_scroll(bar) > 0))
         {
+            self.mode = Mode::Idle;
+        }
+    }
+
+    fn end_stopped_drag(&mut self) {
+        let view_index = match self.mode {
+            Mode::Dragging(
+                Drag::Scrollbar { view_index, .. }
+                | Drag::ScrollbarTrack { view_index, .. }
+                | Drag::Text {
+                    view_index: Some(view_index),
+                    ..
+                }
+                | Drag::Field { view_index }
+                | Drag::Guest { view_index, .. }
+                | Drag::Autoscroll { view_index, .. },
+            ) => view_index,
+            _ => return,
+        };
+        if self.tab().views.get(view_index).is_some_and(View::is_stopped) {
             self.mode = Mode::Idle;
         }
     }
@@ -3813,7 +3847,7 @@ impl Shell {
             return false;
         };
         let index = press.view_index;
-        if index >= self.tab().views.len() {
+        if self.tab().views.get(index).is_none_or(View::is_stopped) {
             return true;
         }
         self.solve_view_hit_test(index);
@@ -3828,6 +3862,9 @@ impl Shell {
     // Ctrl+Enter opens the target in a background tab, as Ctrl+click does
     fn press_focused_link(&mut self, window_w: u32, window_h: u32) -> bool {
         let index = self.tab().active_view;
+        if self.view(index).is_stopped() {
+            return false;
+        }
         self.solve_view_hit_test(index);
         let view = self.view(index);
         let solver = view.solver();
@@ -4144,7 +4181,8 @@ impl Shell {
     // A zoom step shows the bar of its pane, which can come up under the pointer, so the wheel over that bar
     // keeps stepping the zoom of the pane
     fn find_wheel_zoom_view(&self, shell_hot_id: u64) -> Option<usize> {
-        let over_page = self.find_pointer_view(shell_hot_id);
+        let over_page =
+            (self.find_pointer_view(shell_hot_id)).or_else(|| self.find_stopped_view_under_pointer(shell_hot_id));
         if over_page.is_some() || self.open_popover.is_some() || matches!(self.mode, Mode::Dragging(_)) {
             return over_page;
         }
@@ -4889,7 +4927,7 @@ impl Shell {
             edit.select_all();
             true
         });
-        if !selects_in_edit {
+        if !selects_in_edit && !self.active_view().is_stopped() {
             self.clear_text_selections();
             let index = self.tab().active_view;
             let view = self.view_mut(index);
@@ -5125,6 +5163,9 @@ impl Shell {
         let index = self.find_view_under_pointer()?;
         let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let view = self.view(index);
+        if view.is_stopped() {
+            return None;
+        }
         // @INVARIANT A View with no solve, after a new frame or a page built again, keeps the bar of its last solve, so the
         // guest never hovers the element under a bar before the solve finds the bar
         let is_on_bar = if view.solver().count_solved_nodes() > 0 {
@@ -5133,6 +5174,11 @@ impl Shell {
             view.input.scrolls.active_bar.is_some()
         };
         (!is_on_bar).then_some(index)
+    }
+
+    fn find_stopped_view_under_pointer(&self, shell_hot_id: u64) -> Option<usize> {
+        let index = self.find_view_under_pointer().filter(|_| shell_hot_id == 0)?;
+        self.view(index).is_stopped().then_some(index)
     }
 
     fn find_input_view(&self, shell_hot_id: u64) -> Option<usize> {
@@ -5153,7 +5199,11 @@ impl Shell {
         }
         let index = self.find_view_under_pointer()?;
         let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
-        self.view(index).find_scrollbar_at(pointer_x, pointer_y)
+        let view = self.view(index);
+        if view.is_stopped() {
+            return None;
+        }
+        view.find_scrollbar_at(pointer_x, pointer_y)
     }
 
     // The scrollbar of the View `index` to draw wide on the boxes of its last solve, the one a drag holds or the one under
@@ -5178,6 +5228,7 @@ impl Shell {
         self.find_shell_hot_id() == 0
             && !matches!(self.mode, Mode::Dragging(_))
             && self.find_view_under_pointer() == Some(index)
+            && !self.view(index).is_stopped()
     }
 
     // @INVARIANT The solve of a frame can put another element under a still pointer, so a guest that reads a
@@ -5204,7 +5255,9 @@ impl Shell {
         if !self.devtools.is_showing(DevToolsTab::Elements) {
             return false;
         }
-        let Some(view_index) = self.find_pointer_view(self.find_shell_hot_id()) else {
+        let shell_hot_id = self.find_shell_hot_id();
+        let view_index = self.find_pointer_view(shell_hot_id);
+        let Some(view_index) = view_index.or_else(|| self.find_stopped_view_under_pointer(shell_hot_id)) else {
             return false;
         };
         let element_index = self

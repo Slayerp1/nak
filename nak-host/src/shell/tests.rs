@@ -104,6 +104,7 @@ const SHOWCASE_SECTION_ID_NAME: &str = "section";
 const SHOWCASE_MENU: u64 = id("menu");
 const SHOWCASE_MENU_LIST: u64 = id("menu_list");
 const SHOWCASE_PRIMARY: u64 = id("primary");
+const SHOWCASE_OPEN_GALLERY: u64 = id("open_gallery");
 const SHOWCASE_ACTIONS: u64 = id("actions");
 const SHOWCASE_ACTIONS_MENU: u64 = id("actions_menu");
 const SHOWCASE_ACTION_ID_NAME: &str = "action";
@@ -138,6 +139,8 @@ const HOVER_SCROLL_PX: i32 = 60;
 const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
 const LOAD_WAIT: Duration = Duration::from_secs(10);
 const CACHE_IDLE_FRAMES: usize = 5;
+const MAX_FAULT_DRAWS: usize = 4;
+const CRASH_PANIC: u64 = id("panic");
 const STATIC_PICTURE_SIZE: [u16; 2] = [32, 20];
 const STAGING_BYTES: usize = 4096;
 const STEP_FIELD: u64 = id("step_field");
@@ -5518,12 +5521,176 @@ fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() 
     }
     assert!(!shell.view(0).is_running());
     let [x, y] = [x, y].map(f64::from);
-    assert!(shell.apply_pointer_move(PhysicalPosition::new(x, y)));
+    assert!(!shell.apply_pointer_move(PhysicalPosition::new(x, y)));
     for _ in 0..CACHE_IDLE_FRAMES {
         buffers.draw(&mut shell);
     }
     assert!(shell.view(0).is_copying_kept_solve());
     assert!(!shell.apply_pointer_move(PhysicalPosition::new(x + 1.0, y)));
+}
+
+#[test]
+fn a_guest_stopped_under_a_press_draws_no_hover_and_a_press_or_ctrl_a_after_selects_nothing() {
+    let files = GuestFiles::write("stopped_input", 1);
+    let mut shell = open_workspace_guest(&files, "crash");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let [on_button, _] = find_crash_points(shell.view(0));
+    move_pointer_to(&mut shell, on_button);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    let mut stopped = None;
+    for _ in 0..MAX_FAULT_DRAWS {
+        let drawn = draw_view_frame(&mut shell, &mut buffers);
+        if shell.view(0).is_stopped() {
+            stopped = Some(drawn);
+            break;
+        }
+        wait_for_arrivals(&mut shell);
+    }
+    let stopped = stopped.expect("the press on Panic on unwrap stops the crash guest");
+    assert_eq!(stopped.cursor, CursorIcon::Default);
+    release_left(&mut shell);
+    shell.shell_selection = Some(build_first_char_selection());
+    press_left(&mut shell);
+    assert!(shell.shell_selection.is_none());
+    release_left(&mut shell);
+    shell.select_all_text();
+    assert!(shell.view(0).input.selection.is_none());
+}
+
+#[test]
+fn a_guest_that_stops_drops_its_selection_and_the_wheel_moves_none_of_its_frame_with_room_to_scroll() {
+    let files = GuestFiles::write("stopped_wheel", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    shell.settings.values.scroll.is_smooth = false;
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    shell.select_all_text();
+    assert!(shell.view(0).input.selection.is_some());
+    let view = shell.view_mut(0);
+    view.replace_guest_instance(&build_panic_image());
+    view.input.pending_click = Some(0);
+    for _ in 0..CACHE_IDLE_FRAMES {
+        buffers.draw(&mut shell);
+    }
+    assert!(shell.view(0).is_stopped());
+    assert!(shell.view(0).input.selection.is_none());
+    assert!(shell.view(0).calculate_root_max_scroll() > 0);
+    let pane = shell.tab().calculate_pane_rects(shell.body_rect)[0];
+    let center = [(pane.min_x + pane.max_x) / 2, (pane.min_y + pane.max_y) / 2];
+    move_pointer_to(&mut shell, center);
+    let still = draw_view_frame(&mut shell, &mut buffers);
+    let scroll = shell.view(0).read_root_scroll();
+    shell.scroll(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now());
+    assert_eq!(draw_view_frame(&mut shell, &mut buffers), still);
+    assert_eq!(shell.view(0).read_root_scroll(), scroll);
+}
+
+#[test]
+fn a_right_press_on_the_stopped_pane_of_a_split_makes_it_active() {
+    let files = GuestFiles::write("stopped_right_press", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    shell.close_address_edit();
+    buffers.draw(&mut shell);
+    assert_eq!(shell.tab().active_view, 1);
+    stop_view_with_panic(&mut shell, &mut buffers, 0);
+    let rect = shell.calculate_view_rects()[0];
+    move_pointer_to(
+        &mut shell,
+        [(rect.min_x + rect.max_x) / 2, (rect.min_y + rect.max_y) / 2],
+    );
+    buffers.draw(&mut shell);
+    shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
+    assert_eq!(shell.tab().active_view, 0);
+}
+
+#[test]
+fn a_link_pressed_before_its_guest_stops_does_not_open_on_the_release() {
+    let files = GuestFiles::write("stopped_link", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let address = shell.view(0).format_address().into_owned();
+    press_link_element(&mut shell, &mut buffers, SHOWCASE_OPEN_GALLERY, MouseButton::Left);
+    assert!(shell.input.pending_link.is_some());
+    stop_view_with_panic(&mut shell, &mut buffers, 0);
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.tabs.len(), 1);
+    assert!(shell.view(0).is_stopped());
+    assert_eq!(shell.view(0).format_address(), address);
+}
+
+#[test]
+fn the_scrollbar_band_of_a_stopped_pane_stays_narrow_and_takes_no_press() {
+    let files = GuestFiles::write("stopped_band", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    stop_view_with_panic(&mut shell, &mut buffers, 0);
+    let rect = shell.calculate_view_rects()[0];
+    let band = [
+        rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2),
+        (rect.min_y + rect.max_y) / 2,
+    ];
+    assert!(shell.view(0).find_scrollbar_at(band[0], band[1]).is_some());
+    let scroll = shell.view(0).read_root_scroll();
+    move_pointer_to(&mut shell, band);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.view(0).input.scrolls.active_bar, None);
+    press_left(&mut shell);
+    assert!(!shell.is_dragging());
+    assert_eq!(shell.view(0).read_root_scroll(), scroll);
+}
+
+#[test]
+fn a_thumb_drag_running_when_the_guest_stops_ends_before_the_frame_of_the_stop_is_solved() {
+    let files = GuestFiles::write("stopped_thumb_drag", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let max_scroll = shell.view(0).calculate_root_max_scroll();
+    shell.view_mut(0).scroll_root_to(max_scroll / 2);
+    buffers.draw(&mut shell);
+    let rect = shell.calculate_view_rects()[0];
+    let thumb = read_scroll_thumb(&shell, 0);
+    let grab = [
+        rect.max_x - i32::from(SCROLLBAR_BAND_PX / 2),
+        rect.min_y + thumb.offset + thumb.length / 2,
+    ];
+    move_pointer_to(&mut shell, grab);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    assert!(matches!(shell.mode, Mode::Dragging(Drag::Scrollbar { .. })));
+    stop_view_with_panic(&mut shell, &mut buffers, 0);
+    assert!(!shell.is_dragging());
+    assert_eq!(shell.view(0).input.scrolls.dragged_bar, None);
+}
+
+#[test]
+fn a_local_guest_whose_reload_fails_keeps_its_last_frame_still_under_a_hover_a_press_and_ctrl_a() {
+    let files = GuestFiles::write("failed_reload_input", 1);
+    let mut shell = open_workspace_guest(&files, "crash");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let [on_button, empty] = find_crash_points(shell.view(0));
+    move_pointer_to(&mut shell, empty);
+    fs::write(&files.paths[0], b"not an image").unwrap();
+    shell.reload_view(0, 1280, 800);
+    let view = shell.view(0);
+    assert!(!view.is_running() && view.build_banner().is_some() && view.element_count() > 0);
+    let still = draw_view_frame(&mut shell, &mut buffers);
+    move_pointer_to(&mut shell, on_button);
+    assert_eq!(draw_view_frame(&mut shell, &mut buffers), still);
+    press_left(&mut shell);
+    assert_eq!(shell.view(0).input.pressed_id, 0);
+    assert_eq!(draw_view_frame(&mut shell, &mut buffers), still);
+    release_left(&mut shell);
+    shell.select_all_text();
+    assert!(shell.view(0).input.selection.is_none());
 }
 
 // Catches a press that paints no active state, an active paint kept after a drag off the pressed button, a
@@ -11338,6 +11505,67 @@ fn draw_guest_frame(shell: &mut Shell, buffers: &mut FrameBuffers) {
     buffers.draw_past_deadline(shell);
     assert!(wait_for_arrivals(shell));
     buffers.draw(shell);
+}
+
+#[derive(Debug, PartialEq)]
+struct DrawnView {
+    primitives: Vec<GpuPrimitive>,
+    cursor: CursorIcon,
+}
+
+fn draw_view_frame(shell: &mut Shell, buffers: &mut FrameBuffers) -> DrawnView {
+    let frame = buffers.draw(shell);
+    let view_primitives = shell.devtools.timings.primitives;
+    DrawnView {
+        primitives: buffers.primitives[..view_primitives].to_vec(),
+        cursor: frame.cursor,
+    }
+}
+
+fn find_crash_points(view: &View) -> [[i32; 2]; 2] {
+    let solver = view.solver();
+    let button = solver.node_rect(find_view_element(view, CRASH_PANIC));
+    let on_button = [button.x + button.w / 2, button.y + button.h / 2];
+    assert_eq!(view.find_hot_id(on_button[0], on_button[1]), CRASH_PANIC);
+    let empty = (0..solver.elements().len())
+        .map(|index| solver.node_rect(index))
+        .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
+        .find(|&[x, y]| view.find_hot_id(x, y) == 0)
+        .expect("the crash page has an element that takes no pointer");
+    [on_button, empty]
+}
+
+fn stop_view_with_panic(shell: &mut Shell, buffers: &mut FrameBuffers, index: usize) {
+    let view = shell.view_mut(index);
+    view.replace_guest_instance(&build_panic_image());
+    view.input.pending_click = Some(0);
+    for _ in 0..MAX_FAULT_DRAWS {
+        buffers.draw(shell);
+        if shell.view(index).is_stopped() {
+            return;
+        }
+        wait_for_arrivals(shell);
+    }
+    panic!("the panic image stops the guest of View {index}");
+}
+
+fn move_pointer_to(shell: &mut Shell, [x, y]: [i32; 2]) {
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
+}
+
+fn build_first_char_selection() -> TextSelection {
+    let start = TextPos {
+        element_index: 0,
+        byte_offset: 0,
+    };
+    TextSelection {
+        anchor: start,
+        focus: TextPos {
+            byte_offset: 1,
+            ..start
+        },
+        element_count: 1,
+    }
 }
 
 fn press_left(shell: &mut Shell) {

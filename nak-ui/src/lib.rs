@@ -1086,87 +1086,25 @@ impl<S: ElementSink> Ui<S> {
         self.current_parent = parent;
     }
 
-    /// Emits a `14 px` wide vertical resize handle with `ColResize` cursor, pointer drag capture, and the default
-    /// two-line grip icon (`icon::RESIZE_X`), highlighted in `theme.primary` while hovered or pressed. Use
-    /// `style_resize_edge_x` to supply a custom icon or child widget.
-    pub fn resize_edge_x(&mut self, id: u64) {
-        let style = self.style_resize_edge_x(id);
-        self.text(style, icon::RESIZE_X);
+    /// Returns a `ResizeHandle` that emits a `14 px` wide vertical strip with the `ColResize` cursor and pointer drag
+    /// capture once it is dropped, so `.no_grip()` and `.grip(icon)` follow on the same line. The handle lights in
+    /// `theme.primary` while it is hovered and while it is pressed, a drag outside it included. Its icon is
+    /// `icon::RESIZE_X`.
+    pub fn resize_edge_x(&mut self, id: u64) -> ResizeHandle<'_, S> {
+        ResizeHandle::new(self, id, ResizeSide::EdgeX)
     }
 
-    /// The `Style<Ext>` of `resize_edge_x`, a `14 px` wide vertical strip with `ColResize` cursor and drag capture.
-    pub fn style_resize_edge_x(&self, id: u64) -> Style<Ext> {
-        let theme = self.theme;
-        let color = self.pick_grip_color(id);
-        Style::new()
-            .w(14)
-            .expand_h()
-            .center_main()
-            .center_cross()
-            .font_size(20)
-            .text_color(color)
-            .id(id)
-            .draggable()
-            .cursor(Cursor::ColResize)
-            .hover(Paint::new().text_color(theme.primary))
-            .active(Paint::new().text_color(theme.primary))
+    /// Returns a `ResizeHandle` that emits a `14 px` tall horizontal strip with the `RowResize` cursor and pointer drag
+    /// capture once it is dropped, lit as `resize_edge_x` is. Its icon is `icon::RESIZE_Y`.
+    pub fn resize_edge_y(&mut self, id: u64) -> ResizeHandle<'_, S> {
+        ResizeHandle::new(self, id, ResizeSide::EdgeY)
     }
 
-    /// Emits a `14 px` tall horizontal resize handle with `RowResize` cursor, pointer drag capture, and the default
-    /// two-line grip icon (`icon::RESIZE_Y`), highlighted in `theme.primary` while hovered or pressed. Use
-    /// `style_resize_edge_y` to supply a custom icon or child widget.
-    pub fn resize_edge_y(&mut self, id: u64) {
-        let style = self.style_resize_edge_y(id);
-        self.text(style, icon::RESIZE_Y);
-    }
-
-    /// The `Style<Ext>` of `resize_edge_y`, a `14 px` tall horizontal strip with `RowResize` cursor and drag capture.
-    pub fn style_resize_edge_y(&self, id: u64) -> Style<Ext> {
-        let theme = self.theme;
-        let color = self.pick_grip_color(id);
-        Style::new()
-            .row()
-            .h(14)
-            .expand_w()
-            .center_main()
-            .center_cross()
-            .font_size(20)
-            .text_color(color)
-            .id(id)
-            .draggable()
-            .cursor(Cursor::RowResize)
-            .hover(Paint::new().text_color(theme.primary))
-            .active(Paint::new().text_color(theme.primary))
-    }
-
-    /// Emits a `20x20` bottom-right overlay resize grip with `NwseResize` cursor, pointer drag capture, and the default
-    /// diagonal grip icon (`icon::RESIZE_CORNER`), highlighted in `theme.primary` while hovered or pressed. Use
-    /// `style_resize_corner` to supply a custom icon or child widget.
-    pub fn resize_corner(&mut self, id: u64) {
-        let style = self.style_resize_corner(id);
-        self.text(style, icon::RESIZE_CORNER);
-    }
-
-    /// The `Style<Ext>` of `resize_corner`, anchored to the bottom-right corner of its parent with `NwseResize` cursor
-    /// and pointer drag capture.
-    pub fn style_resize_corner(&self, id: u64) -> Style<Ext> {
-        let theme = self.theme;
-        let color = self.pick_grip_color(id);
-        Style::new()
-            .overlay()
-            .anchor_right()
-            .anchor_bottom()
-            .w(20)
-            .h(20)
-            .center_main()
-            .center_cross()
-            .font_size(18)
-            .text_color(color)
-            .id(id)
-            .draggable()
-            .cursor(Cursor::NwseResize)
-            .hover(Paint::new().text_color(theme.primary))
-            .active(Paint::new().text_color(theme.primary))
+    /// Returns a `ResizeHandle` that emits a `20x20` overlay on the bottom right corner of its parent with the
+    /// `NwseResize` cursor and pointer drag capture once it is dropped, lit as `resize_edge_x` is. Its icon is
+    /// `icon::RESIZE_CORNER`.
+    pub fn resize_corner(&mut self, id: u64) -> ResizeHandle<'_, S> {
+        ResizeHandle::new(self, id, ResizeSide::Corner)
     }
 
     /// The `Style` of `button`, `BUTTON_HEIGHT` pixels tall with its text at `BUTTON_FONT_SIZE` pixels.
@@ -1581,11 +1519,11 @@ impl<S: ElementSink> Ui<S> {
         parent
     }
 
-    fn pick_grip_color(&self, id: u64) -> u32 {
+    fn pick_handle_color(&self, id: u64, rest: u32) -> u32 {
         if id != 0 && self.pressed_id == id {
             self.theme.primary
         } else {
-            self.theme.text_muted
+            rest
         }
     }
 
@@ -3809,6 +3747,103 @@ impl<S: ElementSink, T: Copy + Into<i32>> Drop for SliderSteps<'_, S, T> {
     fn drop(&mut self) {
         self.write();
     }
+}
+
+/// A resize handle of `resize_edge_x`, `resize_edge_y` or `resize_corner`, written into the frame once it is dropped.
+pub struct ResizeHandle<'a, S: ElementSink> {
+    ui: &'a mut Ui<S>,
+    id: u64,
+    side: ResizeSide,
+    grip: Option<char>,
+}
+
+impl<'a, S: ElementSink> ResizeHandle<'a, S> {
+    /// Leaves out the icon. A `2 px` line in the middle of an edge, or a small L inside the corner, lights in its place.
+    pub fn no_grip(mut self) -> Self {
+        self.grip = None;
+        self
+    }
+
+    /// Draws `icon` in place of the default icon, one of `icon::*` or any other character.
+    pub fn grip(mut self, icon: char) -> Self {
+        self.grip = Some(icon);
+        self
+    }
+
+    fn new(ui: &'a mut Ui<S>, id: u64, side: ResizeSide) -> Self {
+        let grip = match side {
+            ResizeSide::EdgeX => icon::RESIZE_X,
+            ResizeSide::EdgeY => icon::RESIZE_Y,
+            ResizeSide::Corner => icon::RESIZE_CORNER,
+        };
+        Self {
+            ui,
+            id,
+            side,
+            grip: Some(grip),
+        }
+    }
+
+    // A line without an id follows the strip for its hover paint, so the hover goes out once the pointer leaves the
+    // strip, and the pressed id of the frame keeps the line lit while a drag goes on outside it
+    fn write(&mut self) {
+        let (id, side) = (self.id, self.side);
+        let ui = &mut *self.ui;
+        let primary = ui.theme.primary;
+        let (strip, cursor) = match side {
+            ResizeSide::EdgeX => (
+                Style::new().w(14).expand_h().center_main().center_cross(),
+                Cursor::ColResize,
+            ),
+            ResizeSide::EdgeY => (
+                Style::new().row().h(14).expand_w().center_main().center_cross(),
+                Cursor::RowResize,
+            ),
+            ResizeSide::Corner => (
+                Style::new().overlay().anchor_right().anchor_bottom().w(20).h(20),
+                Cursor::NwseResize,
+            ),
+        };
+        let strip = strip.id(id).draggable().cursor(cursor);
+        if let Some(grip) = self.grip {
+            let (font_size, strip) = match side {
+                ResizeSide::Corner => (18, strip.center_main().center_cross()),
+                ResizeSide::EdgeX | ResizeSide::EdgeY => (20, strip),
+            };
+            let color = ui.pick_handle_color(id, ui.theme.text_muted);
+            let lit = Paint::new().text_color(primary);
+            let style = strip.font_size(font_size).text_color(color).hover(lit).active(lit);
+            ui.text(style, grip);
+            return;
+        }
+        let line = Style::new()
+            .bg(ui.pick_handle_color(id, TRANSPARENT))
+            .hover(Paint::new().bg(primary));
+        match side {
+            ResizeSide::EdgeX => ui.container(strip, |ui| ui.element(line.w(2).expand_h())),
+            ResizeSide::EdgeY => ui.container(strip, |ui| ui.element(line.h(2).expand_w())),
+            ResizeSide::Corner => {
+                let corner = strip.pad(5).end_main().end_cross();
+                ui.container(corner, |ui| {
+                    ui.element(line.w(2).h(8));
+                    ui.element(line.w(10).h(2));
+                });
+            }
+        }
+    }
+}
+
+impl<S: ElementSink> Drop for ResizeHandle<'_, S> {
+    fn drop(&mut self) {
+        self.write();
+    }
+}
+
+#[derive(Copy, Clone)]
+enum ResizeSide {
+    EdgeX,
+    EdgeY,
+    Corner,
 }
 
 /// Static configuration for a virtualized list rendered with `Style::virtual_list` and `VirtualRows::update`.

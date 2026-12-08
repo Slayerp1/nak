@@ -27,6 +27,8 @@ const CONTEXT_MENU: u64 = id("context_menu");
 const PAGE_BUTTON: u64 = id("page_button");
 const DIALOG_BACKDROP: u64 = id("dialog_backdrop");
 const CLOSE_BUTTON: u64 = id("close_button");
+const GRIP: u64 = id("grip");
+const OFF_GRIP: [i32; 2] = [50, 50];
 const MENU_ITEMS: [u64; 3] = [
     item_id(MENU_ITEM_ID_NAME, 0),
     item_id(MENU_ITEM_ID_NAME, 1),
@@ -117,6 +119,38 @@ fn capture_context_menu(x: i32, y: i32) -> LayoutSolver {
     assert_eq!(element.role, ROLE_MENU);
     assert!(is_top_layer(element.layout_flags));
     solver
+}
+
+// The colors of the lines of a handle without a grip, the elements after its strip, with the pointer on the strip or
+// off it and `pressed_id` pressed on the guest and the Host, a line left out of the primitives counted as transparent
+fn collect_line_colors(write: fn(&mut Ui<&mut LayoutSolver>), on_strip: bool, pressed_id: u64) -> Vec<u32> {
+    let mut solver = LayoutSolver::new();
+    let frame = FrameContext {
+        pressed_id,
+        ..FrameContext::default()
+    };
+    write(&mut Ui::new(&mut solver, &frame));
+    solve_painted(&mut solver, NO_POINTER, 0);
+    let strip = find_element(&solver, GRIP);
+    let pointer = if on_strip {
+        calculate_center(&solver, strip)
+    } else {
+        OFF_GRIP
+    };
+    let prims = solve_painted(&mut solver, pointer, pressed_id);
+    (strip + 1..solver.elements().len())
+        .map(|index| {
+            let rect = solver.node_rect(index);
+            prims
+                .iter()
+                .find(|prim| {
+                    prim.kind_and_offset >> 24 == PRIM_KIND_BOX
+                        && prim.pos == [rect.x as f32, rect.y as f32]
+                        && prim.size == [rect.w as f32, rect.h as f32]
+                })
+                .map_or(0, |prim| prim.bg_color)
+        })
+        .collect()
 }
 
 #[test]
@@ -386,4 +420,29 @@ fn a_modal_backdrop_takes_the_pointer_outside_its_panel_and_the_panel_and_its_bu
     let hot_ids = [page_button, title, close].map(|index| find_hot_id_at_center(&solver, index));
     assert_eq!(hot_ids, [DIALOG_BACKDROP, panel_id, CLOSE_BUTTON]);
     assert_eq!(solver.find_hot_id(VIEW_W - 5, VIEW_H - 5), DIALOG_BACKDROP);
+}
+
+// Catches a resize line that keeps its hover paint once the pointer leaves the strip, and one that goes dark while a drag
+// of its strip goes on outside it, for an edge and a corner without a grip.
+#[test]
+fn a_resize_handle_without_a_grip_lights_on_hover_and_while_its_drag_leaves_the_strip() {
+    let edge: fn(&mut Ui<&mut LayoutSolver>) = |ui| {
+        ui.row(Style::new().expand_w().h(200), |ui| {
+            ui.element(Style::new().w(100).expand_h());
+            ui.resize_edge_x(GRIP).no_grip();
+        });
+    };
+    let corner: fn(&mut Ui<&mut LayoutSolver>) = |ui| {
+        ui.container(Style::new().w(300).h(200), |ui| {
+            ui.resize_corner(GRIP).no_grip();
+        });
+    };
+    let primary = Theme::MOCHA.primary;
+    for (write, lines) in [(edge, 1), (corner, 2)] {
+        let [left, hovered, dragged_out] = [(false, 0), (true, 0), (false, GRIP)]
+            .map(|(on_strip, pressed_id)| collect_line_colors(write, on_strip, pressed_id));
+        assert_eq!(left, vec![0; lines]);
+        assert_eq!(hovered, vec![primary; lines]);
+        assert_eq!(dragged_out, vec![primary; lines]);
+    }
 }

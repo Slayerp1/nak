@@ -58,7 +58,7 @@ pub use nak_abi::route::decode_percent;
 pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
-    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, SLIDER_HEIGHT,
+    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, ResizeHandle, SLIDER_HEIGHT,
     SLIDER_THUMB_SIZE, ScrollAlign, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer, TextSource,
     Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, icon_text, id, item_id, item_index,
     oklch, oklcha, option_id, premultiply, rgb, rgba, select_list_id, slider_permille_from_key,

@@ -7,13 +7,13 @@
 mod proto;
 
 use nak_sdk::net::{Action, NetError, Query, Stream, TransportError};
-use nak_sdk::{Frame, MIB, Style, TextBuffer, Ui, icon, item_id, nak_main, with_alpha};
+use nak_sdk::{Frame, MIB, Style, TextBuffer, Ui, hex, icon, item_id, nak_main, with_alpha};
 
 use crate::proto::{
-    COMPUTED_COLUMN_COUNT, COMPUTED_COLUMN_NAMES, EDIT_COLUMN_NAMES, LIVE_PATH, MESSAGE_BOT_REFUSED, MESSAGE_COMPUTED,
-    MESSAGE_PHASE, MESSAGE_SNAPSHOT, MESSAGE_VALUE, MESSAGE_VISITORS, PHASE_ANGRY, PHASE_CALM, PHASE_CHAOS,
-    PHASE_NAMES, ROW_COUNT, Reader, SLIDER_COUNT, SLIDER_NAMES, SLOT_COUNT, Slot, TEXT_COUNT, TEXT_NAMES, TOGGLE_COUNT,
-    TOGGLE_NAMES, WRITE_PATH, format_clock,
+    COMPUTED_COLUMN_COUNT, COMPUTED_COLUMN_NAMES, CYCLE_PHASE_COUNT, EDIT_COLUMN_NAMES, LIVE_PATH, MESSAGE_BOT_REFUSED,
+    MESSAGE_COMPUTED, MESSAGE_PHASE, MESSAGE_SNAPSHOT, MESSAGE_VALUE, MESSAGE_VISITORS, PHASE_ANGRY, PHASE_CALM,
+    PHASE_NAMES, PHASE_STORM, ROW_COUNT, Reader, SLIDER_COUNT, SLIDER_NAMES, SLOT_COUNT, Slot, TEXT_COUNT, TEXT_NAMES,
+    TOGGLE_COUNT, TOGGLE_NAMES, WRITE_PATH, format_clock,
 };
 
 const SLIDER_ID_NAME: &str = "slider";
@@ -48,6 +48,7 @@ const NOTES_H: u16 = 130;
 const PHASE_W: u16 = 110;
 const PHASE_H: u16 = 34;
 const PHASE_FONT: u16 = 18;
+const STORM_COLOR: u32 = hex("#7b00ff");
 const COUNTDOWN_W: u16 = 140;
 const VISITORS_W: u16 = 150;
 const VISITOR_DOT: u16 = 10;
@@ -60,10 +61,11 @@ const COMPUTED_BG_ALPHA: u8 = 0x18;
 const FLASH_ALPHA: u8 = 0x70;
 const REASON_LINE_H: u16 = 18;
 #[rustfmt::skip]
-const PHASE_MOTION: [PhaseMotion; 3] = [
+const PHASE_MOTION: [PhaseMotion; PHASE_NAMES.len()] = [
     PhaseMotion { pulse_us: 0,       pulse_px: 0, shake_us: 0,       shake_px: 0 },
     PhaseMotion { pulse_us: 600_000, pulse_px: 4, shake_us: 120_000, shake_px: 2 },
     PhaseMotion { pulse_us: 260_000, pulse_px: 8, shake_us: 55_000,  shake_px: 5 },
+    PhaseMotion { pulse_us: 180_000, pulse_px: 8, shake_us: 40_000,  shake_px: 5 },
 ];
 const INVITE_TEXT: &str =
     "Every control and table cell here is shared live with everyone connected to this page, so go wild.";
@@ -273,7 +275,7 @@ impl View {
 
     fn read_phase(&mut self, reader: &mut Reader, now: u64) {
         if let (Some(phase), Some(left_ms)) = (reader.read_u8(), reader.read_u32()) {
-            self.phase = phase.min(PHASE_CHAOS);
+            self.phase = phase.min(PHASE_STORM);
             self.phase_ends = if left_ms == 0 {
                 0
             } else {
@@ -855,6 +857,7 @@ fn write_phase_word(ui: &mut Ui, view: &View, now: u64) {
     let color = match view.phase {
         PHASE_CALM => ui.theme.success,
         PHASE_ANGRY => ui.theme.warning,
+        PHASE_STORM => STORM_COLOR,
         _ => ui.theme.danger,
     };
     let (grow, next_pulse) = step_wave(now, motion.pulse_us, motion.pulse_px);
@@ -903,7 +906,7 @@ fn write_countdown(ui: &mut Ui, view: &View, now: u64) {
             ui.text(ui.style_text_muted(), "pinned");
             return;
         }
-        let next = PHASE_NAMES[usize::from((view.phase + 1) % 3)];
+        let next = PHASE_NAMES[usize::from((view.phase + 1) % CYCLE_PHASE_COUNT)];
         let left = view.phase_ends.saturating_sub(now);
         let seconds = left.div_ceil(SECOND_US);
         if left > 0 {

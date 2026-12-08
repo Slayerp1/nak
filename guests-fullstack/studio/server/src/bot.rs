@@ -3,8 +3,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::live::Live;
 use crate::proto::{
-    EDIT_COLUMN_COUNT, PHASE_ANGRY, PHASE_CALM, PHASE_CHAOS, PHASE_MS, ROW_COUNT, SLIDER_COUNT, SLIDER_MAX, SLOT_COUNT,
-    Slot, TEXT_COUNT, TOGGLE_COUNT,
+    CYCLE_PHASE_COUNT, EDIT_COLUMN_COUNT, PHASE_ANGRY, PHASE_CALM, PHASE_CHAOS, PHASE_MS, PHASE_STORM, ROW_COUNT,
+    SLIDER_COUNT, SLIDER_MAX, SLOT_COUNT, Slot, TEXT_COUNT, TOGGLE_COUNT,
 };
 
 const TICK: Duration = Duration::from_millis(16);
@@ -233,7 +233,7 @@ fn run_cycle(live: &Live) {
             next_tick = now;
         }
         if Instant::now() >= phase_ends {
-            phase = (phase + 1) % 3;
+            phase = (phase + 1) % CYCLE_PHASE_COUNT;
             phase_ends += phase_length(phase);
             bot.reset_drags();
             bot.tick = 0;
@@ -271,7 +271,7 @@ fn run_pinned(live: &Live, phase: u8) {
 
 fn run_storm(live: &Live, rate: u32) {
     let mut bot = Bot::new();
-    live.set_phase(PHASE_CHAOS, None);
+    live.set_phase(PHASE_STORM, None);
     let mut next_tick = Instant::now();
     let mut slot_index: u8 = 0;
     let mut acc: u64 = 0;

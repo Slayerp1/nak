@@ -1,3 +1,9 @@
+#![expect(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "a fuzz harness reports a finding by panicking"
+)]
+
 use std::path::Component;
 
 use crate::catalog::is_windows_device_name;

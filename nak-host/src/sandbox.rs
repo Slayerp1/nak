@@ -10,8 +10,6 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io;
-use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 
@@ -71,7 +69,6 @@ pub const MAX_FRAME_INSTRUCTIONS: u32 = 35_000_000;
 pub const MAX_FIRST_FRAME_INSTRUCTIONS: u32 = 160_000_000;
 
 static IS_INTERPRETER_REQUESTED: AtomicBool = AtomicBool::new(false);
-static CRASH_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Load-time rejection reasons for an untrusted `.nak` image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,10 +150,6 @@ pub fn verify_nak(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
 
 pub fn request_interpreter() {
     IS_INTERPRETER_REQUESTED.store(true, Ordering::Relaxed);
-}
-
-pub fn set_crash_dir(dir: PathBuf) {
-    *CRASH_DIR.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
 }
 
 /// Runtime guest faults; each one terminates only the offending view.
@@ -374,6 +367,10 @@ impl NakInstance {
             ..FrameContext::default()
         };
         let context_bytes = bytemuck::cast::<FrameContext, [u8; size_of::<FrameContext>()]>(context);
+        #[expect(
+            clippy::expect_used,
+            reason = "the load of the image committed the whole Frame Arena"
+        )]
         self.mem
             .store(l.frame_arena_offset, context_bytes)
             .and_then(|()| {

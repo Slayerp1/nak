@@ -10,7 +10,7 @@ pub use os::{PACES_REDRAW, Pacer};
 mod os {
     use std::mem;
     use std::ptr;
-    use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ mod os {
     use winit::monitor::MonitorHandle;
     use winit::platform::windows::MonitorHandleExtWindows;
 
+    use crate::crash_report::ignore_poison;
     use crate::net::WakeProxy;
 
     pub const PACES_REDRAW: bool = true;
@@ -151,9 +152,7 @@ mod os {
             let mut state = clock.lock_state();
             clock.renew_lease(&mut state);
             while let Some(rest) = calculate_tick_wait(last, state.seq, Instant::now()) {
-                state = (clock.ticked.wait_timeout(state, rest))
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+                state = ignore_poison(clock.ticked.wait_timeout(state, rest)).0;
             }
         }
     }
@@ -214,7 +213,7 @@ mod os {
         }
 
         fn lock_state(&self) -> MutexGuard<'_, ClockState> {
-            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+            ignore_poison(self.state.lock())
         }
 
         fn renew_lease(&self, state: &mut ClockState) {
@@ -233,7 +232,7 @@ mod os {
             let wakes = mem::take(&mut state.wake_requested);
             drop(state);
             self.ticked.notify_one();
-            if wakes && let Some(proxy) = &*self.wake.lock().unwrap_or_else(PoisonError::into_inner) {
+            if wakes && let Some(proxy) = &*ignore_poison(self.wake.lock()) {
                 let _ = proxy.send_event(());
             }
         }
@@ -248,7 +247,7 @@ mod os {
                 let period = {
                     let mut state = self.lock_state();
                     while state.lease == 0 && !state.wake_requested && !state.is_closed {
-                        state = self.leased.wait(state).unwrap_or_else(PoisonError::into_inner);
+                        state = ignore_poison(self.leased.wait(state));
                         instant_waits = 0;
                     }
                     if state.is_closed {

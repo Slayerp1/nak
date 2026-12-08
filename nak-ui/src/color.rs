@@ -77,6 +77,10 @@ pub const fn __oklch_to_rgba(lightness: f64, chroma: f64, hue: f64, alpha: f64) 
     )
 }
 
+#[expect(
+    clippy::panic,
+    reason = "inside a const a panic fails the build of the guest with this text, and hex documents its panic"
+)]
 const fn parse_hex_digit(byte: u8) -> u32 {
     let digit = match byte {
         b'0'..=b'9' => byte - b'0',

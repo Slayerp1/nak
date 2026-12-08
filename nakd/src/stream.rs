@@ -157,6 +157,10 @@ struct StreamQueue {
 }
 
 impl StreamQueue {
+    #[expect(
+        clippy::expect_used,
+        reason = "a holder that panicked between its writes leaves the queued memory off the queued chunks"
+    )]
     fn lock(&self) -> MutexGuard<'_, QueueState> {
         self.state.lock().expect("stream queue poisoned")
     }
@@ -239,5 +243,6 @@ impl QueueState {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
+#[cfg(not(loom))]
 mod tests;

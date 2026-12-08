@@ -233,7 +233,9 @@ fn decode_file_path(rest: &str, text: &str) -> Result<String, String> {
         return Err(refusal());
     }
     let mut out = vec![0; path.len()];
-    let decoded = decode_percent(path, &mut out).expect("a buffer as long as the text");
+    let Some(decoded) = decode_percent(path, &mut out) else {
+        return Err(refusal());
+    };
     if decoded.contains(&0) {
         return Err(refusal());
     }

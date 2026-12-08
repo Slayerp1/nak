@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::sync::mpsc::{self, SendError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use bytes::Bytes;
 use mio::Waker;
 use winit::event_loop::EventLoopProxy;
 
+use crate::crash_report::ignore_poison;
 use crate::pins::{HostPin, PinExpectation, PinStoreError};
 use crate::sandbox::NakVerifyError;
 use image_cache::ImageCache;
@@ -493,7 +494,7 @@ impl NetClient {
     }
 
     fn lock_images(&self) -> MutexGuard<'_, ImageCache> {
-        self.images.lock().unwrap_or_else(PoisonError::into_inner)
+        ignore_poison(self.images.lock())
     }
 
     fn send_if_running(&self, command: Command) {
@@ -633,7 +634,7 @@ impl Drop for Worker {
 
 fn notify(results: &Sender<NetEvent>, wake: &WakeProxy, result: NetEvent) {
     let _ = results.send(result);
-    if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
+    if let Some(proxy) = &*ignore_poison(wake.lock()) {
         let _ = proxy.send_event(());
     }
 }

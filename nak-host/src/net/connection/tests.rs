@@ -100,7 +100,7 @@ fn the_tail_of_a_request_past_its_stream_window_waits_and_an_abandoned_tail_rese
     let held = pair.client.open(head.clone(), body.clone(), 0, 0).unwrap();
     let beside = pair.client.open(head.clone(), Bytes::new(), 0, 0).unwrap();
     let (StreamKey::Quic(held_id), StreamKey::Quic(beside_id)) = (held, beside) else {
-        unreachable!("a QUIC connection opens QUIC streams");
+        panic!("a QUIC connection opens QUIC streams");
     };
     let quic = pair.client.quic_mut().unwrap();
     let tail: usize = quic.unsent[&held_id].iter().map(Bytes::len).sum();
@@ -124,7 +124,7 @@ fn a_quic_stream_at_a_demand_of_0_keeps_the_server_within_its_window_and_a_deman
     assert!(pair.client.set_read_demand(stream, 0).is_empty());
     pair.pump();
     let StreamKey::Quic(id) = stream else {
-        unreachable!("a QUIC connection opens QUIC streams");
+        panic!("a QUIC connection opens QUIC streams");
     };
     let piece = vec![b'd'; 64 * 1024];
     let mut sent = 0;
@@ -162,7 +162,7 @@ fn a_quic_call_opens_with_the_window_of_its_whole_answer_and_a_smaller_one_keeps
     let streams = rows.map(|(window, _)| {
         let stream = pair.client.open(b"head".to_vec(), Bytes::new(), 0, window);
         let Some(StreamKey::Quic(id)) = stream else {
-            unreachable!("a QUIC connection opens QUIC streams");
+            panic!("a QUIC connection opens QUIC streams");
         };
         id
     });
@@ -215,7 +215,7 @@ fn a_quic_stream_at_a_demand_of_0_reads_a_reset_and_no_bytes() {
     assert!(pair.client.set_read_demand(stream, 0).is_empty());
     pair.pump();
     let StreamKey::Quic(id) = stream else {
-        unreachable!("a QUIC connection opens QUIC streams");
+        panic!("a QUIC connection opens QUIC streams");
     };
     let (_, server) = pair.server.as_mut().unwrap();
     server.send_stream(id).write(&[b'd'; 4096]).unwrap();
@@ -245,7 +245,7 @@ fn a_quic_call_read_as_its_answer_comes_keeps_the_window_of_its_open() {
     let window = job.calculate_quic_window();
     let stream = (pair.client).open(b"head".to_vec(), Bytes::new(), 0, window).unwrap();
     let StreamKey::Quic(id) = stream else {
-        unreachable!("a QUIC connection opens QUIC streams");
+        panic!("a QUIC connection opens QUIC streams");
     };
     pair.pump();
     let now = pair.now;
@@ -276,7 +276,7 @@ fn a_claim_after_the_unclaimed_chunk_arrived_opens_the_quic_window_for_the_rest(
         .open(b"head".to_vec(), Bytes::new(), 0, MAX_STREAM_CHUNK_BYTES)
         .unwrap();
     let StreamKey::Quic(id) = stream else {
-        unreachable!("a QUIC connection opens QUIC streams");
+        panic!("a QUIC connection opens QUIC streams");
     };
     pair.pump();
     let now = pair.now;
@@ -319,7 +319,7 @@ fn a_quic_stream_and_a_held_picture_keep_their_window_while_their_reader_waits()
         let (_, server) = pair.server.as_mut().unwrap();
         for (index, stream) in streams.iter().enumerate() {
             let StreamKey::Quic(id) = *stream else {
-                unreachable!("a QUIC connection opens QUIC streams");
+                panic!("a QUIC connection opens QUIC streams");
             };
             while let Ok(len) = server.send_stream(id).write(&piece) {
                 sent[index] += len;
@@ -351,7 +351,7 @@ fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_
     let piece = vec![b'd'; 1 << 20];
     let held = streams.map(|stream| {
         let StreamKey::Quic(id) = stream else {
-            unreachable!("a QUIC connection opens QUIC streams");
+            panic!("a QUIC connection opens QUIC streams");
         };
         let mut sent = 0;
         while let Ok(len) = server.send_stream(id).write(&piece) {

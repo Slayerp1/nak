@@ -80,8 +80,14 @@ winit = { git = "https://github.com/rust-windowing/winit", rev = "e43311ecc717f5
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(loom)"] }
 
 [workspace.lints.clippy]
+expect_used = "warn"
 large_enum_variant = "allow"
+panic = "warn"
+todo = "warn"
 too_many_arguments = "allow"
+unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"
 
 [profile.dev.package.curve25519-dalek]
 opt-level = 3

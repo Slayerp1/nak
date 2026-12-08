@@ -326,17 +326,15 @@ impl Job {
         call.deadline = claim.deadline;
         self.deadline = Some(claim.deadline);
         self.is_prefetch = false;
-        let Some(Body {
-            kind: BodyKind::Call { header },
-            ..
-        }) = &self.body
-        else {
+        let Some(body) = &mut self.body else {
+            return JobProgress::Waiting;
+        };
+        let BodyKind::Call { header } = &body.kind else {
             return JobProgress::Waiting;
         };
         if let Some(reply) = find_early_reply(header, call, call.recv_len) {
             return JobProgress::Done(reply);
         }
-        let body = self.body.as_mut().expect("checked above");
         if body.ends_at_fin {
             body.len = claim.recv_len as usize;
         }
@@ -691,6 +689,10 @@ impl Job {
                 rest = &joined;
             }
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "the branch above sets the body of a job that had none"
+        )]
         let body = self.body.as_mut().expect("body initialized above");
         let (rest, past) = match body.kind {
             BodyKind::Image {
@@ -738,7 +740,12 @@ impl Job {
         if body.ends_at_fin || body.bytes.len() < body.len {
             return JobProgress::Waiting;
         }
-        let mut progress = self.finish_body();
+        #[expect(
+            clippy::expect_used,
+            reason = "the body that took these bytes is the body of the job"
+        )]
+        let body = self.body.take().expect("a body is read");
+        let mut progress = Self::finish_body(body);
         if let JobProgress::Done(Reply::Image { route: Some(route), .. }) = &mut progress {
             route.extend_from_slice(past);
         }
@@ -754,8 +761,8 @@ impl Job {
             *has_fin = true;
             return JobProgress::Waiting;
         }
-        if self.body.as_ref().is_some_and(|body| body.ends_at_fin) {
-            return self.finish_body();
+        if let Some(body) = self.body.take_if(|body| body.ends_at_fin) {
+            return Self::finish_body(body);
         }
         self.build_failed_progress(LoadError::Truncated)
     }
@@ -798,13 +805,13 @@ impl Job {
         RESPONSE_BYTES + call.recv_len as usize + 1
     }
 
-    fn finish_body(&mut self) -> JobProgress {
+    fn finish_body(body: Body) -> JobProgress {
         let Body {
             mut bytes,
             kind,
             ends_at_fin,
             ..
-        } = self.body.take().expect("a body is read");
+        } = body;
         // A picture body of an unknown length grew by doubling, and its copy on the main thread would keep the rest
         if ends_at_fin && matches!(kind, BodyKind::Picture { .. }) {
             bytes.shrink_to_fit();
@@ -837,6 +844,10 @@ impl Job {
                 },
                 stop_code: ERR_CANCELLED,
             },
+            #[expect(
+                clippy::unreachable,
+                reason = "a stream returns from feed_bytes and handle_fin before its body ends"
+            )]
             BodyKind::Stream { .. } => unreachable!("a stream hands its bytes on as chunks"),
         })
     }

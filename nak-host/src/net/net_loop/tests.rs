@@ -191,7 +191,7 @@ fn an_expired_job_abandons_its_stream_before_its_headers_leave() {
     assert_eq!(expired.ticket, 7);
     assert!(matches!(expired.kind, NetEventKind::Load(Err(LoadError::TimedOut))));
     let Phase::Live { main: conn, .. } = &mut origin.phase else {
-        unreachable!("the phase stays live");
+        panic!("the phase stays live");
     };
     let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
     assert_eq!(conn.tcp_mut().unwrap().mux_mut().poll_write(&mut scratch), 0);
@@ -240,7 +240,7 @@ fn a_loop_that_stops_on_a_poll_error_fails_what_did_not_leave_as_a_connect_failu
     };
     origin.jobs[2].mark_sent(sent, 10, Instant::now());
     let JobKind::Query(request) = call(4) else {
-        unreachable!("the helper builds a call");
+        panic!("the helper builds a call");
     };
     let command = Command::Call {
         ticket: 4,

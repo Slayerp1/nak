@@ -1,6 +1,6 @@
 use std::mem;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::pace::MAX_LEVEL;
@@ -32,7 +32,7 @@ impl Clock {
     /// `window` first steps into it by the rule of `step`, and an assertion for a window the clock already left counts
     /// for the window of the clock.
     pub(super) fn assert_starved(&self, window: u64, limit: usize, demand: usize, min_demand: usize) -> bool {
-        let mut state = self.state.lock().expect("clock poisoned");
+        let mut state = self.lock_state();
         self.move_to_window(&mut state, window);
         let is_started = !self.is_running.load(Ordering::SeqCst);
         if is_started {
@@ -53,7 +53,7 @@ impl Clock {
     /// level 0 stops in `window`, so a later assertion for an earlier window starts it there. A running clock stores
     /// `pass_below` before its level, so a reader that sees the new level also sees the new `pass_below`.
     pub(super) fn step(&self, window: u64) {
-        let mut state = self.state.lock().expect("clock poisoned");
+        let mut state = self.lock_state();
         self.move_to_window(&mut state, window);
     }
 
@@ -105,6 +105,14 @@ impl Clock {
         self.pass_below.store(pass_below, Ordering::SeqCst);
         self.level.store(level, Ordering::SeqCst);
     }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a holder that panicked between its writes leaves the window of the clock off its level and its limits"
+    )]
+    fn lock_state(&self) -> MutexGuard<'_, ClockState> {
+        self.state.lock().expect("clock poisoned")
+    }
 }
 
 /// The window of `now`, the whole seconds since `start` plus 1, so 0 reads as none.
@@ -147,7 +155,7 @@ impl Clock {
     }
 
     pub(crate) fn window(&self) -> u64 {
-        self.state.lock().expect("clock poisoned").window
+        self.lock_state().window
     }
 }
 

@@ -9,19 +9,15 @@ use core::cmp::Reverse;
 use core::mem::offset_of;
 use core::ptr::NonNull;
 use std::env;
-use std::fs::{DirBuilder, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io;
 
 use super::interpreter::{
     Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_MISC_MEM, OP_REG, OP_STORE, decode_opcode,
     find_paired_jump_target, find_target_index, funct3, funct7, imm_b, imm_i, imm_j, imm_s, imm_u, rd, rs1, rs2,
 };
 use super::os::{self, native_code};
-use super::{CRASH_DIR, GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
-use crate::data_dir::{CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX};
-use crate::os::files::{restrict_dir_to_owner, restrict_file_to_owner};
+use super::{GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
+use crate::crash_report::abort_with_report;
 use nak_abi::nak_file::{ARENA_CODE_OFFSET, OS_PAGE_BYTES};
 use x86_64::{Encoder, GuestRegister, HostRegister, PINNED_COUNT};
 
@@ -41,7 +37,6 @@ const MAX_KEPT_LOOP_INSTRUCTIONS: u32 = 9;
 const SAMPLE_WEIGHT: u64 = 65_536;
 // @INVARIANT `jump_through_table` reads `count` at entry + 4 and scales the index by 8
 const _: () = assert!(offset_of!(InstructionEntry, count) == 4 && size_of::<InstructionEntry>() == 8);
-const ISSUES_URL: &str = "https://github.com/nak-labs/nak/issues";
 const REPORTED_CODE_BYTES: usize = 64;
 const REPORTED_SIGNATURE_BYTES: usize = 8;
 
@@ -277,6 +272,10 @@ impl NativeCode {
 
     // @INVARIANT Every exit has charged the whole block of `pc`, so adding back the instructions from `pc` to the
     // block end gives the fuel left before `pc`
+    #[expect(
+        clippy::expect_used,
+        reason = "the native code charges fuel from the budget of the call"
+    )]
     fn calculate_fuel_left(&self, pc: u32, native_fuel: i64) -> u32 {
         let count = self.table()[((pc - ARENA_CODE_OFFSET) / 4) as usize].count;
         u32::try_from(native_fuel + i64::from(count))
@@ -966,40 +965,6 @@ fn read_cpu_name() -> String {
         .flat_map(u32::to_le_bytes)
         .collect();
     String::from_utf8_lossy(&bytes).trim_matches(['\0', ' ']).to_owned()
-}
-
-fn abort_with_report(report: &str) -> ! {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let process_id = std::process::id();
-    let file_name = format!("{CRASH_REPORT_PREFIX}{seconds}-{process_id}{CRASH_REPORT_SUFFIX}");
-    // A crash while the folder is set again writes to the temporary folder, so the report does not wait on the lock
-    let crash_dir = CRASH_DIR.try_lock().ok().and_then(|dir| dir.clone());
-    let written = crash_dir
-        .and_then(|dir| write_report(&dir, &file_name, report).ok())
-        .map_or_else(|| write_report(&env::temp_dir(), &file_name, report), Ok);
-    let message = match written {
-        Ok(path) => format!(
-            "nak has crashed. A report was written to {}. Please attach this file to a bug report at {ISSUES_URL}.",
-            path.display()
-        ),
-        Err(error) => format!("nak has crashed and {error}\n{report}"),
-    };
-    crate::os::startup::report_failure(&message, true, |_| eprintln!("{message}"));
-    std::process::abort()
-}
-
-fn write_report(dir: &Path, file_name: &str, report: &str) -> Result<PathBuf, String> {
-    let path = dir.join(file_name);
-    // @SECURITY The name is predictable inside a shared temp folder, so the report never follows a planted
-    // symlink or replaces a file
-    restrict_dir_to_owner(DirBuilder::new().recursive(true))
-        .create(dir)
-        .and_then(|()| restrict_file_to_owner(OpenOptions::new().write(true).create_new(true)).open(&path))
-        .and_then(|mut file| file.write_all(report.as_bytes()))
-        .map_err(|error| format!("could not write the report to {}: {error}", path.display()))?;
-    Ok(path)
 }
 
 fn format_hex(bytes: &[u8]) -> String {

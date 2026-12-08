@@ -1,3 +1,5 @@
+#![expect(clippy::expect_used, reason = "a fuzz harness reports a finding by panicking")]
+
 use super::*;
 
 const IPV6_BYTES: usize = 16;

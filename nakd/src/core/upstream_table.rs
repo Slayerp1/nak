@@ -12,6 +12,7 @@ use quinn_proto::VarInt;
 use nak_abi::wire::MAX_RESPONSE_BYTES;
 
 use crate::limits::{HANDSHAKE_TIMEOUT, LineTicket, MemoryGuard, UPSTREAM_TIMEOUT, UpstreamSlot};
+use crate::sync::ignore_poison;
 use crate::upstream::ResponseReader;
 
 use super::exchange::ReadyUpstreamRequest;
@@ -97,7 +98,7 @@ impl UpstreamTable {
 
     pub(super) fn drain_dropped(&mut self, now: Instant) {
         let ids = {
-            let mut dropped = self.dropped.lock().expect("upstream reports poisoned");
+            let mut dropped = ignore_poison(self.dropped.lock());
             if dropped.is_empty() {
                 return;
             }
@@ -123,7 +124,7 @@ impl UpstreamTable {
     }
 
     pub(super) fn has_dropped(&self) -> bool {
-        !self.dropped.lock().expect("upstream reports poisoned").is_empty()
+        !ignore_poison(self.dropped.lock()).is_empty()
     }
 
     pub(super) fn defer_stop(&mut self, id: UpstreamId, code: VarInt, now: Instant) -> bool {
@@ -362,6 +363,6 @@ pub(super) struct UpstreamHandle {
 
 impl Drop for UpstreamHandle {
     fn drop(&mut self) {
-        self.dropped.lock().expect("upstream reports poisoned").push(self.id);
+        ignore_poison(self.dropped.lock()).push(self.id);
     }
 }

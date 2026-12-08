@@ -1034,6 +1034,10 @@ enum SliceEnd {
     Idle,
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "every caller passes a frame kind constant of the mux, each under 16"
+)]
 fn build_frame(stream_id: u32, kind: u8, field: u32) -> MuxFrameHeader {
     MuxFrameHeader::new(stream_id, kind, field.min(MUX_MAX_FIELD)).expect("a mux kind fits 4 bits")
 }

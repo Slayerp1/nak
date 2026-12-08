@@ -81,7 +81,7 @@ fn a_cached_answer_whose_signing_key_is_below_the_floor_fails_as_a_full_answer_d
         let (net, _sent) = build_recording_client();
         let mut view = View::open_remote(remote, &net, &mut pins);
         let Fetched::App(mut fetched) = build_rotated_app(&genesis) else {
-            unreachable!("an app answer");
+            panic!("an app answer");
         };
         fetched.load.is_cached = is_cached;
         view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false);

@@ -250,7 +250,7 @@ fn a_tcp_connection_pings_while_a_long_call_is_out_and_stops_after_it_ends() {
 fn a_call_of_40_s_that_waited_12_s_in_the_fifo_keeps_the_deadline_of_its_submit_and_its_keep_alive() {
     let submitted = Instant::now();
     let JobKind::Query(mut call) = build_call_job(1, WIRE_OP_QUERY, 1, submitted).kind else {
-        unreachable!("the helper builds a call");
+        panic!("the helper builds a call");
     };
     call.timeout = Duration::from_secs(40);
     call.deadline = submitted + call.timeout;

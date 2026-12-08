@@ -1,3 +1,9 @@
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a fuzz harness reports a finding by panicking"
+)]
+
 use bytes::Bytes;
 
 use nak_abi::nak_file::MAX_IMAGE_BYTES;

@@ -324,8 +324,8 @@ impl NetLoop {
         }
         let is_retired =
             is_other && (self.origins.get(&key)).is_some_and(|origin| !matches!(origin.phase, Phase::Resolving));
-        let mut origin = if is_retired {
-            let mut origin = self.origins.remove(&key).expect("checked above");
+        let retired = if is_retired { self.origins.remove(&key) } else { None };
+        let mut origin = if let Some(mut origin) = retired {
             let phase = mem::replace(&mut origin.phase, Phase::Resolving);
             self.retire_phase(&key, phase, now);
             let lost = LoadError::Io(RETIRED_CONNECTION.to_owned());
@@ -643,20 +643,23 @@ impl NetLoop {
 
     /// Binds the UDP socket lazily per address family so IPv4-only machines only fail on IPv6 targets.
     fn bind_udp(&mut self, family: usize) -> Result<&mut UdpEndpoint, String> {
-        if self.udp[family].is_none() {
-            let any: SocketAddr = if family == 0 {
-                (Ipv4Addr::UNSPECIFIED, 0).into()
-            } else {
-                (Ipv6Addr::UNSPECIFIED, 0).into()
-            };
-            let socket = UdpSocket::bind(any).map_err(|error| error.to_string())?;
-            let port =
-                UdpPort::new(socket, self.poll.registry(), UDP_TOKENS[family]).map_err(|error| error.to_string())?;
-            let allow_mtud = !port.may_fragment();
-            let endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, allow_mtud, None);
-            self.udp[family] = Some(UdpEndpoint::new(port, endpoint));
-        }
-        Ok(self.udp[family].as_mut().expect("bound above"))
+        let endpoint = match self.udp[family].take() {
+            Some(endpoint) => endpoint,
+            None => {
+                let any: SocketAddr = if family == 0 {
+                    (Ipv4Addr::UNSPECIFIED, 0).into()
+                } else {
+                    (Ipv6Addr::UNSPECIFIED, 0).into()
+                };
+                let socket = UdpSocket::bind(any).map_err(|error| error.to_string())?;
+                let port = UdpPort::new(socket, self.poll.registry(), UDP_TOKENS[family])
+                    .map_err(|error| error.to_string())?;
+                let allow_mtud = !port.may_fragment();
+                let endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, allow_mtud, None);
+                UdpEndpoint::new(port, endpoint)
+            }
+        };
+        Ok(self.udp[family].insert(endpoint))
     }
 
     fn apply_racer_action(&mut self, key: &OriginKey, race: &mut Race, action: Option<RacerAction>, now: Instant) {
@@ -893,6 +896,10 @@ impl NetLoop {
             for signal in conn.take_signals(now, unix_secs) {
                 match signal {
                     Signal::Connected { not_after } => {
+                        #[expect(
+                            clippy::expect_used,
+                            reason = "a connection reads the key of its server before it signals"
+                        )]
                         let shown = (conn.publisher.as_ref()).expect("a connection reads its key before it signals");
                         if let Some(error) =
                             (origin.pin.as_ref()).and_then(|pin| pin.find_conflict(shown, KeySource::Server))
@@ -938,6 +945,10 @@ impl NetLoop {
         }
         match race.racer {
             ConnectRacer::Won(transport) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the racer names a winner once its slot holds the connection"
+                )]
                 let mut main = race
                     .slot_mut(transport)
                     .take()
@@ -2147,6 +2158,10 @@ impl Origin {
         }
         while let Some(index) = find_admitted_picture(&self.jobs, conn.transport()) {
             let job = &mut self.jobs[index];
+            #[expect(
+                clippy::expect_used,
+                reason = "find_admitted_picture returns held pictures, each of them sent"
+            )]
             let sent = job.sent.expect("a held picture is sent");
             if !job.admit_picture(now) {
                 conn.abandon(sent.stream, ERR_CANCELLED);
@@ -2257,8 +2272,10 @@ impl Origin {
         while index < self.jobs.len() {
             let job = &mut self.jobs[index];
             let is_due = job.deadline.is_some_and(|deadline| deadline <= now);
-            if is_due && job.is_held_picture() {
-                let sent = job.sent.expect("a held picture is sent");
+            if is_due
+                && job.is_held_picture()
+                && let Some(sent) = job.sent
+            {
                 self.phase.abandon(sent.stream, ERR_CANCELLED);
                 job.return_held_picture(now);
                 index += 1;
@@ -2374,18 +2391,18 @@ pub(crate) struct PictureProbe {
 
 #[rustfmt::skip]
 struct Race {
-    address     : SocketAddr,
-    remaining   : VecDeque<SocketAddr>,
-    server_name : String,
-    racer       : ConnectRacer,
-    quic        : Option<Conn>,
-    tcp         : Option<Conn>,
-    quic_error  : Option<AttemptError>,
-    tcp_error   : Option<AttemptError>,
-    last_error  : Option<LoadError>,
-    tcp_config  : Arc<rustls::ClientConfig>,
-    quic_refused: Arc<RefusedValidity>,
-    tcp_refused : Arc<RefusedValidity>,
+    address      : SocketAddr,
+    remaining    : VecDeque<SocketAddr>,
+    server_name  : String,
+    racer        : ConnectRacer,
+    quic         : Option<Conn>,
+    tcp          : Option<Conn>,
+    quic_error   : Option<AttemptError>,
+    tcp_error    : Option<AttemptError>,
+    last_error   : Option<LoadError>,
+    tcp_config   : Arc<rustls::ClientConfig>,
+    quic_refused : Arc<RefusedValidity>,
+    tcp_refused  : Arc<RefusedValidity>,
 }
 
 impl Race {
@@ -2417,40 +2434,41 @@ impl ConfigCache {
         self.entries
             .retain(|_, entry| entry.not_after.is_none_or(|not_after| unix_secs < not_after));
         self.uses += 1;
-        if !self.entries.contains_key(key) {
-            if self.entries.len() >= MAX_CACHED_ORIGINS
-                && let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_use)
-                    .map(|(key, _)| key.clone())
-            {
-                self.entries.remove(&oldest);
-            }
-            let quic_refused = Arc::new(RefusedValidity::default());
-            let tcp_refused = Arc::new(RefusedValidity::default());
-            let quic = build_client_quic_config(key.expected, Arc::clone(&self.clock), Arc::clone(&quic_refused))
-                .map_err(|error| LoadError::Tls(error.to_string()))?;
-            let tcp = build_client_tls_config(key.expected, Arc::clone(&self.clock), Arc::clone(&tcp_refused))
-                .map_err(|error| LoadError::Tls(error.to_string()))?;
-            self.entries.insert(
-                key.clone(),
-                CachedConfig {
-                    configs: Configs {
-                        quic,
-                        tcp,
-                        quic_refused,
-                        tcp_refused,
-                    },
-                    not_after: None,
-                    last_use: 0,
-                    last_identity: None,
-                },
-            );
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_use = self.uses;
+            return Ok(entry.configs.clone());
         }
-        let entry = self.entries.get_mut(key).expect("inserted above");
-        entry.last_use = self.uses;
-        Ok(entry.configs.clone())
+        if self.entries.len() >= MAX_CACHED_ORIGINS
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_use)
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        let quic_refused = Arc::new(RefusedValidity::default());
+        let tcp_refused = Arc::new(RefusedValidity::default());
+        let quic = build_client_quic_config(key.expected, Arc::clone(&self.clock), Arc::clone(&quic_refused))
+            .map_err(|error| LoadError::Tls(error.to_string()))?;
+        let tcp = build_client_tls_config(key.expected, Arc::clone(&self.clock), Arc::clone(&tcp_refused))
+            .map_err(|error| LoadError::Tls(error.to_string()))?;
+        let configs = Configs {
+            quic,
+            tcp,
+            quic_refused,
+            tcp_refused,
+        };
+        self.entries.insert(
+            key.clone(),
+            CachedConfig {
+                configs: configs.clone(),
+                not_after: None,
+                last_use: self.uses,
+                last_identity: None,
+            },
+        );
+        Ok(configs)
     }
 
     fn record_not_after(&mut self, key: &OriginKey, not_after: u64) {

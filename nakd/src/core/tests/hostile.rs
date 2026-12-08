@@ -1778,7 +1778,7 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         hog.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
     }
     let [hog_0, hog_1, ..] = mem_hogs.as_mut_slice() else {
-        unreachable!();
+        panic!("two stalled connections");
     };
     let closed = [hog_0.addr, hog_1.addr];
     harness.pump_quic_clients(&mut [hog_0, hog_1, &mut hog_waiter]);

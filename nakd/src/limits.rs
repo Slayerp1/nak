@@ -25,7 +25,7 @@ use crate::startup::{
     SECS_PER_DAY, ServerLimits, ServerSizing, first_expiry_warning_secs, format_count, format_expiry_warning,
 };
 use crate::static_files::STATIC_CHUNK_BYTES;
-use crate::sync::Waker;
+use crate::sync::{Waker, ignore_poison};
 
 use clock::Clock;
 use line::GateLine;
@@ -482,7 +482,7 @@ impl SharedLimits {
     /// Steps every clock into `window` once, under the lock of `clock_book`. A thread that reaches the lock after the
     /// step of `window` returns there, so no thread reads a level of the window before while the step runs.
     pub(crate) fn step_clocks(&self, window: u64) {
-        let mut book = self.clock_book.lock().expect("clock book poisoned");
+        let mut book = self.lock_clock_book();
         self.step_book(&mut book, window);
     }
 
@@ -684,6 +684,10 @@ impl SharedLimits {
         self.server_line(gate).count.load(Ordering::SeqCst)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a holder that panicked between its writes leaves the count of the line off its asks"
+    )]
     pub(crate) fn lock_line(&self, gate: Gate) -> MutexGuard<'_, GateLine<Ask>> {
         self.server_line(gate).line.lock().expect("server line poisoned")
     }
@@ -1007,7 +1011,7 @@ impl SharedLimits {
 
     pub(crate) fn record_reply_failure(&self, text: String, now: Instant) {
         {
-            let mut failures = self.reply_failures.lock().expect("reply failures poisoned");
+            let mut failures = ignore_poison(self.reply_failures.lock());
             failures.count += 1;
             failures.last = Some(text);
         }
@@ -1045,7 +1049,7 @@ impl SharedLimits {
 
     pub(crate) fn record_upstream_failure(&self, address: String, error: String, now: Instant) {
         {
-            let mut failures = self.upstream_failures.lock().expect("upstream failures poisoned");
+            let mut failures = ignore_poison(self.upstream_failures.lock());
             match failures.iter_mut().find(|entry| entry.address == address) {
                 Some(entry) => {
                     entry.count += 1;
@@ -1063,7 +1067,7 @@ impl SharedLimits {
 
     pub(crate) fn record_bound_rise(&self, slug: &str, op: &'static str, pattern: &str, bound: usize, now: Instant) {
         {
-            let mut rises = self.bound_rises.lock().expect("bound rises poisoned");
+            let mut rises = ignore_poison(self.bound_rises.lock());
             let entry = rises
                 .iter_mut()
                 .find(|entry| &*entry.slug == slug && entry.op == op && &*entry.pattern == pattern);
@@ -1147,7 +1151,7 @@ impl SharedLimits {
     }
 
     pub(crate) fn find_next_housekeeping_at(&self, now: Instant, unix_secs: u64) -> Option<Instant> {
-        let state = self.housekeeping.lock().expect("housekeeping poisoned");
+        let state = self.lock_housekeeping();
         let wait_secs = state
             .next_expiry_warning_secs
             .saturating_sub(unix_secs)
@@ -1159,7 +1163,7 @@ impl SharedLimits {
     pub(crate) fn run_housekeeping(&self, now: Instant, unix_secs: u64) -> Vec<String> {
         let mut lines = Vec::new();
         let should_sweep_ips = {
-            let mut state = self.housekeeping.lock().expect("housekeeping poisoned");
+            let mut state = self.lock_housekeeping();
             if state.next_summary_at.is_some_and(|at| now >= at) {
                 state.next_summary_at = None;
                 self.summary_armed.store(false, Ordering::SeqCst);
@@ -1208,7 +1212,7 @@ impl SharedLimits {
             return;
         }
         let should_wake = {
-            let mut state = self.housekeeping.lock().expect("housekeeping poisoned");
+            let mut state = self.lock_housekeeping();
             if state.next_summary_at.is_none() {
                 let rollup_at = state
                     .last_summary_at
@@ -1252,8 +1256,7 @@ impl SharedLimits {
     }
 
     fn take_reply_failure_summary(&self, window: &str) -> Option<String> {
-        let ReplyFailures { count: failures, last } =
-            mem::take(&mut *self.reply_failures.lock().expect("reply failures poisoned"));
+        let ReplyFailures { count: failures, last } = mem::take(&mut *ignore_poison(self.reply_failures.lock()));
         if failures == 0 {
             return None;
         }
@@ -1267,7 +1270,7 @@ impl SharedLimits {
     }
 
     fn take_upstream_failure_summary(&self, window: &str) -> Vec<String> {
-        let failures = mem::take(&mut *self.upstream_failures.lock().expect("upstream failures poisoned"));
+        let failures = mem::take(&mut *ignore_poison(self.upstream_failures.lock()));
         failures
             .into_iter()
             .map(|entry| {
@@ -1318,7 +1321,7 @@ impl SharedLimits {
     }
 
     fn take_bound_rise_summary(&self) -> Vec<String> {
-        let rises = mem::take(&mut *self.bound_rises.lock().expect("bound rises poisoned"));
+        let rises = mem::take(&mut *ignore_poison(self.bound_rises.lock()));
         rises
             .into_iter()
             .map(|entry| {
@@ -1487,6 +1490,22 @@ impl SharedLimits {
     fn lock_ip_shard(&self, ip_key: IpKey) -> MutexGuard<'_, HashMap<IpKey, IpEntry>> {
         let shard = self.ip_hasher.hash_one(ip_key) as usize % IP_SHARDS;
         lock_ip_table(&self.per_ip[shard].0)
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a holder that panicked inside a step leaves some clocks of the book in the window before"
+    )]
+    fn lock_clock_book(&self) -> MutexGuard<'_, ClockBook> {
+        self.clock_book.lock().expect("clock book poisoned")
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a holder that panicked between its writes leaves summary_armed off the next summary"
+    )]
+    fn lock_housekeeping(&self) -> MutexGuard<'_, Housekeeping> {
+        self.housekeeping.lock().expect("housekeeping poisoned")
     }
 
     fn validate_ip_room(&self, ip_key: IpKey, now: Instant) -> Result<(), RejectionReason> {
@@ -1665,7 +1684,7 @@ impl SharedLimits {
         min_demand: usize,
     ) {
         let opens_run = {
-            let mut book = self.clock_book.lock().expect("clock book poisoned");
+            let mut book = self.lock_clock_book();
             self.step_book(&mut book, window);
             if !clock.assert_starved(book.stepped_window, limit, demand, min_demand) {
                 return;
@@ -2402,6 +2421,10 @@ impl<T> Mailbox<T> {
         Some(item)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a holder that panicked between its writes leaves has_items off the items"
+    )]
     fn lock(&self) -> MutexGuard<'_, Vec<T>> {
         self.items.lock().expect("mailbox poisoned")
     }
@@ -2493,6 +2516,10 @@ fn format_reason_line(
     Some(line)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a holder that panicked inside an admission leaves the connections of an address off its guards"
+)]
 fn lock_ip_table(shard: &Mutex<HashMap<IpKey, IpEntry>>) -> MutexGuard<'_, HashMap<IpKey, IpEntry>> {
     shard.lock().expect("per-IP table poisoned")
 }
@@ -2542,7 +2569,7 @@ impl SharedLimits {
     }
 
     pub(crate) fn count_ip_clocks(&self) -> usize {
-        self.clock_book.lock().expect("clock book poisoned").ip_clocks.len()
+        self.lock_clock_book().ip_clocks.len()
     }
 
     /// The request windows that the requests of `ip_key` hold, which `CounterSnapshot` leaves out since a parked

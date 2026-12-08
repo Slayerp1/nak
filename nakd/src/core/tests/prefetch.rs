@@ -163,7 +163,7 @@ fn a_stop_with_prefetch_unused_cancels_a_queued_route_job_and_takes_a_parked_one
     assert_eq!(harness.core.shared().router_jobs(), 0);
 
     let Link::Quic(quic) = &mut client.link else {
-        unreachable!("a QUIC client");
+        panic!("a QUIC client");
     };
     let slow = build_request(WIRE_OP_QUERY, b"", b"/slow", b"", 0);
     for _ in 0..=harness.core.shared().max_router_jobs() {
@@ -174,10 +174,10 @@ fn a_stop_with_prefetch_unused_cancels_a_queued_route_job_and_takes_a_parked_one
     client.read(&mut harness, parked);
     let lined = harness.core.shared().line_count(Gate::Start);
     let Key::Quic(stream) = parked else {
-        unreachable!("a QUIC stream");
+        panic!("a QUIC stream");
     };
     let Link::Quic(quic) = &client.link else {
-        unreachable!("a QUIC client");
+        panic!("a QUIC client");
     };
     let exchanges = &harness.core.quic[&quic.handle].exchanges;
     assert!(matches!(exchanges[&stream].body_flow, BodyFlow::PausedStart(..)));

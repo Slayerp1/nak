@@ -6,7 +6,7 @@ use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 #[cfg(test)]
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -1010,7 +1010,7 @@ struct MemoryQueue {
 
 #[cfg(test)]
 fn lock_queue(queue: &Mutex<MemoryQueue>) -> MutexGuard<'_, MemoryQueue> {
-    queue.lock().unwrap_or_else(PoisonError::into_inner)
+    crate::crash_report::ignore_poison(queue.lock())
 }
 
 #[cfg(test)]

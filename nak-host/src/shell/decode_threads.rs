@@ -4,9 +4,10 @@ use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::num::NonZero;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 
+use crate::crash_report::ignore_poison;
 use crate::encoded_images::{
     BrokenImage, DecodedLevels, EncodedId, EncodedSource, ImageHeader, decode_levels, parse_header,
 };
@@ -91,9 +92,9 @@ impl DecodeThreads {
             if running.iter().any(|running| running.covers(&id)) {
                 continue;
             }
-            let job = match waiting.iter().position(|job| job.id.is_same_picture(&id)) {
-                Some(index) => {
-                    let mut job = waiting.remove(index).expect("the position is inside the queue");
+            let found = waiting.iter().position(|job| job.id.is_same_picture(&id));
+            let job = match found.and_then(|index| waiting.remove(index)) {
+                Some(mut job) => {
                     job.id.level = request.level;
                     job
                 }
@@ -411,9 +412,8 @@ fn run_decoder(shared: &Arc<SharedQueue>, replies: &Sender<DecodeReply>, wake: &
     loop {
         let job = {
             let queue = lock_queue(&shared.queue);
-            let mut queue = (shared.changed)
-                .wait_while(queue, |queue| !queue.is_closed && !queue.can_admit())
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut queue =
+                ignore_poison((shared.changed).wait_while(queue, |queue| !queue.is_closed && !queue.can_admit()));
             if queue.is_closed {
                 return;
             }
@@ -445,7 +445,7 @@ fn run_decoder(shared: &Arc<SharedQueue>, replies: &Sender<DecodeReply>, wake: &
         if replies.send(reply).is_err() {
             return;
         }
-        if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
+        if let Some(proxy) = &*ignore_poison(wake.lock()) {
             let _ = proxy.send_event(());
         }
     }
@@ -474,7 +474,7 @@ fn calculate_job_cap(parallelism: usize) -> usize {
 }
 
 fn lock_queue(queue: &Mutex<DecodeQueue>) -> MutexGuard<'_, DecodeQueue> {
-    queue.lock().unwrap_or_else(PoisonError::into_inner)
+    ignore_poison(queue.lock())
 }
 
 #[cfg(test)]

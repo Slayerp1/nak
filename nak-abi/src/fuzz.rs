@@ -1,3 +1,9 @@
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "a fuzz harness reports a finding by panicking"
+)]
+
 extern crate std;
 
 use std::string::{String, ToString};

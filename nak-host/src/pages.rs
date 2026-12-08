@@ -826,9 +826,9 @@ fn write_signing_key(ui: &mut Ui<&mut LayoutSolver>, label: &str, key: &[u8; 32]
 
 fn format_key_groups(key: &[u8; 32]) -> String {
     let hex = encode_pubkey_hex(key);
-    let groups: Vec<&str> = hex
+    let groups: Vec<String> = hex
         .chunks(KEY_GROUP_DIGITS)
-        .map(|group| std::str::from_utf8(group).expect("ASCII hex digits"))
+        .map(|group| group.iter().copied().map(char::from).collect())
         .collect();
     groups.join(" ")
 }

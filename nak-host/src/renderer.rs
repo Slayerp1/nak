@@ -290,6 +290,10 @@ impl VulkanBase {
         timer.mark("device_created");
         let queue = unsafe { device.get_device_queue(gpu.queue_family, 0) };
 
+        #[expect(
+            clippy::expect_used,
+            reason = "the SPIR-V is compiled into the binary and reads in every build"
+        )]
         let words =
             ash::util::read_spv(&mut Cursor::new(SPIRV)).expect("the embedded SPIR-V is a whole number of words");
         let shader_info = vk::ShaderModuleCreateInfo::default().code(&words);
@@ -333,6 +337,10 @@ impl VulkanBase {
             .command_pool(command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(FRAMES_IN_FLIGHT as u32);
+        #[expect(
+            clippy::expect_used,
+            reason = "vkAllocateCommandBuffers writes the count of the allocate info"
+        )]
         let command_buffers = unsafe { device.allocate_command_buffers(&allocate_info) }
             .map_err(fail_in("vkAllocateCommandBuffers"))?
             .try_into()

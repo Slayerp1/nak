@@ -356,7 +356,7 @@ impl Conn {
                     }
                 }
             },
-            _ => unreachable!("a stream of the other transport"),
+            _ => panic!("a stream of the other transport"),
         }
     }
 }

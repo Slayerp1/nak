@@ -58,6 +58,10 @@ fn wrap_server_tls(
     expected_token_uses: u64,
     clock: Arc<dyn Clock>,
 ) -> Arc<ServerConfig> {
+    #[expect(
+        clippy::expect_used,
+        reason = "the ring provider of these configs holds TLS13_AES_128_GCM_SHA256 for QUIC Initial packets"
+    )]
     let crypto = QuicServerConfig::try_from(tls).expect(RING_HOLDS_INITIAL_SUITE);
     let mut transport = TransportConfig::default();
     transport
@@ -86,6 +90,10 @@ fn wrap_server_tls(
 }
 
 fn wrap_client_tls(tls: Arc<rustls::ClientConfig>) -> ClientConfig {
+    #[expect(
+        clippy::expect_used,
+        reason = "the ring provider of these configs holds TLS13_AES_128_GCM_SHA256 for QUIC Initial packets"
+    )]
     let crypto = QuicClientConfig::try_from(tls).expect(RING_HOLDS_INITIAL_SUITE);
     let mut transport = TransportConfig::default();
     transport

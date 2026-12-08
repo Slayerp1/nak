@@ -275,7 +275,7 @@ impl Link {
                     ended.push(stream);
                 }
             }
-            _ => unreachable!("a key of the other transport"),
+            _ => panic!("a key of the other transport"),
         }
     }
 
@@ -290,7 +290,7 @@ impl Link {
                 consume_tcp(client, stream, harness.now);
                 is_end
             }
-            _ => unreachable!("a key of the other transport"),
+            _ => panic!("a key of the other transport"),
         }
     }
 
@@ -302,7 +302,7 @@ impl Link {
                     finish_tcp(harness, client, stream);
                 }
             }
-            _ => unreachable!("a key of the other transport"),
+            _ => panic!("a key of the other transport"),
         }
     }
 
@@ -331,7 +331,7 @@ impl Link {
                 harness.core.handle_link_eof(client.id, harness.now);
                 None
             }
-            _ => unreachable!("a key of the other transport"),
+            _ => panic!("a key of the other transport"),
         }
     }
 }
@@ -372,7 +372,7 @@ fn run_static_file(transport: Transport, size: usize, stop: Stop) -> Option<isiz
         }
         Transport::Tcp => {
             let Link::Tcp(mut client, _) = Link::connect(&mut harness, Transport::Tcp) else {
-                unreachable!("a TCP link");
+                panic!("a TCP link");
             };
             let meter = HeapMeter::start(&harness);
             let stream = open_tcp(&mut client, request, MUX_FILE_INITIAL_CREDIT);
@@ -425,7 +425,7 @@ fn run_reply(transport: Transport, size: usize, stop: Stop) -> Option<isize> {
         }
         Transport::Tcp => {
             let Link::Tcp(mut client, _) = Link::connect(&mut harness, Transport::Tcp) else {
-                unreachable!("a TCP link");
+                panic!("a TCP link");
             };
             let meter = HeapMeter::start(&harness);
             let stream = open_tcp(&mut client, request, size as u32 - 1);
@@ -464,7 +464,7 @@ fn run_stream_chunk(transport: Transport, size: usize, stop: Stop) -> Option<isi
         }
         Transport::Tcp => {
             let Link::Tcp(mut client, _) = Link::connect(&mut harness, Transport::Tcp) else {
-                unreachable!("a TCP link");
+                panic!("a TCP link");
             };
             let meter = HeapMeter::start(&harness);
             let stream = open_tcp(&mut client, request, size as u32 - 1);

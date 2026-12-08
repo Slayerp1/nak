@@ -894,6 +894,10 @@ const fn decode_valid_char(bytes: &[u8], at: usize) -> (char, usize) {
     }
 }
 
+#[expect(
+    clippy::panic,
+    reason = "inside a const a panic fails the build of the guest with this text"
+)]
 const fn write_padded_metadata(field: &mut [u8], text: &str) {
     if validate_metadata_str(text.as_bytes(), field.len()).is_err() {
         panic!(

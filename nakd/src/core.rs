@@ -1291,6 +1291,7 @@ impl ServerCore {
                 }
                 match result {
                     Ok(kind) => {
+                        #[expect(clippy::expect_used, reason = "the head took its grant under the lock of its line")]
                         let ask = line
                             .pass_head(|ask| shared.read_in_flight(gate, ask))
                             .expect("a head that passed");
@@ -3125,6 +3126,10 @@ struct MuxPeer {
 
 impl MuxPeer {
     fn new(tcp_config: Arc<rustls::ServerConfig>, guard: PeerGuard, remote_ip: IpAddr, now: Instant) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "build_server_tls_config builds a config that rustls accepts for a server connection"
+        )]
         let tls =
             ServerConnection::new(tcp_config).expect("a config built by build_server_tls_config opens a connection");
         Self {
@@ -3744,5 +3749,6 @@ fn update_timer<K: Copy + Ord>(
     *armed = next;
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
+#[cfg(not(loom))]
 mod tests;

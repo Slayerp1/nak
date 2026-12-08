@@ -86,7 +86,7 @@ fn an_address_that_returns_from_idle_without_running_work_wins_a_tie_against_an_
     let mut line = GateLine::new(MODEL_TRACKED_IPS);
     line.enter(returning, SMALL, |_| true, "first");
     line.enter(keeper, 4 * SMALL, |_| false, "keeper");
-    let pass = line.pass_head(|_| unreachable!("the flag of an address without a next ask"));
+    let pass = line.pass_head(|_| panic!("the flag of an address without a next ask"));
     assert_eq!(pass, Some("first"));
     line.enter(flagged, 2 * SMALL, |_| true, "flagged");
     line.enter(returning, SMALL, |_| false, "returning");

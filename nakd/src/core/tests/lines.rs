@@ -327,7 +327,7 @@ fn a_pass_in_the_mailbox_for_an_ask_that_the_ticket_of_its_exchange_no_longer_ca
     let slots: Vec<_> = std::iter::from_fn(|| shared.try_acquire_file(holder.ip_counters()).ok()).collect();
     let key = client.send(&mut harness, &request);
     let Key::Tcp(stream_id) = key else {
-        unreachable!("a TCP client")
+        panic!("a TCP client")
     };
     let exchange_id = ExchangeId::Link {
         id: *harness.core.links.keys().next().unwrap(),
@@ -433,7 +433,7 @@ fn with_12_mib_free_a_head_of_16_mib_whose_peer_leaves_hands_the_line_to_an_ask_
 
     mem::swap(&mut harness.core, &mut other);
     let Link::Tcp(client, _) = &leaving.link else {
-        unreachable!("a TCP client")
+        panic!("a TCP client")
     };
     harness.core.handle_link_eof(client.id, harness.now);
     mem::swap(&mut harness.core, &mut other);
@@ -827,7 +827,7 @@ fn each_path_that_ends_a_parked_body_takes_its_ask_out_of_the_line_of_the_server
                     harness.now += BODY_TIMEOUT;
                     harness.core.handle_timeout(harness.now);
                 }
-                _ => unreachable!("an ending of the other transport"),
+                _ => panic!("an ending of the other transport"),
             }
             assert_eq!(read_places(&harness), (1, 0, 0), "{row}");
             harness.core.quic.clear();

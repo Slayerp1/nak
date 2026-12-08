@@ -241,7 +241,7 @@ fn a_look_that_resets_no_stream_of_a_tls_mux_leaves_it_off_the_ready_queue_with_
     let holder = Holder::stall(&mut scene.harness, Transport::Tcp, ipv4_client(20, 50_000), b"/k64");
     scene.park_waiter();
     let Link::Tcp(tcp, _) = &holder.client.link else {
-        unreachable!("a holder on TCP holds a TLS mux");
+        panic!("a holder on TCP holds a TLS mux");
     };
     let id = tcp.id;
     let core = &mut scene.harness.core;
@@ -1029,7 +1029,7 @@ fn a_tcp_reply_whose_last_chunk_waits_in_the_mux_keeps_its_exchange_until_its_st
         "the last chunk waits in the mux"
     );
     let (Link::Tcp(tcp, events), Key::Tcp(stream)) = (&mut holder.client.link, holder.key) else {
-        unreachable!("a TCP holder");
+        panic!("a TCP holder");
     };
     tcp.link
         .mux_mut()

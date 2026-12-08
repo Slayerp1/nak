@@ -151,7 +151,9 @@ impl PathImages {
         let Some(generation) = self.end_fetch(ticket) else {
             return false;
         };
-        let entry = self.entries.get_mut(&generation).expect("a ticket names its entry");
+        let Some(entry) = self.entries.get_mut(&generation) else {
+            return false;
+        };
         if result.outcome == CQE_OUTCOME_OK {
             entry.failures = 0;
             let bytes = Arc::new(result.body);
@@ -204,10 +206,8 @@ impl PathImages {
             return false;
         };
         match parse_prefix_size(prefix) {
-            PrefixSize::Size(size_word) => {
-                let entry = self.entries.get_mut(&generation).expect("a ticket names its entry");
-                mem::replace(&mut entry.size_word, size_word) != size_word
-            }
+            PrefixSize::Size(size_word) => (self.entries.get_mut(&generation))
+                .is_some_and(|entry| mem::replace(&mut entry.size_word, size_word) != size_word),
             PrefixSize::Refused(broken) => {
                 net.cancel_picture_fetch(ticket);
                 self.end_fetch(ticket);
@@ -343,8 +343,8 @@ impl PathImages {
             if self.copied_bytes <= self.copy_budget {
                 return;
             }
-            let entry = self.entries.get_mut(&generation).expect("collected above");
-            self.copied_bytes -= entry.bytes.take().map_or(0, |bytes| bytes.len());
+            let dropped = (self.entries.get_mut(&generation)).and_then(|entry| entry.bytes.take());
+            self.copied_bytes -= dropped.map_or(0, |bytes| bytes.len());
         }
     }
 
@@ -370,6 +370,7 @@ impl PathImages {
             Some(&generation) => generation,
             None => self.insert_entry(key, has_origin, log),
         };
+        #[expect(clippy::expect_used, reason = "the generation of a path is the key of its entry")]
         let entry = self.entries.get_mut(&generation).expect("a path names its entry");
         let is_new = entry.last_bind != bind;
         entry.last_bind = bind;
@@ -457,10 +458,9 @@ impl PathImages {
         net: Option<&GuestNet>,
         read_len: usize,
     ) {
-        let entry = self
-            .entries
-            .get_mut(&generation)
-            .expect("a broken picture has an entry");
+        let Some(entry) = self.entries.get_mut(&generation) else {
+            return;
+        };
         eprintln!("nak: the picture of {} is broken, {reason}", entry.path);
         let bytes = entry.bytes.take().map_or(0, |bytes| bytes.len());
         self.copied_bytes -= bytes;
@@ -480,10 +480,9 @@ impl PathImages {
     // A file fetched again whose header changed keeps its path under a new generation, so the decoded levels and the GPU
     // image of the old file do not serve it
     fn renew_generation(&mut self, generation: u64) {
-        let entry = self
-            .entries
-            .remove(&generation)
-            .expect("a renewed picture has an entry");
+        let Some(entry) = self.entries.remove(&generation) else {
+            return;
+        };
         self.dead_generations.push(build_id(generation));
         self.last_generation += 1;
         let renewed = PATH_GENERATION | self.last_generation;
@@ -519,7 +518,9 @@ impl PathImages {
     }
 
     fn remove_entry(&mut self, generation: u64, net: Option<&GuestNet>) {
-        let entry = self.entries.remove(&generation).expect("a dropped entry is held");
+        let Some(entry) = self.entries.remove(&generation) else {
+            return;
+        };
         self.generations.remove(&entry.path);
         self.copied_bytes -= entry.bytes.map_or(0, |bytes| bytes.len());
         if let Fetch::InFlight { ticket } = entry.fetch {

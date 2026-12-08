@@ -77,7 +77,7 @@ mod os {
 #[cfg(target_os = "linux")]
 mod os {
     use std::sync::mpsc::{self, Receiver, Sender};
-    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
     use std::time::Duration;
 
@@ -91,6 +91,8 @@ mod os {
     use x11rb::rust_connection::RustConnection;
     use x11rb::wrapper::ConnectionExt as _;
     use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME};
+
+    use crate::crash_report::ignore_poison;
 
     const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(1);
     const WHOLE_PROPERTY_UNITS: u32 = u32::MAX / 4;
@@ -160,7 +162,7 @@ mod os {
         }
 
         fn write(&self, text: &str) {
-            *self.copied_text.lock().unwrap_or_else(PoisonError::into_inner) = text.to_owned();
+            *ignore_poison(self.copied_text.lock()) = text.to_owned();
             let _ = self
                 .connection
                 .set_selection_owner(self.window, self.atoms.clipboard, CURRENT_TIME);
@@ -168,7 +170,7 @@ mod os {
         }
 
         fn read(&self) -> Option<String> {
-            let fetched_texts = self.fetched_texts.lock().unwrap_or_else(PoisonError::into_inner);
+            let fetched_texts = ignore_poison(self.fetched_texts.lock());
             while fetched_texts.try_recv().is_ok() {}
             self.connection
                 .convert_selection(
@@ -217,7 +219,7 @@ mod os {
         while let Ok(event) = connection.wait_for_event() {
             match event {
                 Event::SelectionRequest(request) => {
-                    let copied_text = copied_text.lock().unwrap_or_else(PoisonError::into_inner);
+                    let copied_text = ignore_poison(copied_text.lock());
                     answer_selection_request(connection, atoms, &request, &copied_text);
                 }
                 Event::SelectionNotify(_) => {

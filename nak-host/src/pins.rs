@@ -11,13 +11,13 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::mem;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
+use crate::crash_report::ignore_poison;
 use crate::data_dir::{format_file_error, rename_under_lock, update_atomically};
 use crate::net::{
     KeySource, LoadError, PublisherChain, RemoteAddress, WakeProxy, format_host_with_port, is_public_server_name,
@@ -35,6 +35,7 @@ const READER_VERSION: u16 = 1;
 const WRITER_VERSION: u16 = 1;
 const HEADER_BYTES: usize = 16;
 const TRAILER_BYTES: usize = 32;
+const RESERVED_AT: usize = HEADER_BYTES - 4;
 const RECORD_HEAD_BYTES: usize = 4;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const KIND_HOST_PIN: u16 = 1;
@@ -507,8 +508,10 @@ impl PinStore {
                 }
             }
         }
+        let Some(writer) = &self.writer else {
+            return;
+        };
         let batch = mem::take(&mut self.pending);
-        let writer = self.writer.as_ref().expect("spawned above");
         if writer.batches.send(batch.clone()).is_err() {
             self.pending = batch;
             self.write_error = Some("the thread that writes the saved keys stopped".to_owned());
@@ -604,9 +607,9 @@ impl Pins {
         if bytes.is_empty() {
             return damaged("the file is empty");
         }
-        if bytes.len() < HEADER_BYTES {
+        let Some(reserved) = read_array(bytes, RESERVED_AT) else {
             return damaged("the file is shorter than its header");
-        }
+        };
         if bytes.len() > MAX_FILE_BYTES {
             return damaged("the file is larger than 16 MiB");
         }
@@ -634,7 +637,7 @@ impl Pins {
         }
         let mut pins = Self {
             writer_version,
-            reserved: bytes[12..16].try_into().expect("4 bytes"),
+            reserved,
             ..Self::empty()
         };
         let mut at = HEADER_BYTES;
@@ -663,11 +666,14 @@ impl Pins {
 
     fn parse_host_pin(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
         let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
-        if payload.len() < HOST_PIN_FIELDS_BYTES {
+        let (Some(genesis), Some(pinned_at), Some(&host_len)) = (
+            read_array(payload, 0),
+            read_array(payload, 34),
+            payload.get(HOST_PIN_FIELDS_BYTES - 1),
+        ) else {
             return damaged("a host pin is shorter than its fields");
-        }
-        let host_len = usize::from(payload[HOST_PIN_FIELDS_BYTES - 1]);
-        let host_end = HOST_PIN_FIELDS_BYTES + host_len;
+        };
+        let host_end = HOST_PIN_FIELDS_BYTES + usize::from(host_len);
         if payload.len() < host_end {
             return damaged("a host pin is shorter than its fields");
         }
@@ -687,8 +693,8 @@ impl Pins {
         };
         let saved = Saved {
             value: HostPin {
-                genesis: payload[..32].try_into().expect("32 bytes"),
-                pinned_at: u64::from_le_bytes(payload[34..42].try_into().expect("8 bytes")),
+                genesis,
+                pinned_at: u64::from_le_bytes(pinned_at),
             },
             extra: payload[host_end..].to_vec(),
         };
@@ -700,17 +706,16 @@ impl Pins {
 
     fn parse_app_floor(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
         let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
-        if payload.len() < APP_FLOOR_FIELDS_BYTES {
+        let (Some(genesis), Some(app_id), Some(version)) =
+            (read_array(payload, 0), read_array(payload, 32), read_array(payload, 48))
+        else {
             return damaged("an app floor is shorter than its fields");
-        }
-        let version = u32::from_le_bytes(payload[48..52].try_into().expect("4 bytes"));
+        };
+        let version = u32::from_le_bytes(version);
         if version == u32::MAX {
             return damaged("an app floor holds a version that an app cannot carry");
         }
-        let key = AppKey {
-            genesis: payload[..32].try_into().expect("32 bytes"),
-            app_id: payload[32..48].try_into().expect("16 bytes"),
-        };
+        let key = AppKey { genesis, app_id };
         let saved = Saved {
             value: version,
             extra: payload[APP_FLOOR_FIELDS_BYTES..].to_vec(),
@@ -724,13 +729,15 @@ impl Pins {
     // A count of links above the limit of this build parses, so a later nak that allows more keeps this store readable
     fn parse_key_position(&mut self, payload: &[u8]) -> Result<(), PinStoreError> {
         let damaged = |reason: &str| Err(PinStoreError::Damaged(reason.to_owned()));
-        if payload.len() < KEY_POSITION_FIELDS_BYTES {
+        let (Some(genesis), Some(active), Some(chain_len)) =
+            (read_array(payload, 0), read_array(payload, 32), read_array(payload, 64))
+        else {
             return damaged("a key position is shorter than its fields");
-        }
+        };
         let position = PublisherIdentity {
-            genesis: payload[..32].try_into().expect("32 bytes"),
-            active: payload[32..64].try_into().expect("32 bytes"),
-            chain_len: read_u16(payload, 64),
+            genesis,
+            active,
+            chain_len: u16::from_le_bytes(chain_len),
         };
         if position.chain_len == 0 {
             return damaged("a key position holds a chain without a link");
@@ -755,6 +762,7 @@ impl Pins {
         bytes.extend_from_slice(&self.writer_version.max(WRITER_VERSION).to_le_bytes());
         bytes.extend_from_slice(&self.reserved);
         for (key, saved) in &self.hosts {
+            #[expect(clippy::expect_used, reason = "is_canonical_host keeps a host under 256 bytes")]
             let host_len = [u8::try_from(key.host.len()).expect("a host passed its check")];
             let payload = [
                 &saved.value.genesis[..],
@@ -921,7 +929,7 @@ impl Writer {
             .spawn(move || {
                 for batch in received {
                     let _ = answer.send(write_batch(&dir, &batch));
-                    if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
+                    if let Some(proxy) = &*ignore_poison(wake.lock()) {
                         let _ = proxy.send_event(());
                     }
                 }
@@ -964,6 +972,7 @@ fn write_batch(dir: &Path, batch: &[PinChange]) -> Result<Written, WriteError> {
         if bytes.len() > MAX_FILE_BYTES {
             return Err("the saved keys reached 16 MiB".to_owned());
         }
+        #[expect(clippy::expect_used, reason = "encode writes a header and a checksum")]
         let trailer = find_trailer(&bytes).expect("an encoded file holds its checksum");
         written = Some(Written { trailer, pins });
         Ok(bytes)
@@ -972,7 +981,12 @@ fn write_batch(dir: &Path, batch: &[PinChange]) -> Result<Written, WriteError> {
         return Err(WriteError::Store(error));
     }
     result.map_err(WriteError::Io)?;
-    Ok(written.expect("a write that passed encoded its pins"))
+    #[expect(
+        clippy::expect_used,
+        reason = "update_atomically writes only the bytes the closure encoded"
+    )]
+    let written = written.expect("a write that passed encoded its pins");
+    Ok(written)
 }
 
 fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
@@ -1009,8 +1023,10 @@ fn read_trailer(path: &Path) -> Option<Seen> {
 }
 
 fn find_trailer(bytes: &[u8]) -> Option<[u8; 32]> {
-    let at = bytes.len().checked_sub(TRAILER_BYTES)?;
-    (at >= HEADER_BYTES).then(|| bytes[at..].try_into().expect("32 bytes"))
+    if bytes.len() < HEADER_BYTES + TRAILER_BYTES {
+        return None;
+    }
+    bytes.last_chunk().copied()
 }
 
 fn find_free_damaged_name(dir: &Path, unix_secs: u64) -> String {
@@ -1036,11 +1052,19 @@ fn holds_position(saved: PublisherIdentity, shown: &PublisherChain) -> bool {
     shown.id.genesis == saved.genesis && shown.key_at(usize::from(saved.chain_len)) == Some(saved.active)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a record is one that parse read with a length of 2 bytes, or a new pin under 64 KiB"
+)]
 fn write_record(bytes: &mut Vec<u8>, kind: u16, payload: &[u8]) {
     let len = u16::try_from(payload.len()).expect("a record keeps the length it was read with");
     bytes.extend_from_slice(&kind.to_le_bytes());
     bytes.extend_from_slice(&len.to_le_bytes());
     bytes.extend_from_slice(payload);
+}
+
+fn read_array<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..)?.first_chunk().copied()
 }
 
 fn read_u16(bytes: &[u8], at: usize) -> u16 {

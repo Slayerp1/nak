@@ -336,7 +336,7 @@ impl ClientRig {
                     continue;
                 }
                 NetEventKind::Symbols(_) | NetEventKind::PicturePrefix(_) => {
-                    unreachable!("the rows load images")
+                    panic!("the rows load images")
                 }
             };
             self.results.push((result.ticket, outcome));

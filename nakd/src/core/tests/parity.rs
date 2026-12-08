@@ -362,7 +362,7 @@ impl Run {
                     client.link.mux_mut().reset_send(stream, RESET_CODE);
                     events.extend(self.harness.pump_tcp(client));
                 }
-                _ => unreachable!("a key of the other transport"),
+                _ => panic!("a key of the other transport"),
             },
             Act::Leave => self.leave(),
             Act::Read => self.read_all(),
@@ -508,7 +508,7 @@ impl Run {
                     }
                 }
             }
-            _ => unreachable!("a key of the other transport"),
+            _ => panic!("a key of the other transport"),
         }
     }
 

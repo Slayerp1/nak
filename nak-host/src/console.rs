@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::crash_report::ignore_poison;
 use nak_abi::nak_file::is_forbidden_metadata_char;
 use nak_abi::queue::{OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING};
 
@@ -147,10 +148,8 @@ pub fn finish_stderr_log() {
             Err(_) => return,
         }
     }
-    if let Some(finished) = STDERR_FINISHED.get()
-        && let Ok(finished) = finished.lock()
-    {
-        let _ = finished.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if let Some(finished) = STDERR_FINISHED.get() {
+        let _ = ignore_poison(finished.lock()).recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
 }
 

@@ -10,7 +10,6 @@ use std::io::Cursor;
 use std::mem;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
-use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -101,18 +100,13 @@ const PANIC_PROBE_OUTSIDE: &[u8] = b"nak panic probe outside decoder code";
 
 thread_local! {
     static RUNS_DECODER_CODE: Cell<bool> = const { Cell::new(false) };
+    static HAS_DECODER_PANIC: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Ends the process on a panic of any thread after the message of the default hook, as `panic = "abort"` does. A panic
-/// inside `guard_decoder_code` breaks the one picture it reads and leaves the process running.
-pub fn install_panic_hook() {
-    let print_message = panic::take_hook();
-    panic::set_hook(Box::new(move |info| {
-        if !RUNS_DECODER_CODE.get() {
-            print_message(info);
-            process::abort();
-        }
-    }));
+/// Whether a panic of this thread unwinds to `guard_decoder_code`. Only the first one of a run of the guard does, so a
+/// panic of a destructor while it unwinds ends the process with a report.
+pub(crate) fn claim_decoder_panic() -> bool {
+    RUNS_DECODER_CODE.get() && !HAS_DECODER_PANIC.replace(true)
 }
 
 /// The pictures of a View that a guest hands as the bytes of a PNG, JPEG or WebP file, keyed by the offset and the
@@ -370,7 +364,9 @@ impl EncodedImages {
     }
 
     fn drop_entry(&mut self, key: [u32; 2]) {
-        let image = (self.entries.remove(&key)).expect("a key of the entries holds its picture");
+        let Some(image) = self.entries.remove(&key) else {
+            return;
+        };
         self.held_bytes -= image.bytes.len();
         if !image.is_rodata {
             self.dead_generations.push(EncodedId {
@@ -571,6 +567,7 @@ fn guard_decoder_code<T>(run: impl FnOnce() -> Result<T, BrokenImage>) -> Result
     RUNS_DECODER_CODE.set(true);
     let result = panic::catch_unwind(AssertUnwindSafe(run));
     RUNS_DECODER_CODE.set(false);
+    HAS_DECODER_PANIC.set(false);
     result.unwrap_or_else(|payload| Err(BrokenImage::Panic(format_panic(&*payload))))
 }
 

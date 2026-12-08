@@ -972,6 +972,10 @@ fn create_fractional_sizes() -> Box<FractionalSizes> {
     Box::new([const { None }; FRACTIONAL_SIZES])
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the faces are compressed into the binary at build time and parse in every build"
+)]
 fn read_face(font_size: u16) -> Face {
     let source = &FACES[calculate_face_index(font_size)];
     let font = FontRef::new(read_font_file(source.file)).expect("the embedded font parses");
@@ -979,6 +983,10 @@ fn read_face(font_size: u16) -> Face {
     Face { font, location }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the faces are compressed into the binary at build time and inflate in every build"
+)]
 fn read_font_file(file: usize) -> &'static [u8] {
     FONT_BYTES[file].get_or_init(|| {
         decompress_to_vec_zlib(FONT_FILES[file])

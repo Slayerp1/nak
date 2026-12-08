@@ -178,6 +178,10 @@ fn scale_element_sse2(element: &UiElement, scale_permille: u16) -> UiElement {
     let font_px = to_px(font_px.into()).clamp(1, FONT_PX_MASK.into()) as u16;
     let font_size = (element.font_size & !FONT_PX_MASK) | font_px;
     let bytes: &[u8; size_of::<UiElement>()] = bytemuck::cast_ref(element);
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the range and the array take their lengths from the same two constants"
+    )]
     let lengths: [u8; LENGTHS_END - LENGTHS_START] = bytes[LENGTHS_START..LENGTHS_END].try_into().unwrap();
     let lengths = scale_lengths(lengths, scale_permille, keeps_width, font_size);
     let mut scaled = *element;

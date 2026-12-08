@@ -64,7 +64,7 @@ fn parse_web_address(rest: &str, target: &str) -> Result<String, String> {
     let (host, port) = parse_authority(authority, target)?;
     let mut url = format!("{WEB_SCHEME}{host}");
     if let Some(port) = port.filter(|&port| port != HTTPS_PORT) {
-        write!(url, ":{port}").expect("writing to a String");
+        let _ = write!(url, ":{port}");
     }
     if !tail.starts_with('/') {
         url.push('/');
@@ -156,15 +156,13 @@ fn write_mail_text(out: &mut String, value: &str) -> Result<(), String> {
     if decoded.contains('\0') {
         return Err("holds a subject or a body with a NUL character".to_owned());
     }
-    write_percent_encoded(out, decoded.as_bytes()).expect("writing to a String");
+    let _ = write_percent_encoded(out, decoded.as_bytes());
     Ok(())
 }
 
 fn decode_text(raw: &str) -> Vec<u8> {
     let mut out = vec![0; raw.len()];
-    let len = decode_percent(raw, &mut out)
-        .expect("a buffer as long as the text")
-        .len();
+    let len = decode_percent(raw, &mut out).map_or(0, <[u8]>::len);
     out.truncate(len);
     out
 }
@@ -173,7 +171,7 @@ fn write_byte(out: &mut String, byte: u8, is_kept: bool) {
     if is_kept {
         out.push(char::from(byte));
     } else {
-        write!(out, "%{byte:02X}").expect("writing to a String");
+        let _ = write!(out, "%{byte:02X}");
     }
 }
 

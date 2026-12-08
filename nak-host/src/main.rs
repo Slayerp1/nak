@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod console;
+pub mod crash_report;
 pub mod data_dir;
 pub mod encoded_images;
 pub mod frame_log;
@@ -117,7 +118,7 @@ const FLAGS: [Flag; 17] = [
 ];
 
 fn main() -> ExitCode {
-    encoded_images::install_panic_hook();
+    crash_report::install_panic_hook();
     let timer = StartupTimer::start();
     let mut shows_dialog = true;
     let result = match parse_options(env::args_os().skip(1).collect()) {
@@ -146,6 +147,7 @@ fn main() -> ExitCode {
         Ok(Action::Uninstall) => os::install::uninstall(),
         Ok(Action::Open(options)) => {
             shows_dialog = options.screenshot.is_none() && !options.measure_startup && !options.measure_resize;
+            crash_report::set_shows_dialog(shows_dialog);
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
             let has_display_filter = unsafe { os::startup::prepare(options.name_of_gpu.is_none()) };
             let ran = run(options, has_display_filter, timer);
@@ -361,7 +363,7 @@ fn resolve_window_data_dir(flag: Option<&Path>) -> WindowDataDir {
         return WindowDataDir { data_dir: None, held };
     }
     if let Some(data_dir) = &data_dir {
-        sandbox::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
+        crash_report::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
     }
     WindowDataDir { data_dir, held: None }
 }

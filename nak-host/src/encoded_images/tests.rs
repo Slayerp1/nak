@@ -6,6 +6,7 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 use miniz_oxide::inflate::decompress_to_vec_zlib;
 
 use super::*;
+use crate::crash_report::tests::{prepare_crashing_child, run_crashing_child};
 use crate::layout::tests::{TestArena, build_column_root, build_encoded_picture};
 use crate::layout::{LayoutError, LayoutSolver};
 use nak_abi::element::UiElement;
@@ -31,6 +32,7 @@ const LARGE_TAIL_BYTES: u32 = 7 << 20;
 const LARGE_PICTURE_BYTES: u32 = 6 << 20;
 const NEW_PICTURES_PER_FRAME: usize = 8;
 const SECOND_US: u64 = 1_000_000;
+const DESTRUCTOR_PANIC_TEXT: &str = "a destructor panicked while a decoder panic unwound";
 const PATTERN_ROWS: [[u8; 3]; 4] = [[255, 0, 0], [170, 0, 85], [85, 0, 170], [0, 0, 255]];
 const PATTERN_ALPHAS: [u8; 6] = [64, 85, 106, 128, 149, 170];
 const GRAY_ROWS: [u8; 4] = [255, 170, 85, 0];
@@ -615,6 +617,20 @@ fn a_panic_inside_the_guard_gives_a_broken_picture_with_its_message() {
     assert_eq!(formatted, Err(BrokenImage::Panic("byte 7".to_owned())));
     assert!(!RUNS_DECODER_CODE.get());
     assert_eq!(guard_decoder_code(|| Ok(5)), Ok(5));
+}
+
+// Catches a panic of a destructor while a decoder panic unwinds, which ends the process without a report.
+#[test]
+fn a_second_panic_while_a_decoder_panic_unwinds_writes_a_report() {
+    if prepare_crashing_child() {
+        let _ = guard_decoder_code::<()>(|| {
+            let _destructor = PanicOnDrop;
+            panic!("a decoder fell over");
+        });
+    }
+    let report =
+        run_crashing_child("encoded_images::tests::a_second_panic_while_a_decoder_panic_unwinds_writes_a_report");
+    assert!(report.contains(&format!("message {DESTRUCTOR_PANIC_TEXT}")), "{report}");
 }
 
 // Catches a decoder that panics out of the guard or reads past its slice on any prefix of a file of each form, and on any
@@ -1438,4 +1454,12 @@ pub(crate) fn with_png_size(width: u32, height: u32) -> Vec<u8> {
     let crc = crc32fast::hash(&png[12..29]);
     png[29..33].copy_from_slice(&crc.to_be_bytes());
     png
+}
+
+struct PanicOnDrop;
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        panic!("{DESTRUCTOR_PANIC_TEXT}");
+    }
 }

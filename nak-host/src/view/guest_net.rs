@@ -253,18 +253,19 @@ impl GuestNet {
             ));
         }
         // A reply that came over TCP or in 0-RTT against the flags of the op stops, and the op goes the usual way
-        let payload = if asks_route && (self.route_payload.as_ref()).is_some_and(|payload| payload.route == route) {
-            let payload = self.route_payload.take().expect("checked above");
-            let waiting_recv: u64 = (self.ops.iter())
-                .filter(|op| op.op != OP_STREAM_OPEN && op.waiting.is_some())
-                .map(|op| u64::from(op.recv_len))
-                .sum();
-            let held = self.calculate_held_send() + self.calculate_held_recv() + waiting_recv;
-            let fits = held + held_send + u64::from(sqe.recv_len) <= MAX_HELD_BYTES;
-            (fits && payload.fits_flags(sqe.flags)).then_some(payload)
-        } else {
-            None
-        };
+        let payload =
+            if asks_route && let Some(payload) = (self.route_payload).take_if(|payload| payload.route == route) {
+                let waiting_recv: u64 = (self.ops.iter())
+                    .filter(|op| op.op != OP_STREAM_OPEN && op.waiting.is_some())
+                    .map(|op| u64::from(op.recv_len))
+                    .sum();
+                let held = self.calculate_held_send() + self.calculate_held_recv() + waiting_recv;
+                let fits = held + held_send + u64::from(sqe.recv_len) <= MAX_HELD_BYTES;
+                (fits && payload.fits_flags(sqe.flags)).then_some(payload)
+            } else {
+                None
+            };
+        #[expect(clippy::unreachable, reason = "a call without an origin was answered above")]
         let Some(origin) = &self.origin else {
             unreachable!("a call without an origin was answered above");
         };
@@ -348,14 +349,13 @@ impl GuestNet {
         };
         let mut held = self.calculate_held_send() + self.calculate_held_recv();
         for op in &mut self.ops[first..] {
-            if op.waiting.is_none() {
-                continue;
-            }
             let recv_len = u64::from(op.recv_len);
-            if held + recv_len > MAX_HELD_BYTES {
+            if op.waiting.is_some() && held + recv_len > MAX_HELD_BYTES {
                 return;
             }
-            let request = op.waiting.take().expect("checked above");
+            let Some(request) = op.waiting.take() else {
+                continue;
+            };
             held += recv_len;
             self.has_sent_request = true;
             (origin.net).call(&origin.remote, origin.pin, *request, op.ticket);
@@ -498,6 +498,7 @@ impl GuestNet {
 
     fn complete_read(&mut self, at: usize, log: &mut RequestLog) {
         let stream = &mut self.streams[at];
+        #[expect(clippy::expect_used, reason = "a stream completes a read only while one is out")]
         let read = stream.read.take().expect("a read is out");
         let result = take_waiting(&mut stream.waiting, read.recv_len);
         let is_more = result.flags & CQE_MORE != 0;
@@ -572,8 +573,9 @@ impl GuestNet {
         }
         let reading = (self.streams.iter_mut())
             .find(|stream| stream.read.as_ref().is_some_and(|read| read.user_data == user_data));
-        if let Some(stream) = reading {
-            let read = stream.read.take().expect("found by its read");
+        if let Some(stream) = reading
+            && let Some(read) = stream.read.take()
+        {
             let answer = Answer {
                 user_data,
                 op: OP_STREAM_READ,
@@ -1101,6 +1103,7 @@ fn calculate_send_bytes(entry: &SqeEntry<'_>) -> u64 {
 }
 
 fn take_waiting(waiting: &mut VecDeque<CallResult>, recv_len: u32) -> CallResult {
+    #[expect(clippy::expect_used, reason = "a read completes once a result waits on its stream")]
     let mut result = waiting.pop_front().expect("a result waits");
     let len = recv_len as usize;
     if result.body.len() <= len {

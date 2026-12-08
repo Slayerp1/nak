@@ -637,7 +637,7 @@ fn an_upstream_socket_locks_64_kib_of_kernel_buffer_in_each_direction() {
     let socket = match &socket {
         StreamSocket::Tcp(socket) => SockRef::from(socket),
         #[cfg(unix)]
-        StreamSocket::Unix(_) => unreachable!("an IP address dials TCP"),
+        StreamSocket::Unix(_) => panic!("an IP address dials TCP"),
     };
     let sizes = (socket.recv_buffer_size().unwrap(), socket.send_buffer_size().unwrap());
     // Linux reports twice the size that was set, for its bookkeeping
@@ -1405,7 +1405,7 @@ fn peek_link(socket: &StreamSocket, buffer: &mut [u8]) -> usize {
     match socket {
         StreamSocket::Tcp(socket) => socket.peek(buffer).unwrap_or(0),
         #[cfg(unix)]
-        StreamSocket::Unix(_) => unreachable!("a TLS link is a TCP socket"),
+        StreamSocket::Unix(_) => panic!("a TLS link is a TCP socket"),
     }
 }
 
@@ -1413,7 +1413,7 @@ fn find_local_addr(socket: &StreamSocket) -> SocketAddr {
     match socket {
         StreamSocket::Tcp(socket) => socket.local_addr().unwrap(),
         #[cfg(unix)]
-        StreamSocket::Unix(_) => unreachable!("an IP address dials TCP"),
+        StreamSocket::Unix(_) => panic!("an IP address dials TCP"),
     }
 }
 

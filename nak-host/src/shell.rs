@@ -10,7 +10,7 @@ use std::fmt::Display;
 use std::mem;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use winit::dpi::PhysicalPosition;
@@ -19,6 +19,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
+use crate::crash_report::{self, ignore_poison};
 use crate::data_dir::{CRASHES_DIR_NAME, DataDir};
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::glyphs::HostFonts;
@@ -40,7 +41,6 @@ use crate::pages::{
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
-use crate::sandbox;
 use crate::scale::{
     calculate_zoom_step, compose_scale, resolve_scale_permille, to_device_font_size, to_device_px, to_logical_size,
     to_logical_subpx,
@@ -361,7 +361,7 @@ impl Shell {
     }
 
     pub fn install_wake(&self, proxy: EventLoopProxy<()>) {
-        *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(proxy);
+        *ignore_poison(self.wake.lock()) = Some(proxy);
     }
 
     pub fn clone_wake(&self) -> WakeProxy {
@@ -1443,7 +1443,7 @@ impl Shell {
                 return;
             };
             if sender.send(ExternalFailure { view_serial, line }).is_ok()
-                && let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner)
+                && let Some(proxy) = &*ignore_poison(wake.lock())
             {
                 let _ = proxy.send_event(());
             }
@@ -4104,7 +4104,7 @@ impl Shell {
         }
         self.pins = PinStore::new(dir.map(Path::to_path_buf), Arc::clone(&self.wake));
         if let Some(dir) = dir {
-            sandbox::set_crash_dir(dir.join(CRASHES_DIR_NAME));
+            crash_report::set_crash_dir(dir.join(CRASHES_DIR_NAME));
         }
     }
 

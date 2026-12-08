@@ -252,27 +252,28 @@ pub fn write_input_region(
     let head_bytes = fixed_bytes + CQE_BYTES * cqe_count;
     let mut events = Vec::new();
     let mut text_bytes = 0;
-    while let Some(queued) = queue.events.front_mut() {
+    loop {
         let taken = head_bytes + EVENT_BYTES * (events.len() as u32 + 1) + text_bytes;
         let Some(room) = budget.checked_sub(taken) else {
             break;
         };
-        if queued.text.len() as u32 <= room {
-            let queued = queue.events.pop_front().expect("the front event exists");
+        if let Some(queued) = queue.events.pop_front_if(|queued| queued.text.len() as u32 <= room) {
             text_bytes += queued.text.len() as u32;
             events.push(queued);
             continue;
         }
-        let cut = queued.text.floor_char_boundary(room as usize);
-        if cut > 0 && queued.event.kind == EVENT_TEXT_COMMITTED {
-            let rest = queued.text.split_off(cut);
-            let part = mem::replace(&mut queued.text, rest);
-            text_bytes += part.len() as u32;
-            events.push(QueuedEvent {
-                event: queued.event,
-                text: part,
-                wakes: queued.wakes,
-            });
+        if let Some(queued) = queue.events.front_mut() {
+            let cut = queued.text.floor_char_boundary(room as usize);
+            if cut > 0 && queued.event.kind == EVENT_TEXT_COMMITTED {
+                let rest = queued.text.split_off(cut);
+                let part = mem::replace(&mut queued.text, rest);
+                text_bytes += part.len() as u32;
+                events.push(QueuedEvent {
+                    event: queued.event,
+                    text: part,
+                    wakes: queued.wakes,
+                });
+            }
         }
         break;
     }

@@ -534,6 +534,7 @@ impl App {
             FrameOutcome::SwapchainOutOfDate => {
                 self.request_immediate_redraw();
             }
+            #[expect(clippy::unreachable, reason = "a frame that timed out returns before its timings")]
             FrameOutcome::TimedOut => {
                 unreachable!("a frame that timed out returns before its timings")
             }

@@ -2565,7 +2565,7 @@ fn measure_hidden_views_with_a_stream() {
     let link = match (&server, &served_link) {
         (Some(server), _) => server.parse_link("/"),
         (None, Some(link)) => RemoteAddress::parse(link).expect("a nak link in NAK_HIDDEN_STREAM_LINK"),
-        (None, None) => unreachable!("a served link or a local server"),
+        (None, None) => panic!("a served link or a local server"),
     };
     let (net, loads) = connect_client(Transports::QUIC_ONLY);
     let mut pins = build_memory_pins();

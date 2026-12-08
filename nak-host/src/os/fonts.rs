@@ -2,9 +2,11 @@
 //! DirectWrite on Windows and fontconfig through dlopen on Linux load at the first such character, and each file maps once.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use skrifa::FontRef;
+
+use crate::crash_report::ignore_poison;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaceStyle {
@@ -38,7 +40,7 @@ pub fn find_system_font(codepoint: u32, style: FaceStyle) -> Option<SystemFont> 
 /// The bytes of the file at `path`, mapped on the first call for that path and kept for the life of the process.
 pub fn map_font_file(path: &Path) -> Option<&'static [u8]> {
     static MAPPED_FILES: Mutex<Vec<(PathBuf, &'static [u8])>> = Mutex::new(Vec::new());
-    let mut mapped_files = MAPPED_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut mapped_files = ignore_poison(MAPPED_FILES.lock());
     if let Some(&(_, bytes)) = mapped_files.iter().find(|(mapped, _)| mapped == path) {
         return Some(bytes);
     }
@@ -63,7 +65,7 @@ mod os {
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering, fence};
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::{Mutex, OnceLock};
     use std::{mem, ptr, slice};
 
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -74,6 +76,7 @@ mod os {
     use windows_sys::core::{GUID, HRESULT};
 
     use super::{FaceStyle, FontFile};
+    use crate::crash_report::ignore_poison;
 
     const DWRITE_LIBRARY: &str = "dwrite.dll";
     const CREATE_FACTORY_NAME: &[u8] = b"DWriteCreateFactory\0";
@@ -148,7 +151,7 @@ mod os {
 
     pub(super) fn find_font_file(codepoint: u32, style: FaceStyle) -> Option<FontFile> {
         let fallback = SYSTEM_FALLBACK.get_or_init(create_fallback).as_ref()?;
-        let fallback = fallback.lock().unwrap_or_else(PoisonError::into_inner);
+        let fallback = ignore_poison(fallback.lock());
         // @SAFETY The objects of the fallback live for the process, and the lock lets one thread at a time call them
         unsafe { fallback.find_font_file(codepoint, style) }
     }
@@ -507,10 +510,11 @@ mod os {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::{Mutex, OnceLock};
     use std::{mem, ptr, slice};
 
     use super::{FaceStyle, FontFile};
+    use crate::crash_report::ignore_poison;
 
     const LIBRARY: &CStr = c"libfontconfig.so.1";
     const FC_FAMILY: &CStr = c"family";
@@ -539,7 +543,7 @@ mod os {
 
     pub(super) fn find_font_file(codepoint: u32, style: FaceStyle) -> Option<FontFile> {
         let fontconfig = FONTCONFIG.get_or_init(load_fontconfig).as_ref()?;
-        let fontconfig = fontconfig.lock().unwrap_or_else(PoisonError::into_inner);
+        let fontconfig = ignore_poison(fontconfig.lock());
         // @SAFETY The config and the functions come from the loaded library, which stays loaded, and the lock lets one
         // thread at a time call them
         unsafe { fontconfig.find_font_file(codepoint, style) }

@@ -294,7 +294,8 @@ impl Site {
                 }
                 let server_seed = generate_seed();
                 let sans = build_dev_sans(&options.binds)?;
-                let serial = u64::from_le_bytes(generate_seed()[..8].try_into().expect("8 bytes")) | 1;
+                let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = generate_seed();
+                let serial = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) | 1;
                 let cert = build_delegation_with_chain(
                     &publisher_key.seed,
                     serial,

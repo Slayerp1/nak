@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "a panic of a build script fails the build with its message"
+)]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

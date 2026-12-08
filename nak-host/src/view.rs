@@ -1688,6 +1688,7 @@ impl View {
     pub fn adopt_hidden_render(&mut self, mut job: RenderJob, now_us: u64) -> bool {
         let applies_sqes = job.result.is_ok() && job.pass0.is_ok() && !job.sqes.is_empty();
         let is_route_stale = self.start_adopted_job(&mut job);
+        #[expect(clippy::unreachable, reason = "only a guest View hands out a job")]
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
@@ -2306,14 +2307,15 @@ impl View {
     /// Puts app2 in the place of this View with the history write of its load and its Console lines after those of this
     /// View. Returns the focus request of its frames, 0 after a fault, and `None` without app2.
     pub fn commit_staged(&mut self) -> Option<u64> {
-        let pending = (self.pending_load).take_if(|pending| pending.staged.is_some())?;
-        let PendingLoad {
+        let Some(PendingLoad {
             request,
-            staged,
+            staged: Some(mut staged),
             staged_focus,
             ..
-        } = pending;
-        let mut staged = staged.expect("checked above");
+        }) = (self.pending_load).take_if(|pending| pending.staged.is_some())
+        else {
+            return None;
+        };
         staged.is_staged = false;
         let console = mem::take(&mut staged.console);
         let focus = if staged.is_running() { staged_focus } else { 0 };
@@ -3038,6 +3040,7 @@ impl View {
     // and the written bytes go back before the requests of the frame apply, so a stream it opens sees the room they leave
     fn return_adopted_job(&mut self, mut job: RenderJob) -> SqeList {
         self.apply_broken_bodies(&mut job.images);
+        #[expect(clippy::unreachable, reason = "only a guest View hands out a job")]
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
@@ -3619,8 +3622,9 @@ impl View {
         let ViewSource::Guest(guest) = &self.source else {
             return format_call_chain(pc, iter::empty());
         };
-        let build_id = encode_build_id_hex(&guest.read_header().signature);
-        let build_id = std::str::from_utf8(&build_id).expect("ASCII hex digits");
+        let build_id: String = (encode_build_id_hex(&guest.read_header().signature).into_iter())
+            .map(char::from)
+            .collect();
         let place = match &guest.fault_symbol {
             FaultSymbol::Resolved(place) => Cow::Borrowed(place.as_str()),
             _ => {
@@ -3781,6 +3785,7 @@ impl Guest {
             is_opening,
             returned: None,
         };
+        #[expect(clippy::unreachable, reason = "a View hands out one job at a time")]
         let InstanceState::Ready {
             instance,
             spare_frame,

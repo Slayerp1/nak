@@ -4,10 +4,11 @@ use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::process;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::crash_report::ignore_poison;
 use crate::net::WakeProxy;
 use crate::view::RenderJob;
 
@@ -59,7 +60,7 @@ impl RenderWorkers {
         }
         // @PERF Sleeping workers wait in the Condvar with the lock released and the push guard drops before
         // notify_one, so a woken worker never blocks on the queue lock
-        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = ignore_poison(self.queue.lock());
         if job.is_hidden() {
             queue.hidden_jobs.push_back(job);
         } else {
@@ -84,6 +85,10 @@ impl RenderWorkers {
             expiry: Instant::now() + deadline,
         };
         self.is_deadline_armed = true;
+        #[expect(
+            clippy::expect_used,
+            reason = "the deadline thread holds its receiver for the life of the process"
+        )]
         self.deadline_requests
             .get_or_insert_with(|| spawn_deadline_thread(&self.reply_sender))
             .send(request)
@@ -104,6 +109,7 @@ impl RenderWorkers {
             if stops_at_deadline && self.has_deadline_passed {
                 return None;
             }
+            #[expect(clippy::expect_used, reason = "the shell keeps a sender of its replies")]
             let reply = self.replies.recv().expect("the shell keeps a sender of its replies");
             if let Some(job) = self.accept_reply(reply) {
                 return Some(job);
@@ -141,7 +147,7 @@ impl RenderWorkers {
 
 impl Drop for RenderWorkers {
     fn drop(&mut self) {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner).is_closed = true;
+        ignore_poison(self.queue.lock()).is_closed = true;
         self.job_ready.notify_all();
     }
 }
@@ -196,7 +202,7 @@ fn run_worker(queue: &Mutex<JobQueue>, job_ready: &Condvar, replies: &Sender<Wor
             };
             job.run();
             if job.is_hidden() {
-                let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut queue = ignore_poison(queue.lock());
                 queue.finish_hidden_job();
                 if queue.has_ready_job() {
                     drop(queue);
@@ -206,7 +212,7 @@ fn run_worker(queue: &Mutex<JobQueue>, job_ready: &Condvar, replies: &Sender<Wor
             if replies.send(WorkerReply::Rendered(job)).is_err() {
                 return;
             }
-            if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
+            if let Some(proxy) = &*ignore_poison(wake.lock()) {
                 let _ = proxy.send_event(());
             }
         }
@@ -217,11 +223,8 @@ fn run_worker(queue: &Mutex<JobQueue>, job_ready: &Condvar, replies: &Sender<Wor
 }
 
 fn take_next_job(queue: &Mutex<JobQueue>, job_ready: &Condvar) -> Option<RenderJob> {
-    let queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
-    job_ready
-        .wait_while(queue, |queue| !queue.has_ready_job() && !queue.is_closed)
-        .unwrap_or_else(PoisonError::into_inner)
-        .pop_front()
+    let queue = ignore_poison(queue.lock());
+    ignore_poison(job_ready.wait_while(queue, |queue| !queue.has_ready_job() && !queue.is_closed)).pop_front()
 }
 
 // @PERF The expiry is a thread that sleeps, because a timed receive on Windows rounds a wait of 1.5 ms up to

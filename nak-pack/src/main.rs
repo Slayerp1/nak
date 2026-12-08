@@ -405,6 +405,10 @@ fn parse_san(text: &str) -> Result<DelegationSan<'_>, String> {
         .map_err(|_| format!("invalid --san '{text}': expected an IP address or a lowercase DNS name"))
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a certificate cannot come from a system without a random number generator"
+)]
 fn generate_serial() -> u64 {
     loop {
         let mut bytes = [0; 8];

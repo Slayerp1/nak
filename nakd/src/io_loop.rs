@@ -41,7 +41,7 @@ use crate::router::{Router, RouterJob, install_panic_hook};
 use crate::startup::{BackendOptions, ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticFiles};
 use crate::sync::thread::{self, JoinHandle};
-use crate::sync::{AtomicBool, AtomicUsize, Condvar, Mutex, PoolInstant, Waker, channel};
+use crate::sync::{AtomicBool, AtomicUsize, Condvar, Mutex, MutexGuard, PoolInstant, Waker, channel, ignore_poison};
 use crate::upstream::{PAST_BODY_TEXT, UpstreamAddress, parse_listen_address};
 
 const WAKER: Token = Token(0);
@@ -389,7 +389,7 @@ impl<J: Send + 'static> WorkerPool<J> {
             {
                 Ok(handle) => threads.push(handle),
                 Err(error) => {
-                    state.queue.lock().expect("pool queue poisoned").stop = true;
+                    state.lock_queue().stop = true;
                     state.wake.notify_all();
                     for handle in threads {
                         let _ = handle.join();
@@ -410,7 +410,7 @@ impl<J> WorkerPool<J> {
     fn submit(&self, job: PoolJob<J>) {
         let state = &*self.state;
         let wakes = {
-            let mut guard = state.queue.lock().expect("pool queue poisoned");
+            let mut guard = state.lock_queue();
             if guard.stop {
                 return;
             }
@@ -438,13 +438,13 @@ impl<J> WorkerPool<J> {
 
     fn shut_down(&self) {
         {
-            let mut guard = self.state.queue.lock().expect("pool queue poisoned");
+            let mut guard = self.state.lock_queue();
             guard.stop = true;
             guard.jobs.clear();
             self.state.queued.store(0, Ordering::SeqCst);
             self.state.wake.notify_all();
         }
-        let mut threads = self.threads.lock().expect("pool threads poisoned");
+        let mut threads = ignore_poison(self.threads.lock());
         for handle in threads.drain(..) {
             let _ = handle.join();
         }
@@ -487,7 +487,7 @@ impl<J> PoolState<J> {
 
     /// Reads the queue under the lock and parks until a job comes, or returns `None` once the pool stops.
     fn wait_for_job(&self) -> Option<PoolJob<J>> {
-        let mut guard = self.queue.lock().expect("pool queue poisoned");
+        let mut guard = self.lock_queue();
         loop {
             if guard.stop {
                 return None;
@@ -497,9 +497,25 @@ impl<J> PoolState<J> {
                 return Some(job);
             }
             guard.parked += 1;
-            guard = self.wake.wait(guard).expect("pool queue poisoned");
+            guard = self.wait_for_wake(guard);
             guard.parked -= 1;
         }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a worker that panicked between its writes leaves queued and parked off the jobs of the queue"
+    )]
+    fn lock_queue(&self) -> MutexGuard<'_, PoolQueue<J>> {
+        self.queue.lock().expect("pool queue poisoned")
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a worker that panicked between its writes leaves queued and parked off the jobs of the queue"
+    )]
+    fn wait_for_wake<'a>(&self, guard: MutexGuard<'a, PoolQueue<J>>) -> MutexGuard<'a, PoolQueue<J>> {
+        self.wake.wait(guard).expect("pool queue poisoned")
     }
 }
 
@@ -1654,6 +1670,10 @@ fn upstream_token(id: UpstreamId) -> Token {
     Token(UPSTREAM_TOKEN_BIT | id.0)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "link ids grow from FIRST_STREAM by one per link, far below the 64-bit tokens of mio"
+)]
 fn link_token(id: LinkId) -> Token {
     Token(FIRST_STREAM.checked_add(id.0).expect("a link id fits in mio Token"))
 }
@@ -1937,14 +1957,17 @@ fn bind_gateway_listeners(address: &UpstreamAddress, worker_count: usize) -> io:
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
+#[cfg(not(loom))]
 fn bind_sockets(binds: &[IpAddr], port: u16) -> io::Result<Sockets> {
     let (mut workers, _) = bind_worker_sockets(binds, port, 1)?;
     Ok(workers.pop().expect("one worker socket set"))
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
+#[cfg(not(loom))]
 mod tests;
 
-#[cfg(all(test, loom))]
+#[cfg(test)]
+#[cfg(loom)]
 mod loom_tests;

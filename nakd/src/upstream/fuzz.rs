@@ -1,3 +1,5 @@
+#![expect(clippy::expect_used, reason = "a fuzz harness reports a finding by panicking")]
+
 use nak_abi::wire::{MAX_RESPONSE_BYTES, OUTCOME_OK, is_valid_slug};
 
 use super::{BodyProgress, MAX_READ_BYTES, RESPONSE_BYTES, ResponseReader, parse_upstream};

@@ -267,10 +267,17 @@ pub fn is_symbol_table_of(envelope: &NakEnvelope<'_>, table: &[u8]) -> bool {
 
 /// The first `BUILD_ID_BYTES` of the signature of an image in lowercase hex, the build id of the crash banner.
 pub fn format_build_id(header: &NakHeader) -> String {
-    String::from_utf8(encode_build_id_hex(&header.signature).to_vec()).expect("ASCII hex digits")
+    encode_build_id_hex(&header.signature)
+        .into_iter()
+        .map(char::from)
+        .collect()
 }
 
 /// Panics when the operating system random number generator fails.
+#[expect(
+    clippy::expect_used,
+    reason = "a key cannot come from a system without a random number generator"
+)]
 pub fn generate_seed() -> [u8; 32] {
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).expect("the operating system random number generator failed");
@@ -282,7 +289,7 @@ pub fn derive_pubkey(seed: &[u8; 32]) -> [u8; 32] {
 }
 
 pub fn format_pubkey_hex(pubkey: &[u8; 32]) -> String {
-    String::from_utf8(nak_abi::encode_pubkey_hex(pubkey).to_vec()).expect("ASCII hex digits")
+    nak_abi::encode_pubkey_hex(pubkey).into_iter().map(char::from).collect()
 }
 
 pub fn parse_pubkey_hex(text: &str) -> Result<[u8; 32], String> {
@@ -627,7 +634,7 @@ fn format_symbol_table(symbols: &[Symbol]) -> Result<Option<String>, PackError> 
     }
     let mut text = String::new();
     for s in symbols {
-        writeln!(text, "{:08x} {} {}", s.addr, s.size, s.name).expect("writing to a String");
+        let _ = writeln!(text, "{:08x} {} {}", s.addr, s.size, s.name);
     }
     if text.len() as u64 > MAX_SYM_BYTES {
         return Err(PackError::SymbolTableTooLarge {
@@ -647,6 +654,10 @@ fn write_tlv_record(image: &mut Vec<u8>, tag: u16, value: Option<&[u8]>) {
 }
 
 /// Signs the message of `write_signed_message`, with the payload and the TLV records as `parse_nak_envelope` finds them.
+#[expect(
+    clippy::expect_used,
+    reason = "sign_image signs an image that nak-pack built a moment before"
+)]
 fn sign_image(image: &mut [u8], key: &SigningKey) {
     let envelope = parse_nak_envelope(image).expect("an image nak-pack built parses");
     let mut message = vec![0; SIGNED_PREFIX_BYTES + envelope.trailing_tlv.len()];

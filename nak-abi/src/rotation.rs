@@ -119,6 +119,10 @@ pub fn validate_chain_signer(chain: &[u8], active: &[u8; 32]) -> Result<([u8; 32
 
 /// Verifies every link of `chain` with `verify` and that its last key is `active`, the key that signed its carrier.
 /// `verify` gets the key before a link, the message of the link and its signature, so this crate stays without crypto.
+#[expect(
+    clippy::expect_used,
+    reason = "a link of ROTATION_LINK_BYTES holds a key of 32 bytes and a signature of 64"
+)]
 pub fn verify_key_chain<F>(chain: &[u8], active: &[u8; 32], mut verify: F) -> Result<PublisherIdentity, ChainError>
 where
     F: FnMut(&[u8; 32], &[u8; ROTATION_MESSAGE_BYTES], &[u8; 64]) -> Result<(), ChainError>,

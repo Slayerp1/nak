@@ -1,3 +1,5 @@
+#![expect(clippy::expect_used, reason = "a fuzz harness reports a finding by panicking")]
+
 use nak_abi::ABI_VERSION;
 use nak_abi::frame::FrameContext;
 use nak_abi::nak_file::{MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SectionLayout};

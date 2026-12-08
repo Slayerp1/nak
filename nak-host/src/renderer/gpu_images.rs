@@ -284,9 +284,7 @@ impl ImageTable {
             }
             None => self.create_slot(key, true).ok()?,
         };
-        let entry = self.entries[slot as usize]
-            .as_mut()
-            .expect("a slot of a key holds its entry");
+        let entry = entry_mut(&mut self.entries, slot);
         let was_placed = entry.last_attempt == self.attempt;
         entry.last_attempt = self.attempt;
         if entry.content == Some(content) {
@@ -294,10 +292,7 @@ impl ImageTable {
         }
         // The budget counts the first upload of an image, the one that makes create_images create its VkImage
         if entry.content.is_none() {
-            let view = self
-                .views
-                .get_mut(&key.view_serial)
-                .expect("a held slot counts in its View");
+            let view = view_slots_mut(&mut self.views, key.view_serial);
             let created = view.created_mut(&key);
             if *created >= NEW_IMAGES_PER_FRAME {
                 self.has_deferred_pictures = true;
@@ -455,9 +450,7 @@ impl ImageTable {
             copy_alignment,
             ..
         } = self;
-        let entry = entries[slot as usize]
-            .as_mut()
-            .expect("a slot of a key holds its entry");
+        let entry = entry_mut(entries, slot);
         if is_margin {
             entry.margin_attempt = *attempt;
         } else {
@@ -466,20 +459,22 @@ impl ImageTable {
         if entry.content.is_some() {
             return StagedStrips::Complete(slot);
         }
-        if entry.strips.is_none() {
-            let Some(levels) = levels.take() else {
-                return StagedStrips::Pending;
-            };
-            entry.strips = Some(Strips {
-                levels,
-                next_byte: 0,
-                stalled_frames: 0,
-            });
-        }
-        let strips = entry.strips.as_mut().expect("the strips were set above");
+        let strips = match entry.strips {
+            Some(ref mut strips) => strips,
+            None => {
+                let Some(levels) = levels.take() else {
+                    return StagedStrips::Pending;
+                };
+                entry.strips.insert(Strips {
+                    levels,
+                    next_byte: 0,
+                    stalled_frames: 0,
+                })
+            }
+        };
         let start_byte = strips.next_byte;
         let total_bytes = strips.levels.bytes.len();
-        let view = views.get_mut(&key.view_serial).expect("a held slot counts in its View");
+        let view = view_slots_mut(views, key.view_serial);
         if start_byte == 0 && *view.created_mut(&key) >= NEW_IMAGES_PER_FRAME {
             return self.count_stalled_frame(slot);
         }
@@ -569,9 +564,7 @@ impl ImageTable {
         let mut cached_bytes = 0;
         if !slots.is_empty() {
             slots.retain(|_, &mut slot| {
-                let entry = entries[slot as usize]
-                    .as_mut()
-                    .expect("a slot of a key holds its entry");
+                let entry = entry_mut(entries, slot);
                 if entry.last_attempt == *attempt || entry.margin_attempt == *attempt {
                     entry.last_submit = *frame;
                     entry.clock = None;
@@ -632,9 +625,7 @@ impl ImageTable {
         let mut oldest_clock = None;
         let mut cached_bytes = 0;
         slots.retain(|key, &mut slot| {
-            let entry = entries[slot as usize]
-                .as_mut()
-                .expect("a slot of a key holds its entry");
+            let entry = entry_mut(entries, slot);
             key.is_raw() || leave_out(entry, slot, false, retiring, &mut cached_bytes, now, &mut oldest_clock)
         });
         self.settle_clocks(now, oldest_clock, cached_bytes);
@@ -760,12 +751,13 @@ impl ImageTable {
 
     fn find_entry(&self, key: &ImageKey) -> Option<(u32, bool)> {
         let &slot = self.slots.get(key)?;
-        let entry = self.entries[slot as usize]
-            .as_ref()
-            .expect("a slot of a key holds its entry");
-        Some((slot, entry.content.is_some()))
+        Some((slot, self.read_entry(slot).content.is_some()))
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the table keeps an entry in every slot that a key or an upload names"
+    )]
     fn read_entry(&self, slot: u32) -> &ImageEntry {
         self.entries[slot as usize]
             .as_ref()
@@ -783,9 +775,7 @@ impl ImageTable {
             let (slot, is_complete) = self.find_entry(&picture.build_key(probed))?;
             is_complete.then_some(slot)
         })?;
-        let entry = self.entries[slot as usize]
-            .as_mut()
-            .expect("a slot of a key holds its entry");
+        let entry = entry_mut(&mut self.entries, slot);
         if entry.last_attempt != self.attempt {
             if self.beyond_share_bytes + entry.gpu_bytes > self.limit_bytes {
                 return None;
@@ -847,6 +837,10 @@ impl ImageTable {
         Ok(slot)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "only an image that stages its strips counts a stalled frame"
+    )]
     fn count_stalled_frame(&mut self, slot: u32) -> StagedStrips {
         self.has_deferred_pictures = true;
         let strips = (self.entries[slot as usize].as_mut())
@@ -860,9 +854,7 @@ impl ImageTable {
     }
 
     fn retire(&mut self, slot: u32) {
-        let entry = self.entries[slot as usize]
-            .as_mut()
-            .expect("a slot of a key holds its entry");
+        let entry = entry_mut(&mut self.entries, slot);
         self.slots.remove(&entry.key);
         entry.strips = None;
         self.retiring.push(slot);
@@ -894,6 +886,7 @@ impl ImageTable {
         self.clock_end = None;
         for slot in cached {
             let entry = self.read_entry(slot);
+            #[expect(clippy::expect_used, reason = "the cached images above are the ones with a clock")]
             let clock = entry.clock.expect("a cached image has a clock");
             if clock + IMAGE_CLOCK > now && cached_bytes + self.beyond_share_bytes <= self.limit_bytes {
                 self.clock_end = Some(clock + IMAGE_CLOCK);
@@ -937,9 +930,11 @@ impl ImageTable {
         let is_cached = |slot| find_held(slot).is_some_and(|entry| entry.find_cached_clock(*attempt).is_some());
         let evicted = match scope {
             Some(view_serial) => {
-                let view = views
-                    .get_mut(&view_serial)
-                    .expect("a View at its share holds its slots");
+                let view = view_slots_mut(views, view_serial);
+                #[expect(
+                    clippy::expect_used,
+                    reason = "collect_evictions sets the candidates before an eviction reads them"
+                )]
                 let cached = (view.cached_evictions.as_mut()).expect("the candidates were collected above");
                 let oldest = pop_candidate(cached, is_cached);
                 let is_margin_image = |slot| find_held(slot).is_some_and(ImageEntry::is_margin_image);
@@ -950,6 +945,10 @@ impl ImageTable {
                 })
             }
             None => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "collect_evictions sets the candidates before an eviction reads them"
+                )]
                 let cached = (cached_evictions.as_mut()).expect("the candidates were collected above");
                 pop_candidate(cached, is_cached)
             }
@@ -968,7 +967,7 @@ impl ImageTable {
     fn evicted_mut(&mut self, scope: Option<u64>) -> &mut u32 {
         match scope {
             Some(view_serial) => {
-                let view = (self.views.get_mut(&view_serial)).expect("a View at its share holds its slots");
+                let view = view_slots_mut(&mut self.views, view_serial);
                 &mut view.evicted
             }
             None => &mut self.evicted,
@@ -999,7 +998,7 @@ impl ImageTable {
         margin.sort_unstable_by_key(|&slot| Reverse((self.read_entry(slot).margin_attempt, slot)));
         match view_serial {
             Some(view_serial) => {
-                let view = (self.views.get_mut(&view_serial)).expect("a View at its share holds its slots");
+                let view = view_slots_mut(&mut self.views, view_serial);
                 view.cached_evictions = Some(cached);
                 view.margin_evictions = margin;
             }
@@ -1036,6 +1035,10 @@ impl ImageTable {
     #[cold]
     #[inline(never)]
     fn refuse(&mut self, slot: u32, primitives: &mut [GpuPrimitive]) {
+        #[expect(
+            clippy::expect_used,
+            reason = "a slot of an upload holds its entry until it is freed"
+        )]
         let entry = self.entries[slot as usize]
             .take()
             .expect("a slot of an upload holds its entry");
@@ -1260,6 +1263,10 @@ impl ImageStore {
                 }
             }
             index += 1;
+            #[expect(
+                clippy::expect_used,
+                reason = "the branch above creates the image of an upload that had none"
+            )]
             let image = self.images[slot]
                 .as_mut()
                 .expect("the image of the upload was created above");
@@ -1297,15 +1304,12 @@ impl ImageStore {
         }
         let slot_bytes = staging.size / FRAMES_IN_FLIGHT;
         let find_image = |upload: &Upload| {
+            #[expect(clippy::expect_used, reason = "create_images made the image of every upload")]
             let image = images[upload.slot as usize]
                 .as_ref()
                 .expect("create_images made the image of every upload")
                 .image;
-            let key = table.entries[upload.slot as usize]
-                .as_ref()
-                .expect("an upload names a slot with an entry")
-                .key;
-            (image, key.count_levels())
+            (image, table.read_entry(upload.slot).key.count_levels())
         };
         barriers.clear();
         barriers.extend(table.uploads.iter().map(|upload| {
@@ -1598,6 +1602,7 @@ impl ImageStore {
             allocated => allocated?,
         };
         let mut free = iter::once(0..size).collect();
+        #[expect(clippy::expect_used, reason = "an image under DEDICATED_BYTES fits an empty block")]
         let range = allocate_range(&mut free, requirements.size, requirements.alignment)
             .expect("an image under DEDICATED_BYTES fits an empty block");
         self.blocks.push(MemoryBlock {
@@ -1912,8 +1917,23 @@ fn pop_candidate(candidates: &mut Vec<u32>, is_candidate: impl Fn(u32) -> bool) 
     None
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the table keeps an entry in every slot that a key or an upload names"
+)]
+fn entry_mut(entries: &mut [Option<ImageEntry>], slot: u32) -> &mut ImageEntry {
+    entries[slot as usize]
+        .as_mut()
+        .expect("a slot of a key holds its entry")
+}
+
+#[expect(clippy::expect_used, reason = "a View counts its slots while it holds one")]
+fn view_slots_mut(views: &mut HashMap<u64, ViewSlots>, view_serial: u64) -> &mut ViewSlots {
+    views.get_mut(&view_serial).expect("a held slot counts in its View")
+}
+
 fn release_view_slot(views: &mut HashMap<u64, ViewSlots>, view_serial: u64) {
-    let view = views.get_mut(&view_serial).expect("a held slot counts in its View");
+    let view = view_slots_mut(views, view_serial);
     view.held -= 1;
     if view.held == 0 {
         views.remove(&view_serial);

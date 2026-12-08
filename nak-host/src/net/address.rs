@@ -131,7 +131,7 @@ impl RemoteAddress {
 
     pub fn format_without_key(&self) -> String {
         let mut text = String::new();
-        self.write_location(&mut text).expect("writing to a String");
+        let _ = self.write_location(&mut text);
         if let Some(fragment) = &self.fragment {
             text.push('#');
             text.push_str(fragment);
@@ -161,16 +161,16 @@ impl RemoteAddress {
 
     pub fn format_app_address_ends(&self) -> AppAddressEnds {
         let mut origin = String::new();
-        self.write_origin(&mut origin).expect("writing to a String");
+        let _ = self.write_origin(&mut origin);
         origin.push('/');
         let mut key_query = String::new();
-        (self.write_key_parameter(&mut key_query, '?')).expect("writing to a String");
+        let _ = self.write_key_parameter(&mut key_query, '?');
         AppAddressEnds { origin, key_query }
     }
 
     pub fn with_guest_route(&self, slug: &str, route: &str) -> Result<Self, String> {
         let mut path = String::new();
-        write_app_route(&mut path, slug, route).expect("writing to a String");
+        let _ = write_app_route(&mut path, slug, route);
         let parts = split_route(&path);
         if holds_parameter(parts.query, KEY_PARAMETER) {
             return Err(format!("the route {path} holds a '{KEY_PARAMETER}' parameter"));
@@ -187,7 +187,7 @@ impl RemoteAddress {
         }
         query.push_str(SEARCH_QUERY_PARAMETER);
         query.push('=');
-        write_percent_encoded(&mut query, text.as_bytes()).expect("writing to a String");
+        let _ = write_percent_encoded(&mut query, text.as_bytes());
         let search = RouteParts {
             path: parts.path,
             query: Some(&query),
@@ -250,9 +250,10 @@ impl RemoteAddress {
         let Some(key) = &self.key else {
             return Ok(());
         };
-        let hex = encode_pubkey_hex(key);
-        let hex = core::str::from_utf8(&hex).expect("ASCII hex digits");
-        write!(out, "{separator}{KEY_PARAMETER}={hex}")
+        write!(out, "{separator}{KEY_PARAMETER}=")?;
+        encode_pubkey_hex(key)
+            .into_iter()
+            .try_for_each(|digit| out.write_char(char::from(digit)))
     }
 }
 

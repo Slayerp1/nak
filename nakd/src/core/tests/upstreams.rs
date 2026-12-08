@@ -1128,7 +1128,7 @@ fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_close
     assert_eq!(answered.len(), keys.len());
     for id in answered {
         let ExchangeId::Link { stream_id, .. } = harness.core.jobs.upstreams.conns[&id].exchange_id else {
-            unreachable!("a TCP client");
+            panic!("a TCP client");
         };
         assert_eq!(
             client.relay(&mut harness, Key::Tcp(stream_id), id, &reply[RESPONSE_BYTES..]),
@@ -1838,10 +1838,10 @@ fn a_stop_and_the_headers_of_a_new_stream_in_one_flight_at_the_stream_share_find
     }
     assert!(shared.is_stream_share_full(None));
     let Link::Tcp(tcp, events) = &mut client.link else {
-        unreachable!("a TCP client");
+        panic!("a TCP client");
     };
     let Key::Tcp(first) = keys[0] else {
-        unreachable!("a TCP key");
+        panic!("a TCP key");
     };
     let mux = tcp.link.mux_mut();
     mux.stop_recv(first, ERR_CANCELLED);
@@ -1961,7 +1961,7 @@ fn a_stop_at_the_socket_gate_frees_the_request_and_its_deadline_does_not_fire_la
             let exchanges = match (&client.link, key) {
                 (Link::Quic(quic), Key::Quic(stream)) => harness.core.quic[&quic.handle].exchanges.get(&stream),
                 (Link::Tcp(tcp, _), Key::Tcp(stream)) => harness.core.mux_peer(tcp.id).exchanges.get(&stream),
-                _ => unreachable!("a key of the other transport"),
+                _ => panic!("a key of the other transport"),
             };
             exchanges.map(|exchange| {
                 (
@@ -2020,7 +2020,7 @@ fn a_quiet_live_stream_closes_its_socket_on_every_path_that_drops_its_exchange()
             }
             (Link::Quic(quic), _) => {
                 let Key::Quic(stream) = key else {
-                    unreachable!("a QUIC key");
+                    panic!("a QUIC key");
                 };
                 quic.connection
                     .recv_stream(stream)
@@ -2291,7 +2291,7 @@ impl Client {
                     .send_data(stream, Bytes::copy_from_slice(rest), fin);
                 events.extend(harness.pump_tcp(client));
             }
-            _ => unreachable!("a key of the other transport"),
+            _ => panic!("a key of the other transport"),
         }
     }
 
@@ -2328,7 +2328,7 @@ impl Client {
                 client.link.mux_mut().stop_recv(stream, code);
                 events.extend(harness.pump_tcp(client));
             }
-            _ => unreachable!("a key of the other transport"),
+            _ => panic!("a key of the other transport"),
         }
     }
 
@@ -2346,7 +2346,7 @@ impl Client {
                 client.link.mux_mut().reset_send(stream, ERR_CANCELLED);
                 events.extend(harness.pump_tcp(client));
             }
-            _ => unreachable!("a key of the other transport"),
+            _ => panic!("a key of the other transport"),
         }
     }
 
@@ -2355,7 +2355,7 @@ impl Client {
             Link::Quic(client) => {
                 harness.pump_quic(client);
                 let Key::Quic(stream) = key else {
-                    unreachable!("a key of the other transport");
+                    panic!("a key of the other transport");
                 };
                 let entry = self.seen.entry(key).or_insert(Seen::Open(Vec::new()));
                 read_quic_stream(client, stream, entry);

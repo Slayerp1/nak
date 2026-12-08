@@ -248,8 +248,8 @@ mod os {
 mod os {
     use std::io;
     use std::ptr;
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, PoisonError};
     use std::thread;
 
     use winit::platform::startup_notify::WindowExtStartupNotify;
@@ -259,6 +259,7 @@ mod os {
     use x11rb::protocol::xproto::ConnectionExt;
 
     use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, OS_CHANGES};
+    use crate::crash_report::ignore_poison;
     use crate::net::WakeProxy;
     use crate::os::portal;
     use crate::scroll::ScrollPreferences;
@@ -372,7 +373,7 @@ mod os {
 
     fn record_change(changes: u8, wake: &WakeProxy) {
         OS_CHANGES.fetch_or(changes, Ordering::Relaxed);
-        if let Some(proxy) = &*wake.lock().unwrap_or_else(PoisonError::into_inner) {
+        if let Some(proxy) = &*ignore_poison(wake.lock()) {
             let _ = proxy.send_event(());
         }
     }

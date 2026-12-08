@@ -220,9 +220,12 @@ const ZOOM_LABELS: [u16; 4] = [50, 100, 150, 200];
 const SEARCH_URL_FIELD: u64 = id("settings_default_search_url");
 const SEARCH_URL_CAPACITY: u32 = 4608;
 const SEARCH_ENGINE_LABEL: &str = "Search engine";
-const SEARCH_URL_NOTE: &str = "Opens what you type in the address bar when it is not an address";
+const SEARCH_URL_NOTES: [&str; 2] = [
+    "Runs when you type text in the address bar that is not an address or local path.",
+    "When a search engine app is created, you will be able to enter it here. Leave this blank for now.",
+];
 const SEARCH_URL_INFO_TEXT: &str =
-    "An app on a nak:// server that finds other apps and pages. Its author gives the address to paste here.";
+    "nak-labs.org will host a search app that lists the apps of our server and the apps of the servers you host.";
 const SEARCH_URL_PLACEHOLDER: &str = "nak://search.example/find";
 const CATALOG_FILTER: u64 = id("catalog.filter");
 const CATALOG_ROW_ID_NAME: &str = "catalog.row";
@@ -1608,7 +1611,7 @@ fn write_search_url_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyle
                 info: Some((SEARCH_URL_INFO, SEARCH_URL_INFO_TEXT)),
                 dot_colors: None,
             };
-            write_setting_text(ui, styles, label, &[SEARCH_URL_NOTE]);
+            write_setting_text(ui, styles, label, &SEARCH_URL_NOTES);
             let field = ui.style_text_field(SEARCH_URL_FIELD);
             ui.host_text_field(field, text, SEARCH_URL_CAPACITY, SEARCH_URL_PLACEHOLDER);
             if let Some(refusal) = draft.and_then(|draft| draft.refusal.as_deref()) {

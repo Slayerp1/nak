@@ -14,7 +14,7 @@ const DIVIDER_CENTER: u16 = 5_000;
 const THREE_COLUMN_DIVIDERS: [u16; 2] = [3_333, 6_667];
 const DIVIDER_STEP: u16 = 500;
 const MIN_PANE_PX: i32 = 160;
-const SEARCH_ENGINE_UNSET: &str = "Search engine is not set";
+const SEARCH_ENGINE_UNSET: &str = "No search engine is set. Enter a nak:// address or local path.";
 // @INVARIANT The order follows the declaration of ThreeSplit, so the discriminant of a layout is its index here
 const THREE_SPLITS: [ThreeSplit; 5] = [
     ThreeSplit::LeftMain,

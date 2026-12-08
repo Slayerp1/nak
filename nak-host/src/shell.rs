@@ -2871,6 +2871,7 @@ impl Shell {
         let has_settings_warning = self.settings.banner().is_some();
         let always_shows_address_bar = self.settings.values.always_shows_address_bar;
         let shows_tab_dots = self.settings.values.shows_tab_dots;
+        let has_search_engine = self.settings.values.search_url.is_some();
         let default_zoom_pct = self.settings.values.default_zoom_pct;
         let tabs = &self.tabs;
         let active = self.active;
@@ -2928,6 +2929,7 @@ impl Shell {
                 edited,
                 revealed_view,
                 always_shows_address_bar,
+                has_search_engine,
                 popover.zip(key_popover_view),
                 &mut tooltips,
             );

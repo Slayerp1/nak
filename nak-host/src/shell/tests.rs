@@ -1737,9 +1737,12 @@ fn a_failed_lookup_of_a_typed_host_offers_to_search_its_text_in_the_load_banner(
 }
 
 // Catches a new tab of a typed host that loses its text, which leaves its failure page without the offer, a Reload of
-// that page that drops it, and a new tab that leaves the refusal of an earlier Enter on the tab it left
+// that page that drops it, a new tab that leaves the refusal of an earlier Enter on the tab it left, and a Search button
+// drawn while no search engine is set
 #[test]
 fn a_failure_page_of_a_typed_host_offers_to_search_its_text_beside_reload() {
+    let dir = TempDir::create("shell-search-offer-page");
+    let engine = "nak://find.example/s";
     let (mut shell, loads) = open_answered_shell();
     shell.render_opening_frame(1280, 800);
     type_into_bar(&mut shell, "?rust");
@@ -1755,13 +1758,18 @@ fn a_failure_page_of_a_typed_host_offers_to_search_its_text_beside_reload() {
     assert!(view.load_banner().is_none() && view.build_banner().is_some());
     assert_eq!(view.find_search_offer(), Some("main.rs"));
     FrameBuffers::new().draw(&mut shell);
-    assert!(find_shell_rect(&shell, item_id(SEARCH_ID_NAME, 0)).is_some());
+    assert!(find_shell_rect(&shell, item_id(SEARCH_ID_NAME, 0)).is_none());
     assert!(find_shell_rect(&shell, item_id(RELOAD_VIEW_ID_NAME, 0)).is_some());
+    fs::write(dir.path.join("settings.cfg"), format!("default_search_url={engine}\n")).unwrap();
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    FrameBuffers::new().draw(&mut shell);
+    assert!(find_shell_rect(&shell, item_id(SEARCH_ID_NAME, 0)).is_some());
     shell.apply_shell_action(item_id(RELOAD_VIEW_ID_NAME, 0), 1280, 800);
     loads.answer(&mut shell, lookup_failed());
     assert_eq!(shell.active_view().find_search_offer(), Some("main.rs"));
     shell.apply_shell_action(item_id(SEARCH_ID_NAME, 0), 1280, 800);
-    assert_eq!(shell.tab().open_error, Some(OpenError::SearchEngineUnset));
+    assert!(shell.tab().open_error.is_none());
+    assert_eq!(shell.active_view().format_address(), format!("{engine}?q=main.rs"));
 }
 
 // Catches an address typed again on its failure page that keeps the typed host of the Enter before it, and a typed address

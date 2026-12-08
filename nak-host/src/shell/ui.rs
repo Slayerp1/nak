@@ -219,6 +219,7 @@ pub(super) fn write_cells(
     edited: Option<&str>,
     revealed_view: Option<usize>,
     always_shows_address_bar: bool,
+    has_search_engine: bool,
     key_popover: Option<(&ShellPopover, usize)>,
     tooltips: &mut BarTips,
 ) {
@@ -237,6 +238,7 @@ pub(super) fn write_cells(
             edited,
             is_revealed,
             always_shows_address_bar,
+            has_search_engine,
             popover,
             tooltips,
         );
@@ -518,6 +520,7 @@ fn write_cell(
     edited: Option<&str>,
     is_revealed: bool,
     always_shows_address_bar: bool,
+    has_search_engine: bool,
     popover: Option<&ShellPopover>,
     tooltips: &mut BarTips,
 ) {
@@ -525,7 +528,7 @@ fn write_cell(
     let banner = view.build_banner();
     let open_error = tab.open_error.as_ref().filter(|_| index == tab.active_view);
     let load_banner = view.load_banner();
-    let search_offer = view.find_search_offer();
+    let search_offer = view.find_search_offer().filter(|_| has_search_engine);
     let has_banners = open_error.is_some() || banner.is_some() || load_banner.is_some();
     let shows_bar = is_bar_always_shown(view, always_shows_address_bar)
         || edited.is_some()
@@ -550,7 +553,11 @@ fn write_cell(
         let banners = Style::new().expand_w().pad(BODY_PADDING).gap(BANNER_GAP);
         ui.container(banners, |ui| {
             if let Some(error) = open_error {
-                ui.banner(Tone::Danger, error.text(), |ui| {
+                let tone = match error {
+                    OpenError::SearchEngineUnset => Tone::Info,
+                    OpenError::Refused(_) => Tone::Danger,
+                };
+                ui.banner(tone, error.text(), |ui| {
                     if *error == OpenError::SearchEngineUnset {
                         ui.button(OPEN_SEARCH_SETTINGS, "Settings", Variant::Secondary);
                     }

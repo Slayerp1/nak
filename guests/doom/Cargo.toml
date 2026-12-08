@@ -15,4 +15,4 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = false
-debug = false
+debug = "line-tables-only"

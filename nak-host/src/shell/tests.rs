@@ -120,7 +120,8 @@ const RESPONSIVE_MENU: u64 = id("menu");
 const RESPONSIVE_MENU_LIST: u64 = id("menu_list");
 const RESPONSIVE_EVERY_PX: u64 = id("every_px");
 const RESPONSIVE_NOTES_COLUMN: u64 = id("notes_column");
-const ANIMATION_WAIT: Duration = Duration::from_millis(20);
+const ANIMATION_STEP: Duration = Duration::from_millis(20);
+const LOAD_POLL_WAIT: Duration = Duration::from_millis(20);
 const MAX_STAGED_JOBS: usize = 16;
 const REDRAW_AT_US: u64 = 2_500;
 const REDRAW_WAKE: Duration = Duration::from_millis(3);
@@ -2289,7 +2290,7 @@ fn the_symbol_table_of_a_served_crash_reaches_the_banner_through_the_load_channe
         assert!(Instant::now() < give_up, "{:?}", read_banner(&shell));
         shell.apply_loads(1280, 800);
         buffers.draw(&mut shell);
-        thread::sleep(ANIMATION_WAIT);
+        thread::sleep(LOAD_POLL_WAIT);
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -4961,7 +4962,7 @@ fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_as
     assert!(shell.has_redraw_request());
     let mut permilles = Vec::new();
     for _ in 0..2 {
-        thread::sleep(ANIMATION_WAIT);
+        advance_shell_clock(&mut shell, ANIMATION_STEP);
         shell.devtools.timings.guest_fuel.instructions = 0;
         buffers.draw(&mut shell);
         assert!(shell.devtools.timings.guest_fuel.instructions > 0);
@@ -4972,7 +4973,7 @@ fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_as
 
     click_view_element(&mut shell, &mut buffers, ANIMATE);
     assert!(!shell.has_redraw_request());
-    thread::sleep(ANIMATION_WAIT);
+    advance_shell_clock(&mut shell, ANIMATION_STEP);
     shell.devtools.timings.guest_fuel.instructions = 0;
     buffers.draw(&mut shell);
     assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
@@ -4992,15 +4993,16 @@ fn an_animating_guest_sleeps_behind_another_tab_and_runs_again_when_its_tab_come
     assert!(!shell.has_redraw_request());
     let permille = read_progress_permille(&shell.tabs[0].views[0]);
     for _ in 0..2 {
-        thread::sleep(ANIMATION_WAIT);
+        advance_shell_clock(&mut shell, ANIMATION_STEP);
         buffers.draw(&mut shell);
+        wait_for_arrivals(&mut shell);
         assert_eq!(read_progress_permille(&shell.tabs[0].views[0]), permille);
     }
 
     let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     assert!(shell.has_redraw_request());
-    thread::sleep(ANIMATION_WAIT);
+    advance_shell_clock(&mut shell, ANIMATION_STEP);
     buffers.draw(&mut shell);
     assert_ne!(read_progress_permille(shell.view(0)), permille);
 }
@@ -7962,7 +7964,7 @@ fn a_remote_guest_counts_as_loading_until_its_opening_frame_is_adopted_even_with
     let give_up = Instant::now() + LOAD_WAIT;
     while shell.apply_loads(1280, 800) == AppliedLoads::Unchanged {
         assert!(Instant::now() < give_up);
-        thread::sleep(ANIMATION_WAIT);
+        thread::sleep(LOAD_POLL_WAIT);
     }
     assert!(shell.has_loading_view());
     FrameBuffers::new().draw(&mut shell);
@@ -11461,6 +11463,14 @@ fn wait_for_arrivals(shell: &mut Shell) -> bool {
         thread::yield_now();
     }
     false
+}
+
+// Moves the clock the guests read forward by `step` at once, as the time between two frames of an animation
+fn advance_shell_clock(shell: &mut Shell, step: Duration) {
+    shell.started = shell
+        .started
+        .checked_sub(step)
+        .expect("the clock of the shell started past `step`");
 }
 
 // The texts a selection of the whole page holds, in the order of the page. A text takes no selection inside an element

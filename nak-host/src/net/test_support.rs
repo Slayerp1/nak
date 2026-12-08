@@ -404,6 +404,19 @@ pub(crate) fn bind_port_pair<T>(bind_tcp: impl Fn(u16) -> io::Result<T>) -> (Udp
     panic!("a free port on both UDP and TCP");
 }
 
+pub(crate) fn pipe_tcp(client: TcpStream, server: TcpStream) {
+    let copy = |mut from: TcpStream, mut to: TcpStream| {
+        thread::spawn(move || {
+            let _ = io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Write);
+        });
+    };
+    if let (Ok(client_reader), Ok(server_reader)) = (client.try_clone(), server.try_clone()) {
+        copy(client_reader, server);
+        copy(server_reader, client);
+    }
+}
+
 pub(crate) struct Relay {
     socket: Arc<UdpSocket>,
     target: Arc<Mutex<SocketAddr>>,
@@ -718,19 +731,6 @@ fn point_at_loopback(command: Command) -> Command {
             request,
         },
         command => command,
-    }
-}
-
-fn pipe_tcp(client: TcpStream, server: TcpStream) {
-    let copy = |mut from: TcpStream, mut to: TcpStream| {
-        thread::spawn(move || {
-            let _ = io::copy(&mut from, &mut to);
-            let _ = to.shutdown(Shutdown::Write);
-        });
-    };
-    if let (Ok(client_reader), Ok(server_reader)) = (client.try_clone(), server.try_clone()) {
-        copy(client_reader, server);
-        copy(server_reader, client);
     }
 }
 

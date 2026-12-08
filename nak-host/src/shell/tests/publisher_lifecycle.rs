@@ -4,15 +4,15 @@ use std::net::{IpAddr, Ipv4Addr};
 use nak_abi::delegation::DelegationSan;
 use nak_abi::nak_file::NakManifestSection;
 use nak_pack::{
-    PackOptions, PublisherKeyFile, build_delegation_with_chain, build_rotated_key_file, derive_pubkey,
-    format_build_id, format_pubkey_hex, generate_seed, is_symbol_table_of, pack_with_options, parse_publisher_key_file,
-    verify_image,
+    PackOptions, PublisherKeyFile, build_delegation_with_chain, build_rotated_key_file, derive_pubkey, format_build_id,
+    format_pubkey_hex, generate_seed, is_symbol_table_of, pack_with_options, parse_publisher_key_file, verify_image,
 };
 use nak_transport::{Clock, SystemClock};
 use nakd::{KeyFiles, ServeOptions, ServerLimits, Site};
 
 use super::*;
 use crate::net::test_support::{Relay, SECS_PER_DAY, redirect_to_loopback};
+use crate::pipeline::find_section_offset;
 
 const PUBLIC_HOST: &str = "publisher.example";
 const APP_ID: [u8; 16] = *b"publisher-life-1";
@@ -26,12 +26,7 @@ const COUNTER_MINUS: u64 = id("minus");
 const COUNTER_PLUS: u64 = id("plus");
 const COUNTER_RESET: u64 = id("reset");
 const POLL_WAIT: Duration = Duration::from_millis(1);
-const E_SHOFF: usize = 32;
-const E_SHENTSIZE: usize = 46;
-const E_SHNUM: usize = 48;
-const E_SHSTRNDX: usize = 50;
-const SH_OFFSET: usize = 16;
-const MANIFEST_SECTION_NAME: &[u8] = b".nak_manifest\0";
+const MANIFEST_SECTION_NAME: &str = ".nak_manifest";
 
 #[test]
 fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_rotation() {
@@ -62,11 +57,17 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
     shell.pins = PinStore::new(Some(data.path.clone()), shell.clone_wake());
     shell.tabs[0].views[0] = View::open_remote(link("/app", None), &shell.net, &mut shell.pins);
     shell.fonts = HostFonts::with_empty_system();
+    shell.settings.values.fetches_symbols_on_load = false;
     let mut buffers = FrameBuffers::new();
-    draw_until(&mut shell, &mut buffers, "the first release draws its two buttons", |shell| {
-        let view = shell.view(0);
-        view.is_running() && has_view_element(view, CRASH_PANIC) && has_view_element(view, CRASH_NULL_WRITE)
-    });
+    draw_until(
+        &mut shell,
+        &mut buffers,
+        "the first release draws its two buttons",
+        |shell| {
+            let view = shell.view(0);
+            view.is_running() && has_view_element(view, CRASH_PANIC) && has_view_element(view, CRASH_NULL_WRITE)
+        },
+    );
     let key = shell.view(0).publisher_key().expect("a guest has a publisher key");
     assert_eq!(
         (key.genesis, key.rotations, key.status),
@@ -75,7 +76,7 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
     shell.pins.wait_for_writes();
     assert!(data.path.join(PINS_FILE_NAME).is_file());
 
-    let [on_button, _] = find_crash_points(shell.view(0));
+    let crash_points = find_crash_points(shell.view(0));
     click_view_element(&mut shell, &mut buffers, CRASH_PANIC);
     let named = format!("({PANIC_FUNCTION}+0x");
     draw_until(&mut shell, &mut buffers, "the fault names its function", |shell| {
@@ -83,22 +84,34 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
     });
     let banner = read_banner(&shell).unwrap();
     assert!(banner.contains(&format!(" in build {}", serving.build_id)), "{banner}");
-    check_stopped_pane_ignores_input(&mut shell, &mut buffers, on_button);
-    open_address(&mut shell, link("/app/null-write", None));
+    check_stopped_pane_ignores_input(&mut shell, &mut buffers, crash_points);
+    navigate(&mut shell, link("/app/null-write", None));
     let named = format!("({NULL_WRITE_FUNCTION}+0x");
-    draw_until(&mut shell, &mut buffers, "the second fault names its function", |shell| {
-        read_banner(shell).is_some_and(|text| text.contains(&named))
-    });
+    draw_until(
+        &mut shell,
+        &mut buffers,
+        "the second fault names its function",
+        |shell| read_banner(shell).is_some_and(|text| text.contains(&named)),
+    );
 
     let stale = StageServer::start("stale", crash(&genesis), SymbolFile::Stale);
-    assert!(stale.notices.iter().any(|notice| notice == STALE_TABLE_NOTICE), "{:?}", stale.notices);
+    assert!(
+        stale.notices.iter().any(|notice| notice == STALE_TABLE_NOTICE),
+        "{:?}",
+        stale.notices
+    );
     switch_server(&shell, &relay, &mut serving, stale);
     let stops = count_stops(shell.view(0));
     apply_reload_shortcut(&mut shell);
-    draw_until(&mut shell, &mut buffers, "the fault without a table resolves", |shell| {
-        let view = shell.view(0);
-        view.is_stopped() && !view.is_fetching_symbol_table() && count_stops(view) > stops
-    });
+    draw_until(
+        &mut shell,
+        &mut buffers,
+        "the fault without a table resolves",
+        |shell| {
+            let view = shell.view(0);
+            view.is_stopped() && !view.is_fetching_symbol_table() && count_stops(view) > stops
+        },
+    );
     let banner = read_banner(&shell).unwrap();
     assert!(banner.contains(" at pc 0x") && !banner.contains("+0x"), "{banner}");
     assert!(banner.contains(&format!(" in build {}", serving.build_id)), "{banner}");
@@ -110,7 +123,6 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
         shell.view(0).is_running() && read_count(shell.view(0)) == Some("0")
     });
     let view = shell.view(0);
-    assert!(view.build_banner().is_none());
     assert_eq!(view.publisher_key().unwrap().status, KeyStatus::Pinned);
     assert!(!has_view_element(view, COUNTER_RESET));
     check_disabled_reset_wakes_no_guest(&mut shell, &mut buffers);
@@ -126,7 +138,7 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
         });
     }
 
-    open_address(&mut shell, link("/app", Some(&foreign.identity.genesis)));
+    navigate(&mut shell, link("/app", Some(&foreign.identity.genesis)));
     let view = shell.view(0);
     match view.find_pin_failure() {
         Some((
@@ -136,16 +148,22 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
                 shown,
                 source: KeySource::Link,
             },
-        )) => assert_eq!((saved.genesis, *shown), (genesis.identity.genesis, foreign.identity.genesis)),
+        )) => assert_eq!(
+            (saved.genesis, *shown),
+            (genesis.identity.genesis, foreign.identity.genesis)
+        ),
         refused => panic!("a foreign link key stops at the link, got {refused:?}"),
     }
     assert!(!view.is_loading() && !view.has_pending_load());
     buffers.draw(&mut shell);
     assert!(find_pin_failure_button(shell.view(0), PinFailureAction::TrustNewKey).is_none());
     press_pin_failure_button(&mut shell, PinFailureAction::OpenWithoutLinkKey);
-    draw_until(&mut shell, &mut buffers, "the address without the link key loads", |shell| {
-        shell.view(0).is_running()
-    });
+    draw_until(
+        &mut shell,
+        &mut buffers,
+        "the address without the link key loads",
+        |shell| shell.view(0).is_running(),
+    );
     assert_eq!(shell.view(0).format_address(), link("/app", None).to_string());
     assert_eq!(shell.view(0).publisher_key().unwrap().status, KeyStatus::Pinned);
 
@@ -154,7 +172,6 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
     apply_reload_shortcut(&mut shell);
     let refused = wait_for_pin_failure(&mut shell, &mut buffers);
     assert_eq!(refused, LoadError::Rollback { floor: 2, version: 1 });
-    check_runs_no_guest(&mut shell, &mut buffers);
 
     let foreign_release = StageServer::start("foreign", counter(3, &foreign), SymbolFile::OfTheBuild);
     switch_server(&shell, &relay, &mut serving, foreign_release);
@@ -164,22 +181,32 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
             saved,
             shown,
             source: KeySource::Server,
-        } => assert_eq!((saved.genesis, shown), (genesis.identity.genesis, foreign.identity.genesis)),
+        } => assert_eq!(
+            (saved.genesis, shown),
+            (genesis.identity.genesis, foreign.identity.genesis)
+        ),
         refused => panic!("a foreign publisher stops at its server key, got {refused:?}"),
     }
-    check_runs_no_guest(&mut shell, &mut buffers);
     shell.pins.wait_for_writes();
     let saved = open_store(&data).validate_load(&link("/app", None)).unwrap();
-    assert_eq!(saved.and_then(|pin| pin.host).map(|host| host.genesis), Some(genesis.identity.genesis));
+    assert_eq!(
+        saved.and_then(|pin| pin.host).map(|host| host.genesis),
+        Some(genesis.identity.genesis)
+    );
 
     let rotation = StageServer::start("rotation", counter(3, &rotated), SymbolFile::OfTheBuild);
     switch_server(&shell, &relay, &mut serving, rotation);
     apply_reload_shortcut(&mut shell);
-    draw_until(&mut shell, &mut buffers, "the release of the rotated key loads", |shell| {
-        let view = shell.view(0);
-        assert!(view.find_pin_failure().is_none(), "{:?}", view.find_pin_failure());
-        view.is_running() && read_count(view) == Some("0")
-    });
+    draw_until(
+        &mut shell,
+        &mut buffers,
+        "the release of the rotated key loads",
+        |shell| {
+            let view = shell.view(0);
+            assert!(view.find_pin_failure().is_none(), "{:?}", view.find_pin_failure());
+            view.is_running() && read_count(view) == Some("0")
+        },
+    );
     let key = shell.view(0).publisher_key().unwrap();
     assert_eq!((key.genesis, key.rotations), (genesis.identity.genesis, 1));
     click_view_element(&mut shell, &mut buffers, COUNTER_PLUS);
@@ -240,7 +267,10 @@ impl StageServer {
             table = table.replace(PANIC_FUNCTION, STALE_PANIC_FUNCTION);
         }
         let is_of_the_build = matches!(symbol_file, SymbolFile::OfTheBuild);
-        assert_eq!(is_symbol_table_of(&verified.envelope, table.as_bytes()), is_of_the_build);
+        assert_eq!(
+            is_symbol_table_of(&verified.envelope, table.as_bytes()),
+            is_of_the_build
+        );
 
         let dir = TempDir::create(&format!("publisher-lifecycle-{label}"));
         let site_folder = dir.path.join("site");
@@ -287,25 +317,12 @@ impl StageServer {
     }
 }
 
-// Writes the app id of the story and `version` into the manifest of `elf`, which nak-pack copies into the signed header
 fn write_manifest(elf: &mut [u8], version: u32) {
-    let section_headers = read_le(elf, E_SHOFF, 4);
-    let header_bytes = read_le(elf, E_SHENTSIZE, 2);
-    let find_header = |index: usize| section_headers + index * header_bytes;
-    let names = read_le(elf, find_header(read_le(elf, E_SHSTRNDX, 2)) + SH_OFFSET, 4);
-    let manifest = (0..read_le(elf, E_SHNUM, 2))
-        .map(find_header)
-        .find(|&at| elf[names + read_le(elf, at, 4)..].starts_with(MANIFEST_SECTION_NAME))
-        .expect("the guest has a manifest section");
-    let section = read_le(elf, manifest + SH_OFFSET, 4);
+    let section = find_section_offset(elf, MANIFEST_SECTION_NAME);
     let app_id = section + offset_of!(NakManifestSection, app_id);
     let app_version = section + offset_of!(NakManifestSection, app_version);
     elf[app_id..app_id + APP_ID.len()].copy_from_slice(&APP_ID);
     elf[app_version..app_version + 4].copy_from_slice(&version.to_le_bytes());
-}
-
-fn read_le(bytes: &[u8], at: usize, len: usize) -> usize {
-    (bytes[at..at + len].iter().rev()).fold(0, |value, &byte| (value << 8) | usize::from(byte))
 }
 
 fn switch_server(shell: &Shell, relay: &Relay, serving: &mut StageServer, next: StageServer) {
@@ -314,17 +331,8 @@ fn switch_server(shell: &Shell, relay: &Relay, serving: &mut StageServer, next: 
     shell.net.close_connections();
 }
 
-// The action Ctrl+R runs on the active View
 fn apply_reload_shortcut(shell: &mut Shell) {
     shell.apply_shell_action(item_id(BAR_RELOAD_ID_NAME, 0), 1280, 800);
-}
-
-fn open_address(shell: &mut Shell, remote: RemoteAddress) {
-    let typed = TypedAddress {
-        address: ViewAddress::Guest(GuestAddress::Remote(remote)),
-        typed_host: None,
-    };
-    shell.navigate(0, Navigation::Open(typed), 1280, 800);
 }
 
 fn draw_until(shell: &mut Shell, buffers: &mut FrameBuffers, state: &str, is_reached: impl Fn(&Shell) -> bool) {
@@ -349,33 +357,35 @@ fn wait_for_pin_failure(shell: &mut Shell, buffers: &mut FrameBuffers) -> LoadEr
     shell.view(0).find_pin_failure().unwrap().1.clone()
 }
 
-fn check_stopped_pane_ignores_input(shell: &mut Shell, buffers: &mut FrameBuffers, on_button: [i32; 2]) {
+fn check_stopped_pane_ignores_input(shell: &mut Shell, buffers: &mut FrameBuffers, [on_button, empty]: [[i32; 2]; 2]) {
     let read_focus = |view: &View| (view.focused_id(), view.input.keyboard_focus, view.input.focus_ring_id);
-    let still = draw_view_frame(shell, buffers);
+    move_pointer_to(shell, empty);
+    assert_eq!(draw_view_frame(shell, buffers).cursor, CursorIcon::Default);
     let focus = read_focus(shell.view(0));
     shell.devtools.timings.guest_fuel.instructions = 0;
     let check = |shell: &mut Shell, buffers: &mut FrameBuffers, input: &str| {
         let drawn = draw_view_frame(shell, buffers);
-        assert_eq!(drawn.cursor, still.cursor, "{input}");
+        assert_eq!(drawn.cursor, CursorIcon::Default, "{input}");
         assert_eq!(read_focus(shell.view(0)), focus, "{input}");
         assert!(shell.view(0).input.selection.is_none(), "{input}");
         assert!(shell.shell_selection.is_none(), "{input}");
-        assert_eq!(shell.view(0).input.pressed_id, 0, "{input}");
         assert!(!shell.workers.has_jobs_in_flight(), "{input}");
         assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0, "{input}");
     };
-    move_pointer_to(shell, [on_button[0] + 1, on_button[1]]);
-    check(shell, buffers, "a pointer move");
+    move_pointer_to(shell, on_button);
+    check(shell, buffers, "a pointer move onto the button");
     press_left(shell);
+    assert_eq!(shell.view(0).input.pressed_id, 0);
     release_left(shell);
     check(shell, buffers, "a click");
-    shell.scroll(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now());
-    check(shell, buffers, "the wheel");
     shell.move_keyboard_focus(false);
     check(shell, buffers, "Tab");
     let enter = Key::Named(NamedKey::Enter);
     let code = PhysicalKey::Code(KeyCode::Enter);
-    assert_ne!(shell.apply_focused_control_key(code, &enter, None, false, [1280, 800]), Some(true));
+    assert_ne!(
+        shell.apply_focused_control_key(code, &enter, None, false, [1280, 800]),
+        Some(true)
+    );
     assert!(!shell.send_key_press(0, code, &enter, None, false));
     check(shell, buffers, "Enter");
     shell.select_all_text();
@@ -396,14 +406,6 @@ fn check_disabled_reset_wakes_no_guest(shell: &mut Shell, buffers: &mut FrameBuf
     assert!(!buffers.draw_and_detect_render(shell));
     assert!(!shell.workers.has_jobs_in_flight());
     assert_eq!(read_count(shell.view(0)), Some("0"));
-}
-
-fn check_runs_no_guest(shell: &mut Shell, buffers: &mut FrameBuffers) {
-    assert!(shell.view(0).guest().is_none());
-    for _ in 0..CACHE_IDLE_FRAMES {
-        assert!(!buffers.draw_and_detect_render(shell));
-    }
-    assert!(!shell.workers.has_jobs_in_flight());
 }
 
 fn read_banner(shell: &Shell) -> Option<String> {

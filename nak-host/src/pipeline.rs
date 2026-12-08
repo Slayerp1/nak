@@ -329,6 +329,10 @@ pub(crate) fn read_guest_elf(name: &str) -> Vec<u8> {
     fs::read(dir.join(name)).expect("read the guest ELF, build guests/ first")
 }
 
+pub(crate) fn find_section_offset(elf: &[u8], name: &str) -> usize {
+    read_u32(elf, find_section_header(elf, name) + SH_OFFSET) as usize
+}
+
 fn build_column(pictures: &[UiElement]) -> Vec<UiElement> {
     iter::once(build_column_root())
         .chain(pictures.iter().copied())

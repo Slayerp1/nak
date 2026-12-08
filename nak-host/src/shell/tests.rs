@@ -11561,6 +11561,14 @@ fn move_pointer_to(shell: &mut Shell, [x, y]: [i32; 2]) {
     shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
 }
 
+fn navigate(shell: &mut Shell, remote: RemoteAddress) {
+    let typed = TypedAddress {
+        address: ViewAddress::Guest(GuestAddress::Remote(remote)),
+        typed_host: None,
+    };
+    shell.navigate(0, Navigation::Open(typed), 1280, 800);
+}
+
 fn build_first_char_selection() -> TextSelection {
     let start = TextPos {
         element_index: 0,

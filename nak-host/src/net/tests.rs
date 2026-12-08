@@ -1,9 +1,9 @@
-use std::io::{self, ErrorKind, Read};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::io::{ErrorKind, Read};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::{env, fs};
 
@@ -19,7 +19,7 @@ use nak_transport::{Clock, SystemClock, ValidityRefusal, build_server_tls_config
 
 use super::test_support::{
     LocalServer, Relay, SECS_PER_DAY, bind_port_pair, bind_silent_port, build_host_pin, build_pin, connect_client,
-    create_folder, format_link_at, wait_for_event,
+    create_folder, format_link_at, pipe_tcp, wait_for_event,
 };
 use super::*;
 use crate::sandbox::test_support::{
@@ -421,14 +421,7 @@ fn forward_tcp(listener: TcpListener, target: u16, has_forwarded: Arc<AtomicBool
             return;
         };
         has_forwarded.store(true, Ordering::Relaxed);
-        let copy = |mut from: TcpStream, mut to: TcpStream| {
-            thread::spawn(move || {
-                let _ = io::copy(&mut from, &mut to);
-                let _ = to.shutdown(Shutdown::Write);
-            })
-        };
-        copy(client.try_clone().unwrap(), server.try_clone().unwrap());
-        copy(server, client);
+        pipe_tcp(client, server);
     });
 }
 

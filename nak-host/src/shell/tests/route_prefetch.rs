@@ -316,14 +316,6 @@ impl ItemsServer {
     }
 }
 
-fn navigate(shell: &mut Shell, remote: RemoteAddress) {
-    let typed = TypedAddress {
-        address: ViewAddress::Guest(GuestAddress::Remote(remote)),
-        typed_host: None,
-    };
-    shell.navigate(0, Navigation::Open(typed), 1280, 800);
-}
-
 fn read_route(shell: &Shell) -> String {
     let guest = shell.view(0).guest().expect("a guest runs");
     guest.remote().expect("a remote guest").route().to_owned()

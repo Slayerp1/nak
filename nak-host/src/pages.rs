@@ -129,7 +129,7 @@ const CURATED_APPS: [CuratedApp; 3] = [
 const DOOM_SLUG: &str = "doom";
 const DOOM_DESCRIPTION: &str = "The 1993 shooter, running inside the sandbox of nak.";
 const DOOM_SOURCE_URL: &str = "https://github.com/nak-labs/doomgeneric";
-const DISCORD_URL: &str = "";
+const DISCORD_URL: &str = "https://discord.gg/dwy5E5ar9N";
 #[rustfmt::skip]
 const COMMUNITY_LINKS: [(&str, &str, &str); 3] = [
     (DISCORD_ICON_TEXT,         "Discord",      DISCORD_URL),

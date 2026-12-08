@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, U
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,7 @@ const PROXY_SOCKET_BUFFER: usize = 8 << 20;
 const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const DYNAMIC_PORT_START: u16 = 49_152;
 const SILENT_PORT_CANDIDATES: u16 = 64;
+const RELAY_DATAGRAM_BYTES: usize = 65_536;
 
 static NEXT_KEY_DIR: AtomicU32 = AtomicU32::new(0);
 static NEXT_SILENT_PORT: AtomicU16 = AtomicU16::new(0);
@@ -380,6 +381,85 @@ pub(crate) fn bind_port_pair<T>(bind_tcp: impl Fn(u16) -> io::Result<T>) -> (Udp
     panic!("a free port on both UDP and TCP");
 }
 
+/// One loopback port that forwards the datagrams of one client and every TCP connection to the server it points at, so
+/// a client keeps one address while the server behind it changes.
+pub(crate) struct Relay {
+    socket: Arc<UdpSocket>,
+    target: Arc<Mutex<SocketAddr>>,
+    is_stopped: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Relay {
+    pub(crate) fn start(server_port: u16) -> Self {
+        let (socket, listener) = bind_silent_port();
+        let socket = Arc::new(socket);
+        let target = Arc::new(Mutex::new(SocketAddr::from((Ipv4Addr::LOCALHOST, server_port))));
+        let is_stopped = Arc::new(AtomicBool::new(false));
+        let (relayed, shared_target, stopped) = (Arc::clone(&socket), Arc::clone(&target), Arc::clone(&is_stopped));
+        let datagrams = thread::spawn(move || {
+            let mut client = None;
+            let mut datagram = vec![0; RELAY_DATAGRAM_BYTES];
+            loop {
+                let (len, from) = match relayed.recv_from(&mut datagram) {
+                    Ok(received) => received,
+                    Err(error) if error.kind() == ErrorKind::ConnectionReset => continue,
+                    Err(_) => return,
+                };
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let to = match client {
+                    Some(client) if client != from => client,
+                    _ => {
+                        client = Some(from);
+                        *shared_target.lock().unwrap()
+                    }
+                };
+                let _ = relayed.send_to(&datagram[..len], to);
+            }
+        });
+        let (shared_target, stopped) = (Arc::clone(&target), Arc::clone(&is_stopped));
+        let connections = thread::spawn(move || {
+            for client in listener.incoming() {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let server = *shared_target.lock().unwrap();
+                if let (Ok(client), Ok(server)) = (client, TcpStream::connect(server)) {
+                    pipe_tcp(client, server);
+                }
+            }
+        });
+        Self {
+            socket,
+            target,
+            is_stopped,
+            threads: vec![datagrams, connections],
+        }
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.socket.local_addr().unwrap().port()
+    }
+
+    pub(crate) fn forward_to(&self, server_port: u16) {
+        *self.target.lock().unwrap() = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.is_stopped.store(true, Ordering::Relaxed);
+        let front = (Ipv4Addr::LOCALHOST, self.port());
+        let _ = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|waker| waker.send_to(&[], front));
+        let _ = TcpStream::connect(front);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A path of 120 ms round trip between a client and a local server, on UDP and TCP at one port, without a cap of
 /// bandwidth and without loss. A TCP connection also waits the round trip of its handshake, which the loopback connect
 /// to the proxy skips.
@@ -585,6 +665,19 @@ fn pump_bytes(from: &TcpStream, to: &TcpStream, earliest: Instant, is_stopped: A
             }
         }
     });
+}
+
+fn pipe_tcp(client: TcpStream, server: TcpStream) {
+    let copy = |mut from: TcpStream, mut to: TcpStream| {
+        thread::spawn(move || {
+            let _ = io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Write);
+        });
+    };
+    if let (Ok(client_reader), Ok(server_reader)) = (client.try_clone(), server.try_clone()) {
+        copy(client_reader, server);
+        copy(server_reader, client);
+    }
 }
 
 fn spawn_delay_line<T: Send + 'static>(mut deliver: impl FnMut(T) + Send + 'static) -> Sender<Delayed<T>> {

@@ -3,7 +3,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::{env, fs};
 
@@ -18,7 +18,7 @@ use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, ValidityRefusal, build_server_tls_config};
 
 use super::test_support::{
-    LocalServer, SECS_PER_DAY, bind_port_pair, bind_silent_port, build_host_pin, build_pin, connect_client,
+    LocalServer, Relay, SECS_PER_DAY, bind_port_pair, bind_silent_port, build_host_pin, build_pin, connect_client,
     create_folder, format_link_at, wait_for_event,
 };
 use super::*;
@@ -31,67 +31,9 @@ mod prefetch;
 mod soak;
 mod streams;
 
-const RELAY_DATAGRAM_BYTES: usize = 65_536;
 const CORPUS_VARIABLE: &str = "NAK_FUZZ_CORPUS";
 
 type FuzzTarget<'a> = (&'a str, &'a dyn Fn(&[u8]));
-
-struct Relay {
-    socket: Arc<UdpSocket>,
-    target: Arc<Mutex<SocketAddr>>,
-    is_stopped: Arc<AtomicBool>,
-}
-
-impl Relay {
-    fn start(server_port: u16) -> Self {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
-        let target = Arc::new(Mutex::new(SocketAddr::from(([127, 0, 0, 1], server_port))));
-        let is_stopped = Arc::new(AtomicBool::new(false));
-        let (relayed, shared_target, stopped) = (Arc::clone(&socket), Arc::clone(&target), Arc::clone(&is_stopped));
-        thread::spawn(move || {
-            let mut client = None;
-            let mut datagram = vec![0; RELAY_DATAGRAM_BYTES];
-            loop {
-                let (len, from) = match relayed.recv_from(&mut datagram) {
-                    Ok(received) => received,
-                    Err(error) if error.kind() == ErrorKind::ConnectionReset => continue,
-                    Err(_) => return,
-                };
-                if stopped.load(Ordering::Relaxed) {
-                    return;
-                }
-                let to = match client {
-                    Some(client) if client != from => client,
-                    _ => {
-                        client = Some(from);
-                        *shared_target.lock().unwrap()
-                    }
-                };
-                let _ = relayed.send_to(&datagram[..len], to);
-            }
-        });
-        Self {
-            socket,
-            target,
-            is_stopped,
-        }
-    }
-
-    fn port(&self) -> u16 {
-        self.socket.local_addr().unwrap().port()
-    }
-
-    fn forward_to(&self, server_port: u16) {
-        *self.target.lock().unwrap() = SocketAddr::from(([127, 0, 0, 1], server_port));
-    }
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        self.is_stopped.store(true, Ordering::Relaxed);
-        let _ = UdpSocket::bind("127.0.0.1:0").and_then(|waker| waker.send_to(&[], ("127.0.0.1", self.port())));
-    }
-}
 
 #[test]
 fn a_second_load_resumes_in_0rtt_and_a_server_that_lost_the_connection_takes_the_load_on_a_new_race() {

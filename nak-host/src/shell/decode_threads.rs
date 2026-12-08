@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 
 use crate::crash_report::ignore_poison;
-use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedSource, decode_levels, parse_header};
+use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedSource, decode_levels};
 use crate::net::WakeProxy;
 use crate::os::startup::lower_thread_priority;
 use crate::view::image_decodes::DecodeRequest;
@@ -433,10 +433,7 @@ fn run_decoder(shared: &Arc<SharedQueue>, replies: &Sender<DecodeReply>, wake: &
         let reply = match job {
             None => continue,
             Some(DecoderWork::Header(header)) => {
-                let result = DecodeResult::Header(CopyHeader {
-                    copy_serial: header.copy_serial,
-                    header: parse_header(&header.bytes),
-                });
+                let result = DecodeResult::Header(CopyHeader::read(header.copy_serial, &header.bytes));
                 lock_queue(&shared.queue).parsing -= 1;
                 DecodeReply {
                     view_serial: header.view_serial,

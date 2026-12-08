@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
 use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::guest_net::{GuestNet, RequestLog, is_valid_request_path};
 use crate::encoded_images::{
-    BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES, PrefixSize, parse_prefix_size,
+    BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES, PrefixSize, parse_header,
+    parse_prefix_size,
 };
 use crate::layout::{LayoutSolver, TargetError};
 use crate::net::CallResult;
@@ -51,10 +53,21 @@ pub(crate) struct HeaderJob {
     pub(crate) bytes: Arc<Vec<u8>>,
 }
 
-/// The header a decode thread read from one fetched copy of a path picture, with the serial of that copy.
+/// The header a decode thread read from one fetched copy of a path picture, with the serial and the hash of that copy.
 pub(crate) struct CopyHeader {
     pub(crate) copy_serial: u64,
+    pub(crate) bytes_hash: u64,
     pub(crate) header: Result<ImageHeader, BrokenImage>,
+}
+
+impl CopyHeader {
+    pub(crate) fn read(copy_serial: u64, bytes: &[u8]) -> Self {
+        Self {
+            copy_serial,
+            bytes_hash: hash_copy(bytes),
+            header: parse_header(bytes),
+        }
+    }
 }
 
 impl Default for PathImages {
@@ -223,7 +236,7 @@ impl PathImages {
     }
 
     /// Applies the full-file header parsed on a decode thread (the authority for dimensions and validity), renewing the
-    /// generation if a re-fetched file changed header. Returns `true` when the View needs a frame for a new size or for
+    /// generation if a re-fetched file changed its header or its bytes. Returns `true` when the View needs a frame for a new size or for
     /// the first validated header of a held file. The header of a copy that a later fetch replaced is dropped.
     pub(crate) fn accept_header(
         &mut self,
@@ -246,8 +259,10 @@ impl PathImages {
             }
         };
         let is_first_of_file = !entry.is_header_current && entry.bytes.is_some();
-        let is_other_file = entry.header.is_some_and(|kept| kept != header);
+        let is_other_file = entry.header.is_some_and(|kept| kept != header)
+            || entry.bytes_hash.is_some_and(|kept| kept != copy.bytes_hash);
         entry.header = Some(header);
+        entry.bytes_hash = Some(copy.bytes_hash);
         entry.is_header_current = true;
         let size_word = header.to_size_word();
         let has_changed = mem::replace(&mut entry.size_word, size_word) != size_word;
@@ -405,6 +420,7 @@ impl PathImages {
                 path: key.to_owned(),
                 size_word: 0,
                 header: None,
+                bytes_hash: None,
                 is_header_current: false,
                 bytes: None,
                 copy_serial: 0,
@@ -542,6 +558,7 @@ struct PathEntry {
     path              : String,
     size_word         : u32,
     header            : Option<ImageHeader>,
+    bytes_hash        : Option<u64>,
     is_header_current : bool,
     bytes             : Option<Arc<Vec<u8>>>,
     copy_serial       : u64,
@@ -569,6 +586,12 @@ fn build_id(generation: u64) -> EncodedId {
         entry: [0; 2],
         generation,
     }
+}
+
+fn hash_copy(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 #[cfg(test)]

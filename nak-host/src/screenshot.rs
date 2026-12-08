@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use png::{BitDepth, ColorType, Encoder, EncodingError};
 
-use crate::encoded_images::parse_header;
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
@@ -205,11 +204,7 @@ fn take_network_events(view: &mut View, loads: &Receiver<NetEvent>, now: Instant
         }
     }
     for job in view.take_path_headers(usize::MAX) {
-        let copy = CopyHeader {
-            copy_serial: job.copy_serial,
-            header: parse_header(&job.bytes),
-        };
-        view.accept_path_header(job.id, copy);
+        view.accept_path_header(job.id, CopyHeader::read(job.copy_serial, &job.bytes));
     }
     view.wake_picture_retries(waited_to);
     true

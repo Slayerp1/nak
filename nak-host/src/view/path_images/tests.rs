@@ -410,6 +410,50 @@ fn the_header_of_a_copy_a_refetch_replaced_leaves_the_picture_as_it_is() {
     assert!(images.find_source(old_id).is_some());
 }
 
+// Catches a refetched file with the header of the copy before it and other bytes, which keeps the generation, so the
+// levels of the old bytes show beside levels of the new ones
+#[test]
+fn a_refetched_file_with_the_same_header_and_other_bytes_retires_the_old_generation() {
+    let mut solver = build_gallery(&["/old.png", "/new.png"]);
+    let (mut net, sent) = build_net();
+    let mut images = PathImages::default();
+    let mut log = RequestLog::default();
+    let now = Instant::now();
+    bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
+    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
+    let old_id = solver.encoded_pictures()[0].id;
+    let mut large = PNG.to_vec();
+    large.resize(LARGE_COPY, 0);
+    images.copy_budget = LARGE_COPY;
+    images.finish(tickets[0], build_file(large.clone()), &mut log, now);
+    let first = images.take_header_jobs(usize::MAX);
+    images.accept_header(
+        old_id,
+        read_job_header(&first[0], parse_header(PNG)),
+        &mut log,
+        Some(&net),
+    );
+    let mut solver = build_gallery(&["/new.png"]);
+    images.bind(&mut solver, Some(&net), &mut log, now);
+    images.finish(tickets[1], build_file(large), &mut log, now);
+    images.drop_copies(&solver, iter::empty());
+    images.start_fetches(&solver, iter::once(old_id), &mut net, now);
+    let again = sent.collect().pictures[0].0;
+    let mut other = PNG.to_vec();
+    other.resize(LARGE_COPY, 1);
+    images.finish(again, build_file(other), &mut log, now);
+    let second = images.take_header_jobs(usize::MAX);
+    let current = (second.iter()).find(|job| job.id == old_id).unwrap();
+    assert!(images.accept_header(
+        old_id,
+        read_job_header(current, parse_header(PNG)),
+        &mut log,
+        Some(&net)
+    ));
+    assert_ne!(build_id(images.generations["/old.png"]), old_id);
+    assert!(images.take_dead_generations().contains(&old_id));
+}
+
 // Catches an entry the frames leave out that stays past `IMAGE_CLOCK` and keeps its decoded levels and its GPU image.
 #[test]
 fn a_picture_the_frames_leave_out_for_a_minute_leaves_with_its_generation() {
@@ -534,13 +578,16 @@ fn count_broken_slots(solver: &LayoutSolver) -> usize {
 fn read_job_header(job: &HeaderJob, header: Result<ImageHeader, BrokenImage>) -> CopyHeader {
     CopyHeader {
         copy_serial: job.copy_serial,
+        bytes_hash: hash_copy(&job.bytes),
         header,
     }
 }
 
 fn read_current_header(images: &PathImages, id: EncodedId, header: Result<ImageHeader, BrokenImage>) -> CopyHeader {
+    let entry = &images.entries[&id.generation];
     CopyHeader {
-        copy_serial: images.entries[&id.generation].copy_serial,
+        copy_serial: entry.copy_serial,
+        bytes_hash: entry.bytes.as_deref().map_or(0, |bytes| hash_copy(bytes)),
         header,
     }
 }

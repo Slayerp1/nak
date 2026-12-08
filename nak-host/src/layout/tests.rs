@@ -14689,3 +14689,5 @@ fn flow_offset_subtree_is_skipped_by_scroll_anchoring_even_after_starting_to_mov
     assert_eq!(scrolls.find_offset(LIST), [0, 40]);
     assert_eq!(find_anchor(&solver, LIST).id, ROW_2);
 }
+
+mod widgets;

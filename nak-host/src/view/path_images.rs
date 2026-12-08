@@ -39,10 +39,10 @@ pub(crate) struct PathImages {
     copy_budget      : usize,
     last_generation  : u64,
     bind             : u64,
-    broken_slots     : usize,
     logged_refusals  : [bool; REFUSALS],
     dead_generations : Vec<EncodedId>,
     header_jobs      : Vec<HeaderJob>,
+    broken_lines     : Vec<String>,
 }
 
 pub(crate) struct HeaderJob {
@@ -60,10 +60,10 @@ impl Default for PathImages {
             copy_budget: MAX_PATH_COPY_BYTES,
             last_generation: 0,
             bind: 0,
-            broken_slots: 0,
             logged_refusals: [false; REFUSALS],
             dead_generations: Vec::new(),
             header_jobs: Vec::new(),
+            broken_lines: Vec::new(),
         }
     }
 }
@@ -81,23 +81,17 @@ impl PathImages {
         self.bind += 1;
         let has_origin = net.is_some_and(GuestNet::has_origin);
         let mut seen = 0;
-        let mut broken_slots = 0;
-        let has_changed = solver.bind_path_pictures(|target| {
-            let slot = match target {
-                Err(refusal) => {
-                    self.log_refusal(refusal, log);
-                    BROKEN_SLOT
-                }
-                Ok(path) => {
-                    let (slot, is_new) = self.find_slot(path, has_origin, log);
-                    seen += usize::from(is_new);
-                    slot
-                }
-            };
-            broken_slots += usize::from(slot.0.generation == 0);
-            slot
+        let has_changed = solver.bind_path_pictures(|target| match target {
+            Err(refusal) => {
+                self.log_refusal(refusal, log);
+                BROKEN_SLOT
+            }
+            Ok(path) => {
+                let (slot, is_new) = self.find_slot(path, has_origin, log);
+                seen += usize::from(is_new);
+                slot
+            }
         });
-        self.broken_slots = broken_slots;
         if seen < self.entries.len() {
             self.drop_unseen(net, now);
         }
@@ -288,10 +282,6 @@ impl PathImages {
         }
     }
 
-    pub(crate) fn broken_slots(&self) -> usize {
-        self.broken_slots
-    }
-
     pub(crate) fn has_fetch_work(&self) -> bool {
         !self.entries.is_empty()
     }
@@ -356,6 +346,10 @@ impl PathImages {
 
     pub(crate) fn take_dead_generations(&mut self) -> Vec<EncodedId> {
         mem::take(&mut self.dead_generations)
+    }
+
+    pub(crate) fn take_broken_lines(&mut self) -> Vec<String> {
+        mem::take(&mut self.broken_lines)
     }
 
     fn find_slot(&mut self, path: &str, has_origin: bool, log: &mut RequestLog) -> ((EncodedId, u32), bool) {
@@ -461,7 +455,7 @@ impl PathImages {
         let Some(entry) = self.entries.get_mut(&generation) else {
             return;
         };
-        eprintln!("nak: the picture of {} is broken, {reason}", entry.path);
+        (self.broken_lines).push(format!("the picture of {} is broken, {reason}", entry.path));
         let bytes = entry.bytes.take().map_or(0, |bytes| bytes.len());
         self.copied_bytes -= bytes;
         log.push_picture_failure(&entry.path, CQE_OUTCOME_OK, 0, bytes.max(read_len) as u64);

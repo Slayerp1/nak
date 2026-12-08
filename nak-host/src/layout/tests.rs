@@ -5757,7 +5757,7 @@ fn an_encoded_picture_takes_the_size_in_its_header_on_the_first_frame_and_a_brok
     arena
         .capture_with_images(&mut solver, &elements, table_bytes, &mut images)
         .unwrap();
-    assert_eq!(images.broken_count(), 2);
+    assert_eq!(images.take_broken_lines().len(), 2);
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 400, 400),
@@ -6286,7 +6286,7 @@ fn a_picture_of_0_bytes_lays_out_at_0_by_0_without_a_check_of_its_offset() {
         .capture_with_images(&mut solver, &elements, 0, &mut images)
         .unwrap();
     assert_eq!(solver.encoded_pictures()[0].size_word, 0);
-    assert_eq!(images.broken_count(), 0);
+    assert!(images.take_broken_lines().is_empty());
     let mut primitives = vec![GpuPrimitive::default(); 16];
     solver.solve(
         ClipRect::from_viewport(0, 0, 400, 300),
@@ -6329,8 +6329,7 @@ fn a_picture_outside_the_memory_of_the_guest_fails_out_of_bounds_past_the_bytes_
     );
 }
 
-// Catches a failed Pass 0 that leaves the copies, the inline levels and the broken count of its pictures in a View that
-// stays failed, and a copy that leaves while its images stay in the table.
+// Catches a failed Pass 0 that leaves the copies and the inline levels of its pictures in a View that stays failed, and a copy that leaves while its images stay in the table.
 #[test]
 fn a_failed_pass_0_drops_the_pictures_it_read() {
     let mut arena = TestArena::new();
@@ -6345,7 +6344,7 @@ fn a_failed_pass_0_drops_the_pictures_it_read() {
     (arena)
         .capture_with_images(&mut solver, &broken, 0, &mut images)
         .unwrap();
-    assert_eq!(images.broken_count(), 1);
+    assert_eq!(images.take_broken_lines().len(), 1);
     let orphan = UiElement {
         parent_index: 5,
         ..UiElement::default()
@@ -6353,7 +6352,6 @@ fn a_failed_pass_0_drops_the_pictures_it_read() {
     let failed = [build_column_root(), build_encoded_picture(rodata, PNG), orphan];
     let captured = arena.capture_with_images(&mut solver, &failed, 0, &mut images);
     assert!(captured.is_err());
-    assert_eq!(images.broken_count(), 0);
     assert!(images.take_inline_levels().is_empty());
     let dead = images.take_dead_generations();
     assert_eq!(

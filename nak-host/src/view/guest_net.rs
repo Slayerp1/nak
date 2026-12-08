@@ -1161,6 +1161,16 @@ impl RequestLog {
             self.update(id, &chunk);
         }
     }
+
+    pub fn push_open_stream(&mut self, path: &str, bytes: u32) {
+        let id = self.push(OP_STREAM_OPEN, path);
+        let chunk = Cqe {
+            flags: CQE_MORE,
+            bytes_written: bytes,
+            ..Cqe::default()
+        };
+        self.update(id, &chunk);
+    }
 }
 
 #[cfg(test)]

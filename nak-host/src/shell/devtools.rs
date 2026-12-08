@@ -68,6 +68,17 @@ const FRAME_SUCCESS_PERIOD_SHARE: f64 = 0.75;
 const FPS_SUCCESS_RATE_SHARE: f64 = 0.95;
 const FPS_WARNING_RATE_SHARE: f64 = 0.75;
 const ELEMENT_BYTES: u64 = size_of::<UiElement>() as u64;
+const KB_BYTES: u64 = 1 << 10;
+const MB_BYTES: u64 = 1 << 20;
+const GB_BYTES: u64 = 1 << 30;
+const GROUPED_DIGITS: usize = 5;
+const INSTRUCTIONS_BOX_WIDTH: u16 = 85;
+const FRAME_US_BOX_WIDTH: u16 = 76;
+const FRAME_KB_BOX_WIDTH: u16 = 70;
+const RESULT_COLUMN_WIDTH: u16 = 64;
+const CODE_COLUMN_WIDTH: u16 = 44;
+const SIZE_COLUMN_WIDTH: u16 = 71;
+const TIME_COLUMN_WIDTH: u16 = 80;
 #[rustfmt::skip]
 const LAYOUT_FLAG_NAMES: [LayoutFlagName; 33] = [
     LayoutFlagName::new(CONTAINER_MODE_MASK,    CONTAINER_ROW,                                "ROW"),
@@ -123,7 +134,6 @@ const FONT_STYLE_NAMES: [(u16, &str); 6] = [
     (FONT_STRIKETHROUGH, "STRIKETHROUGH"),
     (FONT_ELLIPSIS,      "ELLIPSIS"),
 ];
-const RING_SLOT_KB: usize = RING_SLOT_BYTES / 1024;
 const TIMING_WINDOW: Duration = Duration::from_millis(500);
 const MICROSECONDS: &str = "µs";
 const PERFORMANCE_TAB: u64 = id("performance_tab");
@@ -383,6 +393,33 @@ impl LayoutFlagName {
     }
 }
 
+struct BoxedRow<'a> {
+    key: &'a str,
+    label: &'a str,
+    boxed: &'a str,
+    box_width: u16,
+    rest: &'a str,
+    color: u32,
+}
+
+struct RequestCells {
+    result: &'static str,
+    code: String,
+    size: String,
+    time: String,
+}
+
+impl RequestCells {
+    fn new(result: &'static str) -> Self {
+        Self {
+            result,
+            code: String::new(),
+            size: String::new(),
+            time: String::new(),
+        }
+    }
+}
+
 fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, view: &View) {
     let timings = &devtools.timings;
     let timing_window = &devtools.timing_window;
@@ -390,19 +427,31 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     write_engine_row(ui, view);
     write_us_row(ui, "guest", shown.guest_us);
     write_instructions_row(ui, shown.guest_fuel);
-    let [valid_w, valid_h] = view.solver().valid_ranges().map(format_valid_range);
-    write_row(ui, "valid for", format_args!("w {valid_w}, h {valid_h}"));
+    let [width, height] = view.solver().valid_ranges();
+    let valid_for = [format_valid_range("width", width), format_valid_range("height", height)].join(", ");
+    write_row(ui, "valid for", &valid_for);
     write_us_row(ui, "pass 0", shown.pass0_us);
     write_us_row(ui, "solve", shown.solve_us);
     write_row(
         ui,
         "view",
-        format_args!("{} elements, {} prims", timings.elements, timings.primitives),
+        format_args!(
+            "{} {}, {} {}",
+            timings.elements,
+            pick_noun(timings.elements, "element", "elements"),
+            timings.primitives,
+            pick_noun(timings.primitives, "primitive", "primitives")
+        ),
     );
     write_row(
         ui,
         "views",
-        format_args!("{} panes, {:.1} {MICROSECONDS}", timings.views, shown.views_solve_us),
+        format_args!(
+            "{} {}, solved in {}",
+            timings.views,
+            pick_noun(timings.views, "pane", "panes"),
+            format_us(shown.views_solve_us)
+        ),
     );
     write_us_row(ui, "shell", shown.shell_us);
     write_us_row(ui, "record+submit", shown.record_submit_us);
@@ -412,14 +461,17 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     let frame_color = refresh_period.map_or(theme.text, |period| {
         theme.tone_color(pick_frame_tone(timing_window.shown_frame_max_us, period))
     });
-    write_colored_row(
+    let frame_max = format_us(timing_window.shown_frame_max_us);
+    write_boxed_row(
         ui,
-        "frame",
-        format_args!(
-            "{:.1}, max {:.1} {MICROSECONDS}",
-            shown.frame_us, timing_window.shown_frame_max_us
-        ),
-        frame_color,
+        BoxedRow {
+            key: "frame",
+            label: "avg",
+            boxed: &format_us(shown.frame_us),
+            box_width: FRAME_US_BOX_WIDTH,
+            rest: &format!("max {frame_max}"),
+            color: frame_color,
+        },
     );
     match timing_window.shown_fps {
         Some(fps) => {
@@ -428,21 +480,28 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
                 .map_or(theme.text, |period| theme.tone_color(pick_fps_tone(fps, period)));
             write_colored_row(ui, "fps", format_args!("{fps:.1}"), fps_color);
         }
-        None => write_row(ui, "fps", "1 frame"),
+        None => write_row(ui, "fps", "1 frame, no rate"),
     }
     write_us_row(ui, "wait", shown.wait_us);
-    write_row(ui, "draws", "1, descriptor sets: 1");
-    let ring_used_kb = (timings.total_primitives * size_of::<GpuPrimitive>()).div_ceil(1024);
-    write_row(ui, "ring", format_args!("{ring_used_kb} / {RING_SLOT_KB} KB"));
-    let uploaded_kb = timings.uploaded_bytes.div_ceil(1024);
-    let staging_slot_kb = timings.staging_slot_bytes / 1024;
-    write_row(ui, "uploads", format_args!("{uploaded_kb} / {staging_slot_kb} KB"));
+    write_row(ui, "draws", "1 draw call, 1 descriptor set");
+    let ring_bytes = (timings.total_primitives * size_of::<GpuPrimitive>()) as u64;
+    write_frame_kb_row(ui, "ring", ring_bytes, RING_SLOT_BYTES as u64);
+    write_frame_kb_row(
+        ui,
+        "uploads",
+        timings.uploaded_bytes as u64,
+        timings.staging_slot_bytes as u64,
+    );
     if timings.dropped_primitives > 0 {
-        write_row(ui, "dropped", format_args!("{}", timings.dropped_primitives));
+        let dropped = timings.dropped_primitives;
+        let noun = pick_noun(dropped, "primitive", "primitives");
+        write_row(ui, "dropped", format_args!("{dropped} {noun}"));
     }
     write_button_row(ui, "present", PRESENT_MODE, timings.present_mode);
     write_row(ui, "resizes", format_args!("{}", timings.resizes));
-    write_row(ui, "frames", format_args!("{}", timings.frames_presented));
+    let presented = timings.frames_presented;
+    let noun = if presented == 1 { "frame" } else { "frames" };
+    write_row(ui, "presented", format_args!("{} {noun}", format_count(presented)));
     write_row(ui, "device", devtools.name_of_gpu.as_str());
     write_row(ui, "driver", devtools.driver_info.as_str());
 }
@@ -478,13 +537,20 @@ fn write_instructions_row(ui: &mut Ui<&mut LayoutSolver>, fuel: RenderFuel) {
         instructions,
         instruction_limit,
     } = fuel;
+    let used = format_count(instructions.into());
     match (u64::from(instructions) * 100).checked_div(u64::from(instruction_limit)) {
-        Some(share) => write_row(
+        Some(share) => write_boxed_row(
             ui,
-            "instructions",
-            format_args!("{instructions} / {instruction_limit} ({share} %)"),
+            BoxedRow {
+                key: "instructions",
+                label: "",
+                boxed: &used,
+                box_width: INSTRUCTIONS_BOX_WIDTH,
+                rest: &format!("of {} ({share} %)", format_count(instruction_limit.into())),
+                color: ui.theme.text,
+            },
         ),
-        None => write_row(ui, "instructions", instructions),
+        None => write_row(ui, "instructions", &used),
     }
 }
 
@@ -523,11 +589,15 @@ fn write_elements_rows(
     write_row(ui, "zoom", format_args!("{zoom_pct} %"));
     if let Some(progress) = solver.find_cq_progress(inspected.element_index) {
         let percent = u64::from(progress) * 100 / u64::from(CQ_PROGRESS_ONE);
-        write_row(ui, "cq", format_args!("{percent} %"));
+        write_row(ui, "cq progress", format_args!("{percent} %"));
     }
     write_row(ui, "flags", &format_layout_flags(element.layout_flags));
     let [top, right, bottom, left] = element.padding;
-    write_row(ui, "padding", format_args!("{top} {right} {bottom} {left}"));
+    write_row(
+        ui,
+        "padding",
+        format_args!("top {top}, right {right}, bottom {bottom}, left {left}"),
+    );
     write_row(ui, "gap", format_args!("{}", element.gap));
     write_row(ui, "font", &format_font(element.font_size));
     write_row(ui, "text", format_args!("{} B", element.text_len));
@@ -556,23 +626,20 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         ui,
         "elements",
         format_args!(
-            "{element_count} x {ELEMENT_BYTES} B = {} KB",
-            element_bytes.div_ceil(1024)
+            "{element_count} x {ELEMENT_BYTES} B = {}",
+            format_frame_kb(element_bytes)
         ),
     );
-    write_kb_row(ui, "frame tail", tail_bytes);
-    write_kb_row(ui, "frame arena", u64::from(header.frame_arena_size));
+    write_row(ui, "frame tail", &format_frame_kb(tail_bytes));
+    write_row(ui, "frame arena", &format_limit(header.frame_arena_size.into()));
     write_frame_gauge(ui, element_bytes, tail_bytes, u64::from(header.frame_arena_size));
     if view.solver().output_flags() & FRAME_OUTPUT_ARENA_OVERFLOW != 0 {
         let message = "the frame filled the arena, and the elements after it are missing";
         write_colored_row(ui, "overflow", message, ui.theme.danger);
     }
-    write_row(
-        ui,
-        "heap",
-        format_args!("{} KB, usage: guest-side", u64::from(header.heap_size).div_ceil(1024)),
-    );
-    write_kb_row(ui, "stack", u64::from(header.stack_size));
+    let heap = format_limit(header.heap_size.into());
+    write_row(ui, "heap", format_args!("{heap}, use tracked inside the app"));
+    write_row(ui, "stack", &format_limit(header.stack_size.into()));
 }
 
 fn write_frame_gauge(ui: &mut Ui<&mut LayoutSolver>, element_bytes: u64, tail_bytes: u64, arena_bytes: u64) {
@@ -624,34 +691,28 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     if let Some(tx) = guest.tx_bytes()
         && let Some(rx) = guest.rx_bytes()
     {
-        write_row(ui, "TX / RX", format_args!("{tx} B / {rx} B"));
+        let [sent, received] = [tx, rx].map(|bytes| format_size(bytes as u64));
+        write_row(ui, "traffic", format_args!("sent {sent}, received {received}"));
     }
-    let image_kb = (guest.image_len() as u64).div_ceil(1024);
+    let app_size = format_size(guest.image_len() as u64);
     let cached = if guest.is_image_cached() { ", cached" } else { "" };
-    match guest.broken_image_count() {
-        0 => write_row(ui, "image", format_args!("{image_kb} KB{cached}")),
-        broken => {
-            let label = if broken == 1 { "broken image" } else { "broken images" };
-            write_colored_row(
-                ui,
-                "image",
-                format_args!("{image_kb} KB{cached}, {broken} {label}"),
-                ui.theme.danger,
-            );
-        }
-    }
+    write_row(ui, "nak app", format_args!("{app_size}{cached}"));
     let sections = [
         ("code", header.code_size),
         ("rodata", header.rodata_size),
         ("data", header.data_size),
         ("bss", header.bss_size),
     ]
-    .map(|(name, bytes)| format!("{name} {} KB", u64::from(bytes).div_ceil(1024)))
+    .map(|(name, bytes)| format!("{name} {}", format_size(bytes.into())))
     .join(", ");
     write_cut_row(ui, "sections", &sections);
     write_row(ui, "app id", &format_hex(&header.app_id));
     write_row(ui, "app version", header.app_version);
-    write_row(ui, "pubkey", &format_hex(&header.pubkey[..8]));
+    write_row_with(ui, Style::new(), "pubkey", |ui| {
+        let text = Style::new().font_size(DEVTOOLS_FONT_PX).text_color(ui.theme.text);
+        ui.text(text, format_args!("{}\u{2026}", format_hex(&header.pubkey[..8])));
+        ui.tooltip(&format_hex(&header.pubkey));
+    });
     write_ms_row(ui, "verify", guest.verify_us());
     write_request_rows(ui, guest.requests());
 }
@@ -666,6 +727,8 @@ fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
         let noun = if older == 1 { "request" } else { "requests" };
         write_row(ui, "", format_args!("{older} older {noun}"));
     }
+    let header = ui.style_text_muted().font_size(DEVTOOLS_FONT_PX);
+    write_request_cells(ui, "op", header, ["path", "result", "code", "size", "time"]);
     for row in rows.iter().skip(rows.len().saturating_sub(SHOWN_REQUESTS)) {
         let key = match row.op {
             OP_ACTION => "ACTION",
@@ -673,43 +736,80 @@ fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
             PICTURE_ROW_OP => "PICTURE",
             _ => "QUERY",
         };
-        let status = format_request_status(row);
+        let cells = format_request_cells(row);
         let is_failed = row.op == PICTURE_ROW_OP
             || (row.elapsed.is_some() && !matches!(row.outcome, CQE_OUTCOME_OK | CQE_OUTCOME_CANCELLED));
         let color = if is_failed { ui.theme.danger } else { ui.theme.text };
-        write_row_with(ui, Style::new(), key, |ui| {
-            let text = Style::new()
-                .expand_w()
-                .tooltip_when_cut()
-                .font_size(DEVTOOLS_FONT_PX)
-                .text_color(color);
-            ui.text(text, format_args!("{} {status}", row.path));
-        });
+        let style = Style::new().font_size(DEVTOOLS_FONT_PX).text_color(color);
+        write_request_cells(
+            ui,
+            key,
+            style,
+            [&row.path, cells.result, &cells.code, &cells.size, &cells.time],
+        );
     }
 }
 
-fn format_request_status(row: &RequestRow) -> String {
+fn write_request_cells(ui: &mut Ui<&mut LayoutSolver>, key: &str, style: Style, cells: [&str; 5]) {
+    let [path, result, code, size, time] = cells;
+    write_row_with(ui, Style::new(), key, |ui| {
+        ui.text(style.expand_w().tooltip_when_cut(), path);
+        ui.text(style.w(RESULT_COLUMN_WIDTH).tooltip_when_cut(), result);
+        for (width, number) in [
+            (CODE_COLUMN_WIDTH, code),
+            (SIZE_COLUMN_WIDTH, size),
+            (TIME_COLUMN_WIDTH, time),
+        ] {
+            ui.row(Style::new().w(width).end_main(), |ui| ui.text(style, number));
+        }
+    });
+}
+
+fn format_request_cells(row: &RequestRow) -> RequestCells {
+    let code = || row.code.to_string();
+    let size = || format_size(row.bytes);
+    let time = || {
+        row.elapsed
+            .map_or_else(String::new, |elapsed| format_ms(elapsed.as_secs_f64() * 1e6))
+    };
     if row.op == PICTURE_ROW_OP {
         return match row.outcome {
-            CQE_OUTCOME_OK => format!("broken image {} B", row.bytes),
-            CQE_OUTCOME_APP_ERROR => format!("error {}", row.code),
-            _ => format_transport_error(row.code).to_owned(),
+            CQE_OUTCOME_OK => RequestCells {
+                size: size(),
+                ..RequestCells::new("broken")
+            },
+            CQE_OUTCOME_APP_ERROR => RequestCells {
+                code: code(),
+                ..RequestCells::new("error")
+            },
+            _ => RequestCells::new(format_transport_error(row.code)),
         };
     }
     if row.is_streaming {
-        return format!("open {} {} B", row.code, row.bytes);
+        return RequestCells {
+            code: code(),
+            size: size(),
+            ..RequestCells::new("open")
+        };
     }
-    let Some(elapsed) = row.elapsed else {
-        return "waiting".to_owned();
-    };
-    let ms = elapsed.as_secs_f64() * 1000.0;
+    if row.elapsed.is_none() {
+        return RequestCells::new("waiting");
+    }
     match row.outcome {
-        CQE_OUTCOME_OK | CQE_OUTCOME_APP_ERROR => {
-            let kind = if row.outcome == CQE_OUTCOME_OK { "ok" } else { "error" };
-            format!("{kind} {} {} B {ms:.0} ms", row.code, row.bytes)
-        }
-        CQE_OUTCOME_CANCELLED => format!("cancelled {ms:.0} ms"),
-        _ => format!("{} {ms:.0} ms", format_transport_error(row.code)),
+        CQE_OUTCOME_OK | CQE_OUTCOME_APP_ERROR => RequestCells {
+            code: code(),
+            size: size(),
+            time: time(),
+            ..RequestCells::new(if row.outcome == CQE_OUTCOME_OK { "ok" } else { "error" })
+        },
+        CQE_OUTCOME_CANCELLED => RequestCells {
+            time: time(),
+            ..RequestCells::new("cancelled")
+        },
+        _ => RequestCells {
+            time: time(),
+            ..RequestCells::new(format_transport_error(row.code))
+        },
     }
 }
 
@@ -814,15 +914,36 @@ fn write_unloaded_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, page_source:
 }
 
 fn write_us_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
-    write_row(ui, key, format_args!("{us:.1} {MICROSECONDS}"));
+    write_row(ui, key, &format_us(us));
 }
 
 fn write_ms_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, us: f64) {
-    write_row(ui, key, format_args!("{:.2} ms", us / 1000.0));
+    write_row(ui, key, &format_ms(us));
 }
 
-fn write_kb_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, bytes: u64) {
-    write_row(ui, key, format_args!("{} KB", bytes.div_ceil(1024)));
+fn write_frame_kb_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, bytes: u64, limit_bytes: u64) {
+    write_boxed_row(
+        ui,
+        BoxedRow {
+            key,
+            label: "",
+            boxed: &format_frame_kb(bytes),
+            box_width: FRAME_KB_BOX_WIDTH,
+            rest: &format!("of {}", format_limit(limit_bytes)),
+            color: ui.theme.text,
+        },
+    );
+}
+
+fn write_boxed_row(ui: &mut Ui<&mut LayoutSolver>, row: BoxedRow) {
+    write_row_with(ui, Style::new(), row.key, |ui| {
+        let text = Style::new().font_size(DEVTOOLS_FONT_PX).text_color(row.color);
+        if !row.label.is_empty() {
+            ui.text(text, row.label);
+        }
+        ui.text(text.w(row.box_width), row.boxed);
+        ui.text(text.expand_w(), row.rest);
+    });
 }
 
 fn write_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: impl TextSource) {
@@ -924,12 +1045,64 @@ fn format_layout_flags(flags: u32) -> String {
     names
 }
 
-fn format_valid_range([min, end]: [u16; 2]) -> String {
+fn format_valid_range(axis: &str, [min, end]: [u16; 2]) -> String {
     match [min, end] {
-        [0, 0] => "any".to_owned(),
-        [min, 0] => format!("{min}.."),
-        [min, end] => format!("{min}..{end}"),
+        [0, 0] => format!("any {axis}"),
+        [min, 0] => format!("{axis} {min} and up"),
+        [min, end] if end - 1 == min => format!("{axis} {min}"),
+        [min, end] => format!("{axis} {min} to {}", end - 1),
     }
+}
+
+fn format_us(us: f64) -> String {
+    format!("{} {MICROSECONDS}", format_count(us.round() as u64))
+}
+
+fn format_ms(us: f64) -> String {
+    format!("{:.2} ms", us / 1000.0)
+}
+
+fn format_count(count: u64) -> String {
+    let digits = count.to_string();
+    if digits.len() < GROUPED_DIGITS {
+        return digits;
+    }
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(' ');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+fn format_size(bytes: u64) -> String {
+    let scaled = |unit: u64| bytes as f64 / unit as f64;
+    match bytes {
+        ..KB_BYTES => format!("{bytes} B"),
+        KB_BYTES..MB_BYTES => format!("{:.1} KB", scaled(KB_BYTES)),
+        MB_BYTES..GB_BYTES => format!("{:.1} MB", scaled(MB_BYTES)),
+        _ => format!("{:.1} GB", scaled(GB_BYTES)),
+    }
+}
+
+fn format_frame_kb(bytes: u64) -> String {
+    format!("{:.1} KB", bytes as f64 / KB_BYTES as f64)
+}
+
+fn format_limit(bytes: u64) -> String {
+    if bytes >= MB_BYTES && bytes.is_multiple_of(MB_BYTES) {
+        format!("{} MB", bytes / MB_BYTES)
+    } else if bytes >= KB_BYTES && bytes.is_multiple_of(KB_BYTES) {
+        format!("{} KB", bytes / KB_BYTES)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn pick_noun(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
 }
 
 #[cfg(test)]
@@ -1244,7 +1417,7 @@ mod tests {
         let read_row = |key: &str| texts[texts.iter().position(|&text| text == key).unwrap() + 1];
         assert_eq!(read_row("rect"), "x 0, y 0, w 200, h 40");
         assert_eq!(read_row("scale"), "125 %");
-        assert_eq!(read_row("padding"), "8 8 8 8");
+        assert_eq!(read_row("padding"), "top 8, right 8, bottom 8, left 8");
     }
 
     fn build_window_timings(frame_us: f64, instructions: u32, instruction_limit: u32) -> FrameTimings {
@@ -1367,21 +1540,7 @@ mod tests {
         }
     }
 
-    // Catches a row budget of the Console that runs past the bottom of the panel with lines of one row each, which take a
-    // gap of the column per row
-    #[test]
-    fn a_console_of_one_row_lines_fits_inside_the_panel() {
-        let image = counted_loop_image(1);
-        let created = create_test_instance(&image, None, 0.0);
-        let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
-        let mut view = View::new(address, image, created, None, KeyStatus::File);
-        for index in 0..CONSOLE_LINES {
-            view.console_mut()
-                .push_app(LineKind::Info, format!("line {index}").as_bytes());
-        }
-        let tab = Tab::new(0, view);
-        let mut devtools = DevTools::new();
-        devtools.tab = DevToolsTab::Console;
+    fn solve_devtools(devtools: &DevTools, tab: &Tab) -> LayoutSolver {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
         let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
@@ -1389,8 +1548,8 @@ mod tests {
             let metrics = &mut HostFonts::new().metrics;
             write_devtools(
                 ui,
-                &devtools,
-                &tab,
+                devtools,
+                tab,
                 None,
                 DEFAULT_ZOOM_PCT,
                 metrics,
@@ -1409,6 +1568,25 @@ mod tests {
             &mut HostFonts::new(),
             &mut [],
         );
+        solver
+    }
+
+    // Catches a row budget of the Console that runs past the bottom of the panel with lines of one row each, which take a
+    // gap of the column per row
+    #[test]
+    fn a_console_of_one_row_lines_fits_inside_the_panel() {
+        let image = counted_loop_image(1);
+        let created = create_test_instance(&image, None, 0.0);
+        let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
+        let mut view = View::new(address, image, created, None, KeyStatus::File);
+        for index in 0..CONSOLE_LINES {
+            view.console_mut()
+                .push_app(LineKind::Info, format!("line {index}").as_bytes());
+        }
+        let tab = Tab::new(0, view);
+        let mut devtools = DevTools::new();
+        devtools.tab = DevToolsTab::Console;
+        let solver = solve_devtools(&devtools, &tab);
         let panel = solver.node_rect(1);
         let bottom = (2..solver.count_solved_nodes())
             .map(|index| solver.node_rect(index))
@@ -1419,6 +1597,34 @@ mod tests {
             bottom <= panel.y + panel.h - i32::from(DEVTOOLS_PADDING),
             "{bottom} {panel:?}"
         );
+    }
+
+    #[test]
+    fn the_size_and_time_columns_of_a_request_hold_their_place_while_a_stream_grows() {
+        let columns = [(999, "999 B"), (76_949, "75.1 KB")].map(|(bytes, size)| {
+            let image = counted_loop_image(1);
+            let created = create_test_instance(&image, None, 0.0);
+            let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
+            let mut view = View::new(address, image, created, None, KeyStatus::File);
+            view.push_test_stream(bytes);
+            let tab = Tab::new(0, view);
+            let mut devtools = DevTools::new();
+            devtools.tab = DevToolsTab::Network;
+            let solver = solve_devtools(&devtools, &tab);
+            let size_index = (2..solver.count_solved_nodes())
+                .find(|&index| solver.element_text(index) == size)
+                .unwrap_or_else(|| panic!("the request row shows {size}"));
+            let size_box = solver.elements()[size_index].parent_index as usize;
+            let [size_cell, size_text, time_cell] =
+                [size_box, size_index, size_index + 1].map(|index| solver.node_rect(index));
+            assert_eq!(
+                size_text.x + size_text.w,
+                size_cell.x + size_cell.w,
+                "{size} ends at its column"
+            );
+            [size_cell.x, size_cell.w, time_cell.x, time_cell.w]
+        });
+        assert_eq!(columns[0], columns[1]);
     }
 
     // Catches a flag of the element that the inspector leaves out of its flags row, and a sticky placement named by a

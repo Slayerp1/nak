@@ -329,7 +329,6 @@ impl View {
             sym_hash,
             verify_us,
             remote_load,
-            broken_images: 0,
             key,
             route,
             net: Some(GuestNet::new(None)),
@@ -1951,7 +1950,10 @@ impl View {
                 self.solver.break_encoded_picture(id);
                 self.solve_cache.forget();
                 let Self {
-                    source, image_decodes, ..
+                    source,
+                    image_decodes,
+                    console,
+                    ..
                 } = self;
                 match source {
                     ViewSource::Guest(Guest {
@@ -1959,11 +1961,12 @@ impl View {
                     }) if is_path_id(id) => paths.break_entry(id, &broken, requests, net.as_ref()),
                     ViewSource::Guest(Guest {
                         instance: InstanceState::Ready { images, .. },
-                        broken_images,
                         ..
                     }) => {
                         images.break_entry(id, &broken);
-                        *broken_images = images.broken_count();
+                        for line in images.take_broken_lines() {
+                            console.push_host(&line);
+                        }
                     }
                     _ => image_decodes.keep_broken(id, broken),
                 }
@@ -3040,11 +3043,13 @@ impl View {
     // and the written bytes go back before the requests of the frame apply, so a stream it opens sees the room they leave
     fn return_adopted_job(&mut self, mut job: RenderJob) -> SqeList {
         self.apply_broken_bodies(&mut job.images);
+        for line in job.images.take_broken_lines() {
+            self.console.push_host(&line);
+        }
         #[expect(clippy::unreachable, reason = "only a guest View hands out a job")]
         let ViewSource::Guest(guest) = &mut self.source else {
             unreachable!("only a guest View hands out a job");
         };
-        guest.broken_images = job.images.broken_count();
         guest.instance = InstanceState::Ready {
             instance: job.instance,
             spare_frame: job.frame,
@@ -3199,6 +3204,9 @@ impl View {
         };
         let has_changed = (guest.paths).bind(&mut self.solver, guest.net.as_ref(), &mut guest.requests, now);
         (self.image_decodes).add_dead_generations(guest.paths.take_dead_generations());
+        for line in guest.paths.take_broken_lines() {
+            self.console.push_host(&line);
+        }
         if has_changed {
             self.solve_cache.forget();
         }
@@ -3685,7 +3693,6 @@ pub struct Guest {
     remote_load     : Option<RemoteLoad>,
     uses_jit        : bool,
     has_native_code : bool,
-    broken_images   : usize,
     key             : PublisherKey,
     route           : String,
     /// Main-thread request state for this instance, cleared when a View failure cancels active requests.
@@ -3709,10 +3716,6 @@ impl Guest {
 
     pub fn verify_us(&self) -> f64 {
         self.verify_us
-    }
-
-    pub fn broken_image_count(&self) -> usize {
-        self.broken_images + self.paths.broken_slots()
     }
 
     pub fn timings(&self) -> Option<LoadTimings> {

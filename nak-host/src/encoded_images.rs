@@ -126,11 +126,11 @@ pub struct EncodedImages {
     expiry_us          : Option<u64>,
     frame_keys         : Vec<[u32; 2]>,
     last_frame_keys    : Vec<[u32; 2]>,
-    broken_count       : usize,
     last_generation    : u64,
     inline_pixels      : u64,
     inline_levels      : Vec<DecodedEntry>,
     dead_generations   : Vec<EncodedId>,
+    broken_lines       : Vec<String>,
 }
 
 impl EncodedImages {
@@ -141,7 +141,6 @@ impl EncodedImages {
         self.frame_us = now_us;
         self.frame_bytes = 0;
         self.frame_rodata_bytes = 0;
-        self.broken_count = 0;
         self.inline_pixels = 0;
         if self.expiry_us.is_some_and(|expiry_us| expiry_us <= now_us) {
             self.drop_expired();
@@ -187,7 +186,6 @@ impl EncodedImages {
                 image.picture = push_picture(pictures, key, image);
                 self.frame_keys.push(key);
                 self.frame_bytes += image.bytes.len();
-                self.broken_count += usize::from(image.header.is_none());
                 return Ok(image.picture);
             }
             self.drop_entry(key);
@@ -205,7 +203,7 @@ impl EncodedImages {
         let mut bytes = Vec::new();
         arena.append_slice(offset, len, readable_tail, room, &mut bytes)?;
         let mut header = (parse_header(&bytes))
-            .inspect_err(|broken| print_broken(key, broken))
+            .inspect_err(|broken| self.broken_lines.push(format_broken(key, broken)))
             .ok();
         let generation = if is_rodata {
             0
@@ -230,7 +228,6 @@ impl EncodedImages {
         };
         image.picture = push_picture(pictures, key, &image);
         self.frame_keys.push(key);
-        self.broken_count += usize::from(image.header.is_none());
         let picture = image.picture;
         self.entries.insert(key, image);
         Ok(picture)
@@ -252,10 +249,6 @@ impl EncodedImages {
         if unseen > MAX_UNSEEN_ENTRIES || self.held_bytes > MAX_ENCODED_BYTES {
             self.drop_oldest_unseen(unseen.saturating_sub(MAX_UNSEEN_ENTRIES));
         }
-    }
-
-    pub(crate) fn broken_count(&self) -> usize {
-        self.broken_count
     }
 
     /// The bytes and the header of the picture of `id`. The bytes of `.rodata` are copied from `arena` again, and the copy
@@ -280,8 +273,7 @@ impl EncodedImages {
         if let Some(image) = image
             && image.header.take().is_some()
         {
-            print_broken(id.entry, broken);
-            self.broken_count += usize::from(image.frame == self.frame);
+            self.broken_lines.push(format_broken(id.entry, broken));
         }
     }
 
@@ -294,6 +286,10 @@ impl EncodedImages {
     /// their images.
     pub(crate) fn take_dead_generations(&mut self) -> Vec<EncodedId> {
         mem::take(&mut self.dead_generations)
+    }
+
+    pub(crate) fn take_broken_lines(&mut self) -> Vec<String> {
+        mem::take(&mut self.broken_lines)
     }
 
     /// Drops every picture after a failed Pass 0. The generations go on counting, so a picture of a later frame does not
@@ -309,6 +305,7 @@ impl EncodedImages {
         *self = Self {
             last_generation: self.last_generation,
             dead_generations: mem::take(&mut self.dead_generations),
+            broken_lines: mem::take(&mut self.broken_lines),
             ..Self::default()
         };
     }
@@ -339,7 +336,7 @@ impl EncodedImages {
                 Some(header)
             }
             Err(broken) => {
-                print_broken(entry, &broken);
+                self.broken_lines.push(format_broken(entry, &broken));
                 None
             }
         }
@@ -715,8 +712,8 @@ fn push_picture(pictures: &mut Vec<EncodedPicture>, entry: [u32; 2], image: &Enc
 }
 
 #[cold]
-fn print_broken([offset, len]: [u32; 2], broken: &BrokenImage) {
-    eprintln!("nak: the picture of {len} B at {offset:#010x} is broken, {broken}");
+fn format_broken([offset, len]: [u32; 2], broken: &BrokenImage) -> String {
+    format!("the picture of {len} B at {offset:#010x} is broken, {broken}")
 }
 
 #[rustfmt::skip]

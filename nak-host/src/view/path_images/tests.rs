@@ -96,7 +96,7 @@ fn a_busy_fetch_tries_again_after_one_two_and_four_seconds_and_a_missing_file_br
     }
     assert!(images.finish(ticket, CallResult::fail(TRANSPORT_ERR_BUSY), &mut log, now));
     images.bind(&mut solver, Some(&net), &mut log, now);
-    assert_eq!(images.broken_slots(), 2);
+    assert_eq!(count_broken_slots(&solver), 2);
     assert_eq!(images.find_next_retry(), None);
     let codes: Vec<_> = (log.rows().iter())
         .map(|row| (row.op, row.path.as_str(), row.code))
@@ -140,7 +140,7 @@ fn a_fetched_file_takes_the_size_of_its_leading_bytes_and_a_refused_prefix_stops
     let refused = log.rows().iter().find(|row| row.path == "/bad.png");
     assert_eq!(refused.map(|row| row.bytes), Some(20));
     assert!(images.find_source(jobs[0].id).is_some());
-    assert_eq!(images.broken_slots(), 1);
+    assert_eq!(count_broken_slots(&solver), 1);
 }
 
 // Catches a fragment that makes a second fetch of one file, a path whose syntax fails that fetches anyway, a fragment
@@ -171,7 +171,7 @@ fn a_fragment_names_the_same_picture_and_a_bad_path_or_a_missing_origin_breaks_w
     let mut solver = build_gallery(&rows);
     let mut local = PathImages::default();
     local.bind(&mut solver, None, &mut log, Instant::now());
-    assert_eq!(local.broken_slots(), 6);
+    assert_eq!(count_broken_slots(&solver), 6);
     let codes: Vec<_> = (log.rows().iter()).map(|row| (row.path.as_str(), row.code)).collect();
     let expected = [
         ("/../b.png", TRANSPORT_ERR_INVALID_ARG),
@@ -285,7 +285,7 @@ fn a_broken_picture_stops_its_fetch_and_a_file_whose_header_is_out_does_not_fetc
     bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
     assert!(sent.collect().pictures.is_empty());
     images.bind(&mut solver, Some(&net), &mut log, now);
-    assert_eq!(images.broken_slots(), 1);
+    assert_eq!(count_broken_slots(&solver), 1);
 }
 
 // Catches a picture sized by its leading bytes whose fetch stopped or failed before the file came, which the solve does
@@ -461,4 +461,10 @@ fn build_file(body: Vec<u8>) -> CallResult {
         body,
         ..CallResult::default()
     }
+}
+
+fn count_broken_slots(solver: &LayoutSolver) -> usize {
+    (solver.encoded_pictures().iter())
+        .filter(|picture| picture.id.generation == 0)
+        .count()
 }

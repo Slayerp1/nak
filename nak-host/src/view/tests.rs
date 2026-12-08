@@ -479,6 +479,12 @@ impl View {
         }
     }
 
+    pub(crate) fn push_test_stream(&mut self, bytes: u32) {
+        if let ViewSource::Guest(guest) = &mut self.source {
+            guest.requests.push_open_stream("/live", bytes);
+        }
+    }
+
     /// Sends the calls of the guest through `net`, as a guest that a load made does.
     pub(crate) fn attach_test_origin(&mut self, net: NetClient) {
         let ViewSource::Guest(guest) = &mut self.source else {
@@ -3948,8 +3954,7 @@ fn every_kept_solve_of_a_scrolled_list_matches_a_full_solve() {
 }
 
 // Catches a body that fails and keeps the size of its header on the frame, a solve kept with the old size, a header
-// table that never takes the failure, which asks for a decode in every frame after, and a count of broken pictures in
-// DevTools that leaves it out.
+// table that does not take the failure, which asks for a decode in every frame after, and a Console without its reason.
 #[test]
 fn a_body_that_fails_lays_out_at_0_by_0_drops_the_solve_and_does_not_ask_for_a_second_decode() {
     let side = usize::from(CUT_PICTURE_SIDE);
@@ -3975,7 +3980,12 @@ fn a_body_that_fails_lays_out_at_0_by_0_drops_the_solve_and_does_not_ask_for_a_s
     assert_eq!(solve_and_place(&mut view, 2), ([0, 0], 0));
     view.render(build_picture_context(), &mut FrameTimings::default());
     assert_eq!(solve_and_place(&mut view, 3), ([0, 0], 0));
-    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
+    let broken_lines: Vec<&str> = (view.console().lines().iter())
+        .filter(|line| line.kind == LineKind::Host && line.text.contains("is broken, its pixels are malformed"))
+        .map(|line| line.text.as_str())
+        .collect();
+    assert_eq!(broken_lines.len(), 1, "{broken_lines:?}");
+    assert!(broken_lines[0].starts_with(&format!("the picture of {} B at ", cut.len())));
 }
 
 // Catches a decode kept for a generation the frame does not hold, which draws the pixels of bytes that changed, one kept
@@ -4010,7 +4020,7 @@ fn a_decode_of_another_generation_is_dropped_and_a_failure_breaks_the_picture_at
     assert_eq!(solve(&mut view), [0, 0]);
     view.render(build_picture_context(), &mut FrameTimings::default());
     assert_eq!(solve(&mut view), [0, 0]);
-    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
+    assert_eq!(count_broken_lines(&view), 1);
 }
 
 // Catches a View that keeps the levels it holds once it hides, or takes the levels of a reply while hidden, which stay
@@ -4037,11 +4047,11 @@ fn a_hidden_view_drops_the_levels_it_holds_and_those_of_a_reply_and_still_breaks
     assert_eq!(Arc::strong_count(&counted), 1);
     let broken = Err(BrokenImage::BadBody("cut".to_owned()));
     assert!(view.accept_decode(picture.id, broken));
-    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
+    assert_eq!(count_broken_lines(&view), 1);
 }
 
 // Catches a screenshot that solves once more after a broken body and leaves undecoded the pictures that solve brings into
-// the page, and a count of broken pictures that waits for the next render.
+// the page, and a Console line of the failure that waits for the next render.
 #[test]
 fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
     let side = usize::from(CUT_PICTURE_SIDE);
@@ -4081,7 +4091,7 @@ fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
         .map(|primitive| primitive.kind_and_offset & 0x00FF_FFFF)
         .collect();
     assert!(slots.len() == 1 && slots[0] != crate::gpu_primitive::IMAGE_SLOT_NONE & 0x00FF_FFFF);
-    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
+    assert_eq!(count_broken_lines(&view), 1);
 }
 
 // Catches a photo of the Gallery of the showcase that Pass 0 reads as broken, and an EXIF turn left out of the natural
@@ -4098,7 +4108,7 @@ fn the_showcase_gallery_reads_its_nine_pictures_without_a_broken_one_and_turns_t
     let pictures = view.solver.encoded_pictures();
     assert_eq!(pictures.len(), GALLERY_PICTURES);
     assert!(pictures.iter().all(|picture| picture.size_word != 0));
-    assert_eq!(view.guest().unwrap().broken_image_count(), 0);
+    assert_eq!(count_broken_lines(&view), 0);
     let turned_len = fs::metadata(Path::new(env!("CARGO_MANIFEST_DIR")).join(TURNED_PHOTO))
         .unwrap()
         .len();
@@ -5453,30 +5463,18 @@ fn a_header_that_arrives_while_a_job_is_out_sizes_the_frame_on_screen_and_the_fr
     assert_eq!(view.collect_picture_sizes(), [size_word]);
 }
 
-// Catches a picture by path whose pixels fail to decode and that the count of broken pictures of the View leaves out
+// Catches a picture by path whose pixels fail to decode that leaves the Console without the reason
 #[test]
-fn a_picture_by_path_that_fails_to_decode_counts_as_broken() {
+fn a_picture_by_path_that_fails_to_decode_writes_its_reason_to_the_console() {
     let (mut view, sent) = open_path_picture_view(&["/a.png"]);
     let ticket = sent.collect().pictures[0].0;
     view.complete_call(ticket, build_picture_file(PNG.to_vec()));
     let id = view.solver.encoded_pictures()[0].id;
-    assert_eq!(view.guest().unwrap().broken_image_count(), 0);
     assert!(view.accept_decode(id, Err(BrokenImage::UnknownFormat)));
-    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
-}
-
-// Catches a held frame whose check fails that keeps the broken pictures by path of the frame before it counted
-#[test]
-fn a_held_frame_that_fails_its_check_counts_no_broken_picture_by_path() {
-    let (mut view, _sent) = open_path_picture_view(&["/bad path.png"]);
-    assert_eq!(view.guest().unwrap().broken_image_count(), 1);
-    view.replace_guest_instance(&counted_output_loop_image(
-        1,
-        FRAME_OUTPUT_HOLD | 1 << (!FRAME_OUTPUT_ACTIVE_BITS).trailing_zeros(),
-    ));
-    run_holding_frame(&mut view, HOLD_AT_US, false, None);
-    assert!(matches!(view.state, ViewState::Failed(_)));
-    assert_eq!(view.guest().unwrap().broken_image_count(), 0);
+    let newest = view.console().lines().back().expect("the failure writes a line");
+    let reason = BrokenImage::UnknownFormat;
+    assert_eq!(newest.kind, LineKind::Host);
+    assert_eq!(newest.text, format!("the picture of /a.png is broken, {reason}"));
 }
 
 // Catches a held frame that fails header validation leaving the previous frame visible behind the error banner
@@ -5562,6 +5560,12 @@ fn dispatch_routed_job(view: &mut View) -> RenderJob {
 fn adopt_routed_job(view: &mut View, mut job: RenderJob) {
     job.run();
     view.adopt_render(job, None, &mut FrameTimings::default());
+}
+
+fn count_broken_lines(view: &View) -> usize {
+    (view.console().lines().iter())
+        .filter(|line| line.kind == LineKind::Host && line.text.contains(" is broken, "))
+        .count()
 }
 
 fn move_routed_guest(view: &mut View, route: &str, write: HistoryWrite) {

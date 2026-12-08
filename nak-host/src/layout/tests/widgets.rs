@@ -92,8 +92,6 @@ fn assert_menu_items(solver: &LayoutSolver) {
     assert_eq!(hot_ids, MENU_ITEMS);
 }
 
-// Catches a checkbox that Pass 0 refuses, that leaves ROLE_CHECKBOX or A11Y_TOGGLED out of its state, or whose box or label
-// answers the hit test with another id than its own or DISABLED_ID while disabled
 #[test]
 fn a_checkbox_carries_its_role_and_state_and_takes_the_pointer_on_its_box_and_its_label() {
     let solver = capture_and_solve(|ui| {
@@ -106,8 +104,6 @@ fn a_checkbox_carries_its_role_and_state_and_takes_the_pointer_on_its_box_and_it
     assert_switch_rows(&solver, ROLE_CHECKBOX);
 }
 
-// Catches a toggle that Pass 0 refuses, that leaves ROLE_SWITCH or A11Y_TOGGLED out of its state, or whose switch, knob or
-// label answers the hit test with another id than its own or DISABLED_ID while disabled
 #[test]
 fn a_toggle_carries_its_role_and_state_and_takes_the_pointer_on_its_switch_and_its_label() {
     let solver = capture_and_solve(|ui| {
@@ -120,8 +116,6 @@ fn a_toggle_carries_its_role_and_state_and_takes_the_pointer_on_its_switch_and_i
     assert_switch_rows(&solver, ROLE_SWITCH);
 }
 
-// Catches a radio inside its group that Pass 0 refuses, that leaves A11Y_TOGGLED out of its state, or whose circle or label
-// answers the hit test with another id than its own or DISABLED_ID while disabled
 #[test]
 fn a_radio_carries_its_state_and_takes_the_pointer_on_its_circle_and_its_label() {
     let solver = capture_and_solve(|ui| {
@@ -139,8 +133,6 @@ fn a_radio_carries_its_state_and_takes_the_pointer_on_its_circle_and_its_label()
     assert_switch_rows(&solver, ROLE_RADIO);
 }
 
-// Catches a choice that Pass 0 refuses, that leaves ROLE_RADIO or A11Y_TOGGLED out of its state, or that answers the hit
-// test with another id than its own or DISABLED_ID while disabled
 #[test]
 fn a_choice_carries_its_role_and_state_and_takes_the_pointer_enabled_and_disabled() {
     let solver = capture_and_solve(|ui| {
@@ -164,9 +156,6 @@ fn a_choice_carries_its_role_and_state_and_takes_the_pointer_enabled_and_disable
     }
 }
 
-// Catches a ready button that Pass 0 refuses or that loses its id or ROLE_BUTTON, a busy button without A11Y_BUSY, a
-// successful button that keeps A11Y_BUSY, and a busy or a successful button whose label or mark takes the pointer with
-// another id than DISABLED_ID
 #[test]
 fn a_button_with_state_takes_the_pointer_while_ready_and_answers_disabled_while_busy_and_after_success() {
     let states = [ButtonState::Ready, ButtonState::Busy, ButtonState::Success];
@@ -198,9 +187,6 @@ fn a_button_with_state_takes_the_pointer_while_ready_and_answers_disabled_while_
     }
 }
 
-// Catches a disclosure that Pass 0 refuses, a header without A11Y_EXPANDED while open, a header whose chevron or label
-// answers the hit test with another id than its own or DISABLED_ID while disabled, and a body that takes the id of its
-// header
 #[test]
 fn a_disclosure_header_takes_the_pointer_on_its_chevron_and_its_label_and_its_body_does_not() {
     let solver = capture_and_solve(|ui| {
@@ -227,8 +213,6 @@ fn a_disclosure_header_takes_the_pointer_on_its_chevron_and_its_label_and_its_bo
     }
 }
 
-// Catches a banner of a tone that Pass 0 refuses, a warning or a danger banner without its icon first, a banner whose text
-// lets the pointer through to the page, and an action button that loses its id to the banner around it
 #[test]
 fn a_banner_of_each_tone_takes_the_pointer_and_its_action_button_keeps_its_id() {
     let tones = [Tone::Neutral, Tone::Info, Tone::Success, Tone::Warning, Tone::Danger];
@@ -259,9 +243,6 @@ fn a_banner_of_each_tone_takes_the_pointer_and_its_action_button_keeps_its_id() 
     }
 }
 
-// Catches a select that Pass 0 refuses, an open select without A11Y_EXPANDED or its list in the top layer, a disabled select
-// that opens, an option without ROLE_OPTION or with A11Y_SELECTED on another option than the current one, and a trigger,
-// its label or an option that answers the hit test with another id
 #[test]
 fn a_select_opens_its_options_in_the_top_layer_and_a_disabled_select_stays_closed() {
     let [closed, open] = [0, 1].map(|index| item_id(SELECT_ID_NAME, index));
@@ -303,9 +284,6 @@ fn a_select_opens_its_options_in_the_top_layer_and_a_disabled_select_stays_close
     }
 }
 
-// Catches a dropdown kept out of the top layer or off its button, a menu item without ROLE_MENU_ITEM or whose hit test
-// answers with another id than its own or DISABLED_ID while disabled, and padding of the menu that lets a press reach
-// the page
 #[test]
 fn a_dropdown_opens_under_its_button_in_the_top_layer_and_each_item_takes_the_pointer() {
     let solver = capture_and_solve(|ui| {
@@ -331,8 +309,6 @@ fn a_dropdown_opens_under_its_button_in_the_top_layer_and_each_item_takes_the_po
     assert_menu_items(&solver);
 }
 
-// Catches a context menu kept out of the top layer, one that opens away from its point, one that leaves the View at its
-// corner, and a menu item whose hit test answers with another id than its own or DISABLED_ID while disabled
 #[test]
 fn a_context_menu_opens_at_its_point_inside_the_view_and_each_item_takes_the_pointer() {
     for [x, y] in [[120, 80], [VIEW_W - 10, VIEW_H - 10]] {
@@ -363,8 +339,6 @@ fn a_context_menu_opens_at_its_point_inside_the_view_and_each_item_takes_the_poi
     }
 }
 
-// Catches a modal whose backdrop leaves the top layer or lets a press reach the page, a panel without ROLE_DIALOG and
-// A11Y_MODAL, a press inside the panel that the backdrop takes, and a button inside the panel that loses its id
 #[test]
 fn a_modal_backdrop_takes_the_pointer_outside_its_panel_and_the_panel_and_its_button_keep_their_ids() {
     let panel_id = child_id(DIALOG_BACKDROP, 1);

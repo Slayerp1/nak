@@ -1394,4 +1394,190 @@ mod tests {
             ..FrameContext::default()
         }
     }
+
+    #[cfg(target_os = "linux")]
+    mod signals {
+        use core::hint::black_box;
+        use std::io::{self, BufRead, BufReader, Lines, Read};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Child, ChildStdout, Command, Output, Stdio};
+        use std::sync::OnceLock;
+
+        use super::*;
+        use crate::pipeline::open_test_gpu;
+
+        type SignalAction = unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
+        type SignalHandler = extern "C" fn(libc::c_int);
+
+        const CHILD_VARIABLE: &str = "NAK_TEST_SIGNAL_CHILD";
+        const READY_LINE: &str = "a guest trapped in native code";
+        const CHAINED_LINE: &[u8] = b"\nchained\n";
+        const OTHER_HANDLER_EXIT: i32 = 86;
+        const TRAP_PROGRAM: [u32; 2] = [i(LW, T0, ZERO, 16), ret()];
+        const SENT_SIGNAL_TEST: &str =
+            "sandbox::jit::tests::signals::a_sigsegv_sent_to_a_process_that_runs_native_code_ends_it_by_that_signal";
+        const CHAINING_TEST: &str = "sandbox::jit::tests::signals::a_sigsegv_sent_through_a_handler_over_ours_that_chains_back_runs_it_once_and_ends_the_process";
+        const DEVICE_TEST: &str = "sandbox::jit::tests::signals::guests_built_before_a_vulkan_device_and_a_handler_over_ours_trap_and_the_host_recovers";
+        const STACK_OVERFLOW_TEST: &str = "sandbox::jit::tests::signals::a_stack_overflow_of_the_host_after_two_builds_of_native_code_ends_with_the_report_of_rust";
+
+        static OVERLAID_ACTION: OnceLock<libc::sigaction> = OnceLock::new();
+
+        // Catches a `SIGSEGV` from `kill` that the handler before ours, the one of Rust for a stack overflow, answers with
+        // `SIG_DFL` while the process runs on, so that the next trap of a guest in native code ends the host
+        #[test]
+        fn a_sigsegv_sent_to_a_process_that_runs_native_code_ends_it_by_that_signal() {
+            if env::var_os(CHILD_VARIABLE).is_some() {
+                let image = sign_code(&TRAP_PROGRAM);
+                trap_and_wait_for_the_parent(&verify_nak(&image).unwrap());
+                return;
+            }
+            let (mut child, _) = start_child(SENT_SIGNAL_TEST);
+            send_sigsegv(&mut child);
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGSEGV));
+        }
+
+        // Catches a handler over ours that chains back to ours, between which a sent `SIGSEGV` would pass until the
+        // stack of the signal runs out
+        #[test]
+        fn a_sigsegv_sent_through_a_handler_over_ours_that_chains_back_runs_it_once_and_ends_the_process() {
+            if env::var_os(CHILD_VARIABLE).is_some() {
+                let image = sign_code(&TRAP_PROGRAM);
+                let nak = verify_nak(&image).unwrap();
+                let _first = NakInstance::new(&nak).unwrap();
+                // @SAFETY An all zero sigaction is an empty action with an empty mask, and the handler matches the
+                // `SA_SIGINFO` signature
+                let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+                action.sa_sigaction = chain_from_a_handler_over_ours as SignalAction as libc::sighandler_t;
+                action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                let mut overlaid: libc::sigaction = unsafe { core::mem::zeroed() };
+                assert_eq!(unsafe { libc::sigaction(libc::SIGSEGV, &action, &mut overlaid) }, 0);
+                OVERLAID_ACTION.set(overlaid).unwrap();
+                trap_and_wait_for_the_parent(&nak);
+                return;
+            }
+            let (mut child, lines) = start_child(CHAINING_TEST);
+            send_sigsegv(&mut child);
+            let chained = (lines.map_while(Result::ok))
+                .filter(|line| line.as_bytes() == CHAINED_LINE.trim_ascii())
+                .count();
+            assert_eq!((child.wait().unwrap().signal(), chained), (Some(libc::SIGSEGV), 1));
+        }
+
+        // Catches a host that leaves a handler over ours in front after the Vulkan device, as a layer or driver loaded
+        // with the device installs it, so that a guest built before the device, as from the command line, ends the host
+        // when it traps
+        #[test]
+        fn guests_built_before_a_vulkan_device_and_a_handler_over_ours_trap_and_the_host_recovers() {
+            if env::var_os(CHILD_VARIABLE).is_some() {
+                let image = sign_code(&TRAP_PROGRAM);
+                let nak = verify_nak(&image).unwrap();
+                let mut guests = [NakInstance::new(&nak).unwrap(), NakInstance::new(&nak).unwrap()];
+                let handler = exit_from_a_handler_over_ours as SignalHandler as libc::sighandler_t;
+                // @SAFETY The handler matches the signature of a handler without `SA_SIGINFO`
+                assert_ne!(unsafe { libc::signal(libc::SIGSEGV, handler) }, libc::SIG_ERR);
+                if open_test_gpu().is_none() {
+                    return;
+                }
+                for guest in &mut guests {
+                    trap_in_native_code(guest);
+                }
+                return;
+            }
+            let output = run_child(DEVICE_TEST);
+            assert!(output.status.success(), "{output:?}");
+        }
+
+        // Catches a second build of native code that takes our own handler for the one before it, which drops the report
+        // of Rust for a stack overflow of the host
+        #[test]
+        fn a_stack_overflow_of_the_host_after_two_builds_of_native_code_ends_with_the_report_of_rust() {
+            if env::var_os(CHILD_VARIABLE).is_some() {
+                let image = sign_code(&TRAP_PROGRAM);
+                let nak = verify_nak(&image).unwrap();
+                let _guests = [NakInstance::new(&nak).unwrap(), NakInstance::new(&nak).unwrap()];
+                overflow_the_stack(0);
+                return;
+            }
+            let output = run_child(STACK_OVERFLOW_TEST);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
+            assert!(stderr.contains("has overflowed its stack"), "{stderr}");
+        }
+
+        fn trap_in_native_code(guest: &mut NakInstance) {
+            assert!(guest.uses_jit());
+            let result = guest.run_render(FrameContext::default(), &[]);
+            assert!(
+                matches!(
+                    result,
+                    Err(GuestFault {
+                        trap: SandboxTrap::MemoryAccessViolation { .. },
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+        }
+
+        fn trap_and_wait_for_the_parent(nak: &VerifiedNak<'_>) {
+            trap_in_native_code(&mut NakInstance::new(nak).unwrap());
+            println!("\n{READY_LINE}");
+            io::stdin().read_to_end(&mut Vec::new()).unwrap();
+        }
+
+        fn start_child(test_path: &str) -> (Child, Lines<BufReader<ChildStdout>>) {
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args([test_path, "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD_VARIABLE, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert!(lines.by_ref().map_while(Result::ok).any(|line| line == READY_LINE));
+            (child, lines)
+        }
+
+        fn run_child(test_path: &str) -> Output {
+            Command::new(env::current_exe().unwrap())
+                .args([test_path, "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD_VARIABLE, "1")
+                .output()
+                .unwrap()
+        }
+
+        // The signal waits on the child before stdin closes, so the child takes the signal before its read of stdin comes
+        // back
+        fn send_sigsegv(child: &mut Child) {
+            // @SAFETY `kill` only sends a signal to the child, which has not been waited for
+            assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGSEGV) }, 0);
+            drop(child.stdin.take());
+        }
+
+        fn overflow_the_stack(depth: u64) -> u64 {
+            if black_box(depth) == u64::MAX {
+                return depth;
+            }
+            black_box([depth; 64])[0] + overflow_the_stack(depth + 1)
+        }
+
+        extern "C" fn exit_from_a_handler_over_ours(_signal: libc::c_int) {
+            // @SAFETY `_exit` is async signal safe
+            unsafe { libc::_exit(OTHER_HANDLER_EXIT) }
+        }
+
+        unsafe extern "C" fn chain_from_a_handler_over_ours(
+            signal: libc::c_int,
+            info: *mut libc::siginfo_t,
+            context: *mut libc::c_void,
+        ) {
+            // @SAFETY `write` is async signal safe
+            unsafe { libc::write(libc::STDOUT_FILENO, CHAINED_LINE.as_ptr().cast(), CHAINED_LINE.len()) };
+            if let Some(overlaid) = OVERLAID_ACTION.get() {
+                // @SAFETY The overlaid action is the handler of native code, installed with `SA_SIGINFO`
+                let handler = core::ptr::with_exposed_provenance::<()>(overlaid.sa_sigaction);
+                unsafe { core::mem::transmute::<*const (), SignalAction>(handler)(signal, info, context) }
+            }
+        }
+    }
 }

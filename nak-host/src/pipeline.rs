@@ -516,6 +516,19 @@ pub(crate) fn find_sticky_bar(elements: &[UiElement]) -> usize {
         .expect("the page has a bar that sticks to the top")
 }
 
+pub(crate) fn open_test_gpu() -> Option<VulkanBase> {
+    let name_of_gpu = env::var(GPU_VARIABLE).ok();
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
+        Ok(base) => Some(base),
+        Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) if !requires_gpu => {
+            eprintln!("skipped");
+            None
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
 fn create_guest_instance(name: &str) -> NakInstance {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).expect("pack the guest ELF");
@@ -645,19 +658,6 @@ fn read_glyph_pages(fonts: &mut HostFonts) -> Vec<u8> {
     let mut glyph_pages = vec![0; GLYPH_PAGE_PAIR_BYTES];
     fonts.glyphs.write_staged(&mut glyph_pages);
     glyph_pages
-}
-
-fn open_test_gpu() -> Option<VulkanBase> {
-    let name_of_gpu = env::var(GPU_VARIABLE).ok();
-    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
-    match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
-        Ok(base) => Some(base),
-        Err(RendererError::Load(_) | RendererError::NoSuitableGpu { .. }) if !requires_gpu => {
-            eprintln!("skipped");
-            None
-        }
-        Err(error) => panic!("{error}"),
-    }
 }
 
 fn solve_view(solver: &mut LayoutSolver, view_rect: ClipRect, scroll_y: i32) -> LayoutSolveResult {

@@ -20,6 +20,7 @@ use winit::window::Window;
 use crate::glyphs::GLYPH_PAGE_PAIR_BYTES;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::os::startup::StartupTimer;
+use crate::sandbox;
 use crate::view::{calculate_elapsed_us, calculate_us_between};
 pub use gpu_images::{DecodedImage, FoundImage, ImageKey, ImageNeed, ImageSource, ImageTable};
 use gpu_images::{ImageStore, staging_slot_mut};
@@ -287,6 +288,7 @@ impl VulkanBase {
             create_device(&instance, gpu.physical_device, gpu.queue_family)
         })?;
         timer.mark("device_created");
+        sandbox::restore_fault_handler();
         let queue = unsafe { device.get_device_queue(gpu.queue_family, 0) };
 
         #[expect(

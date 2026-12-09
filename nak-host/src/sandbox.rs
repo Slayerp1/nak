@@ -158,6 +158,13 @@ pub fn request_interpreter() {
     IS_INTERPRETER_REQUESTED.store(true, Ordering::Relaxed);
 }
 
+/// Puts the `SIGSEGV` handler of native code back in front once a Vulkan device exists, when native code installed it
+/// before and a layer or driver loaded with the device put another handler over it.
+pub fn restore_fault_handler() {
+    #[cfg(all(unix, target_arch = "x86_64", not(miri)))]
+    os::native_code::restore_fault_handler();
+}
+
 /// Runtime guest faults; each one terminates only the offending view.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SandboxTrap {
@@ -2138,8 +2145,10 @@ mod os {
 
     #[cfg(target_arch = "x86_64")]
     pub(super) mod native_code {
+        use core::cell::Cell;
+        use core::sync::atomic::{AtomicPtr, Ordering};
         use std::io;
-        use std::sync::OnceLock;
+        use std::sync::{Mutex, PoisonError};
 
         use crate::sandbox::jit::{FAULT_EXIT_PC, claim_fault};
 
@@ -2149,7 +2158,12 @@ mod os {
         const SEGV_MAPERR: libc::c_int = 1;
         const SEGV_ACCERR: libc::c_int = 2;
 
-        static PREVIOUS_SEGV_ACTION: OnceLock<Option<libc::sigaction>> = OnceLock::new();
+        static PREVIOUS_SEGV_ACTION: AtomicPtr<libc::sigaction> = AtomicPtr::new(core::ptr::null_mut());
+        static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
+        thread_local! {
+            static IS_CHAINING: Cell<bool> = const { Cell::new(false) };
+        }
 
         pub(in crate::sandbox) unsafe fn protect_executable(address: *mut u8, len: usize) -> io::Result<()> {
             // @SAFETY Caller guarantees `[address, address + len)` is page aligned inside our mapping
@@ -2157,18 +2171,39 @@ mod os {
         }
 
         pub(in crate::sandbox) fn install_fault_handler() -> bool {
-            PREVIOUS_SEGV_ACTION
-                .get_or_init(|| {
-                    // @SAFETY An all zero sigaction is an empty action with an empty mask, and the handler matches
-                    // the `SA_SIGINFO` signature
-                    let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
-                    action.sa_sigaction = redirect_native_fault as SignalAction as libc::sighandler_t;
-                    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-                    let mut previous: libc::sigaction = unsafe { core::mem::zeroed() };
-                    let is_installed = unsafe { libc::sigaction(libc::SIGSEGV, &action, &mut previous) } == 0;
-                    is_installed.then_some(previous)
-                })
-                .is_some()
+            let _lock = INSTALL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            put_handler_in_front()
+        }
+
+        pub(in crate::sandbox) fn restore_fault_handler() {
+            let _lock = INSTALL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            if !PREVIOUS_SEGV_ACTION.load(Ordering::Acquire).is_null() {
+                put_handler_in_front();
+            }
+        }
+
+        fn put_handler_in_front() -> bool {
+            // @SAFETY An all zero sigaction is an empty action with an empty mask, and the handler matches the
+            // `SA_SIGINFO` signature
+            let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+            action.sa_sigaction = redirect_native_fault as SignalAction as libc::sighandler_t;
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            let mut replaced: libc::sigaction = unsafe { core::mem::zeroed() };
+            if unsafe { libc::sigaction(libc::SIGSEGV, &action, &mut replaced) } != 0 {
+                return false;
+            }
+            if replaced.sa_sigaction != action.sa_sigaction {
+                PREVIOUS_SEGV_ACTION.store(Box::into_raw(Box::new(replaced)), Ordering::Release);
+            }
+            true
+        }
+
+        fn is_default_action(signal: libc::c_int) -> bool {
+            // @SAFETY `sigaction` with a null new action only reads the current one, and it is async signal safe
+            let mut current: libc::sigaction = unsafe { core::mem::zeroed() };
+            unsafe {
+                libc::sigaction(signal, core::ptr::null(), &mut current) == 0 && current.sa_sigaction == libc::SIG_DFL
+            }
         }
 
         unsafe extern "C" fn redirect_native_fault(
@@ -2188,16 +2223,18 @@ mod os {
                 gregs[libc::REG_RIP as usize] = epilogue as libc::greg_t;
                 return;
             }
-            let previous = PREVIOUS_SEGV_ACTION
-                .get()
-                .and_then(Option::as_ref)
-                .filter(|p| !matches!(p.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN));
+            // A handler that a layer or driver put over ours and that chains back to it reaches here a second time,
+            // and that pass ends the chain
+            // @SAFETY A non null pointer is an action that `put_handler_in_front` leaked for the life of the process
+            let previous = unsafe { PREVIOUS_SEGV_ACTION.load(Ordering::Acquire).as_ref() }
+                .filter(|p| !IS_CHAINING.get() && !matches!(p.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN));
             match previous {
                 // @SAFETY `signal` with `SIG_DFL` is async signal safe
                 None => unsafe {
                     libc::signal(signal, libc::SIG_DFL);
                 },
                 Some(p) => {
+                    IS_CHAINING.set(true);
                     // @SAFETY `sa_sigaction` holds the previous handler, which takes three arguments exactly when
                     // `SA_SIGINFO` is set
                     let handler = core::ptr::with_exposed_provenance::<()>(p.sa_sigaction);
@@ -2206,7 +2243,14 @@ mod os {
                     } else {
                         unsafe { core::mem::transmute::<*const (), SignalHandler>(handler)(signal) }
                     }
+                    IS_CHAINING.set(false);
                 }
+            }
+            // A sent signal (`si_code <= 0`) has no instruction that faults again, so the default action that this
+            // handler or the previous one put back takes effect only through `raise`
+            if code <= 0 && is_default_action(signal) {
+                // @SAFETY `raise` is async signal safe, and the signal stays blocked until this handler returns
+                unsafe { libc::raise(signal) };
             }
         }
     }

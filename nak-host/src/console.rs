@@ -55,14 +55,17 @@ pub struct ConsoleLine {
     pub kind: LineKind,
     pub text: String,
     pub count: u32,
+    pub sequence: u64,
 }
 
 /// The newest `CONSOLE_LINES` lines of a View, oldest first. A line equal to the newest one folds into its count, so a
-/// guest that repeats a refused request in every frame fills one line. The label names the View on stderr.
+/// guest that repeats a refused request in every frame fills one line. Each line keeps the number of its message among
+/// all the lines pushed, the ones that left included. The label names the View on stderr.
 #[derive(Clone, Debug, Default)]
 pub struct ConsoleLog {
     lines: VecDeque<ConsoleLine>,
     label: String,
+    pushed: u64,
 }
 
 impl ConsoleLog {
@@ -94,7 +97,11 @@ impl ConsoleLog {
 
     /// Puts the lines of `later` after these, the newest `CONSOLE_LINES` of both.
     pub fn merge(&mut self, later: Self) {
-        self.lines.extend(later.lines);
+        for mut line in later.lines {
+            line.sequence = self.pushed;
+            self.pushed += 1;
+            self.lines.push_back(line);
+        }
         let extra = self.lines.len().saturating_sub(CONSOLE_LINES);
         self.lines.drain(..extra);
     }
@@ -126,7 +133,13 @@ impl ConsoleLog {
             }
             (text, _) => text.into_owned(),
         };
-        self.lines.push_back(ConsoleLine { kind, text, count: 1 });
+        self.lines.push_back(ConsoleLine {
+            kind,
+            text,
+            count: 1,
+            sequence: self.pushed,
+        });
+        self.pushed += 1;
     }
 }
 

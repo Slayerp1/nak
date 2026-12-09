@@ -55,6 +55,7 @@ pub(super) const DEVTOOLS_TOP_EDGE: u64 = id("devtools_top_edge");
 pub(super) const DEVTOOLS_CORNER: u64 = id("devtools_corner");
 pub(super) const DEVTOOLS_EDGES: [u64; 3] = [DEVTOOLS_LEFT_EDGE, DEVTOOLS_TOP_EDGE, DEVTOOLS_CORNER];
 const DEVTOOLS_ALPHA: u8 = 0xE0;
+const CONSOLE_STRIPE_ALPHA: u8 = 0x80;
 // The panel over its tabs at 14 px, the least size a drag leaves it
 const DEVTOOLS_MIN_SIZE: [u16; 2] = [488, 546];
 const DEVTOOLS_PADDING: u16 = 8;
@@ -947,8 +948,10 @@ fn write_console_rows(
     if older > 0 {
         write_row(ui, "", format_args!("{older} older lines"));
     }
+    let stripe = with_alpha(ui.theme.surface_hover, CONSOLE_STRIPE_ALPHA);
     for line in lines.iter().skip(older) {
-        ui.row(Style::new().expand_w().gap(DEVTOOLS_KEY_GAP), |ui| {
+        let background = if line.sequence % 2 == 1 { stripe } else { 0 };
+        ui.row(Style::new().expand_w().gap(DEVTOOLS_KEY_GAP).bg(background), |ui| {
             ui.row(Style::new().w(DEVTOOLS_KEY_WIDTH).gap(8), |ui| {
                 if line.kind == LineKind::Host {
                     ui.text(ui.style_badge(Tone::Info).h(0), HOST_MARK);
@@ -1918,6 +1921,45 @@ mod tests {
         let unpointed = solve_devtools(&devtools, &tab, None);
         tab_rows.push(find_panel_and_tabs(&unpointed)[1]);
         assert!(tab_rows.windows(2).all(|pair| pair[0] == pair[1]), "{tab_rows:?}");
+    }
+
+    // Catches a stripe of the Console that moves to the next message when a new line pushes the oldest out of a full log
+    // or a repeat raises a count, and two messages in a row with one background
+    #[test]
+    fn each_message_of_the_console_keeps_its_stripe_while_newer_lines_push_it_up() {
+        let image = counted_loop_image(1);
+        let created = create_test_instance(&image, None, 0.0);
+        let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
+        let mut tab = Tab::new(0, View::new(address, image, created, None, KeyStatus::File));
+        for index in 0..CONSOLE_LINES {
+            let line = format!("line {index}");
+            tab.views[0].console_mut().push_app(LineKind::Info, line.as_bytes());
+        }
+        let mut devtools = DevTools::new();
+        devtools.tab = DevToolsTab::Console;
+        let read_stripes = |tab: &Tab| {
+            let solver = solve_devtools(&devtools, tab, None);
+            (0..solver.elements().len())
+                .filter(|&index| solver.element_text(index).starts_with("line "))
+                .map(|index| {
+                    let row = solver.elements()[index].parent_index as usize;
+                    (solver.element_text(index).to_owned(), solver.elements()[row].bg_color)
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = read_stripes(&tab);
+        assert!(before.windows(2).all(|pair| pair[0].1 != pair[1].1), "{before:?}");
+        let newest = format!("line {CONSOLE_LINES}");
+        for _ in 0..2 {
+            tab.views[0].console_mut().push_app(LineKind::Info, newest.as_bytes());
+            let after = read_stripes(&tab);
+            for (text, stripe) in &after {
+                if let Some((_, kept)) = before.iter().find(|(old, _)| old == text) {
+                    assert_eq!(stripe, kept, "{text}");
+                }
+            }
+            assert!(after.windows(2).all(|pair| pair[0].1 != pair[1].1), "{after:?}");
+        }
     }
 
     // Catches a flag of the element that the inspector leaves out of its flags row, and a sticky placement named by a

@@ -16,6 +16,7 @@ fn a_repeated_line_folds_into_its_count_and_the_log_keeps_its_newest_lines() {
             kind: LineKind::Host,
             text: "a focus request names the link 7".to_owned(),
             count: 1000,
+            sequence: 0,
         }]
     );
     for index in 0..CONSOLE_LINES {

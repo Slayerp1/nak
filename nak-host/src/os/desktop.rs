@@ -76,6 +76,12 @@ pub fn request_activation_token(window: &Window) -> bool {
     os::request_activation_token(window)
 }
 
+/// Fails with the package to install when a library that winit loads at the start of the chosen display server is
+/// missing, since winit panics on it.
+pub fn check_display_libraries() -> Result<(), String> {
+    os::check_display_libraries()
+}
+
 #[cfg(windows)]
 mod os {
     use std::sync::atomic::Ordering;
@@ -213,6 +219,10 @@ mod os {
         false
     }
 
+    pub(super) fn check_display_libraries() -> Result<(), String> {
+        Ok(())
+    }
+
     unsafe extern "system" fn record_window_message(
         hwnd: HWND,
         message: u32,
@@ -246,6 +256,8 @@ mod os {
 
 #[cfg(target_os = "linux")]
 mod os {
+    use std::env;
+    use std::ffi::CStr;
     use std::io;
     use std::ptr;
     use std::sync::Arc;
@@ -272,6 +284,23 @@ mod os {
     const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../assets/nak-48.rgba");
     const APP_ID: &str = "nak";
     const CLOCK_WATCH_SECONDS: libc::time_t = 365 * 24 * 60 * 60;
+    const XKBCOMMON: DisplayLibrary = DisplayLibrary {
+        file: c"libxkbcommon.so.0",
+        debian: "libxkbcommon0",
+        other: "libxkbcommon",
+    };
+    const XKBCOMMON_X11: DisplayLibrary = DisplayLibrary {
+        file: c"libxkbcommon-x11.so.0",
+        debian: "libxkbcommon-x11-0",
+        other: "libxkbcommon-x11",
+    };
+
+    /// A library that winit opens with dlopen and panics without, and its package on Debian and on Fedora and Arch.
+    struct DisplayLibrary {
+        file: &'static CStr,
+        debian: &'static str,
+        other: &'static str,
+    }
 
     // Linux has no setting of the glide that every desktop shares, so the glide is on as on Windows until the setting of
     // nak turns it off
@@ -333,6 +362,18 @@ mod os {
         is_wayland && window.request_activation_token().is_ok()
     }
 
+    // winit 0.30.13 picks Wayland when WAYLAND_DISPLAY or WAYLAND_SOCKET is set and not empty, and X11 when DISPLAY is
+    pub(super) fn check_display_libraries() -> Result<(), String> {
+        let is_set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
+        let is_x11 = !is_set("WAYLAND_DISPLAY") && !is_set("WAYLAND_SOCKET") && is_set("DISPLAY");
+        let libraries: &[DisplayLibrary] = if is_x11 {
+            &[XKBCOMMON, XKBCOMMON_X11]
+        } else {
+            &[XKBCOMMON]
+        };
+        check_libraries(libraries)
+    }
+
     fn watch_clock(wake: &WakeProxy) {
         // @SAFETY timerfd_create takes no pointers
         let timer = unsafe { libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_CLOEXEC) };
@@ -375,6 +416,52 @@ mod os {
         OS_CHANGES.fetch_or(changes, Ordering::Relaxed);
         if let Some(proxy) = &*ignore_poison(wake.lock()) {
             let _ = proxy.send_event(());
+        }
+    }
+
+    fn check_libraries(libraries: &[DisplayLibrary]) -> Result<(), String> {
+        for library in libraries {
+            // @SAFETY The name is a C string that lives for the program, and dlopen does not keep a pointer to it
+            let handle = unsafe { libc::dlopen(library.file.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+            if handle.is_null() {
+                return Err(format!(
+                    "cannot load {}, install the package {} (Debian, Ubuntu) or {} (Fedora, Arch)",
+                    library.file.to_string_lossy(),
+                    library.debian,
+                    library.other
+                ));
+            }
+            // @SAFETY The handle came from the dlopen above and is closed once
+            unsafe {
+                libc::dlclose(handle);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_missing_display_library_names_its_packages_and_a_present_one_passes() {
+            let missing = DisplayLibrary {
+                file: c"libnak-absent-display.so.0",
+                debian: "nak-absent-deb",
+                other: "nak-absent-rpm",
+            };
+            let error = check_libraries(&[missing]).expect_err("a library that is not installed fails the check");
+            assert!(error.contains("libnak-absent-display.so.0"), "{error}");
+            assert!(
+                error.contains("nak-absent-deb") && error.contains("nak-absent-rpm"),
+                "{error}"
+            );
+            let present = DisplayLibrary {
+                file: c"libc.so.6",
+                debian: "libc6",
+                other: "glibc",
+            };
+            assert_eq!(check_libraries(&[present]), Ok(()));
         }
     }
 }

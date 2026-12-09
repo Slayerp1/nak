@@ -422,11 +422,11 @@ mod os {
     }
 
     fn run_database_update(tool: &str, flags: &[&str], dir: &Path) -> Result<(), String> {
-        let status = Command::new(tool)
-            .args(flags)
-            .arg(dir)
-            .status()
-            .map_err(|error| format!("cannot run {tool}: {error}"))?;
+        let status = match Command::new(tool).args(flags).arg(dir).status() {
+            Ok(status) => status,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("cannot run {tool}: {error}")),
+        };
         if !status.success() {
             return Err(format!("{tool} {} failed with {status}", dir.display()));
         }

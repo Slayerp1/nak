@@ -158,6 +158,7 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
     if let Some(png_path) = &options.screenshot {
         return run_screenshot(&options, address, png_path, has_display_filter, timer);
     }
+    os::desktop::check_display_libraries()?;
     // A nak:// address loads against the saved keys at once, so only its folder is decided before the Vulkan worker starts
     let mut early_dir = None;
     let mut shell = match address {

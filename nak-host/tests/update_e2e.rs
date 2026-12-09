@@ -1,5 +1,6 @@
-//! The end-to-end test of the updater. Two debug builds of nak with the `update-e2e-test` feature, an install of the
-//! first with `--install`, two windows of it, and a server on the loopback address with releases that `nak-pack` signs.
+//! The end-to-end tests of the updater and of a copy beside the installed one. Two debug builds of nak with the
+//! `update-e2e-test` feature, an install of the first with `--install`, windows of the installed copy and of the builds,
+//! and a server on the loopback address with releases that `nak-pack` signs.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -13,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,31 @@ const PACK_NAME: &str = "nak-pack";
 const LOCK_NAME: &str = "nak.exe.lock";
 #[cfg(not(windows))]
 const LOCK_NAME: &str = ".nak.lock";
+#[cfg(windows)]
+const VERSION_NAME: &str = "nak.version";
+#[cfg(not(windows))]
+const VERSION_NAME: &str = ".nak.version";
+#[cfg(windows)]
+const SYSTEM_ENTRIES_VARIABLE: &str = "APPDATA";
+#[cfg(windows)]
+const SYSTEM_ENTRY_FILES: [&str; 1] = ["Microsoft/Windows/Start Menu/Programs/NAK.lnk"];
+#[cfg(windows)]
+const REGISTRATION_KEYS: [&str; 3] = [
+    "HKCU\\Software\\Classes\\.nak",
+    "HKCU\\Software\\Classes\\nak.file\\shell\\open\\command",
+    "HKCU\\Software\\Classes\\nak\\shell\\open\\command",
+];
+#[cfg(not(windows))]
+const SYSTEM_ENTRIES_VARIABLE: &str = "XDG_DATA_HOME";
+#[cfg(not(windows))]
+const SYSTEM_ENTRY_FILES: [&str; 4] = [
+    "applications/nak-menu.desktop",
+    "applications/nak.desktop",
+    "applications/nak-link.desktop",
+    "mime/packages/nak.xml",
+];
+
+static SERIAL: Mutex<()> = Mutex::new(());
 
 // Catches an update that does not reach a real install, a swap that fails while two windows run the exe, a second
 // window that keeps offering the install after the swap, a new start that runs the old version, a failure that
@@ -57,7 +83,7 @@ const LOCK_NAME: &str = ".nak.lock";
 #[test]
 #[ignore = "builds nak twice and opens windows, run by hand"]
 fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry_can_use() {
-    let root = Root::create();
+    let root = Root::create("update");
     let builds = Builds::create(&root.path);
     let triple = format!("{}-{}", env::consts::ARCH, TARGET_SUFFIX);
     let release = root.path.join("release");
@@ -73,14 +99,15 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     eprintln!("stage 1, an update from {V1} to {V2} with two windows");
     let place = Place::install(&root, &builds, "update", server.port);
     server.hold_binary();
-    let mut first = place.open_window(&root, "first", true);
+    let mut first = place.open_updates_window(&root, "first", true);
     first.wait_for_line("card=available 0.98.2|dot=1|install=running");
     server.wait_for_request(BINARY_ASSET_PATH);
-    let mut second = place.open_window(&root, "second", false);
+    let mut second = place.open_updates_window(&root, "second", false);
     second.wait_for_line("card=available 0.98.2|dot=1|install=idle");
     server.release_binary();
     first.wait_for_line("card=installed 0.98.2|dot=0|install=idle");
     assert_eq!(fs::read(&place.exe).unwrap(), v2_bytes);
+    assert_eq!(place.read_version(), V2);
     first.assert_running();
     second.assert_running();
     focus_second_window(&place, &root, &first, &mut second);
@@ -88,7 +115,7 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     drop(second);
     let version = place.run(&["--version"]);
     assert!(version.contains(V2), "{version}");
-    let mut third = place.open_window(&root, "third", false);
+    let mut third = place.open_updates_window(&root, "third", false);
     third.wait_for_line("card=current|dot=0");
     wait_until("the start removes the leftovers of the swap", || !place.has_leftovers());
     drop(third);
@@ -137,21 +164,68 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     );
 }
 
+// Catches a copy beside an older install whose home page shows no banner or no Replace button, a Replace that leaves the
+// old exe or the old version in the file, a Replace that removes the shortcut or changes the registration, a banner
+// that stays after the Replace, a failed Replace that changes the exe or shows no error, and an older copy beside a
+// newer install that offers itself in place of it
+#[test]
+#[ignore = "builds nak twice and opens windows, run by hand"]
+fn a_copy_beside_another_version_of_the_installed_one_shows_a_banner_and_replaces_it() {
+    let root = Root::create("copy");
+    let builds = Builds::create(&root.path);
+    let place = Place::install(&root, &builds, "copy", find_closed_port());
+    let entries = place.read_system_entries();
+    assert!(
+        !entries[0].is_empty(),
+        "the install wrote no shortcut into the folder of the test"
+    );
+
+    eprintln!("stage 1, a Replace while another nak holds the lock of the installed copy");
+    let lock = place.hold_lock();
+    let mut held = place.open_home_window(&root, "held", &builds.v2);
+    held.wait_for_line("home_banner=1|replace_button=1|replacing=0|replace_error=another nak process");
+    held.assert_running();
+    drop(held);
+    drop(lock);
+    assert_eq!(fs::read(&place.exe).unwrap(), fs::read(&builds.v1).unwrap());
+    assert_eq!(place.read_version(), V1);
+
+    eprintln!("stage 2, a newer copy replaces the installed one from the banner of the home page");
+    let mut newer = place.open_home_window(&root, "newer", &builds.v2);
+    newer.wait_for_line("home_banner=0|replace_button=0|replacing=0|replace_error=none");
+    assert_eq!(fs::read(&place.exe).unwrap(), fs::read(&builds.v2).unwrap());
+    assert_eq!(place.read_version(), V2);
+    assert_eq!(place.read_system_entries(), entries);
+    newer.assert_running();
+    drop(newer);
+    let version = place.run(&["--version"]);
+    assert!(version.contains(V2), "{version}");
+
+    eprintln!("stage 3, an older copy beside the installed one");
+    let mut older = place.open_home_window(&root, "older", &builds.v1);
+    older.wait_for_line("home_banner=1|replace_button=0|replacing=0|replace_error=none");
+    drop(older);
+    assert_eq!(fs::read(&place.exe).unwrap(), fs::read(&builds.v2).unwrap());
+}
+
 #[cfg(windows)]
 const TARGET_SUFFIX: &str = "pc-windows-msvc";
 #[cfg(not(windows))]
 const TARGET_SUFFIX: &str = "unknown-linux-gnu";
 
+// The tests build into one target folder and copy the exe out after each build, so they run one at a time
 struct Root {
     path: PathBuf,
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl Root {
-    fn create() -> Self {
-        let path = env::temp_dir().join(format!("nak-update-e2e-{}", process::id()));
+    fn create(name: &str) -> Self {
+        let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = env::temp_dir().join(format!("nak-{name}-e2e-{}", process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
-        Self { path }
+        Self { path, _serial: serial }
     }
 }
 
@@ -247,6 +321,8 @@ struct Place {
     install: PathBuf,
     data: PathBuf,
     exe: PathBuf,
+    /// The folder that takes the shortcut, and on Linux the registration, of every run of the place.
+    system_entries: PathBuf,
     port: u16,
 }
 
@@ -256,11 +332,13 @@ impl Place {
             install: root.path.join(format!("install-{name}")),
             data: root.path.join(format!("data-{name}")),
             exe: root.path.join(format!("install-{name}")).join(EXE_NAME),
+            system_entries: root.path.join(format!("system-entries-{name}")),
             port,
         };
         let output = place.command(&builds.v1).arg("--install").output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(fs::read(&place.exe).unwrap(), fs::read(&builds.v1).unwrap());
+        assert_eq!(place.read_version(), V1);
         place
     }
 
@@ -270,7 +348,9 @@ impl Place {
             .env("NAK_E2E_INSTALL_DIR", &self.install)
             .env("NAK_DATA_DIR", &self.data)
             .env("NAK_E2E_RELEASES_PORT", self.port.to_string())
+            .env(SYSTEM_ENTRIES_VARIABLE, &self.system_entries)
             .env_remove("NAK_E2E_AUTO_INSTALL")
+            .env_remove("NAK_E2E_AUTO_REPLACE")
             .env_remove("NAK_E2E_STATUS_LOG");
         command
     }
@@ -281,29 +361,41 @@ impl Place {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
-    fn open_window(&self, root: &Root, name: &str, installs: bool) -> Window {
-        let log = root.path.join(format!("{name}.status.log"));
-        let output = root.path.join(format!("{name}.output.log"));
+    fn read_version(&self) -> String {
+        fs::read_to_string(self.install.join(VERSION_NAME))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    // The registry is only read, since an e2e build writes no registration on Windows
+    fn read_system_entries(&self) -> Vec<Vec<u8>> {
+        let files = SYSTEM_ENTRY_FILES.map(|name| fs::read(self.system_entries.join(name)).unwrap_or_default());
+        #[cfg(windows)]
+        let files = files.into_iter().chain(REGISTRATION_KEYS.map(|key| {
+            let output = Command::new("reg").args(["query", key, "/ve"]).output().unwrap();
+            [format!("{:?}", output.status.code()).into_bytes(), output.stdout].concat()
+        }));
+        files.into_iter().collect()
+    }
+
+    fn open_updates_window(&self, root: &Root, name: &str, installs: bool) -> Window {
         let mut command = self.command(&self.exe);
-        command
-            .arg("about:updates")
-            .env("NAK_E2E_STATUS_LOG", &log)
-            .stdout(Stdio::from(fs::File::create(&output).unwrap()))
-            .stderr(Stdio::from(
-                fs::File::create(root.path.join(format!("{name}.error.log"))).unwrap(),
-            ));
+        command.arg("about:updates");
         if installs {
             command.env("NAK_E2E_AUTO_INSTALL", "1");
         }
-        Window {
-            name: name.to_owned(),
-            child: command.spawn().unwrap(),
-            log,
-        }
+        open_window(root, name, command)
+    }
+
+    fn open_home_window(&self, root: &Root, name: &str, exe: &Path) -> Window {
+        let mut command = self.command(exe);
+        command.arg("about:home").env("NAK_E2E_AUTO_REPLACE", "1");
+        open_window(root, name, command)
     }
 
     fn open_failed_window(&self, root: &Root, builds: &Builds, name: &str, part: &str, controls: &str) -> String {
-        let mut window = self.open_window(root, name, true);
+        let mut window = self.open_updates_window(root, name, true);
         let line = window.wait_for_line(part);
         assert!(line.ends_with(controls), "{line}");
         drop(window);
@@ -495,6 +587,31 @@ fn build_ok(body: &[u8]) -> Vec<u8> {
     [head.as_bytes(), body].concat()
 }
 
+fn open_window(root: &Root, name: &str, mut command: Command) -> Window {
+    let log = root.path.join(format!("{name}.status.log"));
+    let output = root.path.join(format!("{name}.output.log"));
+    command
+        .env("NAK_E2E_STATUS_LOG", &log)
+        .stdout(Stdio::from(fs::File::create(&output).unwrap()))
+        .stderr(Stdio::from(
+            fs::File::create(root.path.join(format!("{name}.error.log"))).unwrap(),
+        ));
+    Window {
+        name: name.to_owned(),
+        child: command.spawn().unwrap(),
+        log,
+    }
+}
+
+// A check of the copy against a port where nothing listens fails at once and leaves the network alone
+fn find_closed_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 fn wait_until(what: &str, is_reached: impl Fn() -> bool) {
     let started = Instant::now();
     while !is_reached() {
@@ -575,7 +692,7 @@ fn focus_window(pid: u32) {
 #[cfg(target_os = "linux")]
 fn focus_second_window(place: &Place, root: &Root, _first: &Window, second: &mut Window) {
     for attempt in 0..FOCUS_ATTEMPTS {
-        let mut cover = place.open_window(root, &format!("cover-{attempt}"), false);
+        let mut cover = place.open_updates_window(root, &format!("cover-{attempt}"), false);
         cover.wait_for_line("card=");
         drop(cover);
         if second

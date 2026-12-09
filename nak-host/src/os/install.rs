@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use nak_abi::update::ReleaseVersion;
+
 use crate::APP_VERSION;
 use crate::crash_report::ignore_poison;
 use crate::data_dir::{
@@ -22,6 +24,7 @@ const SWAP_RENAME_RETRIES: u32 = 40;
 const SWAP_RENAME_WAIT: Duration = Duration::from_millis(50);
 const HELD_LOCK_ERROR: &str = "another nak process is already installing or updating this copy";
 const CLOSED_GATE_ERROR: &str = "nak is closing, so the executable was not replaced";
+const NOT_INSTALLED_ERROR: &str = "nak is not installed on this computer anymore";
 
 #[cfg(feature = "update-e2e-test")]
 const E2E_INSTALL_DIR_VARIABLE: &str = "NAK_E2E_INSTALL_DIR";
@@ -34,22 +37,35 @@ pub struct InstallChoices {
     pub registers: bool,
 }
 
-/// Installation request triggered from `about:settings` or the first-run screen, executed on the updater worker thread.
-pub struct InstallRequest {
-    pub choices: InstallChoices,
-    pub portable: Option<PathBuf>,
-    /// Optional completion hook (such as recording the first-run answer) run inside the swap gate after installation.
-    pub after_install: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
+/// A change of the installed copy asked from `about:settings`, `about:home` or the first-run screen, executed on the
+/// updater worker thread.
+pub enum InstallRequest {
+    Install {
+        choices: InstallChoices,
+        portable: Option<PathBuf>,
+        /// Optional completion hook (such as recording the first-run answer) run inside the swap gate after installation.
+        after_install: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
+    },
+    Replace,
 }
 
 impl InstallRequest {
     // A window that closes waits for the install from the swap on, so a copy does not lose its shortcut, its apps
     // entry, half of its data or the answer of the first start
     pub fn run(self, gate: &SwapGate) -> Result<(), String> {
-        let pass = install(self.choices, self.portable.as_deref(), gate)?;
-        let answered = self.after_install.map_or(Ok(()), |after_install| after_install());
-        drop(pass);
-        answered
+        match self {
+            Self::Install {
+                choices,
+                portable,
+                after_install,
+            } => {
+                let pass = install(choices, portable.as_deref(), gate)?;
+                let answered = after_install.map_or(Ok(()), |after_install| after_install());
+                drop(pass);
+                answered
+            }
+            Self::Replace => replace_installed_copy(gate),
+        }
     }
 }
 
@@ -66,6 +82,8 @@ pub enum Installation {
     },
     AnotherCopy {
         exe: PathBuf,
+        /// The version in the file beside the installed exe, `None` when the file is missing or holds no version.
+        version: Option<ReleaseVersion>,
     },
 }
 
@@ -74,7 +92,7 @@ impl Installation {
     pub fn installed_exe(&self) -> Option<&Path> {
         match self {
             Self::Unavailable => None,
-            Self::NotInstalled { exe } | Self::ThisCopy { exe } | Self::AnotherCopy { exe } => Some(exe),
+            Self::NotInstalled { exe } | Self::ThisCopy { exe } | Self::AnotherCopy { exe, .. } => Some(exe),
         }
     }
 }
@@ -151,7 +169,11 @@ pub fn read_installation() -> Installation {
     if this_file.is_some_and(|this_file| this_file == installed_file) {
         Installation::ThisCopy { exe: installed }
     } else {
-        Installation::AnotherCopy { exe: installed }
+        let version = read_installed_version(&installed);
+        Installation::AnotherCopy {
+            exe: installed,
+            version,
+        }
     }
 }
 
@@ -182,15 +204,18 @@ pub fn install<'g>(
         Installation::ThisCopy { .. } => gate.enter()?,
         _ => copy_exe(read_exe_path()?, &installed, gate)?,
     };
+    // The exe is already in place, and a version file that fails here is written again when the installed copy starts
+    let _ = write_installed_version(&installed, APP_VERSION);
     let installed_text = to_unicode_path(&installed)?;
-    // The end-to-end test of the updater leaves the shortcut, the apps entry and the links alone, which the tests of
-    // this module and of the associations cover, so a run that crashes leaves none of them behind
+    if choices.adds_shortcut {
+        os::write_shortcut(installed_text)?;
+    } else {
+        os::remove_shortcut()?;
+    }
+    // The end-to-end tests leave the apps entry and the links alone, which the tests of this module and of the
+    // associations cover, so a run that crashes leaves none of them behind. The shortcut follows APPDATA and
+    // XDG_DATA_HOME, which those tests point at their own folder
     if cfg!(not(feature = "update-e2e-test")) {
-        if choices.adds_shortcut {
-            os::write_shortcut(installed_text)?;
-        } else {
-            os::remove_shortcut()?;
-        }
         os::write_apps_entry(installed_text)?;
         if choices.registers {
             associations::register_exe(installed_text)?;
@@ -208,11 +233,11 @@ pub fn uninstall() -> Result<(), String> {
     let installed = find_installed_exe()?;
     let installed_text = to_unicode_path(&installed)?;
     let lock = lock_existing_exe(&installed)?;
+    os::remove_shortcut()?;
     if cfg!(not(feature = "update-e2e-test")) {
         if associations::read_registration_of(installed_text) == Registration::RegisteredToThisNak {
             associations::unregister_exe(installed_text)?;
         }
-        os::remove_shortcut()?;
         os::remove_apps_entry()?;
     }
     lock.map_or(Ok(()), os::remove_exe)
@@ -235,12 +260,14 @@ pub fn has_install_leftovers(installed: &Path) -> bool {
         .any(|name| installed.with_file_name(name).exists())
 }
 
-/// Updates `DisplayVersion` in the OS installed-apps entry when it already exists with a different version, keeping it
-/// in sync after an update or manual binary replacement.
-pub fn write_installed_version() -> Result<(), String> {
-    match cfg!(feature = "update-e2e-test") {
+/// Writes `version` into the file beside the installed exe, which a copy that is not installed reads, and into
+/// `DisplayVersion` of an apps entry that exists. Each is written only when it holds another version.
+pub fn write_installed_version(installed: &Path, version: &str) -> Result<(), String> {
+    write_version_file(installed, version)?;
+    // The unit tests of the updater swap a copy in a temporary folder, and the apps entry is the one of this computer
+    match cfg!(any(test, feature = "update-e2e-test")) {
         true => Ok(()),
-        false => os::write_apps_entry_version(APP_VERSION),
+        false => os::write_apps_entry_version(version),
     }
 }
 
@@ -257,6 +284,40 @@ fn copy_exe<'g>(from: &Path, to: &Path, gate: &'g SwapGate) -> Result<SwapPass<'
     let lock = lock_exe(to)?.ok_or(HELD_LOCK_ERROR)?;
     let bytes = fs::read(from).map_err(|error| format_file_error("read", from, &error))?;
     lock.replace_exe(&bytes, gate)
+}
+
+// The Start Menu shortcut, the apps entry and the registration stay as the person set them, and only the version of the
+// apps entry follows the new exe. A copy that an uninstall removed gets no lock file in its folder
+fn replace_installed_copy(gate: &SwapGate) -> Result<(), String> {
+    let installed = find_installed_exe()?;
+    if !installed.exists() && !has_install_leftovers(&installed) {
+        return Err(NOT_INSTALLED_ERROR.to_owned());
+    }
+    let lock = lock_exe(&installed)?.ok_or(HELD_LOCK_ERROR)?;
+    // A lone .old of a failed rollback takes the name of the exe back first
+    lock.remove_leftovers();
+    if !installed.exists() {
+        return Err(NOT_INSTALLED_ERROR.to_owned());
+    }
+    let this_exe = read_exe_path()?;
+    let bytes = fs::read(this_exe).map_err(|error| format_file_error("read", this_exe, &error))?;
+    let pass = lock.replace_exe(&bytes, gate)?;
+    let written = write_installed_version(&installed, APP_VERSION);
+    drop(pass);
+    written
+}
+
+fn write_version_file(installed: &Path, version: &str) -> Result<(), String> {
+    let path = installed.with_file_name(os::VERSION_FILE_NAME);
+    if fs::read_to_string(&path).is_ok_and(|written| written.trim() == version) {
+        return Ok(());
+    }
+    fs::write(&path, format!("{version}\n")).map_err(|error| format_file_error("write", &path, &error))
+}
+
+fn read_installed_version(installed: &Path) -> Option<ReleaseVersion> {
+    let text = fs::read_to_string(installed.with_file_name(os::VERSION_FILE_NAME)).ok()?;
+    ReleaseVersion::parse(text.trim())
 }
 
 fn lock_existing_exe(exe: &Path) -> Result<Option<ExeLock>, String> {
@@ -322,6 +383,7 @@ mod os {
     pub(super) const NEW_EXE_NAME: &str = "nak.exe.new";
     pub(super) const OLD_EXE_NAME: &str = "nak.exe.old";
     pub(super) const LEFTOVER_NAMES: [&str; 2] = [NEW_EXE_NAME, OLD_EXE_NAME];
+    pub(super) const VERSION_FILE_NAME: &str = "nak.version";
     const PROGRAMS_DIR_NAME: &str = "Programs";
     const INSTALL_DIR_NAME: &str = "nak";
     pub(super) const EXE_NAME: &str = "nak.exe";
@@ -486,7 +548,13 @@ mod os {
         let Some(dir) = exe.parent() else {
             return Ok(());
         };
-        for path in [exe.clone(), dir.join(OLD_EXE_NAME), dir.join(NEW_EXE_NAME)] {
+        let files = [
+            exe.clone(),
+            dir.join(OLD_EXE_NAME),
+            dir.join(NEW_EXE_NAME),
+            dir.join(VERSION_FILE_NAME),
+        ];
+        for path in files {
             if path.exists() && fs::remove_file(&path).is_err() {
                 move_out(&path)?;
             }
@@ -634,6 +702,7 @@ mod os {
     pub(super) const LOCK_FILE_NAME: &str = ".nak.lock";
     pub(super) const NEW_EXE_NAME: &str = ".nak.new";
     pub(super) const LEFTOVER_NAMES: [&str; 1] = [NEW_EXE_NAME];
+    pub(super) const VERSION_FILE_NAME: &str = ".nak.version";
     const BIN_DIR: &str = ".local/bin";
     pub(super) const EXE_NAME: &str = "nak";
     const EXE_MODE: u32 = 0o755;
@@ -709,6 +778,7 @@ mod os {
     pub(super) fn remove_exe(lock: ExeLock) -> Result<(), String> {
         remove_file(&lock.exe)?;
         remove_file(&lock.exe.with_file_name(NEW_EXE_NAME))?;
+        remove_file(&lock.exe.with_file_name(VERSION_FILE_NAME))?;
         remove_file(&lock.exe.with_file_name(LOCK_FILE_NAME)).map(|_| ())
     }
 
@@ -732,8 +802,21 @@ mod tests {
     use super::*;
     use crate::data_dir::tests::TempDir;
 
+    // Catches a version file that does not read back, one that reads a version out of other text, and one that a missing
+    // file turns into a version
+    #[test]
+    fn the_version_file_reads_back_only_a_version() {
+        let root = TempDir::create("install-version");
+        let installed = root.path.join("nak.exe");
+        assert_eq!(read_installed_version(&installed), None);
+        write_version_file(&installed, "0.98.2").unwrap();
+        assert_eq!(read_installed_version(&installed), ReleaseVersion::parse("0.98.2"));
+        fs::write(installed.with_file_name(os::VERSION_FILE_NAME), "not a version").unwrap();
+        assert_eq!(read_installed_version(&installed), None);
+    }
+
     // Catches a running copy that blocks the new one, the old bytes left in place of the new ones, and an uninstall that
-    // leaves the copy or its lock behind
+    // leaves the copy, its lock or its version file behind
     #[test]
     fn a_second_install_replaces_the_copy_and_an_uninstall_removes_it() {
         let root = TempDir::create("install-copy");
@@ -745,10 +828,13 @@ mod tests {
         copy_exe(&second, &installed, &SwapGate::default()).unwrap();
         assert_eq!(fs::read_to_string(&installed).unwrap(), "second");
         assert!(!installed.with_extension("exe.old").exists());
+        let version_file = installed.with_file_name(os::VERSION_FILE_NAME);
+        write_version_file(&installed, "0.98.2").unwrap();
         let lock = lock_existing_exe(&installed).unwrap().unwrap();
         os::remove_exe(lock).unwrap();
         assert!(!installed.exists());
         assert!(!installed.with_file_name(os::LOCK_FILE_NAME).exists());
+        assert!(!version_file.exists());
         #[cfg(windows)]
         {
             assert!(!installed.parent().unwrap().exists());

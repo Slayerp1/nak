@@ -26,7 +26,7 @@ pub use state::{CheckFailure, FailureKind, InstalledRecord, UpdateState};
 use state::{STATE_FILE_NAME, cap_failure_text};
 
 #[cfg(feature = "update-e2e-test")]
-mod e2e;
+pub mod e2e;
 mod fetch;
 mod state;
 
@@ -374,9 +374,9 @@ impl Updater {
             .spawn(move || {
                 if let Some(installed) = installed {
                     remove_install_leftovers(&installed);
-                }
-                if is_this_copy {
-                    let _ = write_installed_version();
+                    if is_this_copy {
+                        let _ = write_installed_version(&installed, APP_VERSION);
+                    }
                 }
             });
         #[cfg(test)]
@@ -898,6 +898,8 @@ impl UpdateInstallJob {
                 is_bad_download: error.is_bad_download(),
             })?;
         let pass = lock.replace_exe(&bytes, &self.gate)?;
+        // The exe is already swapped, and a version file that fails here is written again when the installed copy starts
+        let _ = write_installed_version(&self.exe, &self.manifest.version.to_string());
         let record = read_file_stamp(&self.exe).map(|stamp| InstalledRecord {
             version: self.manifest.version,
             stamp,

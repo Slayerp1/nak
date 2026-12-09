@@ -4327,6 +4327,41 @@ impl Shell {
         self.build_pages();
         self.revealed_view = self.find_reveal_zone_view();
         self.input.pending_shell_change = true;
+        #[cfg(feature = "update-e2e-test")]
+        self.press_replace_for_test();
+    }
+
+    // The end-to-end test reads the home page as it was built, so a banner or a button that the page leaves out fails it
+    #[cfg(feature = "update-e2e-test")]
+    fn press_replace_for_test(&mut self) {
+        let action = SettingsAction::ReplaceInstalled;
+        let values = &self.settings.values;
+        let banner = crate::pages::build_copy_banner(&self.settings.installation);
+        let home_pages = || (self.tabs.iter().flat_map(|tab| &tab.views)).filter(|view| view.is_home_page());
+        let has_banner = banner.is_some_and(|banner| {
+            home_pages().any(|view| {
+                let solver = view.solver();
+                (0..solver.elements().len()).any(|index| solver.element_text(index) == banner.text)
+            })
+        });
+        let has_button = home_pages().any(|view| {
+            (view.solver().elements().iter()).any(|element| find_settings_action(element.id, values) == Some(action))
+        });
+        let line = crate::update::e2e::CopyLine {
+            has_banner,
+            has_button,
+            is_replacing: self.pending_install == Some(action),
+            error: self.settings.replace_error.as_deref(),
+        };
+        crate::update::e2e::write_copy_line(&line);
+        if has_button
+            && !self.updater.is_busy()
+            && crate::update::e2e::takes_auto_replace()
+            && let Some(request) = self.settings.build_install_request(action)
+            && self.updater.install_copy(request)
+        {
+            self.pending_install = Some(action);
+        }
     }
 
     fn build_pages(&mut self) {

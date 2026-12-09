@@ -305,7 +305,7 @@ fn a_check_is_due_a_day_after_a_success_and_an_hour_after_a_failure() {
 fn the_card_follows_the_installation_the_running_version_and_the_installed_stamp() {
     let exe = PathBuf::from("nak.exe");
     let this_copy = Installation::ThisCopy { exe: exe.clone() };
-    let another_copy = Installation::AnotherCopy { exe };
+    let another_copy = Installation::AnotherCopy { exe, version: None };
     let swapped = InstalledRecord {
         version: NEWER,
         stamp: build_stamp(1),
@@ -850,7 +850,7 @@ fn a_download_that_differs_from_its_signed_target_offers_the_tag_page_of_its_ver
     assert_eq!(updater.status().format_release_page().as_deref(), Some(TAG_OF_NEWER));
     assert_eq!(fs::read(&exe).unwrap(), b"running nak");
 
-    let another_copy_policy = build_policy(Installation::AnotherCopy { exe });
+    let another_copy_policy = build_policy(Installation::AnotherCopy { exe, version: None });
     let mut another_copy = build_updater(&source, another_copy_policy, Some(&dir.path.join("data")));
     another_copy.start(true, Some(NOW));
     assert_eq!(

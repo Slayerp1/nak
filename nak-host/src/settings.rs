@@ -151,6 +151,7 @@ pub enum SettingsAction {
     Register,
     Unregister,
     Install,
+    ReplaceInstalled,
     Uninstall,
     MoveDataDir,
     ToggleInstallShortcut,
@@ -236,6 +237,8 @@ pub struct SettingsState {
 
     pub registration    : Registration,
     pub installation    : Installation,
+    /// The error of the last Replace, which the banner of the home page shows beside its button.
+    pub replace_error   : Option<String>,
     /// Whether the state reads and changes the registration and the installation of nak on the system.
     pub uses_system     : bool,
     pub update          : UpdateStatus,
@@ -308,7 +311,7 @@ impl SettingsState {
             SettingsAction::Register => self.change_system(register),
             SettingsAction::Unregister => self.change_system(unregister),
             // The Shell sends an install of the system to the updater thread, so only the answer is left here
-            SettingsAction::Install => self.finish_install(action, Ok(())),
+            SettingsAction::Install | SettingsAction::ReplaceInstalled => self.finish_install(action, Ok(())),
             SettingsAction::ChooseInstall => {
                 let answered = self
                     .find_first_run_answer_dir()
@@ -376,12 +379,13 @@ impl SettingsState {
                 };
                 (choices, self.find_first_run_answer_dir())
             }
+            (SettingsAction::ReplaceInstalled, _) => return Some(InstallRequest::Replace),
             _ => return None,
         };
         let after_install = answer_dir.map(|dir| {
             Box::new(move || write_first_run_answer(&dir)) as Box<dyn FnOnce() -> Result<(), String> + Send>
         });
-        Some(InstallRequest {
+        Some(InstallRequest::Install {
             choices,
             portable: self.find_portable_path().map(Path::to_path_buf),
             after_install,
@@ -392,8 +396,11 @@ impl SettingsState {
     /// settings.cfg.
     pub fn finish_install(&mut self, action: SettingsAction, installed: Result<(), String>) {
         match action {
-            SettingsAction::Install if self.uses_system => {
+            SettingsAction::Install | SettingsAction::ReplaceInstalled if self.uses_system => {
                 self.error = installed.err();
+                if action == SettingsAction::ReplaceInstalled {
+                    self.replace_error.clone_from(&self.error);
+                }
                 self.refresh_system();
             }
             SettingsAction::ChooseInstall => {
@@ -1574,11 +1581,24 @@ pub(crate) mod tests {
         let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
         ask_first_run(&mut state, &home);
         state.uses_system = true;
-        let install = state.build_install_request(SettingsAction::Install).unwrap();
-        assert!(install.after_install.is_none());
-        let request = state.build_install_request(SettingsAction::ChooseInstall).unwrap();
+        let install = state.build_install_request(SettingsAction::Install);
+        assert!(matches!(
+            install,
+            Some(InstallRequest::Install {
+                after_install: None,
+                ..
+            })
+        ));
+        let request = state.build_install_request(SettingsAction::ChooseInstall);
+        let Some(InstallRequest::Install {
+            after_install: Some(after_install),
+            ..
+        }) = request
+        else {
+            panic!("the install of the first start has no answer to write");
+        };
         assert!(!SettingsState::read(OS_DEFAULTS, Some(find())).is_first_run_answered());
-        (request.after_install.unwrap())().unwrap();
+        after_install().unwrap();
         assert!(SettingsState::read(OS_DEFAULTS, Some(find())).is_first_run_answered());
     }
 

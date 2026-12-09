@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::array;
+use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use miniz_oxide::inflate::decompress_to_vec_zlib;
@@ -182,6 +183,7 @@ const SEARCH_URL_INFO: u64 = id("settings_default_search_url_info");
 const REGISTER: u64 = id("settings_register");
 const UNREGISTER: u64 = id("settings_unregister");
 const INSTALL: u64 = id("settings_install");
+const REPLACE_INSTALLED: u64 = id("settings_replace_installed");
 const UNINSTALL: u64 = id("settings_uninstall");
 const MOVE_DATA_DIR: u64 = id("settings_move_data_dir");
 const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
@@ -384,6 +386,11 @@ impl HostPage {
             Self::Updates => build_updates(ui, settings),
         }
     }
+}
+
+pub struct CopyBanner {
+    pub text: String,
+    pub offers_replace: bool,
 }
 
 /// A build writes only the rows near the view.
@@ -714,6 +721,7 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         REGISTER => SettingsAction::Register,
         UNREGISTER => SettingsAction::Unregister,
         INSTALL => SettingsAction::Install,
+        REPLACE_INSTALLED => SettingsAction::ReplaceInstalled,
         UNINSTALL => SettingsAction::Uninstall,
         MOVE_DATA_DIR => SettingsAction::MoveDataDir,
         FIRST_RUN_INSTALL_SHORTCUT => SettingsAction::ToggleInstallShortcut,
@@ -805,6 +813,30 @@ pub fn write_key(ui: &mut Ui<&mut LayoutSolver>, label: &str, key: &[u8; 32]) {
         });
         ui.text(Style::new().mono().wrap(), format_key_groups(key).as_str());
     });
+}
+
+/// The banner of the home page while the installed copy of nak holds another version than this copy. A copy without a
+/// version file beside the installed exe gets none, and an older copy offers no Replace there.
+pub fn build_copy_banner(installation: &Installation) -> Option<CopyBanner> {
+    let Installation::AnotherCopy {
+        version: Some(installed),
+        ..
+    } = installation
+    else {
+        return None;
+    };
+    let running = ReleaseVersion::parse(APP_VERSION)?;
+    match running.cmp(installed) {
+        Ordering::Equal => None,
+        Ordering::Greater => Some(CopyBanner {
+            text: format!("nak {installed} is installed on this computer, and this copy is nak {running}."),
+            offers_replace: true,
+        }),
+        Ordering::Less => Some(CopyBanner {
+            text: format!("This copy is nak {running}, older than the nak {installed} installed on this computer."),
+            offers_replace: false,
+        }),
+    }
 }
 
 struct ShortcutGroup {
@@ -941,6 +973,16 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
                         format!(".nak files and nak:// links are registered to {exe}, and that file no longer exists.");
                     ui.banner(Tone::Warning, warning.as_str(), |ui| {
                         write_buttons(ui, &[(REGISTER, "Register"), (UNREGISTER, "Unregister")]);
+                    });
+                }
+                if let Some(banner) = build_copy_banner(&settings.installation) {
+                    ui.banner(Tone::Info, banner.text.as_str(), |ui| {
+                        if let Some(error) = &settings.replace_error {
+                            ui.text(Style::new().wrap().text_color(ui.theme.danger), error.as_str());
+                        }
+                        if banner.offers_replace {
+                            write_replace_button(ui, &settings.update);
+                        }
                     });
                 }
                 write_home_header(ui);
@@ -1952,15 +1994,17 @@ fn write_install_setting(
     installation: &Installation,
     update: &UpdateStatus,
 ) -> bool {
-    let exe = match installation {
-        Installation::Unavailable => return false,
-        Installation::NotInstalled { exe } | Installation::AnotherCopy { exe } | Installation::ThisCopy { exe } => exe,
+    let Some(exe) = installation.installed_exe() else {
+        return false;
     };
     let dir = exe.parent().unwrap_or(exe).display().to_string();
     let notes = match installation {
         Installation::ThisCopy { .. } => [format!("This copy runs from {dir}"), UNINSTALL_NOTE.to_owned()],
-        Installation::AnotherCopy { .. } => [
-            format!("A copy is installed in {dir}"),
+        Installation::AnotherCopy { version, .. } => [
+            match version {
+                Some(version) => format!("nak {version} is installed in {dir}"),
+                None => format!("A copy is installed in {dir}"),
+            },
             "Uninstall removes that copy, and the settings stay".to_owned(),
         ],
         _ => [format!("Copies nak to {dir}"), INSTALL_NOTE.to_owned()],
@@ -1974,11 +2018,23 @@ fn write_install_setting(
                 let label = format_install_label(update.is_installing_copy);
                 write_button(ui, INSTALL, label, !update.is_busy());
             }
-            Installation::AnotherCopy { .. } => write_button(ui, UNINSTALL, "Uninstall", true),
+            Installation::AnotherCopy { .. } => {
+                write_replace_button(ui, update);
+                write_button(ui, UNINSTALL, "Uninstall", !update.is_busy());
+            }
             _ => {}
         }
     });
     true
+}
+
+fn write_replace_button(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
+    let label = if update.is_installing_copy {
+        "Replacing..."
+    } else {
+        "Replace with this copy"
+    };
+    write_button(ui, REPLACE_INSTALLED, label, !update.is_busy());
 }
 
 // A section and each of its rows take the id of their title, the place a button that sends the person to one setting
@@ -2313,9 +2369,72 @@ mod tests {
         }
     }
 
-    // Catches an Install or Uninstall button on the installed copy, an Install button once a copy is installed, a row that
-    // does not name that folder, a move button for a folder named by --data-dir, and a move button that names the other
-    // direction
+    // Catches a banner of a copy for the same version or without a version file, a banner that names the two versions
+    // the wrong way round, a home banner without its Replace button or with one that offers an older copy, a Replace
+    // that stays on while a job runs, and the error of a Replace that the home page does not show
+    #[test]
+    fn the_home_page_offers_a_newer_copy_in_place_of_the_installed_one() {
+        let collect = |settings: &SettingsState| {
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0);
+            HostPage::Home.build(&mut ui, settings, &mut DeterministicAtlas::default());
+            let has_replace = (solver.elements().iter()).any(|element| {
+                find_settings_action(element.id, &settings.values) == Some(SettingsAction::ReplaceInstalled)
+            });
+            let texts: Vec<String> = (0..solver.elements().len())
+                .map(|index| solver.element_text(index).to_owned())
+                .collect();
+            (has_replace, texts)
+        };
+        let running = ReleaseVersion::parse(APP_VERSION).unwrap();
+        let older = ReleaseVersion {
+            major: 0,
+            minor: 0,
+            patch: 0,
+        };
+        let newer = ReleaseVersion {
+            major: u16::MAX,
+            minor: 0,
+            patch: 0,
+        };
+        let exe = PathBuf::from("nak.exe");
+        let mut settings = SettingsState::default();
+        for version in [None, Some(running)] {
+            settings.installation = Installation::AnotherCopy {
+                exe: exe.clone(),
+                version,
+            };
+            assert!(build_copy_banner(&settings.installation).is_none());
+            assert!(!collect(&settings).0);
+        }
+
+        settings.installation = Installation::AnotherCopy {
+            exe: exe.clone(),
+            version: Some(older),
+        };
+        let (has_replace, texts) = collect(&settings);
+        assert!(has_replace);
+        let text = format!("nak 0.0.0 is installed on this computer, and this copy is nak {running}.");
+        assert!(texts.contains(&text));
+        settings.update.is_installing_copy = true;
+        assert!(!collect(&settings).0);
+        settings.update.is_installing_copy = false;
+        settings.replace_error = Some("the exe is held".to_owned());
+        assert!(collect(&settings).1.iter().any(|text| text == "the exe is held"));
+
+        settings.installation = Installation::AnotherCopy {
+            exe: exe.clone(),
+            version: Some(newer),
+        };
+        let (has_replace, texts) = collect(&settings);
+        assert!(!has_replace);
+        let text = format!("This copy is nak {running}, older than the nak {newer} installed on this computer.");
+        assert!(texts.contains(&text));
+    }
+
+    // Catches an Install, Replace or Uninstall button on the installed copy, an Install button once a copy is installed,
+    // a Replace or Uninstall that stays on while a job runs, a row that does not name that folder, a move button for a
+    // folder named by --data-dir, and a move button that names the other direction
     #[test]
     fn the_install_row_and_the_move_button_show_only_where_they_can_act() {
         let collect = |settings: &SettingsState| {
@@ -2327,7 +2446,10 @@ mod tests {
                 .filter(|action| {
                     matches!(
                         action,
-                        SettingsAction::Install | SettingsAction::Uninstall | SettingsAction::MoveDataDir
+                        SettingsAction::Install
+                            | SettingsAction::ReplaceInstalled
+                            | SettingsAction::Uninstall
+                            | SettingsAction::MoveDataDir
                     )
                 })
                 .collect();
@@ -2346,8 +2468,11 @@ mod tests {
                 &[SettingsAction::Install][..],
             ),
             (
-                Installation::AnotherCopy { exe: exe.clone() },
-                &[SettingsAction::Uninstall],
+                Installation::AnotherCopy {
+                    exe: exe.clone(),
+                    version: None,
+                },
+                &[SettingsAction::ReplaceInstalled, SettingsAction::Uninstall],
             ),
             (Installation::ThisCopy { exe: exe.clone() }, &[]),
         ] {
@@ -2356,6 +2481,13 @@ mod tests {
             assert_eq!(actions, buttons);
             assert!(texts.iter().any(|text| text.contains(&dir)));
         }
+        settings.installation = Installation::AnotherCopy {
+            exe: exe.clone(),
+            version: None,
+        };
+        settings.update.is_installing_copy = true;
+        assert_eq!(collect(&settings).0, []);
+        settings.update.is_installing_copy = false;
 
         let default_dir = || find_data_dir(None, None, None, Some(Path::new("home"))).unwrap();
         let portable_dir = || find_move_target(&default_dir(), Some(Path::new("program")), None).unwrap();

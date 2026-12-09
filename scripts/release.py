@@ -24,6 +24,9 @@ ARCHIVE_DOCS = (
     "licenses/MIT",
     "licenses/Apache-2.0",
 )
+STATIC_CRT_TARGET_SUFFIX = "windows-msvc"
+STATIC_CRT_FLAG = "-Ctarget-feature=+crt-static"
+CRT_DLL_NAME = b"vcruntime140"
 TEST_SEAM_PREFIX = b"NAK_E2E_"
 CONTEXT_BYTES = 120
 ZLIB_LEVEL = 9
@@ -47,7 +50,10 @@ def main():
     seams = commands.add_parser("check-test-seams", help="fail when a file holds the test seams of update-e2e-test")
     seams.add_argument("--target", help="add nak, nakd and nak-pack of this target")
     seams.add_argument("files", nargs="*", type=Path)
-    package = commands.add_parser("package", help="write the archive and the .zlib of one target")
+    runtime = commands.add_parser("check-runtime", help="fail when a file needs the Visual C++ runtime DLL")
+    runtime.add_argument("--target", help="add nak, nakd and nak-pack of this target")
+    runtime.add_argument("files", nargs="*", type=Path)
+    package =commands.add_parser("package", help="write the archive and the .zlib of one target")
     package.add_argument("--target", required=True)
     package.add_argument("--label", required=True)
     package.add_argument("--out", required=True, type=Path)
@@ -65,6 +71,8 @@ def main():
             return check_paths(args.files + list_target_binaries(args.target))
         elif args.command == "check-test-seams":
             return check_test_seams(args.files + list_target_binaries(args.target))
+        elif args.command == "check-runtime":
+            return check_runtime(args.files + list_target_binaries(args.target))
         elif args.command == "package":
             write_package(args.target, args.label, args.out)
         elif args.command == "guests":
@@ -119,6 +127,8 @@ def build_binaries(target, tagged):
     flags = read_existing_rustflags(env)
     for path, name in sorted(find_remaps().items(), key=lambda item: len(str(item[0]))):
         flags.append(f"--remap-path-prefix={path}={name}")
+    if target.endswith(STATIC_CRT_TARGET_SUFFIX):
+        flags.append(STATIC_CRT_FLAG)
     env.pop("RUSTFLAGS", None)
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     if tagged:
@@ -166,6 +176,20 @@ def check_test_seams(files):
             print(f"{file}: update-e2e-test seam {text}")
         print(f"{file}: {len(hits)} string(s) of the update-e2e-test feature")
         failures += len(hits)
+    return 1 if failures else 0
+
+
+def check_runtime(files):
+    if not files:
+        raise ReleaseError("check-runtime needs a file or --target")
+    failures = 0
+    for file in files:
+        start = file.read_bytes().lower().find(CRT_DLL_NAME)
+        if start == -1:
+            print(f"{file}: the C runtime is linked in")
+        else:
+            print(f"{file}: needs {CRT_DLL_NAME.decode()}.dll, which a clean Windows does not have")
+            failures += 1
     return 1 if failures else 0
 
 

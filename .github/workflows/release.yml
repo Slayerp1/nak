@@ -78,6 +78,9 @@ jobs:
       - name: Look for the test seams of the updater in the binaries
         run: python scripts/release.py check-test-seams --target $env:TARGET
 
+      - name: Look for the Visual C++ runtime DLL in the imports
+        run: python scripts/release.py check-runtime --target $env:TARGET
+
       - name: Package
         run: python scripts/release.py package --target $env:TARGET --label $env:LABEL --out dist
 

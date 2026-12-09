@@ -829,21 +829,26 @@ struct IoLoop {
     router_pool         : Arc<WorkerPool<RouterJob>>,
     completions         : CompletionSender,
     completion_rx       : CompletionReceiver,
+
     udp                 : Vec<UdpPort>,
     udp_queued          : Vec<bool>,
     ready_udp           : VecDeque<usize>,
     listeners           : Vec<Listener>,
     listener_queued     : Vec<bool>,
     ready_listeners     : VecDeque<usize>,
+
     links               : HashMap<Token, LoopLink>,
     ready_reads         : VecDeque<Token>,
     upstream_links      : HashMap<Token, UpstreamLink>,
     upstream_events     : VecDeque<Token>,
     idle_upstreams      : IdlePool,
+
     core                : ServerCore,
+
     recv_buffer         : Vec<u8>,
     send_buffer         : Vec<u8>,
     stream_buffer       : Vec<u8>,
+
     accept_paused_until : Option<Instant>,
     udp_paused_until    : Option<Instant>,
     is_primary          : bool,

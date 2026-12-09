@@ -82,16 +82,16 @@ mod tests {
             guest_us: 812.5,
             pass0_us: 40.5,
             solve_us: 300.0,
+            elements: 10_001,
             views_solve_us: 310.5,
             shell_us: 55.5,
+            total_primitives: 20_345,
             record_submit_us: 20.5,
             gpu_us: 150.5,
             frame_us: 1400.5,
             wait_us: 3.5,
             resizes: 7,
             frames_presented: 42,
-            elements: 10_001,
-            total_primitives: 20_345,
             ..FrameTimings::default()
         };
         let records = [

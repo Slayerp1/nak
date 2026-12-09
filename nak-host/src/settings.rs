@@ -224,21 +224,24 @@ pub struct HeldDataDir {
 #[derive(Default)]
 pub struct SettingsState {
     pub values          : Settings,
+    /// The zoom a drag on a zoom slider of the settings page shows until the release applies it.
+    pub dragged_zoom    : Option<SettingsAction>,
+    pub search_draft    : Option<SearchDraft>,
+
     pub data_dir        : Option<DataDir>,
-    pub crashes         : Option<CrashReports>,
+    pub move_target     : Option<DataDir>,
+    pub held_data_dir   : Option<HeldDataDir>,
+    pub first_run       : Option<FirstRun>,
+    /// The error of the last write of the saved keys, which a later write that passes clears.
+    pub pin_store_error : Option<String>,
+
     pub registration    : Registration,
     pub installation    : Installation,
     /// Whether the state reads and changes the registration and the installation of nak on the system.
     pub uses_system     : bool,
-    pub move_target     : Option<DataDir>,
-    /// The error of the last write of the saved keys, which a later write that passes clears.
-    pub pin_store_error : Option<String>,
-    /// The zoom a drag on a zoom slider of the settings page shows until the release applies it.
-    pub dragged_zoom    : Option<SettingsAction>,
-    pub search_draft    : Option<SearchDraft>,
-    pub first_run       : Option<FirstRun>,
-    pub held_data_dir   : Option<HeldDataDir>,
     pub update          : UpdateStatus,
+    pub crashes         : Option<CrashReports>,
+
     os_defaults    : Settings,
     seen_file      : SeenFile,
     text           : String,
@@ -250,8 +253,8 @@ impl SettingsState {
     pub fn read(os_defaults: Settings, data_dir: Option<DataDir>) -> Self {
         let mut state = Self {
             values: os_defaults.clone(),
-            os_defaults,
             data_dir,
+            os_defaults,
             ..Self::default()
         };
         state.error = state.read_file().err();

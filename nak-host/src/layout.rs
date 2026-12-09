@@ -1224,6 +1224,7 @@ pub struct CapturedFrame {
     elements           : Vec<CacheAlignedElement>,
     logical_elements   : Vec<CacheAlignedElement>,
     scale_permille     : u16,
+
     snap_text_offsets  : Vec<u32>,
     text_scratch       : String,
     rgba_scratch       : Vec<u8>,
@@ -1231,10 +1232,12 @@ pub struct CapturedFrame {
     encoded_leaves     : Vec<EncodedLeaf>,
     path_pictures      : Vec<PathPicture>,
     text_inputs        : Vec<TextInput>,
+
     ext_words          : Vec<u32>,
     ext_index          : Box<ExtIndex>,
     logical_ext_words  : Vec<u32>,
     device_px_elements : Vec<u32>,
+
     watched            : Vec<u32>,
     scroll_containers  : Vec<ScrollContainer>,
     scroll_anchors     : Vec<Anchor>,
@@ -1243,6 +1246,7 @@ pub struct CapturedFrame {
     top_layers         : Vec<TopLayer>,
     hover_anchors      : Vec<u32>,
     view_sized         : Vec<ViewSized>,
+
     title              : String,
     frame_bytes_used   : u32,
     output_flags       : u32,
@@ -1250,11 +1254,13 @@ pub struct CapturedFrame {
     redraw_at_us       : u64,
     wake_at_us         : u64,
     requested_focus    : u64,
+
     aligns_baselines   : bool,
     cq_nodes           : Vec<CqNode>,
     cq_font_px_26_6    : Vec<u32>,
     holds_cq_lengths   : bool,
     awaits_cq_nodes    : bool,
+
     has_cursor_hints   : bool,
     has_fit_content    : bool,
     has_flow_offsets   : bool,
@@ -1917,6 +1923,8 @@ pub struct LayoutSolver {
     frame               : CapturedFrame,
     scratch             : Vec<LayoutNodeScratch>,
     solved_node_count   : usize,
+    scale_permille      : u16,
+
     intrinsic           : Vec<IntrinsicNode>,
     child_width_maxima  : Vec<ChildWidthMaxima>,
     min_widths          : Vec<MinWidthNode>,
@@ -1924,18 +1932,26 @@ pub struct LayoutSolver {
     owners              : Vec<u32>,
     expand_h_indices    : Vec<u32>,
     measure_key         : Option<[i64; 2]>,
+
     place_key           : Option<PlaceKey>,
     visible_indices     : Vec<u32>,
     paint_order         : Vec<u32>,
     sticky_walk_indices : Vec<u32>,
     open_scrolls        : Vec<OpenScroll>,
+    layer_view          : [i32; 2],
+
     hover_chain         : Vec<u32>,
     is_hot_pressable    : bool,
+    shown_tooltip       : Option<TooltipTrigger>,
+    shown_anchor        : Option<u32>,
+    shown_layer_count   : u32,
+
     solved_field        : Option<SolvedField>,
     field_lines         : Vec<Range<usize>>,
     solved_caret        : Option<ClipRect>,
     preedit             : String,
     composed            : Option<ComposedField>,
+
     image_placements    : Vec<ImagePlacement>,
     encoded_draws       : Vec<[u32; 2]>,
     margin_pictures     : Vec<MarginPicture>,
@@ -1944,16 +1960,13 @@ pub struct LayoutSolver {
     margin_clips        : Vec<MarginClip>,
     margin_walk         : Vec<u32>,
     margin_solve        : u64,
-    #[cfg(test)]
-    margin_clip_count   : usize,
-    shown_tooltip       : Option<TooltipTrigger>,
-    shown_anchor        : Option<u32>,
-    shown_layer_count   : u32,
-    layer_view          : [i32; 2],
-    scale_permille      : u16,
+
     // @PERF Cold code alone reads the state of a compaction, and its 152 bytes inside the solver made the Passes 2..4 of the
     // dashboard 12 % slower in some processes and not in others
     compact             : Box<CompactState>,
+
+    #[cfg(test)]
+    margin_clip_count   : usize,
 }
 
 impl LayoutSolver {
@@ -7219,6 +7232,7 @@ struct Pass0Visitor<'a> {
     ext_words          : &'a [u32],
     snap_text_offsets  : &'a mut Vec<u32>,
     text_bytes         : &'a mut Vec<u8>,
+
     rgba_scratch       : &'a mut Vec<u8>,
     encoded_pictures   : &'a mut Vec<EncodedPicture>,
     encoded_leaves     : &'a mut Vec<EncodedLeaf>,
@@ -7227,6 +7241,7 @@ struct Pass0Visitor<'a> {
     path_slots_by_key  : HashMap<[u32; 2], u32>,
     paths_by_hash      : HashMap<u64, u32>,
     images             : &'a mut EncodedImages,
+
     text_inputs        : &'a mut Vec<TextInput>,
     scroll_containers  : &'a mut Vec<ScrollContainer>,
     stickies           : &'a mut Vec<StickyNode>,
@@ -7235,9 +7250,11 @@ struct Pass0Visitor<'a> {
     view_sized         : &'a mut Vec<ViewSized>,
     optionals          : &'a mut Vec<u32>,
     links              : &'a mut Vec<FrameLink>,
+
     readable_tail      : u32,
     dropped_text_bytes : usize,
     has_invalid_text   : bool,
+
     awaits_cq_nodes    : bool,
     has_cursor_hints   : bool,
     has_fit_content    : bool,

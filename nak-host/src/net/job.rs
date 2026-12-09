@@ -100,31 +100,34 @@ pub(super) struct Sent {
 #[rustfmt::skip]
 pub(super) struct Job {
     pub(super) ticket         : u64,
+    pub(super) kind           : JobKind,
     pub(super) started        : Instant,
     /// The deadline of the answer, which an `OK` head of a stream clears.
     pub(super) deadline       : Option<Instant>,
-    pub(super) sent           : Option<Sent>,
-    pub(super) tx_bytes       : usize,
-    pub(super) rx_bytes       : usize,
-    pub(super) first_byte_at  : Option<Instant>,
-    pub(super) has_retried    : bool,
-    pub(super) is_reraced     : bool,
     /// Backoff deadline before a `Busy` retry may be sent.
     pub(super) retry_at       : Option<Instant>,
     pub(super) busy_retries   : u32,
+    pub(super) has_retried    : bool,
+    pub(super) is_reraced     : bool,
     /// True for a fully sent `ACTION` kept alive briefly after its instance dropped without reporting a completion.
     pub(super) is_orphaned    : bool,
+    /// True for the query of the route that came behind its image, until a guest claims it.
+    pub(super) is_prefetch    : bool,
+
+    pub(super) sent           : Option<Sent>,
     /// Expected publisher key (`guest.key` on calls) verified on the connection before sending.
     pub(super) pin            : Option<PinExpectation>,
     /// Transport used on the most recent send, setting `CQE_DEGRADED` when a call ran over TCP.
     pub(super) last_transport : Option<Transport>,
-    /// Connection round-trip estimate from the latest send or response, in microseconds.
-    pub(super) rtt_us         : u64,
-    /// True for the query of the route that came behind its image, until a guest claims it.
-    pub(super) is_prefetch    : bool,
     /// Cached image whose hash this load sends, retained until the response settles so cache eviction cannot drop its bytes.
     pub(super) cached_image   : Option<Arc<CachedImage>>,
-    pub(super) kind           : JobKind,
+
+    pub(super) tx_bytes       : usize,
+    pub(super) rx_bytes       : usize,
+    pub(super) first_byte_at  : Option<Instant>,
+    /// Connection round-trip estimate from the latest send or response, in microseconds.
+    pub(super) rtt_us         : u64,
+
     route       : String,
     head        : Vec<u8>,
     body        : Option<Body>,
@@ -141,23 +144,23 @@ impl Job {
         };
         Self {
             ticket,
+            kind,
             started: now,
             deadline: Some(deadline),
+            retry_at: None,
+            busy_retries: 0,
+            has_retried: false,
+            is_reraced: false,
+            is_orphaned: false,
+            is_prefetch: false,
             sent: None,
+            pin: None,
+            last_transport: None,
+            cached_image: None,
             tx_bytes: 0,
             rx_bytes: 0,
             first_byte_at: None,
-            has_retried: false,
-            is_reraced: false,
-            retry_at: None,
-            busy_retries: 0,
-            is_orphaned: false,
-            pin: None,
-            last_transport: None,
             rtt_us: 0,
-            is_prefetch: false,
-            cached_image: None,
-            kind,
             route: route.to_owned(),
             head: Vec::new(),
             body: None,

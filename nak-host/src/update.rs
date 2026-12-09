@@ -295,23 +295,27 @@ pub struct UpdaterReplies {
 pub struct Updater {
     keys             : TrustedKeys,
     source           : Arc<dyn ReleaseSource>,
+    policy           : Option<UpdatePolicy>,
+    data_dir         : Option<DataDir>,
+
     wake             : WakeProxy,
     gate             : SwapGate,
     reply_sender     : Sender<JobReply>,
     replies          : Receiver<JobReply>,
-    policy           : Option<UpdatePolicy>,
-    data_dir         : Option<DataDir>,
+
     is_started       : bool,
     has_checked      : bool,
     is_checking      : bool,
-    install_job      : Option<InstallJob>,
-    install          : InstallActivity,
     state            : UpdateState,
     seen_state       : SeenFile,
     write_error      : Option<String>,
     manifest         : Option<VerifiedManifest>,
     refused_manifest : Option<VerifiedManifest>,
     status           : UpdateStatus,
+
+    install_job      : Option<InstallJob>,
+    install          : InstallActivity,
+
     #[cfg(test)]
     startup_tasks    : Option<thread::JoinHandle<()>>,
 }
@@ -322,23 +326,23 @@ impl Updater {
         Self {
             keys,
             source,
+            policy: None,
+            data_dir: None,
             wake,
             gate: SwapGate::default(),
             reply_sender,
             replies,
-            policy: None,
-            data_dir: None,
             is_started: false,
             has_checked: false,
             is_checking: false,
-            install_job: None,
-            install: InstallActivity::Idle,
             state: UpdateState::default(),
             seen_state: SeenFile::Unread,
             write_error: None,
             manifest: None,
             refused_manifest: None,
             status: UpdateStatus::default(),
+            install_job: None,
+            install: InstallActivity::Idle,
             #[cfg(test)]
             startup_tasks: None,
         }

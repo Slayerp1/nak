@@ -643,19 +643,23 @@ struct Options {
     out           : Option<PathBuf>,
     title         : Option<String>,
     description   : Option<String>,
+
+    manifest_path : Option<PathBuf>,
+    packages      : Vec<String>,
+    bins          : Vec<String>,
+
+    sym           : Option<PathBuf>,
+    build         : Option<String>,
+
     server_key    : Option<PathBuf>,
     server_pubkey : Option<String>,
     sans          : Vec<String>,
     days          : Option<String>,
-    sym           : Option<PathBuf>,
-    build         : Option<String>,
+
+    release       : Option<String>,
     changelog     : Option<PathBuf>,
     endorsement   : Option<PathBuf>,
     signer_pubkey : Option<String>,
-    release       : Option<String>,
-    manifest_path : Option<PathBuf>,
-    packages      : Vec<String>,
-    bins          : Vec<String>,
 }
 
 impl Options {

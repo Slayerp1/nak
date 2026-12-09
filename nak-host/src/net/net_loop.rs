@@ -122,26 +122,30 @@ pub(crate) struct NetLoop {
     poll             : Poll,
     waker            : Arc<Waker>,
     commands         : Receiver<Command>,
-    lookups          : Receiver<Lookup>,
-    lookup_sender    : Sender<Lookup>,
     results          : Sender<NetEvent>,
     wake             : WakeProxy,
+    /// Set once `Stop` arrives so the loop drains remaining orphaned `ACTION` streams and exits.
+    is_stopping      : bool,
+
+    lookups          : Receiver<Lookup>,
+    lookup_sender    : Sender<Lookup>,
+
     transports       : Transports,
     udp              : [Option<UdpEndpoint>; 2],
     udp_paused_until : Option<Instant>,
+    ready_udp        : VecDeque<usize>,
+    configs          : ConfigCache,
     /// Wall-clock time of the delegation checks, which a simulated network moves by hand.
     clock            : Arc<dyn Clock>,
-    configs          : ConfigCache,
+
     origins          : HashMap<OriginKey, Origin>,
     closing          : Vec<QuicConn>,
     next_token       : usize,
-    buffers          : Buffers,
     ready_reads      : VecDeque<Token>,
-    ready_udp        : VecDeque<usize>,
+    buffers          : Buffers,
     /// Samples a `Busy` retry delay up to the given cap (overridden in deterministic tests).
     draw_wait        : fn(Duration) -> Duration,
-    /// Set once `Stop` arrives so the loop drains remaining orphaned `ACTION` streams and exits.
-    is_stopping      : bool,
+
     /// Set on a simulated network, whose races wait for the attempt a test hands in between turns.
     #[cfg(test)]
     is_simulated     : bool,
@@ -165,28 +169,28 @@ impl NetLoop {
             poll,
             waker,
             commands,
-            lookups,
-            lookup_sender,
             results,
             wake,
+            is_stopping: false,
+            lookups,
+            lookup_sender,
             transports,
             udp: [None, None],
             udp_paused_until: None,
+            ready_udp: VecDeque::new(),
             configs: ConfigCache::new(Arc::clone(&clock)),
             clock,
             origins: HashMap::new(),
             closing: Vec::new(),
             next_token: FIRST_TCP,
+            ready_reads: VecDeque::new(),
             buffers: Buffers {
                 recv: vec![0; UDP_RECV_BUFFER_BYTES],
                 send: Vec::new(),
                 tcp_read: vec![0; TCP_READ_BUFFER_BYTES],
                 scratch: vec![0; TLS_MUX_SCRATCH_BYTES],
             },
-            ready_reads: VecDeque::new(),
-            ready_udp: VecDeque::new(),
             draw_wait: draw_random_wait,
-            is_stopping: false,
             #[cfg(test)]
             is_simulated: false,
             #[cfg(test)]

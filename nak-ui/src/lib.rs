@@ -296,26 +296,31 @@ pub struct Ui<S> {
     /// The colors the components take, `Theme::MOCHA` at the start of every frame. A guest that sets another `&'static Theme`
     /// changes the components written after it.
     pub theme            : &'static Theme,
+
     sink                 : S,
     count                : u32,
     current_parent       : u32,
     overflow             : bool,
+
     redraw_requested     : bool,
     redraw_at_us         : u64,
     wake_at_us           : u64,
     capture_requested    : bool,
     hover_wake_requested : bool,
+
     hover_ids            : [u64; FRAME_HOVER_IDS],
     pressed_id           : u64,
     focused_id           : u64,
     has_text_edit        : bool,
     requested_focus      : u64,
     title                : WrittenText,
+
     component_paints     : [u32; COMPONENT_PAINTS],
     painted_theme        : &'static Theme,
     disabled_cursor_ext  : u32,
     tooltip_ext          : u32,
     path_record          : PathRecord,
+
     viewport             : [u16; 2],
     valid_ranges         : [ValidRange; 2],
 }

@@ -408,20 +408,24 @@ pub(crate) struct ServerCore {
     backends           : Backends,
     public             : Option<PublicConfigs>,
     jobs               : JobQueues,
+
     endpoint           : Endpoint,
     quic               : HashMap<ConnectionHandle, QuicPeer, BuildHasherDefault<IdHasher>>,
     next_quic_gen      : u64,
     /// Active QUIC connections with pending transmits, rotated one batch per `poll_transmit` call for fairness.
     ready_quic         : VecDeque<(ConnectionHandle, u64)>,
     received_quic      : Vec<ConnectionHandle>,
+
     links              : HashMap<LinkId, LinkPeer>,
     next_link_id       : usize,
     ready_links        : VecDeque<LinkId>,
     credit_paused      : BTreeSet<LinkId>,
+
     timers             : BTreeSet<(Instant, PeerId)>,
     endpoint_replies   : VecDeque<(Transmit, Vec<u8>)>,
     next_from_endpoint : bool,
     scratch            : Box<[u8]>,
+
     #[cfg(test)]
     quic_drives        : usize,
 }

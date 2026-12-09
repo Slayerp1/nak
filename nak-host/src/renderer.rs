@@ -174,22 +174,26 @@ pub struct VulkanBase {
     driver_info         : String,
     device              : Device,
     queue               : vk::Queue,
+
     shader              : vk::ShaderModule,
     pipeline_layout     : vk::PipelineLayout,
     pipeline            : vk::Pipeline,
     pipeline_format     : vk::Format,
+
     ring                : MappedBuffer,
     atlas               : MappedBuffer,
     images              : ImageStore,
+
     command_pool        : vk::CommandPool,
     command_buffers     : [vk::CommandBuffer; FRAMES_IN_FLIGHT],
     timeline            : vk::Semaphore,
     next_submit         : u64,
     has_frame_request   : bool,
     acquire_semaphores  : [vk::Semaphore; FRAMES_IN_FLIGHT],
+    is_gpu_stuck        : bool,
+
     timestamps          : Option<vk::QueryPool>,
     timestamp_period_ns : f32,
-    is_gpu_stuck        : bool,
 }
 
 impl VulkanBase {
@@ -387,9 +391,9 @@ impl VulkanBase {
             next_submit: 1,
             has_frame_request: false,
             acquire_semaphores,
+            is_gpu_stuck: false,
             timestamps,
             timestamp_period_ns: gpu.timestamp_period,
-            is_gpu_stuck: false,
         })
     }
 
@@ -583,6 +587,7 @@ impl Drop for VulkanBase {
 pub struct Renderer {
     base                    : VulkanBase,
     window                  : Arc<Window>,
+
     surface_loader          : khr::surface::Instance,
     surface                 : vk::SurfaceKHR,
     swapchain_loader        : khr::swapchain::Device,
@@ -591,13 +596,16 @@ pub struct Renderer {
     image_views             : Vec<vk::ImageView>,
     render_finished         : Vec<vk::Semaphore>,
     format                  : vk::SurfaceFormatKHR,
+    extent                  : vk::Extent2D,
+    swapchain_is_stale      : bool,
+
     present_mode            : vk::PresentModeKHR,
     swapchain_present_mode  : vk::PresentModeKHR,
     supported_present_modes : Vec<vk::PresentModeKHR>,
-    extent                  : vk::Extent2D,
-    swapchain_is_stale      : bool,
+
     slot_is_open            : bool,
     timestamps_pending      : [bool; FRAMES_IN_FLIGHT],
+
     gpu_time_us             : f64,
     record_submit_us        : f64,
     wait_us                 : f64,
@@ -624,11 +632,11 @@ impl Renderer {
             image_views: Vec::new(),
             render_finished: Vec::new(),
             format: vk::SurfaceFormatKHR::default(),
+            extent: vk::Extent2D::default(),
+            swapchain_is_stale: true,
             present_mode,
             swapchain_present_mode: present_mode,
             supported_present_modes: Vec::new(),
-            extent: vk::Extent2D::default(),
-            swapchain_is_stale: true,
             slot_is_open: false,
             timestamps_pending: [false; FRAMES_IN_FLIGHT],
             gpu_time_us: 0.0,

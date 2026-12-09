@@ -442,17 +442,21 @@ pub(crate) struct ServerSizing {
     pub(crate) io_workers            : usize,
     pub(crate) disk_workers          : usize,
     pub(crate) router_workers        : usize,
+
     pub(crate) max_router_jobs       : usize,
     pub(crate) max_links             : usize,
     pub(crate) max_open_files        : usize,
     pub(crate) max_upstream_sockets  : usize,
     /// The idle sockets that one I/O thread keeps for each upstream address.
     pub(crate) idle_upstream_sockets : usize,
+    pub(crate) address_share         : AddressShare,
+
     pub(crate) ticket_capacity       : usize,
     pub(crate) expected_token_uses   : u64,
-    pub(crate) address_share         : AddressShare,
+
     role                    : ServerRole,
     max_connections         : usize,
+
     open_file_limit         : Option<u64>,
     wanted_fds              : usize,
     wanted_upstream_sockets : usize,
@@ -656,9 +660,9 @@ impl ServerSizing {
             max_open_files: fitted.open_files,
             max_upstream_sockets: fitted.upstream_sockets,
             idle_upstream_sockets,
+            address_share,
             ticket_capacity: BASE_SESSION_TICKETS.saturating_mul(memory_scale),
             expected_token_uses: BASE_TOKEN_USES.saturating_mul(memory_scale as u64),
-            address_share,
             role,
             max_connections: limits.max_connections,
             open_file_limit,

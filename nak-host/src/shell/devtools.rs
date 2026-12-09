@@ -348,8 +348,8 @@ impl TimingWindow {
         let frames = f64::from(self.frames);
         let sum = &self.sum;
         self.shown = FrameTimings {
-            guest_us: sum.guest_us / frames,
             guest_fuel: sum.guest_fuel,
+            guest_us: sum.guest_us / frames,
             pass0_us: sum.pass0_us / frames,
             solve_us: sum.solve_us / frames,
             views_solve_us: sum.views_solve_us / frames,
@@ -1587,11 +1587,11 @@ mod tests {
 
     fn build_window_timings(frame_us: f64, instructions: u32, instruction_limit: u32) -> FrameTimings {
         FrameTimings {
-            guest_us: frame_us * 0.5,
             guest_fuel: RenderFuel {
                 instructions,
                 instruction_limit,
             },
+            guest_us: frame_us * 0.5,
             pass0_us: frame_us * 0.25,
             solve_us: frame_us * 0.75,
             views_solve_us: frame_us * 1.5,
@@ -1633,8 +1633,8 @@ mod tests {
                 instructions: MAX_FIRST_FRAME_INSTRUCTIONS,
                 instruction_limit: MAX_FIRST_FRAME_INSTRUCTIONS,
             },
-            wait_us: 1_000_000.0,
             dropped_primitives: 1,
+            wait_us: 1_000_000.0,
             present_mode: "Mailbox",
             ..FrameTimings::default()
         };

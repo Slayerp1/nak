@@ -94,15 +94,18 @@ pub struct FrameTimings {
     pub solve_us           : f64,
     pub elements           : usize,
     pub primitives         : usize,
+
     pub views              : usize,
     pub views_solve_us     : f64,
     pub shell_us           : f64,
+
     pub total_primitives   : usize,
     pub dropped_primitives : usize,
     pub uploaded_bytes     : usize,
     pub staging_slot_bytes : usize,
     pub record_submit_us   : f64,
     pub gpu_us             : f64,
+
     pub frame_us           : f64,
     pub wait_us            : f64,
     pub present_mode       : &'static str,
@@ -136,32 +139,25 @@ pub struct RenderDeadlines {
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct InputState {
-    pub scrolls             : ScrollStates,
-    /// The innermost scroll container of the element the last press in the page or the last Tab reached, which the
-    /// scroll keys move first.
-    pub key_scroll_id       : Option<u64>,
+    pub queue               : InputQueue,
+    pub input_flags         : u32,
+    pub pending_click       : Option<u64>,
+    pub pressed_id          : u64,
+    /// True when discrete user input (click, key press, or field submit) reached the guest since its last route push,
+    /// allowing the next `OP_NAVIGATE_ROUTE` to push a history entry. Cleared by Host navigations and loads.
+    pub has_push_activation : bool,
+
     /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
     pub hover_ids           : [u64; FRAME_HOVER_IDS],
-    pub input_flags         : u32,
-    /// The `focused_id` of the last frame sent to the guest.
-    pub sent_focused_id     : u64,
-    pub selection           : Option<TextSelection>,
-    pub field_edit          : Option<FieldEdit>,
-    /// The edits and the Enters of the fields the focus left before a `render()` carried them, oldest first, each sent
-    /// ahead of the field with focus.
-    pub departed_edits      : VecDeque<FieldEdit>,
-    pub queue               : InputQueue,
+    /// When the tooltips of the frame show, with no `render()`.
+    pub tooltips            : TooltipState,
+
     /// The element other than a text input that has the keyboard focus, or 0.
     pub keyboard_focus      : u64,
     /// The element the keyboard moved the focus to, drawn with the focus ring, or 0.
     pub focus_ring_id       : u64,
-    pub pending_click       : Option<u64>,
-    /// True when discrete user input (click, key press, or field submit) reached the guest since its last route push,
-    /// allowing the next `OP_NAVIGATE_ROUTE` to push a history entry. Cleared by Host navigations and loads.
-    pub has_push_activation : bool,
-    pub pressed_id          : u64,
-    /// When the tooltips of the frame show, with no `render()`.
-    pub tooltips            : TooltipState,
+    /// The `focused_id` of the last frame sent to the guest.
+    pub sent_focused_id     : u64,
     /// The anchor of the top layer of the placement 5 that holds the focus, which takes the focus when the guest closes
     /// that layer, or 0.
     pub focus_anchor_id     : u64,
@@ -171,6 +167,17 @@ pub struct InputState {
     /// The anchor of the top layer with the focus when that anchor held `link_focus` as the layer took the focus, which
     /// Esc gives the link focus back to, or 0.
     pub link_anchor_id      : u64,
+
+    pub selection           : Option<TextSelection>,
+    pub field_edit          : Option<FieldEdit>,
+    /// The edits and the Enters of the fields the focus left before a `render()` carried them, oldest first, each sent
+    /// ahead of the field with focus.
+    pub departed_edits      : VecDeque<FieldEdit>,
+
+    pub scrolls             : ScrollStates,
+    /// The innermost scroll container of the element the last press in the page or the last Tab reached, which the
+    /// scroll keys move first.
+    pub key_scroll_id       : Option<u64>,
 }
 
 pub struct FieldEdit {
@@ -237,56 +244,62 @@ pub struct LoadBanner {
 pub struct View {
     pub input      : InputState,
     pub bar_reveal : BarReveal,
+
     source                  : ViewSource,
-    solver                  : LayoutSolver,
-    state                   : ViewState,
-    has_unsolved_frame      : bool,
-    slow_jobs               : u8,
-    avg_job_us              : f64,
-    solved_hot_index        : Option<u32>,
-    solve_cache             : SolveCache,
-    input_bytes             : Vec<u8>,
-    sqes                    : SqeList,
-    focus_ring_index        : Option<usize>,
-    watches                 : Vec<WatchEntry>,
-    sent_watches            : Vec<WatchEntry>,
-    has_unsent_watch        : bool,
-    sent_viewport           : [u16; 2],
-    sent_scale              : u16,
-    wake_at_us              : u64,
-    has_due_wake            : bool,
-    redraw_at_us            : u64,
-    output_flags            : u32,
-    is_hidden               : bool,
-    /// When the View hid last, so the copies of the pictures of the View hidden longest leave first.
-    hidden_at               : Option<Instant>,
-    /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
-    guest_sees_hidden       : bool,
-    last_hidden_run_at_us   : u64,
-    /// The zoom the user gave this pane in percent, or `None` while it follows the default zoom of the settings.
-    zoom_pct                : Option<u16>,
-    /// Whether a press, a key or another input of the user came since the last job, so the job that answers it draws at
-    /// once when it comes back past the deadline.
-    has_immediate_input     : bool,
     serial                  : u64,
     frame_serial            : u64,
-    image_decodes           : ImageDecodes,
+    state                   : ViewState,
     history                 : History,
     pending_load            : Option<PendingLoad>,
     load_banner             : Option<LoadBanner>,
+    /// True for app2 behind app1 in the pending load of a View, until its commit.
+    is_staged               : bool,
     route_changes           : u32,
     told_route_changes      : u32,
+    /// Whether the last adopted frame told of the route of the guest dropped the reply of that route without a claim.
+    has_left_route_reply    : bool,
     console                 : ConsoleLog,
+
+    solver                  : LayoutSolver,
+    solve_cache             : SolveCache,
+    has_unsolved_frame      : bool,
+    solved_hot_index        : Option<u32>,
+    focus_ring_index        : Option<usize>,
+    /// The zoom the user gave this pane in percent, or `None` while it follows the default zoom of the settings.
+    zoom_pct                : Option<u16>,
     pending_scroll          : Option<PendingScroll>,
     held_scroll             : Option<ScrollTarget>,
     held_focus              : Option<HeldFocus>,
     /// The frames on screen that may start a hold, two from a frame with an input of the person and one after a navigation
     /// of the guest.
     hold_trigger_frames     : u8,
-    /// True for app2 behind app1 in the pending load of a View, until its commit.
-    is_staged               : bool,
-    /// Whether the last adopted frame told of the route of the guest dropped the reply of that route without a claim.
-    has_left_route_reply    : bool,
+
+    input_bytes             : Vec<u8>,
+    sqes                    : SqeList,
+    watches                 : Vec<WatchEntry>,
+    sent_watches            : Vec<WatchEntry>,
+    has_unsent_watch        : bool,
+    sent_viewport           : [u16; 2],
+    sent_scale              : u16,
+    output_flags            : u32,
+    /// Whether a press, a key or another input of the user came since the last job, so the job that answers it draws at
+    /// once when it comes back past the deadline.
+    has_immediate_input     : bool,
+
+    wake_at_us              : u64,
+    has_due_wake            : bool,
+    redraw_at_us            : u64,
+    slow_jobs               : u8,
+    avg_job_us              : f64,
+
+    is_hidden               : bool,
+    /// When the View hid last, so the copies of the pictures of the View hidden longest leave first.
+    hidden_at               : Option<Instant>,
+    /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
+    guest_sees_hidden       : bool,
+    last_hidden_run_at_us   : u64,
+
+    image_decodes           : ImageDecodes,
     has_passed_pixel_budget : bool,
     has_deferred_font_query : bool,
 }
@@ -319,9 +332,9 @@ impl View {
             GuestAddress::File { route, .. } => route.clone(),
             GuestAddress::Remote(_) => ROOT_ROUTE.to_owned(),
         };
+        let uses_jit = instance.uses_jit();
+        let has_native_code = instance.has_native_code();
         Self::from_source(ViewSource::Guest(Guest {
-            uses_jit: instance.uses_jit(),
-            has_native_code: instance.has_native_code(),
             instance: InstanceState::Ready {
                 instance: Box::new(instance),
                 spare_frame: CapturedFrame::default(),
@@ -329,18 +342,20 @@ impl View {
             },
             image,
             address,
-            static_title,
-            dynamic_title: String::new(),
-            fault_symbol: FaultSymbol::Unresolved,
-            sym_hash,
-            verify_us,
-            remote_load,
             key,
             route,
+            remote_load,
+            verify_us,
+            static_title,
+            dynamic_title: String::new(),
+            uses_jit,
+            has_native_code,
+            fault_symbol: FaultSymbol::Unresolved,
+            sym_hash,
             net: Some(GuestNet::new(None)),
-            paths: PathImages::default(),
-            requests: RequestLog::default(),
             rtt_us: 0,
+            requests: RequestLog::default(),
+            paths: PathImages::default(),
             hold: FrameHold::Armed,
         }))
     }
@@ -2693,52 +2708,53 @@ impl View {
 
     fn from_source(source: ViewSource) -> Self {
         let console = ConsoleLog::new(&source.format_console_label());
+        let history = History::new(source.to_entry());
         Self {
             input: InputState::default(),
             bar_reveal: BarReveal::None,
-            solver: LayoutSolver::new(),
+            source,
+            serial: NEXT_VIEW_SERIAL.fetch_add(1, Ordering::Relaxed),
+            frame_serial: 0,
             state: ViewState::Running { hot_frames: 0 },
-            has_unsolved_frame: false,
-            slow_jobs: 0,
-            avg_job_us: 0.0,
-            solved_hot_index: None,
+            history,
+            pending_load: None,
+            load_banner: None,
+            is_staged: false,
+            route_changes: 0,
+            told_route_changes: 0,
+            has_left_route_reply: false,
+            console,
+            solver: LayoutSolver::new(),
             solve_cache: SolveCache::default(),
+            has_unsolved_frame: false,
+            solved_hot_index: None,
+            focus_ring_index: None,
+            zoom_pct: None,
+            pending_scroll: None,
+            held_scroll: None,
+            held_focus: None,
+            hold_trigger_frames: 0,
             input_bytes: Vec::new(),
             sqes: SqeList::default(),
-            focus_ring_index: None,
             watches: Vec::new(),
             sent_watches: Vec::new(),
             has_unsent_watch: false,
             sent_viewport: [0; 2],
             sent_scale: DEFAULT_SCALE_PERMILLE,
+            output_flags: 0,
+            has_immediate_input: false,
             wake_at_us: 0,
             has_due_wake: false,
             redraw_at_us: 0,
-            output_flags: 0,
+            slow_jobs: 0,
+            avg_job_us: 0.0,
             is_hidden: false,
             hidden_at: None,
             guest_sees_hidden: false,
             last_hidden_run_at_us: 0,
-            zoom_pct: None,
-            has_immediate_input: false,
-            serial: NEXT_VIEW_SERIAL.fetch_add(1, Ordering::Relaxed),
-            frame_serial: 0,
             image_decodes: ImageDecodes::default(),
-            history: History::new(source.to_entry()),
-            pending_load: None,
-            load_banner: None,
-            route_changes: 0,
-            told_route_changes: 0,
-            console,
-            pending_scroll: None,
-            held_scroll: None,
-            held_focus: None,
-            hold_trigger_frames: 0,
-            is_staged: false,
-            has_left_route_reply: false,
             has_passed_pixel_budget: false,
             has_deferred_font_query: false,
-            source,
         }
     }
 
@@ -3727,23 +3743,27 @@ pub struct Guest {
     instance        : InstanceState,
     image           : Vec<u8>,
     address         : GuestAddress,
-    static_title    : Option<String>,
-    dynamic_title   : String,
-    fault_symbol    : FaultSymbol,
-    sym_hash        : Option<[u8; SYM_HASH_BYTES]>,
-    verify_us       : f64,
-    remote_load     : Option<RemoteLoad>,
-    uses_jit        : bool,
-    has_native_code : bool,
     key             : PublisherKey,
     route           : String,
+    remote_load     : Option<RemoteLoad>,
+    verify_us       : f64,
+
+    static_title    : Option<String>,
+    dynamic_title   : String,
+
+    uses_jit        : bool,
+    has_native_code : bool,
+    fault_symbol    : FaultSymbol,
+    sym_hash        : Option<[u8; SYM_HASH_BYTES]>,
+
     /// Main-thread request state for this instance, cleared when a View failure cancels active requests.
     net             : Option<GuestNet>,
-    paths           : PathImages,
-    /// Rolling DevTools call log for this instance, preserved across guest faults.
-    requests        : RequestLog,
     /// Latest observed connection round-trip time in microseconds.
     rtt_us          : u64,
+    /// Rolling DevTools call log for this instance, preserved across guest faults.
+    requests        : RequestLog,
+    paths           : PathImages,
+
     hold            : FrameHold,
 }
 
@@ -3837,23 +3857,23 @@ impl Guest {
             instance,
             context,
             input: Vec::new(),
+            completion_writes: Vec::new(),
+            is_hidden,
+            is_immediate: false,
+            result: Ok(RenderFuel::default()),
             frame: spare_frame,
             images,
-            result: Ok(RenderFuel::default()),
             pass0: Ok(()),
+            sqes: SqeList::default(),
+            header: HeaderOutput::default(),
+            hidden_title: String::new(),
+            route_count: None,
+            has_push_activation: false,
+            may_hold: false,
+            is_held: false,
             guest_us: 0.0,
             pass0_us: 0.0,
             cost_us: 0.0,
-            is_hidden,
-            is_immediate: false,
-            may_hold: false,
-            is_held: false,
-            sqes: SqeList::default(),
-            hidden_title: String::new(),
-            header: HeaderOutput::default(),
-            route_count: None,
-            has_push_activation: false,
-            completion_writes: Vec::new(),
         }
     }
 
@@ -3871,24 +3891,27 @@ pub struct RenderJob {
     instance            : Box<NakInstance>,
     context             : FrameContext,
     input               : Vec<u8>,
+    /// Drained completions with non-empty bodies to copy into the guest heap before `render()`.
+    completion_writes   : Vec<Completion>,
+    is_hidden           : bool,
+    is_immediate        : bool,
+
+    result              : Result<RenderFuel, GuestFault>,
     frame               : CapturedFrame,
     images              : EncodedImages,
-    result              : Result<RenderFuel, GuestFault>,
     pass0               : Result<(), LayoutError>,
+    sqes                : SqeList,
+    header              : HeaderOutput,
+    hidden_title        : String,
+    route_count         : Option<u32>,
+    has_push_activation : bool,
+
+    may_hold            : bool,
+    is_held             : bool,
+
     guest_us            : f64,
     pass0_us            : f64,
     cost_us             : f64,
-    is_hidden           : bool,
-    is_immediate        : bool,
-    may_hold            : bool,
-    is_held             : bool,
-    sqes                : SqeList,
-    hidden_title        : String,
-    header              : HeaderOutput,
-    route_count         : Option<u32>,
-    has_push_activation : bool,
-    /// Drained completions with non-empty bodies to copy into the guest heap before `render()`.
-    completion_writes   : Vec<Completion>,
 }
 
 impl RenderJob {

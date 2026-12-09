@@ -343,6 +343,7 @@ pub(crate) struct SharedLimits {
     max_ip_shard_entries   : usize,
     not_after              : u64,
     started                : Instant,
+
     memory_used            : AtomicUsize,
     waiting_request_bytes  : AtomicUsize,
     active_connections     : AtomicUsize,
@@ -353,13 +354,17 @@ pub(crate) struct SharedLimits {
     request_windows        : AtomicUsize,
     lines                  : PerGate<CacheAligned<ServerLine>>,
     active_heads           : AtomicU8,
+
     server_clock           : Clock,
     waiting_clock          : Clock,
     clock_book             : Mutex<ClockBook>,
     has_running_clock      : AtomicBool,
     clock_epoch            : AtomicU64,
+
     credit_waiting_workers : AtomicU64,
     worker_waits           : Box<[CacheAligned<WorkerWaits>]>,
+    wakers                 : OnceLock<Vec<Arc<Waker>>>,
+
     summary_armed          : AtomicBool,
     rejections             : Box<[CacheAligned<[AtomicU64; REJECTION_COUNT]>]>,
     accept_pauses          : AtomicU64,
@@ -372,10 +377,12 @@ pub(crate) struct SharedLimits {
     queued                 : PerGate<AtomicU64>,
     upstream_failures      : Mutex<Vec<UpstreamFailures>>,
     bound_rises            : Mutex<Vec<BoundRise>>,
-    wakers                 : OnceLock<Vec<Arc<Waker>>>,
+
     ip_hasher              : RandomState,
     per_ip                 : [CacheAligned<Mutex<HashMap<IpKey, IpEntry>>>; IP_SHARDS],
+
     housekeeping           : Mutex<Housekeeping>,
+
     #[cfg(test)]
     wake_counts            : Box<[AtomicUsize]>,
 }
@@ -444,6 +451,7 @@ impl SharedLimits {
             worker_waits: (0..sizing.io_workers)
                 .map(|_| CacheAligned(WorkerWaits::new()))
                 .collect(),
+            wakers: OnceLock::new(),
             summary_armed: AtomicBool::new(false),
             rejections: (0..sizing.io_workers)
                 .map(|_| CacheAligned(std::array::from_fn(|_| AtomicU64::new(0))))
@@ -458,7 +466,6 @@ impl SharedLimits {
             queued: PerGate::from_fn(|_| AtomicU64::new(0)),
             upstream_failures: Mutex::new(Vec::new()),
             bound_rises: Mutex::new(Vec::new()),
-            wakers: OnceLock::new(),
             ip_hasher: RandomState::new(),
             per_ip: std::array::from_fn(|_| CacheAligned(Mutex::new(HashMap::new()))),
             housekeeping: Mutex::new(Housekeeping {

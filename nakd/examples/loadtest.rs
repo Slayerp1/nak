@@ -228,17 +228,20 @@ struct Outcome {
     packets     : Packets,
 }
 
-/// The packets that the closed QUIC connections of a worker sent and lost, from the path stats of `quinn`.
-#[derive(Clone, Copy, Default)]
+/// The packets that the closed QUIC connections of a worker sent and lost, from the path stats of `quinn`, and the
+/// handshake time of each connection it opened.
+#[derive(Default)]
 struct Packets {
     sent: u64,
     lost: u64,
+    handshakes: Vec<f64>,
 }
 
 impl Packets {
     fn add(&mut self, other: Packets) {
         self.sent += other.sent;
         self.lost += other.lost;
+        self.handshakes.extend(other.handshakes);
     }
 }
 
@@ -505,6 +508,7 @@ impl Link for QuicLink {
         Packets {
             sent: path.sent_packets,
             lost: path.lost_packets,
+            handshakes: Vec::new(),
         }
     }
 }
@@ -826,7 +830,12 @@ fn exchange(
 ) -> Result<Reply, Failure> {
     let mut current = match link.take() {
         Some(current) => current,
-        None => connector.connect(options, deadline)?,
+        None => {
+            let started = Instant::now();
+            let current = connector.connect(options, deadline)?;
+            packets.handshakes.push(started.elapsed().as_secs_f64());
+            current
+        }
     };
     let result = current.exchange(request, head_len, keeps_all, deadline);
     if result.is_ok() && !options.is_new_conn {
@@ -900,6 +909,18 @@ fn format_summary(options: &Options, total: &mut Outcome) -> String {
             total.packets.sent, total.packets.lost
         ));
     }
+    let handshakes = &mut total.packets.handshakes;
+    handshakes.sort_by(f64::total_cmp);
+    let pick_handshake = |quantile: f64| {
+        let index = ((handshakes.len() as f64 * quantile) as usize).min(handshakes.len().saturating_sub(1));
+        handshakes.get(index).copied().unwrap_or(0.0) * 1e3
+    };
+    line.push_str(&format!(
+        " handshakes={} handshake_p50_ms={:.3} handshake_p95_ms={:.3}",
+        handshakes.len(),
+        pick_handshake(0.5),
+        pick_handshake(0.95)
+    ));
     if let Some(error) = &total.first_error {
         line.push_str(&format!(" first_error=\"{error}\""));
     }

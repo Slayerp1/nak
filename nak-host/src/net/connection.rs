@@ -39,6 +39,7 @@ pub(super) enum AttemptError {
     KeyMismatch,
     PinRefused(LoadError),
     Tls(String),
+    NotNakServer,
     Validity(ValidityRefusal),
     Connect(String),
     Refused(String),
@@ -50,6 +51,7 @@ impl AttemptError {
             Self::KeyMismatch => LoadError::KeyMismatch,
             Self::PinRefused(error) => error,
             Self::Tls(alert) => LoadError::Tls(alert),
+            Self::NotNakServer => LoadError::NotNakServer,
             Self::Validity(refusal) => LoadError::Validity(refusal),
             Self::Connect(reason) | Self::Refused(reason) => LoadError::Connect(reason),
         }
@@ -715,7 +717,8 @@ impl UdpEndpoint {
     }
 }
 
-/// Classifies a QUIC connection failure, mapping only locally generated `UnknownCA` alerts to `KeyMismatch`.
+/// Classifies a QUIC connection failure. A local `UnknownCA` is `KeyMismatch`, and a `HandshakeFailure` the server
+/// sent is `NotNakServer`.
 pub(super) fn classify_quic_error(error: &ConnectionError) -> AttemptError {
     let (code, is_local) = match error {
         ConnectionError::TransportError(error) => (u64::from(error.code), true),
@@ -727,6 +730,7 @@ pub(super) fn classify_quic_error(error: &ConnectionError) -> AttemptError {
     }
     match AlertDescription::from((code - CRYPTO_ERROR_CODES.start()) as u8) {
         AlertDescription::UnknownCA if is_local => AttemptError::KeyMismatch,
+        AlertDescription::HandshakeFailure if !is_local => AttemptError::NotNakServer,
         alert => AttemptError::Tls(format!("{alert:?}")),
     }
 }
@@ -737,6 +741,7 @@ pub(super) fn classify_tls_error(error: &rustls::Error) -> AttemptError {
         rustls::Error::InvalidCertificate(error) => {
             AttemptError::Tls(format!("{:?}", AlertDescription::from(error.clone())))
         }
+        rustls::Error::AlertReceived(AlertDescription::HandshakeFailure) => AttemptError::NotNakServer,
         rustls::Error::AlertReceived(alert) => AttemptError::Tls(format!("{alert:?}")),
         rustls::Error::NoApplicationProtocol => {
             AttemptError::Tls(format!("{:?}", AlertDescription::NoApplicationProtocol))

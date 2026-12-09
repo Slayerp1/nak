@@ -26,7 +26,7 @@ const SERVER_KEY: [u8; 32] = [0x22; 32];
 const SECS_PER_DAY: u64 = 86_400;
 
 #[test]
-fn a_local_unknown_ca_reads_as_another_key_and_every_other_alert_as_a_tls_failure() {
+fn a_local_unknown_ca_reads_as_another_key_a_refused_handshake_as_a_web_server_and_other_alerts_as_tls_failures() {
     let crypto = |alert: AlertDescription| TransportErrorCode::crypto(u8::from(alert));
     let local = |alert| {
         ConnectionError::TransportError(TransportError {
@@ -48,6 +48,8 @@ fn a_local_unknown_ca_reads_as_another_key_and_every_other_alert_as_a_tls_failur
         (peer(AlertDescription::UnknownCA), tls("UnknownCA")),
         (local(AlertDescription::DecryptError), tls("DecryptError")),
         (peer(AlertDescription::CertificateExpired), tls("CertificateExpired")),
+        (peer(AlertDescription::HandshakeFailure), AttemptError::NotNakServer),
+        (local(AlertDescription::HandshakeFailure), tls("HandshakeFailure")),
     ];
     for (error, expected) in rows {
         assert_eq!(classify_quic_error(&error), expected, "{error}");
@@ -84,6 +86,10 @@ fn a_local_unknown_ca_reads_as_another_key_and_every_other_alert_as_a_tls_failur
             tls("NoApplicationProtocol"),
         ),
         (rustls::Error::NoApplicationProtocol, tls("NoApplicationProtocol")),
+        (
+            rustls::Error::AlertReceived(AlertDescription::HandshakeFailure),
+            AttemptError::NotNakServer,
+        ),
     ];
     for (error, expected) in tls_rows {
         assert_eq!(classify_tls_error(&error), expected, "{error}");

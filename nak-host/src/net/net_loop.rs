@@ -1478,7 +1478,7 @@ fn decide_after_lost(
             errors
                 .iter()
                 .flatten()
-                .find(|error| matches!(error, AttemptError::Tls(_)))
+                .find(|error| matches!(error, AttemptError::Tls(_) | AttemptError::NotNakServer))
         })
     {
         return LossVerdict::Fail(error.clone().into_load_error());

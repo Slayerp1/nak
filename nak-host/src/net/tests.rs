@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::{env, fs};
 
-use rustls::{ServerConnection, StreamOwned};
+use rustls::pki_types::CertificateDer;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::{CertifiedKey, Signer, SigningKey};
+use rustls::version::TLS13;
+use rustls::{ServerConfig, ServerConnection, SignatureAlgorithm, SignatureScheme, StreamOwned};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use nak_abi::delegation::DelegationSan;
@@ -225,6 +229,37 @@ fn a_tcp_server_that_does_not_select_nak_1_is_refused() {
     let (_, kind) = wait_for_event(&loads);
     let refused = LoadError::Tls("NoApplicationProtocol".to_owned());
     assert!(matches!(kind, NetEventKind::Load(Err(ref error)) if *error == refused));
+}
+
+// Catches a web server, whose key signs with no scheme that nak offers, read as a bare TLS failure
+#[test]
+fn a_tcp_server_without_an_ed25519_key_reads_as_a_web_server() {
+    let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(EcdsaServerCert));
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let Ok((socket, _)) = listener.accept() else {
+            return;
+        };
+        let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
+        let _ = stream.conn.complete_io(&mut stream.sock);
+    });
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    net.load(
+        &RemoteAddress::parse(&format_link_at(port, "/", None)).unwrap(),
+        None,
+        1,
+    );
+    let (_, kind) = wait_for_event(&loads);
+    let NetEventKind::Load(result) = kind else {
+        panic!("the load ends in a load event");
+    };
+    assert_eq!(result.err(), Some(LoadError::NotNakServer));
 }
 
 // Catches a load of a closed port that does not end in the refusal of the OS, and a check of that text in English only
@@ -509,5 +544,29 @@ fn replay_corpus(targets: &[FuzzTarget]) {
             count += 1;
         }
         assert!(count > 0, "{} is empty", folder.display());
+    }
+}
+
+#[derive(Debug)]
+struct EcdsaServerCert;
+
+impl ResolvesServerCert for EcdsaServerCert {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let chain = vec![CertificateDer::from(vec![0])];
+        Some(Arc::new(CertifiedKey::new(chain, Arc::new(EcdsaKey))))
+    }
+}
+
+#[derive(Debug)]
+struct EcdsaKey;
+
+impl SigningKey for EcdsaKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        assert!(!offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256), "{offered:?}");
+        None
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::ECDSA
     }
 }

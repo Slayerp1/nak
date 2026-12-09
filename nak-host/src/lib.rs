@@ -68,13 +68,11 @@ const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
     _ => None,
 };
 
-/// The short commit of a release build without a tag, which tells two builds of one version apart.
 const BUILD_COMMIT: Option<&str> = match option_env!("NAK_COMMIT") {
     Some(commit) if !commit.is_empty() => Some(commit),
     _ => None,
 };
 
-/// The version with the release date of a tagged build or the commit of a dev build, `0.1.0 (dev 1c609489)`.
 pub(crate) fn format_app_version() -> String {
     match (RELEASE_DATE, BUILD_COMMIT) {
         (Some(date), _) => format!("{APP_VERSION} ({date})"),

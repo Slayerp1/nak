@@ -261,6 +261,8 @@ pub enum LoadError {
     NotFound,
     Protocol(String),
     Tls(String),
+    /// The server refused the TLS of nak with `HandshakeFailure`, as a web server does, since nak signs with Ed25519 only.
+    NotNakServer,
     Validity(ValidityRefusal),
     KeyMismatch,
     PublisherMismatch,
@@ -307,6 +309,7 @@ impl LoadError {
             | Self::Resolve(_)
             | Self::Connect(_)
             | Self::Tls(_)
+            | Self::NotNakServer
             | Self::Validity(_)
             | Self::KeyMismatch
             | Self::PublisherMismatch
@@ -338,6 +341,7 @@ impl fmt::Display for LoadError {
             Self::NotFound => f.write_str("app was not found at this path"),
             Self::Protocol(error) => write!(f, "nak/1 protocol error: {error}"),
             Self::Tls(alert) => write!(f, "TLS handshake failed ({alert})"),
+            Self::NotNakServer => f.write_str("this server does not accept the TLS of nak, it is likely a web server"),
             Self::Validity(refusal) => refusal.fmt(f),
             Self::KeyMismatch => f.write_str("server delegation key does not match the pinned nak-key in the URL"),
             Self::PublisherMismatch => f.write_str("app signature key does not match the server's publisher key"),

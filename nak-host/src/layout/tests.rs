@@ -3445,13 +3445,15 @@ fn passes_1_to_4_survive_u16_extremes_without_overflow() {
 fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
     let mut solver = LayoutSolver::new();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let view_w = 60_000;
+    let count = (i32::MAX / view_w + 2) as usize;
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row(), |ui| {
-        for _ in 0..3_000 {
+        for _ in 0..count {
             ui.element(Style::new().w_permille(1000).h(10));
         }
     });
-    let viewport = ClipRect::from_viewport(0, 0, 1_000_000, 600);
+    let viewport = ClipRect::from_viewport(0, 0, view_w, 600);
     solver.solve(
         viewport,
         &ScrollStates::default(),
@@ -3463,9 +3465,9 @@ fn a_row_of_permille_children_past_i32_max_gives_every_child_its_share() {
         &mut DeterministicFonts::default(),
         &mut prims,
     );
-    assert!((1..=3_000).all(|index| solver.node_rect(index).w == 1_000_000));
-    let xs: Vec<i32> = (1..=3_000).map(|index| solver.node_rect(index).x).collect();
-    assert!(xs.is_sorted() && xs[2_999] > 1_000_000);
+    assert!((1..=count).all(|index| solver.node_rect(index).w == view_w));
+    let xs: Vec<i32> = (1..=count).map(|index| solver.node_rect(index).x).collect();
+    assert!(xs.is_sorted() && xs[count - 1] > view_w);
 }
 
 // The column heights of a masonry stay wide and a stored height or position is cut at the bound. Summed in `i32`
@@ -7173,6 +7175,45 @@ fn a_shadow_reaches_into_its_list_from_a_card_scrolled_out_of_sight_inside_a_wra
     assert_eq!([card.len(), head.len(), boxes_of(COLLAPSED_CARD).len()], [1, 1, 0]);
     assert_eq!(card[0].1, [list_clip.pack_min(), list_clip.pack_max()]);
     assert!(card[0].0 < head[0].0);
+}
+
+// Catches a clip edge past the 16 bits of the shader that wraps to the other side of the window.
+#[test]
+fn a_clip_past_the_range_of_the_shader_stops_at_its_ends() {
+    let mut solver = LayoutSolver::new();
+    {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().col().expand_w().expand_h().bg(0x2040_80FF), |ui| {
+            let text = Style::new()
+                .expand_w()
+                .expand_h()
+                .font_size(16)
+                .text_color(HOST_TEXT_COLOR);
+            ui.text(text, "clip");
+        });
+    }
+    let view = ClipRect {
+        min_x: -100,
+        min_y: -100,
+        max_x: 70_000,
+        max_y: 70_000,
+    };
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let fonts = &mut DeterministicFonts::default();
+    let solved = solver.solve(view, &ScrollStates::default(), -1, -1, 0, None, None, fonts, &mut prims);
+    let kinds: Vec<_> = (prims[..solved.emitted_primitives].iter())
+        .map(|prim| prim.kind_and_offset >> 24)
+        .collect();
+    assert!(
+        kinds.contains(&PRIM_KIND_BOX) && kinds.contains(&PRIM_KIND_GLYPH_GRAY),
+        "{kinds:?}"
+    );
+    let ends = [GpuPrimitive::pack_xy(0, 0), GpuPrimitive::pack_xy(u16::MAX, u16::MAX)];
+    for prim in &prims[..solved.emitted_primitives] {
+        assert_eq!([prim.clip_min_xy, prim.clip_max_xy], ends);
+    }
+    let ring = solver.build_focus_ring(1, view).expect("the text draws a focus ring");
+    assert_eq!([ring.clip_min_xy, ring.clip_max_xy], ends);
 }
 
 // Catches a paint that follows the owners of an earlier frame, which Pass 1 of a new frame with as many elements drops.
@@ -12971,6 +13012,38 @@ fn the_padding_of_a_scroll_container_keeps_its_sticky_children_and_the_focus_off
     let row = find_element(&solver, item_id(PADDED_ROW_ID_NAME, 5));
     let list = find_element(&solver, PADDED_LIST);
     assert_eq!(solver.calculate_sticky_cover(row, list, VERTICAL), [20 + 30, 20 + 30]);
+}
+
+// Catches a sticky record past the solved elements that the cover reads before it checks the index.
+#[test]
+fn a_sticky_record_past_the_solved_elements_leaves_the_cover_of_its_container_as_it_is() {
+    let mut solver = LayoutSolver::new();
+    {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().col(), |ui| {
+            ui.container(Style::new().col().w(200).h(300).scroll_y().id(PADDED_LIST), |ui| {
+                ui.element(Style::new().w(200).h(30).sticky_y().id(PADDED_HEAD));
+                for line in 0..10 {
+                    ui.element(Style::new().w(200).h(40).id(item_id(PADDED_ROW_ID_NAME, line)));
+                }
+            });
+        });
+    }
+    solve_scrolled(
+        &mut solver,
+        &ScrollStates::with_offset(PADDED_LIST, VERTICAL, 100),
+        &mut [],
+    );
+    let row = find_element(&solver, item_id(PADDED_ROW_ID_NAME, 5));
+    let list = find_element(&solver, PADDED_LIST);
+    let cover = solver.calculate_sticky_cover(row, list, VERTICAL);
+    assert_eq!(cover, [30, 0]);
+    let past = StickyNode {
+        index: solver.elements().len() as u32,
+        scrollers: [list as u32; 2],
+    };
+    solver.frame.stickies.push(past);
+    assert_eq!(solver.calculate_sticky_cover(row, list, VERTICAL), cover);
 }
 
 // Catches one scroll container for both axes, which sticks the header of a table that scrolls only on x to the table where

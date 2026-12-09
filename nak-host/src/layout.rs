@@ -193,6 +193,14 @@ const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_BYTES as usize;
 // The bound of every size and position the solver stores. Three of them and the paddings of an element add up inside
 // `i32`, and the page of 10,000 dashboard cards is 604,570 px
 const MAX_PX: i32 = 1 << 29;
+// @SECURITY The shader reads 16 bits per coordinate of a clip, so a solve and a focus ring hold the View inside this range,
+// and every clip `intersect` cuts from the View stays inside it without a wrap to the other side of the window
+const SHADER_CLIP_RANGE: ClipRect = ClipRect {
+    min_x: 0,
+    min_y: 0,
+    max_x: u16::MAX as i32,
+    max_y: u16::MAX as i32,
+};
 // @SECURITY The primitives of a solve cover at most this many times the area of its View inside their clips, the pad of a
 // blur included, and the solve drops every primitive after the one that crosses the budget. So a frame of boxes stacked
 // on one spot costs the GPU of a View on screen a bounded time per frame
@@ -2160,7 +2168,7 @@ impl LayoutSolver {
                 ring_rect.max_y
             },
         }
-        .intersect(view_rect);
+        .intersect(SHADER_CLIP_RANGE.intersect(view_rect));
         if clip_rect.is_empty() || ring_rect.intersect(ring_clip).is_empty() {
             return None;
         }
@@ -2392,6 +2400,7 @@ impl LayoutSolver {
         fonts: &mut Fonts<impl FontMetrics, impl GlyphBitmaps>,
         out_primitives: &mut [GpuPrimitive],
     ) -> TargetSolve {
+        let view_rect = SHADER_CLIP_RANGE.intersect(view_rect);
         let n = self.frame.elements.len();
         self.solved_field = None;
         self.field_lines.clear();

@@ -48,10 +48,12 @@ impl LayoutSolver {
         let mut cover = [0i64; 2];
         for sticky in &self.frame.stickies {
             let sticky_index = sticky.index as usize;
+            if sticky_index >= count {
+                continue;
+            }
             let flags = elements[sticky_index].layout_flags;
             let parent = elements[sticky_index].parent_index;
-            if sticky_index >= count
-                || (flags & HOST_HIDDEN) != 0
+            if (flags & HOST_HIDDEN) != 0
                 || sticky.scrollers[axis] as usize != container
                 || (flags & STICKY_AXIS_BITS[axis]) == 0
                 || sticky_index == index

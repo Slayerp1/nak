@@ -49,7 +49,9 @@ use nak_abi::frame::{
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
     FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
 };
-use nak_abi::nak_file::{MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex};
+use nak_abi::nak_file::{
+    MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char,
+};
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
@@ -3783,10 +3785,7 @@ impl Guest {
 
     pub fn format_fallback_title(&self) -> Cow<'_, str> {
         match (&self.address, &self.remote_load) {
-            (GuestAddress::File { path, .. }, _) => strip_image_extension(
-                path.file_name()
-                    .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
-            ),
+            (GuestAddress::File { path, .. }, _) => format_file_title(path),
             (GuestAddress::Remote(_), Some(load)) if !load.slug.is_empty() => Cow::Borrowed(&load.slug),
             (GuestAddress::Remote(remote), Some(_)) => remote.format_host(),
             (GuestAddress::Remote(remote), None) => remote.format_title(),
@@ -4228,10 +4227,7 @@ impl ViewSource {
             Self::Address {
                 address: GuestAddress::File { path, .. },
                 ..
-            } => strip_image_extension(
-                path.file_name()
-                    .map_or(Cow::Borrowed(""), |name| name.to_string_lossy()),
-            ),
+            } => format_file_title(path),
             Self::Page(page) => Cow::Borrowed(page.address()),
             Self::Catalog(catalog) => catalog.remote.format_host(),
         }
@@ -4374,6 +4370,17 @@ fn format_call_chain(pc: u32, callers: impl Iterator<Item = u32>) -> String {
 
 fn format_address(pc: u32) -> String {
     format!("0x{pc:08x}")
+}
+
+// @SECURITY The name of a file reaches the title bar of the OS, the tab, its tooltip and DevTools, so it drops the characters
+// a manifest title cannot hold, the BiDi overrides and the line breaks among them
+fn format_file_title(path: &Path) -> Cow<'_, str> {
+    let name = (path.file_name()).map_or(Cow::Borrowed(""), |name| name.to_string_lossy());
+    let name = strip_image_extension(name);
+    if !name.chars().any(is_forbidden_metadata_char) {
+        return name;
+    }
+    Cow::Owned(name.chars().filter(|&ch| !is_forbidden_metadata_char(ch)).collect())
 }
 
 fn strip_image_extension(name: Cow<'_, str>) -> Cow<'_, str> {

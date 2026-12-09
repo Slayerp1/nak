@@ -54,6 +54,9 @@ pub(super) const DEVTOOLS_LEFT_EDGE: u64 = id("devtools_left_edge");
 pub(super) const DEVTOOLS_TOP_EDGE: u64 = id("devtools_top_edge");
 pub(super) const DEVTOOLS_CORNER: u64 = id("devtools_corner");
 pub(super) const DEVTOOLS_EDGES: [u64; 3] = [DEVTOOLS_LEFT_EDGE, DEVTOOLS_TOP_EDGE, DEVTOOLS_CORNER];
+// The panel takes the pointer by `.takes_pointer()`, which keeps hover and clicks away from the View underneath. Its id is the
+// nonzero id the shell hit test reads over the DevTools box, and the code does not compare it
+pub(super) const DEVTOOLS_PANEL: u64 = id("devtools_panel");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
 const CONSOLE_STRIPE_ALPHA: u8 = 0x80;
 // The panel over its tabs at 14 px, the least size a drag leaves it
@@ -157,9 +160,6 @@ const ELEMENTS_TAB: u64 = id("elements_tab");
 const MEMORY_TAB: u64 = id("memory_tab");
 const NETWORK_TAB: u64 = id("network_tab");
 const CONSOLE_TAB: u64 = id("console_tab");
-// The panel takes the pointer by `.takes_pointer()`, which keeps hover and clicks away from the View underneath. Its id is the
-// nonzero id the shell hit test reads over the DevTools box, and the code does not compare it
-const DEVTOOLS_PANEL: u64 = id("devtools_panel");
 
 #[rustfmt::skip]
 pub(super) struct DevTools {

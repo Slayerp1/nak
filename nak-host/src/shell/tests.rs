@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use super::devtools::{DEVTOOLS_CORNER, DEVTOOLS_LEFT_EDGE, DEVTOOLS_TOP_EDGE};
+use super::devtools::{DEVTOOLS_CORNER, DEVTOOLS_LEFT_EDGE, DEVTOOLS_PANEL, DEVTOOLS_TOP_EDGE};
 use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
 use super::*;
 use crate::console::LineKind;
@@ -3488,6 +3488,62 @@ fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_dev
     shell.write_window_title(&mut title);
     assert_eq!(title, "Showcase - NAK");
     shell.apply_shell_action(NEW_TAB, 1000, 700);
+    shell.write_window_title(&mut title);
+    assert_eq!(title, "NAK");
+}
+
+// Catches a BiDi override of a file name in the window title, the tab, its tooltip and DevTools, and a title ` - NAK`.
+#[test]
+fn a_file_name_reaches_the_window_title_the_tab_its_tooltip_and_devtools_without_its_bidi_override() {
+    let files = GuestFiles::write("file_title", 1);
+    let overridden = files.directory.join("invoice\u{202E}fdp.nak");
+    fs::write(&overridden, counted_loop_image(1)).unwrap();
+    let mut shell = Shell::new(View::open_file(&overridden, ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let mut title = String::new();
+    shell.write_window_title(&mut title);
+    assert_eq!(title, "invoicefdp - NAK");
+
+    let find_first_text = |shell: &Shell, root: usize, left_out: &[usize]| {
+        let solver = &shell.shell_solver;
+        (collect_subtree(solver, root).into_iter())
+            .filter(|index| !left_out.contains(index))
+            .map(|index| solver.element_text(index).to_owned())
+            .find(|text| !text.is_empty())
+    };
+    let serial = shell.tabs[0].serial;
+    let tab = find_shell_index(&shell, item_id(TAB_ID_NAME, serial)).unwrap();
+    let close = find_shell_index(&shell, item_id(TAB_CLOSE_ID_NAME, serial)).unwrap();
+    let close_part = [vec![close], collect_subtree(&shell.shell_solver, close)].concat();
+    assert_eq!(find_first_text(&shell, tab, &close_part).as_deref(), Some("invoicefdp"));
+
+    let tab_rect = shell.shell_solver.node_rect(tab);
+    move_pointer(&mut shell, &mut buffers, tab_rect.x + 5, tab_rect.y + tab_rect.h / 2);
+    assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
+    buffers.draw(&mut shell);
+    let solver = &shell.shell_solver;
+    let tooltips: Vec<_> = (0..solver.elements().len())
+        .filter(|&index| solver.elements()[index].role == ROLE_TOOLTIP)
+        .map(|index| solver.element_text(index))
+        .collect();
+    assert_eq!(tooltips, ["invoicefdp"]);
+
+    shell.devtools.visible = true;
+    buffers.draw(&mut shell);
+    let panel = find_shell_index(&shell, DEVTOOLS_PANEL).expect("DevTools shows its panel");
+    assert_eq!(find_first_text(&shell, panel, &[]).as_deref(), Some("invoicefdp"));
+
+    let broken = files.directory.join("broken\u{202E}fdp.nak");
+    fs::write(&broken, b"not an app").unwrap();
+    let shell = Shell::new(View::open_file_or_failure(&broken, ROOT_ROUTE));
+    shell.write_window_title(&mut title);
+    assert_eq!(title, "brokenfdp - NAK");
+
+    let bare = files.directory.join(NAK_FILE_SUFFIX);
+    fs::write(&bare, counted_loop_image(1)).unwrap();
+    let shell = Shell::new(View::open_file(&bare, ROOT_ROUTE).unwrap());
     shell.write_window_title(&mut title);
     assert_eq!(title, "NAK");
 }

@@ -687,9 +687,10 @@ impl Shell {
 
     pub fn write_window_title(&self, out: &mut String) {
         let view = self.active_view();
+        let title = view.format_title();
         out.clear();
-        if !view.is_home_page() {
-            out.push_str(&view.format_title());
+        if !view.is_home_page() && !title.is_empty() {
+            out.push_str(&title);
             out.push_str(" - ");
         }
         out.push_str(APP_NAME);

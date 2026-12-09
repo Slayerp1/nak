@@ -41,6 +41,14 @@ If publishing fails, re-run the script with the same arguments to finish the rel
 
 In `--dry` mode, place `<file>.attestation.json` beside each `.zlib` file and the guests zip in the JSON format produced by `gh attestation verify --format json`.
 
+## Frame colors
+
+`check-frame-colors.py` fails unless a PNG holds a pixel of each color it names. CI runs it on the first frame of `guests/hello-c`.
+
+```bash
+python3 scripts/check-frame-colors.py hello-c.png 11111B 89B4FA
+```
+
 ## Measurements
 
 The dashboard comparisons with Chrome and Firefox live in the `dashboard-bench` repository.

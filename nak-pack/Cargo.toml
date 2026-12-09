@@ -21,5 +21,8 @@ sha2.workspace = true
 getrandom.workspace = true
 rustc-demangle.workspace = true
 
+[dev-dependencies]
+nak-ui.workspace = true
+
 [lints]
 workspace = true

@@ -15,6 +15,8 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: "1.100.0"
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
 
@@ -77,12 +79,21 @@ jobs:
       - name: Install system packages
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git python3 build-essential pkg-config libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+          apt-get install -y --no-install-recommends ca-certificates curl git python3 build-essential pkg-config xz-utils libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
 
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component rustfmt,clippy --target riscv32im-unknown-none-elf
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Zig
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/zig"
+          tar -xJf zig.tar.xz -C "$HOME/zig" --strip-components=1
+          rm zig.tar.xz
+          echo "$HOME/zig" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -122,6 +133,13 @@ jobs:
         env:
           NAK_REQUIRE_GPU: "1"
         run: cargo test --locked --offline --workspace
+
+      - name: hello.c on lavapipe
+        run: |
+          cargo build --locked --offline -p nak-host -p nak-pack
+          make -C guests/hello-c NAK_PACK="$PWD/target/debug/nak-pack"
+          target/debug/nak --screenshot hello-c.png --size 480x240 guests/hello-c/hello-c.nak
+          python3 scripts/check-frame-colors.py hello-c.png 11111B 89B4FA
 
   windows:
     needs: changes

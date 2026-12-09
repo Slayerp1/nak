@@ -935,6 +935,7 @@ dependencies = [
  "getrandom 0.3.4",
  "miniz_oxide 0.8.9",
  "nak-abi",
+ "nak-ui",
  "rustc-demangle",
  "sha2",
 ]

@@ -1,6 +1,7 @@
 /target
 /guests/target
 /guests/doom/target
+/guests/hello-c/*.elf
 /guests-fullstack/studio/guest/target
 /guests-fullstack/studio/server/target
 /guests-fullstack/studio/state

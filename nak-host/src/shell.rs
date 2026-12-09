@@ -4233,6 +4233,8 @@ impl Shell {
                     | SettingsAction::ToggleInstallRegisters
                     | SettingsAction::ToggleSavesBesideExe
                     | SettingsAction::TogglePortableRegisters
+                    | SettingsAction::ReplaceInstalled
+                    | SettingsAction::Uninstall
             );
         if waits_for_updater && self.updater.is_busy() {
             return;
@@ -4336,31 +4338,33 @@ impl Shell {
     fn press_replace_for_test(&mut self) {
         let action = SettingsAction::ReplaceInstalled;
         let values = &self.settings.values;
-        let banner = crate::pages::build_copy_banner(&self.settings.installation);
         let home_pages = || (self.tabs.iter().flat_map(|tab| &tab.views)).filter(|view| view.is_home_page());
-        let has_banner = banner.is_some_and(|banner| {
+        let is_on_home = |text: &str| {
             home_pages().any(|view| {
                 let solver = view.solver();
-                (0..solver.elements().len()).any(|index| solver.element_text(index) == banner.text)
+                (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
             })
-        });
-        let has_button = home_pages().any(|view| {
-            (view.solver().elements().iter()).any(|element| find_settings_action(element.id, values) == Some(action))
-        });
+        };
+        let banner = crate::pages::build_copy_banner(&self.settings.installation);
         let line = crate::update::e2e::CopyLine {
-            has_banner,
-            has_button,
+            has_banner: banner.is_some_and(|banner| is_on_home(&banner.text)),
+            has_button: home_pages().any(|view| {
+                (view.solver().elements().iter())
+                    .any(|element| find_settings_action(element.id, values) == Some(action))
+            }),
             is_replacing: self.pending_install == Some(action),
-            error: self.settings.replace_error.as_deref(),
+            error: self.settings.replace_error.as_deref().filter(|error| is_on_home(error)),
         };
         crate::update::e2e::write_copy_line(&line);
-        if has_button
+        // A click goes through apply_settings_action, which shows the page of the running job at once
+        if line.has_button
             && !self.updater.is_busy()
             && crate::update::e2e::takes_auto_replace()
             && let Some(request) = self.settings.build_install_request(action)
             && self.updater.install_copy(request)
         {
             self.pending_install = Some(action);
+            self.show_update_status();
         }
     }
 

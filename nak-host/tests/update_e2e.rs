@@ -183,6 +183,7 @@ fn a_copy_beside_another_version_of_the_installed_one_shows_a_banner_and_replace
     eprintln!("stage 1, a Replace while another nak holds the lock of the installed copy");
     let lock = place.hold_lock();
     let mut held = place.open_home_window(&root, "held", &builds.v2);
+    held.wait_for_line("home_banner=1|replace_button=0|replacing=1|replace_error=none");
     held.wait_for_line("home_banner=1|replace_button=1|replacing=0|replace_error=another nak process");
     held.assert_running();
     drop(held);
@@ -192,6 +193,7 @@ fn a_copy_beside_another_version_of_the_installed_one_shows_a_banner_and_replace
 
     eprintln!("stage 2, a newer copy replaces the installed one from the banner of the home page");
     let mut newer = place.open_home_window(&root, "newer", &builds.v2);
+    newer.wait_for_line("home_banner=1|replace_button=0|replacing=1|replace_error=none");
     newer.wait_for_line("home_banner=0|replace_button=0|replacing=0|replace_error=none");
     assert_eq!(fs::read(&place.exe).unwrap(), fs::read(&builds.v2).unwrap());
     assert_eq!(place.read_version(), V2);
@@ -245,7 +247,21 @@ struct Builds {
 
 impl Builds {
     // The two builds share the target folder update-e2e, so only nak-host builds twice
+    // NAK_E2E_BUILDS names a folder with both builds and nak-pack made elsewhere, for a machine without Rust
     fn create(root: &Path) -> Self {
+        if let Some(made) = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from) {
+            let [v1, v2] = [V1, V2].map(|version| {
+                let dir = root.join(format!("build-{version}"));
+                fs::create_dir_all(&dir).unwrap();
+                fs::copy(made.join(version).join(EXE_NAME), dir.join(EXE_NAME)).unwrap();
+                dir.join(EXE_NAME)
+            });
+            return Self {
+                v1,
+                v2,
+                pack: made.join(PACK_NAME),
+            };
+        }
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
         let target = env::var_os("CARGO_TARGET_DIR")
             .map_or_else(|| workspace.join("target"), PathBuf::from)

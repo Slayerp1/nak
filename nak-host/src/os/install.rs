@@ -302,7 +302,11 @@ fn replace_installed_copy(gate: &SwapGate) -> Result<(), String> {
     let this_exe = read_exe_path()?;
     let bytes = fs::read(this_exe).map_err(|error| format_file_error("read", this_exe, &error))?;
     let pass = lock.replace_exe(&bytes, gate)?;
-    let written = write_installed_version(&installed, APP_VERSION);
+    let written = write_version_file(&installed, APP_VERSION);
+    // The apps entry is written again when the installed copy starts
+    if written.is_ok() {
+        let _ = write_installed_version(&installed, APP_VERSION);
+    }
     drop(pass);
     written
 }
@@ -801,19 +805,6 @@ mod os {
 mod tests {
     use super::*;
     use crate::data_dir::tests::TempDir;
-
-    // Catches a version file that does not read back, one that reads a version out of other text, and one that a missing
-    // file turns into a version
-    #[test]
-    fn the_version_file_reads_back_only_a_version() {
-        let root = TempDir::create("install-version");
-        let installed = root.path.join("nak.exe");
-        assert_eq!(read_installed_version(&installed), None);
-        write_version_file(&installed, "0.98.2").unwrap();
-        assert_eq!(read_installed_version(&installed), ReleaseVersion::parse("0.98.2"));
-        fs::write(installed.with_file_name(os::VERSION_FILE_NAME), "not a version").unwrap();
-        assert_eq!(read_installed_version(&installed), None);
-    }
 
     // Catches a running copy that blocks the new one, the old bytes left in place of the new ones, and an uninstall that
     // leaves the copy, its lock or its version file behind

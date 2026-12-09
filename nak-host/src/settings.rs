@@ -473,6 +473,9 @@ impl SettingsState {
         let registration = read_registration();
         let installation = read_installation();
         let has_changed = registration != self.registration || installation != self.installation;
+        if installation != self.installation {
+            self.replace_error = None;
+        }
         self.registration = registration;
         self.installation = installation;
         has_changed

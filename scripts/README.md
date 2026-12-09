@@ -23,6 +23,8 @@ Start the script with the key media unplugged. It builds `nak-pack` first, then 
 
 The checkout's `origin` remote must match `--repo`.
 
+Every first-parent commit since the previous release must be signed by a key in `.github/allowed_signers` of its parent commit. After a lost key, `--trust-signers-from <commit>` verifies the commit that changes `.github/allowed_signers` against the keys it adds.
+
 The signer must be trusted by the key lists in `nak-host/src/update.rs` at every earlier release tag on `main`. After a key rotation, pass `--endorsement` so clients on older releases accept the update.
 
 If publishing fails, re-run the script with the same arguments to finish the release.

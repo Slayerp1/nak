@@ -50,6 +50,23 @@ jobs:
           echo "$count changed files, code $code"
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
+  signatures:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.repository.private)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check commit signatures
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: python3 scripts/signatures.py check "$BEFORE" "$GITHUB_SHA"
+
   linux:
     needs: changes
     if: needs.changes.outputs.code == 'true'

@@ -12,6 +12,8 @@ from pathlib import Path
 
 from release import (RELEASE_TARGETS, ReleaseError, cut_changelog_section, format_guests_name, format_update_name,
                      list_release_assets, read_target_dir)
+from signatures import (ALLOWED_SIGNERS_FILE, SignatureError, check_signatures, check_trusted_commit, holds_key,
+                        read_allowed_signers)
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REPOSITORY = "nak-labs/nak"
@@ -30,6 +32,8 @@ SIGNING_PATHS = (
     ".cargo",
     "scripts/sign-release.py",
     "scripts/release.py",
+    "scripts/signatures.py",
+    ALLOWED_SIGNERS_FILE,
 )
 TAG_FORM = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 GITHUB_REMOTE = re.compile(
@@ -50,13 +54,15 @@ def main():
     parser.add_argument("--endorsement", type=Path, help="the endorsement file of the key")
     parser.add_argument("--first-release", action="store_true", help="sign a release while no release is latest")
     parser.add_argument("--repo", default=DEFAULT_REPOSITORY, help="the repository of the draft")
+    parser.add_argument("--trust-signers-from", metavar="COMMIT",
+                        help=f"after a lost key, verify the commit that changes {ALLOWED_SIGNERS_FILE} with its keys")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry", type=Path, help="sign the files of a local release build in this folder")
     modes.add_argument("--no-publish", action="store_true", help="stop before the upload of the manifest")
     args = parser.parse_args()
     try:
         sign_release(args)
-    except (SignError, ReleaseError) as error:
+    except (SignError, ReleaseError, SignatureError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     return 0
@@ -78,6 +84,7 @@ def sign_release(args):
     if not is_ancestor(source, commit, "refs/heads/main"):
         raise SignError(f"the commit of {args.tag} is not on the local main")
     earlier = list_earlier_releases(source, version)
+    check_commit_signatures(source, args.tag, commit, earlier, args.trust_signers_from)
     nak_pack = build_nak_pack()
     latest = None
     if args.dry is None:
@@ -162,6 +169,14 @@ def list_earlier_releases(source, version):
 
 def read_tag_version(tag):
     return tuple(int(part) for part in TAG_FORM.match(tag).groups())
+
+
+def check_commit_signatures(source, tag, commit, earlier, trusted):
+    if not holds_key(read_allowed_signers(source, commit)):
+        raise SignError(f"{ALLOWED_SIGNERS_FILE} at {tag} has no keys, add a maintainer SSH public key")
+    if trusted is not None:
+        trusted = check_trusted_commit(source, trusted, tag)
+    check_signatures(source, earlier[-1] if earlier else None, commit, trusted)
 
 
 def build_nak_pack():

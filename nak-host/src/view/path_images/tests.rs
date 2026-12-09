@@ -5,9 +5,8 @@ use crate::encoded_images::parse_header;
 use crate::encoded_images::tests::{PNG, build_dnl_jpeg, encode_png};
 use crate::gpu_primitive::GpuPrimitive;
 use crate::layout::ClipRect;
-use crate::layout::tests::{
-    DeterministicFonts, PATH_RECORD, TestArena, build_column_root, build_path_picture, scroll_root,
-};
+use crate::layout::DeterministicFonts;
+use crate::layout::tests::{PATH_RECORD, TestArena, build_column_root, build_path_picture, scroll_root};
 use crate::net::RemoteAddress;
 use crate::net::test_support::{SentCommands, build_recording_client};
 use crate::view::{CallOrigin, PICTURE_ROW_OP};

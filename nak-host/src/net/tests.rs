@@ -34,6 +34,7 @@ mod streams;
 const CORPUS_VARIABLE: &str = "NAK_FUZZ_CORPUS";
 
 type FuzzTarget<'a> = (&'a str, &'a dyn Fn(&[u8]));
+type SeededTarget = (&'static str, &'static dyn Fn(&[u8]), fn() -> Vec<(String, Vec<u8>)>);
 
 #[test]
 fn a_second_load_resumes_in_0rtt_and_a_server_that_lost_the_connection_takes_the_load_on_a_new_race() {
@@ -376,11 +377,41 @@ fn a_rotated_server_proves_its_genesis_key_and_the_saved_key_position_before_a_r
 
 #[test]
 fn every_corpus_input_passes_the_fuzz_targets_of_nak_host() {
-    replay_corpus(&[
-        ("host_address", &crate::fuzz::check_address),
+    let seeded = list_seeded_targets();
+    let targets: Vec<FuzzTarget> = [
+        ("host_address", &crate::fuzz::check_address as &dyn Fn(&[u8])),
         ("host_job", &crate::fuzz::play_job),
         ("host_sqe", &crate::fuzz::play_sqes),
-    ]);
+    ]
+    .into_iter()
+    .chain(seeded.iter().map(|&(target, check, _)| (target, check)))
+    .collect();
+    replay_corpus(&targets);
+}
+
+#[test]
+fn the_seeds_of_the_host_targets_pass_their_fuzz_bodies() {
+    for (target, check, build_seeds) in list_seeded_targets() {
+        let seeds = build_seeds();
+        assert!(!seeds.is_empty(), "{target} has seeds");
+        for (name, data) in seeds {
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| check(&data)));
+            assert!(outcome.is_ok(), "{target} fails on its seed {name}");
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn write_the_seeds_of_the_host_targets() {
+    let corpus = env::var_os(CORPUS_VARIABLE).expect("NAK_FUZZ_CORPUS names the corpus folder");
+    for (target, _, build_seeds) in list_seeded_targets() {
+        let folder = Path::new(&corpus).join(target);
+        fs::create_dir_all(&folder).unwrap();
+        for (name, data) in build_seeds() {
+            fs::write(folder.join(format!("seed_{name}")), data).unwrap();
+        }
+    }
 }
 
 // Catches an app of a newer nak that reaches the person as the error of a broken image, and an image below the oldest ABI
@@ -421,6 +452,38 @@ fn forward_tcp(listener: TcpListener, target: u16, has_forwarded: Arc<AtomicBool
         has_forwarded.store(true, Ordering::Relaxed);
         pipe_tcp(client, server);
     });
+}
+
+fn list_seeded_targets() -> Vec<SeededTarget> {
+    let mut targets: Vec<SeededTarget> = vec![
+        (
+            "host_verify_nak",
+            &crate::fuzz::play_nak,
+            crate::sandbox::fuzz::build_nak_seeds,
+        ),
+        (
+            "host_mmu",
+            &crate::fuzz::play_mmu,
+            crate::sandbox::fuzz::build_mmu_seeds,
+        ),
+        (
+            "host_pass0",
+            &crate::fuzz::play_pass0,
+            crate::sandbox::fuzz::build_pass0_seeds,
+        ),
+        (
+            "host_images",
+            &crate::fuzz::decode_image,
+            crate::encoded_images::fuzz::build_image_seeds,
+        ),
+    ];
+    #[cfg(target_arch = "x86_64")]
+    targets.push((
+        "host_cpu_vs_jit",
+        &crate::fuzz::compare_engines,
+        crate::sandbox::fuzz::build_engine_seeds,
+    ));
+    targets
 }
 
 /// A missing or empty folder fails, so a renamed target is not skipped.

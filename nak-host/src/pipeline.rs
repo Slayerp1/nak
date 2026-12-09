@@ -18,9 +18,10 @@ use crate::encoded_images::{EncodedImages, MAX_ENCODED_BYTES, calculate_level_by
 use crate::glyphs::{GLYPH_PAGE_PAIR_BYTES, HostFonts};
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW};
 use crate::input_region::{InputQueue, write_input_region};
+use crate::layout::DeterministicAtlas;
 use crate::layout::tests::{
-    DeterministicAtlas, PRIMITIVE_CAPACITY, TestArena, build_column_root, build_encoded_picture, build_image_record,
-    find_element, scroll_root,
+    PRIMITIVE_CAPACITY, TestArena, build_column_root, build_encoded_picture, build_image_record, find_element,
+    scroll_root,
 };
 use crate::layout::{
     ClipRect, ExtRefusal, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver, NodeRect,

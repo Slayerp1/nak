@@ -19,9 +19,10 @@ use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_heade
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGE_PAIR_BYTES, HostFonts, KEYBOARD_ICON_TEXT};
 use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::input_region::HostEnvironment;
+use crate::layout::DeterministicAtlas;
 use crate::layout::tests::{
-    DeterministicAtlas, SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors, collect_subtree,
-    collect_thumbs, find_anchor, has_cut_line,
+    SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors, collect_subtree, collect_thumbs,
+    find_anchor, has_cut_line,
 };
 use crate::layout::{LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;

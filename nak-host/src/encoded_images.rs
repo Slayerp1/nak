@@ -1707,5 +1707,7 @@ fn format_panic(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;
 #[cfg(test)]
 pub(crate) mod tests;

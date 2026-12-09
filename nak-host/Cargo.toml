@@ -47,6 +47,10 @@ nakd.workspace = true
 ed25519-dalek.workspace = true
 socket2.workspace = true
 
+[target.'cfg(fuzzing)'.dependencies]
+ed25519-dalek.workspace = true
+nak-pack.workspace = true
+
 [build-dependencies]
 miniz_oxide.workspace = true
 

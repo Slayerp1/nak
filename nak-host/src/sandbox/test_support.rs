@@ -1,5 +1,19 @@
 //! Signed test images, a mini `rv32im` assembler and runs of one program on both engines, shared by the host tests.
 
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "a fuzz build uses the signing helpers and the runs of one program only"
+    )
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test or a fuzz body reports a finding by panicking"
+)]
+
 use std::env;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};

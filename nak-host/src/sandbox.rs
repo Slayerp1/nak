@@ -26,10 +26,14 @@ use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_abi::rotation::{ChainError, PublisherIdentity};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;
 mod interpreter;
 #[cfg(target_arch = "x86_64")]
 mod jit;
-#[cfg(test)]
+#[cfg(all(any(test, fuzzing), target_arch = "x86_64"))]
+mod random_program;
+#[cfg(any(test, fuzzing))]
 pub(crate) mod test_support;
 
 /// Size of each of the Lower and Upper Guard Pages around the 4 GB Arena.
@@ -323,6 +327,20 @@ impl NakInstance {
     /// `input` is the input region, which ends at `calculate_arena_end`, at most `calculate_input_budget` bytes and a
     /// multiple of `HOST_INPUT_ALIGN`.
     pub fn run_render(&mut self, context: FrameContext, input: &[u8]) -> Result<RenderFuel, GuestFault> {
+        let instruction_limit = if self.has_rendered {
+            MAX_FRAME_INSTRUCTIONS
+        } else {
+            MAX_FIRST_FRAME_INSTRUCTIONS
+        };
+        self.run_render_within(context, input, instruction_limit)
+    }
+
+    fn run_render_within(
+        &mut self,
+        context: FrameContext,
+        input: &[u8],
+        instruction_limit: u32,
+    ) -> Result<RenderFuel, GuestFault> {
         if let Some(fault) = self.fault {
             cold_path();
             return Err(fault);
@@ -379,11 +397,6 @@ impl NakInstance {
             })
             .expect("the FrameContext and the input region lie inside the committed Frame Arena");
         self.host_input_bytes = host_input_bytes;
-        let instruction_limit = if self.has_rendered {
-            MAX_FRAME_INSTRUCTIONS
-        } else {
-            MAX_FIRST_FRAME_INSTRUCTIONS
-        };
         self.has_rendered = true;
         let result = self
             .call_guest(l.frame_arena_offset, instruction_limit)
@@ -2332,7 +2345,8 @@ mod tests {
     use super::*;
     use crate::encoded_images::EncodedImages;
     use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_GLYPH_GRAY};
-    use crate::layout::tests::{DeterministicFonts, PRIMITIVE_CAPACITY};
+    use crate::layout::DeterministicFonts;
+    use crate::layout::tests::PRIMITIVE_CAPACITY;
     use crate::layout::{ClipRect, LayoutSolver};
     use crate::measure::measure;
     use nak_abi::element::CONTAINER_COL;

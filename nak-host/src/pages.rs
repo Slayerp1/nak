@@ -1945,8 +1945,9 @@ mod tests {
     use crate::data_dir::tests::TempDir;
     use crate::data_dir::{DataDir, find_data_dir, find_move_target};
     use crate::glyphs::HostFonts;
-    use crate::layout::tests::{DeterministicAtlas, DeterministicFonts, collect_dot_colors, find_element};
+    use crate::layout::tests::{collect_dot_colors, find_element};
     use crate::layout::{ClipRect, NodeRect};
+    use crate::layout::{DeterministicAtlas, DeterministicFonts};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
     use nak_abi::element::{

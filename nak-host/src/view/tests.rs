@@ -16,10 +16,11 @@ use crate::encoded_images::tests::{PNG, build_dnl_jpeg, encode_png};
 use crate::encoded_images::{BrokenImage, EncodedId, EncodedPicture, IMAGE_CLOCK, parse_header};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
+use crate::layout::DeterministicAtlas;
 use crate::layout::tests::{
-    DeterministicAtlas, PATH_RECORD, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_LIST_H, VIRTUAL_PAGE,
-    VIRTUAL_ROW_ESTIMATE, VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame, build_path_picture, capture_host_frame,
-    collect_dot_colors, find_anchor, find_element, find_last_row_gap, has_cut_line,
+    PATH_RECORD, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_LIST_H, VIRTUAL_PAGE, VIRTUAL_ROW_ESTIMATE,
+    VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame, build_path_picture, capture_host_frame, collect_dot_colors,
+    find_anchor, find_element, find_last_row_gap, has_cut_line,
 };
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos, takes_pointer};
 use crate::net::test_support::{

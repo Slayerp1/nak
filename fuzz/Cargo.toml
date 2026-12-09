@@ -128,3 +128,38 @@ path = "fuzz_targets/host_sqe.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "host_verify_nak"
+path = "fuzz_targets/host_verify_nak.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_cpu_vs_jit"
+path = "fuzz_targets/host_cpu_vs_jit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_mmu"
+path = "fuzz_targets/host_mmu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_pass0"
+path = "fuzz_targets/host_pass0.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_images"
+path = "fuzz_targets/host_images.rs"
+test = false
+doc = false
+bench = false

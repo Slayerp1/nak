@@ -27,6 +27,10 @@ use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, TargetOutc
 pub use anchor::Anchor;
 use anchor::find_subtree_end;
 use bytemuck::{Pod, Zeroable};
+#[cfg(test)]
+pub(crate) use deterministic_fonts::DeterministicAtlas;
+#[cfg(any(test, fuzzing))]
+pub(crate) use deterministic_fonts::DeterministicFonts;
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER, A11Y_TOGGLED,
     A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
@@ -74,6 +78,10 @@ pub use top_layer::{GroupStep, OpenLayer, PressDismissals, TooltipTrigger};
 use top_layer::{TopLayer, lies_in};
 
 mod anchor;
+#[cfg(any(test, fuzzing))]
+mod deterministic_fonts;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;
 mod scroll;
 mod scroll_target;
 mod sqe;

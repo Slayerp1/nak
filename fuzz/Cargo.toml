@@ -53,6 +53,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "update_manifest"
+path = "fuzz_targets/update_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "nak_envelope"
 path = "fuzz_targets/nak_envelope.rs"
 test = false

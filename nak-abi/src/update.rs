@@ -38,12 +38,13 @@ pub const MAX_UPDATE_FILE_BYTES: u32 = 64 * 1024 * 1024;
 pub const MAX_UPDATE_MANIFEST_BYTES: usize = 64 * 1024;
 /// Maximum allowed byte length (`1 MiB`) of an inflated `CHANGELOG.md` document.
 pub const MAX_CHANGELOG_BYTES: usize = 1024 * 1024;
+/// Exact byte length (`104`) of an encoded [`UpdateEndorsement`] (`endorser || not_after_le || signature`).
+pub const ENDORSEMENT_BYTES: usize = 32 + 8 + 64;
 
 const ENDORSEMENT_ABSENT: u8 = 0;
 const ENDORSEMENT_PRESENT: u8 = 1;
 const FIXED_FIELD_BYTES: usize = UPDATE_MAGIC.len() + 2 + 3 * 2 + 1 + 4 + 1 + 32 + 64;
 const TARGET_FIELD_BYTES: usize = 1 + 32 + 4 + 4;
-const ENDORSEMENT_FIELD_BYTES: usize = 32 + 8 + 64;
 const TARGET_FILLER: UpdateTarget<'static> = UpdateTarget {
     triple: "",
     sha256: [0; 32],
@@ -105,6 +106,33 @@ pub struct UpdateEndorsement {
     pub not_after: u64,
     /// Ed25519 signature of `endorser` over [`build_endorsement_message`] covering `(endorser, signer, not_after)`.
     pub signature: [u8; 64],
+}
+
+impl UpdateEndorsement {
+    /// Encodes this endorsement in canonical little-endian wire layout (`endorser || not_after_le || signature`),
+    /// matching the bytes stored after the manifest's endorsement presence byte and in standalone endorsement files.
+    pub fn to_bytes(&self) -> [u8; ENDORSEMENT_BYTES] {
+        let mut bytes = [0; ENDORSEMENT_BYTES];
+        let (endorser, rest) = bytes.split_at_mut(32);
+        let (not_after, signature) = rest.split_at_mut(8);
+        endorser.copy_from_slice(&self.endorser);
+        not_after.copy_from_slice(&self.not_after.to_le_bytes());
+        signature.copy_from_slice(&self.signature);
+        bytes
+    }
+
+    /// Decodes a canonical [`ENDORSEMENT_BYTES`] endorsement buffer, rejecting any `not_after` above
+    /// [`NO_EXPIRATION_SECS`] without verifying its Ed25519 signature.
+    pub fn from_bytes(bytes: &[u8; ENDORSEMENT_BYTES]) -> Result<Self, UpdateError> {
+        let mut reader = ByteReader { rest: bytes };
+        let endorsement = Self {
+            endorser: reader.read_array::<32>()?,
+            not_after: u64::from_le_bytes(reader.read_array::<8>()?),
+            signature: reader.read_array::<64>()?,
+        };
+        validate_not_after(endorsement.not_after)?;
+        Ok(endorsement)
+    }
 }
 
 /// Unencoded fields passed to [`encode_update`], covering every manifest field preceding the 64-byte signature.
@@ -298,7 +326,7 @@ pub fn encode_update(fields: &UpdateFields<'_>, out: &mut [u8]) -> Result<usize,
         validate_not_after(endorsement.not_after)?;
     }
     let triple_bytes: usize = targets.iter().map(|target| target.triple.len()).sum();
-    let endorsement_bytes = fields.endorsement.map_or(0, |_| ENDORSEMENT_FIELD_BYTES);
+    let endorsement_bytes = fields.endorsement.map_or(0, |_| ENDORSEMENT_BYTES);
     let manifest_len = FIXED_FIELD_BYTES
         + targets.len() * TARGET_FIELD_BYTES
         + triple_bytes
@@ -330,9 +358,7 @@ pub fn encode_update(fields: &UpdateFields<'_>, out: &mut [u8]) -> Result<usize,
     match fields.endorsement {
         Some(endorsement) => {
             writer.write_bytes(&[ENDORSEMENT_PRESENT])?;
-            writer.write_bytes(&endorsement.endorser)?;
-            writer.write_bytes(&endorsement.not_after.to_le_bytes())?;
-            writer.write_bytes(&endorsement.signature)?;
+            writer.write_bytes(&endorsement.to_bytes())?;
         }
         None => writer.write_bytes(&[ENDORSEMENT_ABSENT])?,
     }
@@ -383,15 +409,9 @@ pub fn parse_update(bytes: &[u8]) -> Result<ParsedUpdate<'_>, UpdateError> {
     let changelog_zlib = reader.read_bytes(changelog_len)?;
     let endorsement = match reader.read_u8()? {
         ENDORSEMENT_ABSENT => None,
-        ENDORSEMENT_PRESENT => {
-            let endorsement = UpdateEndorsement {
-                endorser: reader.read_array::<32>()?,
-                not_after: u64::from_le_bytes(reader.read_array::<8>()?),
-                signature: reader.read_array::<64>()?,
-            };
-            validate_not_after(endorsement.not_after)?;
-            Some(endorsement)
-        }
+        ENDORSEMENT_PRESENT => Some(UpdateEndorsement::from_bytes(
+            &reader.read_array::<ENDORSEMENT_BYTES>()?,
+        )?),
         mark => return Err(UpdateError::BadEndorsementMark(mark)),
     };
     let signer = reader.read_array::<32>()?;
@@ -441,6 +461,28 @@ pub fn build_endorsement_message(
     signer_bytes.copy_from_slice(signer);
     not_after_bytes.copy_from_slice(&not_after.to_le_bytes());
     message
+}
+
+/// Validates a single [`UpdateTarget`]'s triple syntax and compressed/inflated byte bounds (`1..=MAX_UPDATE_FILE_BYTES`)
+/// using the exact rules enforced by [`encode_update`] and [`parse_update`].
+pub fn validate_target(target: &UpdateTarget<'_>) -> Result<(), UpdateError> {
+    let triple = target.triple.as_bytes();
+    let is_triple_byte = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
+    let has_stray_dot =
+        triple.starts_with(b".") || triple.ends_with(b".") || triple.windows(2).any(|pair| pair == b"..");
+    if triple.is_empty()
+        || triple.len() > MAX_TARGET_TRIPLE_BYTES
+        || !triple.iter().all(is_triple_byte)
+        || has_stray_dot
+    {
+        return Err(UpdateError::BadTriple);
+    }
+    for size in [target.inflated_bytes, target.compressed_bytes] {
+        if !(1..=MAX_UPDATE_FILE_BYTES).contains(&size) {
+            return Err(UpdateError::FileSize(size));
+        }
+    }
+    Ok(())
 }
 
 /// Parses one line of `CHANGELOG.md` (with line endings already stripped) in the strict Markdown subset, returning
@@ -558,26 +600,6 @@ impl<'a> ByteReader<'a> {
     fn read_u32(&mut self) -> Result<u32, UpdateError> {
         Ok(u32::from_le_bytes(self.read_array::<4>()?))
     }
-}
-
-fn validate_target(target: &UpdateTarget<'_>) -> Result<(), UpdateError> {
-    let triple = target.triple.as_bytes();
-    let is_triple_byte = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
-    let has_stray_dot =
-        triple.starts_with(b".") || triple.ends_with(b".") || triple.windows(2).any(|pair| pair == b"..");
-    if triple.is_empty()
-        || triple.len() > MAX_TARGET_TRIPLE_BYTES
-        || !triple.iter().all(is_triple_byte)
-        || has_stray_dot
-    {
-        return Err(UpdateError::BadTriple);
-    }
-    for size in [target.inflated_bytes, target.compressed_bytes] {
-        if !(1..=MAX_UPDATE_FILE_BYTES).contains(&size) {
-            return Err(UpdateError::FileSize(size));
-        }
-    }
-    Ok(())
 }
 
 fn validate_not_after(not_after: u64) -> Result<(), UpdateError> {

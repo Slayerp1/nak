@@ -22,10 +22,15 @@ use nak_abi::nak_file::{
     NakEnvelope, SYM_FILE_SUFFIX, find_symbols, validate_metadata_str,
 };
 use nak_abi::rotation::has_chain_key;
+use nak_abi::update::{
+    ENDORSEMENT_BYTES, MAX_CHANGELOG_BYTES, MAX_UPDATE_FILE_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion,
+    UpdateEndorsement, UpdateError,
+};
 use nak_pack::{
-    PackOptions, Packed, PublisherKeyFile, VerifiedImage, VerifyError, build_delegation_with_chain,
-    build_rotated_key_file, derive_pubkey, format_build_id, format_pubkey_hex, generate_seed, is_symbol_table_of,
-    pack_with_options, parse_pubkey_hex, parse_publisher_key_file, verify_image,
+    PackOptions, Packed, PublisherKeyFile, UpdateBuildError, UpdateFile, VerifiedImage, VerifyError,
+    build_delegation_with_chain, build_endorsement, build_rotated_key_file, build_unsigned_update, derive_pubkey,
+    format_build_id, format_pubkey_hex, generate_seed, is_symbol_table_of, pack_with_options, parse_pubkey_hex,
+    parse_publisher_key_file, sign_update_manifest, verify_image,
 };
 
 const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
@@ -42,9 +47,13 @@ const ANSI_TERMINAL_VARIABLES: [&str; 5] = ["TERM", "WT_SESSION", "COLORTERM", "
 const PACK_FLAGS: [&str; 4] = ["--key", "--out", "--title", "--description"];
 const DELEGATE_FLAGS: [&str; 6] = ["--key", "--out", "--server-key", "--server-pubkey", "--san", "--days"];
 const ROTATE_FLAGS: [&str; 2] = ["--key", "--out"];
+const SIGN_UPDATE_FLAGS: [&str; 5] = ["--release", "--key", "--changelog", "--endorsement", "--out"];
+const ENDORSE_FLAGS: [&str; 4] = ["--key", "--signer-pubkey", "--days", "--out"];
 const VERIFY_FLAGS: [&str; 1] = ["--sym"];
 const SYMBOLIZE_FLAGS: [&str; 2] = ["--build", "--sym"];
 const SECS_PER_DAY: u64 = 86_400;
+const UPDATE_FILE_PREFIX: &str = "nak-";
+const UPDATE_FILE_SUFFIX: &str = ".zlib";
 
 fn main() -> ExitCode {
     let result = match parse_command(env::args_os().skip(1).collect()) {
@@ -66,6 +75,8 @@ fn main() -> ExitCode {
         }
         Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
         Ok(Action::WriteRotate { key, out }) => write_rotate(&key, &out),
+        Ok(Action::WriteSignUpdate(sign_update)) => write_sign_update(&sign_update),
+        Ok(Action::WriteEndorse(endorse)) => write_endorse(&endorse),
         Ok(Action::Verify { nak, sym }) => verify_nak(&nak, sym.as_deref()),
         Ok(Action::Symbolize { nak, pcs, build, sym }) => symbolize(&nak, &pcs, build.as_deref(), sym.as_deref()),
         Ok(Action::PrintHelp) => {
@@ -310,21 +321,7 @@ fn format_verify_error(nak_path: &Path, error: VerifyError) -> String {
 }
 
 fn write_delegate(delegate: &Delegate) -> Result<String, String> {
-    let (not_after, lifetime) = match delegate.days {
-        Some(days) => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| "system clock is set before 1970".to_owned())?
-                .as_secs();
-            let not_after = now + u64::from(days) * SECS_PER_DAY;
-            if not_after > NO_EXPIRATION_SECS {
-                return Err(format!("--days {days} exceeds the maximum validity year (9999)"));
-            }
-            let unit = if days == 1 { "day" } else { "days" };
-            (not_after, format!("valid for {days} {unit}"))
-        }
-        None => (NO_EXPIRATION_SECS, "does not expire".to_owned()),
-    };
+    let (not_after, lifetime) = calculate_not_after(delegate.days)?;
     let cert = build_delegate(delegate, not_after)?;
     fs::write(&delegate.out, &cert).map_err(|e| format!("cannot write {}: {e}", delegate.out.display()))?;
     Ok(format!(
@@ -365,6 +362,136 @@ fn build_delegate(delegate: &Delegate, not_after: u64) -> Result<Vec<u8>, String
         publisher.key_chain(),
     )
     .map_err(|e| format!("failed to build delegation, {e}"))
+}
+
+fn write_sign_update(sign_update: &SignUpdate) -> Result<String, String> {
+    let target_count = sign_update.files.len();
+    if target_count > MAX_UPDATE_TARGETS {
+        return Err(UpdateBuildError::Format(UpdateError::TargetCount(target_count)).to_string());
+    }
+    let changelog_path = &sign_update.changelog;
+    let changelog = read_bounded(changelog_path, MAX_CHANGELOG_BYTES as u64)
+        .map_err(|e| format!("cannot read {}: {e}", changelog_path.display()))?;
+    if changelog.len() > MAX_CHANGELOG_BYTES {
+        return Err(format!(
+            "{}: is larger than {MAX_CHANGELOG_BYTES} bytes",
+            changelog_path.display()
+        ));
+    }
+    let changelog = String::from_utf8(changelog).map_err(|_| format!("{}: is not UTF-8", changelog_path.display()))?;
+    let endorsement = sign_update.endorsement.as_deref().map(read_endorsement).transpose()?;
+    let mut contents = Vec::new();
+    for path in &sign_update.files {
+        let triple = find_update_triple(path)?;
+        let zlib = read_bounded(path, u64::from(MAX_UPDATE_FILE_BYTES))
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        contents.push((triple, zlib));
+    }
+    let files: Vec<UpdateFile<'_>> = contents
+        .iter()
+        .map(|(triple, zlib)| UpdateFile { triple, zlib })
+        .collect();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|since_epoch| since_epoch.as_secs());
+    let unsigned =
+        build_unsigned_update(sign_update.release, &files, &changelog, endorsement, now).map_err(|e| e.to_string())?;
+    let key = read_key(&sign_update.key)?;
+    let manifest = sign_update_manifest(&unsigned, &key).map_err(|e| e.to_string())?;
+    let out = &sign_update.out;
+    fs::write(out, &manifest).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    let unit = if files.len() == 1 { "target" } else { "targets" };
+    let mut line = format!(
+        "wrote {} ({} bytes) for v{} ({} {unit}), signed by {}",
+        out.display(),
+        manifest.len(),
+        sign_update.release,
+        files.len(),
+        format_pubkey_hex(&derive_pubkey(&key))
+    );
+    if let Some(endorsement) = endorsement {
+        let end = match endorsement.not_after {
+            NO_EXPIRATION_SECS => "(no expiry)".to_owned(),
+            not_after => format!("(expires {})", format_utc_date(not_after)),
+        };
+        let _ = write!(line, ", endorsed by {} {end}", format_pubkey_hex(&endorsement.endorser));
+    }
+    Ok(line)
+}
+
+fn read_endorsement(path: &Path) -> Result<UpdateEndorsement, String> {
+    let bytes = read_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = <&[u8; ENDORSEMENT_BYTES]>::try_from(bytes.as_slice()).map_err(|_| {
+        format!(
+            "invalid endorsement {}: expected {ENDORSEMENT_BYTES} bytes, got {}",
+            path.display(),
+            bytes.len()
+        )
+    })?;
+    UpdateEndorsement::from_bytes(bytes).map_err(|e| format!("invalid endorsement {}: {e}", path.display()))
+}
+
+fn find_update_triple(path: &Path) -> Result<&str, String> {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_prefix(UPDATE_FILE_PREFIX))
+        .and_then(|name| name.strip_suffix(UPDATE_FILE_SUFFIX))
+        .ok_or_else(|| {
+            format!(
+                "{} is not named {UPDATE_FILE_PREFIX}<target>{UPDATE_FILE_SUFFIX}",
+                path.display()
+            )
+        })
+}
+
+fn write_endorse(endorse: &Endorse) -> Result<String, String> {
+    if !VerifyingKey::from_bytes(&endorse.signer).is_ok_and(|key| !key.is_weak()) {
+        return Err("--signer-pubkey is not a valid non-weak Ed25519 public key".to_owned());
+    }
+    let (not_after, lifetime) = calculate_not_after(endorse.days)?;
+    let key = read_key(&endorse.key)?;
+    let endorsement = build_endorsement(&key, &endorse.signer, not_after);
+    fs::write(&endorse.out, endorsement.to_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", endorse.out.display()))?;
+    Ok(format!(
+        "wrote endorsement of {} to {} ({lifetime})",
+        format_pubkey_hex(&endorse.signer),
+        endorse.out.display()
+    ))
+}
+
+fn format_utc_date(unix_secs: u64) -> String {
+    let days = unix_secs / SECS_PER_DAY + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn calculate_not_after(days: Option<u32>) -> Result<(u64, String), String> {
+    let Some(days) = days else {
+        return Ok((NO_EXPIRATION_SECS, "does not expire".to_owned()));
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock is set before 1970".to_owned())?
+        .as_secs();
+    let not_after = now + u64::from(days) * SECS_PER_DAY;
+    if not_after > NO_EXPIRATION_SECS {
+        return Err(format!("--days {days} exceeds the maximum validity year (9999)"));
+    }
+    let unit = if days == 1 { "day" } else { "days" };
+    Ok((not_after, format!("valid for {days} {unit}")))
 }
 
 fn write_key_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -437,6 +564,8 @@ enum Action {
         key: PathBuf,
         out: PathBuf,
     },
+    WriteSignUpdate(SignUpdate),
+    WriteEndorse(Endorse),
     Verify {
         nak: PathBuf,
         sym: Option<PathBuf>,
@@ -460,6 +589,23 @@ struct Delegate {
     out        : PathBuf,
 }
 
+#[rustfmt::skip]
+struct SignUpdate {
+    files       : Vec<PathBuf>,
+    release     : ReleaseVersion,
+    key         : PathBuf,
+    changelog   : PathBuf,
+    endorsement : Option<PathBuf>,
+    out         : PathBuf,
+}
+
+struct Endorse {
+    key: PathBuf,
+    signer: [u8; 32],
+    days: Option<u32>,
+    out: PathBuf,
+}
+
 enum ServerKey {
     File(PathBuf),
     Pubkey([u8; 32]),
@@ -478,6 +624,10 @@ struct Options {
     days          : Option<String>,
     sym           : Option<PathBuf>,
     build         : Option<String>,
+    changelog     : Option<PathBuf>,
+    endorsement   : Option<PathBuf>,
+    signer_pubkey : Option<String>,
+    release       : Option<String>,
 }
 
 impl Options {
@@ -493,6 +643,10 @@ impl Options {
             ("--days", self.days.is_some()),
             ("--sym", self.sym.is_some()),
             ("--build", self.build.is_some()),
+            ("--changelog", self.changelog.is_some()),
+            ("--endorsement", self.endorsement.is_some()),
+            ("--signer-pubkey", self.signer_pubkey.is_some()),
+            ("--release", self.release.is_some()),
         ];
         given
             .into_iter()
@@ -525,6 +679,10 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
             Some(flag @ "--days") => parse_text(flag, &mut args, &mut options.days),
             Some(flag @ "--sym") => parse_path(flag, &mut args, &mut options.sym),
             Some(flag @ "--build") => parse_text(flag, &mut args, &mut options.build),
+            Some(flag @ "--changelog") => parse_path(flag, &mut args, &mut options.changelog),
+            Some(flag @ "--endorsement") => parse_path(flag, &mut args, &mut options.endorsement),
+            Some(flag @ "--signer-pubkey") => parse_text(flag, &mut args, &mut options.signer_pubkey),
+            Some(flag @ "--release") => parse_text(flag, &mut args, &mut options.release),
             Some(flag @ "--san") => {
                 let mut san = None;
                 let result = parse_text(flag, &mut args, &mut san);
@@ -548,14 +706,16 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
         return Err(error);
     }
     let mut words = words.into_iter();
-    let command = words
-        .next()
-        .ok_or("missing command (expected keygen, pubkey, rotate, pack, delegate, verify, or symbolize)")?;
+    let command = words.next().ok_or(
+        "missing command (expected keygen, pubkey, rotate, pack, delegate, sign-update, endorse, verify, or symbolize)",
+    )?;
     let allowed: &[&str] = match command.to_str() {
         Some("keygen" | "pubkey") => &[],
         Some("rotate") => &ROTATE_FLAGS,
         Some("pack") => &PACK_FLAGS,
         Some("delegate") => &DELEGATE_FLAGS,
+        Some("sign-update") => &SIGN_UPDATE_FLAGS,
+        Some("endorse") => &ENDORSE_FLAGS,
         Some("verify") => &VERIFY_FLAGS,
         Some("symbolize") => &SYMBOLIZE_FLAGS,
         _ => return Err(format!("unknown command '{}'", command.display())),
@@ -580,6 +740,31 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
                 title: options.title,
                 description: options.description,
             }
+        }
+        Some("sign-update") => {
+            let files: Vec<PathBuf> = words.by_ref().collect();
+            if files.is_empty() {
+                return Err("sign-update requires a nak-<target>.zlib file".to_owned());
+            }
+            let release = options.release.ok_or("sign-update requires --release <X.Y.Z>")?;
+            Action::WriteSignUpdate(SignUpdate {
+                files,
+                release: ReleaseVersion::parse(&release)
+                    .ok_or_else(|| format!("--release expects a version X.Y.Z, got '{release}'"))?,
+                key: options.key.ok_or("sign-update requires --key <file>")?,
+                changelog: options.changelog.ok_or("sign-update requires --changelog <file>")?,
+                endorsement: options.endorsement,
+                out: options.out.ok_or("sign-update requires --out <file>")?,
+            })
+        }
+        Some("endorse") => {
+            let signer = options.signer_pubkey.ok_or("endorse requires --signer-pubkey <hex>")?;
+            Action::WriteEndorse(Endorse {
+                key: options.key.ok_or("endorse requires --key <file>")?,
+                signer: parse_pubkey_hex(&signer).map_err(|e| format!("--signer-pubkey {e}"))?,
+                days: parse_day_count(options.days)?,
+                out: options.out.ok_or("endorse requires --out <file>")?,
+            })
         }
         Some("verify") => Action::Verify {
             nak: words.next().ok_or("verify requires a .nak path")?,
@@ -627,22 +812,23 @@ fn parse_delegate(options: Options) -> Result<Delegate, String> {
             options.sans.len()
         ));
     }
-    let days = options
-        .days
-        .map(|text| {
-            text.parse::<u32>()
-                .ok()
-                .filter(|&days| days > 0)
-                .ok_or_else(|| format!("--days expects an integer from 1 to {}", u32::MAX))
-        })
-        .transpose()?;
     Ok(Delegate {
         key,
         server_key,
         sans: options.sans,
-        days,
+        days: parse_day_count(options.days)?,
         out: options.out.ok_or("delegate requires --out <cert>")?,
     })
+}
+
+fn parse_day_count(text: Option<String>) -> Result<Option<u32>, String> {
+    text.map(|text| {
+        text.parse::<u32>()
+            .ok()
+            .filter(|&days| days > 0)
+            .ok_or_else(|| format!("--days expects an integer from 1 to {}", u32::MAX))
+    })
+    .transpose()
 }
 
 fn parse_pcs(word: &Path, pcs: &mut Vec<u32>) -> Result<(), String> {
@@ -759,6 +945,16 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
+        "  {}            Build and sign an update-v1 manifest from nak-<target>.zlib files and CHANGELOG.md into --out",
+        name("sign-update")
+    );
+    let _ = writeln!(
+        help,
+        "  {}                Sign a one-level endorsement authorizing --signer-pubkey to sign updates, written to --out",
+        name("endorse")
+    );
+    let _ = writeln!(
+        help,
         "  {}                 Check the signature of <nak> and that its .sym is of the same build",
         name("verify")
     );
@@ -800,7 +996,7 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {} <n>             Delegation validity in days (without it the delegation does not expire)",
+        "  {} <n>             Validity period in days for delegate or endorse (no expiry if omitted)",
         name("--days")
     );
     let _ = writeln!(
@@ -813,6 +1009,26 @@ fn format_help(has_colors: bool) -> String {
         "  {} <id>           Build id of the crash banner that <nak> must match",
         name("--build")
     );
+    let _ = writeln!(
+        help,
+        "  {} <X.Y.Z>      Release version to sign (must match the top heading of --changelog)",
+        name("--release")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <file>     Path to CHANGELOG.md embedded in the manifest",
+        name("--changelog")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <file>   Endorsement file written by endorse for the --key signing key",
+        name("--endorsement")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <hex>  Public key to authorize in endorse (64 hex digits)",
+        name("--signer-pubkey")
+    );
     let _ = writeln!(help, "  {}, {}             Print help", name("-h"), name("--help"));
     let _ = writeln!(help, "  {}, {}          Print version", name("-V"), name("--version"));
     help
@@ -821,13 +1037,15 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
         rotate = name("rotate"),
         pack = name("pack"),
         delegate = name("delegate"),
+        sign_update = name("sign-update"),
+        endorse = name("endorse"),
         verify = name("verify"),
         symbolize = name("symbolize"),
         key = name("--key"),
@@ -840,6 +1058,10 @@ fn format_usage(has_colors: bool) -> String {
         days = name("--days"),
         sym = name("--sym"),
         build = name("--build"),
+        changelog = name("--changelog"),
+        endorsement = name("--endorsement"),
+        signer_pubkey = name("--signer-pubkey"),
+        release = name("--release"),
     )
 }
 
@@ -875,6 +1097,7 @@ mod tests {
     use std::{env, fs, process};
 
     use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+    use miniz_oxide::deflate::compress_to_vec_zlib;
     use sha2::{Digest, Sha256};
 
     use nak_abi::ABI_VERSION;
@@ -884,14 +1107,17 @@ mod tests {
         NakHeader, OS_PAGE_BYTES, SIGNED_PREFIX_BYTES, SYM_HASH_BYTES, TLV_TAG_KEY_CHAIN, TLV_TAG_SYM_HASH,
         write_signed_message,
     };
+    use nak_abi::update::{MAX_CHANGELOG_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion, UpdateEndorsement, UpdateError};
     use nak_pack::{
-        PackError, PackOptions, Packed, PublisherKeyFile, build_rotated_key_file, derive_pubkey, format_build_id,
-        format_pubkey_hex, parse_publisher_key_file,
+        PackError, PackOptions, Packed, PublisherKeyFile, UpdateBuildError, UpdateFile, build_endorsement,
+        build_rotated_key_file, build_unsigned_update, derive_pubkey, format_build_id, format_pubkey_hex,
+        parse_publisher_key_file, sign_update_manifest,
     };
 
     use super::{
-        Action, Delegate, ServerKey, build_delegate, parse_command, read_pubkey_line, read_publisher_key, symbolize,
-        verify_nak, write_delegate, write_key, write_pack, write_packed, write_rotate,
+        Action, Delegate, Endorse, ServerKey, SignUpdate, build_delegate, parse_command, read_pubkey_line,
+        read_publisher_key, symbolize, verify_nak, write_delegate, write_endorse, write_key, write_pack, write_packed,
+        write_rotate, write_sign_update,
     };
 
     const NOT_AFTER: u64 = 1_795_737_600;
@@ -915,6 +1141,23 @@ mod tests {
     impl Drop for TempFile {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    struct TempFolder(PathBuf);
+
+    impl TempFolder {
+        fn new(name: &str) -> Self {
+            let path = env::temp_dir().join(format!("nak-pack-{}-{name}", process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -1565,6 +1808,160 @@ mod tests {
         assert_eq!(
             write_delegate(&delegate).err().as_deref(),
             Some("--days 4294967295 exceeds the maximum validity year (9999)")
+        );
+    }
+
+    #[test]
+    fn sign_update_takes_its_files_and_flags_and_endorse_refuses_a_flag_of_another_command() {
+        let sign_update = ["sign-update", "--key", "k", "--changelog", "c", "--out", "u"];
+        let with = |extra: &[&'static str]| parse(&[sign_update.as_slice(), extra].concat());
+        assert!(matches!(
+            with(&["nak-a.zlib", "nak-b.zlib", "--release", "0.2.0"]),
+            Ok(Action::WriteSignUpdate(SignUpdate { files, release, endorsement: None, .. }))
+                if files.len() == 2 && release == ReleaseVersion::parse("0.2.0").unwrap()
+        ));
+        for (extra, error) in [
+            (
+                &["--release", "0.2.0"][..],
+                "sign-update requires a nak-<target>.zlib file",
+            ),
+            (&["nak-a.zlib"][..], "sign-update requires --release <X.Y.Z>"),
+            (
+                &["nak-a.zlib", "--release", "v0.2.0"][..],
+                "--release expects a version X.Y.Z, got 'v0.2.0'",
+            ),
+        ] {
+            assert!(matches!(with(extra), Err(message) if message == error), "{error}");
+        }
+        let signer = format_pubkey_hex(&derive_pubkey(&[0x31; 32]));
+        let endorse = [
+            "endorse",
+            "--key",
+            "k",
+            "--signer-pubkey",
+            signer.as_str(),
+            "--out",
+            "e",
+        ];
+        assert!(matches!(
+            parse(&[endorse.as_slice(), &["--days", "7"]].concat()),
+            Ok(Action::WriteEndorse(Endorse { days: Some(7), .. }))
+        ));
+        assert!(matches!(
+            parse(&[endorse.as_slice(), &["--san", "localhost"]].concat()),
+            Err(message) if message == "endorse does not take --san"
+        ));
+    }
+
+    #[test]
+    fn sign_update_writes_the_manifest_the_library_builds_and_refuses_every_input_a_client_would_refuse() {
+        let folder = TempFolder::new("sign-update");
+        let at = |name: &str| folder.0.join(name);
+        let (daily, cold) = ([0x31; 32], [0x33; 32]);
+        let (daily_key, cold_key) = (derive_pubkey(&daily), derive_pubkey(&cold));
+        fs::write(at("daily.key"), daily).unwrap();
+        fs::write(at("cold.key"), cold).unwrap();
+        let triple = "x86_64-pc-windows-msvc";
+        let zlib_path = at(&format!("nak-{triple}.zlib"));
+        let zlib = compress_to_vec_zlib(b"nak release binary", 6);
+        fs::write(&zlib_path, &zlib).unwrap();
+        let changelog = "## v0.2.0 (2026-12-08)\n\n### Added\n\n- In-app updates\n";
+        fs::write(at("CHANGELOG.md"), changelog).unwrap();
+        let line = write_endorse(&Endorse {
+            key: at("cold.key"),
+            signer: daily_key,
+            days: None,
+            out: at("daily.endorsement"),
+        })
+        .unwrap();
+        assert!(line.ends_with("(does not expire)"), "{line}");
+        let write_endorsement = |name: &str, endorsement: UpdateEndorsement| {
+            fs::write(at(name), endorsement.to_bytes()).unwrap();
+        };
+        write_endorsement(
+            "other.endorsement",
+            build_endorsement(&cold, &derive_pubkey(&[0x34; 32]), NO_EXPIRATION_SECS),
+        );
+        write_endorsement("grant.endorsement", build_endorsement(&cold, &daily_key, 4_102_444_800));
+        write_endorsement("ended.endorsement", build_endorsement(&cold, &daily_key, 86_400));
+        let sign_update = |files: Vec<PathBuf>, release: &str, endorsement: Option<&str>, key: &str| {
+            write_sign_update(&SignUpdate {
+                files,
+                release: ReleaseVersion::parse(release).unwrap(),
+                key: at(key),
+                changelog: at("CHANGELOG.md"),
+                endorsement: endorsement.map(at),
+                out: at("update-v1"),
+            })
+        };
+        let release = ReleaseVersion::parse("0.2.0").unwrap();
+        let files = [UpdateFile { triple, zlib: &zlib }];
+        let key_change = build_endorsement(&cold, &daily_key, NO_EXPIRATION_SECS);
+        let signed_by = format!("signed by {}", format_pubkey_hex(&daily_key));
+        let endorsed_by = format!("{signed_by}, endorsed by {}", format_pubkey_hex(&cold_key));
+        for (endorsement_file, endorsement, line_end) in [
+            (None, None, signed_by.clone()),
+            (
+                Some("daily.endorsement"),
+                Some(key_change),
+                format!("{endorsed_by} (no expiry)"),
+            ),
+        ] {
+            let line = sign_update(vec![zlib_path.clone()], "0.2.0", endorsement_file, "daily.key").unwrap();
+            assert!(line.ends_with(&format!("for v0.2.0 (1 target), {line_end}")), "{line}");
+            let unsigned = build_unsigned_update(release, &files, changelog, endorsement, None).unwrap();
+            let built = sign_update_manifest(&unsigned, &daily).unwrap();
+            assert_eq!(fs::read(at("update-v1")).unwrap(), built);
+        }
+        let line = sign_update(vec![zlib_path.clone()], "0.2.0", Some("grant.endorsement"), "daily.key").unwrap();
+        assert!(line.ends_with(&format!("{endorsed_by} (expires 2100-01-01)")), "{line}");
+
+        let refusals = [
+            (
+                sign_update(vec![zlib_path.clone()], "0.2.1", None, "daily.key"),
+                "the first release of the changelog is 0.2.0, and the release to sign is 0.2.1",
+            ),
+            (
+                sign_update(vec![zlib_path.clone(), zlib_path.clone()], "0.2.0", None, "daily.key"),
+                "the file of x86_64-pc-windows-msvc is given twice",
+            ),
+            (
+                sign_update(vec![zlib_path.clone()], "0.2.0", Some("ended.endorsement"), "daily.key"),
+                "the endorsement ended at 86400",
+            ),
+            (
+                sign_update(vec![zlib_path.clone()], "0.2.0", Some("other.endorsement"), "daily.key"),
+                "the endorsement is signed for another signing key",
+            ),
+        ];
+        for (outcome, error) in refusals {
+            assert_eq!(outcome, Err(error.to_owned()));
+        }
+        let unnamed = sign_update(vec![at("CHANGELOG.md")], "0.2.0", None, "daily.key").unwrap_err();
+        assert!(unnamed.ends_with("is not named nak-<target>.zlib"), "{unnamed}");
+        fs::write(
+            at("CHANGELOG.md"),
+            "## v0.2.0 (2026-12-08)\n- An item outside a section\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sign_update(vec![zlib_path.clone()], "0.2.0", None, "missing.key"),
+            Err("the changelog has an item outside a section, line 2".to_owned())
+        );
+        fs::write(at("CHANGELOG.md"), "é".repeat(MAX_CHANGELOG_BYTES / 2 + 1)).unwrap();
+        assert_eq!(
+            sign_update(vec![zlib_path], "0.2.0", None, "daily.key"),
+            Err(format!(
+                "{}: is larger than {MAX_CHANGELOG_BYTES} bytes",
+                at("CHANGELOG.md").display()
+            ))
+        );
+        let unread: Vec<PathBuf> = (0..=MAX_UPDATE_TARGETS)
+            .map(|index| at(&format!("nak-target-{index}.zlib")))
+            .collect();
+        assert_eq!(
+            sign_update(unread, "0.2.0", None, "daily.key"),
+            Err(UpdateBuildError::Format(UpdateError::TargetCount(MAX_UPDATE_TARGETS + 1)).to_string())
         );
     }
 }

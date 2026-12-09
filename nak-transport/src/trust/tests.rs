@@ -10,7 +10,11 @@ use nak_abi::nak_file::{
     TLV_TAG_SYM_HASH, TLV_TAG_TITLE, parse_nak_envelope, parse_trailing_tlv,
 };
 use nak_abi::rotation::{MAX_KEY_ROTATIONS, ROTATION_LINK_BYTES, build_rotation_message};
-use nak_pack::{build_delegation_with_chain, derive_pubkey};
+use nak_abi::update::{MAX_UPDATE_MANIFEST_BYTES, ReleaseVersion, UpdateFields, UpdateTarget, encode_update};
+use nak_pack::{
+    UpdateFile, build_delegation_with_chain, build_endorsement, build_unsigned_update, derive_pubkey,
+    sign_update_manifest,
+};
 
 use super::*;
 use crate::test_support::{
@@ -26,6 +30,16 @@ const GROUP_ORDER: [u8; 32] = [
     0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
 ];
+const DAILY_KEY: [u8; 32] = [0x31; 32];
+const NEXT_DAILY_KEY: [u8; 32] = [0x32; 32];
+const COLD_KEY: [u8; 32] = [0x33; 32];
+const MAINTAINER_KEY: [u8; 32] = [0x35; 32];
+const STOLEN_KEY: [u8; 32] = [0x36; 32];
+const UPDATE_TRIPLE: &str = "x86_64-pc-windows-msvc";
+/// A zlib stream of one stored block that holds the byte `x`, with its Adler-32.
+const ONE_BYTE_ZLIB: [u8; 12] = [0x78, 0x01, 0x01, 0x01, 0x00, 0xFE, 0xFF, b'x', 0x00, 0x79, 0x00, 0x79];
+const CHANGELOG_RELEASE: &str = "0.2.0";
+const CHANGELOG: &str = "## v0.2.0 (2026-12-08)\n\n### Added\n\n- In-app updates\n\n## v0.1.0 (2026-11-30)\n\n### Added\n\n- First release\n";
 
 #[test]
 fn every_single_bit_flip_of_a_signed_delegation_is_refused() {
@@ -285,4 +299,222 @@ fn add_group_order(scalar: &mut [u8]) {
         *byte = sum as u8;
         carry = sum >> 8;
     }
+}
+
+#[test]
+fn a_manifest_that_sign_update_writes_verifies_and_every_single_bit_flip_of_it_is_refused() {
+    let compiled = [derive_pubkey(&DAILY_KEY), derive_pubkey(&COLD_KEY)];
+    let key_change = build_endorsement(&COLD_KEY, &derive_pubkey(&NEXT_DAILY_KEY), NO_EXPIRATION_SECS);
+    let expected_target = UpdateTarget {
+        triple: UPDATE_TRIPLE,
+        sha256: Sha256::digest(ONE_BYTE_ZLIB).into(),
+        inflated_bytes: 1,
+        compressed_bytes: ONE_BYTE_ZLIB.len() as u32,
+    };
+    for manifest in [
+        build_update(&DAILY_KEY, None),
+        build_update(&NEXT_DAILY_KEY, Some(key_change)),
+    ] {
+        let update = verify_update_manifest(&manifest, &compiled, &[], Some(NOW)).unwrap();
+        assert_eq!(update.version, ReleaseVersion::parse(CHANGELOG_RELEASE).unwrap());
+        assert_eq!(update.targets(), [expected_target]);
+        for bit in 0..manifest.len() * 8 {
+            let mut flipped = manifest.clone();
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            assert!(
+                verify_update_manifest(&flipped, &compiled, &[], Some(NOW)).is_err(),
+                "bit {bit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_trust_rules_accept_a_compiled_or_endorsed_signer_and_refuse_revoked_untrusted_and_ended_keys() {
+    let key = derive_pubkey;
+    let compiled = [key(&DAILY_KEY), key(&COLD_KEY)];
+    let key_change = build_update(
+        &NEXT_DAILY_KEY,
+        Some(build_endorsement(&COLD_KEY, &key(&NEXT_DAILY_KEY), NO_EXPIRATION_SECS)),
+    );
+    let grant_end = NOW + 1;
+    let grant = build_update(
+        &MAINTAINER_KEY,
+        Some(build_endorsement(&DAILY_KEY, &key(&MAINTAINER_KEY), grant_end)),
+    );
+    let by_endorsed_key = build_update(
+        &STOLEN_KEY,
+        Some(build_endorsement(
+            &NEXT_DAILY_KEY,
+            &key(&STOLEN_KEY),
+            NO_EXPIRATION_SECS,
+        )),
+    );
+    let stolen = SigningKey::from_bytes(&STOLEN_KEY);
+    let reused_endorsement = build_raw_update(
+        key(&STOLEN_KEY),
+        Some(build_endorsement(&COLD_KEY, &key(&NEXT_DAILY_KEY), NO_EXPIRATION_SECS)),
+        |message| stolen.sign(message).to_bytes(),
+    );
+    let daily_after_key_change = build_update(
+        &DAILY_KEY,
+        Some(build_endorsement(&COLD_KEY, &key(&DAILY_KEY), NO_EXPIRATION_SECS)),
+    );
+    let daily = build_update(&DAILY_KEY, None);
+    let after_its_signature = [daily.as_slice(), &[0]].concat();
+    let rows = [
+        ("a compiled signer without a clock", daily.clone(), vec![], None, Ok(())),
+        (
+            "a signer outside the list",
+            build_update(&NEXT_DAILY_KEY, None),
+            vec![],
+            Some(NOW),
+            Err(UpdateCheckError::UnknownSigner),
+        ),
+        (
+            "a key change without an end and without a clock",
+            key_change.clone(),
+            vec![],
+            None,
+            Ok(()),
+        ),
+        (
+            "a key change on a client that revokes the new key",
+            key_change.clone(),
+            vec![key(&NEXT_DAILY_KEY)],
+            None,
+            Err(UpdateCheckError::RevokedSigner),
+        ),
+        (
+            "a key change on a client that revokes its endorser",
+            key_change,
+            vec![key(&COLD_KEY)],
+            None,
+            Err(UpdateCheckError::RevokedEndorser),
+        ),
+        (
+            "a compiled signer that keeps the endorsement of a revoked key",
+            daily_after_key_change,
+            vec![key(&COLD_KEY)],
+            Some(NOW),
+            Ok(()),
+        ),
+        (
+            "a compiled signer that is revoked too",
+            daily,
+            vec![key(&DAILY_KEY)],
+            Some(NOW),
+            Err(UpdateCheckError::RevokedSigner),
+        ),
+        ("a grant before its end", grant.clone(), vec![], Some(NOW), Ok(())),
+        (
+            "a grant at its end",
+            grant.clone(),
+            vec![],
+            Some(grant_end),
+            Err(UpdateCheckError::EndorsementExpired { not_after: grant_end }),
+        ),
+        (
+            "a grant without a clock",
+            grant,
+            vec![],
+            None,
+            Err(UpdateCheckError::ClockUnreadable { not_after: grant_end }),
+        ),
+        (
+            "an endorsement by an endorsed key",
+            by_endorsed_key,
+            vec![],
+            Some(NOW),
+            Err(UpdateCheckError::UntrustedEndorser),
+        ),
+        (
+            "the endorsement of another key",
+            reused_endorsement,
+            vec![],
+            Some(NOW),
+            Err(UpdateCheckError::BadEndorsement),
+        ),
+        (
+            "a byte after the signature",
+            after_its_signature,
+            vec![],
+            Some(NOW),
+            Err(UpdateCheckError::Malformed(UpdateError::TrailingBytes(1))),
+        ),
+    ];
+    for (name, manifest, revoked, now, expected) in rows {
+        assert_eq!(
+            verify_update_manifest(&manifest, &compiled, &revoked, now).map(|_| ()),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_small_order_key_is_refused_as_the_signer_and_as_the_endorser() {
+    let compiled = [IDENTITY_POINT];
+    let mut small_order_signature = [0; 64];
+    small_order_signature[..32].copy_from_slice(&IDENTITY_POINT);
+    let small_order_endorsement = UpdateEndorsement {
+        endorser: IDENTITY_POINT,
+        not_after: NO_EXPIRATION_SECS,
+        signature: small_order_signature,
+    };
+    let stolen = SigningKey::from_bytes(&STOLEN_KEY);
+    let rows = [
+        (
+            "a small-order signer on the compiled list",
+            build_raw_update(IDENTITY_POINT, None, |_| small_order_signature),
+            UpdateCheckError::BadSignature,
+        ),
+        (
+            "a signer endorsed by a small-order key on the compiled list",
+            build_raw_update(derive_pubkey(&STOLEN_KEY), Some(small_order_endorsement), |message| {
+                stolen.sign(message).to_bytes()
+            }),
+            UpdateCheckError::BadEndorsement,
+        ),
+    ];
+    for (name, manifest, expected) in rows {
+        assert_eq!(
+            verify_update_manifest(&manifest, &compiled, &[], Some(NOW)).map(|_| ()),
+            Err(expected),
+            "{name}"
+        );
+    }
+}
+
+fn build_update(seed: &[u8; 32], endorsement: Option<UpdateEndorsement>) -> Vec<u8> {
+    let file = UpdateFile {
+        triple: UPDATE_TRIPLE,
+        zlib: &ONE_BYTE_ZLIB,
+    };
+    let version = ReleaseVersion::parse(CHANGELOG_RELEASE).unwrap();
+    let unsigned = build_unsigned_update(version, &[file], CHANGELOG, endorsement, Some(NOW)).unwrap();
+    sign_update_manifest(&unsigned, seed).unwrap()
+}
+
+/// Encodes a manifest that `sign_update_manifest` refuses to write, with any signer, endorsement and signature.
+fn build_raw_update(
+    signer: [u8; 32],
+    endorsement: Option<UpdateEndorsement>,
+    sign: impl FnOnce(&[u8]) -> [u8; 64],
+) -> Vec<u8> {
+    let honest = build_update(&DAILY_KEY, None);
+    let parsed = parse_update(&honest).unwrap();
+    let fields = UpdateFields {
+        version: parsed.version,
+        targets: parsed.targets(),
+        changelog_zlib: parsed.changelog_zlib,
+        endorsement,
+        signer,
+    };
+    let mut manifest = vec![0; MAX_UPDATE_MANIFEST_BYTES];
+    let signed_len = encode_update(&fields, &mut manifest).unwrap();
+    manifest.truncate(signed_len);
+    let signature = sign(&[UPDATE_DOMAIN, &manifest].concat());
+    manifest.extend_from_slice(&signature);
+    manifest
 }

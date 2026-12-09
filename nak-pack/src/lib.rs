@@ -10,11 +10,14 @@ use std::fmt::Write as _;
 
 use bytemuck::{Pod, Zeroable};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use miniz_oxide::deflate::compress_to_vec_zlib;
+use miniz_oxide::inflate::stream::{InflateState, inflate};
+use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 use sha2::{Digest, Sha256};
 
 use nak_abi::delegation::{
     DelegationError, DelegationParams, DelegationSan, MAX_DELEGATION_CERT_BYTES, MAX_DELEGATION_TBS_BYTES,
-    encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
+    NO_EXPIRATION_SECS, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
 use nak_abi::nak_file::{
     ARENA_CODE_OFFSET, EnvelopeError, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE,
@@ -27,6 +30,11 @@ use nak_abi::nak_file::{
 use nak_abi::rotation::{
     ChainError, MAX_KEY_CHAIN_BYTES, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_BYTES, PublisherIdentity, build_rotation_message,
     validate_chain_signer, verify_key_chain,
+};
+use nak_abi::update::{
+    ChangelogError, MAX_UPDATE_FILE_BYTES, MAX_UPDATE_MANIFEST_BYTES, MAX_UPDATE_MESSAGE_BYTES, MAX_UPDATE_TARGETS,
+    ReleaseVersion, UpdateEndorsement, UpdateError, UpdateFields, UpdateTarget, build_endorsement_message,
+    encode_update, parse_update, validate_changelog, validate_target, write_update_message,
 };
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 
@@ -45,6 +53,9 @@ const STB_LOCAL: u8 = 0;
 const ALLOC_SECTIONS: [&[u8]; 4] = [b".text", b".rodata", b".data", b".bss"];
 const SEED_BYTES: usize = 32;
 const RUST_MANGLING_PREFIXES: [&str; 2] = ["_R", "_ZN"];
+const ZLIB_LEVEL: u8 = 10;
+const INFLATE_WINDOW_BYTES: usize = 1024 * 1024;
+const MIB: u32 = 1024 * 1024;
 
 pub struct Packed {
     pub image: Vec<u8>,
@@ -193,11 +204,110 @@ impl fmt::Display for VerifyError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateBuildError {
+    Changelog(ChangelogError),
+    ReleaseMismatch {
+        release: ReleaseVersion,
+        changelog: ReleaseVersion,
+    },
+    DuplicateTarget {
+        triple: String,
+    },
+    FileTooLarge {
+        triple: String,
+    },
+    NotZlib {
+        triple: String,
+    },
+    InflatedTooLarge {
+        triple: String,
+        max_bytes: u32,
+    },
+    BytesAfterStream {
+        triple: String,
+        count: usize,
+    },
+    BadTarget {
+        triple: String,
+        error: UpdateError,
+    },
+    ChangelogTooLarge {
+        changelog_zlib_bytes: usize,
+        manifest_bytes: usize,
+    },
+    EndorsementEnded {
+        not_after: u64,
+    },
+    ClockUnreadable {
+        not_after: u64,
+    },
+    EndorsementOfAnotherKey,
+    Format(UpdateError),
+}
+
+impl fmt::Display for UpdateBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Changelog(error) => write!(f, "the changelog {error}"),
+            Self::ReleaseMismatch { release, changelog } => write!(
+                f,
+                "the first release of the changelog is {changelog}, and the release to sign is {release}"
+            ),
+            Self::DuplicateTarget { triple } => write!(f, "the file of {triple} is given twice"),
+            Self::FileTooLarge { triple } => {
+                write!(
+                    f,
+                    "the file of {triple} is larger than {} MiB",
+                    MAX_UPDATE_FILE_BYTES / MIB
+                )
+            }
+            Self::NotZlib { triple } => write!(f, "the file of {triple} is not a whole zlib stream"),
+            Self::InflatedTooLarge { triple, max_bytes } => {
+                write!(f, "the file of {triple} inflates past {max_bytes} bytes")
+            }
+            Self::BytesAfterStream { triple, count } => {
+                write!(f, "the file of {triple} has {count} bytes after its zlib stream")
+            }
+            Self::BadTarget { triple, error } => write!(f, "the file of {triple} {error}"),
+            Self::ChangelogTooLarge {
+                changelog_zlib_bytes,
+                manifest_bytes,
+            } => write!(
+                f,
+                "the compressed changelog of {changelog_zlib_bytes} bytes makes the manifest {manifest_bytes} bytes, \
+                 above {MAX_UPDATE_MANIFEST_BYTES}"
+            ),
+            Self::EndorsementEnded { not_after } => write!(f, "the endorsement ended at {not_after}"),
+            Self::ClockUnreadable { not_after } => write!(
+                f,
+                "the endorsement ends at {not_after}, and the clock of this computer cannot be read"
+            ),
+            Self::EndorsementOfAnotherKey => f.write_str("the endorsement is signed for another signing key"),
+            Self::Format(error) => write!(f, "the manifest {error}"),
+        }
+    }
+}
+
 /// An image whose signature and key chain verify, with the publisher the chain names.
 #[derive(Copy, Clone, Debug)]
 pub struct VerifiedImage<'a> {
     pub envelope: NakEnvelope<'a>,
     pub identity: PublisherIdentity,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct UpdateFile<'a> {
+    pub triple: &'a str,
+    pub zlib: &'a [u8],
+}
+
+#[derive(Clone, Debug)]
+pub struct UnsignedUpdate<'a> {
+    version: ReleaseVersion,
+    targets: Vec<UpdateTarget<'a>>,
+    changelog_zlib: Vec<u8>,
+    endorsement: Option<UpdateEndorsement>,
 }
 
 /// The ELF must be linked with the `link.x` of `nak-sdk`, or the layout cross-check rejects it.
@@ -396,6 +506,80 @@ pub fn build_delegation_with_chain(
     cert.truncate(cert_len);
     parse_delegation_cert(&cert)?;
     Ok(cert)
+}
+
+pub fn build_endorsement(endorser_seed: &[u8; 32], signer: &[u8; 32], not_after: u64) -> UpdateEndorsement {
+    let endorser = derive_pubkey(endorser_seed);
+    let message = build_endorsement_message(&endorser, signer, not_after);
+    UpdateEndorsement {
+        endorser,
+        not_after,
+        signature: SigningKey::from_bytes(endorser_seed).sign(&message).to_bytes(),
+    }
+}
+
+/// `unix_secs` is `None` when the clock cannot be read, which refuses an endorsement that ends.
+pub fn build_unsigned_update<'a>(
+    release: ReleaseVersion,
+    files: &[UpdateFile<'a>],
+    changelog: &str,
+    endorsement: Option<UpdateEndorsement>,
+    unix_secs: Option<u64>,
+) -> Result<UnsignedUpdate<'a>, UpdateBuildError> {
+    if !(1..=MAX_UPDATE_TARGETS).contains(&files.len()) {
+        return Err(UpdateBuildError::Format(UpdateError::TargetCount(files.len())));
+    }
+    let first_release = validate_changelog(changelog).map_err(UpdateBuildError::Changelog)?;
+    if first_release != release {
+        return Err(UpdateBuildError::ReleaseMismatch {
+            release,
+            changelog: first_release,
+        });
+    }
+    if let Some(endorsement) = &endorsement {
+        if endorsement.not_after > NO_EXPIRATION_SECS {
+            return Err(UpdateBuildError::Format(UpdateError::NotAfterOutOfRange(
+                endorsement.not_after,
+            )));
+        }
+        validate_endorsement_end(endorsement.not_after, unix_secs)?;
+    }
+    for (index, file) in files.iter().enumerate() {
+        if files.iter().take(index).any(|earlier| earlier.triple == file.triple) {
+            return Err(UpdateBuildError::DuplicateTarget {
+                triple: file.triple.to_owned(),
+            });
+        }
+    }
+    let targets = files
+        .iter()
+        .map(|file| build_update_target(file, MAX_UPDATE_FILE_BYTES))
+        .collect::<Result<Vec<_>, _>>()?;
+    let unsigned = UnsignedUpdate {
+        version: release,
+        targets,
+        changelog_zlib: compress_to_vec_zlib(changelog.as_bytes(), ZLIB_LEVEL),
+        endorsement,
+    };
+    encode_unsigned_update(&unsigned, [0; 32])?;
+    Ok(unsigned)
+}
+
+pub fn sign_update_manifest(unsigned: &UnsignedUpdate<'_>, seed: &[u8; 32]) -> Result<Vec<u8>, UpdateBuildError> {
+    let signing_key = SigningKey::from_bytes(seed);
+    let signer = signing_key.verifying_key().to_bytes();
+    if let Some(endorsement) = &unsigned.endorsement
+        && !is_endorsement_of(endorsement, &signer)
+    {
+        return Err(UpdateBuildError::EndorsementOfAnotherKey);
+    }
+    let mut manifest = encode_unsigned_update(unsigned, signer)?;
+    let mut message = vec![0; MAX_UPDATE_MESSAGE_BYTES];
+    let message_len = write_update_message(&manifest, &mut message).map_err(UpdateBuildError::Format)?;
+    message.truncate(message_len);
+    manifest.extend_from_slice(&signing_key.sign(&message).to_bytes());
+    parse_update(&manifest).map_err(UpdateBuildError::Format)?;
+    Ok(manifest)
 }
 
 #[rustfmt::skip]
@@ -774,6 +958,102 @@ fn verify_ed25519_chain(chain: &[u8], active: &[u8; 32]) -> Result<PublisherIden
     })
 }
 
+fn is_endorsement_of(endorsement: &UpdateEndorsement, signer: &[u8; 32]) -> bool {
+    let message = build_endorsement_message(&endorsement.endorser, signer, endorsement.not_after);
+    VerifyingKey::from_bytes(&endorsement.endorser).is_ok_and(|endorser| {
+        endorser
+            .verify_strict(&message, &Signature::from_bytes(&endorsement.signature))
+            .is_ok()
+    })
+}
+
+fn validate_endorsement_end(not_after: u64, unix_secs: Option<u64>) -> Result<(), UpdateBuildError> {
+    match unix_secs {
+        _ if not_after == NO_EXPIRATION_SECS => Ok(()),
+        None => Err(UpdateBuildError::ClockUnreadable { not_after }),
+        Some(now) if now >= not_after => Err(UpdateBuildError::EndorsementEnded { not_after }),
+        Some(_) => Ok(()),
+    }
+}
+
+fn build_update_target<'a>(
+    file: &UpdateFile<'a>,
+    max_inflated_bytes: u32,
+) -> Result<UpdateTarget<'a>, UpdateBuildError> {
+    let compressed_bytes = u32::try_from(file.zlib.len()).unwrap_or(u32::MAX);
+    if compressed_bytes > MAX_UPDATE_FILE_BYTES {
+        return Err(UpdateBuildError::FileTooLarge {
+            triple: file.triple.to_owned(),
+        });
+    }
+    let target = UpdateTarget {
+        triple: file.triple,
+        sha256: Sha256::digest(file.zlib).into(),
+        inflated_bytes: calculate_inflated_size(file, max_inflated_bytes)?,
+        compressed_bytes,
+    };
+    validate_target(&target).map_err(|error| UpdateBuildError::BadTarget {
+        triple: file.triple.to_owned(),
+        error,
+    })?;
+    Ok(target)
+}
+
+/// A file that a client would refuse fails here, so a release does not ship one.
+fn calculate_inflated_size(file: &UpdateFile<'_>, max_bytes: u32) -> Result<u32, UpdateBuildError> {
+    let mut state = InflateState::new_boxed(DataFormat::Zlib);
+    let mut window = vec![0; INFLATE_WINDOW_BYTES];
+    let mut rest = file.zlib;
+    let mut inflated = 0_u64;
+    loop {
+        let step = inflate(&mut state, rest, &mut window, MZFlush::None);
+        rest = rest.get(step.bytes_consumed..).unwrap_or_default();
+        inflated += step.bytes_written as u64;
+        if inflated > u64::from(max_bytes) {
+            return Err(UpdateBuildError::InflatedTooLarge {
+                triple: file.triple.to_owned(),
+                max_bytes,
+            });
+        }
+        match step.status {
+            Ok(MZStatus::StreamEnd) => break,
+            Ok(_) if step.bytes_consumed + step.bytes_written > 0 => {}
+            _ => {
+                return Err(UpdateBuildError::NotZlib {
+                    triple: file.triple.to_owned(),
+                });
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return Err(UpdateBuildError::BytesAfterStream {
+            triple: file.triple.to_owned(),
+            count: rest.len(),
+        });
+    }
+    Ok(inflated as u32)
+}
+
+fn encode_unsigned_update(unsigned: &UnsignedUpdate<'_>, signer: [u8; 32]) -> Result<Vec<u8>, UpdateBuildError> {
+    let fields = UpdateFields {
+        version: unsigned.version,
+        targets: &unsigned.targets,
+        changelog_zlib: &unsigned.changelog_zlib,
+        endorsement: unsigned.endorsement,
+        signer,
+    };
+    let mut manifest = vec![0; MAX_UPDATE_MANIFEST_BYTES];
+    let signed_len = encode_update(&fields, &mut manifest).map_err(|error| match error {
+        UpdateError::TooLong(manifest_bytes) => UpdateBuildError::ChangelogTooLarge {
+            changelog_zlib_bytes: unsigned.changelog_zlib.len(),
+            manifest_bytes,
+        },
+        error => UpdateBuildError::Format(error),
+    })?;
+    manifest.truncate(signed_len);
+    Ok(manifest)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1107,6 +1387,160 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_release_file_that_a_client_would_refuse_fails_the_manifest() {
+        let binary = b"nak release binary".repeat(1000);
+        let zlib = compress_to_vec_zlib(&binary, ZLIB_LEVEL);
+        let triple = "x86_64-unknown-linux-gnu";
+        let named = || triple.to_owned();
+        let inflate = |zlib: &[u8], max_bytes: u32| {
+            build_update_target(&UpdateFile { triple, zlib }, max_bytes).map(|target| target.inflated_bytes)
+        };
+        let binary_len = binary.len() as u32;
+        assert_eq!(inflate(&zlib, binary_len), Ok(binary_len));
+        assert_eq!(
+            inflate(&zlib, binary_len - 1),
+            Err(UpdateBuildError::InflatedTooLarge {
+                triple: named(),
+                max_bytes: binary_len - 1,
+            })
+        );
+        let mut bad_checksum = zlib.clone();
+        *bad_checksum.last_mut().unwrap() ^= 1;
+        for (name, file) in [
+            ("a cut stream", &zlib[..zlib.len() - 1]),
+            ("a stream with a wrong Adler-32", &bad_checksum),
+            ("the binary itself", &binary),
+        ] {
+            assert_eq!(
+                inflate(file, MAX_UPDATE_FILE_BYTES),
+                Err(UpdateBuildError::NotZlib { triple: named() }),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            inflate(&[zlib.as_slice(), &[0]].concat(), MAX_UPDATE_FILE_BYTES),
+            Err(UpdateBuildError::BytesAfterStream {
+                triple: named(),
+                count: 1,
+            })
+        );
+        assert_eq!(
+            inflate(&compress_to_vec_zlib(&[], ZLIB_LEVEL), MAX_UPDATE_FILE_BYTES),
+            Err(UpdateBuildError::BadTarget {
+                triple: named(),
+                error: UpdateError::FileSize(0),
+            })
+        );
+        let past_the_cap = vec![0; MAX_UPDATE_FILE_BYTES as usize + 1];
+        assert_eq!(
+            inflate(&past_the_cap, MAX_UPDATE_FILE_BYTES),
+            Err(UpdateBuildError::FileTooLarge { triple: named() })
+        );
+    }
+
+    #[test]
+    fn an_unsigned_update_refuses_another_release_a_doubled_file_an_ended_grant_and_a_changelog_past_the_manifest() {
+        let version = ReleaseVersion::parse("0.2.0").unwrap();
+        let changelog = "## v0.2.0 (2026-12-08)\n\n### Added\n\n- In-app updates\n";
+        let zlib = compress_to_vec_zlib(b"nak", ZLIB_LEVEL);
+        let file = UpdateFile {
+            triple: "x86_64-pc-windows-msvc",
+            zlib: &zlib,
+        };
+        let not_zlib = UpdateFile {
+            triple: "x86_64-pc-windows-msvc",
+            zlib: b"not zlib",
+        };
+        let grant = build_endorsement(&[0x33; 32], &derive_pubkey(&[0x35; 32]), 1000);
+        let mut items = String::new();
+        let mut state = 0x15_u64;
+        while items.len() < 200_000 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            items.push_str(&format!("- {state:016x}\n"));
+        }
+        let long_changelog = format!("## v0.2.0 (2026-12-08)\n\n### Added\n\n{items}");
+        let rows: [(&str, ReleaseVersion, &[UpdateFile<'_>], &str, _, _); 4] = [
+            (
+                "another release",
+                ReleaseVersion::parse("0.2.1").unwrap(),
+                &[file],
+                changelog,
+                None,
+                Some(UpdateBuildError::ReleaseMismatch {
+                    release: ReleaseVersion::parse("0.2.1").unwrap(),
+                    changelog: version,
+                }),
+            ),
+            (
+                "a doubled file, before any inflate",
+                version,
+                &[not_zlib, not_zlib],
+                changelog,
+                None,
+                Some(UpdateBuildError::DuplicateTarget {
+                    triple: not_zlib.triple.to_owned(),
+                }),
+            ),
+            (
+                "an ended grant",
+                version,
+                &[file],
+                changelog,
+                Some(grant),
+                Some(UpdateBuildError::EndorsementEnded { not_after: 1000 }),
+            ),
+            ("the release of the changelog", version, &[file], changelog, None, None),
+        ];
+        for (name, release, files, text, endorsement, expected) in rows {
+            let outcome = build_unsigned_update(release, files, text, endorsement, Some(2000)).err();
+            assert_eq!(outcome, expected, "{name}");
+        }
+        let overflow = build_unsigned_update(version, &[file], &long_changelog, None, None).err();
+        assert!(
+            matches!(overflow, Some(UpdateBuildError::ChangelogTooLarge { manifest_bytes, .. })
+                if manifest_bytes > MAX_UPDATE_MANIFEST_BYTES),
+            "{overflow:?}"
+        );
+    }
+
+    #[test]
+    fn an_unsigned_update_checks_the_target_count_and_the_range_of_an_endorsement_end_first() {
+        let version = ReleaseVersion::parse("0.2.0").unwrap();
+        let changelog = "## v0.2.0 (2026-12-08)\n\n### Added\n\n- In-app updates\n";
+        let triples: Vec<String> = (0..=MAX_UPDATE_TARGETS)
+            .map(|index| format!("target-{index}"))
+            .collect();
+        let not_zlib: Vec<UpdateFile<'_>> = triples
+            .iter()
+            .map(|triple| UpdateFile {
+                triple,
+                zlib: b"not zlib",
+            })
+            .collect();
+        assert_eq!(
+            build_unsigned_update(version, &not_zlib, changelog, None, None).err(),
+            Some(UpdateBuildError::Format(UpdateError::TargetCount(
+                MAX_UPDATE_TARGETS + 1
+            )))
+        );
+        let zlib = compress_to_vec_zlib(b"nak", ZLIB_LEVEL);
+        let file = UpdateFile {
+            triple: "x86_64-pc-windows-msvc",
+            zlib: &zlib,
+        };
+        let past_the_range = build_endorsement(&[0x33; 32], &derive_pubkey(&[0x31; 32]), NO_EXPIRATION_SECS + 1);
+        for unix_secs in [None, Some(2000)] {
+            assert_eq!(
+                build_unsigned_update(version, &[file], changelog, Some(past_the_range), unix_secs).err(),
+                Some(UpdateBuildError::Format(UpdateError::NotAfterOutOfRange(
+                    NO_EXPIRATION_SECS + 1
+                ))),
+                "{unix_secs:?}"
+            );
+        }
     }
 
     #[test]

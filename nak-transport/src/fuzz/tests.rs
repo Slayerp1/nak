@@ -12,6 +12,7 @@ type FuzzTarget<'a> = (&'a str, &'a dyn Fn(&[u8]));
 fn every_corpus_input_passes_the_fuzz_targets_of_nak_transport() {
     replay_corpus(&[
         ("delegation", &check_delegation),
+        ("update_manifest", &check_update_manifest),
         ("mux_single", &play_mux),
         ("mux_pair", &play_mux_pair),
     ]);

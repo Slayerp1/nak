@@ -7,13 +7,19 @@
 )]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use ed25519_dalek::SigningKey;
 
 use nak_abi::delegation::{
     DelegationParams, DelegationSan, MAX_DELEGATION_CERT_BYTES, MAX_DELEGATION_SANS, MAX_DELEGATION_TBS_BYTES,
-    MAX_DNS_NAME_BYTES, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert, validate_dns_name,
+    MAX_DNS_NAME_BYTES, NO_EXPIRATION_SECS, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
+    validate_dns_name,
+};
+use nak_abi::update::{
+    MAX_UPDATE_FILE_BYTES, MAX_UPDATE_MANIFEST_BYTES, MAX_UPDATE_TARGETS, UpdateFields, encode_update, parse_update,
 };
 use nak_abi::wire::{
     MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT,
@@ -21,9 +27,16 @@ use nak_abi::wire::{
     MUX_MAX_DATA_PAYLOAD, MUX_MAX_REQ_STREAM_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, MuxFrameHeader,
 };
 
-use crate::{MIN_WRITE_ROOM, MuxEvent, MuxRole, TcpMux, verify_delegation};
+use crate::{MIN_WRITE_ROOM, MuxEvent, MuxRole, TcpMux, verify_delegation, verify_update_manifest};
 
 const DELEGATION_CHECKED_AT: u64 = 1_795_737_600;
+const UPDATE_CHECKED_AT: u64 = 1_795_737_600;
+/// Past the end of the 30-day grant among the seeds of `update_manifest`, so an input reaches an ended endorsement.
+const UPDATE_CHECKED_AFTER_GRANTS: u64 = 2_000_000_000;
+/// The seeds of the corpus folder `update_manifest` are signed and endorsed by these two test keys.
+const UPDATE_SEED_BYTES: [u8; 2] = [0x31, 0x33];
+static UPDATE_COMPILED_KEYS: LazyLock<[[u8; 32]; 2]> =
+    LazyLock::new(|| UPDATE_SEED_BYTES.map(|byte| SigningKey::from_bytes(&[byte; 32]).verifying_key().to_bytes()));
 const MUX_PAIR_MAX_STEPS: usize = 400;
 const MUX_PAIR_MAX_ROUNDS: usize = 20_000;
 /// The connection credit of the muxes of the fuzz targets, small enough that an input reaches the end of it.
@@ -62,6 +75,49 @@ pub fn check_delegation(data: &[u8]) {
         if let DelegationSan::Dns(name) = san {
             assert!(validate_dns_name(name).is_ok());
         }
+    }
+}
+
+pub fn check_update_manifest(data: &[u8]) {
+    let compiled = &*UPDATE_COMPILED_KEYS;
+    for unix_secs in [Some(UPDATE_CHECKED_AT), Some(UPDATE_CHECKED_AFTER_GRANTS), None] {
+        let Ok(update) = verify_update_manifest(data, compiled, &[], unix_secs) else {
+            continue;
+        };
+        assert!(verify_update_manifest(data, compiled, &[update.signer], unix_secs).is_err());
+        if let Some(endorsement) = update.endorsement
+            && !compiled.contains(&update.signer)
+        {
+            assert!(verify_update_manifest(data, compiled, &[endorsement.endorser], unix_secs).is_err());
+            if endorsement.not_after != NO_EXPIRATION_SECS {
+                assert!(unix_secs.is_some_and(|now| now < endorsement.not_after));
+            }
+        }
+    }
+    let Ok(parsed) = parse_update(data) else {
+        return;
+    };
+    let fields = UpdateFields {
+        version: parsed.version,
+        targets: parsed.targets(),
+        changelog_zlib: parsed.changelog_zlib,
+        endorsement: parsed.endorsement,
+        signer: parsed.signer,
+    };
+    let mut encoded = vec![0; MAX_UPDATE_MANIFEST_BYTES];
+    let signed_len = encode_update(&fields, &mut encoded).expect("a parsed manifest encodes");
+    assert_eq!(&encoded[..signed_len], parsed.signed_bytes);
+    assert_eq!(&data[signed_len..], parsed.signature);
+    assert!((1..=MAX_UPDATE_TARGETS).contains(&parsed.targets().len()));
+    for (index, target) in parsed.targets().iter().enumerate() {
+        assert_eq!(parsed.find_target(target.triple), Some(target));
+        assert!(
+            parsed.targets()[..index]
+                .iter()
+                .all(|earlier| earlier.triple != target.triple)
+        );
+        assert!((1..=MAX_UPDATE_FILE_BYTES).contains(&target.compressed_bytes));
+        assert!((1..=MAX_UPDATE_FILE_BYTES).contains(&target.inflated_bytes));
     }
 }
 

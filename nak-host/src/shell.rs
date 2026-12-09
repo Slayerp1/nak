@@ -226,7 +226,8 @@ pub struct Shell {
     exit_requested         : bool,
     open_popover           : Option<ShellPopover>,
     shell_tooltips         : TooltipState,
-    cut_tooltip_anchor     : Option<u32>,
+    cut_tooltip_solver     : LayoutSolver,
+    shown_cut_tooltip      : Option<ShownCutTooltip>,
     bar_tooltips           : Vec<BarTip>,
     devtools               : DevTools,
     started                : Instant,
@@ -307,7 +308,8 @@ impl Shell {
             exit_requested: false,
             open_popover: None,
             shell_tooltips: TooltipState::default(),
-            cut_tooltip_anchor: None,
+            cut_tooltip_solver: LayoutSolver::new(),
+            shown_cut_tooltip: None,
             bar_tooltips: Vec::new(),
             devtools: DevTools::new(),
             started: Instant::now(),
@@ -922,6 +924,9 @@ impl Shell {
             self.end_drag();
         }
         self.update_inspected_element();
+        let tooltip_solved = self.solve_cut_tooltip(&rects, &mut slot.primitives[view_primitives..view_capacity]);
+        view_primitives += tooltip_solved.emitted_primitives;
+        view_dropped += tooltip_solved.dropped_primitives;
 
         // @INVARIANT The Shell solves after every View and rasterizes all its glyphs, so a View that spends the budget in
         // every frame leaves the chrome of the window whole
@@ -2880,11 +2885,6 @@ impl Shell {
         if let Mode::EditingAddress { edit, .. } = &self.mode {
             self.shell_solver.set_preedit(edit.preedit());
         }
-        let cut_tooltip = (self.cut_tooltip_anchor).map(|index| TooltipTrigger {
-            index,
-            id: 0,
-            is_cut_text: false,
-        });
         // The shell names a tooltip of a bar by the id of its button, and the solver by the element of this frame
         let bar_tooltip = (self.shell_tooltips.shown())
             .and_then(|shown| self.bar_tooltips.iter().find(|tooltip| tooltip.id == shown.id))
@@ -2892,7 +2892,7 @@ impl Shell {
                 let id = self.shell_solver.elements()[tooltip.index as usize].id;
                 TooltipTrigger::of_anchor(tooltip.index as usize, id)
             });
-        (self.shell_solver).set_shown_tooltip(cut_tooltip.or(bar_tooltip));
+        self.shell_solver.set_shown_tooltip(bar_tooltip);
         let solved = self.shell_solver.solve(
             ClipRect::from_viewport(0, 0, clamp_to_i32(window_w), clamp_to_i32(window_h)),
             &ScrollStates::default(),
@@ -2920,7 +2920,6 @@ impl Shell {
         }
         let scale_permille = self.scale_permille();
         let view_rects = self.calculate_view_rects();
-        let cut_tooltip = self.find_cut_tooltip(&view_rects);
         let pointer_view = self.find_pointer_view(self.shell_hot_id);
         self.shown_address_preview = self.find_address_preview(&view_rects, pointer_view);
         let viewport_size = self
@@ -2969,8 +2968,6 @@ impl Shell {
             _ => None,
         };
 
-        let cut_tooltip_anchor = &mut self.cut_tooltip_anchor;
-        *cut_tooltip_anchor = None;
         let metrics = &mut self.fonts.metrics;
         let mut ui = self.shell_solver.begin_host_frame(self.shell_hot_id);
         ui.container(Style::new(), |ui| {
@@ -3042,28 +3039,73 @@ impl Shell {
             if let Some(origin) = autoscroll_origin {
                 write_autoscroll_ring(ui, origin, scale_permille);
             }
-            if let Some(tooltip) = &cut_tooltip {
-                *cut_tooltip_anchor = Some(write_cut_tooltip(ui, tooltip, scale_permille));
-            }
         });
         let anchors = tooltips.anchors.iter().map(|tooltip| tooltip.index);
         self.shell_solver.add_tooltip_anchors(anchors);
         self.bar_tooltips = tooltips.anchors;
     }
 
+    // @INVARIANT The in-place tooltip of a cut text solves inside the pane of its View, after the Views and before the bake
+    // budget lifts, so it does not cover the chrome or another pane, the chrome paints over it and its glyphs bake under the
+    // budget of the Views
+    fn solve_cut_tooltip(
+        &mut self,
+        view_rects: &[ClipRect; 4],
+        out_primitives: &mut [GpuPrimitive],
+    ) -> LayoutSolveResult {
+        self.shown_cut_tooltip = None;
+        let Some((view_index, tooltip)) = self.find_cut_tooltip(view_rects) else {
+            return LayoutSolveResult::default();
+        };
+        let scale_permille = self.scale_permille();
+        let mut anchor = 0;
+        let mut ui = self.cut_tooltip_solver.begin_host_frame(0);
+        ui.container(Style::new(), |ui| {
+            anchor = write_cut_tooltip(ui, &tooltip, scale_permille);
+        });
+        self.cut_tooltip_solver.set_shown_tooltip(Some(TooltipTrigger {
+            index: anchor,
+            id: 0,
+            is_cut_text: false,
+        }));
+        let solved = self.cut_tooltip_solver.solve(
+            view_rects[view_index],
+            &ScrollStates::default(),
+            self.input.pointer_x.into(),
+            self.input.pointer_y.into(),
+            0,
+            None,
+            None,
+            &mut self.fonts,
+            out_primitives,
+        );
+        self.shown_cut_tooltip = Some(ShownCutTooltip { view_index, anchor });
+        solved
+    }
+
     // The whole text of the cut text whose tooltip a View of the active tab shows, checked on the last solve of that View
-    fn find_cut_tooltip(&mut self, view_rects: &[ClipRect; 4]) -> Option<CutTip> {
+    fn find_cut_tooltip(&mut self, view_rects: &[ClipRect; 4]) -> Option<(usize, CutTip)> {
         let index = (self.tab().views.iter())
             .position(|view| view.input.tooltips.shown().is_some_and(|tooltip| tooltip.is_cut_text))?;
         let trigger = self.view(index).input.tooltips.shown()?;
         let (view, fonts) = self.view_with_fonts(index);
         let cut = (view.solver()).find_cut_text(trigger, &mut fonts.metrics)?;
-        let inner = cut.inner.intersect(view_rects[index]);
-        (!inner.is_empty()).then(|| CutTip {
-            inner,
-            font_size: cut.font_size,
-            wraps: cut.wraps,
-            text: cut.text.to_owned(),
+        let view_rect = view_rects[index];
+        let inner = cut.inner.intersect(view_rect);
+        let inner = ClipRect::from_viewport(
+            inner.min_x - view_rect.min_x,
+            inner.min_y - view_rect.min_y,
+            inner.width().into(),
+            inner.height().into(),
+        );
+        (!inner.is_empty()).then(|| {
+            let tooltip = CutTip {
+                inner,
+                font_size: cut.font_size,
+                wraps: cut.wraps,
+                text: cut.text.to_owned(),
+            };
+            (index, tooltip)
         })
     }
 
@@ -4301,6 +4343,7 @@ impl Shell {
                 edit.rescale(from, to);
             }
             self.shell_solver.set_scale(to);
+            self.cut_tooltip_solver.set_scale(to);
             has_changed = true;
         }
         if has_changed {
@@ -4757,26 +4800,23 @@ impl Shell {
 
     // Whether the last solve of the shell or of a View of the active tab drew a tooltip
     fn is_tooltip_drawn(&self) -> bool {
-        self.cut_tooltip_anchor.is_some()
+        self.shown_cut_tooltip.is_some()
             || self.shell_solver.has_shown_tooltip()
             || (self.tab().views.iter()).any(|view| view.solver().has_shown_tooltip())
     }
 
     // Takes the triggers under the pointer for the tooltips of the shell and of the View under it. The in-place tooltip of a
-    // cut text lies in the frame of the shell and belongs to the View, so it is no trigger of the shell
+    // cut text lies in the pane of its View and belongs to that View, so only the pointer inside that pane keeps it
     fn track_tooltips(&mut self, now: Instant, shell_hot_id: u64) -> bool {
         let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let has_pointer =
             pointer_x >= 0 && pointer_y >= 0 && !matches!(self.mode, Mode::Captured(_) | Mode::Dragging(_));
-        let cut_tooltip_anchor = self.cut_tooltip_anchor;
         let found = if has_pointer {
             (self.shell_solver).find_tooltip_trigger(pointer_x, pointer_y, &mut self.fonts.metrics)
         } else {
             None
         };
-        // The pointer on the whole text of a cut text keeps its tooltip, the part past the cut text included
-        let is_on_cut_tooltip = found.is_some_and(|trigger| Some(trigger.index) == cut_tooltip_anchor);
-        let shell_trigger = found.filter(|_| !is_on_cut_tooltip).and_then(|trigger| {
+        let shell_trigger = found.and_then(|trigger| {
             let tooltip = self
                 .bar_tooltips
                 .iter()
@@ -4787,10 +4827,17 @@ impl Shell {
                 is_cut_text: false,
             })
         });
-        let pointer_view = if has_pointer && shell_trigger.is_none() && !is_on_cut_tooltip {
+        let pointer_view = if has_pointer && shell_trigger.is_none() {
             self.find_pointer_view(shell_hot_id)
         } else {
             None
+        };
+        // The pointer on the whole text of a cut text keeps its tooltip, the part past the cut text included
+        let is_on_cut_tooltip = match self.shown_cut_tooltip {
+            Some(shown) if pointer_view == Some(shown.view_index) => (self.cut_tooltip_solver)
+                .find_tooltip_trigger(pointer_x, pointer_y, &mut self.fonts.metrics)
+                .is_some_and(|trigger| trigger.index == shown.anchor),
+            _ => false,
         };
         let mut changed = self.shell_tooltips.track(shell_trigger, now);
         for index in 0..self.tab().views.len() {
@@ -5868,6 +5915,14 @@ fn map_cursor_icon(cursor: u8) -> CursorIcon {
         CURSOR_NOT_ALLOWED => CursorIcon::NotAllowed,
         _ => CursorIcon::Default,
     }
+}
+
+// A View that takes another index before the next frame keeps only its own cut text trigger on the old anchor, so the next
+// frame draws the tooltip of that View or none
+#[derive(Copy, Clone)]
+struct ShownCutTooltip {
+    view_index: usize,
+    anchor: u32,
 }
 
 #[derive(Copy, Clone)]

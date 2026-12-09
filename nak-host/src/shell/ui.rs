@@ -96,8 +96,8 @@ const BAR_STYLE: Style = Style::new()
     .pad_xy(BAR_PADDING_X, BAR_PADDING_Y)
     .gap(BAR_GAP);
 
-/// The whole text of a cut text of a View, the box inside its padding in device pixels cut to the View, its font in
-/// device pixels and whether it wraps, which the shell writes in place over it.
+/// The whole text of a cut text of a View, the box inside its padding in device pixels cut to the View and placed from its
+/// top left corner, its font in device pixels and whether it wraps, which the shell writes in place over it.
 pub(super) struct CutTip {
     pub(super) inner: ClipRect,
     pub(super) font_size: u16,
@@ -329,7 +329,7 @@ pub(super) fn write_viewport_size(ui: &mut Ui<&mut LayoutSolver>, size: &Viewpor
 }
 
 // Writes the whole text of `tooltip` in place over its cut text, a panel in the top layer whose text starts where the
-// cut text starts, and returns the index of its anchor, which the shell solver shows the tooltip of
+// cut text starts, and returns the index of its anchor, which the solver of the tooltip shows the tooltip of
 pub(super) fn write_cut_tooltip(ui: &mut Ui<&mut LayoutSolver>, tooltip: &CutTip, scale_permille: u16) -> u32 {
     let theme = ui.theme;
     let [pad_x, pad_y] = [CUT_TOOLTIP_PADDING_X, CUT_TOOLTIP_PADDING_Y].map(|px| to_device(px, scale_permille));
@@ -360,7 +360,8 @@ pub(super) fn write_cut_tooltip(ui: &mut Ui<&mut LayoutSolver>, tooltip: &CutTip
             .bg(theme.surface)
             .border(theme.border, border)
             .text_color(theme.text)
-            .when(tooltip.wraps, |panel| panel.wrap().expand_w());
+            .wrap()
+            .when(tooltip.wraps, Style::expand_w);
         ui.device_px_text(panel, &tooltip.text);
     });
     index

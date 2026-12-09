@@ -66,10 +66,10 @@ use crate::view::tests::{
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, US_PER_SECOND, calculate_hot_frame_instructions};
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, EXT_LINK, EXT_MORE,
-    FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON,
-    ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TOOLTIP, UiElement, WATCH_SHIFT,
+    A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, CONTAINER_COL, CONTAINER_ROW,
+    EXT_LINK, EXT_MORE, FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER,
+    ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TOOLTIP, UiElement, WATCH_SHIFT,
     WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
@@ -157,6 +157,8 @@ const NEXT_STEP_FIELD: u64 = id("next_step_field");
 const CARD: u64 = id("card");
 const HELD_FIELD: u64 = id("held_field");
 const STATIC_FIELD: u64 = id("static_field");
+const FIVE_LINE_TITLE: &str = "iiii\u{E000} SPOOF_WIDE_BAR\nL2\nL3\nL4\nL5";
+const CUT_TEXT_PANE_BUTTON: u64 = 42;
 const SMOOTH_SCROLL: ScrollPreferences = ScrollPreferences {
     is_smooth: true,
     wheel_step: WheelStep::Lines(DEFAULT_WHEEL_LINES),
@@ -10690,17 +10692,112 @@ fn the_new_tab_button_names_its_shortcut_and_a_cut_title_shows_its_whole_text_in
     move_pointer(&mut shell, &mut buffers, rect.x + 5, rect.y + 5);
     assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
     buffers.draw(&mut shell);
-    let solver = &shell.shell_solver;
-    let shown = (0..solver.elements().len())
-        .find(|&index| solver.element_text(index) == title && !solver.node_clip(index).is_empty());
-    let shown = shown.expect("the shell shows the whole title");
-    let tooltip = solver.node_rect(shown);
+    let (tooltip, _) = find_cut_tooltip_panel(&shell, title).expect("the shell shows the whole title");
     assert_eq!(tooltip.y + 4, rect.y);
     let overhang = [tooltip.x + tooltip.w - 3, tooltip.y + tooltip.h / 2];
     assert!(overhang[0] > rect.x + rect.w);
     move_pointer(&mut shell, &mut buffers, overhang[0], overhang[1]);
-    let solver = &shell.shell_solver;
-    assert!(!solver.node_clip(shown).is_empty());
+    assert!(find_cut_tooltip_panel(&shell, title).is_some());
+}
+
+// Catches an in-place tooltip of a cut text that covers the window bar or the pane beside its own, where a click reaches a
+// button the tooltip hides, and a tooltip that the pointer on the next pane keeps open
+#[test]
+fn a_cut_tooltip_stays_inside_its_pane_and_the_pointer_on_the_next_pane_closes_it() {
+    let files = GuestFiles::write("cut_tooltip_pane", 2);
+    let (mut shell, mut buffers) = open_cut_text_panes(&files, FIVE_LINE_TITLE, 250, [0, 500, 400]);
+    let pane = shell.calculate_view_rects()[0];
+    let text = shell.view(0).solver().node_rect(2);
+    let point = [text.x + 10, text.y + 60];
+    click_at(&mut shell, &mut buffers, point[0], point[1]);
+    let (_, clip) = show_cut_tooltip(&mut shell, &mut buffers, point, FIVE_LINE_TITLE);
+    assert!(
+        clip.min_x >= pane.min_x && clip.min_y >= pane.min_y && clip.max_x <= pane.max_x && clip.max_y <= pane.max_y
+    );
+    let new_tab = find_shell_rect(&shell, NEW_TAB).unwrap();
+    let on_new_tab = [new_tab.x + new_tab.w / 2, new_tab.y + new_tab.h / 2];
+    let button = shell.view(1).solver().node_rect(2);
+    let on_button = [button.x + 10, button.y + 10];
+    assert!(!clip.contains(on_new_tab[0], on_new_tab[1]) && !clip.contains(on_button[0], on_button[1]));
+
+    move_pointer(&mut shell, &mut buffers, clip.max_x - 20, clip.max_y - 20);
+    assert!(find_cut_tooltip_panel(&shell, FIVE_LINE_TITLE).is_some());
+    move_pointer(&mut shell, &mut buffers, on_button[0], on_button[1]);
+    assert!(find_cut_tooltip_panel(&shell, FIVE_LINE_TITLE).is_none());
+    press_left(&mut shell);
+    assert_eq!(shell.view(1).input.pressed_id, CUT_TEXT_PANE_BUTTON);
+    release_left(&mut shell);
+    let tabs = shell.tabs.len();
+    click_at(&mut shell, &mut buffers, on_new_tab[0], on_new_tab[1]);
+    assert_eq!(shell.tabs.len(), tabs + 1);
+}
+
+// Catches a tooltip of a small cut text at the right edge of a pane that reaches into the next pane, a tooltip at the top
+// of a View that reaches into the window bar, and a whole text wider than the pane that the pane cuts
+#[test]
+fn a_cut_text_at_the_edge_of_its_pane_shows_its_whole_tooltip_inside_the_pane() {
+    let text = "A title that is much longer than its narrow box near the edge";
+    for font_px in [16, 32] {
+        let files = GuestFiles::write(&format!("cut_tooltip_edge_{font_px}"), 2);
+        let (mut shell, mut buffers) = open_cut_text_panes(&files, text, font_px, [480, 120, 30]);
+        let pane = shell.calculate_view_rects()[0];
+        let whole_w = measure_text_width(&mut shell.fonts.metrics, text, font_px);
+        assert!(whole_w > 120);
+        let lines = if whole_w > i32::from(pane.width()) { 2 } else { 1 };
+        let cut = shell.view(0).solver().node_rect(2);
+        let (rect, clip) = show_cut_tooltip(&mut shell, &mut buffers, [cut.x + 5, cut.y + 20], text);
+        assert!(
+            rect.x >= pane.min_x && rect.y >= pane.min_y,
+            "{font_px} px: {rect:?} in {pane:?}"
+        );
+        assert!(
+            rect.x + rect.w <= pane.max_x && rect.y + rect.h <= pane.max_y,
+            "{font_px} px: {rect:?} in {pane:?}"
+        );
+        assert_eq!(clip, ClipRect::from_viewport(rect.x, rect.y, rect.w, rect.h));
+        assert!(
+            rect.h >= lines * i32::from(font_px),
+            "{font_px} px: {rect:?} holds {lines} lines"
+        );
+    }
+}
+
+// Catches an in-place tooltip of a cut text painted over the chrome, the revealed address bar of its View included
+#[test]
+fn the_revealed_address_bar_paints_over_a_cut_tooltip() {
+    let text = "A title that is much longer than its narrow box near the edge";
+    let files = GuestFiles::write("cut_tooltip_order", 2);
+    let (mut shell, mut buffers) = open_cut_text_panes(&files, text, 16, [480, 120, 30]);
+    let cut = shell.view(0).solver().node_rect(2);
+    let (panel, _) = show_cut_tooltip(&mut shell, &mut buffers, [cut.x + 5, cut.y + 20], text);
+    shell.revealed_view = Some(0);
+    let frame = buffers.draw(&mut shell);
+    assert!(find_cut_tooltip_panel(&shell, text).is_some());
+    let bar = find_shell_rect(&shell, VIEW_BAR).unwrap();
+    let find_box = |rect: NodeRect| {
+        (buffers.primitives[..frame.primitive_count].iter())
+            .position(|prim| {
+                prim.kind_and_offset >> 24 == PRIM_KIND_BOX
+                    && prim.pos == [rect.x as f32, rect.y as f32]
+                    && prim.size == [rect.w as f32, rect.h as f32]
+            })
+            .unwrap()
+    };
+    assert!(find_box(panel) < find_box(bar));
+}
+
+// Catches an in-place tooltip of a cut text that rasterizes its glyphs past the bake budget of the Views
+#[test]
+fn a_cut_tooltip_bakes_its_glyphs_under_the_budget_of_the_views() {
+    let text = "A title that is much longer than its narrow box near the edge";
+    let files = GuestFiles::write("cut_tooltip_budget", 2);
+    let (mut shell, mut buffers) = open_cut_text_panes(&files, text, 16, [480, 120, 30]);
+    let cut = shell.view(0).solver().node_rect(2);
+    move_pointer(&mut shell, &mut buffers, 900, 600);
+    assert!(!shell.fonts.glyphs.has_missing_glyphs());
+    shell.set_view_bake_budget(Some(Duration::ZERO));
+    show_cut_tooltip(&mut shell, &mut buffers, [cut.x + 5, cut.y + 20], text);
+    assert!(shell.fonts.glyphs.has_missing_glyphs());
 }
 
 struct GuestFiles {
@@ -11350,6 +11447,91 @@ fn open_two_guests(files: &GuestFiles) -> Shell {
         800,
     );
     shell
+}
+
+fn open_cut_text_panes(
+    files: &GuestFiles,
+    text: &str,
+    font_px: u16,
+    [box_x, box_w, box_h]: [u16; 3],
+) -> (Shell, FrameBuffers) {
+    let left_elements = [
+        UiElement {
+            parent_index: u32::MAX,
+            layout_flags: CONTAINER_ROW,
+            width: 640,
+            height: 700,
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_index: 0,
+            width: box_x,
+            height: box_h,
+            ..UiElement::default()
+        },
+        UiElement {
+            id: 1,
+            parent_index: 0,
+            width: box_w,
+            height: box_h,
+            font_size: font_px | FONT_ELLIPSIS,
+            a11y_flags: A11Y_TOOLTIP_WHEN_CUT,
+            text_len: text.len() as u32,
+            ..UiElement::default()
+        },
+    ];
+    let right_elements = [
+        UiElement {
+            parent_index: u32::MAX,
+            layout_flags: CONTAINER_COL,
+            width: 600,
+            height: 700,
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_index: 0,
+            height: 40,
+            ..UiElement::default()
+        },
+        UiElement {
+            id: CUT_TEXT_PANE_BUTTON,
+            parent_index: 0,
+            width: 300,
+            height: 200,
+            role: ROLE_BUTTON,
+            a11y_flags: A11Y_TAKES_POINTER,
+            ..UiElement::default()
+        },
+    ];
+    fs::write(&files.paths[0], build_static_frame_image(&left_elements, text)).unwrap();
+    fs::write(&files.paths[1], build_static_frame_image(&right_elements, "Right")).unwrap();
+    let mut shell = open_two_guests(files);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    (shell, buffers)
+}
+
+// A tooltip starts its delay at a move onto its trigger, so the pointer comes from the right pane
+fn show_cut_tooltip(
+    shell: &mut Shell,
+    buffers: &mut FrameBuffers,
+    point: [i32; 2],
+    text: &str,
+) -> (NodeRect, ClipRect) {
+    move_pointer(shell, buffers, 900, 600);
+    move_pointer(shell, buffers, point[0], point[1]);
+    assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
+    buffers.draw(shell);
+    find_cut_tooltip_panel(shell, text).expect("the tooltip of the cut text shows")
+}
+
+// The solver of the tooltip keeps its last solve after the tooltip closes
+fn find_cut_tooltip_panel(shell: &Shell, text: &str) -> Option<(NodeRect, ClipRect)> {
+    shell.shown_cut_tooltip?;
+    let solver = &shell.cut_tooltip_solver;
+    (0..solver.count_solved_nodes())
+        .find(|&index| solver.element_text(index) == text && !solver.node_clip(index).is_empty())
+        .map(|index| (solver.node_rect(index), solver.node_clip(index)))
 }
 
 fn open_licenses_panes(added_views: usize) -> Shell {

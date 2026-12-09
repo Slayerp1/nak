@@ -42,6 +42,7 @@ Usage: loadtest --server <ip:port> [options]
   --transport <quic|tcp>    quic by default
   --conns <n>               Connections, each with one request in flight, 1 by default
   --new-conn                Opens a fresh connection for every request
+  --resume                  Resumes the TLS session and sends the token of the last QUIC connection
   --secs <s>                Length of the measured window, 10 by default
   --warm <s>                Seconds before the window, 1 by default
   --think-ms <ms>           Rest of a connection between two requests, 0 by default
@@ -93,6 +94,7 @@ struct Options {
     is_quic       : bool,
     conns         : usize,
     is_new_conn   : bool,
+    resumes       : bool,
     secs          : f64,
     warm          : f64,
     think         : Duration,
@@ -222,6 +224,7 @@ struct Outcome {
     failures    : u64,
     up_to_date  : u64,
     first_error : Option<String>,
+    setup_error : Option<String>,
 }
 
 impl Outcome {
@@ -255,6 +258,9 @@ impl Outcome {
         if self.first_error.is_none() {
             self.first_error = other.first_error;
         }
+        if self.setup_error.is_none() {
+            self.setup_error = other.setup_error;
+        }
     }
 }
 
@@ -281,10 +287,17 @@ impl Connector {
         })
     }
 
-    fn connect(&self, options: &Options) -> Result<Box<dyn Link>, Failure> {
-        Ok(match self {
-            Connector::Quic(config) => Box::new(QuicLink::connect(options, config.clone())?),
-            Connector::Tcp(config) => Box::new(TcpLink::connect(options, config.clone())?),
+    fn connect(&self, options: &Options, deadline: Instant) -> Result<Box<dyn Link>, Failure> {
+        let fresh;
+        let connector = if options.resumes {
+            self
+        } else {
+            fresh = Connector::build(options)?;
+            &fresh
+        };
+        Ok(match connector {
+            Connector::Quic(config) => Box::new(QuicLink::connect(options, config.clone(), deadline)?),
+            Connector::Tcp(config) => Box::new(TcpLink::connect(options, config.clone(), deadline)?),
         })
     }
 }
@@ -315,7 +328,7 @@ struct QuicLink {
 }
 
 impl QuicLink {
-    fn connect(options: &Options, config: ClientConfig) -> Result<Self, Failure> {
+    fn connect(options: &Options, config: ClientConfig, deadline: Instant) -> Result<Self, Failure> {
         let poll = Poll::new()?;
         let socket = UdpSocket::bind(SocketAddr::new(find_local_ip(options), 0))?;
         let port = UdpPort::new(socket, poll.registry(), PORT)?;
@@ -332,7 +345,6 @@ impl QuicLink {
             send_buffer: Vec::new(),
             lost: None,
         };
-        let deadline = Instant::now() + options.timeout;
         while link.connection.is_handshaking() {
             if let Some(reason) = link.lost.take() {
                 return Err(reason.into());
@@ -444,7 +456,7 @@ impl Link for QuicLink {
         loop {
             if !is_finished {
                 let mut stream = self.connection.send_stream(id);
-                sent += stream.write(request.get(sent..).unwrap_or_default()).unwrap_or(0);
+                sent += stream.write(request.get(sent..).unwrap_or_default())?;
                 if sent == request.len() {
                     is_finished = stream.finish().is_ok();
                 }
@@ -486,16 +498,14 @@ struct TcpLink {
 }
 
 impl TcpLink {
-    fn connect(options: &Options, config: Arc<rustls::ClientConfig>) -> Result<Self, Failure> {
+    fn connect(options: &Options, config: Arc<rustls::ClientConfig>, deadline: Instant) -> Result<Self, Failure> {
         let socket = Socket::new(Domain::for_address(options.server), Type::STREAM, None)?;
         if let Some(src) = options.src {
             socket.bind(&SocketAddr::new(src, 0).into())?;
         }
-        socket.connect_timeout(&options.server.into(), options.timeout)?;
+        socket.connect_timeout(&options.server.into(), find_remaining(deadline)?)?;
         let socket: TcpStream = socket.into();
         socket.set_nodelay(true)?;
-        socket.set_read_timeout(Some(options.timeout))?;
-        socket.set_write_timeout(Some(options.timeout))?;
         let name = ServerName::try_from(options.server_name.clone())?;
         let mut link = TcpLink {
             socket,
@@ -505,13 +515,16 @@ impl TcpLink {
             events: Vec::new(),
         };
         while !link.mux.is_ready() {
-            link.write_and_read()?;
+            link.write_and_read(deadline)?;
         }
         link.events.clear();
         Ok(link)
     }
 
-    fn write_and_read(&mut self) -> Result<(), Failure> {
+    fn write_and_read(&mut self, deadline: Instant) -> Result<(), Failure> {
+        let remaining = find_remaining(deadline)?;
+        self.socket.set_read_timeout(Some(remaining))?;
+        self.socket.set_write_timeout(Some(remaining))?;
         self.mux.write_tls(&mut self.scratch, &mut self.socket)?;
         let n = self.socket.read(&mut self.buffer)?;
         if n == 0 {
@@ -546,12 +559,7 @@ impl Link for TcpLink {
         }
         let mut reply = Reply::new(keeps_all);
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("request timed out".into());
-            }
-            self.socket.set_read_timeout(Some(remaining))?;
-            self.write_and_read()?;
+            self.write_and_read(deadline)?;
             for event in self.events.drain(..) {
                 match event {
                     MuxEvent::Headers { stream_id, payload } | MuxEvent::Data { stream_id, payload }
@@ -600,6 +608,7 @@ fn parse_options() -> Result<Option<Options>, Failure> {
     let mut op = String::from("open");
     let mut route = String::from("/");
     let mut is_cached = false;
+    let mut resumes = false;
     let mut slug = String::new();
     let mut path = String::new();
     let mut body_bytes = 0;
@@ -610,6 +619,7 @@ fn parse_options() -> Result<Option<Options>, Failure> {
             "-h" | "--help" => return Ok(None),
             "--new-conn" => is_new_conn = true,
             "--cached" => is_cached = true,
+            "--resume" => resumes = true,
             _ => {
                 let value = args.next().ok_or_else(|| format!("{flag} takes a value"))?;
                 match flag.as_str() {
@@ -669,6 +679,7 @@ fn parse_options() -> Result<Option<Options>, Failure> {
         is_quic,
         conns,
         is_new_conn,
+        resumes,
         secs,
         warm,
         think: Duration::try_from_secs_f64(think_ms / 1e3)?,
@@ -726,8 +737,8 @@ fn run_worker(options: &Options, pace: Pace, barrier: &Barrier, window: &Mutex<O
     let connector = Connector::build(options);
     let mut link = match &connector {
         Ok(connector) if !options.is_new_conn => connector
-            .connect(options)
-            .inspect_err(|error| outcome.first_error = Some(error.to_string()))
+            .connect(options, Instant::now() + options.timeout)
+            .inspect_err(|error| outcome.setup_error = Some(error.to_string()))
             .ok(),
         _ => None,
     };
@@ -760,12 +771,8 @@ fn run_worker(options: &Options, pace: Pace, barrier: &Barrier, window: &Mutex<O
             keeps_all,
             started + options.timeout,
         );
-        let ended = Instant::now();
-        if ended >= window.end {
-            break;
-        }
-        if ended >= window.start {
-            outcome.record(&options.job, request.len(), &result, ended - started);
+        if started >= window.start {
+            outcome.record(&options.job, request.len(), &result, started.elapsed());
         }
         if keeps_all && let Ok(reply) = &result {
             cached = find_image_sha256(&reply.bytes);
@@ -782,7 +789,8 @@ fn run_worker(options: &Options, pace: Pace, barrier: &Barrier, window: &Mutex<O
 }
 
 /// Sends one request on the open link, or on a new one when it is closed, and keeps the link open for the next request
-/// unless `--new-conn` is given or the request failed.
+/// unless `--new-conn` is given or the request failed. A new link counts toward the latency and the deadline of the
+/// request it opens for.
 fn exchange(
     link: &mut Option<Box<dyn Link>>,
     connector: &Connector,
@@ -794,7 +802,7 @@ fn exchange(
 ) -> Result<Reply, Failure> {
     let mut current = match link.take() {
         Some(current) => current,
-        None => connector.connect(options)?,
+        None => connector.connect(options, deadline)?,
     };
     let result = current.exchange(request, head_len, keeps_all, deadline);
     if result.is_ok() && !options.is_new_conn {
@@ -810,6 +818,14 @@ fn rest(link: &mut Option<Box<dyn Link>>, pause: Duration) {
         Some(link) => link.rest(pause),
         None => thread::sleep(pause),
     }
+}
+
+fn find_remaining(deadline: Instant) -> Result<Duration, Failure> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("request timed out".into());
+    }
+    Ok(remaining)
 }
 
 fn find_local_ip(options: &Options) -> IpAddr {
@@ -838,11 +854,12 @@ fn format_summary(options: &Options, total: &mut Outcome) -> String {
         total.latencies.get(index).copied().unwrap_or(0.0) * 1e3
     };
     let mut line = format!(
-        "loadtest transport={} conns={} new_conn={} secs={} done={done} failures={} up_to_date={} rps={:.1} \
-         mib_s={:.2} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3}",
+        "loadtest transport={} conns={} new_conn={} resume={} secs={} done={done} failures={} up_to_date={} \
+         rps={:.1} mib_s={:.2} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3}",
         if options.is_quic { "quic" } else { "tcp" },
         options.conns,
         options.is_new_conn,
+        options.resumes,
         options.secs,
         total.failures,
         total.up_to_date,
@@ -855,6 +872,9 @@ fn format_summary(options: &Options, total: &mut Outcome) -> String {
     );
     if let Some(error) = &total.first_error {
         line.push_str(&format!(" first_error=\"{error}\""));
+    }
+    if let Some(error) = &total.setup_error {
+        line.push_str(&format!(" setup_error=\"{error}\""));
     }
     line
 }

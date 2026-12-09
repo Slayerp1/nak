@@ -44,6 +44,8 @@ rustc-demangle = "0.1.28"
 quinn-proto = { git = "https://github.com/quinn-rs/quinn", rev = "6cbe088396c45e7e443295966b463814d467f90a", default-features = false, features = ["rustls-ring", "bloom"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
+rustls-platform-verifier = "0.7.1"
+httparse = "1.10.1"
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
 quinn-udp = { version = "0.6.3", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }

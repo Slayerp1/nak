@@ -62,7 +62,8 @@ pub struct AppAddressEnds {
 
 impl RemoteAddress {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let rest = strip_scheme(text).ok_or_else(|| format!("URL '{text}' must start with {NAK_SCHEME}"))?;
+        let rest =
+            strip_scheme(text, NAK_SCHEME).ok_or_else(|| format!("URL '{text}' must start with {NAK_SCHEME}"))?;
         let location = split_route(rest);
         let authority_end = location.path.find('/').unwrap_or(location.path.len());
         let (authority, path) = location.path.split_at(authority_end);
@@ -270,7 +271,7 @@ impl fmt::Display for RemoteAddress {
 }
 
 pub fn is_nak_address(text: &str) -> bool {
-    strip_scheme(text).is_some()
+    strip_scheme(text, NAK_SCHEME).is_some()
 }
 
 /// The host and the port of an authority taken from `text`, checked by the rules of the host of a nak address, so a link
@@ -363,6 +364,12 @@ pub fn is_globally_reachable(ip: IpAddr) -> bool {
     }
 }
 
+pub fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
+    text.get(..scheme.len())
+        .filter(|head| head.eq_ignore_ascii_case(scheme))
+        .and_then(|_| text.get(scheme.len()..))
+}
+
 fn is_global_v4(v4: Ipv4Addr) -> bool {
     let [a, b, c, _] = v4.octets();
     let is_reserved = a == 0
@@ -412,12 +419,6 @@ fn validate_literal(ip: IpAddr, full: &str) -> Result<IpAddr, String> {
 fn is_refused_literal_v4(v4: Ipv4Addr) -> bool {
     let [a, b, ..] = v4.octets();
     a == 0 || (a, b) == (169, 254) || a >= 224
-}
-
-fn strip_scheme(text: &str) -> Option<&str> {
-    text.get(..NAK_SCHEME.len())
-        .filter(|scheme| scheme.eq_ignore_ascii_case(NAK_SCHEME))
-        .map(|_| &text[NAK_SCHEME.len()..])
 }
 
 fn holds_parameter(query: Option<&str>, name: &str) -> bool {

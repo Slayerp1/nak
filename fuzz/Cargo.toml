@@ -123,6 +123,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "host_http"
+path = "fuzz_targets/host_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "host_job"
 path = "fuzz_targets/host_job.rs"
 test = false

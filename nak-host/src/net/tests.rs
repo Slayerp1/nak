@@ -476,6 +476,11 @@ fn list_seeded_targets() -> Vec<SeededTarget> {
             &crate::fuzz::decode_image,
             crate::encoded_images::fuzz::build_image_seeds,
         ),
+        (
+            "host_http",
+            &crate::fuzz::read_http_response,
+            crate::net::http_fuzz::build_http_seeds,
+        ),
     ];
     #[cfg(target_arch = "x86_64")]
     targets.push((

@@ -2,6 +2,10 @@ pub fn check_address(data: &[u8]) {
     crate::net::address_fuzz::check_address(data);
 }
 
+pub fn read_http_response(data: &[u8]) {
+    crate::net::http_fuzz::read_response(data);
+}
+
 pub fn play_job(data: &[u8]) {
     crate::net::job_fuzz::play_job(data);
 }

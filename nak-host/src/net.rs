@@ -34,9 +34,15 @@ use net_loop::NetLoop;
 
 #[cfg(any(test, fuzzing))]
 pub(crate) use address::fuzz as address_fuzz;
-pub use address::{RemoteAddress, format_host_with_port, is_nak_address, is_public_server_name, parse_authority};
+pub use address::{
+    Host, RemoteAddress, format_host_with_port, is_globally_reachable, is_nak_address, is_public_server_name,
+    parse_authority,
+};
 #[cfg(test)]
 pub(crate) use connection::MemorySocket;
+#[cfg(any(test, fuzzing))]
+pub(crate) use http::fuzz as http_fuzz;
+pub use http::{HttpError, HttpsUrl, ResponseLimits, ResponseReader};
 #[cfg(test)]
 pub(crate) use image_cache::MAX_IMAGES;
 #[cfg(test)]
@@ -50,6 +56,11 @@ pub(crate) use utf8::{MAX_UTF8_BYTES, find_whole_len};
 mod address;
 mod catalog;
 mod connection;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the updater thread of the next substep reads its responses")
+)]
+mod http;
 mod image_cache;
 mod job;
 #[cfg(test)]

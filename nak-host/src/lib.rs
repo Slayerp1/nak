@@ -24,6 +24,8 @@ mod symbols;
 mod text_edit;
 mod tooltip;
 mod typed_address;
+#[expect(dead_code, reason = "the updater thread of the next substep calls the fetch")]
+mod update;
 mod view;
 mod window;
 

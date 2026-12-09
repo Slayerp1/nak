@@ -222,6 +222,29 @@ fn build_packs_one_guest_of_the_guests_workspace_to_out() {
     assert_success(&run_nak_pack(&root.0, &["verify", "hello.nak"]));
 }
 
+#[test]
+fn build_accepts_a_package_folder_as_a_positional_path() {
+    let root = TempFolder::new("positional-folder");
+    write_key(&root.0.join("my.key"));
+    let hello = find_workspace().join("guests").join("hello");
+    let output = run_nak_pack(
+        &root.0,
+        &[
+            "build",
+            hello.to_str().unwrap(),
+            "--key",
+            "my.key",
+            "--out",
+            "hello.nak",
+            "--",
+            "--offline",
+        ],
+    );
+    assert_success(&output);
+    assert!(root.0.join("hello.nak").is_file());
+    assert_success(&run_nak_pack(&root.0, &["verify", "hello.nak"]));
+}
+
 fn write_app(app: &Path, sources: &[(&str, String)], has_link_script: bool) {
     let sdk = find_workspace().join("nak-sdk");
     let manifest = format!(

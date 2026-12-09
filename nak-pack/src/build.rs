@@ -10,6 +10,7 @@ use crate::json::{JsonValue, parse_json};
 use crate::{check_out_path, read_file, read_publisher_key, write_packed};
 
 const GUEST_TARGET: &str = "riscv32im-unknown-none-elf";
+const MANIFEST_FILE: &str = "Cargo.toml";
 const NAK_EXTENSION: &str = "nak";
 
 #[rustfmt::skip]
@@ -29,15 +30,7 @@ pub(crate) fn write_naks(build: &Build) -> Result<String, String> {
         check_out_path(out)?;
     }
     let key = read_publisher_key(&build.key)?;
-    let manifest_path = build
-        .manifest_path
-        .as_deref()
-        .map(path::absolute)
-        .transpose()
-        .map_err(|e| format!("cannot resolve --manifest-path: {e}"))?;
-    if let Some(path) = manifest_path.as_deref().filter(|path| !path.is_file()) {
-        return Err(format!("--manifest-path {} is not a file", path.display()));
-    }
+    let manifest_path = build.manifest_path.as_deref().map(resolve_manifest_path).transpose()?;
     let mut artifacts = run_cargo(build, manifest_path.as_deref())?;
     artifacts.sort_by(|first, second| first.name.cmp(&second.name));
     check_artifact_count(build, &artifacts)?;
@@ -79,6 +72,19 @@ struct Artifact {
 struct Pack {
     packed: Packed,
     out: PathBuf,
+}
+
+fn resolve_manifest_path(path: &Path) -> Result<PathBuf, String> {
+    let absolute = path::absolute(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+    let manifest = if absolute.is_dir() {
+        absolute.join(MANIFEST_FILE)
+    } else {
+        absolute
+    };
+    if !manifest.is_file() {
+        return Err(format!("{} is not a file", manifest.display()));
+    }
+    Ok(manifest)
 }
 
 fn run_cargo(build: &Build, manifest_path: Option<&Path>) -> Result<Vec<Artifact>, String> {

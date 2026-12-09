@@ -67,11 +67,11 @@ To move to a new signing key, `nak-pack rotate --key dev.key --out dev2.key` wri
 Example apps live in [`guests/`](./guests). To build `showcase` (a gallery of every built-in widget), pack it into a signed `.nak` file, and open it:
 
 ```bash
-cargo run --release -p nak-pack -- build --manifest-path guests/Cargo.toml -p showcase --key dev.key --out showcase.nak
+cargo run --release -p nak-pack -- build guests/showcase --key dev.key --out showcase.nak
 cargo run --release -p nak-host -- showcase.nak
 ```
 
-`nak-pack build` runs `cargo build --release` for the guest target and signs each binary it builds. Without `--out`, the `.nak` goes beside the `Cargo.toml` of its package.
+`nak-pack build` combines two steps into one: compiling the RISC-V ELF with `cargo build --release --target riscv32im-unknown-none-elf` and signing it with `nak-pack pack`. You can also run those two steps manually (for example, to pack an ELF compiled from another language). Without `--out`, each `.nak` is written beside the `Cargo.toml` of its package.
 
 ### 4. Serve apps over `nak://` (optional)
 

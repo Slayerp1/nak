@@ -798,8 +798,15 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
                     "build takes {MANIFEST_PATH_FLAG} before {CARGO_ARGS_SEPARATOR}, since cargo runs in the folder of the manifest"
                 ));
             }
+            let manifest_path = match (words.next(), options.manifest_path) {
+                (Some(_), Some(_)) => {
+                    return Err(format!("cannot combine a project path with {MANIFEST_PATH_FLAG}"));
+                }
+                (Some(path), None) | (None, Some(path)) => Some(path),
+                (None, None) => None,
+            };
             Action::Build(Build {
-                manifest_path: options.manifest_path,
+                manifest_path,
                 packages: options.packages,
                 bins: options.bins,
                 key: options.key.ok_or("build requires --key <file>")?,
@@ -1071,7 +1078,7 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {} <file> Cargo.toml of the project that build compiles, by default the one cargo finds",
+        "  {} <file> Cargo.toml of the project that build compiles (or pass a folder or Cargo.toml as <path>)",
         name("--manifest-path")
     );
     let _ = writeln!(
@@ -1152,7 +1159,7 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {build_command} {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
@@ -1362,7 +1369,16 @@ mod tests {
         ));
         assert!(matches!(parse(&["build"]), Err(message) if message == "build requires --key <file>"));
         assert!(matches!(
-            parse(&["build", "--key", "k", "extra"]),
+            parse(&["build", "guests/animation", "--key", "k"]),
+            Ok(Action::Build(build))
+                if build.manifest_path.as_deref() == Some(Path::new("guests/animation"))
+        ));
+        assert!(matches!(
+            parse(&["build", "guests/animation", "--manifest-path", "guests/Cargo.toml", "--key", "k"]),
+            Err(message) if message == "cannot combine a project path with --manifest-path"
+        ));
+        assert!(matches!(
+            parse(&["build", "guests/animation", "extra", "--key", "k"]),
             Err(message) if message == "unexpected extra argument 'extra'"
         ));
     }

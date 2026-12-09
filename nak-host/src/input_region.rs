@@ -34,7 +34,8 @@ pub struct Completion {
     pub body          : Vec<u8>,
     /// Whether the body belongs to a stream, whose bytes stay out of the unary budget of `GuestNet`.
     pub from_stream   : bool,
-    /// The stream of a result that a read hands out, also on its last result whose `cqe.handle` is `0`, else `0`.
+    /// The stream of a result that a read hands out, also on its last result whose `cqe.handle` is `0`, else `0`. A
+    /// cancel or a close of the stream sets it to `0`.
     pub stream_handle : u32,
 }
 

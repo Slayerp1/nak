@@ -56,7 +56,8 @@ pub struct GuestNet {
     instance            : u64,
     origin              : Option<CallOrigin>,
     ops                 : Vec<OpenOp>,
-    /// Streams past an `OK` head, at most `MAX_OPEN_STREAMS` together with the opens in `ops`.
+    /// Streams past an `OK` head, at most `MAX_OPEN_STREAMS` together with the opens in `ops` and the ends in
+    /// `completions` the guest has not read.
     streams             : Vec<OpenStream>,
     completions         : VecDeque<Completion>,
     /// Unary body bytes that `drain_completions` handed to the render job out, held until `return_written`.
@@ -663,6 +664,7 @@ impl GuestNet {
                 log.drop_bytes(stream.request_id, completion.cqe.bytes_written);
                 completion.cqe = build_cqe(completion.cqe.user_data, completion.cqe.op, &cancelled);
                 completion.body = Vec::new();
+                completion.stream_handle = 0;
             }
         }
         match stream.read {
@@ -762,8 +764,13 @@ impl GuestNet {
         self.ops.len() + self.streams.iter().filter(|stream| stream.read.is_some()).count()
     }
 
+    // An end the guest has not read counts, since `cancel` puts its stream back
     fn count_open_streams(&self) -> usize {
-        self.streams.len() + self.ops.iter().filter(|op| op.op == OP_STREAM_OPEN).count()
+        let unread_ends = (self.completions.iter())
+            .filter(|completion| completion.stream_handle != 0 && completion.cqe.handle == 0)
+            .count();
+        let opens = self.ops.iter().filter(|op| op.op == OP_STREAM_OPEN).count();
+        self.streams.len() + unread_ends + opens
     }
 
     fn is_open(&self, user_data: u64) -> bool {
@@ -1199,6 +1206,10 @@ impl GuestNet {
             .map(|result| result.body.len() as u64)
             .sum();
         completions + streams
+    }
+
+    pub fn count_stream_records(&self) -> usize {
+        self.streams.len() + self.ops.iter().filter(|op| op.op == OP_STREAM_OPEN).count()
     }
 
     pub fn in_flight_writeback(&self) -> u64 {

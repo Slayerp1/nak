@@ -552,6 +552,77 @@ pub(crate) fn build_flagged_requesting_frame_image(
     signed_image(header, &[code, data].concat())
 }
 
+/// A guest whose `render()` writes one empty root and submits the requests of the next of `frames`, one list per frame,
+/// with the last list again in every later frame. `frames` takes the guest addresses of `paths` and of the heap.
+pub(crate) fn build_stepping_requesting_frame_image(
+    paths: &[u8],
+    frames: impl Fn(u32, u32) -> Vec<Vec<Sqe>>,
+) -> Vec<u8> {
+    let frame_count = frames(0, 0).len();
+    let longest = frames(0, 0).iter().map(Vec::len).max().unwrap_or(0);
+    let stride = (longest * size_of::<Sqe>()) as u32;
+    let step_at = paths.len().next_multiple_of(align_of::<Sqe>());
+    let counts_at = step_at + 4;
+    let tables_at = (counts_at + 4 * frame_count).next_multiple_of(align_of::<Sqe>());
+    let parent = (FRAME_ELEMENTS_OFFSET as usize + offset_of!(UiElement, parent_index)) as i32;
+    let assemble = |data_offset: u32| {
+        let [step_upper, step_lower] = li(T0, data_offset + step_at as u32);
+        let [stride_upper, stride_lower] = li(T2, stride);
+        let [tables_upper, tables_lower] = li(T4, data_offset + tables_at as u32);
+        let [counts_upper, counts_lower] = li(T4, data_offset + counts_at as u32);
+        [
+            step_upper,
+            step_lower,
+            i(LW, T1, T0, 0),
+            i(SLLI, T3, T1, 2),
+            counts_upper,
+            counts_lower,
+            r(ADD, T3, T3, T4),
+            i(LW, T3, T3, 0),
+            s(SH, A0, T3, offset_of!(FrameContext, sqe_count) as i32),
+            stride_upper,
+            stride_lower,
+            r(MUL, T2, T1, T2),
+            tables_upper,
+            tables_lower,
+            r(ADD, T2, T2, T4),
+            b(BNE, T3, ZERO, 8),
+            i(ADDI, T2, ZERO, 0),
+            s(SW, A0, T2, offset_of!(FrameContext, sqe_offset) as i32),
+            i(ADDI, T3, ZERO, -1),
+            s(SW, A0, T3, parent),
+            i(ADDI, T3, ZERO, 1),
+            s(SW, A0, T3, offset_of!(FrameContext, element_count) as i32),
+            i(ADDI, T1, T1, 1),
+            i(ADDI, T3, ZERO, frame_count as i32 - 1),
+            b(BLT, T3, T1, 8),
+            s(SW, T0, T1, 0),
+            ret(),
+        ]
+    };
+    let data_size = (tables_at + frame_count * stride as usize) as u32;
+    let mut header = test_header((assemble(0).len() * 4) as u32, 0, data_size);
+    header.heap_size = 16 * 1024;
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let tables = frames(layout.data_offset, layout.heap_offset);
+    let code: Vec<u8> = assemble(layout.data_offset)
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let mut data = paths.to_vec();
+    data.resize(counts_at, 0);
+    for table in &tables {
+        data.extend_from_slice(&(table.len() as u32).to_le_bytes());
+    }
+    data.resize(tables_at, 0);
+    for table in &tables {
+        let start = data.len();
+        data.extend_from_slice(bytemuck::cast_slice(table));
+        data.resize(start + stride as usize, 0);
+    }
+    signed_image(header, &[code, data].concat())
+}
+
 /// A guest whose `render()` writes `elements`, and navigates to `edited` in a frame with `FRAME_INPUT_TEXT_EDITED` and to
 /// `clicked` in a frame with a click, a push when the View holds an activation. Its text inputs are empty.
 pub(crate) fn build_navigating_input_image(elements: &[UiElement], edited: &[u8], clicked: &[u8]) -> Vec<u8> {

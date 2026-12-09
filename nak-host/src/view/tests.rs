@@ -40,8 +40,8 @@ use crate::sandbox::test_support::{
     build_ext_frame_image, build_false_viewport_frame_image, build_holding_frame_image, build_overlapping_frame_image,
     build_panic_image, build_panic_lines_image, build_picture_frame_image, build_ranged_frame_image, build_request,
     build_requesting_frame_image, build_rescaling_frame_image, build_rotated_key, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image, counted_output_loop_image, i, j, li,
-    resign, resign_with, rotate_image, set_heap_size, sign_code,
+    build_stepping_requesting_frame_image, build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, i, j, li, resign, resign_with, rotate_image, set_heap_size, sign_code,
 };
 use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
@@ -56,10 +56,10 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{ARENA_CODE_OFFSET, SectionLayout};
 use nak_abi::queue::{
-    CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_WAITING_CQES, OP_ACTION,
-    OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
+    CQE_MORE, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, Cqe, MAX_OPEN_STREAMS,
+    MAX_WAITING_CQES, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ,
 };
-use nak_abi::wire::{TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN};
+use nak_abi::wire::{TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_TOO_MANY_OPS};
 use nak_pack::PublisherKeyFile;
 use nak_ui::{Style, Variant, item_id, item_index, option_id};
 use winit::event::Ime;
@@ -100,6 +100,8 @@ const FLIP_PAGE_BYTES: u32 = 64 * 1024;
 const SMALL_PAGE_BYTES: u32 = 4096;
 const NO_POINTER: [i32; 2] = [-1, -1];
 const REDRAW_AT_US: u64 = 2_500;
+const LAST_CHUNK_STREAM: u32 = 1;
+const CLOSED_STREAM: u32 = 2;
 const HOT_FRAME_INSTRUCTIONS: u32 = calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS);
 // The counted loop runs two instructions per iteration, so these two counts land each frame halfway between the hot
 // threshold and the limit
@@ -1524,6 +1526,130 @@ fn a_chunk_with_a_read_out_wakes_a_hidden_view_at_once_and_one_without_leaves_it
         let expected = if has_read { 0 } else { far_wake_us };
         assert_eq!(view.calculate_hidden_due_at_us(0), Some(expected), "{has_read}");
     }
+}
+
+// Catches the end of a stream that waits for the guest outside the count of `MAX_OPEN_STREAMS`, which lets the opens of
+// the frame it reached take its slot while a cancel of its read puts the stream back, up to twice the limit, a cancelled
+// chunk of a closed stream that keeps its slot, and a cancel that loses the last chunk or the end for the next reads
+#[test]
+fn a_cancel_of_a_read_whose_end_waits_keeps_the_streams_at_the_limit_and_the_next_reads_take_the_end() {
+    let count = MAX_OPEN_STREAMS as u32;
+    let image = build_stepping_requesting_frame_image(b"/s", |path, heap| {
+        let place = |region: u32, index: u32| heap + region * 4096 + index * 64;
+        let open = |user_data: u32, recv_offset| Sqe {
+            path_offset: path,
+            recv_offset,
+            ..build_request(OP_STREAM_OPEN, u64::from(user_data))
+        };
+        let read = |user_data: u32, handle, recv_offset| Sqe {
+            handle,
+            path_offset: 0,
+            path_len: 0,
+            recv_offset,
+            ..build_request(OP_STREAM_READ, u64::from(user_data))
+        };
+        let close = Sqe {
+            handle: CLOSED_STREAM,
+            ..build_request(OP_CANCEL, 0)
+        };
+        let streams = 1..=count;
+        let kept = (1..=count).filter(|&n| n != CLOSED_STREAM);
+        vec![
+            streams.clone().map(|n| open(n, place(0, n))).collect(),
+            streams.clone().map(|n| read(100 + n, n, place(1, n))).collect(),
+            [close]
+                .into_iter()
+                .chain(streams.map(|n| open(200 + n, place(2, n))))
+                .chain(kept.clone().map(|n| build_request(OP_CANCEL, u64::from(100 + n))))
+                .collect(),
+            kept.map(|n| read(300 + n, n, place(3, n))).collect(),
+            vec![read(401, LAST_CHUNK_STREAM, place(1, 0)), open(400, place(2, 0))],
+            Vec::new(),
+        ]
+    });
+    let mut view = open_image(image);
+    let (client, sent) = build_recording_client();
+    view.attach_test_origin(client);
+    let read_answers = |view: &View| {
+        let context = view.read_guest_frame_context();
+        (view
+            .read_guest_array::<Cqe>(context.cqe_offset, context.cqe_count)
+            .iter())
+        .map(|cqe| (cqe.user_data, cqe.outcome, cqe.code, cqe.flags & CQE_MORE, cqe.handle))
+        .collect::<Vec<_>>()
+    };
+    let count_records = |view: &View| view.guest().unwrap().net.as_ref().unwrap().count_stream_records();
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let tickets: Vec<u64> = sent.collect().calls.iter().map(|call| call.0).collect();
+    let head = CallResult {
+        flags: CQE_MORE,
+        ..CallResult::default()
+    };
+    for &ticket in &tickets {
+        assert!(view.complete_call(ticket, head.clone()));
+    }
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let handles: Vec<u32> = read_answers(&view).iter().map(|answer| answer.4).collect();
+    assert_eq!(handles, (1..=count).collect::<Vec<_>>());
+    assert_eq!(sent.collect().reads.len(), MAX_OPEN_STREAMS);
+
+    let mut job = dispatch_routed_job(&mut view);
+    let chunk = |bytes: &[u8]| CallResult {
+        flags: CQE_MORE,
+        body: bytes.to_vec(),
+        ..CallResult::default()
+    };
+    for (n, &ticket) in (1..=count).zip(&tickets) {
+        match n {
+            LAST_CHUNK_STREAM => {
+                assert!(view.complete_call(ticket, chunk(b"last")));
+                assert!(view.complete_call(ticket, CallResult::default()));
+            }
+            CLOSED_STREAM => assert!(view.complete_call(ticket, chunk(b"more"))),
+            _ => assert!(view.complete_call(ticket, CallResult::default())),
+        }
+    }
+    job.run();
+    view.adopt_render(job, None, &mut FrameTimings::default());
+    assert_eq!(sent.collect().calls.len(), 1);
+    assert_eq!(count_records(&view), MAX_OPEN_STREAMS);
+
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let answer_of_read = |n: u32| match n {
+        CLOSED_STREAM => (u64::from(100 + n), CQE_OUTCOME_CANCELLED, 0, 0, 0),
+        _ => (u64::from(100 + n), CQE_OUTCOME_CANCELLED, 0, CQE_MORE, n),
+    };
+    let refused = (2..=count).map(|n| {
+        (
+            u64::from(200 + n),
+            CQE_OUTCOME_TRANSPORT_ERROR,
+            TRANSPORT_ERR_TOO_MANY_OPS,
+            0,
+            0,
+        )
+    });
+    assert_eq!(
+        read_answers(&view),
+        (1..=count).map(answer_of_read).chain(refused).collect::<Vec<_>>()
+    );
+
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let answer_of_read = |n: u32| match n {
+        LAST_CHUNK_STREAM => (u64::from(300 + n), CQE_OUTCOME_OK, 0, CQE_MORE, n),
+        _ => (u64::from(300 + n), CQE_OUTCOME_OK, 0, 0, 0),
+    };
+    let ends: Vec<_> = (1..=count)
+        .filter(|&n| n != CLOSED_STREAM)
+        .map(answer_of_read)
+        .collect();
+    assert_eq!(read_answers(&view), ends);
+    let last_chunk_at = view.read_heap_offset() + 3 * 4096 + LAST_CHUNK_STREAM * 64;
+    assert_eq!(view.read_guest_array::<u8>(last_chunk_at, 4), b"last");
+    assert_eq!(sent.collect().calls.len(), 1);
+
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    assert_eq!(read_answers(&view), [(401, CQE_OUTCOME_OK, 0, 0, 0)]);
+    assert_eq!(count_records(&view), 2);
 }
 
 // Catches a push without an activation that fills the history, an activation a push does not spend, a replace that scrolls

@@ -12,6 +12,7 @@
 //! - [`wire`] defines the `nak/1` wire headers, status codes, catalog and metadata parsers, and TCP mux frame kinds.
 //! - [`delegation`] encodes and parses canonical DER X.509v3 delegations binding a server TLS key to a publisher key.
 //! - [`rotation`] defines the key chain of a publisher, its signed handovers from the genesis key, and `PublisherIdentity`.
+//! - [`update`] encodes and parses the canonical `update-v1` self-update manifest and the strict `CHANGELOG.md` grammar.
 //! - [`key`] holds USB HID keyboard scancodes, modifier masks, and logical key flags.
 //! - [`icon`] holds built-in Private Use Area icon characters and `COUNT`.
 //! - [`id`] holds the ids of elements, which the Host also reads out of a `#name` fragment.
@@ -32,6 +33,7 @@ pub mod nak_file;
 pub mod queue;
 pub mod rotation;
 pub mod route;
+pub mod update;
 pub mod wire;
 
 #[cfg(any(test, fuzzing))]

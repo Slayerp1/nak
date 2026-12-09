@@ -29,7 +29,7 @@ use nak_abi::wire::{
 };
 use nak_transport::{
     MuxEvent, RefusedValidity, SystemClock, TLS_MUX_SCRATCH_BYTES, TlsMux, UDP_RECV_BUFFER_BYTES, UdpPort,
-    build_client_quic_config, build_client_tls_config,
+    UdpRecvOutcome, build_client_quic_config, build_client_tls_config,
 };
 
 const USAGE: &str = "\
@@ -344,6 +344,7 @@ struct QuicLink {
     recv_buffer : Vec<u8>,
     send_buffer : Vec<u8>,
     lost        : Option<String>,
+    has_unread  : bool,
 }
 
 impl QuicLink {
@@ -363,6 +364,7 @@ impl QuicLink {
             recv_buffer: vec![0; UDP_RECV_BUFFER_BYTES],
             send_buffer: Vec::new(),
             lost: None,
+            has_unread: false,
         };
         while link.connection.is_handshaking() {
             if let Some(reason) = link.lost.take() {
@@ -382,9 +384,12 @@ impl QuicLink {
     fn turn(&mut self, limit: Instant) {
         self.transmit();
         let wake = self.connection.poll_timeout().map_or(limit, |at| at.min(limit));
-        let _ = self
-            .poll
-            .poll(&mut self.events, Some(wake.saturating_duration_since(Instant::now())));
+        let wait = if self.has_unread {
+            Duration::ZERO
+        } else {
+            wake.saturating_duration_since(Instant::now())
+        };
+        let _ = self.poll.poll(&mut self.events, Some(wait));
         let now = Instant::now();
         let QuicLink {
             port,
@@ -394,7 +399,7 @@ impl QuicLink {
             ..
         } = self;
         let mut response = Vec::new();
-        port.receive_bounded(recv_buffer, RECV_BUDGET, |addr, dst_ip, ecn, datagram| {
+        let outcome = port.receive_bounded(recv_buffer, RECV_BUDGET, |addr, dst_ip, ecn, datagram| {
             response.clear();
             if let Some(DatagramEvent::ConnectionEvent(_, event)) =
                 endpoint.handle(now, addr, dst_ip, ecn, datagram, &mut response)
@@ -402,6 +407,7 @@ impl QuicLink {
                 connection.handle_event(event);
             }
         });
+        self.has_unread = outcome == UdpRecvOutcome::BudgetReached;
         if self.connection.poll_timeout().is_some_and(|at| at <= now) {
             self.connection.handle_timeout(now);
         }
@@ -944,3 +950,110 @@ fn raise_timer_resolution() {
 
 #[cfg(not(windows))]
 fn raise_timer_resolution() {}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::net::Ipv4Addr;
+    use std::path::PathBuf;
+    use std::process;
+
+    use ed25519_dalek::{Signer, SigningKey};
+
+    use nak_abi::nak_file::{
+        MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES,
+    };
+    use nak_transport::Clock;
+    use nakd::{KeyFiles, Reply as RouteReply, Router, ServeOptions, Server, ServerLimits, Site};
+
+    use super::*;
+
+    const PUBLISHER_SEED: [u8; 32] = [0x15; 32];
+    const NOP: [u8; 4] = [0x13, 0, 0, 0];
+    const LARGE_REPLY_BYTES: usize = 16 << 20;
+    const LARGE_REPLIES: usize = 4;
+    const REQUEST_LIMIT: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn replies_past_one_receive_budget_arrive_over_quic() {
+        let folder = Folder(std::env::temp_dir().join(format!("nakd-loadtest-{}", process::id())));
+        fs::create_dir_all(&folder.0).unwrap();
+        let key_path = folder.0.join("publisher.key");
+        fs::write(&key_path, PUBLISHER_SEED).unwrap();
+        let site_path = folder.0.join("site");
+        fs::create_dir_all(&site_path).unwrap();
+        fs::write(site_path.join("index.nak"), build_image()).unwrap();
+        let options = ServeOptions {
+            target: site_path,
+            binds: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: Some(0),
+            keys: KeyFiles::Publisher(key_path),
+            limits: ServerLimits::default(),
+            upstreams: Vec::new(),
+            statics: Vec::new(),
+        };
+        let unix_secs = SystemClock.unix_secs().unwrap();
+        let site = Site::prepare(&options, unix_secs).unwrap();
+        let body = Bytes::from(vec![BODY_FILL; LARGE_REPLY_BYTES]);
+        let router = Router::new().query("/large", move |_| Ok(RouteReply::bytes(body.clone())));
+        let server = Server::start(&site, router).unwrap();
+        let options = Options {
+            server: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.port()),
+            server_name: Ipv4Addr::LOCALHOST.to_string(),
+            publisher_key: None,
+            src: None,
+            is_quic: true,
+            conns: 1,
+            is_new_conn: false,
+            resumes: false,
+            secs: 1.0,
+            warm: 0.0,
+            think: Duration::ZERO,
+            timeout: REQUEST_LIMIT,
+            job: Job {
+                kind: JobKind::Call {
+                    wire_op: WIRE_OP_QUERY,
+                    slug: String::new(),
+                    path: "/large".to_owned(),
+                },
+                body: Bytes::new(),
+            },
+        };
+        let connector = Connector::build(&options).unwrap();
+        let mut link = connector.connect(&options, Instant::now() + REQUEST_LIMIT).unwrap();
+        let head = options.job.build_head(None);
+        for _ in 0..LARGE_REPLIES {
+            let reply = link
+                .exchange(&head, head.len(), false, Instant::now() + REQUEST_LIMIT)
+                .unwrap();
+            assert!(matches!(options.job.find_status(&reply.bytes), Ok(Status::Served)));
+            assert_eq!(reply.len, RESPONSE_PREFIX_BYTES + LARGE_REPLY_BYTES);
+        }
+        link.close();
+    }
+
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_image() -> Vec<u8> {
+        let signing_key = SigningKey::from_bytes(&PUBLISHER_SEED);
+        let mut header = NakHeader {
+            magic: NAK_MAGIC,
+            abi_version: ABI_VERSION,
+            code_size: NOP.len() as u32,
+            stack_size: OS_PAGE_BYTES,
+            frame_arena_size: MIN_FRAME_ARENA_BYTES,
+            pubkey: signing_key.verifying_key().to_bytes(),
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let signed_header = bytemuck::bytes_of(&header).get(..SIGNED_HEADER_BYTES).unwrap();
+        let message = [&SIG_DOMAIN[..], signed_header, &Sha256::digest(NOP)].concat();
+        header.signature = signing_key.sign(&message).to_bytes();
+        [bytemuck::bytes_of(&header), &NOP[..]].concat()
+    }
+}

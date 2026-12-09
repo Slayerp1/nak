@@ -30,6 +30,7 @@ const WSAENOPROTOOPT: i32 = 10042;
 const WSAEOPNOTSUPP: i32 = 10045;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[must_use]
 pub enum UdpRecvOutcome {
     Drained,
     BudgetReached,

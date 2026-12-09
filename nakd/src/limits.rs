@@ -390,14 +390,15 @@ pub(crate) struct SharedLimits {
 
 impl SharedLimits {
     pub(crate) fn new(limits: ServerLimits, sizing: &ServerSizing, not_after: u64, startup_secs: u64) -> Arc<Self> {
-        // @SECURITY Scale per-IP memory, file and upstream socket shares by the share of an address in the sizing,
-        // flooring memory at one full request body plus one static chunk so a single stream cannot stall on the share
-        // of its IP
+        // @SECURITY Scale per-IP memory, request window, file and upstream socket shares by the share of an address in
+        // the sizing, flooring memory at one full request body plus one static chunk so a single stream cannot stall on
+        // the share of its IP, and the windows at those of one connection
         let share = sizing.address_share;
         let split = calculate_memory_split(limits.max_memory_bytes);
         let max_request_windows = split.request_windows;
-        // @SECURITY An address holds the windows of one connection at the most
-        let ip_request_window_cap = MUX_MAX_STREAMS.min(max_request_windows);
+        let ip_request_window_cap = (share.calculate_part(max_request_windows))
+            .max(MUX_MAX_STREAMS)
+            .min(max_request_windows);
         let scaled_memory = share.calculate_part(split.counter_cap).min(split.counter_cap);
         let rules = MemoryRules::new(split.counter_cap, scaled_memory, MIN_IP_MEMORY);
         let ip_file_cap = share.calculate_part(sizing.max_open_files).max(1);

@@ -2979,6 +2979,57 @@ fn the_request_windows_of_all_addresses_share_an_eighth_of_the_memory_cap_and_on
     assert_eq!(open_partial(&mut harness, &mut client, MUX_MAX_STREAMS).1, 0);
 }
 
+// Catches a cap on the request windows of an address that stays at one connection when the share of the address
+// grows, so a load test from one address gets `Busy` past 128 open requests, and a share that lets one address take
+// windows past the pool
+#[test]
+fn an_address_holds_its_share_of_the_request_windows_and_one_connection_at_the_least() {
+    let partial = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
+    let open_partial = |harness: &mut Harness, client: &mut TcpClient, count: usize| {
+        for _ in 0..count {
+            (client.link.mux_mut())
+                .open_stream(partial[..4].to_vec(), MUX_FILE_INITIAL_CREDIT, false)
+                .unwrap();
+        }
+        (harness.pump_tcp(client).iter())
+            .filter(|event| matches!(event, MuxEvent::Reset { code, .. } if *code == ERR_BUSY))
+            .count()
+    };
+    for (mib, connections_per_ip, cap) in [(512, 64, 128), (1536, 64, 384), (512, 32, 128), (512, 4096, 1024)] {
+        let limits = ServerLimits {
+            max_memory_bytes: mib << 20,
+            max_connections_per_ip: connections_per_ip,
+            max_handshakes_per_ip: 1_000_000,
+            ..ServerLimits::default()
+        };
+        let mut harness = Harness::with_limits(limits);
+        assert_eq!(
+            harness.core.shared().ip_request_window_cap(),
+            cap,
+            "{mib} MiB, {connections_per_ip}"
+        );
+        let mut clients: Vec<TcpClient> = (0..cap / MUX_MAX_STREAMS)
+            .map(|at| harness.connect_tcp_at(ipv4_client(86, 51_000 + at as u16)).unwrap())
+            .collect();
+        for client in &mut clients {
+            assert_eq!(
+                open_partial(&mut harness, client, MUX_MAX_STREAMS),
+                0,
+                "{mib} MiB, {connections_per_ip}"
+            );
+        }
+        let mut late = harness.connect_tcp_at(ipv4_client(86, 52_000)).unwrap();
+        assert_eq!(
+            open_partial(&mut harness, &mut late, 1),
+            1,
+            "{mib} MiB, {connections_per_ip}"
+        );
+        let mut other = harness.connect_tcp_at(ipv4_client(87, 51_000)).unwrap();
+        let busy = open_partial(&mut harness, &mut other, 1);
+        assert_eq!(busy, usize::from(cap == harness.core.shared().max_request_windows()));
+    }
+}
+
 // Catches a header deadline that the parse of a head ends, so a parsed head whose FIN the client holds back keeps its
 // slot and its window for the life of its connection
 #[test]

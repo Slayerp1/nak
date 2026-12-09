@@ -19,6 +19,8 @@ mod test_support;
 
 use std::time::Duration;
 
+pub use quinn_proto;
+
 pub use quic::*;
 pub use racer::*;
 pub use tcp_mux::*;

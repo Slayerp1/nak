@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
 use std::thread;
 
@@ -17,7 +18,7 @@ use crate::data_dir::tests::TempDir;
 use crate::data_dir::{DataDirSignals, build_home_data_dir, build_portable_dir, find_data_dir, find_move_target};
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
-use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGE_PAIR_BYTES, HostFonts, KEYBOARD_ICON_TEXT};
+use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGE_PAIR_BYTES, HostFonts, KEYBOARD_ICON_TEXT, SystemQuery};
 use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::input_region::HostEnvironment;
 use crate::layout::DeterministicAtlas;
@@ -33,6 +34,7 @@ use crate::net::test_support::{LocalServer, build_idle_client, build_recording_c
 use crate::net::{CallResult, Fetched, FetchedApp, LoadError, LoadTimings, PublisherChain, RemoteLoad, Transports};
 use crate::os::clipboard::take_copied_text;
 use crate::os::files::{FolderOwner, take_opened_urls};
+use crate::os::fonts::{FaceStyle, SystemFont};
 use crate::pages::pick_key_colors;
 use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record};
 use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
@@ -69,10 +71,10 @@ use crate::view::{GuestAddress, PIXEL_BUDGET_LINE, SLOW_REDRAW_JOBS, US_PER_SECO
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, CONTAINER_COL, CONTAINER_ROW,
-    EXT_LINK, EXT_MORE, FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TOOLTIP, UiElement,
-    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    EXT_LINK, EXT_MORE, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H,
+    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP,
+    ROLE_SLIDER, ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
     ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
@@ -237,6 +239,17 @@ const CATALOG_FILTER: u64 = id("catalog.filter");
 const SEARCH_URL_FIELD: u64 = id("settings_default_search_url");
 const SEARCH_ENGINE: &str = "nak://find.example/s";
 const SEARCH_URL_KEY: &str = "default_search_url";
+const SCRIPT_FIRSTS: [u32; 5] = [0x4E00, 0xAC00, 0x0E01, 0x0628, 0x1F600];
+const SCRIPT_CHARS: u32 = 8;
+const MACHINE_FONT_COUNT: u32 = 102;
+const FONT_BLOCK_SHIFT: u32 = 7;
+const FILLER_FIRST: u32 = 0x1_0000;
+const FILLER_BLOCKS: u32 = 300;
+const SCRIPT_SPACER_HEIGHT: u16 = 4000;
+const QUERY_BUDGET_FRAMES: usize = 40;
+const GLYPH_OFFSET_MASK: u32 = 0x00FF_FFFF;
+
+static SCRIPT_FONTS: OnceLock<ScriptFonts> = OnceLock::new();
 
 // Catches a tab id built from the index, which sends a click or Ctrl+Shift+W to the wrong tab after a close, an
 // active index that stays put when a tab to its left closes, and a close of the last tab that leaves a window with
@@ -11046,6 +11059,20 @@ impl Drop for GuestFiles {
     }
 }
 
+// The fonts a test machine names for the characters the faces lack, one for each script of `SCRIPT_FIRSTS` and one copy of
+// Inter that the other fonts of the machine slant apart
+struct ScriptFonts {
+    scripts: Vec<SystemFont>,
+    other: SystemFont,
+}
+
+#[derive(Debug, PartialEq)]
+struct DrawnGlyph {
+    place: [f32; 2],
+    size: [f32; 2],
+    coverage: Vec<u8>,
+}
+
 #[rustfmt::skip]
 struct PixelCharge {
     charged   : u64,
@@ -11172,6 +11199,120 @@ fn the_opening_bake_of_about_home_and_of_the_dashboard_asks_the_system_nothing()
         assert!(shell.fonts.glyphs.cursor() > 0);
         assert_eq!(queries.get(), 0);
     }
+}
+
+// Catches a process that keeps 64 fonts of the system, which leaves CJK, Hangul, Thai, Arabic and emoji `.notdef` in every
+// View once a guest measured the characters its faces lack and named the 102 fonts of a machine, as the red team did
+#[test]
+fn a_guest_that_names_every_font_of_the_machine_leaves_another_view_its_cjk_hangul_thai_arabic_and_emoji() {
+    let scripts = build_script_text(SCRIPT_CHARS);
+    let draw_scripts = |test_name: &str, filler: &str| {
+        let files = GuestFiles::write(test_name, 2);
+        let root = UiElement {
+            parent_index: u32::MAX,
+            layout_flags: CONTAINER_COL | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+            ..UiElement::default()
+        };
+        let text = UiElement {
+            parent_index: 0,
+            font_size: 16,
+            text_color: 0xFFFF_FFFF,
+            ..UiElement::default()
+        };
+        let faces = [
+            FONT_MONO | FONT_BOLD | FONT_ITALIC,
+            FONT_MONO | FONT_ITALIC,
+            FONT_MONO | FONT_BOLD,
+        ];
+        let filler_texts = faces.map(|face| UiElement {
+            font_size: face | 16,
+            text_len: filler.len() as u32,
+            ..text
+        });
+        let script_text = UiElement {
+            text_len: scripts.len() as u32,
+            ..text
+        };
+        let filler_frame = [&[root][..], &filler_texts].concat();
+        fs::write(&files.paths[0], build_static_frame_image(&filler_frame, filler)).unwrap();
+        fs::write(
+            &files.paths[1],
+            build_static_frame_image(&[root, script_text], &scripts),
+        )
+        .unwrap();
+        let system = create_machine_system(SCRIPT_FIRSTS.len(), &Rc::default());
+        let mut shell = open_two_guests_with_fonts(&files, HostFonts::with_system(GLYPH_PAGE_BYTES, system));
+        let mut buffers = FrameBuffers::new();
+        let frame = buffers.draw(&mut shell);
+        let view_rect = shell.calculate_view_rects()[1];
+        let glyphs = collect_glyphs_inside(&buffers, frame.primitive_count, view_rect);
+        (shell.view(1).solver().node_rect(1), glyphs)
+    };
+    let filler: String = (0..FILLER_BLOCKS)
+        .filter_map(|block| char::from_u32(FILLER_FIRST + (block << FONT_BLOCK_SHIFT)))
+        .collect();
+    let (text_rect, glyphs) = draw_scripts("machine_fonts_filled", &filler);
+    let (fresh_rect, fresh_glyphs) = draw_scripts("machine_fonts_fresh", "");
+    assert_eq!(text_rect, fresh_rect);
+    assert_eq!(glyphs, fresh_glyphs);
+    let notdef_width = measure_text_width(&mut HostFonts::with_empty_system().metrics, &scripts, 16);
+    assert_ne!(text_rect.w, notdef_width);
+}
+
+// Catches queries to the system past the budget of a frame, a budget of zero that holds every query, a chrome that waits
+// on the budget the Views spent, a waiting query measured as its -1 or kept as `.notdef` in the table of its size or of
+// its glyphs, a View that keeps a solve which measured `.notdef`, whose widths stay or whose cleared solve is copied, and
+// a frame that asks for no redraw while a query waits. A View draws its text and the other View holds it below the fold
+#[test]
+fn queries_past_the_budget_wait_for_later_frames_and_every_view_solves_again_until_it_draws_like_a_frame_without_one() {
+    let files = [
+        GuestFiles::write("query_budget_fresh", 2),
+        GuestFiles::write("query_budget_lacking", 2),
+        GuestFiles::write("query_budget_zero", 2),
+    ];
+    let queries = Rc::new(RefCell::new(Vec::new()));
+    let mut fresh = open_script_panes(&files[0], SCRIPT_FIRSTS.len(), &queries);
+    let mut fresh_buffers = FrameBuffers::new();
+    let fresh_frame = fresh_buffers.draw(&mut fresh);
+    let mut lacking = open_script_panes(&files[1], 1, &queries);
+    FrameBuffers::new().draw(&mut lacking);
+    let mut shell = open_script_panes(&files[2], SCRIPT_FIRSTS.len(), &queries);
+    shell.set_view_bake_budget(Some(Duration::ZERO));
+    queries.borrow_mut().clear();
+    let mut buffers = FrameBuffers::new();
+    let mut frame = buffers.draw(&mut shell);
+    let first_text = shell.view(0).solver().node_rect(1);
+    assert_eq!(first_text, lacking.view(0).solver().node_rect(1));
+    let mut asked = Vec::new();
+    loop {
+        let styles: Vec<FaceStyle> = queries.borrow_mut().drain(..).collect();
+        let views = styles.iter().filter(|style| style.is_italic).count();
+        asked.push([views, styles.len() - views]);
+        if !shell.has_redraw_request() {
+            break;
+        }
+        assert!(asked.len() < QUERY_BUDGET_FRAMES, "the queries took {asked:?}");
+        frame = buffers.draw(&mut shell);
+    }
+    assert_eq!(asked[0], [1, 1]);
+    assert!(
+        asked.iter().all(|&[views, chrome]| views <= 1 && chrome <= 1),
+        "{asked:?}"
+    );
+    assert_eq!(
+        asked.iter().map(|[views, _]| views).sum::<usize>(),
+        2 * SCRIPT_FIRSTS.len()
+    );
+    for (index, text) in [(0, 1), (1, 2)] {
+        let rect = shell.view(index).solver().node_rect(text);
+        assert_eq!(rect, fresh.view(index).solver().node_rect(text), "View {index}");
+    }
+    assert_ne!(first_text, shell.view(0).solver().node_rect(1));
+    let window = ClipRect::from_viewport(0, 0, 1280, 800);
+    assert_eq!(
+        collect_glyphs_inside(&buffers, frame.primitive_count, window),
+        collect_glyphs_inside(&fresh_buffers, fresh_frame.primitive_count, window)
+    );
 }
 
 #[test]
@@ -11672,8 +11813,12 @@ fn open_guest_beside_home(files: &GuestFiles) -> Shell {
 }
 
 fn open_two_guests(files: &GuestFiles) -> Shell {
+    open_two_guests_with_fonts(files, HostFonts::with_empty_system())
+}
+
+fn open_two_guests_with_fonts(files: &GuestFiles, fonts: HostFonts) -> Shell {
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
-    shell.fonts = HostFonts::with_empty_system();
+    shell.fonts = fonts;
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     shell.load_into_view(
@@ -11684,6 +11829,92 @@ fn open_two_guests(files: &GuestFiles) -> Shell {
         800,
     );
     shell
+}
+
+// The scripts as the first View draws them in italic and the second View holds them in bold italic below the fold, each
+// pane with the scripts as its title
+fn open_script_panes(files: &GuestFiles, answered_scripts: usize, queries: &Rc<RefCell<Vec<FaceStyle>>>) -> Shell {
+    let scripts = build_script_text(1);
+    let root = UiElement {
+        parent_index: u32::MAX,
+        layout_flags: CONTAINER_COL | LAYOUT_SCROLL_Y | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+        ..UiElement::default()
+    };
+    let text = UiElement {
+        parent_index: 0,
+        font_size: FONT_ITALIC | 16,
+        text_color: 0xFFFF_FFFF,
+        text_len: scripts.len() as u32,
+        ..UiElement::default()
+    };
+    let spacer = UiElement {
+        parent_index: 0,
+        height: SCRIPT_SPACER_HEIGHT,
+        ..UiElement::default()
+    };
+    let below = UiElement {
+        font_size: FONT_BOLD | FONT_ITALIC | 16,
+        ..text
+    };
+    fs::write(&files.paths[0], build_static_frame_image(&[root, text], &scripts)).unwrap();
+    fs::write(
+        &files.paths[1],
+        build_static_frame_image(&[root, spacer, below], &scripts),
+    )
+    .unwrap();
+    let system = create_machine_system(answered_scripts, queries);
+    open_two_guests_with_fonts(files, HostFonts::with_system(GLYPH_PAGE_BYTES, system))
+}
+
+// The system of a machine of `MACHINE_FONT_COUNT` fonts, which answers the first `answered_scripts` scripts with their
+// fonts and lacks the others, answers every other block with one of its other fonts, and logs the face of each query
+fn create_machine_system(answered_scripts: usize, queries: &Rc<RefCell<Vec<FaceStyle>>>) -> SystemQuery {
+    let fonts = SCRIPT_FONTS.get_or_init(|| ScriptFonts {
+        scripts: (SCRIPT_FIRSTS.iter())
+            .map(|&first| SystemFont::map_to_inter_capitals(&(first..first + SCRIPT_CHARS).collect::<Vec<_>>()))
+            .collect(),
+        other: SystemFont::map_to_inter_capitals(&[]),
+    });
+    let queries = Rc::clone(queries);
+    let other_count = MACHINE_FONT_COUNT - SCRIPT_FIRSTS.len() as u32;
+    Box::new(move |codepoint, style| {
+        queries.borrow_mut().push(style);
+        let script = (SCRIPT_FIRSTS.iter()).position(|&first| (first..first + SCRIPT_CHARS).contains(&codepoint));
+        match script {
+            Some(script) if script < answered_scripts => Some(fonts.scripts[script]),
+            Some(_) => None,
+            None => {
+                let other = (codepoint >> FONT_BLOCK_SHIFT) % other_count;
+                Some(SystemFont {
+                    skew: (other + 1) as f32 / 1000.0,
+                    ..fonts.other
+                })
+            }
+        }
+    })
+}
+
+fn build_script_text(chars_per_script: u32) -> String {
+    (SCRIPT_FIRSTS.iter())
+        .flat_map(|&first| (first..first + chars_per_script).filter_map(char::from_u32))
+        .collect()
+}
+
+// The glyphs a frame draws inside `rect`, each at its place from the corner of `rect`, with its size and its coverage
+fn collect_glyphs_inside(buffers: &FrameBuffers, primitive_count: usize, rect: ClipRect) -> Vec<DrawnGlyph> {
+    let glyphs = filter_primitives(&buffers.primitives[..primitive_count], PRIM_KIND_GLYPH_GRAY);
+    (glyphs.into_iter())
+        .filter(|glyph| rect.contains(glyph.pos[0] as i32, glyph.pos[1] as i32))
+        .map(|glyph| {
+            let start = (glyph.kind_and_offset & GLYPH_OFFSET_MASK) as usize;
+            let len = (glyph.size[0] * glyph.size[1]) as usize;
+            DrawnGlyph {
+                place: [glyph.pos[0] - rect.min_x as f32, glyph.pos[1] - rect.min_y as f32],
+                size: glyph.size,
+                coverage: buffers.glyph_pages[start..start + len].to_vec(),
+            }
+        })
+        .collect()
 }
 
 fn open_cut_text_panes(

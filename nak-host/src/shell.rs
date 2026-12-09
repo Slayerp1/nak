@@ -647,6 +647,7 @@ impl Shell {
             || self.has_autoscroll_room()
             || self.has_active_glide()
             || self.fonts.glyphs.has_missing_glyphs()
+            || self.fonts.deferred_query_count() != 0
             || self.has_deferred_pictures
             || (0..self.tab().views.len()).any(|index| {
                 let view = self.view(index);
@@ -930,8 +931,10 @@ impl Shell {
         view_dropped += tooltip_solved.dropped_primitives;
 
         // @INVARIANT The Shell solves after every View and rasterizes all its glyphs, so a View that spends the budget in
-        // every frame leaves the chrome of the window whole
+        // every frame leaves the chrome of the window whole. The chrome measures its text on a clock of the queries started
+        // again, so the guest text it draws asks the system for one budget a frame at most
         self.fonts.glyphs.lift_bake_budget();
+        self.fonts.restart_query_clock();
         let shell_started = Instant::now();
         self.build_shell_ui(window_w);
         let shell_solved = self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..]);

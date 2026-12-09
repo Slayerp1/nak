@@ -288,6 +288,7 @@ pub struct View {
     /// Whether the last adopted frame told of the route of the guest dropped the reply of that route without a claim.
     has_left_route_reply    : bool,
     has_passed_pixel_budget : bool,
+    has_deferred_font_query : bool,
 }
 
 impl View {
@@ -1733,6 +1734,13 @@ impl View {
         fonts: &mut HostFonts,
         out_primitives: &mut [GpuPrimitive],
     ) -> LayoutSolveResult {
+        // @INVARIANT A solve that measured `.notdef` for a query to the system left for a later frame solves again from the
+        // start, since a solve of the same frame and size runs Passes 2 and 3 again at most, and its kept solve goes too
+        if mem::take(&mut self.has_deferred_font_query) {
+            self.solver.clear_solve();
+            self.solve_cache.forget();
+        }
+        let deferred_queries = fonts.deferred_query_count();
         // @INVARIANT A solve of a new frame drops the scroll of the containers the frame no longer holds, the frames of a
         // page of the Host included, which no Pass 0 writes
         let prunes_scrolls = self.has_unsolved_frame;
@@ -1808,6 +1816,7 @@ impl View {
             }
             solved
         };
+        self.has_deferred_font_query = fonts.deferred_query_count() != deferred_queries;
         self.solved_hot_index = solved.hot_index;
         self.input.scrolls.active_bar = active_bar;
         let solver = &self.solver;
@@ -2726,6 +2735,7 @@ impl View {
             is_staged: false,
             has_left_route_reply: false,
             has_passed_pixel_budget: false,
+            has_deferred_font_query: false,
             source,
         }
     }

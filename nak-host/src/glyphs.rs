@@ -65,20 +65,22 @@ const SIZE_COUNT: usize = (FONT_FACE_BITS | FONT_PX_MASK) as usize + 1;
 const BLOCK_CODEPOINTS: usize = 128;
 const BLOCK_SHIFT: u32 = BLOCK_CODEPOINTS.trailing_zeros();
 const BLOCK_COUNT: usize = (char::MAX as usize >> BLOCK_SHIFT) + 1;
-// @SECURITY A size keeps blocks of the BMP only, and the metrics keep at most 256 sizes, a size between two whole pixels
-// counted as one, and 8,192 blocks over all sizes, so a guest that measures every codepoint in every size keeps them
-// under 6 MB. A block past them measures without a table and marks the count past the limit, and the next frame or new
-// size drops every size, which a solve measures again alike
-const CACHED_BLOCK_END: u32 = 0x1_0000 >> BLOCK_SHIFT;
+// @SECURITY A size keeps the blocks under U+40000 only, which hold the emoji and the CJK extensions, in an index of 16 KiB
+// at most, and the metrics keep at most 256 sizes, a size between two whole pixels counted as one, and 8,192 blocks over
+// all sizes, so a guest that measures every codepoint in every size keeps them under 9 MB. A block past them measures
+// without a table and marks the count past the limit, and the next frame or new size drops every size, which a solve
+// measures again alike
+const CACHED_BLOCK_END: u32 = 0x4_0000 >> BLOCK_SHIFT;
 const KEPT_SIZES: u16 = 256;
 const KEPT_BLOCKS: u32 = 8192;
 const FRACTIONAL_SIZES: usize = UNITS_PER_PX_26_6 as usize;
 const UNRESOLVED: i32 = -1;
 const UNRESOLVED_SLOT: u8 = 0;
 const NO_FONT_SLOT: u8 = u8::MAX;
-// @SECURITY A face asks the system at most 4 times for each block of 128 codepoints, and a HostFonts keeps at most 64
-// fonts of the system, so a guest that measures every codepoint in every face asks at most 278,528 times once
-const MAX_FALLBACK_FONTS: usize = 64;
+// @SECURITY A face asks the system at most 4 times for each block of 128 codepoints, so a guest that measures every
+// codepoint in every face asks at most 278,528 times once, spread over frames by the budget of the queries. A HostFonts
+// keeps at most 254 fonts of the system, every slot of a block between the unresolved 0 and the 255 of no font
+const MAX_FALLBACK_FONTS: usize = NO_FONT_SLOT as usize - 1;
 const MAX_QUERIES_PER_BLOCK: u8 = 4;
 const EMBOLDEN_EM_FRACTION: i32 = 24;
 const UNITS_PER_PX_26_6: i32 = 64;
@@ -172,13 +174,26 @@ impl HostFonts {
         }
     }
 
-    /// Starts the frame `frame` of the renderer with the bake budget of its Views, and drops every size of the metrics
-    /// when a block of the frame before went past their limit.
+    /// Starts the frame `frame` of the renderer with the bake budget of its Views, which is the budget of its queries to
+    /// the system too, each on a separate clock, and drops every size of the metrics when a block of the frame before went
+    /// past their limit. The budget of the queries stays set after the frame, so the hit tests between frames query under it.
     pub fn start_frame(&mut self, frame: u64, bake_budget: Option<Duration>) {
         if self.metrics.kept_blocks.get() > KEPT_BLOCKS {
             self.metrics.drop_sizes();
         }
         self.glyphs.start_frame(frame, bake_budget);
+        self.glyphs.fallback.borrow_mut().start_frame(bake_budget);
+    }
+
+    /// Starts the clock of the queries to the system again and keeps the count of the queries the frame deferred, so the
+    /// chrome measures its text with a whole budget however much the Views spent, and the frame still asks for a redraw.
+    pub fn restart_query_clock(&mut self) {
+        self.glyphs.fallback.borrow_mut().restart_query_clock();
+    }
+
+    /// The queries to the system that waited for a later frame since the frame started, each of which measured `.notdef`.
+    pub fn deferred_query_count(&self) -> u64 {
+        self.glyphs.fallback.borrow().deferred_queries
     }
 }
 
@@ -262,7 +277,7 @@ impl TextMetrics {
 }
 
 /// The `26.6` advances of one face and font size, the ASCII ones measured with the table and the blocks of 128 codepoints
-/// of the BMP it keeps on their first use, with the scale of every other advance and the line metrics of the size.
+/// under U+40000 it keeps on their first use, with the scale of every other advance and the line metrics of the size.
 #[rustfmt::skip]
 pub struct AdvanceTable {
     ascii         : [i32; BLOCK_CODEPOINTS],
@@ -366,21 +381,26 @@ impl AdvanceTable {
         };
         let measure = |index| calculate_advance(self.scale, self.notdef, face_units, fallback_block, index);
         let block = block as usize;
-        if block >= CACHED_BLOCK_END as usize {
-            return measure(index);
-        }
-        if self.blocks.get(block).is_none_or(Option::is_none) {
-            if self.kept_blocks.get() >= KEPT_BLOCKS {
-                self.kept_blocks.set(KEPT_BLOCKS + 1);
-                return measure(index);
+        let is_new_block = self.blocks.get(block).is_none_or(Option::is_none);
+        let advance = if block >= CACHED_BLOCK_END as usize {
+            measure(index)
+        } else if is_new_block && self.kept_blocks.get() >= KEPT_BLOCKS {
+            self.kept_blocks.set(KEPT_BLOCKS + 1);
+            measure(index)
+        } else {
+            if is_new_block {
+                self.kept_blocks.set(self.kept_blocks.get() + 1);
             }
-            self.kept_blocks.set(self.kept_blocks.get() + 1);
-        }
-        let advances = Box::new(array::from_fn(measure));
-        if self.blocks.len() <= block {
-            self.blocks.resize_with(block + 1, || None);
-        }
-        self.blocks[block].insert(advances)[index]
+            let advances = Box::new(array::from_fn(measure));
+            if self.blocks.len() <= block {
+                self.blocks.reserve_exact(block + 1 - self.blocks.len());
+                self.blocks.resize_with(block + 1, || None);
+            }
+            self.blocks[block].insert(advances)[index]
+        };
+        // @INVARIANT A query past the budget of the frame leaves its codepoint unresolved, and the block keeps the -1, so the
+        // codepoint measures `.notdef` until a later frame asks the system
+        if advance == UNRESOLVED { self.notdef } else { advance }
     }
 }
 
@@ -500,7 +520,11 @@ impl GlyphCache {
         let codepoint = u32::from(ch);
         let epoch = self.pages.epoch;
         let baker = self.baker.get_or_insert_with(GlyphBaker::default);
-        let ink = baker.rasterize(ch, font_size, phase, &self.fallback);
+        // A glyph whose query to the system waits for a later frame stays out of the table, so that frame bakes its font
+        let Some(ink) = baker.rasterize(ch, font_size, phase, &self.fallback) else {
+            self.pages.has_missing_glyphs = true;
+            return None;
+        };
         // @INVARIANT A glyph larger than a page stays out of the atlas and draws nothing, so it never asks for a flip
         let has_ink = !baker.ink.is_empty() && baker.ink.len() <= self.pages.page_bytes as usize;
         // @SECURITY The tables of the glyphs since the last flip hold at most `table_budget` bytes. A glyph with ink past it
@@ -603,10 +627,15 @@ impl GlyphTable {
     }
 }
 
+#[rustfmt::skip]
 struct FallbackState {
-    find_system_font: SystemQuery,
-    fonts: Vec<FallbackFont>,
-    faces: [Vec<(u32, Box<FallbackBlock>)>; FACE_COUNT],
+    find_system_font     : SystemQuery,
+    fonts                : Vec<FallbackFont>,
+    faces                : [Vec<(u32, Box<FallbackBlock>)>; FACE_COUNT],
+    query_budget         : Option<Duration>,
+    queries_started      : Option<Instant>,
+    is_past_query_budget : bool,
+    deferred_queries     : u64,
 }
 
 impl FallbackState {
@@ -615,7 +644,22 @@ impl FallbackState {
             find_system_font,
             fonts: Vec::new(),
             faces: array::from_fn(|_| Vec::new()),
+            query_budget: None,
+            queries_started: None,
+            is_past_query_budget: false,
+            deferred_queries: 0,
         }
+    }
+
+    fn start_frame(&mut self, budget: Option<Duration>) {
+        self.query_budget = budget;
+        self.restart_query_clock();
+        self.deferred_queries = 0;
+    }
+
+    fn restart_query_clock(&mut self) {
+        self.queries_started = None;
+        self.is_past_query_budget = false;
     }
 
     fn find_block(&self, face: usize, block: u32) -> Option<&FallbackBlock> {
@@ -624,6 +668,7 @@ impl FallbackState {
         Some(&blocks[at].1)
     }
 
+    // A codepoint past the budget of the queries stays unresolved, and a later frame asks the system for it
     fn resolve(&mut self, face: usize, codepoint: u32) -> &FallbackBlock {
         let block = codepoint >> BLOCK_SHIFT;
         let blocks = &mut self.faces[face];
@@ -635,9 +680,35 @@ impl FallbackState {
             }
         };
         if blocks[at].1.slots[codepoint as usize % BLOCK_CODEPOINTS] == UNRESOLVED_SLOT {
-            self.ask_system(face, at, codepoint);
+            if self.is_past_query_budget() {
+                self.deferred_queries += 1;
+            } else {
+                self.ask_system(face, at, codepoint);
+            }
         }
         &self.faces[face][at].1
+    }
+
+    // @SECURITY The time starts at the first query after the clock starts, which always runs, so a budget of zero moves one
+    // query a frame and a guest that asks for new fonts in every frame holds each frame for about the budget. Once the budget
+    // has run out a flag keeps that, so a deferred character reads no clock
+    fn is_past_query_budget(&mut self) -> bool {
+        if self.is_past_query_budget {
+            return true;
+        }
+        let Some(budget) = self.query_budget else {
+            return false;
+        };
+        match self.queries_started {
+            Some(started) => {
+                self.is_past_query_budget = started.elapsed() >= budget;
+                self.is_past_query_budget
+            }
+            None => {
+                self.queries_started = Some(Instant::now());
+                false
+            }
+        }
     }
 
     // The font of the answer resolves every codepoint of the block it maps that is still unresolved, because a block is
@@ -807,7 +878,13 @@ struct GlyphBaker {
 }
 
 impl GlyphBaker {
-    fn rasterize(&mut self, ch: char, font_size: u16, phase: u8, fallback: &RefCell<FallbackState>) -> GlyphBitmap {
+    fn rasterize(
+        &mut self,
+        ch: char,
+        font_size: u16,
+        phase: u8,
+        fallback: &RefCell<FallbackState>,
+    ) -> Option<GlyphBitmap> {
         let offset = Vector::new(f32::from(phase) * PHASE_STEP_PX, 0.0);
         let px = font_size & FONT_PX_MASK;
         let codepoint = u32::from(ch);
@@ -819,7 +896,7 @@ impl GlyphBaker {
                 Transform::scale(scale, scale).then_translate(0.0, -em * ICON_ASCENT_EM),
             ));
             let placement = render_mask(&mut mask, offset, &mut self.mask);
-            return crop_to_ink(&self.mask, placement, &mut self.ink);
+            return Some(crop_to_ink(&self.mask, placement, &mut self.ink));
         }
         let face_index = calculate_face_index(font_size);
         let face = self.faces[face_index].get_or_insert_with(|| {
@@ -832,6 +909,7 @@ impl GlyphBaker {
                 let mut fallback = fallback.borrow_mut();
                 let block = fallback.resolve(face_index, codepoint);
                 match block.slots[codepoint as usize % BLOCK_CODEPOINTS] {
+                    UNRESOLVED_SLOT => return None,
                     NO_FONT_SLOT => (face, GlyphId::NOTDEF, None),
                     slot => {
                         let font = &fallback.fonts[usize::from(slot) - 1];
@@ -876,7 +954,7 @@ impl GlyphBaker {
             mask.transform(transform);
             render_mask(&mut mask, offset, &mut self.mask)
         };
-        crop_to_ink(&self.mask, placement, &mut self.ink)
+        Some(crop_to_ink(&self.mask, placement, &mut self.ink))
     }
 
     // The bold of FreeType widens the ink by 1/24 of the em. A mask takes one style, so the fill and a stroke of that width
@@ -1237,6 +1315,13 @@ mod tests {
     const TTC_HEADER_BYTES: usize = 12;
     const SFNT_HEADER_BYTES: usize = 12;
     const TABLE_RECORD_BYTES: usize = 16;
+    const CMAP_PLATFORM_WINDOWS: u16 = 3;
+    const CMAP_ENCODING_FULL: u16 = 10;
+    const CMAP_FORMAT_SEGMENTED: u16 = 12;
+    const CMAP_HEADER_BYTES: u32 = 12;
+    const CMAP_SUBTABLE_HEADER_BYTES: u32 = 16;
+    const CMAP_GROUP_BYTES: u32 = 12;
+    const UNMAPPED_PLANE_FIRST: u32 = 0x1_0000;
 
     impl GlyphCache {
         pub(crate) fn cursor(&self) -> u32 {
@@ -1257,6 +1342,51 @@ mod tests {
         /// The fonts of a machine with no fonts of the system, so a test draws the same on every machine.
         pub(crate) fn with_empty_system() -> Self {
             Self::with_system(GLYPH_PAGE_BYTES, create_empty_system())
+        }
+    }
+
+    impl SystemFont {
+        /// A font of the system that draws `codepoints`, in rising order, with the capitals of Inter from `A`. It is a copy
+        /// of Inter with one cmap of those codepoints, kept for the process like a mapped file of the system.
+        pub(crate) fn map_to_inter_capitals(codepoints: &[u32]) -> Self {
+            let inter = read_font_file(INTER_REGULAR_FILE);
+            let charmap = FontRef::new(inter).unwrap().charmap();
+            let groups: Vec<u8> = (codepoints.iter().enumerate())
+                .flat_map(|(index, &codepoint)| {
+                    let capital = char::from(b'A' + (index % 26) as u8);
+                    let glyph = charmap.map(capital).unwrap().to_u32();
+                    [codepoint, codepoint, glyph].map(u32::to_be_bytes)
+                })
+                .flatten()
+                .collect();
+            let mut font = inter.to_vec();
+            font.resize(font.len().next_multiple_of(4), 0);
+            let cmap_at = font.len();
+            font.extend(
+                [0u16, 1, CMAP_PLATFORM_WINDOWS, CMAP_ENCODING_FULL]
+                    .map(u16::to_be_bytes)
+                    .as_flattened(),
+            );
+            font.extend(CMAP_HEADER_BYTES.to_be_bytes());
+            font.extend([CMAP_FORMAT_SEGMENTED, 0].map(u16::to_be_bytes).as_flattened());
+            let subtable_bytes = CMAP_SUBTABLE_HEADER_BYTES + groups.len() as u32;
+            let group_count = groups.len() as u32 / CMAP_GROUP_BYTES;
+            font.extend([subtable_bytes, 0, group_count].map(u32::to_be_bytes).as_flattened());
+            font.extend(groups);
+            let table_count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+            let record = (0..table_count)
+                .map(|table| SFNT_HEADER_BYTES + table * TABLE_RECORD_BYTES)
+                .find(|&record| &font[record..record + 4] == b"cmap")
+                .unwrap();
+            let cmap_bytes = (font.len() - cmap_at) as u32;
+            font[record + 8..record + 12].copy_from_slice(&(cmap_at as u32).to_be_bytes());
+            font[record + 12..record + 16].copy_from_slice(&cmap_bytes.to_be_bytes());
+            Self {
+                bytes: Box::leak(font.into_boxed_slice()),
+                index: 0,
+                is_emboldened: false,
+                skew: 0.0,
+            }
         }
     }
 
@@ -1628,6 +1758,23 @@ mod tests {
         }
     }
 
+    // Catches a size that keeps no block of the emoji or the CJK extensions, which measures them on the cold path in every
+    // pass and on every resize, and an index of the blocks of a size past its bound, grown by a codepoint past U+40000 or
+    // by the spare room a growing `Vec` takes
+    #[test]
+    fn text_under_u40000_measures_from_the_table_of_its_size_and_text_past_it_keeps_the_index_short() {
+        let mut metrics = HostFonts::with_empty_system().metrics;
+        let size = metrics.find_size(16);
+        for ch in ['\u{1F600}', '\u{20000}', '\u{3FFFD}'] {
+            let advance = size.measure_advance_26_6(ch);
+            let codepoint = u32::from(ch);
+            let block = size.blocks[(codepoint >> BLOCK_SHIFT) as usize].as_ref().unwrap();
+            assert_eq!(block[codepoint as usize % BLOCK_CODEPOINTS], advance);
+        }
+        size.measure_advance_26_6('\u{E0100}');
+        assert!(size.blocks.capacity() <= CACHED_BLOCK_END as usize);
+    }
+
     // Catches glyph tables that grow past their budget, which lets a guest that draws a new size or block in every glyph
     // fill the memory of the Host while the page stays almost empty, a full budget that asks for no flip, and a glyph with
     // no ink that flips a page or asks for a redraw
@@ -1882,43 +2029,69 @@ mod tests {
         assert_eq!(queries.get(), usize::from(MAX_QUERIES_PER_BLOCK));
     }
 
-    // Catches fonts of the system kept with no limit, which grow the fonts of a HostFonts by every answer, and a 65th
-    // font that draws in place of another
+    // Catches fonts of the system kept with no limit, which grow the fonts of a HostFonts by every answer, a limit under the
+    // 254 slots of a block, which leaves the later scripts of a machine with many fonts `.notdef` in every View, and a
+    // 255th font that draws in place of another
     #[test]
-    fn the_65th_font_of_the_system_measures_and_draws_the_notdef_box_of_the_face() {
-        let answers = Rc::new(Cell::new(0u16));
-        let counted = Rc::clone(&answers);
-        let mut glyphs = BakedGlyphs::with_system(Box::new(move |codepoint, style| {
-            counted.set(counted.get() + 1);
-            let font = answer_with_embedded_font(codepoint, style)?;
-            let skew = f32::from(counted.get()) / 1000.0;
-            Some(SystemFont { skew, ..font })
-        }));
-        let mut blocks = collect_cascadia_only_codepoints();
-        blocks.dedup_by_key(|codepoint| *codepoint >> BLOCK_SHIFT);
-        let faces = [0, FONT_BOLD, FONT_ITALIC, FONT_BOLD | FONT_ITALIC];
-        let pairs: Vec<(u16, char)> = (faces.iter())
-            .flat_map(|&face| {
-                blocks
-                    .iter()
-                    .map(move |&codepoint| (face, char::from_u32(codepoint).unwrap()))
+    fn the_255th_font_of_the_system_measures_and_draws_the_notdef_box_of_the_face() {
+        let mut answers = 0u16;
+        let mut glyphs = BakedGlyphs::with_system(Box::new(move |_, _| {
+            answers += 1;
+            Some(SystemFont {
+                bytes: read_font_file(CASCADIA_MONO_FILE),
+                index: 0,
+                is_emboldened: false,
+                skew: f32::from(answers) / 1000.0,
             })
-            .take(MAX_FALLBACK_FONTS + 1)
-            .collect();
-        assert_eq!(pairs.len(), MAX_FALLBACK_FONTS + 1);
-        for &(face, ch) in &pairs {
-            glyphs.measure(ch, face | 16);
+        }));
+        let slots = usize::from(NO_FONT_SLOT - 1);
+        for block in 0..slots as u32 {
+            glyphs.measure(
+                char::from_u32(UNMAPPED_PLANE_FIRST + (block << BLOCK_SHIFT)).unwrap(),
+                16,
+            );
         }
-        assert_eq!(glyphs.fonts.glyphs.fallback.borrow().fonts.len(), MAX_FALLBACK_FONTS);
-        let (face, ch) = pairs[MAX_FALLBACK_FONTS];
+        assert_eq!(glyphs.fonts.glyphs.fallback.borrow().fonts.len(), slots);
+        let ch = find_cascadia_only_char(BOX_DRAWING_BLOCK);
         let mut empty = BakedGlyphs::with_system(create_empty_system());
-        assert_eq!(glyphs.measure(ch, face | 16), empty.measure(ch, face | 16));
-        let notdef = empty.bake(ch, face | 16, 0).unwrap();
-        let (glyph, bitmap) = glyphs.bake(ch, face | 16, 0).unwrap();
+        assert_eq!(glyphs.measure(ch, 16), empty.measure(ch, 16));
+        let notdef = empty.bake(ch, 16, 0).unwrap();
+        let (glyph, bitmap) = glyphs.bake(ch, 16, 0).unwrap();
         assert_eq!(
             (glyph.width, glyph.height, bitmap),
             (notdef.0.width, notdef.0.height, notdef.1)
         );
+    }
+
+    // Catches a query past the budget of the frame that measures the -1 of its unresolved codepoint past U+40000 or past
+    // the limit of the blocks, a glyph of such a query that leaves no mark of a missing glyph, and one that the next
+    // frame does not draw with its font
+    #[test]
+    fn a_deferred_query_measures_notdef_on_every_cold_path_and_its_glyph_waits_for_the_next_frame() {
+        let (system, queries) = create_counted_system(answer_with_embedded_font);
+        let mut glyphs = BakedGlyphs::with_system(system);
+        let mut mono = BakedGlyphs::with_system(create_empty_system());
+        let mut blocks = collect_cascadia_only_codepoints();
+        blocks.dedup_by_key(|codepoint| *codepoint >> BLOCK_SHIFT);
+        let [asked, deferred] = [blocks[0], blocks[1]].map(|codepoint| char::from_u32(codepoint).unwrap());
+        glyphs.fonts.start_frame(1, Some(Duration::ZERO));
+        let notdef = glyphs.fonts.metrics.find_size(16).notdef;
+        assert_eq!(glyphs.measure(asked, 16), mono.measure(asked, FONT_MONO | 16));
+        assert_eq!(glyphs.measure('\u{E0100}', 16), notdef);
+        glyphs.fonts.metrics.kept_blocks.set(KEPT_BLOCKS);
+        assert_eq!(glyphs.measure(deferred, 16), notdef);
+        assert!(glyphs.bake(deferred, 16, 0).is_none());
+        assert!(glyphs.fonts.glyphs.has_missing_glyphs());
+        assert!(glyphs.fonts.deferred_query_count() > 0);
+        assert_eq!(queries.get(), 1);
+        glyphs.fonts.start_frame(2, Some(Duration::ZERO));
+        assert_eq!(glyphs.fonts.deferred_query_count(), 0);
+        assert_eq!(glyphs.measure(deferred, 16), mono.measure(deferred, FONT_MONO | 16));
+        assert_eq!(
+            glyphs.bake(deferred, 16, 0).unwrap().1,
+            mono.bake(deferred, FONT_MONO | 16, 0).unwrap().1
+        );
+        assert_eq!(queries.get(), 2);
     }
 
     // Catches a Greek or Latin text, or a control character, that asks the system, which costs every window a query

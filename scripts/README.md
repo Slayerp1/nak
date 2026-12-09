@@ -41,6 +41,18 @@ If publishing fails, re-run the script with the same arguments to finish the rel
 
 In `--dry` mode, place `<file>.attestation.json` beside each `.zlib` file and the guests zip in the JSON format produced by `gh attestation verify --format json`.
 
+## Upstream status
+
+`upstream.py` keeps the pinned issue `Upstream status` current from `.github/upstream.toml`. It reads each issue and pull request of the list on GitHub. For a merged pull request it compares the merge commit with the commit in `.cargo_vcs_info.json` of each later `.crate` on crates.io. The state of each ref lives in a hidden comment at the end of the issue body. `upstream.yml` runs it every Monday.
+
+```bash
+python scripts/upstream_test.py
+python scripts/upstream.py --print
+python scripts/upstream.py --print --list <file> --state <file>
+```
+
+`--print` writes the body and the comments to stdout without a write to GitHub. `--state` reads the previous state from a JSON file. `--label` picks a test issue, and `upstream.yml` takes the same label as an input.
+
 ## Frame colors
 
 `check-frame-colors.py` fails unless a PNG holds a pixel of each color it names. CI runs it on the first frame of `guests/hello-c`.

@@ -1,0 +1,44 @@
+name: Upstream status
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      label:
+        description: Label of the issue to update
+        required: true
+        default: upstream-status
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-status
+  cancel-in-progress: false
+
+jobs:
+  status:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/upstream.toml
+            scripts/upstream.py
+            scripts/upstream_test.py
+          sparse-checkout-cone-mode: false
+
+      - name: Test the state changes
+        run: python3 scripts/upstream_test.py
+
+      - name: Update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ inputs.label || 'upstream-status' }}
+        run: python3 scripts/upstream.py --label "$LABEL"

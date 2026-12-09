@@ -116,6 +116,8 @@ pub const MAX_IMAGE_BYTES: u64 = core::mem::size_of::<NakHeader>() as u64
     + MAX_TRAILING_TLV_BYTES as u64;
 /// Maximum valid `.sym` symbol table file size in bytes (matching `MAX_CODE_RODATA_BYTES`).
 pub const MAX_SYM_BYTES: u64 = MAX_CODE_RODATA_BYTES as u64;
+const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
 /// ABI version, app identity, runtime sizes, title and description that `nak_main!` places in the non-alloc
 /// `.nak_manifest` ELF section for `nak-pack`. The title and the description are UTF-8 padded with zero bytes, and an
@@ -219,6 +221,19 @@ impl NakManifestSection {
         write_padded_metadata(&mut self.description, description);
         self
     }
+}
+
+/// The `app_id` of the binary `name`, its FNV-1a 128 hash in little-endian bytes. `nak_main!` writes it for the name of
+/// the Rust binary, and `nak-pack` writes it for the file stem of an ELF whose manifest holds an `app_id` of zeros.
+pub const fn calculate_app_id(name: &str) -> [u8; 16] {
+    let mut rest = name.as_bytes();
+    let mut hash = FNV128_OFFSET_BASIS;
+    while let [byte, tail @ ..] = rest {
+        hash ^= *byte as u128;
+        hash = hash.wrapping_mul(FNV128_PRIME);
+        rest = tail;
+    }
+    hash.to_le_bytes()
 }
 
 /// Why a title or a description of an app fails validation.

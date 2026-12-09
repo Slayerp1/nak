@@ -105,3 +105,12 @@ fn a_short_file_without_the_magic_is_no_image_and_one_with_it_is_cut_short() {
         assert_eq!(parse_nak_envelope(bytes).err(), Some(expected), "{bytes:?}");
     }
 }
+
+#[test]
+fn the_app_id_of_a_name_is_its_fnv1a_128_hash_in_little_endian_bytes() {
+    assert_eq!(calculate_app_id(""), FNV128_OFFSET_BASIS.to_le_bytes());
+    assert_eq!(
+        calculate_app_id("a"),
+        0xd228_cb69_6f1a_8caf_7891_2b70_4e4a_8964_u128.to_le_bytes()
+    );
+}

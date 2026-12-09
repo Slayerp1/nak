@@ -1,5 +1,6 @@
-//! The end-to-end tests of `nak-pack build`. The real binary runs cargo on temporary crates in the form of the Rust
-//! template and on the guests workspace, and signs what cargo builds.
+//! The end-to-end tests of `nak-pack build`, and of the `app_id` that `nak-pack pack` writes for an ELF without one. The
+//! real binary runs cargo on temporary crates in the form of the Rust template and on the guests workspace, and signs
+//! what cargo builds.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -11,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output};
 use std::{env, fs};
 
+use nak_abi::nak_file::{NakHeader, calculate_app_id};
+
 const NAK_PACK: &str = env!("CARGO_BIN_EXE_nak-pack");
+const GUEST_ELF_FOLDER: &str = "target/riscv32im-unknown-none-elf/release";
 const LINK_SCRIPT_FLAG: &str = "\"-C\", \"link-arg=-Tlink.x\",";
 const INLINE_FLAGS: &str =
     "\"-C\", \"llvm-args=-max-store-memset=16\",\n    \"-C\", \"llvm-args=-max-store-memcpy=16\",";
@@ -245,6 +249,48 @@ fn build_accepts_a_package_folder_as_a_positional_path() {
     assert_success(&run_nak_pack(&root.0, &["verify", "hello.nak"]));
 }
 
+#[test]
+fn pack_gives_a_manifest_without_an_app_id_the_id_of_the_elf_name_and_keeps_any_other_id() {
+    let root = TempFolder::new("app-id");
+    write_key(&root.0.join("my.key"));
+    let guests = find_workspace().join("guests");
+    let manifest = guests.join("Cargo.toml");
+    let output = run_nak_pack(
+        &root.0,
+        &[
+            "build",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "-p",
+            "hello",
+            "--key",
+            "my.key",
+            "--out",
+            "hello.nak",
+            "--",
+            "--offline",
+        ],
+    );
+    assert_success(&output);
+    let hello_id = calculate_app_id("hello");
+    assert_eq!(read_app_id(&root.0.join("hello.nak")), hello_id);
+    let mut elf = fs::read(guests.join(GUEST_ELF_FOLDER).join("hello")).unwrap();
+    let id_at = elf.windows(hello_id.len()).position(|bytes| bytes == hello_id).unwrap();
+    assert_eq!(
+        elf.windows(hello_id.len()).rposition(|bytes| bytes == hello_id),
+        Some(id_at)
+    );
+    elf[id_at..id_at + hello_id.len()].fill(0);
+    fs::write(root.0.join("hello-c.elf"), &elf).unwrap();
+    let output = run_nak_pack(
+        &root.0,
+        &["pack", "hello-c.elf", "--key", "my.key", "--out", "renamed.nak"],
+    );
+    assert_success(&output);
+    assert_eq!(read_app_id(&root.0.join("renamed.nak")), calculate_app_id("hello-c"));
+    assert_success(&run_nak_pack(&root.0, &["verify", "renamed.nak"]));
+}
+
 fn write_app(app: &Path, sources: &[(&str, String)], has_link_script: bool) {
     let sdk = find_workspace().join("nak-sdk");
     let manifest = format!(
@@ -296,6 +342,12 @@ fn read_hello_source() -> String {
             .join("main.rs"),
     )
     .unwrap()
+}
+
+fn read_app_id(nak: &Path) -> [u8; 16] {
+    let image = fs::read(nak).unwrap();
+    let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
+    header.app_id
 }
 
 fn find_workspace() -> PathBuf {

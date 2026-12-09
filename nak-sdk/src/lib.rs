@@ -110,7 +110,7 @@ pub use nak_ui::{
 pub use net::{navigate, replace_route};
 
 #[doc(hidden)]
-pub use nak_abi::nak_file::NakManifestSection;
+pub use nak_abi::nak_file::{NakManifestSection, calculate_app_id};
 
 pub mod log;
 pub mod net;
@@ -134,8 +134,6 @@ const _: () = assert!(
         && offset_of!(UiElement, shadow_blur) == 55
 );
 const PRIMARY_BUTTON: u8 = 1;
-const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
 static HEAP_OFFSET: AtomicU32 = AtomicU32::new(0);
 static HEAP_SIZE: AtomicU32 = AtomicU32::new(0);
@@ -1022,18 +1020,6 @@ pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]
     // @SAFETY all len values were initialized above and heap_alloc never hands these bytes out
     // again, making this the sole reference to them
     Some(unsafe { core::slice::from_raw_parts_mut(start, len) })
-}
-
-#[doc(hidden)]
-pub const fn calculate_app_id(name: &str) -> [u8; 16] {
-    let mut rest = name.as_bytes();
-    let mut hash = FNV128_OFFSET_BASIS;
-    while let [byte, tail @ ..] = rest {
-        hash ^= *byte as u128;
-        hash = hash.wrapping_mul(FNV128_PRIME);
-        rest = tail;
-    }
-    hash.to_le_bytes()
 }
 
 /// Declares the guest entry point (`nak_render`), panic handler (`GuestPanic`), and

@@ -23,7 +23,7 @@ use nak_abi::nak_file::{
     ARENA_CODE_OFFSET, EnvelopeError, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE,
     MAX_DESCRIPTION_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError, NAK_MAGIC,
     NakEnvelope, NakHeader, NakManifestSection, OS_PAGE_BYTES, SIGNED_HEADER_BYTES, SIGNED_PREFIX_BYTES, SectionLayout,
-    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
+    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE, calculate_app_id,
     encode_build_id_hex, is_symbol_name, parse_nak_envelope, parse_padded_metadata, validate_metadata_str,
     write_signed_message,
 };
@@ -69,6 +69,8 @@ pub struct PackOptions<'a> {
     pub title: Option<&'a str>,
     pub description: Option<&'a str>,
     pub key_chain: Option<&'a [u8]>,
+    /// The name of the binary, whose `calculate_app_id` replaces an `app_id` of zeros in the manifest.
+    pub binary_name: Option<&'a str>,
 }
 
 impl Packed {
@@ -341,7 +343,11 @@ pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) 
     if let Some(chain) = options.key_chain {
         validate_chain_signer(chain, &pubkey).map_err(PackError::InvalidKeyChain)?;
     }
-    let header = build_header(&guest, pubkey)?;
+    let app_id = match options.binary_name {
+        Some(name) if guest.manifest.app_id == [0; 16] => calculate_app_id(name),
+        _ => guest.manifest.app_id,
+    };
+    let header = build_header(&guest, pubkey, app_id)?;
     let mut image = build_image(&header, &guest);
     let symbol_table = format_symbol_table(&guest.symbols)?;
     let sym_hash = symbol_table.as_ref().map(Sha256::digest);
@@ -766,7 +772,7 @@ fn parse_manifest_abi(bytes: &[u8]) -> Result<u16, PackError> {
         .ok_or(PackError::ManifestAbiVersion(word))
 }
 
-fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, PackError> {
+fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32], app_id: [u8; 16]) -> Result<NakHeader, PackError> {
     validate_vma(".text", guest.text.addr, ARENA_CODE_OFFSET)?;
     let m = guest.manifest;
     let data_size = match (guest.data, guest.bss) {
@@ -780,7 +786,7 @@ fn build_header(guest: &GuestElf<'_>, pubkey: [u8; 32]) -> Result<NakHeader, Pac
         flags: 0,
         permissions: m.permissions,
         app_version: m.app_version,
-        app_id: m.app_id,
+        app_id,
         entry_offset: guest.entry - ARENA_CODE_OFFSET,
         code_size: guest.text.size,
         rodata_size: guest.rodata.map_or(0, |s| s.size),

@@ -86,7 +86,7 @@ fn main() -> ExitCode {
             let options = PackOptions {
                 title: title.as_deref(),
                 description: description.as_deref(),
-                key_chain: None,
+                ..PackOptions::default()
             };
             write_pack(&elf, &key, &out, options)
         }
@@ -161,6 +161,7 @@ fn write_pack(elf_path: &Path, key_path: &Path, out_path: &Path, options: PackOp
     let key = read_publisher_key(key_path)?;
     let options = PackOptions {
         key_chain: key.key_chain(),
+        binary_name: elf_path.file_stem().and_then(OsStr::to_str),
         ..options
     };
     let packed = pack_with_options(&elf, &key.seed, options).map_err(|e| format!("{}: {e}", elf_path.display()))?;

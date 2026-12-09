@@ -34,15 +34,16 @@ pub(crate) fn write_naks(build: &Build) -> Result<String, String> {
     let mut artifacts = run_cargo(build, manifest_path.as_deref())?;
     artifacts.sort_by(|first, second| first.name.cmp(&second.name));
     check_artifact_count(build, &artifacts)?;
-    let options = PackOptions {
-        title: build.title.as_deref(),
-        description: build.description.as_deref(),
-        key_chain: key.key_chain(),
-    };
     let mut packs = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
         let elf = read_file(&artifact.executable)
             .map_err(|e| format!("cannot read {}: {e}", artifact.executable.display()))?;
+        let options = PackOptions {
+            title: build.title.as_deref(),
+            description: build.description.as_deref(),
+            key_chain: key.key_chain(),
+            binary_name: Some(&artifact.name),
+        };
         let packed =
             pack_with_options(&elf, &key.seed, options).map_err(|e| format_pack_error(&artifact.executable, &e))?;
         let out = build.out.clone().unwrap_or_else(|| {

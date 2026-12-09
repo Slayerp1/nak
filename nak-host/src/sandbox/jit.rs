@@ -3,6 +3,14 @@
 //! basic block, claims only memory faults inside the Arena reservation, and hands every exit to the interpreter
 //! at the exact guest `pc`.
 
+#![cfg_attr(
+    miri,
+    allow(
+        dead_code,
+        reason = "Miri runs the interpreter, so the native code paths stay unused"
+    )
+)]
+
 use core::arch::naked_asm;
 use core::cell::Cell;
 use core::cmp::Reverse;
@@ -1025,6 +1033,7 @@ unsafe extern "sysv64" fn enter_native_code(
 }
 
 #[cfg(test)]
+#[cfg(not(miri))]
 mod tests {
     use std::env;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

@@ -1959,7 +1959,7 @@ mod guest_loads {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 mod os {
     use core::ptr::NonNull;
     use std::io;
@@ -2072,7 +2072,7 @@ mod os {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 mod os {
     use core::ptr::NonNull;
     use std::io;
@@ -2225,6 +2225,55 @@ mod os {
     }
 }
 
+#[cfg(miri)]
+mod os {
+    use core::ptr::NonNull;
+    use std::alloc::{self, Layout};
+    use std::io;
+
+    use nak_abi::nak_file::OS_PAGE_BYTES;
+
+    pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
+        let layout = find_layout(len)?;
+        // @SAFETY `layout` has the nonzero size of a reservation
+        NonNull::new(unsafe { alloc::alloc_zeroed(layout) }).ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+    }
+
+    pub(super) unsafe fn commit_rw(_address: *mut u8, _len: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) unsafe fn protect_readonly(_address: *mut u8, _len: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) unsafe fn release(alloc_base: *mut u8, len: usize) -> bool {
+        let Ok(layout) = find_layout(len) else {
+            return false;
+        };
+        // @SAFETY `alloc_base` is the allocation `reserve` made with the same `len`
+        unsafe { alloc::dealloc(alloc_base, layout) };
+        true
+    }
+
+    fn find_layout(len: usize) -> io::Result<Layout> {
+        Layout::from_size_align(len, OS_PAGE_BYTES as usize).map_err(|_| io::ErrorKind::InvalidInput.into())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) mod native_code {
+        use std::io;
+
+        pub(in crate::sandbox) unsafe fn protect_executable(_address: *mut u8, _len: usize) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub(in crate::sandbox) fn install_fault_handler() -> bool {
+            false
+        }
+    }
+}
+
 #[cfg(any(test, fuzzing))]
 impl<'a> GuestArena<'a> {
     #[expect(
@@ -2266,7 +2315,7 @@ impl<'a> GuestArena<'a> {
 }
 
 /// Page protection actually enforced by the OS MMU (Layer 2), queried only by tests.
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Protection {
     Unmapped,
@@ -2293,11 +2342,13 @@ mod tests {
     const MEASURED_SANDBOXES: u64 = 1_000;
 
     /// Layer 2: protection the OS MMU enforces at `arena_base + offset` (negative = Lower Guard).
+    #[cfg(not(miri))]
     fn query_host_protection(sandbox: &MmuSandbox, offset: i64) -> Protection {
         os::query(sandbox.arena_base.as_ptr().wrapping_offset(offset as isize))
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn mmu_sandbox_isolates_sections_guards_and_commits_empty_optional_sections() {
         const NOP: [u8; 4] = [0x13, 0, 0, 0];
 
@@ -2656,7 +2707,7 @@ mod tests {
         let ladder = 0..=4 * 64;
         let wide_threshold = 4000..=4400;
         assert_copies(copy_from_guest, ladder.chain(wide_threshold));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
             if is_x86_feature_detected!("avx") {
                 assert_copies(guest_loads::copy_blocks_avx, 128..=1100);
@@ -2769,7 +2820,10 @@ mod tests {
                 if uses_interpreter {
                     instance.switch_engine();
                 }
-                assert_eq!(instance.uses_jit(), cfg!(target_arch = "x86_64") && !uses_interpreter);
+                assert_eq!(
+                    instance.uses_jit(),
+                    cfg!(all(target_arch = "x86_64", not(miri))) && !uses_interpreter
+                );
                 let fault = instance.run_render(FrameContext::default(), &[]);
                 assert_eq!(fault.map_err(|fault| fault.pc), Err(fault_pc));
                 let callers = instance.fault_callers();

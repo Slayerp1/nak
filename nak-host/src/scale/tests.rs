@@ -16,11 +16,12 @@ const SCALES: [u16; 14] = [
     9999,
     MAX_SCALE_PERMILLE,
 ];
+const PIXEL_STEP: usize = if cfg!(miri) { 257 } else { 1 };
 
 #[test]
 fn an_element_converts_to_the_same_device_pixels_as_field_by_field() {
     for scale_permille in SCALES {
-        for px in 0..=u16::MAX {
+        for px in (0..=u16::MAX).step_by(PIXEL_STEP) {
             let element = UiElement {
                 id: 0x0123_4567_89AB_CDEF,
                 parent_index: 7,

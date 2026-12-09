@@ -399,7 +399,7 @@ mod tests {
         let (mut mem, mut cpu) = (MmuSandbox::new(&nak).unwrap(), Cpu::new(&nak));
         let a0 = mem.layout.frame_arena_offset;
         measure_engine(name, || cpu.call(&mut mem, a0, u32::MAX));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
             let native = crate::sandbox::jit::NativeCode::new(&nak).unwrap();
             measure_engine(&format!("{name} on the JIT"), || {
@@ -681,7 +681,7 @@ mod tests {
                 let image = fs::read(path).unwrap();
                 let nak = verify_nak(&image).unwrap();
                 let interpreted = run_engine(&nak, RISCV_TEST_FUEL, Cpu::call);
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
                 {
                     let native = crate::sandbox::jit::NativeCode::new(&nak).unwrap();
                     let jit = run_engine(&nak, RISCV_TEST_FUEL, |cpu, mem, a0, fuel| {

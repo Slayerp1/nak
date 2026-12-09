@@ -2,11 +2,11 @@ extern crate std;
 
 use core::fmt;
 use core::ptr;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicPtr, Ordering};
 use std::boxed::Box;
 use std::format;
 use std::string::String;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::vec;
 use std::vec::Vec;
 
@@ -1936,12 +1936,13 @@ struct FrameOut {
 
 // The bytes past `BORROWED_AT` keep what an earlier test wrote, since a body read in place does not need zeros
 fn start_guest() -> Guest {
-    static MEMORY: OnceLock<usize> = OnceLock::new();
+    static MEMORY: AtomicPtr<u128> = AtomicPtr::new(ptr::null_mut());
     let statics = lock_statics();
-    let base = *MEMORY.get_or_init(|| {
+    if MEMORY.load(Ordering::Relaxed).is_null() {
         let words = vec![0u128; (MEMORY_BYTES / 16) as usize].into_boxed_slice();
-        Box::leak(words).as_mut_ptr().expose_provenance()
-    });
+        MEMORY.store(Box::leak(words).as_mut_ptr(), Ordering::Relaxed);
+    }
+    let base = MEMORY.load(Ordering::Relaxed).expose_provenance();
     // @SAFETY the memory was leaked above with MEMORY_BYTES bytes, and the lock keeps other tests out of it
     unsafe { ptr::write_bytes(ptr::with_exposed_provenance_mut::<u8>(base), 0, BORROWED_AT as usize) };
     GUEST_MEMORY.store(base, Ordering::Relaxed);

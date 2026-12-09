@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) use super::interpreter::{A0, A7, EBREAK, ECALL, RA, UNIMP};
 use super::interpreter::{Cpu, OP_AUIPC, OP_BRANCH, OP_IMM, OP_JAL, OP_JALR, OP_LOAD, OP_LUI, OP_REG, OP_STORE};
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 use super::jit::NativeCode;
 use super::{GuestFault, MmuSandbox, VerifiedNak, verify_nak};
 use crate::layout::TEXT_INPUT_LEAF;
@@ -731,7 +731,7 @@ pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
     let image = sign_code(code);
     let nak = verify_nak(&image).unwrap();
     let interpreted = run_engine(&nak, fuel, Cpu::call);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         let native = NativeCode::new(&nak).unwrap();
         let compare = |fuel, expected: &GuestRun| {

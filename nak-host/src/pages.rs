@@ -1828,7 +1828,10 @@ fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
         });
         write_separator(ui);
         let memory_label = "Memory for pictures";
-        let memory_notes = ["Shared by all tabs", "Pictures past it download again"];
+        let memory_notes = [
+            "Shared by all tabs",
+            "Older pictures are evicted past this window and downloaded again when requested",
+        ];
         write_setting(ui, styles, memory_label, &memory_notes, |ui| {
             let choices = array::from_fn::<_, { PICTURE_MEMORY_STEPS.len() }, _>(|step| Choice {
                 id: PICTURE_MEMORY_CHOICES[step],

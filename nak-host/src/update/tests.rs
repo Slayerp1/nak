@@ -40,6 +40,8 @@ const NEWEST: ReleaseVersion = ReleaseVersion {
     minor: 4,
     patch: 0,
 };
+const DAILY_RELEASE_MANIFEST: &[u8] = include_bytes!("../../test-update/daily-0.0.0.bin");
+const COLD_RELEASE_MANIFEST: &[u8] = include_bytes!("../../test-update/cold-0.0.0.bin");
 
 /// The releases of GitHub from memory, whole HTTP responses by URL read through the framing and the redirects of the
 /// program, 404 for any other URL.
@@ -624,4 +626,25 @@ fn one_updater_job_runs_at_a_time_so_a_check_cannot_relight_the_dot_after_a_swap
     assert_eq!(fs::read(&exe).unwrap(), NEW_EXE);
     assert_eq!(updater.status().card, UpdateCard::Installed { version: NEWER });
     assert!(updater.replies.try_recv().is_err());
+}
+
+#[test]
+fn the_release_keys_of_this_build_verify_a_manifest_signed_by_each_of_them() {
+    let zero = ReleaseVersion {
+        major: 0,
+        minor: 0,
+        patch: 0,
+    };
+    let keys = TrustedKeys::of_this_build();
+    for (manifest, key) in [DAILY_RELEASE_MANIFEST, COLD_RELEASE_MANIFEST]
+        .into_iter()
+        .zip(COMPILED_UPDATE_KEYS)
+    {
+        assert_eq!(keys.verify(manifest, Some(NOW)).unwrap().signer, key);
+        let verified = VerifiedManifest::verify(manifest, &keys, Some(NOW), Some(TRIPLE)).unwrap();
+        assert_eq!(verified.version, zero);
+        assert!(verified.target.is_some());
+        assert!(verified.version < ReleaseVersion::parse(APP_VERSION).unwrap());
+        assert!(TrustedKeys::default().verify(manifest, Some(NOW)).is_err());
+    }
 }

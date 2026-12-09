@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Design Proposals & Architecture Discussions
+    url: https://github.com/nak-labs/nak/discussions
+    about: Open a Discussion for large features, protocol/ABI ideas, or open-ended design questions before filing an issue or PR.
+  - name: Security Vulnerability Report
+    url: https://github.com/nak-labs/nak/security/advisories/new
+    about: Report sandbox escapes, verification bypasses, or hostile-input crashes privately through GitHub Security Advisories.

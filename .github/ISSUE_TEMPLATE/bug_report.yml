@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a reproducible bug, crash, or platform issue in nak, nakd, nak-pack, or the guest SDK.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact command, .nak file, or actions needed to trigger the issue.
+      placeholder: |
+        1. Run `nak ...`
+        2. Click ...
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Target address or `.nak` file
+      description: Optional `nak://` address, built-in page (`about:...`), or local `.nak` file where the bug occurs.
+      placeholder: "nak://example.org/app or hello.nak"
+  - type: input
+    id: version
+    attributes:
+      label: NAK version or commit
+      description: Output of `nak --version` (or `git rev-parse --short HEAD`).
+      placeholder: "nak 0.1.0 (dev abc1234)"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS/distro, display server (Windows / Wayland / X11), GPU, and Vulkan driver version.
+      placeholder: |
+        - OS: Linux (Debian 13, Wayland) / Windows 11
+        - GPU & Driver: ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or crash report
+      description: Optional stderr output, crash report from your NAK data folder, or `--frame-log` snippet.
+  - type: checkboxes
+    id: search
+    attributes:
+      label: Prior search
+      options:
+        - label: I searched open and closed issues, PRs, and Discussions to check if this has already been reported or discussed.
+          required: true

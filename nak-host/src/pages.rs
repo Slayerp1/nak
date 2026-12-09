@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::array;
+
 use crate::RELEASE_DATE;
 use crate::data_dir::{DataDirSignals, DownloadPlace};
 use crate::glyphs::DISCORD_ICON_TEXT;
@@ -13,7 +15,8 @@ use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date};
 use crate::scale::{ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{
-    CloseLastView, FirstRun, HeldDataDir, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction, SettingsState,
+    CloseLastView, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction,
+    SettingsState,
 };
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_MONO};
 use nak_abi::event::KeyEvent;
@@ -154,6 +157,14 @@ const AUTO_HIDE_ADDRESS_BAR: u64 = id("settings_auto_hide_address_bar");
 const ALWAYS_SHOW_ADDRESS_BAR: u64 = id("settings_always_show_address_bar");
 const FETCH_SYMBOLS_ON_FAULT: u64 = id("settings_fetch_symbols_on_fault");
 const FETCH_SYMBOLS_ON_LOAD: u64 = id("settings_fetch_symbols_on_load");
+const PICTURE_MEMORY_CHOICES: [u64; PICTURE_MEMORY_STEPS.len()] = [
+    id("settings_picture_memory_64"),
+    id("settings_picture_memory_128"),
+    id("settings_picture_memory_256"),
+    id("settings_picture_memory_512"),
+    id("settings_picture_memory_1024"),
+];
+const PICTURE_MEMORY_LABELS: [&str; PICTURE_MEMORY_STEPS.len()] = ["64 MiB", "128 MiB", "256 MiB", "512 MiB", "1 GiB"];
 const DEFAULT_ZOOM_SLIDER: u64 = id("settings_default_zoom");
 const UI_ZOOM_SLIDER: u64 = id("settings_ui_zoom");
 const WHEEL_ZOOM_TOGGLE: u64 = id("settings_wheel_zoom");
@@ -696,7 +707,10 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         OPEN_CRASH_REPORTS => SettingsAction::OpenCrashReports,
         OPEN_DATA_DIR => SettingsAction::OpenDataDir,
         RESET_TO_DEFAULTS => SettingsAction::ResetToDefaults,
-        _ => return None,
+        _ => {
+            let step = PICTURE_MEMORY_CHOICES.iter().position(|&choice| choice == id)?;
+            SettingsAction::SetPictureMemory(PICTURE_MEMORY_STEPS[step])
+        }
     };
     (!is_selected_setting(action, values)).then_some(action)
 }
@@ -712,6 +726,7 @@ pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
         SettingsAction::AlwaysShowAddressBar => values.always_shows_address_bar,
         SettingsAction::FetchSymbolsOnFault => !values.fetches_symbols_on_load,
         SettingsAction::FetchSymbolsOnLoad => values.fetches_symbols_on_load,
+        SettingsAction::SetPictureMemory(bytes) => bytes == values.picture_memory_bytes,
         SettingsAction::SetDefaultZoom(zoom_pct) => zoom_pct == values.default_zoom_pct,
         SettingsAction::SetUiZoom(zoom_pct) => zoom_pct == values.ui_zoom_pct,
         _ => false,
@@ -1600,6 +1615,17 @@ fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
             );
         });
         write_separator(ui);
+        let memory_label = "Memory for pictures";
+        let memory_notes = ["Shared by all tabs", "Pictures past it download again"];
+        write_setting(ui, styles, memory_label, &memory_notes, |ui| {
+            let choices = array::from_fn::<_, { PICTURE_MEMORY_STEPS.len() }, _>(|step| Choice {
+                id: PICTURE_MEMORY_CHOICES[step],
+                label: PICTURE_MEMORY_LABELS[step],
+                is_selected: PICTURE_MEMORY_STEPS[step] == settings.values.picture_memory_bytes,
+            });
+            write_choices(ui, &choices);
+        });
+        write_separator(ui);
         write_search_url_setting(ui, styles, settings);
     });
 }
@@ -2283,6 +2309,12 @@ mod tests {
                 .filter_map(|element| find_settings_action(element.id, &settings.values))
                 .collect()
         };
+        let collect_memory_choices = |selected: usize| -> Vec<SettingsAction> {
+            (PICTURE_MEMORY_STEPS.into_iter())
+                .filter(|&bytes| bytes != selected)
+                .map(SettingsAction::SetPictureMemory)
+                .collect()
+        };
         let smooth = IS_SMOOTH_SCROLL_SETTABLE.then_some(SettingsAction::ToggleSmoothScroll);
         let mut settings = SettingsState::default();
         let scroll_at_start = [
@@ -2296,11 +2328,12 @@ mod tests {
             SettingsAction::AlwaysShowAddressBar,
             SettingsAction::ToggleTabDots,
             SettingsAction::FetchSymbolsOnLoad,
-            SettingsAction::Register,
         ];
         let expected: Vec<SettingsAction> = (smooth.into_iter().chain(scroll_at_start))
             .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_start)
+            .chain(collect_memory_choices(512 << 20))
+            .chain([SettingsAction::Register])
             .collect();
         assert_eq!(collect_actions(&settings), expected);
         assert_disabled_buttons(&settings, &[Variant::Secondary]);
@@ -2314,6 +2347,7 @@ mod tests {
         settings.values.default_zoom_pct = 150;
         settings.values.ui_zoom_pct = 50;
         settings.values.zooms_with_wheel = false;
+        settings.values.picture_memory_bytes = 64 << 20;
         settings.registration = Registration::RegisteredToThisNak;
         settings.data_dir = Some(DataDir {
             path: PathBuf::from("data"),
@@ -2330,6 +2364,8 @@ mod tests {
             SettingsAction::AutoHideAddressBar,
             SettingsAction::ToggleTabDots,
             SettingsAction::FetchSymbolsOnFault,
+        ];
+        let system_at_page = [
             SettingsAction::Unregister,
             SettingsAction::OpenLatestCrashReport,
             SettingsAction::OpenCrashReports,
@@ -2338,6 +2374,8 @@ mod tests {
         let expected: Vec<SettingsAction> = (smooth.into_iter().chain(scroll_at_page))
             .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_page)
+            .chain(collect_memory_choices(64 << 20))
+            .chain(system_at_page)
             .collect();
         assert_eq!(collect_actions(&settings), expected);
         assert_disabled_buttons(&settings, &[Variant::Ghost, Variant::Secondary]);

@@ -394,7 +394,7 @@ ui.image_path(thumbnail, ("/photos/", photo_id, ".webp"));
 
 Give the box a size, since a picture lays out at 0 by 0 until its header arrives. For a private picture, pass a signed path that your server hands out in an authenticated `Query`. An empty, overlong, or invalid path, an app opened from a local `.nak` file without an origin, or a failed fetch or decode draws the element's `bg` placeholder and adds a line in DevTools under Network.
 
-The client fetches image files up to `128 MiB`. A larger file falls back to the element's `bg` placeholder and logs a line in DevTools under Network with `TRANSPORT_ERR_OVERSIZED`. Cached file copies across all open tabs share a single `512 MiB` limit. When space is needed, copies leave from the longest-hidden tab first. An evicted image fetches again only when it needs a new decode, for example at a different size.
+The client fetches image files up to `128 MiB`. A larger file falls back to the element's `bg` placeholder and logs a line in DevTools under Network with `TRANSPORT_ERR_OVERSIZED`. Cached file copies across all open tabs share a single limit, `512 MiB` by default and set in `about:settings`. When space is needed, copies leave from the longest-hidden tab first. An evicted image fetches again only when it needs a new decode, for example at a different size.
 
 ### Responsive label-and-control row
 

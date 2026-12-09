@@ -19,8 +19,6 @@ use nak_abi::wire::{
 
 pub(crate) const MAX_PICTURE_FETCHES: usize = 16;
 pub(crate) const MAX_PICTURE_FILE_BYTES: u32 = 128 << 20;
-/// The file copies of the pictures by path of every View of a window together.
-pub(crate) const MAX_PATH_COPY_BYTES: usize = 512 << 20;
 const PATH_GENERATION: u64 = 1 << 63;
 const RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 const REFUSALS: usize = 3;

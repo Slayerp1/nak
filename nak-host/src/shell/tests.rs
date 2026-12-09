@@ -12279,7 +12279,7 @@ fn the_header_of_a_hidden_tab_that_frees_the_limit_asks_for_the_frame_that_start
     let (active, sent_active) = open_path_picture_view(&["/b.png"]);
     let mut shell = Shell::new(behind);
     shell.open_tab(Ok(active), 1280, 800);
-    shell.path_copy_limit = PNG.len();
+    shell.settings.values.picture_memory_bytes = PNG.len();
     let (_answers, held) = mpsc::channel();
     shell.loads = held;
     let ticket = sent_behind.collect().pictures[0].0;
@@ -12318,7 +12318,7 @@ fn the_copies_of_pictures_by_path_of_every_tab_share_one_limit_and_leave_from_th
     let open = |path: &str| open_path_picture_view_at(&[path], net.clone(), remote.clone());
     let mut shell = Shell::new(open("/a.png"));
     shell.loads = loads;
-    shell.path_copy_limit = 2 * PNG.len();
+    shell.settings.values.picture_memory_bytes = 2 * PNG.len();
     let mut buffers = FrameBuffers::new();
     let mut show_pictures = |shell: &mut Shell| {
         let give_up = Instant::now() + LOAD_WAIT;
@@ -12346,6 +12346,56 @@ fn the_copies_of_pictures_by_path_of_every_tab_share_one_limit_and_leave_from_th
     shell.open_tab(Ok(open("/c.png")), 1280, 800);
     show_pictures(&mut shell);
     assert_eq!(collect_copies(&shell), [0, PNG.len(), PNG.len()]);
+}
+
+// Catches a choice of memory for pictures on the settings page that the copies of pictures by path do not follow, so a
+// copy past the chosen size stays in a hidden tab. The file comes from `nakd` and the choice goes through `settings.cfg`.
+#[test]
+fn a_picture_memory_chosen_on_the_settings_page_drops_a_hidden_copy_past_it() {
+    let dir = TempDir::create("shell-picture-memory");
+    let app = sign_code(&[NOP]);
+    let folder = create_folder("path-memory", &[("index.nak", &app[..])]);
+    let file_len: usize = (64 << 20) + 1;
+    let mut large = File::create(folder.path.join("large.png")).unwrap();
+    large.write_all(PNG).unwrap();
+    large.set_len(file_len as u64).unwrap();
+    drop(large);
+    let server = LocalServer::start(&folder.path, &TEST_KEY);
+    let remote = RemoteAddress::parse(&server.format_link("/", None)).unwrap();
+    let (net, loads) = connect_client(Transports::BOTH);
+    let mut shell = Shell::new(open_path_picture_view_at(&["/large.png"], net, remote));
+    shell.loads = loads;
+    shell.set_settings(read_temp_settings(&dir, Settings::default()));
+    let mut buffers = FrameBuffers::new();
+    let give_up = Instant::now() + LOAD_WAIT;
+    while shell.view(0).copied_path_bytes() != file_len || shell.view(0).count_pinned_path_bytes() > 0 {
+        assert!(
+            Instant::now() < give_up,
+            "the large picture arrives and its header lands"
+        );
+        shell.apply_loads(1280, 800);
+        shell.receive_worker_replies();
+        buffers.draw(&mut shell);
+        thread::sleep(LOAD_POLL_WAIT);
+    }
+    shell.open_tab(Ok(View::from_page(HostPage::Settings)), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.tabs[0].views[0].copied_path_bytes(), file_len);
+    let pane = shell.tab().calculate_pane_rects(shell.body_rect)[0];
+    let settings_page = shell.view(0);
+    let action = SettingsAction::SetPictureMemory(64 << 20);
+    let choice = find_settings_button(settings_page, &shell.settings.values, action).unwrap();
+    let rect = (settings_page.solver()).node_rect(find_view_element(settings_page, choice));
+    shell
+        .view_mut(0)
+        .scroll_root_by(pane.min_y + i32::from(pane.height()) / 2 - rect.y);
+    buffers.draw(&mut shell);
+
+    press_view_element(&mut shell, choice);
+    let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
+    assert_eq!(written, "picture_memory=64\n");
+    buffers.draw(&mut shell);
+    assert_eq!(shell.tabs[0].views[0].copied_path_bytes(), 0);
 }
 
 // Catches a picture file past `MAX_PICTURE_FILE_BYTES` that `nakd` serves whole and the Host keeps as a copy, which
@@ -12395,7 +12445,7 @@ fn copies_that_cannot_leave_and_fill_the_limit_stop_the_fetches_in_flight_until_
     let mut shell = Shell::new(view);
     let (answers, held) = mpsc::channel();
     shell.loads = held;
-    shell.path_copy_limit = PNG.len();
+    shell.settings.values.picture_memory_bytes = PNG.len();
     let deliver = |shell: &mut Shell, sim: &mut SimNet| {
         sim.settle();
         for event in sim.take_events() {

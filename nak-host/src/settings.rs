@@ -32,7 +32,8 @@ const UI_ZOOM_KEY: &str = "ui_zoom";
 const CTRL_WHEEL_ZOOM_KEY: &str = "ctrl_wheel_zoom";
 const TAB_DOTS_KEY: &str = "tab_dots";
 const DEFAULT_SEARCH_URL_KEY: &str = "default_search_url";
-const KNOWN_KEYS: [&str; 11] = [
+const PICTURE_MEMORY_KEY: &str = "picture_memory";
+const KNOWN_KEYS: [&str; 12] = [
     SMOOTH_SCROLL_KEY,
     WHEEL_LINES_KEY,
     SCROLLBAR_TRACK_KEY,
@@ -44,6 +45,7 @@ const KNOWN_KEYS: [&str; 11] = [
     CTRL_WHEEL_ZOOM_KEY,
     TAB_DOTS_KEY,
     DEFAULT_SEARCH_URL_KEY,
+    PICTURE_MEMORY_KEY,
 ];
 /// Outside `KNOWN_KEYS`, so a reset to the defaults does not bring the question of the first start back.
 const FIRST_RUN_KEY: &str = "first_run_answered";
@@ -62,6 +64,8 @@ const ALWAYS: &str = "always";
 const ON_FAULT: &str = "on_fault";
 const ON_LOAD: &str = "on_load";
 const MAX_WHEEL_LINES: u32 = 10;
+const BYTES_PER_MIB: usize = 1 << 20;
+const DEFAULT_PICTURE_MEMORY_BYTES: usize = 512 << 20;
 /// The zooms an older nak wrote to settings.cfg that left `ZOOM_STEPS` on 2026-12-02, read as the nearest step.
 const FORMER_ZOOM_STEPS: [u16; 5] = [67, 75, 125, 250, 300];
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -70,6 +74,7 @@ const KEY_END: char = '=';
 const REPORT_SECONDS_END: char = '-';
 const NO_DATA_DIR_ERROR: &str = "cannot save the change: nak found no data folder";
 const INVALID_VALUE_WARNING: &str = "Invalid value in settings.cfg, default used for";
+pub const PICTURE_MEMORY_STEPS: [usize; 5] = [64 << 20, 128 << 20, 256 << 20, 512 << 20, 1 << 30];
 #[cfg(windows)]
 pub const SAVES_BESIDE_EXE_LABEL: &str = "Save settings next to nak.exe";
 #[cfg(target_os = "linux")]
@@ -88,6 +93,8 @@ pub struct Settings {
     pub zooms_with_wheel         : bool,
     pub shows_tab_dots           : bool,
     pub search_url               : Option<RemoteAddress>,
+    /// The limit of the copies of the pictures by path of every View of a window, one of `PICTURE_MEMORY_STEPS`.
+    pub picture_memory_bytes     : usize,
     pub checks_updates           : bool,
 }
 
@@ -103,6 +110,7 @@ impl Default for Settings {
             zooms_with_wheel: true,
             shows_tab_dots: true,
             search_url: None,
+            picture_memory_bytes: DEFAULT_PICTURE_MEMORY_BYTES,
             checks_updates: true,
         }
     }
@@ -136,6 +144,7 @@ pub enum SettingsAction {
     AlwaysShowAddressBar,
     FetchSymbolsOnFault,
     FetchSymbolsOnLoad,
+    SetPictureMemory(usize),
     SetDefaultZoom(u16),
     SetUiZoom(u16),
     ToggleWheelZoom,
@@ -274,6 +283,9 @@ impl SettingsState {
             SettingsAction::AlwaysShowAddressBar => self.write_key(ADDRESS_BAR_KEY, ALWAYS),
             SettingsAction::FetchSymbolsOnFault => self.write_key(SYMBOL_FETCH_KEY, ON_FAULT),
             SettingsAction::FetchSymbolsOnLoad => self.write_key(SYMBOL_FETCH_KEY, ON_LOAD),
+            SettingsAction::SetPictureMemory(bytes) => {
+                self.write_key(PICTURE_MEMORY_KEY, &(bytes / BYTES_PER_MIB).to_string());
+            }
             SettingsAction::SetDefaultZoom(zoom_pct) => {
                 self.write_key(DEFAULT_ZOOM_KEY, &zoom_pct.to_string());
             }
@@ -772,6 +784,7 @@ fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
         DEFAULT_SEARCH_URL_KEY => {
             values.search_url = Some(RemoteAddress::parse_search_engine(value).ok()?);
         }
+        PICTURE_MEMORY_KEY => values.picture_memory_bytes = parse_picture_memory(value)?,
         CHECK_UPDATES_KEY => values.checks_updates = parse_choice(value, OFF, ON)?,
         _ => {}
     }
@@ -798,6 +811,12 @@ fn parse_zoom(value: &str) -> Option<u16> {
         return Some(calculate_nearest_zoom_step(zoom_pct));
     }
     ZOOM_STEPS.contains(&zoom_pct).then_some(zoom_pct)
+}
+
+fn parse_picture_memory(value: &str) -> Option<usize> {
+    let mib: usize = value.parse().ok()?;
+    let bytes = mib.checked_mul(BYTES_PER_MIB)?;
+    PICTURE_MEMORY_STEPS.contains(&bytes).then_some(bytes)
 }
 
 fn parse_close_last_view(value: &str) -> Option<CloseLastView> {
@@ -877,6 +896,7 @@ pub(crate) mod tests {
         zooms_with_wheel: true,
         shows_tab_dots: true,
         search_url: None,
+        picture_memory_bytes: DEFAULT_PICTURE_MEMORY_BYTES,
         checks_updates: true,
     };
 
@@ -1049,6 +1069,31 @@ pub(crate) mod tests {
         assert!(state.banner().is_none());
         assert!(!state.values.scroll.track_pages);
         assert!(!state.values.always_shows_address_bar);
+    }
+
+    // Catches a picture memory that takes a size off the choices of the settings page, and one that outlives a reset
+    #[test]
+    fn the_picture_memory_takes_only_a_choice_of_the_page_and_leaves_with_a_reset() {
+        let dir = TempDir::create("settings-picture-memory");
+        let path = dir.path.join(SETTINGS_FILE_NAME);
+        let mut state = read_settings(&dir);
+        assert_eq!(state.values.picture_memory_bytes, 512 << 20);
+        state.apply_action(SettingsAction::SetPictureMemory(64 << 20));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "picture_memory=64\n");
+        assert_eq!(read_settings(&dir).values.picture_memory_bytes, 64 << 20);
+        fs::write(&path, "picture_memory=100\n").unwrap();
+        assert!(state.read_changed_file());
+        assert_eq!(state.values.picture_memory_bytes, 512 << 20);
+        assert_eq!(
+            state.banner().unwrap(),
+            "Invalid value in settings.cfg, default used for picture_memory=100"
+        );
+        fs::write(&path, "picture_memory=1024\n").unwrap();
+        assert!(state.read_changed_file());
+        assert_eq!(state.values.picture_memory_bytes, 1 << 30);
+        state.apply_action(SettingsAction::ResetToDefaults);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(state.values.picture_memory_bytes, 512 << 20);
     }
 
     // Catches a reset to the defaults that turns the daily check of updates back on, and an invalid value that turns

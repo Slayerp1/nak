@@ -53,7 +53,6 @@ use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
 use crate::update::{GitHubReleases, TrustedKeys, UpdatePolicy, Updater, read_unix_secs};
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
-use crate::view::path_images::MAX_PATH_COPY_BYTES;
 use crate::view::{
     BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE, RenderDeadlines, RenderJob,
     View, calculate_elapsed_us, limit_path_copies,
@@ -276,7 +275,6 @@ pub struct Shell {
     has_presented          : bool,
     updater                : Updater,
     pending_install        : Option<SettingsAction>,
-    path_copy_limit        : usize,
     has_stopped_fetches    : bool,
 }
 
@@ -345,7 +343,6 @@ impl Shell {
                 Arc::new(GitHubReleases),
             ),
             pending_install: None,
-            path_copy_limit: MAX_PATH_COPY_BYTES,
             has_stopped_fetches: false,
             wake,
             inline_job: None,
@@ -2073,7 +2070,7 @@ impl Shell {
 
     fn limit_path_copies(&mut self) -> bool {
         let mut views: Vec<&mut View> = (self.tabs.iter_mut()).flat_map(|tab| tab.views.iter_mut()).collect();
-        let may_start = limit_path_copies(&mut views, self.path_copy_limit);
+        let may_start = limit_path_copies(&mut views, self.settings.values.picture_memory_bytes);
         self.has_stopped_fetches = !may_start;
         may_start
     }

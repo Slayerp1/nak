@@ -17,7 +17,7 @@ use crate::pins::PinStore;
 use crate::renderer::{FrameSlot, ImageTable, VulkanBase};
 use crate::scale::to_logical_size;
 use crate::settings::SettingsState;
-use crate::view::path_images::{CopyHeader, MAX_PATH_COPY_BYTES};
+use crate::view::path_images::CopyHeader;
 use crate::view::{FrameTimings, NO_POINTER, View, limit_path_copies};
 use nak_abi::frame::{DEFAULT_SCALE_PERMILLE, FrameContext};
 
@@ -137,7 +137,7 @@ pub fn write_screenshot(
                 let solved = solve_and_decode_pictures(view, page_rect, &mut fonts, images, staging, primitives);
                 view.place_images(images, staging, primitives);
                 view.stage_decoded_images(images, staging, primitives);
-                let may_start = limit_path_copies(&mut [&mut *view], MAX_PATH_COPY_BYTES);
+                let may_start = limit_path_copies(&mut [&mut *view], settings.values.picture_memory_bytes);
                 view.start_picture_fetches(Instant::now(), may_start);
                 has_deferred_pictures = images.has_deferred_pictures();
                 fonts.glyphs.write_staged(glyph_pages);

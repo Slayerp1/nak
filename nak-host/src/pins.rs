@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::mem;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::crash_report::ignore_poison;
-use crate::data_dir::{format_file_error, rename_under_lock, update_atomically};
+use crate::data_dir::{DataDir, format_file_error, rename_under_lock, update_atomically};
 use crate::net::{
     KeySource, LoadError, PublisherChain, RemoteAddress, WakeProxy, format_host_with_port, is_public_server_name,
 };
@@ -154,7 +154,7 @@ pub struct SameKey {
 
 #[rustfmt::skip]
 pub struct PinStore {
-    dir            : Option<PathBuf>,
+    dir            : Option<DataDir>,
     wake           : WakeProxy,
     pins           : Pins,
     error          : Option<PinStoreError>,
@@ -168,7 +168,7 @@ pub struct PinStore {
 }
 
 impl PinStore {
-    pub fn new(dir: Option<PathBuf>, wake: WakeProxy) -> Self {
+    pub fn new(dir: Option<DataDir>, wake: WakeProxy) -> Self {
         Self {
             dir,
             wake,
@@ -185,7 +185,7 @@ impl PinStore {
     }
 
     pub fn dir(&self) -> Option<&Path> {
-        self.dir.as_deref()
+        self.dir.as_ref().map(|dir| dir.path.as_path())
     }
 
     pub fn validate_load(&mut self, remote: &RemoteAddress) -> Result<Option<PinExpectation>, LoadError> {
@@ -289,7 +289,7 @@ impl PinStore {
         if !matches!(self.error, Some(PinStoreError::Damaged(_))) {
             return Ok(());
         }
-        let Some(dir) = self.dir.clone() else {
+        let Some(dir) = self.dir.as_ref().map(|dir| dir.path.clone()) else {
             return Ok(());
         };
         let unix_secs = (self.read_unix_secs)();
@@ -354,7 +354,7 @@ impl PinStore {
         let Some(dir) = &self.dir else {
             return;
         };
-        let path = dir.join(PINS_FILE_NAME);
+        let path = dir.path.join(PINS_FILE_NAME);
         if read_trailer(&path).is_some_and(|seen| seen == self.seen) {
             return;
         }
@@ -924,7 +924,7 @@ struct Writer {
 }
 
 impl Writer {
-    fn spawn(dir: PathBuf, wake: WakeProxy) -> Result<Self, String> {
+    fn spawn(dir: DataDir, wake: WakeProxy) -> Result<Self, String> {
         let (batches, received) = mpsc::channel::<Vec<PinChange>>();
         let (answer, answers) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -956,10 +956,11 @@ enum WriteError {
     Io(String),
 }
 
-fn write_batch(dir: &Path, batch: &[PinChange]) -> Result<Written, WriteError> {
+fn write_batch(dir: &DataDir, batch: &[PinChange]) -> Result<Written, WriteError> {
     let mut store_error = None;
     let mut written = None;
-    let result = update_atomically(dir, PINS_FILE_NAME, true, |current| {
+    dir.create_unless_portable().map_err(WriteError::Io)?;
+    let result = update_atomically(&dir.path, PINS_FILE_NAME, true, |current| {
         let mut pins = match current.map(Pins::parse) {
             None => Pins::empty(),
             Some(Ok(pins)) => pins,

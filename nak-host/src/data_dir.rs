@@ -33,6 +33,7 @@ const RENAME_RETRIES: u32 = 3;
 const RENAME_RETRY_WAIT: Duration = Duration::from_millis(20);
 const NANOS_PER_SEC: u32 = 1_000_000_000;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct DataDir {
     pub path: PathBuf,
     pub source: &'static str,
@@ -45,6 +46,16 @@ impl DataDir {
 
     pub fn is_named(&self) -> bool {
         self.source == FLAG_SOURCE || self.source == VARIABLE_SOURCE
+    }
+
+    /// Creates the folder before a write of a file into it. The `nak-data` folder beside the program is made only by a
+    /// choice of the person, so a write into one that another window moved away fails and does not bring it back where
+    /// the next start finds it first.
+    pub fn create_unless_portable(&self) -> Result<(), String> {
+        match self.is_portable() {
+            true => Ok(()),
+            false => create_data_dir(&self.path),
+        }
     }
 }
 
@@ -236,6 +247,8 @@ pub fn copy_data_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Replaces `file_name` under its lock with the bytes `update` makes of it. The folder is not created here, so the
+/// caller decides whether a missing folder comes back.
 pub fn update_atomically(
     dir: &Path,
     file_name: &str,
@@ -308,7 +321,6 @@ pub fn format_file_error(action: &str, path: &Path, error: &io::Error) -> String
 }
 
 pub(crate) fn lock_file(dir: &Path, file_name: &str) -> Result<File, String> {
-    create_data_dir(dir)?;
     let lock_path = dir.join(format!("{file_name}.{LOCK_EXTENSION}"));
     let lock = open_lock_file(&lock_path)?;
     lock.lock()
@@ -408,6 +420,11 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    /// A data folder named by `--data-dir`, which a write creates when it is missing.
+    pub(crate) fn build_named_data_dir(path: &Path) -> DataDir {
+        build_named_dir(path, FLAG_SOURCE).unwrap()
     }
 
     fn read_file_names(dir: &Path) -> Vec<String> {
@@ -598,9 +615,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_update_creates_its_folder_and_leaves_only_the_file_and_its_lock() {
+    fn an_update_leaves_only_the_file_and_its_lock_and_does_not_create_its_folder() {
         let root = TempDir::create("update-atomically");
         let dir = root.path.join("data");
+        assert!(update_atomically(&dir, "state.cfg", false, |_| Ok(b"one".to_vec())).is_err());
+        assert!(!dir.exists());
+        create_data_dir(&dir).unwrap();
         let first = update_atomically(&dir, "state.cfg", false, |current| {
             assert!(current.is_none());
             Ok(b"one".to_vec())

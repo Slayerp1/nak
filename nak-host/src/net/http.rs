@@ -88,6 +88,8 @@ impl fmt::Display for HttpsUrl {
 pub struct ResponseHead {
     pub status: u16,
     pub location: Option<Vec<u8>>,
+    /// True for a body without a length that ends at the close of the connection, which a cut transfer ends too.
+    pub is_close_delimited: bool,
 }
 
 #[rustfmt::skip]
@@ -263,6 +265,7 @@ impl ResponseReader {
         self.head = Some(ResponseHead {
             status,
             location: fields.location,
+            is_close_delimited: fields.framing == Framing::UntilClose,
         });
         self.pending.clear();
         self.phase = match (status, fields.framing) {
@@ -324,11 +327,14 @@ impl ResponseReader {
             Ok(httparse::Status::Complete((used, size))) if used == self.pending.len() => size,
             _ => return Err(HttpError::BadChunkSize),
         };
-        if let Some(semicolon) = memchr::memchr(b';', &self.pending) {
-            self.extension_bytes += self.pending.len() - semicolon;
-            if self.extension_bytes > self.limits.extension_bytes {
-                return Err(HttpError::ExtensionsTooLarge);
-            }
+        // @SECURITY Every byte of a size line past its digits counts toward the total, the spaces that httparse takes
+        // before the line end too, so framing cannot pull many times the body through the reader
+        let line = (self.pending.strip_suffix(b"\r\n"))
+            .or_else(|| self.pending.strip_suffix(b"\n"))
+            .unwrap_or(&self.pending);
+        self.extension_bytes += line.iter().skip_while(|byte| byte.is_ascii_hexdigit()).count();
+        if self.extension_bytes > self.limits.extension_bytes {
+            return Err(HttpError::ExtensionsTooLarge);
         }
         self.pending.clear();
         if size == 0 {

@@ -31,7 +31,6 @@ const POLL_WAIT: Duration = Duration::from_millis(50);
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
 const CHECK_ONLY: &str = "|install_button=0|release_page=0|check_button=1";
 const INSTALL_AND_CHECK: &str = "|install_button=1|release_page=0|check_button=1";
-const RELEASE_PAGE_AND_CHECK: &str = "|install_button=0|release_page=1|check_button=1";
 const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 #[cfg(target_os = "linux")]
 const FOCUS_ATTEMPTS: usize = 5;
@@ -127,8 +126,8 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     server.set_release(stranger_manifest, zlib);
     server.take_requests();
     let place = Place::install(&root, &builds, "stranger", server.port);
-    let stranger = "card=unknown signer|dot=0|install=idle|checking=0|error=update manifest";
-    place.open_failed_window(&root, &builds, "stranger", stranger, RELEASE_PAGE_AND_CHECK);
+    let stranger = "card=current|dot=0|install=idle|checking=0|error=update manifest";
+    place.open_failed_window(&root, &builds, "stranger", stranger, CHECK_ONLY);
     assert!(
         !server
             .take_requests()

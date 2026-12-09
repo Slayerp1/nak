@@ -235,8 +235,18 @@ pub fn parse_peer_delegation<'a>(
 
 /// A time in Unix seconds as a date and a minute in UTC.
 pub fn format_utc(secs: u64) -> String {
-    let days = (secs / SECS_PER_DAY) as i64;
     let secs_of_day = secs % SECS_PER_DAY;
+    format!(
+        "{} {:02}:{:02} UTC",
+        format_utc_date(secs),
+        secs_of_day / 3600,
+        secs_of_day / 60 % 60
+    )
+}
+
+/// A time in Unix seconds as its date in UTC, `YYYY-MM-DD`.
+pub fn format_utc_date(secs: u64) -> String {
+    let days = (secs / SECS_PER_DAY) as i64;
     let shifted = days + 719_468;
     let era = shifted.div_euclid(146_097);
     let day_of_era = shifted.rem_euclid(146_097);
@@ -250,11 +260,7 @@ pub fn format_utc(secs: u64) -> String {
         month_index - 9
     };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
-        secs_of_day / 3600,
-        secs_of_day / 60 % 60
-    )
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 pub(crate) fn build_server_quic_tls_config(

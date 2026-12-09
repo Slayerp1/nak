@@ -272,8 +272,7 @@ fn run_screenshot(
     let (load_sender, loads) = mpsc::channel();
     let net = NetClient::new(load_sender, WakeProxy::default());
     let WindowDataDir { data_dir, .. } = resolve_window_data_dir(options.data_dir.as_deref());
-    let dir = data_dir.as_ref().map(|dir| dir.path.clone());
-    let mut pins = PinStore::new(dir, WakeProxy::default());
+    let mut pins = PinStore::new(data_dir.clone(), WakeProxy::default());
     let mut view = match address {
         None => View::from_page(HostPage::Home),
         Some(ViewAddress::Page(page)) => View::from_page(page),

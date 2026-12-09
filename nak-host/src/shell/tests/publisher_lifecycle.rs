@@ -54,7 +54,7 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
     let data = TempDir::create("publisher-lifecycle-data");
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.net.map_host(PUBLIC_HOST, IpAddr::V4(Ipv4Addr::LOCALHOST));
-    shell.pins = PinStore::new(Some(data.path.clone()), shell.clone_wake());
+    shell.pins = PinStore::new(Some(build_named_data_dir(&data.path)), shell.clone_wake());
     shell.tabs[0].views[0] = View::open_remote(link("/app", None), &shell.net, &mut shell.pins);
     shell.fonts = HostFonts::with_empty_system();
     shell.settings.values.fetches_symbols_on_load = false;

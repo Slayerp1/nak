@@ -19,7 +19,7 @@ use crate::settings::{
     CloseLastView, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction,
     SettingsState,
 };
-use crate::update::{InstallActivity, RELEASE_PAGE_URL, UpdateCard, UpdateStatus, read_history};
+use crate::update::{InstallActivity, UpdateCard, UpdateStatus, read_history};
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_MONO};
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
@@ -1550,9 +1550,9 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
                 let id = disable_id_if(INSTALL_UPDATE, !update.can_start_install());
                 ui.button(id, label, Variant::Primary);
             }
-            if update.offers_release_page() {
+            if let Some(release_page) = update.format_release_page() {
                 let style = ui.style_button(OPEN_RELEASE_PAGE, Variant::Secondary);
-                let style = ui.style_link_to(OPEN_RELEASE_PAGE, style, RELEASE_PAGE_URL);
+                let style = ui.style_link_to(OPEN_RELEASE_PAGE, style, &release_page);
                 ui.text(style, "Open on GitHub");
             }
             let label = if update.is_checking {

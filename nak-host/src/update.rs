@@ -9,20 +9,21 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use nak_abi::update::{MAX_UPDATE_MANIFEST_BYTES, ParsedUpdate, ReleaseVersion, UpdateTarget};
+use nak_abi::update::{MAX_UPDATE_MANIFEST_BYTES, ParsedUpdate, ReleaseVersion, UpdateTarget, validate_changelog};
 use nak_transport::{UpdateCheckError, verify_update_manifest};
 
 use crate::APP_VERSION;
 use crate::UPDATE_TARGET;
 use crate::crash_report::ignore_poison;
-use crate::data_dir::{FileStamp, SeenFile, format_file_error, read_stamped_file, update_atomically};
+use crate::data_dir::{DataDir, FileStamp, SeenFile, format_file_error, read_stamped_file, update_atomically};
 use crate::net::WakeProxy;
 use crate::os::install::{
-    InstallRequest, Installation, SwapGate, lock_exe, remove_install_leftovers, write_installed_version,
+    InstallRequest, Installation, SwapGate, has_install_leftovers, lock_exe, remove_install_leftovers,
+    write_installed_version,
 };
 use fetch::{FetchError, MANIFEST_URL, Pacer, RELEASE_DOWNLOAD_URL, build_tls_config, inflate_changelog, open_hop};
-use state::STATE_FILE_NAME;
 pub use state::{CheckFailure, FailureKind, InstalledRecord, UpdateState};
+use state::{STATE_FILE_NAME, cap_failure_text};
 
 #[cfg(feature = "update-e2e-test")]
 mod e2e;
@@ -34,8 +35,9 @@ const RETRY_INTERVAL_SECS: u64 = 60 * 60;
 const MAX_STATE_BYTES: u64 = MAX_UPDATE_MANIFEST_BYTES as u64 + 4096;
 const UPDATER_THREAD_NAME: &str = "nak-updater";
 const SPAWN_ERROR: &str = "failed to start the update worker thread";
-/// Latest GitHub Releases page opened when an update must be downloaded manually.
-pub const RELEASE_PAGE_URL: &str = "https://github.com/nak-labs/nak/releases/latest";
+const NOT_INSTALLED_ERROR: &str = "nak is no longer installed, so the update was not applied";
+const RELEASE_PAGE_URL: &str = "https://github.com/nak-labs/nak/releases/latest";
+const RELEASE_TAG_URL: &str = "https://github.com/nak-labs/nak/releases/tag/v";
 const EMBEDDED_CHANGELOG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/CHANGELOG.md.zlib"));
 /// The release keys of nak, the daily key that signs each release and the cold key kept offline as its backup.
 #[rustfmt::skip]
@@ -135,11 +137,13 @@ pub enum UpdateCard {
     #[default]
     Current,
     /// A newer verified release is available. `can_install` is false when this copy cannot replace itself in place,
-    /// when the build lacks `NAK_UPDATE_TARGET`, or when the manifest omits this target triple.
+    /// when the build lacks `NAK_UPDATE_TARGET`, when the manifest omits this target triple, or when the installed exe
+    /// is missing after an uninstall.
     Available { version: ReleaseVersion, can_install: bool },
     /// The newer release has already been swapped into place and will take effect on the next start.
     Installed { version: ReleaseVersion },
-    /// The latest manifest could not be verified with this build's trust anchors and must be opened on GitHub.
+    /// The latest manifest is signed by a key that a compiled key endorsed, and the endorsement ended or the clock of this
+    /// computer cannot be read, so its release is opened on GitHub.
     UnknownSigner,
 }
 
@@ -192,11 +196,16 @@ impl UpdateStatus {
         self.offers_install() && !self.is_busy() && !self.is_install_refused
     }
 
-    pub fn offers_release_page(&self) -> bool {
-        matches!(
-            self.card,
-            UpdateCard::Available { can_install: false, .. } | UpdateCard::UnknownSigner
-        )
+    /// The page of GitHub that Open on GitHub opens, the tag of the verified version when this copy cannot install it
+    /// or its download differs from the signed target, and the latest release for a signer whose endorsement ended.
+    pub fn format_release_page(&self) -> Option<String> {
+        match &self.card {
+            UpdateCard::Available { version, can_install } if !can_install || self.is_install_refused => {
+                Some(format!("{RELEASE_TAG_URL}{version}"))
+            }
+            UpdateCard::UnknownSigner => Some(RELEASE_PAGE_URL.to_owned()),
+            _ => None,
+        }
     }
 
     pub fn can_check(&self) -> bool {
@@ -230,6 +239,14 @@ impl VerifiedManifest {
     ) -> Result<Self, CheckFailure> {
         let update = keys.verify(bytes, now_secs).map_err(describe_check_error)?;
         let changelog = inflate_changelog(update.changelog_zlib).map_err(describe_fetch_error)?;
+        // @SECURITY The page shows the changelog under the version of the manifest, so its text passes the grammar of
+        // CHANGELOG.md and its first release is that version
+        let first =
+            validate_changelog(&changelog).map_err(|error| build_check_failure(format!("update changelog {error}")))?;
+        if first != update.version {
+            let text = format!("update changelog starts at v{first}, expected v{}", update.version);
+            return Err(build_check_failure(text));
+        }
         Ok(Self {
             version: update.version,
             target: triple
@@ -283,7 +300,7 @@ pub struct Updater {
     reply_sender     : Sender<JobReply>,
     replies          : Receiver<JobReply>,
     policy           : Option<UpdatePolicy>,
-    data_dir         : Option<PathBuf>,
+    data_dir         : Option<DataDir>,
     is_started       : bool,
     has_checked      : bool,
     is_checking      : bool,
@@ -385,11 +402,11 @@ impl Updater {
         self.update_status()
     }
 
-    pub fn set_data_dir(&mut self, dir: Option<&Path>, now_secs: Option<u64>) -> bool {
-        if self.data_dir.as_deref() == dir {
+    pub fn set_data_dir(&mut self, dir: Option<&DataDir>, now_secs: Option<u64>) -> bool {
+        if self.data_dir.as_ref() == dir {
             return false;
         }
-        self.data_dir = dir.map(Path::to_path_buf);
+        self.data_dir = dir.cloned();
         self.seen_state = SeenFile::Unread;
         if !self.is_started {
             return false;
@@ -399,10 +416,10 @@ impl Updater {
     }
 
     pub fn refresh(&mut self, now_secs: Option<u64>) -> bool {
-        let Some(dir) = self.data_dir.as_deref().filter(|_| self.is_started) else {
+        let Some(dir) = self.data_dir.as_ref().filter(|_| self.is_started) else {
             return false;
         };
-        if SeenFile::read(&dir.join(STATE_FILE_NAME)) == self.seen_state {
+        if SeenFile::read(&dir.path.join(STATE_FILE_NAME)) == self.seen_state {
             return false;
         }
         self.read_state(now_secs);
@@ -442,7 +459,7 @@ impl Updater {
             exe: exe.clone(),
             data_dir: self.data_dir.clone(),
             base: self.state.clone(),
-            version: manifest.version,
+            manifest: manifest.clone(),
             target: target.clone(),
             gate: self.gate.clone(),
         };
@@ -479,19 +496,27 @@ impl Updater {
                     self.is_checking = false;
                     self.apply_write(write, now_secs);
                 }
-                JobReply::Installed { write, outcome } => {
+                JobReply::Installed {
+                    manifest,
+                    write,
+                    outcome,
+                } => {
                     self.install_job = None;
                     if let Some(write) = write {
                         self.apply_write(write, now_secs);
                     }
+                    // A focus that read a newer manifest of another window during the job leaves the outcome to the
+                    // manifest the job started for, so the card of the newer one shows neither a refusal nor a failure
+                    let is_current = self.manifest.as_ref() == Some(&manifest);
                     self.install = match outcome {
                         Ok(InstallOutcome::Swapped | InstallOutcome::AlreadyInstalled) => InstallActivity::Idle,
+                        Ok(InstallOutcome::Held) | Err(_) if !is_current => InstallActivity::Idle,
                         Ok(InstallOutcome::Held) => InstallActivity::Held,
                         Err(failure) => {
                             if failure.is_bad_download {
-                                self.refused_manifest = self.manifest.clone();
+                                self.refused_manifest = Some(manifest);
                             }
-                            InstallActivity::Failed(failure.text)
+                            InstallActivity::Failed(cap_failure_text(failure.text))
                         }
                     };
                 }
@@ -558,7 +583,7 @@ impl Updater {
             self.verify_manifest(now_secs);
             return;
         };
-        match read_state_file(dir) {
+        match read_state_file(&dir.path) {
             Ok((state, seen_state)) => {
                 self.state = state;
                 self.seen_state = seen_state;
@@ -566,8 +591,8 @@ impl Updater {
                 self.verify_manifest(now_secs);
             }
             Err(error) => {
-                self.seen_state = SeenFile::read(&dir.join(STATE_FILE_NAME));
-                self.write_error = Some(error);
+                self.seen_state = SeenFile::read(&dir.path.join(STATE_FILE_NAME));
+                self.write_error = Some(cap_failure_text(error));
             }
         }
     }
@@ -577,14 +602,10 @@ impl Updater {
         if let Some(stamp) = write.stamp {
             self.seen_state = SeenFile::Present(stamp);
         }
-        self.write_error = write.error;
+        self.write_error = write.error.map(cap_failure_text);
         match write.known_manifest {
-            Some(manifest) => self.manifest = manifest,
+            Some(manifest) => self.set_manifest(manifest),
             None => self.verify_manifest(now_secs),
-        }
-        if self.refused_manifest.is_some() && self.refused_manifest != self.manifest {
-            self.refused_manifest = None;
-            self.install = InstallActivity::Idle;
         }
     }
 
@@ -592,7 +613,21 @@ impl Updater {
     fn verify_manifest(&mut self, now_secs: Option<u64>) {
         let triple = self.policy.as_ref().and_then(|policy| policy.target);
         let stored = self.state.manifest.as_deref();
-        self.manifest = stored.and_then(|bytes| VerifiedManifest::verify(bytes, &self.keys, now_secs, triple).ok());
+        let manifest = stored.and_then(|bytes| VerifiedManifest::verify(bytes, &self.keys, now_secs, triple).ok());
+        self.set_manifest(manifest);
+    }
+
+    // The refusal of a download and the outcome of an install belong to the manifest they ran for, so a manifest that
+    // a check of this window or a focus after another window brings starts without them
+    fn set_manifest(&mut self, manifest: Option<VerifiedManifest>) {
+        if manifest == self.manifest {
+            return;
+        }
+        self.manifest = manifest;
+        self.refused_manifest = None;
+        if self.install_job.is_none() {
+            self.install = InstallActivity::Idle;
+        }
     }
 
     fn update_status(&mut self) -> bool {
@@ -667,7 +702,7 @@ pub fn build_card(facts: &CardFacts<'_>) -> UpdateCard {
             Some(installed) => UpdateCard::Installed { version: installed },
             None => UpdateCard::Available {
                 version: manifest.version,
-                can_install: is_this_copy && manifest.target.is_some(),
+                can_install: is_this_copy && manifest.target.is_some() && facts.exe_stamp.is_some(),
             },
         },
         None if facts.failure.is_some_and(|failure| failure.kind == FailureKind::Signer) => UpdateCard::UnknownSigner,
@@ -710,6 +745,7 @@ enum InstallJob {
 enum JobReply {
     Checked(StateWrite),
     Installed {
+        manifest: VerifiedManifest,
         write: Option<StateWrite>,
         outcome: Result<InstallOutcome, InstallFailure>,
     },
@@ -750,7 +786,7 @@ struct CheckJob {
     keys     : TrustedKeys,
     triple   : Option<&'static str>,
     now_secs : Option<u64>,
-    data_dir : Option<PathBuf>,
+    data_dir : Option<DataDir>,
     base     : UpdateState,
 }
 
@@ -763,15 +799,15 @@ impl CheckJob {
                 Ok((bytes, manifest))
             });
         let mut known_manifest = None;
-        let mut write = write_state(self.data_dir.as_deref(), &self.base, |state| {
+        let mut write = write_state(self.data_dir.as_ref(), &self.base, |state| {
             known_manifest = self.record(state, &fetched);
         });
         write.known_manifest = known_manifest;
         write
     }
 
-    // A fetched manifest below the stored one leaves the stored one, so a release marked as the latest by mistake does
-    // not take back a version that the windows already offer
+    // @SECURITY A verified manifest of the latest release replaces the stored one at any version, so a manifest of a
+    // leaked key at the highest version does not hold a client below the release that revokes that key
     fn record(
         &self,
         state: &mut UpdateState,
@@ -787,15 +823,8 @@ impl CheckJob {
         };
         state.last_success_secs = self.now_secs.or(state.last_success_secs);
         state.failure = None;
-        let stored = (state.manifest.as_deref())
-            .and_then(|stored| VerifiedManifest::verify(stored, &self.keys, self.now_secs, self.triple).ok());
-        match stored {
-            Some(stored) if stored.version > manifest.version => Some(Some(stored)),
-            _ => {
-                state.manifest = Some(bytes.clone());
-                Some(Some(manifest.clone()))
-            }
-        }
+        state.manifest = Some(bytes.clone());
+        Some(Some(manifest.clone()))
     }
 }
 
@@ -803,9 +832,9 @@ impl CheckJob {
 struct UpdateInstallJob {
     source   : Arc<dyn ReleaseSource>,
     exe      : PathBuf,
-    data_dir : Option<PathBuf>,
+    data_dir : Option<DataDir>,
     base     : UpdateState,
-    version  : ReleaseVersion,
+    manifest : VerifiedManifest,
     target   : ReleaseTarget,
     gate     : SwapGate,
 }
@@ -814,34 +843,42 @@ impl UpdateInstallJob {
     // Under the lock the state is read again, so a version another window installed is not downloaded twice, and
     // installed_version is written before the lock goes
     fn run(self) -> JobReply {
-        match self.install() {
-            Ok((write, outcome)) => JobReply::Installed {
-                write,
-                outcome: Ok(outcome),
-            },
-            Err(error) => JobReply::Installed {
-                write: None,
-                outcome: Err(error),
-            },
+        let (write, outcome) = match self.install() {
+            Ok((write, outcome)) => (write, Ok(outcome)),
+            Err(error) => (None, Err(error)),
+        };
+        JobReply::Installed {
+            manifest: self.manifest,
+            write,
+            outcome,
         }
     }
 
     fn install(&self) -> Result<(Option<StateWrite>, InstallOutcome), InstallFailure> {
+        // A folder that an uninstall left without nak gets no lock file
+        if !self.exe.exists() && !has_install_leftovers(&self.exe) {
+            return Err(NOT_INSTALLED_ERROR.to_owned().into());
+        }
         let Some(lock) = lock_exe(&self.exe)? else {
             return Ok((None, InstallOutcome::Held));
         };
+        // A lone .old of a failed rollback takes the name of the exe back first, so only an exe that an uninstall removed
+        // while this window stayed open refuses the swap, which would put nak back into the folder
+        lock.remove_leftovers();
+        let Some(exe_stamp) = read_file_stamp(&self.exe) else {
+            return Err(NOT_INSTALLED_ERROR.to_owned().into());
+        };
         let (current, stamp) = match &self.data_dir {
-            Some(dir) => match read_state_file(dir)? {
+            Some(dir) => match read_state_file(&dir.path)? {
                 (state, SeenFile::Present(stamp)) => (state, Some(stamp)),
                 (state, _) => (state, None),
             },
             None => (self.base.clone(), None),
         };
-        let exe_stamp = read_file_stamp(&self.exe);
         let installed = (current.installed)
-            .filter(|record| Some(record.stamp) == exe_stamp)
+            .filter(|record| record.stamp == exe_stamp)
             .map(|record| record.version);
-        if installed.is_some_and(|installed| installed >= self.version) {
+        if installed.is_some_and(|installed| installed >= self.manifest.version) {
             let write = StateWrite {
                 state: current,
                 stamp,
@@ -851,17 +888,17 @@ impl UpdateInstallJob {
             return Ok((Some(write), InstallOutcome::AlreadyInstalled));
         }
         let bytes = (self.source)
-            .download_target(self.version, &self.target.as_target())
+            .download_target(self.manifest.version, &self.target.as_target())
             .map_err(|error| InstallFailure {
                 text: error.to_string(),
                 is_bad_download: error.is_bad_download(),
             })?;
         let pass = lock.replace_exe(&bytes, &self.gate)?;
         let record = read_file_stamp(&self.exe).map(|stamp| InstalledRecord {
-            version: self.version,
+            version: self.manifest.version,
             stamp,
         });
-        let write = write_state(self.data_dir.as_deref(), &current, |state| state.installed = record);
+        let write = write_state(self.data_dir.as_ref(), &current, |state| state.installed = record);
         drop(pass);
         drop(lock);
         Ok((Some(write), InstallOutcome::Swapped))
@@ -869,17 +906,21 @@ impl UpdateInstallJob {
 }
 
 /// A state in the file that does not parse counts as empty, and this write replaces it.
-fn write_state(dir: Option<&Path>, base: &UpdateState, mut change: impl FnMut(&mut UpdateState)) -> StateWrite {
+fn write_state(dir: Option<&DataDir>, base: &UpdateState, mut change: impl FnMut(&mut UpdateState)) -> StateWrite {
     let mut written = None;
     let result = match dir {
-        Some(dir) => update_atomically(dir, STATE_FILE_NAME, false, |current| {
-            let mut state = current.and_then(UpdateState::parse).unwrap_or_default();
-            change(&mut state);
-            let bytes = state.encode();
-            written = Some(state);
-            Ok(bytes)
-        })
-        .map(Some),
+        Some(dir) => dir
+            .create_unless_portable()
+            .and_then(|()| {
+                update_atomically(&dir.path, STATE_FILE_NAME, false, |current| {
+                    let mut state = current.and_then(UpdateState::parse).unwrap_or_default();
+                    change(&mut state);
+                    let bytes = state.encode();
+                    written = Some(state);
+                    Ok(bytes)
+                })
+            })
+            .map(Some),
         None => Ok(None),
     };
     match (result, written) {
@@ -926,29 +967,34 @@ fn read_file_stamp(path: &Path) -> Option<FileStamp> {
         .map(|metadata| FileStamp::from_metadata(&metadata))
 }
 
-fn describe_fetch_error(error: FetchError) -> CheckFailure {
+fn build_check_failure(text: String) -> CheckFailure {
     CheckFailure {
         kind: FailureKind::Check,
-        text: error.to_string(),
+        text: cap_failure_text(text),
     }
 }
 
-// A revoked key stays a plain failure, since the release on GitHub that it signed is the one to keep away from
+fn describe_fetch_error(error: FetchError) -> CheckFailure {
+    build_check_failure(error.to_string())
+}
+
+// @SECURITY Only a release whose endorsement by a compiled key and whose own signature both verified sends the person
+// to GitHub. A key this build does not know and a revoked key stay plain failures, since anyone who can publish a
+// release signs it with a key that person made and writes the release page it would open.
 fn describe_check_error(error: UpdateCheckError) -> CheckFailure {
     let kind = match error {
-        UpdateCheckError::UnknownSigner
-        | UpdateCheckError::UntrustedEndorser
-        | UpdateCheckError::EndorsementExpired { .. }
-        | UpdateCheckError::ClockUnreadable { .. } => FailureKind::Signer,
+        UpdateCheckError::EndorsementExpired { .. } | UpdateCheckError::ClockUnreadable { .. } => FailureKind::Signer,
         UpdateCheckError::Malformed(_)
         | UpdateCheckError::RevokedSigner
         | UpdateCheckError::RevokedEndorser
+        | UpdateCheckError::UnknownSigner
+        | UpdateCheckError::UntrustedEndorser
         | UpdateCheckError::BadEndorsement
         | UpdateCheckError::BadSignature => FailureKind::Check,
     };
     CheckFailure {
         kind,
-        text: format!("update manifest {error}"),
+        text: cap_failure_text(format!("update manifest {error}")),
     }
 }
 

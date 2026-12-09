@@ -42,7 +42,7 @@ pub use address::{
 pub(crate) use connection::MemorySocket;
 #[cfg(any(test, fuzzing))]
 pub(crate) use http::fuzz as http_fuzz;
-pub use http::{HttpError, HttpsUrl, ResponseLimits, ResponseReader};
+pub use http::{HttpError, HttpsUrl, ResponseHead, ResponseLimits, ResponseReader};
 #[cfg(test)]
 pub(crate) use image_cache::MAX_IMAGES;
 #[cfg(test)]

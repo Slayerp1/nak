@@ -18,6 +18,8 @@ use nak_abi::update::{
     write_update_message,
 };
 
+use crate::tls::format_utc_date;
+
 const SIGNED_MESSAGE_STACK_BYTES: usize = 1024;
 
 const _: () = assert!(
@@ -75,10 +77,13 @@ impl fmt::Display for UpdateCheckError {
             Self::UnknownSigner => f.write_str("is signed by a key that this build does not trust"),
             Self::UntrustedEndorser => f.write_str("has an endorsement by a key that this build does not trust"),
             Self::BadEndorsement => f.write_str("has an endorsement whose signature does not match its keys"),
-            Self::EndorsementExpired { not_after } => write!(f, "has an endorsement that ended at {not_after}"),
+            Self::EndorsementExpired { not_after } => {
+                write!(f, "has an endorsement that expired on {}", format_utc_date(*not_after))
+            }
             Self::ClockUnreadable { not_after } => write!(
                 f,
-                "has an endorsement ending at {not_after}, and the clock of this computer cannot be read"
+                "has an endorsement expiring on {}, and the system clock could not be read",
+                format_utc_date(*not_after)
             ),
             Self::BadSignature => f.write_str("has a signature that does not match its contents"),
         }
@@ -155,14 +160,17 @@ pub fn verify_update_manifest<'a>(
     if revoked_keys.contains(&update.signer) {
         return Err(UpdateCheckError::RevokedSigner);
     }
-    if !compiled_keys.contains(&update.signer) {
-        let endorsement = update.endorsement.ok_or(UpdateCheckError::UnknownSigner)?;
+    let endorsement = match compiled_keys.contains(&update.signer) {
+        true => None,
+        false => Some(update.endorsement.ok_or(UpdateCheckError::UnknownSigner)?),
+    };
+    if let Some(endorsement) = &endorsement {
         // @SECURITY The revoked endorser counts only for a signer outside the compiled list. A release of a compiled
         // key keeps the endorsement of its key change for the clients that skipped it after that endorser is revoked.
         if revoked_keys.contains(&endorsement.endorser) {
             return Err(UpdateCheckError::RevokedEndorser);
         }
-        verify_endorsement(&endorsement, &update.signer, compiled_keys, unix_secs)?;
+        verify_endorsement(endorsement, &update.signer, compiled_keys)?;
     }
     let signer = VerifyingKey::from_bytes(&update.signer).map_err(|_| UpdateCheckError::BadSignature)?;
     let mut message = vec![0; UPDATE_DOMAIN.len() + update.signed_bytes.len()];
@@ -170,6 +178,11 @@ pub fn verify_update_manifest<'a>(
     signer
         .verify_strict(&message, &Signature::from_bytes(&update.signature))
         .map_err(|_| UpdateCheckError::BadSignature)?;
+    // @SECURITY The end of an endorsement is judged after both signatures, so an ended endorsement reports a manifest
+    // that its endorsed key signed and a forged one fails as a bad signature
+    if let Some(endorsement) = endorsement {
+        check_endorsement_end(endorsement.not_after, unix_secs)?;
+    }
     Ok(update)
 }
 
@@ -189,7 +202,6 @@ fn verify_endorsement(
     endorsement: &UpdateEndorsement,
     signer: &[u8; 32],
     compiled_keys: &[[u8; 32]],
-    unix_secs: Option<u64>,
 ) -> Result<(), UpdateCheckError> {
     // @SECURITY One level of endorsement, so a key outside the compiled list does not endorse another key
     if !compiled_keys.contains(&endorsement.endorser) {
@@ -199,8 +211,10 @@ fn verify_endorsement(
     let message = build_endorsement_message(&endorsement.endorser, signer, endorsement.not_after);
     endorser
         .verify_strict(&message, &Signature::from_bytes(&endorsement.signature))
-        .map_err(|_| UpdateCheckError::BadEndorsement)?;
-    let not_after = endorsement.not_after;
+        .map_err(|_| UpdateCheckError::BadEndorsement)
+}
+
+fn check_endorsement_end(not_after: u64, unix_secs: Option<u64>) -> Result<(), UpdateCheckError> {
     match unix_secs {
         _ if not_after == NO_EXPIRATION_SECS => Ok(()),
         None => Err(UpdateCheckError::ClockUnreadable { not_after }),

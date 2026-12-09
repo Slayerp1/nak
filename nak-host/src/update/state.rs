@@ -111,6 +111,14 @@ impl UpdateState {
     }
 }
 
+/// Cuts an error text on a char boundary to the length the state file keeps, so a window holds the text another window
+/// reads back.
+pub(super) fn cap_failure_text(mut text: String) -> String {
+    let end = cut_at_char_boundary(&text, MAX_FAILURE_TEXT_BYTES).len();
+    text.truncate(end);
+    text
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckFailure {
     pub kind: FailureKind,

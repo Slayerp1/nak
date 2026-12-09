@@ -364,7 +364,7 @@ impl Shell {
 
     pub fn open_remote(remote: RemoteAddress, data_dir: Option<&DataDir>) -> Self {
         let mut shell = Self::new(View::from_page(HostPage::Home));
-        shell.pins = PinStore::new(data_dir.map(|dir| dir.path.clone()), Arc::clone(&shell.wake));
+        shell.pins = PinStore::new(data_dir.cloned(), Arc::clone(&shell.wake));
         let view = View::open_remote(remote, &shell.net, &mut shell.pins);
         shell.tabs[0].views[0] = view;
         shell
@@ -474,7 +474,11 @@ impl Shell {
         let views = || self.tabs.iter().flat_map(|tab| &tab.views);
         let has_settings_page = views().any(View::is_settings_page);
         let shows_registration = has_settings_page || (self.has_presented && views().any(View::is_home_page));
-        let has_read_file = self.settings.read_changed_file();
+        let has_followed_move = self.settings.follow_moved_data_dir();
+        if has_followed_move {
+            self.follow_data_dir();
+        }
+        let has_read_file = self.settings.read_changed_file() || has_followed_move;
         let has_new_reports = has_settings_page && self.settings.scan_crash_reports();
         let has_new_system_state = shows_registration && self.settings.refresh_system();
         let has_started_updates = self.start_updates();
@@ -4266,14 +4270,14 @@ impl Shell {
     // A new data folder gets a new store of saved keys, so the keys of the old folder do not reach it, and the crash
     // reports and update.state go to the new folder
     fn follow_data_dir(&mut self) {
-        let dir = self.settings.data_dir.as_ref().map(|dir| dir.path.as_path());
-        self.updater.set_data_dir(dir, read_unix_secs());
-        if dir == self.pins.dir() {
+        let data_dir = self.settings.data_dir.as_ref();
+        self.updater.set_data_dir(data_dir, read_unix_secs());
+        if data_dir.map(|data_dir| data_dir.path.as_path()) == self.pins.dir() {
             return;
         }
-        self.pins = PinStore::new(dir.map(Path::to_path_buf), Arc::clone(&self.wake));
-        if let Some(dir) = dir {
-            crash_report::set_crash_dir(dir.join(CRASHES_DIR_NAME));
+        self.pins = PinStore::new(data_dir.cloned(), Arc::clone(&self.wake));
+        if let Some(data_dir) = data_dir {
+            crash_report::set_crash_dir(data_dir.path.join(CRASHES_DIR_NAME));
         }
     }
 

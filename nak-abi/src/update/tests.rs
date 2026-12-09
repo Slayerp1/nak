@@ -313,6 +313,10 @@ fn a_line_outside_the_changelog_grammar_fails() {
         "* item",
         "- tab\there",
         "- carriage return\r",
+        "- right to left \u{202E}txt.exe",
+        "- isolate \u{2067}a\u{2069}",
+        "### mark\u{200F}",
+        "- arabic letter mark \u{061C}x",
     ];
     for line in lines {
         assert_eq!(parse_changelog_line(line), None, "{line:?}");

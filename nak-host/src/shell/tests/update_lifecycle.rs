@@ -5,10 +5,9 @@ use nak_pack::{UpdateFile, build_endorsement, build_unsigned_update, derive_pubk
 
 use super::*;
 use crate::APP_VERSION;
-use crate::data_dir::FileStamp;
 use crate::os::install::{Installation, lock_exe};
 use crate::update::tests::MemoryReleases;
-use crate::update::{InstallActivity, InstalledRecord, ReleaseSource, UpdateCard, UpdateState};
+use crate::update::{InstallActivity, ReleaseSource, UpdateCard, UpdateState};
 
 const D1: [u8; 32] = [0x31; 32];
 const D2: [u8; 32] = [0x32; 32];
@@ -118,8 +117,9 @@ fn an_update_by_the_daily_key_lights_the_dot_installs_and_reaches_a_second_windo
     assert_eq!(second.active_view().format_address(), "about:updates");
 }
 
-// Catches a manifest of an unknown key that lights the dot or draws an Install, a redirect to http that the check
-// follows, and a check that fails or meets an unknown key and leaves no Check for updates to try again
+// Catches a manifest of an unknown key that lights the dot or draws an Install or a page of GitHub that its signer
+// wrote, a redirect to http that the check follows, and a check that fails or meets an unknown key and leaves no Check
+// for updates to try again
 #[test]
 fn an_unknown_key_and_a_failed_check_leave_the_exe_and_a_check_that_tries_again() {
     let newer = find_next_minor(read_running());
@@ -131,10 +131,10 @@ fn an_unknown_key_and_a_failed_check_leave_the_exe_and_a_check_that_tries_again(
     let mut window = place.start_window(&keys, &releases, Automatic::Off);
     check_now(&mut window);
     let update = &window.settings.update;
-    assert_eq!(update.card, UpdateCard::UnknownSigner, "{update:?}");
+    assert_eq!(update.card, UpdateCard::Current, "{update:?}");
     assert!(!update.has_dot());
     assert!(update.error.is_some());
-    assert_eq!(read_controls(&mut window, &mut buffers), RELEASE_PAGE_AND_CHECK);
+    assert_eq!(read_controls(&mut window, &mut buffers), CHECK_ONLY);
     let texts = read_page_texts(window.view(0));
     assert!(
         !texts.iter().any(|text| text == "Install" || text == "Installing..."),
@@ -142,8 +142,8 @@ fn an_unknown_key_and_a_failed_check_leave_the_exe_and_a_check_that_tries_again(
     );
     click_view_element(&mut window, &mut buffers, CHECK_FOR_UPDATES);
     wait_for_jobs(&mut window);
-    assert_eq!(window.settings.update.card, UpdateCard::UnknownSigner);
-    assert_eq!(read_controls(&mut window, &mut buffers), RELEASE_PAGE_AND_CHECK);
+    assert_eq!(window.settings.update.card, UpdateCard::Current);
+    assert_eq!(read_controls(&mut window, &mut buffers), CHECK_ONLY);
     assert_eq!(releases.take_requests(), [MANIFEST_URL, MANIFEST_URL]);
     assert_eq!(fs::read(&place.exe).unwrap(), OLD_EXE);
 
@@ -171,8 +171,9 @@ fn an_unknown_key_and_a_failed_check_leave_the_exe_and_a_check_that_tries_again(
 }
 
 // Catches a download that differs from the signed target and leaves Install on, so every click downloads the same
-// bytes, an install that inflates the bytes before their hash is checked or replaces the exe, and an Install or an
-// error line that a newer manifest with another target leaves as they were
+// bytes, one that leaves no way to its release on GitHub, an install that inflates the bytes before their hash is
+// checked or replaces the exe, and an Install or an error line that a newer manifest with another target leaves as
+// they were
 #[test]
 fn a_download_that_differs_from_the_signed_target_keeps_install_off_until_another_manifest() {
     let newer = find_next_minor(read_running());
@@ -201,13 +202,21 @@ fn a_download_that_differs_from_the_signed_target_keeps_install_off_until_anothe
         buffers.draw(&mut window);
         click_view_element(&mut window, &mut buffers, INSTALL_UPDATE);
         wait_for_jobs(&mut window);
-        assert_eq!(read_controls(&mut window, &mut buffers), CHECK_ONLY, "{name}");
+        assert_eq!(
+            read_controls(&mut window, &mut buffers),
+            RELEASE_PAGE_AND_CHECK,
+            "{name}"
+        );
         let texts = read_page_texts(window.view(0));
         assert!(texts.iter().any(|text| text == error), "{texts:?}");
         assert!(!window.updater.install_update());
         click_view_element(&mut window, &mut buffers, CHECK_FOR_UPDATES);
         wait_for_jobs(&mut window);
-        assert_eq!(read_controls(&mut window, &mut buffers), CHECK_ONLY, "{name}");
+        assert_eq!(
+            read_controls(&mut window, &mut buffers),
+            RELEASE_PAGE_AND_CHECK,
+            "{name}"
+        );
         assert_eq!(
             releases.take_requests(),
             [MANIFEST_URL, binary_url.as_str(), MANIFEST_URL]
@@ -282,35 +291,6 @@ fn a_server_failure_or_a_held_lock_leaves_install_on_and_the_next_click_installs
     wait_for_jobs(&mut window);
     assert_eq!(window.settings.update.card, installed);
     assert_eq!(fs::read(&place.exe).unwrap(), NEW_EXE);
-}
-
-// Catches a release marked as the latest by mistake that replaces a newer stored manifest, which would take back the
-// installed version the windows show
-#[test]
-fn a_fetched_manifest_below_the_stored_one_keeps_the_stored_one_without_a_dot_or_an_error() {
-    let running = read_running();
-    let newer = find_next_minor(running);
-    let place = Place::create("update-lifecycle-below");
-    let stored = build_manifest(&D1, newer, None, None);
-    fs::write(&place.exe, NEW_EXE).unwrap();
-    let state = UpdateState {
-        manifest: Some(stored.clone()),
-        installed: Some(InstalledRecord {
-            version: newer,
-            stamp: FileStamp::from_metadata(&fs::metadata(&place.exe).unwrap()),
-        }),
-        ..UpdateState::default()
-    };
-    fs::write(place.data.path.join(STATE_FILE), state.encode()).unwrap();
-    let releases = MemoryReleases::new(&[(MANIFEST_URL, build_manifest(&D1, running, None, None))]);
-    let mut window = place.start_window(&build_keys(&[D1], &[]), &releases, Automatic::Off);
-    assert_eq!(window.settings.update.card, UpdateCard::Installed { version: newer });
-    check_now(&mut window);
-    let update = &window.settings.update;
-    assert_eq!(update.card, UpdateCard::Installed { version: newer }, "{update:?}");
-    assert!(!update.has_dot());
-    assert_eq!(update.error, None);
-    assert_eq!(place.read_state().manifest, Some(stored));
 }
 
 // Catches a client that skipped the release of a key change and refuses the next daily key, a clock that cannot be read
@@ -445,6 +425,98 @@ fn the_cleanup_at_start_removes_the_leftovers_beside_the_installed_exe_of_the_po
     wait_for_jobs(&mut window);
     assert!(!leftover.exists());
     assert_eq!(fs::read(&place.exe).unwrap(), OLD_EXE);
+}
+
+// Catches the start of a copy that is not installed, which put the lock file of nak into a folder of programs that
+// holds no nak, such as ~/.local/bin on Linux
+#[test]
+fn a_start_of_a_copy_that_is_not_installed_leaves_the_install_folder_as_it_was() {
+    let place = Place::create("update-lifecycle-not-installed");
+    fs::remove_file(&place.exe).unwrap();
+    let bin = place.exe.parent().unwrap().to_path_buf();
+    fs::write(bin.join("another-tool"), "a program of another project").unwrap();
+    let releases = MemoryReleases::new(&[]);
+    let mut window = place.start_window(&build_keys(&[D1], &[]), &releases, Automatic::On);
+    window.updater.wait_for_startup_tasks();
+    wait_for_jobs(&mut window);
+    assert_eq!(list_names(&bin), ["another-tool"]);
+}
+
+// Catches an Install click in a window left open across an uninstall, which wrote nak back into the install folder
+// with no shortcut and no entry in the installed apps, or left its lock file there
+#[test]
+fn an_install_click_after_an_uninstall_leaves_the_copy_uninstalled() {
+    let newer = find_next_minor(read_running());
+    let place = Place::create("update-lifecycle-uninstalled");
+    let releases = MemoryReleases::new(&[
+        (MANIFEST_URL, build_manifest(&D1, newer, None, Some(read_now()))),
+        (&build_binary_url(newer), compress_to_vec_zlib(NEW_EXE, 6)),
+    ]);
+    let mut window = place.start_window(&build_keys(&[D1], &[]), &releases, Automatic::Off);
+    check_now(&mut window);
+    assert!(window.settings.update.offers_install());
+    let bin = place.exe.parent().unwrap().to_path_buf();
+    fs::remove_file(&place.exe).unwrap();
+    window.refresh_settings();
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut window);
+    click_view_element(&mut window, &mut buffers, INSTALL_UPDATE);
+    wait_for_jobs(&mut window);
+    assert_eq!(list_names(&bin), Vec::<String>::new());
+    assert_eq!(releases.take_requests(), [MANIFEST_URL]);
+    assert!(
+        !window.settings.update.can_start_install(),
+        "{:?}",
+        window.settings.update
+    );
+}
+
+// Catches a window that stays on the nak-data folder another window moved to the computer, and a check of that window
+// that makes the folder again beside the program, where the next start finds it first
+#[test]
+fn a_move_in_one_window_and_a_focus_of_another_leave_nak_data_removed() {
+    let root = TempDir::create("update-lifecycle-move-focus");
+    let program = root.path.join("program");
+    let home = root.path.join("home");
+    let portable = build_portable_dir(&program);
+    fs::create_dir_all(&portable).unwrap();
+    fs::write(portable.join(SETTINGS_FILE), "wheel_lines=7\n").unwrap();
+    let releases = MemoryReleases::new(&[]);
+    let keys = build_keys(&[D1], &[]);
+    let exe = root.path.join("install").join("nak.exe");
+    let find = || find_data_dir(None, None, Some(&program), Some(&home)).unwrap();
+    let open = || {
+        let mut settings = SettingsState::read(Settings::default(), Some(find()));
+        settings.move_target = find_move_target(&find(), Some(&program), Some(&home));
+        let mut shell = Shell::new(View::from_page(HostPage::Settings));
+        let source = Arc::clone(&releases) as Arc<dyn ReleaseSource>;
+        shell.updater = Updater::new(shell.clone_wake(), keys.clone(), source);
+        shell.fonts = HostFonts::with_empty_system();
+        shell.set_settings(settings);
+        shell.set_update_policy(UpdatePolicy {
+            target: Some(TRIPLE),
+            running: Some(read_running()),
+            installation: Installation::NotInstalled { exe: exe.clone() },
+            checks_automatically: true,
+        });
+        shell.render_opening_frame(1280, 800);
+        shell.finish_first_present();
+        wait_for_jobs(&mut shell);
+        shell
+    };
+    let mut first = open();
+    let mut second = open();
+    assert!(portable.join(STATE_FILE).exists());
+    second.apply_settings_action(0, SettingsAction::MoveDataDir, 1280, 800);
+    assert!(!portable.exists());
+    first.refresh_settings();
+    first.check_updates_if_due();
+    wait_for_jobs(&mut first);
+    assert!(!portable.exists(), "{:?}", list_names(&portable));
+    let home_data = build_home_data_dir(&home);
+    assert_eq!(first.settings.data_dir.as_ref().map(|dir| &dir.path), Some(&home_data));
+    assert_eq!(first.pins.dir(), Some(home_data.as_path()));
+    assert!(matches!(first.settings.values.scroll.wheel_step, WheelStep::Lines(7)));
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -596,6 +668,16 @@ fn read_page_texts(view: &View) -> Vec<String> {
     (0..solver.elements().len())
         .map(|index| solver.element_text(index).to_owned())
         .collect()
+}
+
+fn list_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 fn count_update_dots(shell: &mut Shell, buffers: &mut FrameBuffers) -> [usize; 2] {

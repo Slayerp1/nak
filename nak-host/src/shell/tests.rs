@@ -14,7 +14,7 @@ use super::devtools::{DEVTOOLS_CORNER, DEVTOOLS_LEFT_EDGE, DEVTOOLS_PANEL, DEVTO
 use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
 use super::*;
 use crate::console::LineKind;
-use crate::data_dir::tests::TempDir;
+use crate::data_dir::tests::{TempDir, build_named_data_dir};
 use crate::data_dir::{DataDirSignals, build_home_data_dir, build_portable_dir, find_data_dir, find_move_target};
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
@@ -1542,7 +1542,7 @@ fn a_move_of_the_data_folder_from_settings_takes_the_keys_the_store_still_had_to
     let home_data = build_home_data_dir(&home);
     assert!(!portable.exists());
     assert_eq!(shell.pins.dir(), Some(home_data.as_path()));
-    let mut moved = PinStore::new(Some(home_data), shell.clone_wake());
+    let mut moved = PinStore::new(Some(build_named_data_dir(&home_data)), shell.clone_wake());
     for remote in &remotes {
         assert_eq!(moved.read_key_status(remote), KeyStatus::Pinned);
     }

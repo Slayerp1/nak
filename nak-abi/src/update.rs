@@ -256,9 +256,9 @@ pub enum ChangelogLine<'a> {
         /// Validated calendar date slice in `YYYY-MM-DD` form.
         date: &'a str,
     },
-    /// Section heading `### Title`, trimmed and free of control characters.
+    /// Section heading `### Title`, trimmed and free of control and bidi format characters.
     Section(&'a str),
-    /// Bullet entry `- text`, trimmed and free of control characters.
+    /// Bullet entry `- text`, trimmed and free of control and bidi format characters.
     Item(&'a str),
     /// Empty line.
     Blank,
@@ -486,7 +486,8 @@ pub fn validate_target(target: &UpdateTarget<'_>) -> Result<(), UpdateError> {
 }
 
 /// Parses one line of `CHANGELOG.md` (with line endings already stripped) in the strict Markdown subset, returning
-/// `None` if the line falls outside the grammar or carries an invalid date, control characters, or outer whitespace.
+/// `None` if the line falls outside the grammar or carries an invalid date, control or bidi format characters, or
+/// outer whitespace.
 pub fn parse_changelog_line(line: &str) -> Option<ChangelogLine<'_>> {
     if line.is_empty() {
         return Some(ChangelogLine::Blank);
@@ -645,10 +646,16 @@ fn is_valid_date(date: &str) -> bool {
     (1..=days_in_month).contains(&day)
 }
 
+// @SECURITY A bidi format character reorders the text around it on screen, so a line cannot show other words than
+// the bytes the release signed
 fn is_changelog_text(text: &str) -> bool {
     let is_trimmed = text.chars().next().is_some_and(|first| !first.is_whitespace())
         && text.chars().last().is_some_and(|last| !last.is_whitespace());
-    is_trimmed && !text.chars().any(char::is_control)
+    is_trimmed && !text.chars().any(|c| c.is_control() || is_bidi_format(c))
+}
+
+fn is_bidi_format(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 #[cfg(test)]

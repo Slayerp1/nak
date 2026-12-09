@@ -218,12 +218,21 @@ pub fn uninstall() -> Result<(), String> {
     lock.map_or(Ok(()), os::remove_exe)
 }
 
+// A copy that is not installed finds no leftover beside the path of the installed exe, so its start leaves that folder
+// without a lock file of nak
 pub fn remove_install_leftovers(installed: &Path) {
-    if installed.parent().is_some_and(Path::is_dir)
+    if has_install_leftovers(installed)
         && let Ok(Some(lock)) = lock_exe(installed)
     {
         lock.remove_leftovers();
     }
+}
+
+/// Whether a `.old` or `.new` file that a swap or an older running copy left lies beside the installed exe.
+pub fn has_install_leftovers(installed: &Path) -> bool {
+    os::LEFTOVER_NAMES
+        .iter()
+        .any(|name| installed.with_file_name(name).exists())
 }
 
 /// Updates `DisplayVersion` in the OS installed-apps entry when it already exists with a different version, keeping it
@@ -312,6 +321,7 @@ mod os {
     pub(super) const LOCK_FILE_NAME: &str = "nak.exe.lock";
     pub(super) const NEW_EXE_NAME: &str = "nak.exe.new";
     pub(super) const OLD_EXE_NAME: &str = "nak.exe.old";
+    pub(super) const LEFTOVER_NAMES: [&str; 2] = [NEW_EXE_NAME, OLD_EXE_NAME];
     const PROGRAMS_DIR_NAME: &str = "Programs";
     const INSTALL_DIR_NAME: &str = "nak";
     pub(super) const EXE_NAME: &str = "nak.exe";
@@ -505,7 +515,8 @@ mod os {
             .map_err(|error| format_file_error("open", new, &error))
     }
 
-    // An older .old that a window still runs moves out of the folder first
+    // An older .old that a window still runs moves out of the folder first. A .old without the exe beside it is the
+    // only copy that a failed rollback left, so it stays as the copy to roll back to
     fn move_exe_aside(
         exe: &Path,
         old: &Path,
@@ -513,6 +524,9 @@ mod os {
     ) -> Result<bool, String> {
         if let Some(programs) = exe.parent().and_then(Path::parent) {
             let _ = fs::remove_file(programs.join(OLD_EXE_NAME));
+        }
+        if matches!(fs::exists(exe), Ok(false)) && old.exists() {
+            return Ok(true);
         }
         if old.exists() && fs::remove_file(old).is_err() {
             move_out(old)?;
@@ -619,6 +633,7 @@ mod os {
 
     pub(super) const LOCK_FILE_NAME: &str = ".nak.lock";
     pub(super) const NEW_EXE_NAME: &str = ".nak.new";
+    pub(super) const LEFTOVER_NAMES: [&str; 1] = [NEW_EXE_NAME];
     const BIN_DIR: &str = ".local/bin";
     pub(super) const EXE_NAME: &str = "nak";
     const EXE_MODE: u32 = 0o755;
@@ -896,6 +911,30 @@ mod tests {
         lock_exe(&installed).unwrap().unwrap().remove_leftovers();
         assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
         assert!(!old.exists());
+    }
+
+    // Catches a second Install click after a failed rollback that removes or moves out the .old, the only copy left,
+    // and leaves the folder without nak
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_the_old_copy_through_a_second_replace_after_a_failed_rollback() {
+        let root = TempDir::create("install-second-replace");
+        let installed = root.path.join("nak").join("nak.exe");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "first").unwrap();
+        let old = installed.with_file_name(os::OLD_EXE_NAME);
+        let rename = |from: &Path, to: &Path| {
+            if to == installed {
+                return Err(io::Error::from(ErrorKind::PermissionDenied));
+            }
+            fs::rename(from, to)
+        };
+        assert!(os::replace_exe(&installed, b"second", rename, || Ok(())).is_err());
+        assert_eq!(fs::read_to_string(&old).unwrap(), "first");
+        let second_error = os::replace_exe(&installed, b"second", rename, || Ok(())).unwrap_err();
+        assert_eq!(fs::read_to_string(&old).unwrap(), "first", "{second_error}");
+        lock_exe(&installed).unwrap().unwrap().remove_leftovers();
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
     }
 
     // Catches the mark that a browser puts on a downloaded exe going along to the installed copy, which the Start Menu

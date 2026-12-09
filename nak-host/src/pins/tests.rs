@@ -1,8 +1,8 @@
 use std::fs::{self, File};
 
 use super::*;
-use crate::data_dir::lock_file;
-use crate::data_dir::tests::TempDir;
+use crate::data_dir::tests::{TempDir, build_named_data_dir};
+use crate::data_dir::{build_portable_dir, find_data_dir, lock_file};
 use crate::sandbox::test_support::test_header;
 
 pub(crate) const PINNED_SECS: u64 = 1_796_259_600;
@@ -26,7 +26,7 @@ pub(crate) fn build_memory_pins() -> PinStore {
 }
 
 pub(crate) fn open_store(dir: &TempDir) -> PinStore {
-    let mut store = PinStore::new(Some(dir.path.clone()), WakeProxy::default());
+    let mut store = PinStore::new(Some(build_named_data_dir(&dir.path)), WakeProxy::default());
     store.replace_clock(|| PINNED_SECS);
     store
 }
@@ -384,6 +384,24 @@ fn a_change_whose_write_failed_reaches_the_file_when_the_store_drops() {
     drop(store);
     let saved = open_store(&dir).validate_load(&remote).unwrap();
     assert_eq!(saved.and_then(|pin| pin.host).map(|pin| pin.genesis), Some(KEY_A));
+}
+
+// Catches a saved key written in a window whose nak-data folder another window moved to the computer, which made the
+// folder again beside the program, where the next start finds it first
+#[test]
+fn a_write_after_another_window_moved_the_nak_data_folder_does_not_make_it_again() {
+    let dir = TempDir::create("pins-moved-portable");
+    let program = dir.path.join("program");
+    let portable = build_portable_dir(&program);
+    fs::create_dir_all(&portable).unwrap();
+    let data_dir = find_data_dir(None, None, Some(&program), Some(&dir.path.join("home"))).unwrap();
+    let mut store = PinStore::new(Some(data_dir), WakeProxy::default());
+    store.replace_clock(|| PINNED_SECS);
+    fs::remove_dir_all(&portable).unwrap();
+    record(&mut store, &parse_remote(PUBLIC_ADDRESS), KEY_A, 1);
+    store.wait_for_writes();
+    assert!(!portable.exists());
+    assert!(store.write_error().is_some());
 }
 
 // Catches a store past 16 MiB that replaces a valid file with one the next run reads as damaged

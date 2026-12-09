@@ -360,6 +360,11 @@ fn the_trust_rules_accept_a_compiled_or_endorsed_signer_and_refuse_revoked_untru
         &DAILY_KEY,
         Some(build_endorsement(&COLD_KEY, &key(&DAILY_KEY), NO_EXPIRATION_SECS)),
     );
+    let forged_after_end = build_raw_update(
+        key(&MAINTAINER_KEY),
+        Some(build_endorsement(&DAILY_KEY, &key(&MAINTAINER_KEY), NOW - 1)),
+        |_| [0; 64],
+    );
     let daily = build_update(&DAILY_KEY, None);
     let after_its_signature = [daily.as_slice(), &[0]].concat();
     let rows = [
@@ -420,6 +425,20 @@ fn the_trust_rules_accept_a_compiled_or_endorsed_signer_and_refuse_revoked_untru
             vec![],
             None,
             Err(UpdateCheckError::ClockUnreadable { not_after: grant_end }),
+        ),
+        (
+            "an ended grant on a manifest its key did not sign",
+            forged_after_end.clone(),
+            vec![],
+            Some(NOW),
+            Err(UpdateCheckError::BadSignature),
+        ),
+        (
+            "a grant on a manifest its key did not sign, without a clock",
+            forged_after_end,
+            vec![],
+            None,
+            Err(UpdateCheckError::BadSignature),
         ),
         (
             "an endorsement by an endorsed key",
@@ -483,6 +502,20 @@ fn a_small_order_key_is_refused_as_the_signer_and_as_the_endorser() {
             Err(expected),
             "{name}"
         );
+    }
+}
+
+// Catches the end of an endorsement shown as a count of seconds on the updates page
+#[test]
+fn the_end_of_an_endorsement_reads_as_a_date_in_utc() {
+    let not_after = 1_795_741_140;
+    for error in [
+        UpdateCheckError::EndorsementExpired { not_after },
+        UpdateCheckError::ClockUnreadable { not_after },
+    ] {
+        let text = error.to_string();
+        assert!(text.contains(" 2026-11-27"), "{text}");
+        assert!(!text.contains(&not_after.to_string()), "{text}");
     }
 }
 

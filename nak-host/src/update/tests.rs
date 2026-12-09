@@ -1,14 +1,16 @@
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::sync::Mutex;
 use std::sync::mpsc::SyncSender;
 
+use ed25519_dalek::{Signer, SigningKey};
 use miniz_oxide::deflate::compress_to_vec_zlib;
-use nak_pack::{UpdateFile, build_unsigned_update, derive_pubkey, sign_update_manifest};
+use nak_abi::update::{UPDATE_DOMAIN, UpdateEndorsement, UpdateFields, encode_update, parse_update};
+use nak_pack::{UpdateFile, build_endorsement, build_unsigned_update, derive_pubkey, sign_update_manifest};
 
 use super::*;
-use crate::data_dir::FILE_STAMP_BYTES;
-use crate::data_dir::tests::TempDir;
+use crate::data_dir::tests::{TempDir, build_named_data_dir};
+use crate::data_dir::{FILE_STAMP_BYTES, build_portable_dir, find_data_dir};
 use crate::net::HttpsUrl;
 use crate::os::install::lock_exe;
 
@@ -16,7 +18,10 @@ const NOW: u64 = 1_800_000_000;
 const DAY: u64 = CHECK_INTERVAL_SECS;
 const HOUR: u64 = RETRY_INTERVAL_SECS;
 const DAILY_KEY: [u8; 32] = [0x31; 32];
+const COLD_KEY: [u8; 32] = [0x33; 32];
+const MAINTAINER_KEY: [u8; 32] = [0x35; 32];
 const STRANGER_KEY: [u8; 32] = [0x37; 32];
+const TAG_OF_NEWER: &str = "https://github.com/nak-labs/nak/releases/tag/v0.3.0";
 const TRIPLE: &str = "x86_64-pc-windows-msvc";
 const MANIFEST_URL: &str = "https://github.com/nak-labs/nak/releases/latest/download/update-v1";
 const NEW_EXE: &[u8] = b"the bytes of the next nak";
@@ -39,6 +44,11 @@ const NEWEST: ReleaseVersion = ReleaseVersion {
     major: 0,
     minor: 4,
     patch: 0,
+};
+const HIGHEST: ReleaseVersion = ReleaseVersion {
+    major: u16::MAX,
+    minor: u16::MAX,
+    patch: u16::MAX,
 };
 const DAILY_RELEASE_MANIFEST: &[u8] = include_bytes!("../../test-update/daily-0.0.0.bin");
 const COLD_RELEASE_MANIFEST: &[u8] = include_bytes!("../../test-update/cold-0.0.0.bin");
@@ -157,6 +167,44 @@ fn build_manifest(seed: &[u8; 32], version: ReleaseVersion) -> Vec<u8> {
     sign_update_manifest(&unsigned, seed).unwrap()
 }
 
+fn build_endorsed_manifest(seed: &[u8; 32], endorsement: UpdateEndorsement, signed_at: u64) -> Vec<u8> {
+    let zlib = compress_to_vec_zlib(NEW_EXE, 6);
+    let file = UpdateFile {
+        triple: TRIPLE,
+        zlib: &zlib,
+    };
+    let changelog = format!("## v{NEWER} (2026-12-08)\n\n### Added\n\n- In-app updates\n");
+    let unsigned = build_unsigned_update(NEWER, &[file], &changelog, Some(endorsement), Some(signed_at)).unwrap();
+    sign_update_manifest(&unsigned, seed).unwrap()
+}
+
+/// A manifest of the daily key whose changelog the packager refuses, encoded and signed by hand.
+fn build_manifest_with_changelog(version: ReleaseVersion, changelog: &str) -> Vec<u8> {
+    let honest = build_manifest(&DAILY_KEY, version);
+    let parsed = parse_update(&honest).unwrap();
+    let changelog_zlib = compress_to_vec_zlib(changelog.as_bytes(), 6);
+    let fields = UpdateFields {
+        version,
+        targets: parsed.targets(),
+        changelog_zlib: &changelog_zlib,
+        endorsement: None,
+        signer: parsed.signer,
+    };
+    let mut manifest = vec![0; MAX_UPDATE_MANIFEST_BYTES];
+    let signed_len = encode_update(&fields, &mut manifest).unwrap();
+    manifest.truncate(signed_len);
+    let signature = SigningKey::from_bytes(&DAILY_KEY).sign(&[UPDATE_DOMAIN, &manifest].concat());
+    manifest.extend_from_slice(&signature.to_bytes());
+    manifest
+}
+
+fn create_installed_exe(dir: &TempDir) -> PathBuf {
+    let exe = dir.path.join("Programs").join("nak").join("nak.exe");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, "running nak").unwrap();
+    exe
+}
+
 fn build_binary_url(version: ReleaseVersion) -> String {
     format!("https://github.com/nak-labs/nak/releases/download/v{version}/nak-{TRIPLE}.zlib")
 }
@@ -174,7 +222,7 @@ fn build_updater(source: &Arc<MemoryReleases>, policy: UpdatePolicy, dir: Option
     let source: Arc<dyn ReleaseSource> = Arc::clone(source) as Arc<dyn ReleaseSource>;
     let mut updater = Updater::new(WakeProxy::default(), build_keys(), source);
     updater.set_policy(policy);
-    updater.set_data_dir(dir, Some(NOW));
+    updater.set_data_dir(dir.map(build_named_data_dir).as_ref(), Some(NOW));
     updater
 }
 
@@ -242,8 +290,8 @@ fn a_check_is_due_a_day_after_a_success_and_an_hour_after_a_failure() {
 }
 
 // Catches a dot for a version that runs already, an Install offered to a copy that cannot swap itself, a dot that stays
-// after the swap of this copy, a swap by hand that the stamp does not catch, and a card that names the version of the
-// manifest when a later version waits for the next start
+// after the swap of this copy, a swap by hand that the stamp does not catch, a card that names the version of the
+// manifest when a later version waits for the next start, and an Install offered after an uninstall removed the exe
 #[test]
 fn the_card_follows_the_installation_the_running_version_and_the_installed_stamp() {
     let exe = PathBuf::from("nak.exe");
@@ -299,12 +347,21 @@ fn the_card_follows_the_installation_the_running_version_and_the_installed_stamp
             installation,
             running: RUNNING,
             installed: installed.map(|(record, _)| record),
-            exe_stamp: installed.map(|(_, len)| build_stamp(len)),
+            exe_stamp: Some(build_stamp(installed.map_or(1, |(_, len)| len))),
             manifest,
             failure,
         };
         assert_eq!(build_card(&facts), card, "row {index}");
     }
+    let uninstalled = CardFacts {
+        installation: &this_copy,
+        running: RUNNING,
+        installed: None,
+        exe_stamp: None,
+        manifest: Some(&newer),
+        failure: None,
+    };
+    assert_eq!(build_card(&uninstalled), available(false));
 }
 
 // Catches a format change that reads back other fields, and a cut or padded file that the updater takes for a state
@@ -338,12 +395,13 @@ fn a_state_reads_back_whole_and_a_cut_or_longer_file_reads_as_none() {
 fn a_state_that_does_not_parse_is_replaced_by_the_next_write() {
     let dir = TempDir::create("update-damaged-state");
     fs::write(dir.path.join(STATE_FILE_NAME), b"not a state").unwrap();
-    let write = write_state(Some(&dir.path), &UpdateState::default(), |state| {
+    let data_dir = build_named_data_dir(&dir.path);
+    let write = write_state(Some(&data_dir), &UpdateState::default(), |state| {
         state.last_attempt_secs = Some(NOW);
     });
     assert_eq!(write.error, None);
     assert_eq!(read_stored_state(&dir.path).last_attempt_secs, Some(NOW));
-    write_state(Some(&dir.path), &UpdateState::default(), |state| state.failure = None);
+    write_state(Some(&data_dir), &UpdateState::default(), |state| state.failure = None);
     assert_eq!(read_stored_state(&dir.path).last_attempt_secs, Some(NOW));
 }
 
@@ -422,10 +480,10 @@ fn only_the_marker_the_setting_and_a_run_without_measures_send_the_automatic_che
     assert_eq!(source.take_requests(), [MANIFEST_URL]);
 }
 
-// Catches a dot for the version that runs, and a release marked latest by mistake that takes back the stored manifest,
-// lights a dot or shows an error
+// Catches a dot for the version that runs, an error for a release at or below it, and a stored manifest that a lower
+// fetched one leaves in place, which a manifest of a leaked key at the highest version would hold for good
 #[test]
-fn a_fetched_version_at_or_below_the_stored_one_lights_no_dot_and_keeps_the_stored_manifest() {
+fn a_fetched_manifest_replaces_the_stored_one_at_any_version_and_lights_no_dot_at_or_below_the_running_one() {
     let dir = TempDir::create("update-lower-manifest");
     let running = build_manifest(&DAILY_KEY, RUNNING);
     let older = build_manifest(&DAILY_KEY, OLDER);
@@ -444,7 +502,7 @@ fn a_fetched_version_at_or_below_the_stored_one_lights_no_dot_and_keeps_the_stor
         updater.start(true, Some(NOW));
         wait_for_reply(&mut updater);
         let state = read_stored_state(&dir.path);
-        assert_eq!(state.manifest.as_ref(), Some(&running));
+        assert_eq!(state.manifest.as_ref(), Some(fetched));
         assert_eq!(state.last_success_secs, Some(NOW));
         assert_eq!(updater.status().card, UpdateCard::Current);
         assert_eq!(updater.status().error, None);
@@ -605,7 +663,7 @@ fn one_updater_job_runs_at_a_time_so_a_check_cannot_relight_the_dot_after_a_swap
     let (held, tokens) = HeldReleases::new(&memory);
     let mut updater = Updater::new(WakeProxy::default(), build_keys(), held as Arc<dyn ReleaseSource>);
     updater.set_policy(build_policy(Installation::ThisCopy { exe: exe.clone() }));
-    updater.set_data_dir(Some(&data_dir), Some(NOW));
+    updater.set_data_dir(Some(&build_named_data_dir(&data_dir)), Some(NOW));
     updater.start(true, Some(NOW));
     assert!(updater.status().is_checking);
     assert!(updater.status().has_dot());
@@ -647,4 +705,321 @@ fn the_release_keys_of_this_build_verify_a_manifest_signed_by_each_of_them() {
         assert!(verified.version < ReleaseVersion::parse(APP_VERSION).unwrap());
         assert!(TrustedKeys::default().verify(manifest, Some(NOW)).is_err());
     }
+}
+
+// Catches a stored manifest of a leaked daily key at the highest version that holds every client below the recovery
+// release of the cold key, whose exe revokes the leaked key, so the revocation does not reach the clients
+#[test]
+fn a_recovery_release_replaces_a_stored_manifest_of_a_leaked_key() {
+    let dir = TempDir::create("update-recovery-release");
+    let exe = create_installed_exe(&dir);
+    let data_dir = dir.path.join("data");
+    let keys = TrustedKeys {
+        compiled: vec![derive_pubkey(&DAILY_KEY), derive_pubkey(&COLD_KEY)],
+        revoked: Vec::new(),
+    };
+    let leaked = build_manifest(&DAILY_KEY, HIGHEST);
+    let source = MemoryReleases::new(&[(MANIFEST_URL, leaked)]);
+    let open_window = || {
+        let source = Arc::clone(&source) as Arc<dyn ReleaseSource>;
+        let mut updater = Updater::new(WakeProxy::default(), keys.clone(), source);
+        updater.set_policy(build_policy(Installation::ThisCopy { exe: exe.clone() }));
+        updater.set_data_dir(Some(&build_named_data_dir(&data_dir)), Some(NOW));
+        updater
+    };
+    let mut updater = open_window();
+    updater.start(true, Some(NOW));
+    wait_for_reply(&mut updater);
+    let highest = UpdateCard::Available {
+        version: HIGHEST,
+        can_install: true,
+    };
+    assert_eq!(updater.status().card, highest);
+
+    let recovery = build_manifest(&COLD_KEY, NEWER);
+    source.set_body(MANIFEST_URL, &recovery);
+    source.take_requests();
+    let mut later_window = open_window();
+    later_window.start(true, Some(NOW + 2 * DAY));
+    wait_for_reply(&mut later_window);
+    assert_eq!(source.take_requests(), [MANIFEST_URL]);
+    assert_eq!(read_stored_state(&data_dir).manifest, Some(recovery));
+    let recovered = UpdateCard::Available {
+        version: NEWER,
+        can_install: true,
+    };
+    assert_eq!(later_window.status().card, recovered);
+}
+
+// Catches a release signed by a key that the person who published it made, or endorsed by such a key, that lights the
+// card of an unknown signer with Open on GitHub, which leads to the release page that person wrote, and an ended
+// endorsement of a compiled key that loses the page of the latest release
+#[test]
+fn only_an_ended_endorsement_of_a_compiled_key_offers_the_release_page_of_an_unverified_manifest() {
+    let maintainer = derive_pubkey(&MAINTAINER_KEY);
+    let untrusted = build_endorsement(&STRANGER_KEY, &maintainer, NOW + DAY);
+    let ended = build_endorsement(&DAILY_KEY, &maintainer, NOW - 1);
+    let rows = [
+        (build_manifest(&STRANGER_KEY, NEWER), None),
+        (build_endorsed_manifest(&MAINTAINER_KEY, untrusted, NOW), None),
+        (
+            build_endorsed_manifest(&MAINTAINER_KEY, ended, NOW - 2),
+            Some(RELEASE_PAGE_URL),
+        ),
+    ];
+    for (row, (manifest, release_page)) in rows.into_iter().enumerate() {
+        let source = MemoryReleases::new(&[(MANIFEST_URL, manifest)]);
+        let exe = PathBuf::from("nak.exe");
+        let mut updater = build_updater(&source, build_policy(Installation::ThisCopy { exe }), None);
+        updater.start(true, Some(NOW));
+        wait_for_reply(&mut updater);
+        let status = updater.status();
+        assert_eq!(
+            status.format_release_page().as_deref(),
+            release_page,
+            "row {row}: {status:?}"
+        );
+        assert!(!status.has_dot(), "row {row}");
+        assert!(status.error.is_some(), "row {row}");
+    }
+}
+
+// Catches a transfer without a length that the network cuts, which read as a file that differs from its signed target
+// and kept Install off for that release through every later check of the same manifest
+#[test]
+fn a_cut_download_keeps_install_on_through_a_check_of_the_same_release() {
+    let dir = TempDir::create("update-cut-download");
+    let exe = create_installed_exe(&dir);
+    let zlib = compress_to_vec_zlib(NEW_EXE, 6);
+    let manifest = build_manifest(&DAILY_KEY, NEWER);
+    let binary_url = build_binary_url(NEWER);
+    let cut = [b"HTTP/1.1 200 OK\r\n\r\n".as_slice(), &zlib[..zlib.len() / 2]].concat();
+    let manifest_response = [
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", manifest.len()).as_bytes(),
+        &manifest,
+    ]
+    .concat();
+    let source = MemoryReleases::from_responses(&[(MANIFEST_URL, manifest_response), (&binary_url, cut)]);
+    let policy = build_policy(Installation::ThisCopy { exe: exe.clone() });
+    let mut updater = build_updater(&source, policy, Some(&dir.path.join("data")));
+    updater.start(true, Some(NOW));
+    wait_for_reply(&mut updater);
+    assert!(updater.status().can_start_install());
+
+    assert!(updater.install_update());
+    wait_for_reply(&mut updater);
+    assert!(matches!(updater.status().install, InstallActivity::Failed(_)));
+    assert!(!updater.status().is_install_refused);
+    source.set_body(&binary_url, &zlib);
+    assert!(updater.check_now(Some(NOW)));
+    wait_for_reply(&mut updater);
+    assert!(updater.status().can_start_install());
+    assert!(updater.install_update());
+    wait_for_reply(&mut updater);
+    assert_eq!(fs::read(&exe).unwrap(), NEW_EXE);
+}
+
+// Catches a download that differs from its signed target with no way left to the release, and a release page that
+// opens the latest release when the verified version is another one
+#[test]
+fn a_download_that_differs_from_its_signed_target_offers_the_tag_page_of_its_version() {
+    let dir = TempDir::create("update-bad-download-page");
+    let exe = create_installed_exe(&dir);
+    let other = compress_to_vec_zlib(b"another binary of the same release", 6);
+    let source = MemoryReleases::new(&[
+        (MANIFEST_URL, build_manifest(&DAILY_KEY, NEWER)),
+        (&build_binary_url(NEWER), other),
+    ]);
+    let policy = build_policy(Installation::ThisCopy { exe: exe.clone() });
+    let mut updater = build_updater(&source, policy, Some(&dir.path.join("data")));
+    updater.start(true, Some(NOW));
+    wait_for_reply(&mut updater);
+    assert_eq!(updater.status().format_release_page(), None);
+    assert!(updater.install_update());
+    wait_for_reply(&mut updater);
+    assert!(updater.status().is_install_refused);
+    assert_eq!(updater.status().format_release_page().as_deref(), Some(TAG_OF_NEWER));
+    assert_eq!(fs::read(&exe).unwrap(), b"running nak");
+
+    let another_copy_policy = build_policy(Installation::AnotherCopy { exe });
+    let mut another_copy = build_updater(&source, another_copy_policy, Some(&dir.path.join("data")));
+    another_copy.start(true, Some(NOW));
+    assert_eq!(
+        another_copy.status().format_release_page().as_deref(),
+        Some(TAG_OF_NEWER)
+    );
+}
+
+// Catches a refusal and a failed install of an older manifest that stay on the card of a newer manifest that another
+// window wrote, so Install stays off for a release whose download did not run yet
+#[test]
+fn a_newer_manifest_read_on_focus_drops_the_refusal_and_the_failure_of_the_older_one() {
+    let dir = TempDir::create("update-focus-manifest");
+    let exe = create_installed_exe(&dir);
+    let data_dir = dir.path.join("data");
+    let source = MemoryReleases::new(&[
+        (MANIFEST_URL, build_manifest(&DAILY_KEY, NEWER)),
+        (
+            &build_binary_url(NEWER),
+            compress_to_vec_zlib(b"not the signed binary", 6),
+        ),
+    ]);
+    let policy = build_policy(Installation::ThisCopy { exe });
+    let mut updater = build_updater(&source, policy, Some(&data_dir));
+    updater.start(true, Some(NOW));
+    wait_for_reply(&mut updater);
+    assert!(updater.install_update());
+    wait_for_reply(&mut updater);
+    assert!(updater.status().is_install_refused);
+
+    let mut state = read_stored_state(&data_dir);
+    state.manifest = Some(build_manifest(&DAILY_KEY, NEWEST));
+    write_state_file(&data_dir, &state);
+    assert!(updater.refresh(Some(NOW)));
+    let status = updater.status();
+    let newest = UpdateCard::Available {
+        version: NEWEST,
+        can_install: true,
+    };
+    assert_eq!(status.card, newest);
+    assert!(!status.is_install_refused);
+    assert_eq!(status.install, InstallActivity::Idle);
+    assert!(status.can_start_install());
+}
+
+// Catches a changelog that reorders its text on the page with a bidi character, and one whose first release is another
+// version than the manifest, which the page would show as the notes of the offered version
+#[test]
+fn a_changelog_with_a_bidi_character_or_the_first_release_of_another_version_fails_the_check() {
+    let rows = [
+        format!("## v{NEWER} (2026-12-08)\n\n### Fixed\n\n- Signed by the \u{202E}yek dloc\n"),
+        format!("## v{NEWEST} (2026-12-08)\n\n### Added\n\n- In-app updates\n"),
+    ];
+    for changelog in rows {
+        let source = MemoryReleases::new(&[(MANIFEST_URL, build_manifest_with_changelog(NEWER, &changelog))]);
+        let exe = PathBuf::from("nak.exe");
+        let mut updater = build_updater(&source, build_policy(Installation::ThisCopy { exe }), None);
+        updater.start(true, Some(NOW));
+        wait_for_reply(&mut updater);
+        let status = updater.status();
+        assert_eq!(status.card, UpdateCard::Current, "{changelog:?}");
+        assert!(
+            status
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("update changelog ")),
+            "{status:?}"
+        );
+    }
+}
+
+// Catches an error text past what update.state keeps, which one window shows whole and the next window reads cut, and a
+// cut inside a character
+#[test]
+fn an_error_text_of_the_updater_is_cut_on_a_char_boundary_to_the_length_the_state_file_keeps() {
+    let long = "ω".repeat(1000);
+    let failure = describe_fetch_error(FetchError::Io(io::Error::other(long)));
+    let stored = UpdateState {
+        failure: Some(failure.clone()),
+        ..UpdateState::default()
+    };
+    assert!(failure.text.len() <= 1024, "{}", failure.text.len());
+    assert!(failure.text.starts_with("connection error: ωω"));
+    assert_eq!(UpdateState::parse(&stored.encode()).unwrap().failure, Some(failure));
+}
+
+// Catches a check in a window whose nak-data folder another window moved to the computer, which made the folder again
+// beside the program, where the next start finds it first
+#[test]
+fn a_check_does_not_make_again_a_nak_data_folder_that_another_window_moved_away() {
+    let dir = TempDir::create("update-moved-portable");
+    let program = dir.path.join("program");
+    let portable = build_portable_dir(&program);
+    fs::create_dir_all(&portable).unwrap();
+    let data_dir = find_data_dir(None, None, Some(&program), Some(&dir.path.join("home"))).unwrap();
+    assert!(data_dir.is_portable());
+    let source = MemoryReleases::new(&[(MANIFEST_URL, build_manifest(&DAILY_KEY, NEWER))]);
+    let exe = PathBuf::from("nak.exe");
+    let mut updater = Updater::new(
+        WakeProxy::default(),
+        build_keys(),
+        Arc::clone(&source) as Arc<dyn ReleaseSource>,
+    );
+    updater.set_policy(build_policy(Installation::NotInstalled { exe }));
+    updater.set_data_dir(Some(&data_dir), Some(NOW));
+    updater.start(true, Some(NOW));
+    wait_for_reply(&mut updater);
+    assert!(portable.join(STATE_FILE_NAME).exists());
+
+    fs::remove_dir_all(&portable).unwrap();
+    assert!(updater.check_now(Some(NOW + HOUR)));
+    wait_for_reply(&mut updater);
+    assert!(!portable.exists());
+    assert!(updater.status().error.is_some());
+}
+
+// Catches an install of one manifest that ends after a focus read a newer manifest of another window, which put the
+// refusal and the failure of the older download on the card of the newer release
+#[test]
+fn an_install_that_ends_after_a_newer_manifest_arrived_leaves_the_newer_card_without_its_outcome() {
+    let dir = TempDir::create("update-install-across-focus");
+    let exe = create_installed_exe(&dir);
+    let data_dir = dir.path.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    write_state_file(
+        &data_dir,
+        &UpdateState {
+            manifest: Some(build_manifest(&DAILY_KEY, NEWER)),
+            ..UpdateState::default()
+        },
+    );
+    let other = compress_to_vec_zlib(b"not the signed binary", 6);
+    let memory = MemoryReleases::new(&[(&build_binary_url(NEWER), other)]);
+    let (held, tokens) = HeldReleases::new(&memory);
+    let mut updater = Updater::new(WakeProxy::default(), build_keys(), held as Arc<dyn ReleaseSource>);
+    updater.set_policy(build_policy(Installation::ThisCopy { exe }));
+    updater.set_data_dir(Some(&build_named_data_dir(&data_dir)), Some(NOW));
+    updater.start(false, Some(NOW));
+    assert!(updater.install_update());
+
+    let mut state = read_stored_state(&data_dir);
+    state.manifest = Some(build_manifest(&DAILY_KEY, NEWEST));
+    write_state_file(&data_dir, &state);
+    updater.refresh(Some(NOW));
+    tokens.send(()).unwrap();
+    wait_for_reply(&mut updater);
+    assert_eq!(memory.take_requests(), [build_binary_url(NEWER)]);
+    let status = updater.status();
+    let newest = UpdateCard::Available {
+        version: NEWEST,
+        can_install: true,
+    };
+    assert_eq!(status.card, newest);
+    assert!(!status.is_install_refused, "{status:?}");
+    assert_eq!(status.install, InstallActivity::Idle);
+    assert!(status.can_start_install());
+}
+
+// Catches a check before the lock of an install that takes the lone .old of a failed rollback in another window for
+// an uninstalled copy, which would leave the folder without nak until the next start
+#[cfg(windows)]
+#[test]
+fn an_install_puts_back_the_lone_old_copy_of_a_failed_rollback_and_swaps() {
+    let dir = TempDir::create("update-install-lone-old");
+    let exe = create_installed_exe(&dir);
+    let source = MemoryReleases::new(&[
+        (MANIFEST_URL, build_manifest(&DAILY_KEY, NEWER)),
+        (&build_binary_url(NEWER), compress_to_vec_zlib(NEW_EXE, 6)),
+    ]);
+    let policy = build_policy(Installation::ThisCopy { exe: exe.clone() });
+    let mut updater = build_updater(&source, policy, None);
+    updater.start(true, Some(NOW));
+    wait_for_reply(&mut updater);
+    assert!(updater.status().can_start_install());
+    let old = exe.with_file_name("nak.exe.old");
+    fs::rename(&exe, &old).unwrap();
+    assert!(updater.install_update());
+    wait_for_reply(&mut updater);
+    assert_eq!(fs::read(&exe).unwrap(), NEW_EXE);
+    assert!(!old.exists());
 }

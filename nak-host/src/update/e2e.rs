@@ -105,7 +105,7 @@ fn format_status_line(status: &UpdateStatus) -> String {
     let checking = u8::from(status.is_checking);
     let controls = [
         status.can_start_install(),
-        status.offers_release_page(),
+        status.format_release_page().is_some(),
         status.can_check(),
     ]
     .map(u8::from);

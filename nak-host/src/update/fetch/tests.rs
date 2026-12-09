@@ -8,6 +8,7 @@ use super::*;
 
 const BINARY: &[u8] = b"the bytes of a nak binary, the bytes of a nak binary";
 const RECORD_BYTES: u64 = 16 * 1024;
+const PADDED_LINE_BYTES: usize = 1021;
 const VERSION: ReleaseVersion = ReleaseVersion {
     major: 0,
     minor: 1,
@@ -328,4 +329,71 @@ fn a_tls_error_inside_an_io_error_reads_as_a_tls_error() {
         map_io_error(error),
         FetchError::Tls(rustls::Error::DecryptError)
     ));
+}
+
+// Catches a certificate for another host whose names, a list the server chose, reach the error line of the updates page
+#[test]
+fn a_certificate_for_another_name_reads_as_a_fixed_text_without_its_names() {
+    let names: Vec<String> = (0..200).map(|index| format!("host-{index}.attacker.example")).collect();
+    let mismatch = rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+        expected: ServerName::try_from("github.com").unwrap(),
+        presented: names,
+    });
+    let text = FetchError::Tls(mismatch).to_string();
+    assert_eq!(text, "TLS error: server certificate is not valid for this host");
+    assert!(!text.contains("attacker"), "{text}");
+}
+
+// Catches framing that pulls many times the signed size past the reader before the sha256 runs, a real 4.48 MB
+// nak-*.zlib becoming about 4.6 GB on the wire, with each size line padded by the spaces httparse takes after its digits
+#[test]
+fn padded_chunk_size_lines_fail_at_the_total_of_the_extensions() {
+    let binary: Vec<u8> = (0..4096_u32)
+        .map(|index| (index.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let zlib = compress_to_vec_zlib(&binary, 1);
+    let target = build_target(&zlib, binary.len());
+    let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    let padding = vec![b' '; PADDED_LINE_BYTES - 3];
+    for &byte in &zlib {
+        response.push(b'1');
+        response.extend_from_slice(&padding);
+        response.extend_from_slice(b"\r\n");
+        response.push(byte);
+        response.extend_from_slice(b"\r\n");
+    }
+    response.extend_from_slice(b"0\r\n\r\n");
+    let mut wire = Some(response);
+    let result = download_target(
+        |_, _| Ok(Cursor::new(wire.take().unwrap())),
+        RELEASE_DOWNLOAD_URL,
+        VERSION,
+        &target,
+    );
+    assert!(
+        matches!(result, Err(FetchError::Http(HttpError::ExtensionsTooLarge))),
+        "{:?}",
+        result.map(|bytes| bytes.len())
+    );
+}
+
+// Catches a 200 without a length that the network cuts, which read as a whole body of the wrong size, a file that
+// differs from its signed target, and kept Install off for that release
+#[test]
+fn a_cut_close_delimited_download_is_a_failure_a_retry_can_pass() {
+    let zlib = compress_to_vec_zlib(BINARY, 6);
+    let target = build_target(&zlib, BINARY.len());
+    let download = |body: &[u8]| {
+        let mut wire = Some([b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".as_slice(), body].concat());
+        download_target(
+            |_, _| Ok(Cursor::new(wire.take().unwrap())),
+            RELEASE_DOWNLOAD_URL,
+            VERSION,
+            &target,
+        )
+    };
+    let error = download(&zlib[..zlib.len() / 2]).unwrap_err();
+    assert!(matches!(error, FetchError::Http(HttpError::Truncated)), "{error:?}");
+    assert!(!error.is_bad_download());
+    assert_eq!(download(&zlib).unwrap(), BINARY);
 }

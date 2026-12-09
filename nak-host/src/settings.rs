@@ -433,6 +433,23 @@ impl SettingsState {
         true
     }
 
+    /// A move of the data folder in another window leaves this window on a folder the next start does not take, the
+    /// `nak-data` folder it removed or the folder of the computer it left, so the window takes the folder of the move.
+    pub fn follow_moved_data_dir(&mut self) -> bool {
+        let (Some(data_dir), Some(move_target)) = (&self.data_dir, &self.move_target) else {
+            return false;
+        };
+        let portable = if data_dir.is_portable() { data_dir } else { move_target };
+        if !portable.is_portable() || data_dir.is_portable() == portable.path.is_dir() {
+            return false;
+        }
+        self.move_target = mem::replace(&mut self.data_dir, self.move_target.take());
+        self.seen_file = SeenFile::Unread;
+        self.read_changed_file();
+        self.scan_crash_reports();
+        true
+    }
+
     pub fn scan_crash_reports(&mut self) -> bool {
         let crashes = self.find_crashes_dir().and_then(|dir| find_crash_reports(&dir));
         let has_changed = crashes != self.crashes;
@@ -498,13 +515,15 @@ impl SettingsState {
         let written = match &self.data_dir {
             Some(data_dir) => {
                 let path = data_dir.path.join(SETTINGS_FILE_NAME);
-                update_atomically(&data_dir.path, SETTINGS_FILE_NAME, false, |current| {
-                    let text = decode_text(current.unwrap_or_default(), &path)
-                        .inspect_err(|_| self.seen_file = SeenFile::Unread)?;
-                    let text = format_lines(&split_lines(text), changes);
-                    let bytes = text.clone().into_bytes();
-                    written_text = Some(text);
-                    Ok(bytes)
+                data_dir.create_unless_portable().and_then(|()| {
+                    update_atomically(&data_dir.path, SETTINGS_FILE_NAME, false, |current| {
+                        let text = decode_text(current.unwrap_or_default(), &path)
+                            .inspect_err(|_| self.seen_file = SeenFile::Unread)?;
+                        let text = format_lines(&split_lines(text), changes);
+                        let bytes = text.clone().into_bytes();
+                        written_text = Some(text);
+                        Ok(bytes)
+                    })
                 })
             }
             None => Err(NO_DATA_DIR_ERROR.to_owned()),
@@ -695,6 +714,7 @@ pub fn write_first_run_answer(dir: &Path) -> Result<(), String> {
         key: FIRST_RUN_KEY,
         value: Some(ANSWERED),
     };
+    create_data_dir(dir)?;
     update_atomically(dir, SETTINGS_FILE_NAME, false, |current| {
         let text = decode_text(current.unwrap_or_default(), &path)?;
         Ok(format_lines(&split_lines(text), &[change]).into_bytes())
@@ -1373,6 +1393,22 @@ pub(crate) mod tests {
         assert!(portable.is_dir());
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
         assert_eq!(find().path, portable);
+    }
+
+    // Catches a setting written in a window whose nak-data folder another window moved to the computer, which made the
+    // folder again beside the program, where the next start finds it first
+    #[test]
+    fn a_setting_written_after_another_window_moved_the_nak_data_folder_does_not_make_it_again() {
+        let root = TempDir::create("settings-moved-portable");
+        let program = root.path.join("program");
+        let portable = build_portable_dir(&program);
+        fs::create_dir_all(&portable).unwrap();
+        let data_dir = find_data_dir(None, None, Some(&program), Some(&root.path.join("home"))).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(data_dir));
+        fs::remove_dir_all(&portable).unwrap();
+        state.apply_action(SettingsAction::ToggleTabDots);
+        assert!(!portable.exists());
+        assert!(state.banner().is_some());
     }
 
     fn ask_first_run(state: &mut SettingsState, home: &Path) {

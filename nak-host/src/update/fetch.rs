@@ -12,12 +12,12 @@ use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 use nak_abi::update::{MAX_CHANGELOG_BYTES, MAX_UPDATE_MANIFEST_BYTES, ReleaseVersion, UpdateTarget};
 use rustls::crypto::ring::default_provider;
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls::{CertificateError, ClientConfig, ClientConnection, StreamOwned};
 use rustls_pki_types::ServerName;
 use rustls_platform_verifier::BuilderVerifierExt;
 use sha2::{Digest, Sha256};
 
-use crate::net::{Host, HttpError, HttpsUrl, ResponseLimits, ResponseReader, is_globally_reachable};
+use crate::net::{Host, HttpError, HttpsUrl, ResponseHead, ResponseLimits, ResponseReader, is_globally_reachable};
 
 pub(crate) const MANIFEST_URL: &str = "https://github.com/nak-labs/nak/releases/latest/download/update-v1";
 pub(crate) const RELEASE_DOWNLOAD_URL: &str = "https://github.com/nak-labs/nak/releases/download";
@@ -73,6 +73,10 @@ impl FetchError {
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            // The names of a certificate for another host are a list the server chose, so they stay out of the page
+            Self::Tls(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => f.write_str("TLS error: server certificate is not valid for this host"),
             Self::Tls(error) => write!(f, "TLS error: {error}"),
             Self::InvalidServerName => f.write_str("server host name is not valid for TLS"),
             Self::Resolve(error) => write!(f, "failed to resolve host: {error}"),
@@ -236,7 +240,8 @@ pub(crate) fn fetch_manifest<R: Read>(
     manifest_url: &str,
 ) -> Result<Vec<u8>, FetchError> {
     let limits = ResponseLimits::for_body(MAX_UPDATE_MANIFEST_BYTES as u64);
-    get_following_redirects(open, HttpsUrl::parse(manifest_url)?, limits)
+    let (_, body) = get_following_redirects(open, HttpsUrl::parse(manifest_url)?, limits)?;
+    Ok(body)
 }
 
 pub(crate) fn download_target<R: Read>(
@@ -247,7 +252,12 @@ pub(crate) fn download_target<R: Read>(
 ) -> Result<Vec<u8>, FetchError> {
     let url = HttpsUrl::parse(&format!("{download_url}/v{version}/nak-{}.zlib", target.triple))?;
     let limits = ResponseLimits::for_body(u64::from(target.compressed_bytes));
-    let zlib = get_following_redirects(open, url, limits)?;
+    let (head, zlib) = get_following_redirects(open, url, limits)?;
+    // A body without a length that ends short of the signed size is a transfer the network cut, which a retry fetches
+    // whole, so it does not count as a file that differs from its signed target
+    if head.is_close_delimited && (zlib.len() as u64) < u64::from(target.compressed_bytes) {
+        return Err(FetchError::Http(HttpError::Truncated));
+    }
     check_download(&zlib, target)
 }
 
@@ -294,7 +304,7 @@ fn get_following_redirects<R: Read>(
     mut open: impl FnMut(&HttpsUrl, &[u8]) -> Result<R, FetchError>,
     mut url: HttpsUrl,
     limits: ResponseLimits,
-) -> Result<Vec<u8>, FetchError> {
+) -> Result<(ResponseHead, Vec<u8>), FetchError> {
     let mut buffer = vec![0; READ_BUFFER_BYTES];
     for _ in 0..=MAX_REDIRECTS {
         let mut stream = open(&url, &url.build_get_request())?;
@@ -310,9 +320,9 @@ fn get_following_redirects<R: Read>(
                 Err(error) => return Err(map_io_error(error)),
             }
         };
-        match (head.status, head.location) {
-            (200, _) => return Ok(body),
-            (301 | 302 | 303 | 307 | 308, Some(location)) => url = url.join(&location)?,
+        match (head.status, &head.location) {
+            (200, _) => return Ok((head, body)),
+            (301 | 302 | 303 | 307 | 308, Some(location)) => url = url.join(location)?,
             (301 | 302 | 303 | 307 | 308, None) => return Err(FetchError::MissingLocation),
             (status, _) => return Err(FetchError::Status(status)),
         }

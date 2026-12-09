@@ -1,0 +1,854 @@
+#![warn(clippy::indexing_slicing)]
+
+//! Closed-loop load generator for `nakd`, in the model of `oha`. Each connection sends one request, waits for the whole
+//! reply, rests for `--think-ms` and sends the next. `--new-conn` opens a fresh connection for every request, which
+//! measures handshakes. A canary is a second run with `--conns 1` and a long `--think-ms`.
+
+use std::error::Error;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::process::ExitCode;
+use std::sync::{Arc, Barrier, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use mio::net::UdpSocket;
+use mio::{Events, Poll, Token};
+use quinn_proto::{ClientConfig, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, ReadError, StreamId};
+use rustls::ClientConnection;
+use rustls_pki_types::ServerName;
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Socket, Type};
+
+use nak_abi::ABI_VERSION;
+use nak_abi::wire::{
+    FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE, Flight1RequestHeader, Flight1ResponseHeader,
+    MUX_FILE_INITIAL_CREDIT, NAK1_WIRE_VERSION, OUTCOME_OK, RequestHeader, ResponseHeader, WIRE_OP_ACTION,
+    WIRE_OP_OPEN_APP, WIRE_OP_QUERY,
+};
+use nak_transport::{
+    MuxEvent, RefusedValidity, SystemClock, TLS_MUX_SCRATCH_BYTES, TlsMux, UDP_RECV_BUFFER_BYTES, UdpPort,
+    build_client_quic_config, build_client_tls_config,
+};
+
+const USAGE: &str = "\
+Usage: loadtest --server <ip:port> [options]
+
+  --server <ip:port>        Address of the nakd to load
+  --server-name <name>      Name checked against the delegation, the IP of --server by default
+  --publisher-key <hex>     Publisher key the delegation must chain to
+  --src <ip>                Local address to send from
+  --transport <quic|tcp>    quic by default
+  --conns <n>               Connections, each with one request in flight, 1 by default
+  --new-conn                Opens a fresh connection for every request
+  --secs <s>                Length of the measured window, 10 by default
+  --warm <s>                Seconds before the window, 1 by default
+  --think-ms <ms>           Rest of a connection between two requests, 0 by default
+  --timeout <s>             Limit of one request, 10 by default
+  --op <open|query|action>  open by default
+  --route <path>            Route of an open, / by default
+  --cached                  Sends the SHA-256 of the image from the first open with every later open
+  --slug <slug>             App of a query or an action
+  --path <path>             Route of a query or an action
+  --body-bytes <n>          Body of an action, 0 by default";
+const USAGE_EXIT_CODE: u8 = 2;
+const PORT: Token = Token(0);
+const RECV_BUDGET: usize = 64;
+const TCP_READ_BYTES: usize = 256 << 10;
+const FLIGHT1_PREFIX_BYTES: usize = 8;
+const RESPONSE_PREFIX_BYTES: usize = 12;
+const BODY_FILL: u8 = 7;
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+fn main() -> ExitCode {
+    let options = match parse_options() {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("loadtest: {error}\n\n{USAGE}");
+            return ExitCode::from(USAGE_EXIT_CODE);
+        }
+    };
+    match run(options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("loadtest: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[rustfmt::skip]
+struct Options {
+    server        : SocketAddr,
+    server_name   : String,
+    publisher_key : Option<[u8; 32]>,
+    src           : Option<IpAddr>,
+    is_quic       : bool,
+    conns         : usize,
+    is_new_conn   : bool,
+    secs          : f64,
+    warm          : f64,
+    think         : Duration,
+    timeout       : Duration,
+    job           : Job,
+}
+
+struct Job {
+    kind: JobKind,
+    body: Bytes,
+}
+
+enum JobKind {
+    Open { route: String, is_cached: bool },
+    Call { wire_op: u8, slug: String, path: String },
+}
+
+impl Job {
+    fn build_head(&self, cached: Option<&[u8; 32]>) -> Vec<u8> {
+        match &self.kind {
+            JobKind::Open { route, .. } => {
+                let header = Flight1RequestHeader {
+                    wire_version: NAK1_WIRE_VERSION,
+                    wire_op: WIRE_OP_OPEN_APP,
+                    flags: 0,
+                    path_len: route.len() as u16,
+                    client_abi_version: ABI_VERSION,
+                    cached_nak_sha256: cached.copied().unwrap_or([0; 32]),
+                };
+                [&header.to_le_bytes()[..], route.as_bytes()].concat()
+            }
+            JobKind::Call { wire_op, slug, path } => {
+                let header = RequestHeader {
+                    wire_version: NAK1_WIRE_VERSION,
+                    wire_op: *wire_op,
+                    slug_len: slug.len() as u16,
+                    path_len: path.len() as u16,
+                    body_len: self.body.len() as u32,
+                    ..RequestHeader::default()
+                };
+                [&header.to_le_bytes()[..], slug.as_bytes(), path.as_bytes()].concat()
+            }
+        }
+    }
+
+    fn is_cached(&self) -> bool {
+        matches!(self.kind, JobKind::Open { is_cached: true, .. })
+    }
+
+    fn find_status(&self, reply: &[u8]) -> Option<Status> {
+        match self.kind {
+            JobKind::Open { .. } => {
+                let header = Flight1ResponseHeader::from_le_bytes(reply.get(..FLIGHT1_PREFIX_BYTES)?.try_into().ok()?);
+                match header.status {
+                    FLIGHT1_NAK_UP_TO_DATE => Some(Status::UpToDate),
+                    FLIGHT1_NAK_FOLLOWS | FLIGHT1_CATALOG_FOLLOWS => Some(Status::Served),
+                    _ => None,
+                }
+            }
+            JobKind::Call { .. } => {
+                let header = ResponseHeader::from_le_bytes(reply.get(..RESPONSE_PREFIX_BYTES)?.try_into().ok()?);
+                (header.outcome == OUTCOME_OK).then_some(Status::Served)
+            }
+        }
+    }
+}
+
+enum Status {
+    Served,
+    UpToDate,
+}
+
+struct Reply {
+    bytes: Vec<u8>,
+    len: usize,
+    keeps_all: bool,
+}
+
+impl Reply {
+    fn new(keeps_all: bool) -> Self {
+        Reply {
+            bytes: Vec::new(),
+            len: 0,
+            keeps_all,
+        }
+    }
+
+    fn take(&mut self, chunk: &[u8]) {
+        self.len += chunk.len();
+        let room = if self.keeps_all {
+            chunk.len()
+        } else {
+            RESPONSE_PREFIX_BYTES.saturating_sub(self.bytes.len()).min(chunk.len())
+        };
+        self.bytes.extend_from_slice(chunk.get(..room).unwrap_or_default());
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    start: Instant,
+    end: Instant,
+}
+
+/// The rest of one connection between two requests, and its first rest, which spreads the connections over one period.
+#[derive(Clone, Copy)]
+struct Pace {
+    think: Duration,
+    offset: Duration,
+}
+
+#[rustfmt::skip]
+#[derive(Default)]
+struct Outcome {
+    latencies   : Vec<f64>,
+    bytes       : u64,
+    failures    : u64,
+    up_to_date  : u64,
+    first_error : Option<String>,
+}
+
+impl Outcome {
+    fn record(&mut self, job: &Job, request_len: usize, result: &Result<Reply, Failure>, latency: Duration) {
+        let status = match result {
+            Ok(reply) => job.find_status(&reply.bytes),
+            Err(_) => None,
+        };
+        match (status, result) {
+            (Some(status), Ok(reply)) => {
+                self.latencies.push(latency.as_secs_f64());
+                self.bytes += (request_len + reply.len) as u64;
+                if matches!(status, Status::UpToDate) {
+                    self.up_to_date += 1;
+                }
+            }
+            (_, Err(error)) => self.fail(error.to_string()),
+            (None, Ok(_)) => self.fail("refused by the server".to_owned()),
+        }
+    }
+
+    fn fail(&mut self, error: String) {
+        self.failures += 1;
+        self.first_error.get_or_insert(error);
+    }
+
+    fn add(&mut self, other: Outcome) {
+        self.latencies.extend(other.latencies);
+        self.bytes += other.bytes;
+        self.failures += other.failures;
+        self.up_to_date += other.up_to_date;
+        if self.first_error.is_none() {
+            self.first_error = other.first_error;
+        }
+    }
+}
+
+enum Connector {
+    Quic(ClientConfig),
+    Tcp(Arc<rustls::ClientConfig>),
+}
+
+impl Connector {
+    fn build(options: &Options) -> Result<Self, Failure> {
+        let refused = Arc::new(RefusedValidity::default());
+        Ok(if options.is_quic {
+            Connector::Quic(build_client_quic_config(
+                options.publisher_key,
+                Arc::new(SystemClock),
+                refused,
+            )?)
+        } else {
+            Connector::Tcp(build_client_tls_config(
+                options.publisher_key,
+                Arc::new(SystemClock),
+                refused,
+            )?)
+        })
+    }
+
+    fn connect(&self, options: &Options) -> Result<Box<dyn Link>, Failure> {
+        Ok(match self {
+            Connector::Quic(config) => Box::new(QuicLink::connect(options, config.clone())?),
+            Connector::Tcp(config) => Box::new(TcpLink::connect(options, config.clone())?),
+        })
+    }
+}
+
+trait Link {
+    fn exchange(
+        &mut self,
+        request: &[u8],
+        head_len: usize,
+        keeps_all: bool,
+        deadline: Instant,
+    ) -> Result<Reply, Failure>;
+    fn rest(&mut self, pause: Duration);
+    fn close(&mut self);
+}
+
+#[rustfmt::skip]
+struct QuicLink {
+    poll        : Poll,
+    events      : Events,
+    port        : UdpPort,
+    endpoint    : Endpoint,
+    handle      : ConnectionHandle,
+    connection  : quinn_proto::Connection,
+    recv_buffer : Vec<u8>,
+    send_buffer : Vec<u8>,
+    lost        : Option<String>,
+}
+
+impl QuicLink {
+    fn connect(options: &Options, config: ClientConfig) -> Result<Self, Failure> {
+        let poll = Poll::new()?;
+        let socket = UdpSocket::bind(SocketAddr::new(find_local_ip(options), 0))?;
+        let port = UdpPort::new(socket, poll.registry(), PORT)?;
+        let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let (handle, connection) = endpoint.connect(Instant::now(), config, options.server, &options.server_name)?;
+        let mut link = QuicLink {
+            poll,
+            events: Events::with_capacity(16),
+            port,
+            endpoint,
+            handle,
+            connection,
+            recv_buffer: vec![0; UDP_RECV_BUFFER_BYTES],
+            send_buffer: Vec::new(),
+            lost: None,
+        };
+        let deadline = Instant::now() + options.timeout;
+        while link.connection.is_handshaking() {
+            if let Some(reason) = link.lost.take() {
+                return Err(reason.into());
+            }
+            if Instant::now() >= deadline {
+                return Err("QUIC handshake timed out".into());
+            }
+            link.turn(deadline);
+        }
+        Ok(link)
+    }
+
+    fn turn(&mut self, limit: Instant) {
+        self.transmit();
+        let wake = self.connection.poll_timeout().map_or(limit, |at| at.min(limit));
+        let _ = self
+            .poll
+            .poll(&mut self.events, Some(wake.saturating_duration_since(Instant::now())));
+        let now = Instant::now();
+        let QuicLink {
+            port,
+            endpoint,
+            connection,
+            recv_buffer,
+            ..
+        } = self;
+        let mut response = Vec::new();
+        port.receive_bounded(recv_buffer, RECV_BUDGET, |addr, dst_ip, ecn, datagram| {
+            response.clear();
+            if let Some(DatagramEvent::ConnectionEvent(_, event)) =
+                endpoint.handle(now, addr, dst_ip, ecn, datagram, &mut response)
+            {
+                connection.handle_event(event);
+            }
+        });
+        if self.connection.poll_timeout().is_some_and(|at| at <= now) {
+            self.connection.handle_timeout(now);
+        }
+        while let Some(event) = self.connection.poll_endpoint_events() {
+            if let Some(event) = self.endpoint.handle_event(self.handle, event) {
+                self.connection.handle_event(event);
+            }
+        }
+        while let Some(event) = self.connection.poll() {
+            if let quinn_proto::Event::ConnectionLost { reason } = event {
+                self.lost = Some(reason.to_string());
+            }
+        }
+    }
+
+    fn transmit(&mut self) {
+        loop {
+            self.port.flush_blocked();
+            if self.port.has_blocked() {
+                break;
+            }
+            self.send_buffer.clear();
+            let max_datagrams = self.port.max_datagrams();
+            let Some(transmit) = self
+                .connection
+                .poll_transmit(Instant::now(), max_datagrams, &mut self.send_buffer)
+            else {
+                break;
+            };
+            let bytes = self.send_buffer.get(..transmit.size).unwrap_or_default();
+            if !self.port.send(transmit, bytes) {
+                break;
+            }
+        }
+        self.port.rearm(self.poll.registry(), PORT);
+    }
+
+    fn read(&mut self, id: StreamId, reply: &mut Reply) -> Result<bool, Failure> {
+        let mut recv = self.connection.recv_stream(id);
+        let mut chunks = recv.read(true)?;
+        let mut result = Ok(false);
+        loop {
+            match chunks.next(usize::MAX) {
+                Ok(Some(chunk)) => reply.take(&chunk.bytes),
+                Ok(None) => {
+                    result = Ok(true);
+                    break;
+                }
+                Err(ReadError::Blocked) => break,
+                Err(error) => {
+                    result = Err(error.into());
+                    break;
+                }
+            }
+        }
+        let _ = chunks.finalize();
+        result
+    }
+}
+
+impl Link for QuicLink {
+    fn exchange(&mut self, request: &[u8], _: usize, keeps_all: bool, deadline: Instant) -> Result<Reply, Failure> {
+        let id = self
+            .connection
+            .streams()
+            .open(Dir::Bi)
+            .ok_or("the server refused a new stream")?;
+        let mut sent = 0;
+        let mut is_finished = false;
+        let mut reply = Reply::new(keeps_all);
+        loop {
+            if !is_finished {
+                let mut stream = self.connection.send_stream(id);
+                sent += stream.write(request.get(sent..).unwrap_or_default()).unwrap_or(0);
+                if sent == request.len() {
+                    is_finished = stream.finish().is_ok();
+                }
+            }
+            if self.read(id, &mut reply)? {
+                return Ok(reply);
+            }
+            if let Some(reason) = self.lost.take() {
+                return Err(reason.into());
+            }
+            if Instant::now() >= deadline {
+                return Err("request timed out".into());
+            }
+            self.turn(deadline);
+        }
+    }
+
+    /// Keeps the connection served for `pause`, so its acknowledgements and timers run on time.
+    fn rest(&mut self, pause: Duration) {
+        let end = Instant::now() + pause;
+        while Instant::now() < end {
+            self.turn(end);
+        }
+    }
+
+    fn close(&mut self) {
+        self.connection.close(Instant::now(), 0u32.into(), Bytes::new());
+        self.transmit();
+    }
+}
+
+#[rustfmt::skip]
+struct TcpLink {
+    socket  : TcpStream,
+    mux     : TlsMux,
+    scratch : Vec<u8>,
+    buffer  : Vec<u8>,
+    events  : Vec<MuxEvent>,
+}
+
+impl TcpLink {
+    fn connect(options: &Options, config: Arc<rustls::ClientConfig>) -> Result<Self, Failure> {
+        let socket = Socket::new(Domain::for_address(options.server), Type::STREAM, None)?;
+        if let Some(src) = options.src {
+            socket.bind(&SocketAddr::new(src, 0).into())?;
+        }
+        socket.connect_timeout(&options.server.into(), options.timeout)?;
+        let socket: TcpStream = socket.into();
+        socket.set_nodelay(true)?;
+        socket.set_read_timeout(Some(options.timeout))?;
+        socket.set_write_timeout(Some(options.timeout))?;
+        let name = ServerName::try_from(options.server_name.clone())?;
+        let mut link = TcpLink {
+            socket,
+            mux: TlsMux::new(ClientConnection::new(config, name)?, Instant::now()),
+            scratch: vec![0; TLS_MUX_SCRATCH_BYTES],
+            buffer: vec![0; TCP_READ_BYTES],
+            events: Vec::new(),
+        };
+        while !link.mux.is_ready() {
+            link.write_and_read()?;
+        }
+        link.events.clear();
+        Ok(link)
+    }
+
+    fn write_and_read(&mut self) -> Result<(), Failure> {
+        self.mux.write_tls(&mut self.scratch, &mut self.socket)?;
+        let n = self.socket.read(&mut self.buffer)?;
+        if n == 0 {
+            return Err("TCP connection closed".into());
+        }
+        let bytes = self.buffer.get(..n).unwrap_or_default();
+        self.mux
+            .feed_tls(bytes, Instant::now(), &mut self.events)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(())
+    }
+}
+
+impl Link for TcpLink {
+    fn exchange(
+        &mut self,
+        request: &[u8],
+        head_len: usize,
+        keeps_all: bool,
+        deadline: Instant,
+    ) -> Result<Reply, Failure> {
+        let (head, body) = request
+            .split_at_checked(head_len)
+            .ok_or("request shorter than its head")?;
+        let id = self
+            .mux
+            .mux_mut()
+            .open_stream(head.to_vec(), MUX_FILE_INITIAL_CREDIT, body.is_empty())
+            .ok_or("the server refused a new stream")?;
+        if !body.is_empty() {
+            self.mux.mux_mut().send_data(id, Bytes::copy_from_slice(body), true);
+        }
+        let mut reply = Reply::new(keeps_all);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("request timed out".into());
+            }
+            self.socket.set_read_timeout(Some(remaining))?;
+            self.write_and_read()?;
+            for event in self.events.drain(..) {
+                match event {
+                    MuxEvent::Headers { stream_id, payload } | MuxEvent::Data { stream_id, payload }
+                        if stream_id == id =>
+                    {
+                        reply.take(&payload);
+                        let count = payload.len() as u32;
+                        self.mux.mux_mut().handle_bytes_consumed(
+                            id,
+                            count,
+                            MUX_FILE_INITIAL_CREDIT,
+                            false,
+                            Instant::now(),
+                        );
+                    }
+                    MuxEvent::Fin { stream_id } if stream_id == id => return Ok(reply),
+                    MuxEvent::Reset { stream_id, .. } if stream_id == id => return Err("stream reset".into()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn rest(&mut self, pause: Duration) {
+        thread::sleep(pause);
+    }
+
+    fn close(&mut self) {
+        self.mux.close();
+        let _ = self.mux.write_tls(&mut self.scratch, &mut self.socket);
+    }
+}
+
+fn parse_options() -> Result<Option<Options>, Failure> {
+    let mut server = None;
+    let mut server_name = None;
+    let mut publisher_key = None;
+    let mut src = None;
+    let mut is_quic = true;
+    let mut conns = 1;
+    let mut is_new_conn = false;
+    let mut secs: f64 = 10.0;
+    let mut warm = 1.0;
+    let mut think_ms = 0.0;
+    let mut timeout_secs = 10.0;
+    let mut op = String::from("open");
+    let mut route = String::from("/");
+    let mut is_cached = false;
+    let mut slug = String::new();
+    let mut path = String::new();
+    let mut body_bytes = 0;
+    let mut args = std::env::args().skip(1);
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--new-conn" => is_new_conn = true,
+            "--cached" => is_cached = true,
+            _ => {
+                let value = args.next().ok_or_else(|| format!("{flag} takes a value"))?;
+                match flag.as_str() {
+                    "--server" => server = Some(value.parse::<SocketAddr>()?),
+                    "--server-name" => server_name = Some(value),
+                    "--publisher-key" => publisher_key = Some(parse_key(&value)?),
+                    "--src" => src = Some(value.parse::<IpAddr>()?),
+                    "--transport" => {
+                        is_quic = match value.as_str() {
+                            "quic" => true,
+                            "tcp" => false,
+                            other => return Err(format!("unknown transport {other}").into()),
+                        }
+                    }
+                    "--conns" => conns = value.parse::<usize>()?.max(1),
+                    "--secs" => secs = value.parse()?,
+                    "--warm" => warm = value.parse()?,
+                    "--think-ms" => think_ms = value.parse()?,
+                    "--timeout" => timeout_secs = value.parse()?,
+                    "--op" => op = value,
+                    "--route" => route = value,
+                    "--slug" => slug = value,
+                    "--path" => path = value,
+                    "--body-bytes" => body_bytes = value.parse()?,
+                    other => return Err(format!("unknown flag {other}").into()),
+                }
+            }
+        }
+    }
+    let server: SocketAddr = server.ok_or("--server is required")?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err("--secs takes a number above 0".into());
+    }
+    let kind = match op.as_str() {
+        "open" => JobKind::Open { route, is_cached },
+        "query" => JobKind::Call {
+            wire_op: WIRE_OP_QUERY,
+            slug,
+            path,
+        },
+        "action" => JobKind::Call {
+            wire_op: WIRE_OP_ACTION,
+            slug,
+            path,
+        },
+        other => return Err(format!("unknown op {other}").into()),
+    };
+    Ok(Some(Options {
+        server,
+        server_name: server_name.unwrap_or_else(|| server.ip().to_string()),
+        publisher_key,
+        src,
+        is_quic,
+        conns,
+        is_new_conn,
+        secs,
+        warm,
+        think: Duration::try_from_secs_f64(think_ms / 1e3)?,
+        timeout: Duration::try_from_secs_f64(timeout_secs)?,
+        job: Job {
+            kind,
+            body: Bytes::from(vec![BODY_FILL; body_bytes]),
+        },
+    }))
+}
+
+fn parse_key(hex: &str) -> Result<[u8; 32], Failure> {
+    let mut key = [0; 32];
+    if hex.len() != key.len() * 2 {
+        return Err("--publisher-key takes 64 hex digits".into());
+    }
+    for (index, byte) in key.iter_mut().enumerate() {
+        let digits = hex
+            .get(index * 2..index * 2 + 2)
+            .ok_or("--publisher-key takes hex digits")?;
+        *byte = u8::from_str_radix(digits, 16)?;
+    }
+    Ok(key)
+}
+
+fn run(options: Options) -> Result<(), Failure> {
+    raise_timer_resolution();
+    let options = Arc::new(options);
+    let barrier = Arc::new(Barrier::new(options.conns + 1));
+    let window = Arc::new(Mutex::new(None::<Window>));
+    let mut workers = Vec::with_capacity(options.conns);
+    for index in 0..options.conns {
+        let pace = Pace {
+            think: options.think,
+            offset: options.think.mul_f64(index as f64 / options.conns as f64),
+        };
+        let (options, barrier, window) = (options.clone(), barrier.clone(), window.clone());
+        workers.push(thread::spawn(move || run_worker(&options, pace, &barrier, &window)));
+    }
+    barrier.wait();
+    let start = Instant::now() + Duration::try_from_secs_f64(options.warm)?;
+    let end = start + Duration::try_from_secs_f64(options.secs)?;
+    *window.lock().unwrap_or_else(PoisonError::into_inner) = Some(Window { start, end });
+    barrier.wait();
+    let mut total = Outcome::default();
+    for worker in workers {
+        total.add(worker.join().map_err(|_| "a worker panicked")?);
+    }
+    println!("{}", format_summary(&options, &mut total));
+    Ok(())
+}
+
+fn run_worker(options: &Options, pace: Pace, barrier: &Barrier, window: &Mutex<Option<Window>>) -> Outcome {
+    let mut outcome = Outcome::default();
+    let connector = Connector::build(options);
+    let mut link = match &connector {
+        Ok(connector) if !options.is_new_conn => connector.connect(options).ok(),
+        _ => None,
+    };
+    barrier.wait();
+    barrier.wait();
+    let window = window.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or(Window {
+        start: Instant::now(),
+        end: Instant::now(),
+    });
+    let connector = match connector {
+        Ok(connector) => connector,
+        Err(error) => {
+            outcome.fail(error.to_string());
+            return outcome;
+        }
+    };
+    rest(&mut link, pace.offset);
+    let mut cached = None;
+    while Instant::now() < window.end {
+        let keeps_all = options.job.is_cached() && cached.is_none();
+        let head = options.job.build_head(cached.as_ref());
+        let request = [&head[..], &options.job.body[..]].concat();
+        let started = Instant::now();
+        let result = exchange(
+            &mut link,
+            &connector,
+            options,
+            &request,
+            head.len(),
+            keeps_all,
+            started + options.timeout,
+        );
+        let ended = Instant::now();
+        if ended >= window.end {
+            break;
+        }
+        if ended >= window.start {
+            outcome.record(&options.job, request.len(), &result, ended - started);
+        }
+        if keeps_all && let Ok(reply) = &result {
+            cached = find_image_sha256(&reply.bytes);
+        }
+        rest(
+            &mut link,
+            pace.think.min(window.end.saturating_duration_since(Instant::now())),
+        );
+    }
+    if let Some(mut link) = link {
+        link.close();
+    }
+    outcome
+}
+
+/// Sends one request on the open link, or on a new one when it is closed, and keeps the link open for the next request
+/// unless `--new-conn` is given or the request failed.
+fn exchange(
+    link: &mut Option<Box<dyn Link>>,
+    connector: &Connector,
+    options: &Options,
+    request: &[u8],
+    head_len: usize,
+    keeps_all: bool,
+    deadline: Instant,
+) -> Result<Reply, Failure> {
+    let mut current = match link.take() {
+        Some(current) => current,
+        None => connector.connect(options)?,
+    };
+    let result = current.exchange(request, head_len, keeps_all, deadline);
+    if result.is_ok() && !options.is_new_conn {
+        *link = Some(current);
+    } else {
+        current.close();
+    }
+    result
+}
+
+fn rest(link: &mut Option<Box<dyn Link>>, pause: Duration) {
+    match link {
+        Some(link) => link.rest(pause),
+        None => thread::sleep(pause),
+    }
+}
+
+fn find_local_ip(options: &Options) -> IpAddr {
+    match (options.src, options.server) {
+        (Some(src), _) => src,
+        (None, SocketAddr::V4(_)) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        (None, SocketAddr::V6(_)) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    }
+}
+
+fn find_image_sha256(reply: &[u8]) -> Option<[u8; 32]> {
+    let header = Flight1ResponseHeader::from_le_bytes(reply.get(..FLIGHT1_PREFIX_BYTES)?.try_into().ok()?);
+    if header.status != FLIGHT1_NAK_FOLLOWS {
+        return None;
+    }
+    let start = FLIGHT1_PREFIX_BYTES + usize::from(header.slug_len);
+    let image = reply.get(start..start + header.nak_len as usize)?;
+    Some(Sha256::digest(image).into())
+}
+
+fn format_summary(options: &Options, total: &mut Outcome) -> String {
+    total.latencies.sort_by(f64::total_cmp);
+    let done = total.latencies.len();
+    let pick = |quantile: f64| {
+        let index = ((done as f64 * quantile) as usize).min(done.saturating_sub(1));
+        total.latencies.get(index).copied().unwrap_or(0.0) * 1e3
+    };
+    let mut line = format!(
+        "loadtest transport={} conns={} new_conn={} secs={} done={done} failures={} up_to_date={} rps={:.1} \
+         mib_s={:.2} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3}",
+        if options.is_quic { "quic" } else { "tcp" },
+        options.conns,
+        options.is_new_conn,
+        options.secs,
+        total.failures,
+        total.up_to_date,
+        done as f64 / options.secs,
+        total.bytes as f64 / f64::from(1 << 20) / options.secs,
+        pick(0.5),
+        pick(0.95),
+        pick(0.99),
+        total.latencies.last().copied().unwrap_or(0.0) * 1e3,
+    );
+    if let Some(error) = &total.first_error {
+        line.push_str(&format!(" first_error=\"{error}\""));
+    }
+    line
+}
+
+#[cfg(windows)]
+fn raise_timer_resolution() {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+    }
+    // The waits of a QUIC connection between two packets are shorter than the default 15.6 ms tick of Windows.
+    unsafe {
+        timeBeginPeriod(1);
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_timer_resolution() {}

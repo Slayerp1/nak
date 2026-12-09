@@ -246,7 +246,7 @@ Window resizes, wheel scrolling, and regular mouse movement do **not** run your 
 
 ### Typography and fonts
 
-`Style::font_size(px)` accepts sizes from `1` to `1023` pixels (0 defaults to 14 px) and supports `bold`, `italic`, `mono`, `underline`, and `strikethrough`. The client ships with embedded **Inter 4.1** and **Cascadia Mono** covering Latin, Greek, and built-in `icon::*` glyphs, and automatically falls back to OS system fonts (DirectWrite on Windows, fontconfig on Linux) for other scripts and symbols.
+`Style::font_size(px)` accepts sizes from `1` to `1023` pixels (0 defaults to 14 px) and supports `bold`, `italic`, `mono`, `underline`, and `strikethrough`. The client ships with embedded **Inter 4.1** and **Cascadia Mono** covering Latin, Greek, and built-in `icon::*` glyphs, and automatically falls back to OS system fonts (DirectWrite on Windows, fontconfig on Linux) for other scripts and symbols. Fallback lookups share a 16 ms budget per frame and cache for the process. On Linux, the first page in a new script can reflow over a few frames while lookups finish.
 
 ## Common Patterns
 

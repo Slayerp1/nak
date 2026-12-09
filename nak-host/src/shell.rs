@@ -385,9 +385,11 @@ impl Shell {
         });
     }
 
-    /// Sets the time the Views of a frame may rasterize new glyphs for, which a Shell with no window draws with no limit.
+    /// Sets the time the Views of a frame may rasterize new glyphs for, which a Shell with no window draws with no limit, and
+    /// the time each frame may query the system for, from the opening frame on.
     pub fn set_view_bake_budget(&mut self, budget: Option<Duration>) {
         self.view_bake_budget = budget;
+        self.fonts.set_query_budget(budget);
     }
 
     /// The scale of the chrome, which is the scale of the display at the interface zoom.

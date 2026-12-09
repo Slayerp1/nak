@@ -342,12 +342,14 @@ impl App {
                 self.is_x11 = matches!(raw, RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_));
                 desktop::watch_window_messages(raw);
             }
+            // @SECURITY The queries of the opening frame to the system take the budget of every frame, so a local file that
+            // names many fonts defers them to later frames
+            self.shell.set_view_bake_budget(Some(VIEW_BAKE_BUDGET));
             self.shell.render_opening_frame(size.width, size.height);
             self.timer.mark("guest_first_frame");
             self.shell.bake_opening_glyphs(size.width, size.height);
             self.timer.mark("opening_glyphs");
             self.shell.set_render_deadlines(Some(MIN_RENDER_DEADLINE));
-            self.shell.set_view_bake_budget(Some(VIEW_BAKE_BUDGET));
         }
         let startup = worker.join();
         let window = window?;

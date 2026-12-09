@@ -11309,6 +11309,60 @@ fn queries_past_the_budget_wait_for_later_frames_and_every_view_solves_again_unt
     );
 }
 
+// Catches an opening frame that asks the system with no budget, and an opening solve whose `.notdef` widths stay
+#[test]
+fn a_local_file_opens_under_the_query_budget_and_draws_its_fonts_on_later_frames() {
+    let scripts: String = build_script_text(1).chars().take(2).collect();
+    let queries = Rc::new(RefCell::new(Vec::new()));
+    let open_scripts = |files: &GuestFiles, budget| {
+        let root = UiElement {
+            parent_index: u32::MAX,
+            layout_flags: CONTAINER_COL | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+            ..UiElement::default()
+        };
+        let text = UiElement {
+            parent_index: 0,
+            font_size: 16,
+            text_color: 0xFFFF_FFFF,
+            text_len: scripts.len() as u32,
+            ..UiElement::default()
+        };
+        fs::write(&files.paths[0], build_static_frame_image(&[root, text], &scripts)).unwrap();
+        let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+        let system = create_machine_system(SCRIPT_FIRSTS.len(), &queries);
+        shell.fonts = HostFonts::with_system(GLYPH_PAGE_BYTES, system);
+        shell.set_view_bake_budget(budget);
+        shell.render_opening_frame(1280, 800);
+        shell.bake_opening_glyphs(1280, 800);
+        shell
+    };
+    let files = [
+        GuestFiles::write("opening_query_budget_fresh", 1),
+        GuestFiles::write("opening_query_budget_zero", 1),
+    ];
+    let mut fresh = open_scripts(&files[0], None);
+    let mut fresh_buffers = FrameBuffers::new();
+    let fresh_frame = fresh_buffers.draw(&mut fresh);
+    queries.borrow_mut().clear();
+    let mut shell = open_scripts(&files[1], Some(Duration::ZERO));
+    assert_eq!(queries.borrow().len(), 1);
+    assert!(shell.has_redraw_request());
+    let mut buffers = FrameBuffers::new();
+    let mut frame = buffers.draw(&mut shell);
+    let mut frames = 1;
+    while shell.has_redraw_request() {
+        assert!(frames < QUERY_BUDGET_FRAMES, "the opening took {frames} frames");
+        frame = buffers.draw(&mut shell);
+        frames += 1;
+    }
+    assert_eq!(shell.view(0).solver().node_rect(1), fresh.view(0).solver().node_rect(1));
+    let window = ClipRect::from_viewport(0, 0, 1280, 800);
+    assert_eq!(
+        collect_glyphs_inside(&buffers, frame.primitive_count, window),
+        collect_glyphs_inside(&fresh_buffers, fresh_frame.primitive_count, window)
+    );
+}
+
 #[test]
 #[ignore]
 fn measure_shell_frame_with_eight_tabs_and_four_panes() {

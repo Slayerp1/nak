@@ -174,14 +174,18 @@ impl HostFonts {
         }
     }
 
-    /// Starts the frame `frame` of the renderer with the bake budget of its Views, which bounds its queries to the system
-    /// too, and drops every size of the metrics when a block of the frame before went past their limit.
+    /// Starts the frame `frame` of the renderer with the bake budget of its Views and a new clock for its queries to the
+    /// system, and drops every size of the metrics when a block of the frame before went past their limit.
     pub fn start_frame(&mut self, frame: u64, bake_budget: Option<Duration>) {
         if self.metrics.kept_blocks.get() > KEPT_BLOCKS {
             self.metrics.drop_sizes();
         }
         self.glyphs.start_frame(frame, bake_budget);
-        self.glyphs.fallback.borrow_mut().start_frame(bake_budget);
+        self.glyphs.fallback.borrow_mut().start_frame();
+    }
+
+    pub fn set_query_budget(&mut self, budget: Option<Duration>) {
+        self.glyphs.fallback.borrow_mut().query_budget = budget;
     }
 
     pub fn restart_query_clock(&mut self) {
@@ -373,30 +377,30 @@ impl AdvanceTable {
         let mut fallback = self.fallback.borrow_mut();
         let fallback_block = match face_units {
             Some(units) if units[index] != UNRESOLVED => fallback.find_block(face, block),
-            _ => Some(fallback.resolve(face, codepoint)),
+            // @PERF A query past the budget leaves the table as it is, so a later measure does not rebuild a block
+            _ => match fallback.resolve(face, codepoint) {
+                Some(resolved) => Some(resolved),
+                None => return self.notdef,
+            },
         };
         let measure = |index| calculate_advance(self.scale, self.notdef, face_units, fallback_block, index);
         let block = block as usize;
-        let is_new_block = self.blocks.get(block).is_none_or(Option::is_none);
-        let advance = if block >= CACHED_BLOCK_END as usize {
-            measure(index)
-        } else if is_new_block && self.kept_blocks.get() >= KEPT_BLOCKS {
-            self.kept_blocks.set(KEPT_BLOCKS + 1);
-            measure(index)
-        } else {
-            if is_new_block {
-                self.kept_blocks.set(self.kept_blocks.get() + 1);
+        if block >= CACHED_BLOCK_END as usize {
+            return measure(index);
+        }
+        if self.blocks.get(block).is_none_or(Option::is_none) {
+            if self.kept_blocks.get() >= KEPT_BLOCKS {
+                self.kept_blocks.set(KEPT_BLOCKS + 1);
+                return measure(index);
             }
-            let advances = Box::new(array::from_fn(measure));
-            if self.blocks.len() <= block {
-                self.blocks.reserve_exact(block + 1 - self.blocks.len());
-                self.blocks.resize_with(block + 1, || None);
-            }
-            self.blocks[block].insert(advances)[index]
-        };
-        // @INVARIANT A query past the budget of the frame leaves its codepoint unresolved, and the block keeps the -1, so the
-        // codepoint measures `.notdef` until a later frame asks the system
-        if advance == UNRESOLVED { self.notdef } else { advance }
+            self.kept_blocks.set(self.kept_blocks.get() + 1);
+        }
+        let advances = Box::new(array::from_fn(measure));
+        if self.blocks.len() <= block {
+            self.blocks.reserve_exact(block + 1 - self.blocks.len());
+            self.blocks.resize_with(block + 1, || None);
+        }
+        self.blocks[block].insert(advances)[index]
     }
 }
 
@@ -651,8 +655,7 @@ impl FallbackState {
         }
     }
 
-    fn start_frame(&mut self, budget: Option<Duration>) {
-        self.query_budget = budget;
+    fn start_frame(&mut self) {
         self.restart_query_clock();
         self.deferred_queries = 0;
     }
@@ -668,24 +671,23 @@ impl FallbackState {
         Some(&blocks[at].1)
     }
 
-    fn resolve(&mut self, face: usize, codepoint: u32) -> &FallbackBlock {
+    fn resolve(&mut self, face: usize, codepoint: u32) -> Option<&FallbackBlock> {
         let block = codepoint >> BLOCK_SHIFT;
-        let blocks = &mut self.faces[face];
-        let at = match blocks.binary_search_by_key(&block, |&(block, _)| block) {
-            Ok(at) => at,
-            Err(at) => {
-                blocks.insert(at, (block, Box::new(FallbackBlock::new())));
-                at
-            }
-        };
-        if blocks[at].1.slots[codepoint as usize % BLOCK_CODEPOINTS] == UNRESOLVED_SLOT {
-            if self.is_past_query_budget() {
-                self.deferred_queries += 1;
-            } else {
-                self.ask_system(face, at, codepoint);
-            }
+        let index = codepoint as usize % BLOCK_CODEPOINTS;
+        let found = self.faces[face].binary_search_by_key(&block, |&(block, _)| block);
+        let is_resolved = found.is_ok_and(|at| self.faces[face][at].1.slots[index] != UNRESOLVED_SLOT);
+        if !is_resolved && self.is_past_query_budget() {
+            self.deferred_queries += 1;
+            return None;
         }
-        &self.faces[face][at].1
+        let at = found.unwrap_or_else(|at| {
+            self.faces[face].insert(at, (block, Box::new(FallbackBlock::new())));
+            at
+        });
+        if !is_resolved {
+            self.ask_system(face, at, codepoint);
+        }
+        Some(&self.faces[face][at].1)
     }
 
     // @SECURITY The time starts at the first query after the clock starts, which always runs, so a budget of zero moves one
@@ -906,9 +908,8 @@ impl GlyphBaker {
             Some(glyph_id) => (face, glyph_id, None),
             None if !ch.is_control() => {
                 let mut fallback = fallback.borrow_mut();
-                let block = fallback.resolve(face_index, codepoint);
+                let block = fallback.resolve(face_index, codepoint)?;
                 match block.slots[codepoint as usize % BLOCK_CODEPOINTS] {
-                    UNRESOLVED_SLOT => return None,
                     NO_FONT_SLOT => (face, GlyphId::NOTDEF, None),
                     slot => {
                         let font = &fallback.fonts[usize::from(slot) - 1];
@@ -2105,21 +2106,54 @@ mod tests {
         );
     }
 
-    // Catches a deferred query measured as -1 on a cold path, and a deferred glyph left unmarked or unbaked the next frame
+    // Catches a deferred character that inserts a block of the system or rebuilds the table of its size on each measure
     #[test]
-    fn a_deferred_query_measures_notdef_on_every_cold_path_and_its_glyph_waits_for_the_next_frame() {
+    fn a_deferred_character_measures_notdef_without_a_block_and_its_glyph_waits_for_the_next_frame() {
         let (system, queries) = create_counted_system(answer_with_embedded_font);
         let mut glyphs = BakedGlyphs::with_system(system);
         let mut mono = BakedGlyphs::with_system(create_empty_system());
-        let mut blocks = collect_cascadia_only_codepoints();
-        blocks.dedup_by_key(|codepoint| *codepoint >> BLOCK_SHIFT);
-        let [asked, deferred] = [blocks[0], blocks[1]].map(|codepoint| char::from_u32(codepoint).unwrap());
+        let asked = find_cascadia_only_char(BOX_DRAWING_BLOCK);
+        let deferred = find_cascadia_only_char(BLOCK_ELEMENTS_BLOCK);
+        let inter = read_face(0).font.charmap();
+        let mapped = (BLOCK_ELEMENTS_BLOCK..BLOCK_ELEMENTS_BLOCK + BLOCK_CODEPOINTS as u32)
+            .find(|&codepoint| inter.map(codepoint).is_some())
+            .and_then(char::from_u32)
+            .unwrap();
+        let unmeasured = (collect_cascadia_only_codepoints().into_iter())
+            .find(|&codepoint| {
+                ![asked, deferred]
+                    .map(|ch| u32::from(ch) >> BLOCK_SHIFT)
+                    .contains(&(codepoint >> BLOCK_SHIFT))
+            })
+            .and_then(char::from_u32)
+            .unwrap();
+        let find_table_block = |glyphs: &mut BakedGlyphs, ch: char| {
+            let blocks = &glyphs.fonts.metrics.find_size(16).blocks;
+            let block = blocks
+                .get((u32::from(ch) >> BLOCK_SHIFT) as usize)
+                .and_then(Option::as_ref);
+            block.map(|advances| advances.as_ptr())
+        };
+        glyphs.fonts.set_query_budget(Some(Duration::ZERO));
         glyphs.fonts.start_frame(1, Some(Duration::ZERO));
         let notdef = glyphs.fonts.metrics.find_size(16).notdef;
         assert_eq!(glyphs.measure(asked, 16), mono.measure(asked, FONT_MONO | 16));
-        assert_eq!(glyphs.measure('\u{E0100}', 16), notdef);
-        glyphs.fonts.metrics.kept_blocks.set(KEPT_BLOCKS);
-        assert_eq!(glyphs.measure(deferred, 16), notdef);
+        glyphs.measure(mapped, 16);
+        let table_block = find_table_block(&mut glyphs, deferred);
+        let kept_blocks = glyphs.fonts.metrics.kept_blocks.get();
+        for _ in 0..3 {
+            assert_eq!(glyphs.measure(deferred, 16), notdef);
+            assert_eq!(glyphs.measure(unmeasured, 16), notdef);
+        }
+        assert!(table_block.is_some());
+        assert_eq!(find_table_block(&mut glyphs, deferred), table_block);
+        assert_eq!(find_table_block(&mut glyphs, unmeasured), None);
+        assert_eq!(glyphs.fonts.metrics.kept_blocks.get(), kept_blocks);
+        let fallback = glyphs.fonts.glyphs.fallback.borrow();
+        for ch in [deferred, unmeasured] {
+            assert!(fallback.find_block(0, u32::from(ch) >> BLOCK_SHIFT).is_none());
+        }
+        drop(fallback);
         assert!(glyphs.bake(deferred, 16, 0).is_none());
         assert!(glyphs.fonts.glyphs.has_missing_glyphs());
         assert!(glyphs.fonts.deferred_query_count() > 0);

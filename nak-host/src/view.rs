@@ -1856,6 +1856,7 @@ impl View {
     pub fn solve_unseen(&mut self, view_rect: ClipRect, fonts: &mut HostFonts, out_primitives: &mut [GpuPrimitive]) {
         let field = self.input.field_edit.as_ref();
         let focused_field = field.map(|field| field.edit.to_focused_field(field.id));
+        let deferred_queries = fonts.deferred_query_count();
         let solved = self.solver.solve_with_target(
             view_rect,
             &self.input.scrolls,
@@ -1870,6 +1871,7 @@ impl View {
         if solved.target.is_some() {
             self.solver.clear_solve();
         }
+        self.has_deferred_font_query |= fonts.deferred_query_count() != deferred_queries;
     }
 
     /// Places the raw pictures of the last solve and stages their pixels, and points each encoded picture at the GPU image

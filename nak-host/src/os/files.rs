@@ -1,15 +1,15 @@
 //! Host operating system boundary for the folder of user data, the file manager and the handlers of addresses.
 //! Finds the data home and the downloads folder of the platform, reads the account that owns a folder, restricts the data
-//! folder and its files to the owner on Linux, hands a file or folder to the file manager, and opens an address of the
-//! web or of mail in the handler of the system.
+//! folder and its files to the owner on Linux, tells a sharing violation of Windows from other file errors, hands a file
+//! or folder to the file manager, and opens an address of the web or of mail in the handler of the system.
 
 use std::thread;
 
 use crate::link::external::{MAIL_SCHEME, WEB_SCHEME, is_printable_ascii};
 
 pub use os::{
-    find_data_home, find_downloads_dir, find_marked_files, open_in_shell, read_dir_owner, restrict_dir_to_owner,
-    restrict_file_to_owner,
+    find_data_home, find_downloads_dir, find_marked_files, is_sharing_violation, open_in_shell, read_dir_owner,
+    restrict_dir_to_owner, restrict_file_to_owner,
 };
 #[cfg(test)]
 pub use test_opener::take_opened_urls;
@@ -94,7 +94,7 @@ mod os {
     use std::path::{Path, PathBuf};
     use std::{ptr, slice};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SHARING_VIOLATION, LocalFree};
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         EqualSid, GetLengthSid, GetTokenInformation, IsWellKnownSid, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
@@ -191,6 +191,11 @@ mod os {
 
     pub fn restrict_dir_to_owner(builder: &mut DirBuilder) -> &mut DirBuilder {
         builder
+    }
+
+    /// std leaves a sharing violation without a kind, so only its code tells it apart.
+    pub fn is_sharing_violation(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
     }
 
     pub fn open_in_shell(path: &Path) -> Result<(), String> {
@@ -412,6 +417,7 @@ mod os {
 mod os {
     use std::ffi::CStr;
     use std::fs::{self, DirBuilder, OpenOptions};
+    use std::io;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -475,6 +481,10 @@ mod os {
 
     pub fn restrict_dir_to_owner(builder: &mut DirBuilder) -> &mut DirBuilder {
         builder.mode(OWNER_DIR_MODE)
+    }
+
+    pub fn is_sharing_violation(_error: &io::Error) -> bool {
+        false
     }
 
     pub fn open_in_shell(path: &Path) -> Result<(), String> {

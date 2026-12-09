@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::os::files::{
-    FolderOwner, find_downloads_dir, find_marked_files, read_dir_owner, restrict_dir_to_owner, restrict_file_to_owner,
+    FolderOwner, find_downloads_dir, find_marked_files, is_sharing_violation, read_dir_owner, restrict_dir_to_owner,
+    restrict_file_to_owner,
 };
 
 pub const DATA_DIR_VARIABLE: &str = "NAK_DATA_DIR";
@@ -202,7 +203,8 @@ pub fn update_atomically(
     let temporary_path = dir.join(format!("{file_name}.{TEMPORARY_EXTENSION}"));
     write_temporary_file(&temporary_path, &bytes, needs_sync)
         .map_err(|error| format_file_error("write", &temporary_path, &error))?;
-    rename_with_retries(&temporary_path, &path).map_err(|error| format_file_error("replace", &path, &error))?;
+    rename_with_retries(&temporary_path, &path, RENAME_RETRIES, RENAME_RETRY_WAIT)
+        .map_err(|error| format_file_error("replace", &path, &error))?;
     let metadata = fs::metadata(&path).map_err(|error| format_file_error("read", &path, &error))?;
     Ok(FileStamp::from_metadata(&metadata))
 }
@@ -218,7 +220,8 @@ pub fn rename_under_lock(
     let Some(name) = pick_name(&path) else {
         return Ok(());
     };
-    rename_with_retries(&path, &dir.join(name)).map_err(|error| format_file_error("rename", &path, &error))
+    rename_with_retries(&path, &dir.join(name), RENAME_RETRIES, RENAME_RETRY_WAIT)
+        .map_err(|error| format_file_error("rename", &path, &error))
 }
 
 /// Renames the folder to its name with `.old` at the end and returns that path, which the caller deletes. Windows
@@ -245,12 +248,39 @@ pub fn format_file_error(action: &str, path: &Path, error: &io::Error) -> String
 pub(crate) fn lock_file(dir: &Path, file_name: &str) -> Result<File, String> {
     create_data_dir(dir)?;
     let lock_path = dir.join(format!("{file_name}.{LOCK_EXTENSION}"));
-    let lock = restrict_file_to_owner(OpenOptions::new().create(true).write(true).truncate(false))
-        .open(&lock_path)
-        .map_err(|error| format_file_error("open", &lock_path, &error))?;
+    let lock = open_lock_file(&lock_path)?;
     lock.lock()
         .map_err(|error| format_file_error("lock", &lock_path, &error))?;
     Ok(lock)
+}
+
+/// Opens the file of a lock, created when missing and left as it is when present.
+pub(crate) fn open_lock_file(path: &Path) -> Result<File, String> {
+    restrict_file_to_owner(OpenOptions::new().create(true).write(true).truncate(false))
+        .open(path)
+        .map_err(|error| format_file_error("open", path, &error))
+}
+
+pub(crate) fn rename_with_retries(from: &Path, to: &Path, retries: u32, wait: Duration) -> io::Result<()> {
+    retry_while_held(retries, wait, || fs::rename(from, to))
+}
+
+/// Another process that holds the file for a moment (a scanner, an indexer, a nak that reads it) makes a rename or an
+/// open fail with access denied or a sharing violation on Windows, so `attempt` runs again `retries` times, `wait` apart.
+pub(crate) fn retry_while_held<T>(
+    retries: u32,
+    wait: Duration,
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    for _ in 0..retries {
+        match attempt() {
+            Err(error) if error.kind() == ErrorKind::PermissionDenied || is_sharing_violation(&error) => {
+                thread::sleep(wait);
+            }
+            result => return result,
+        }
+    }
+    attempt()
 }
 
 fn find_download_place(dir: &Path, downloads_dir: Option<&Path>, temporary_dir: &Path) -> Option<DownloadPlace> {
@@ -288,18 +318,6 @@ fn write_temporary_file(path: &Path, bytes: &[u8], needs_sync: bool) -> io::Resu
         file.sync_all()?;
     }
     Ok(())
-}
-
-fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
-    for _ in 0..RENAME_RETRIES {
-        match fs::rename(from, to) {
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                thread::sleep(RENAME_RETRY_WAIT);
-            }
-            result => return result,
-        }
-    }
-    fs::rename(from, to)
 }
 
 #[cfg(test)]

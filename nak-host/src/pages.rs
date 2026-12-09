@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::env;
-
 use crate::RELEASE_DATE;
 use crate::data_dir::{DataDirSignals, DownloadPlace};
 use crate::glyphs::DISCORD_ICON_TEXT;
@@ -10,7 +8,7 @@ use crate::net::{CatalogApp, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::FolderOwner;
-use crate::os::install::Installation;
+use crate::os::install::{Installation, read_exe_path};
 use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date};
 use crate::scale::{ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::WheelStep;
@@ -1630,7 +1628,7 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
         let registration = &settings.registration;
         let is_registered_here = *registration == Registration::RegisteredToThisNak;
         let registration_note = match registration {
-            Registration::RegisteredToThisNak => env::current_exe().map_or_else(
+            Registration::RegisteredToThisNak => read_exe_path().map_or_else(
                 |_| "This copy of nak opens them now".to_owned(),
                 |path| path.display().to_string(),
             ),

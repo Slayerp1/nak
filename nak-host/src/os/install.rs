@@ -1,17 +1,28 @@
 //! Installs nak for the current user with no administrator rights. On Windows the copy goes to
 //! `%LocalAppData%\Programs\nak` with a Start Menu shortcut and an entry in the installed apps of Windows, and on Linux
-//! to `~/.local/bin` with an entry in the applications menu.
+//! to `~/.local/bin` with an entry in the applications menu. An install and an update replace the installed exe under a
+//! lock beside it, so a cut at any step leaves a whole exe at its path.
 
 use std::env;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use crate::data_dir::{build_home_data_dir, copy_data_dir, is_unused_data_dir};
+use crate::data_dir::{
+    build_home_data_dir, copy_data_dir, format_file_error, is_unused_data_dir, open_lock_file, rename_with_retries,
+};
 use crate::os::associations::{self, Registration};
 use crate::os::files::find_data_home;
 
 pub use os::find_installed_exe;
+
+const SWAP_RENAME_RETRIES: u32 = 40;
+const SWAP_RENAME_WAIT: Duration = Duration::from_millis(50);
+const HELD_LOCK_ERROR: &str = "another nak process is already installing or updating this copy";
+
+static EXE_PATH: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InstallChoices {
@@ -35,6 +46,36 @@ pub enum Installation {
     },
 }
 
+/// The lock beside an exe, which a replace of that exe and the removal of its leftovers need.
+pub struct ExeLock {
+    exe: PathBuf,
+    _file: File,
+}
+
+impl ExeLock {
+    /// A failure leaves the exe that was there.
+    pub fn replace_exe(&self, bytes: &[u8]) -> Result<(), String> {
+        os::replace_exe(&self.exe, bytes, rename_exe)
+    }
+
+    /// Removes the `.old` and `.new` files that a cut or an older running copy left beside the exe.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the start of a window calls it with the updater")
+    )]
+    pub fn remove_leftovers(&self) {
+        os::remove_leftovers(&self.exe);
+    }
+}
+
+/// The path of the exe this process started from. `run` reads it first, since on Linux the path of a binary that an
+/// update replaces later ends in ` (deleted)`.
+pub fn read_exe_path() -> Result<&'static Path, String> {
+    let path =
+        EXE_PATH.get_or_init(|| env::current_exe().map_err(|error| format!("cannot read the path of nak: {error}")));
+    path.as_deref().map_err(String::clone)
+}
+
 pub fn read_installation() -> Installation {
     let Ok(installed) = find_installed_exe() else {
         return Installation::Unavailable;
@@ -42,11 +83,25 @@ pub fn read_installation() -> Installation {
     let Ok(installed_file) = fs::canonicalize(&installed) else {
         return Installation::NotInstalled { exe: installed };
     };
-    let this_file = env::current_exe().and_then(fs::canonicalize);
-    if this_file.is_ok_and(|this_file| this_file == installed_file) {
+    let this_file = read_exe_path().ok().and_then(|exe| fs::canonicalize(exe).ok());
+    if this_file.is_some_and(|this_file| this_file == installed_file) {
         Installation::ThisCopy { exe: installed }
     } else {
         Installation::AnotherCopy { exe: installed }
+    }
+}
+
+/// Takes the lock beside `exe` without a wait, `None` while another nak holds it.
+pub fn lock_exe(exe: &Path) -> Result<Option<ExeLock>, String> {
+    let lock_path = exe.with_file_name(os::LOCK_FILE_NAME);
+    let file = open_lock_file(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(ExeLock {
+            exe: exe.to_path_buf(),
+            _file: file,
+        })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(format_file_error("lock", &lock_path, &error)),
     }
 }
 
@@ -54,10 +109,9 @@ pub fn read_installation() -> Installation {
 /// from then on. `portable`, the `nak-data` folder this nak uses, is copied to the data folder of the computer when that
 /// folder holds no data yet.
 pub fn install(choices: InstallChoices, portable: Option<&Path>) -> Result<(), String> {
-    let exe = env::current_exe().map_err(|error| format!("cannot read the path of nak: {error}"))?;
     let installed = find_installed_exe()?;
     if !matches!(read_installation(), Installation::ThisCopy { .. }) {
-        os::copy_exe(&exe, &installed)?;
+        copy_exe(read_exe_path()?, &installed)?;
     }
     let installed_text = to_unicode_path(&installed)?;
     if choices.adds_shortcut {
@@ -75,16 +129,45 @@ pub fn install(choices: InstallChoices, portable: Option<&Path>) -> Result<(), S
     }
 }
 
-/// The data folder stays, and a registration of another copy of nak stays too.
+/// The data folder stays, and a registration of another copy of nak stays too. It fails while an install or an update
+/// of the copy holds its lock.
 pub fn uninstall() -> Result<(), String> {
     let installed = find_installed_exe()?;
     let installed_text = to_unicode_path(&installed)?;
+    let lock = lock_existing_exe(&installed)?;
     if associations::read_registration_of(installed_text) == Registration::RegisteredToThisNak {
         associations::unregister_exe(installed_text)?;
     }
     os::remove_shortcut()?;
     os::remove_apps_entry()?;
-    os::remove_exe(&installed)
+    lock.map_or(Ok(()), os::remove_exe)
+}
+
+pub(crate) fn to_unicode_path(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("the path {} is not valid Unicode", path.display()))
+}
+
+fn copy_exe(from: &Path, to: &Path) -> Result<(), String> {
+    let Some(dir) = to.parent() else {
+        return Err(format!("{} has no folder", to.display()));
+    };
+    fs::create_dir_all(dir).map_err(|error| format_file_error("create", dir, &error))?;
+    let lock = lock_exe(to)?.ok_or(HELD_LOCK_ERROR)?;
+    let bytes = fs::read(from).map_err(|error| format_file_error("read", from, &error))?;
+    lock.replace_exe(&bytes)
+}
+
+fn lock_existing_exe(exe: &Path) -> Result<Option<ExeLock>, String> {
+    if !exe.parent().is_some_and(Path::is_dir) {
+        return Ok(None);
+    }
+    lock_exe(exe)?.ok_or_else(|| HELD_LOCK_ERROR.to_owned()).map(Some)
+}
+
+// A scanner or an indexer that holds the new exe for a moment fails a rename with access denied or a sharing violation
+fn rename_exe(from: &Path, to: &Path) -> io::Result<()> {
+    rename_with_retries(from, to, SWAP_RENAME_RETRIES, SWAP_RENAME_WAIT)
 }
 
 // A copy that stops halfway is removed, so the folder of the computer still reads as unused and the next install
@@ -101,11 +184,6 @@ fn copy_portable_data(portable: &Path, home_data: &Path) -> Result<(), String> {
     })
 }
 
-fn to_unicode_path(path: &Path) -> Result<&str, String> {
-    path.to_str()
-        .ok_or_else(|| format!("the path {} is not valid Unicode", path.display()))
-}
-
 fn remove_file(path: &Path) -> Result<bool, String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
@@ -118,12 +196,13 @@ fn remove_file(path: &Path) -> Result<bool, String> {
 mod os {
     use std::env;
     use std::ffi::c_void;
-    use std::fs;
-    use std::io::{self, ErrorKind};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, ErrorKind, Write};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::process;
     use std::ptr;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
@@ -132,15 +211,19 @@ mod os {
     use windows_sys::Win32::UI::Shell::ShellLink;
     use windows_sys::core::{GUID, HRESULT};
 
-    use super::remove_file;
+    use super::{ExeLock, remove_file, rename_exe};
+    use crate::data_dir::{format_file_error, retry_while_held};
     use crate::os::files::find_data_home;
     use crate::os::registry::{delete_key, encode_wide, write_value};
 
+    pub(super) const LOCK_FILE_NAME: &str = "nak.exe.lock";
+    pub(super) const NEW_EXE_NAME: &str = "nak.exe.new";
+    pub(super) const OLD_EXE_NAME: &str = "nak.exe.old";
     const PROGRAMS_DIR_NAME: &str = "Programs";
     const INSTALL_DIR_NAME: &str = "nak";
     const EXE_NAME: &str = "nak.exe";
-    const OLD_EXE_NAME: &str = "nak.exe.old";
-    const MARK_OF_THE_WEB_STREAM: &str = ":Zone.Identifier";
+    const SCANNER_WAIT_RETRIES: u32 = 600;
+    const SCANNER_WAIT: Duration = Duration::from_millis(50);
     const START_MENU_VARIABLE: &str = "APPDATA";
     const START_MENU_DIR: &str = "Microsoft\\Windows\\Start Menu\\Programs";
     const SHORTCUT_NAME: &str = "NAK.lnk";
@@ -177,39 +260,66 @@ mod os {
         Ok(data_home.join(PROGRAMS_DIR_NAME).join(INSTALL_DIR_NAME).join(EXE_NAME))
     }
 
-    // Windows renames an exe that runs, so an installed copy that runs makes room for the new one under the old name
-    pub(super) fn copy_exe(from: &Path, to: &Path) -> Result<(), String> {
-        let Some(dir) = to.parent() else {
-            return Err(format!("{} has no folder", to.display()));
+    // Windows renames an exe that runs, so the old exe moves aside under another name and the new one takes its name.
+    // The wait for a scanner runs before the folder loses its exe, and the old exe returns when the new one fails to
+    // take its name
+    pub(super) fn replace_exe(
+        exe: &Path,
+        bytes: &[u8],
+        mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), String> {
+        let Some(dir) = exe.parent() else {
+            return Err(format!("{} has no folder", exe.display()));
         };
-        fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-        if let Some(programs) = dir.parent() {
-            let _ = fs::remove_file(programs.join(OLD_EXE_NAME));
-        }
+        let new = dir.join(NEW_EXE_NAME);
         let old = dir.join(OLD_EXE_NAME);
-        if old.exists() && fs::remove_file(&old).is_err() {
-            move_out(&old)?;
-        }
-        let has_old = match fs::rename(to, &old) {
-            Ok(()) => true,
-            Err(error) if error.kind() == ErrorKind::NotFound => false,
-            Err(error) => return Err(format!("cannot rename {}: {error}", to.display())),
-        };
-        // A copy that fails leaves the shortcut and the links on the copy that was there
-        if let Err(error) = fs::copy(from, to) {
-            let _ = fs::remove_file(to);
-            if has_old {
-                let _ = fs::rename(&old, to);
+        let prepared = write_new_exe(&new, bytes)
+            .map_err(|error| format_file_error("write", &new, &error))
+            .and_then(|()| wait_for_scanners(&new))
+            .and_then(|()| move_exe_aside(exe, &old, &mut rename));
+        let has_old = match prepared {
+            Ok(has_old) => has_old,
+            Err(error) => {
+                let _ = fs::remove_file(&new);
+                return Err(error);
             }
-            return Err(format!("cannot copy {} to {}: {error}", from.display(), to.display()));
+        };
+        if let Err(error) = rename(&new, exe) {
+            let is_restored = !has_old || rename(&old, exe).is_ok();
+            let _ = fs::remove_file(&new);
+            if !is_restored {
+                return Err(format!(
+                    "cannot replace {}: {error}. The previous copy could not be restored and remains at {} \
+                     (rename it back or reinstall nak)",
+                    exe.display(),
+                    old.display()
+                ));
+            }
+            return Err(format_file_error("replace", exe, &error));
         }
-        let mut mark_of_the_web = to.as_os_str().to_owned();
-        mark_of_the_web.push(MARK_OF_THE_WEB_STREAM);
-        let _ = fs::remove_file(mark_of_the_web);
         if has_old {
             let _ = fs::remove_file(&old);
         }
         Ok(())
+    }
+
+    // A .old that an older window still runs stays until a later start. A .old without the exe beside it is the only
+    // copy left by a swap whose rollback failed, so it takes the name of the exe back
+    pub(super) fn remove_leftovers(exe: &Path) {
+        let Some(dir) = exe.parent() else {
+            return;
+        };
+        let old = dir.join(OLD_EXE_NAME);
+        match fs::exists(exe) {
+            Ok(true) => {
+                let _ = fs::remove_file(&old);
+            }
+            Ok(false) => {
+                let _ = rename_exe(&old, exe);
+            }
+            Err(_) => return,
+        }
+        let _ = fs::remove_file(dir.join(NEW_EXE_NAME));
     }
 
     pub(super) fn write_shortcut(exe: &str) -> Result<(), String> {
@@ -251,21 +361,58 @@ mod os {
         delete_key(APPS_ENTRY_KEY).map(|_| ())
     }
 
-    // A folder that holds files of the person besides the two copies stays
-    pub(super) fn remove_exe(exe: &Path) -> Result<(), String> {
+    // A folder that holds files of the person besides the files of nak stays. Windows refuses the delete of the lock
+    // file while its handle is open, so it goes after the guard
+    pub(super) fn remove_exe(lock: ExeLock) -> Result<(), String> {
+        let exe = lock.exe.clone();
         let Some(dir) = exe.parent() else {
             return Ok(());
         };
-        for path in [exe.to_path_buf(), dir.join(OLD_EXE_NAME)] {
+        for path in [exe.clone(), dir.join(OLD_EXE_NAME), dir.join(NEW_EXE_NAME)] {
             if path.exists() && fs::remove_file(&path).is_err() {
                 move_out(&path)?;
             }
         }
+        drop(lock);
+        let _ = fs::remove_file(dir.join(LOCK_FILE_NAME));
         match fs::remove_dir(dir) {
             Err(error) if !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => {
                 Err(format!("cannot remove {}: {error}", dir.display()))
             }
             _ => Ok(()),
+        }
+    }
+
+    fn write_new_exe(new: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = File::create(new)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    // A scanner reads a new exe inside the first open that shares it with no other program, so that open returns once
+    // the scan ends, and it fails while another program holds the file
+    fn wait_for_scanners(new: &Path) -> Result<(), String> {
+        let open_alone = || OpenOptions::new().read(true).share_mode(0).open(new).map(drop);
+        retry_while_held(SCANNER_WAIT_RETRIES, SCANNER_WAIT, open_alone)
+            .map_err(|error| format_file_error("open", new, &error))
+    }
+
+    // An older .old that a window still runs moves out of the folder first
+    fn move_exe_aside(
+        exe: &Path,
+        old: &Path,
+        rename: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<bool, String> {
+        if let Some(programs) = exe.parent().and_then(Path::parent) {
+            let _ = fs::remove_file(programs.join(OLD_EXE_NAME));
+        }
+        if old.exists() && fs::remove_file(old).is_err() {
+            move_out(old)?;
+        }
+        match rename(exe, old) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(format_file_error("rename", exe, &error)),
         }
     }
 
@@ -353,16 +500,19 @@ mod os {
 #[cfg(target_os = "linux")]
 mod os {
     use std::env;
-    use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
+    use std::fs::{self, File, OpenOptions, Permissions};
+    use std::io::{self, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
-    use super::remove_file;
+    use super::{ExeLock, remove_file};
+    use crate::data_dir::format_file_error;
     use crate::os::associations::{remove_menu_entry, write_menu_entry};
 
+    pub(super) const LOCK_FILE_NAME: &str = ".nak.lock";
+    pub(super) const NEW_EXE_NAME: &str = ".nak.new";
     const BIN_DIR: &str = ".local/bin";
     const EXE_NAME: &str = "nak";
-    const NEW_EXE_NAME: &str = ".nak.new";
     const EXE_MODE: u32 = 0o755;
 
     pub fn find_installed_exe() -> Result<PathBuf, String> {
@@ -373,18 +523,33 @@ mod os {
         Ok(home.join(BIN_DIR).join(EXE_NAME))
     }
 
-    // A rename replaces a binary that runs, where a write into it fails with ETXTBSY
-    pub(super) fn copy_exe(from: &Path, to: &Path) -> Result<(), String> {
-        let Some(dir) = to.parent() else {
-            return Err(format!("{} has no folder", to.display()));
+    // A rename replaces a binary that runs, where a write into it fails with ETXTBSY, and the path holds a whole binary
+    // before the rename and after it
+    pub(super) fn replace_exe(
+        exe: &Path,
+        bytes: &[u8],
+        mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), String> {
+        let Some(dir) = exe.parent() else {
+            return Err(format!("{} has no folder", exe.display()));
         };
-        fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
         let new = dir.join(NEW_EXE_NAME);
-        fs::copy(from, &new)
-            .map_err(|error| format!("cannot copy {} to {}: {error}", from.display(), new.display()))?;
-        fs::set_permissions(&new, Permissions::from_mode(EXE_MODE))
-            .map_err(|error| format!("cannot make {} executable: {error}", new.display()))?;
-        fs::rename(&new, to).map_err(|error| format!("cannot replace {}: {error}", to.display()))
+        let replaced = write_new_exe(&new, bytes)
+            .map_err(|error| format_file_error("write", &new, &error))
+            .and_then(|()| rename(&new, exe).map_err(|error| format_file_error("replace", exe, &error)));
+        if replaced.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        replaced?;
+        // rename(2) keeps the entry of the folder in memory until the folder is synced, and the swap holds without it
+        if let Ok(folder) = File::open(dir) {
+            let _ = folder.sync_all();
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_leftovers(exe: &Path) {
+        let _ = fs::remove_file(exe.with_file_name(NEW_EXE_NAME));
     }
 
     pub(super) fn write_shortcut(exe: &str) -> Result<(), String> {
@@ -403,8 +568,25 @@ mod os {
         Ok(())
     }
 
-    pub(super) fn remove_exe(exe: &Path) -> Result<(), String> {
-        remove_file(exe).map(|_| ())
+    // The lock file goes last, so another nak cannot take a fresh lock and swap the binary back in before it is removed
+    pub(super) fn remove_exe(lock: ExeLock) -> Result<(), String> {
+        remove_file(&lock.exe)?;
+        remove_file(&lock.exe.with_file_name(NEW_EXE_NAME))?;
+        remove_file(&lock.exe.with_file_name(LOCK_FILE_NAME)).map(|_| ())
+    }
+
+    // The mode at the open keeps a new file closed to writes of the group under a umask such as 002, and the mode after
+    // it covers a leftover file that the open only truncates
+    fn write_new_exe(new: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(EXE_MODE)
+            .open(new)?;
+        file.write_all(bytes)?;
+        file.set_permissions(Permissions::from_mode(EXE_MODE))?;
+        file.sync_all()
     }
 }
 
@@ -414,7 +596,7 @@ mod tests {
     use crate::data_dir::tests::TempDir;
 
     // Catches a running copy that blocks the new one, the old bytes left in place of the new ones, and an uninstall that
-    // leaves the copy behind
+    // leaves the copy or its lock behind
     #[test]
     fn a_second_install_replaces_the_copy_and_an_uninstall_removes_it() {
         let root = TempDir::create("install-copy");
@@ -422,21 +604,24 @@ mod tests {
         fs::write(&first, "first").unwrap();
         fs::write(&second, "second").unwrap();
         let installed = root.path.join("Programs").join("nak").join("nak.exe");
-        os::copy_exe(&first, &installed).unwrap();
-        os::copy_exe(&second, &installed).unwrap();
+        copy_exe(&first, &installed).unwrap();
+        copy_exe(&second, &installed).unwrap();
         assert_eq!(fs::read_to_string(&installed).unwrap(), "second");
         assert!(!installed.with_extension("exe.old").exists());
-        os::remove_exe(&installed).unwrap();
+        let lock = lock_existing_exe(&installed).unwrap().unwrap();
+        os::remove_exe(lock).unwrap();
         assert!(!installed.exists());
+        assert!(!installed.with_file_name(os::LOCK_FILE_NAME).exists());
         #[cfg(windows)]
         {
             assert!(!installed.parent().unwrap().exists());
             let moved = format!("nak-{}-", std::process::id());
-            for entry in fs::read_dir(env::temp_dir()).unwrap().flatten() {
-                if entry.file_name().to_string_lossy().starts_with(&moved) {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
+            let entries = fs::read_dir(env::temp_dir()).unwrap().flatten();
+            assert!(
+                !entries
+                    .into_iter()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with(&moved))
+            );
         }
     }
 
@@ -448,9 +633,143 @@ mod tests {
         let first = root.path.join("first");
         fs::write(&first, "first").unwrap();
         let installed = root.path.join("Programs").join("nak").join("nak.exe");
-        os::copy_exe(&first, &installed).unwrap();
-        assert!(os::copy_exe(&root.path.join("missing"), &installed).is_err());
+        copy_exe(&first, &installed).unwrap();
+        assert!(copy_exe(&root.path.join("missing"), &installed).is_err());
         assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
+    }
+
+    // Catches a swap whose last rename fails and leaves the folder without the exe that was there, or with the new and
+    // old files beside it
+    #[test]
+    fn a_rename_into_place_that_fails_leaves_the_exe_that_was_there() {
+        let root = TempDir::create("install-failed-rename");
+        let installed = root.path.join("nak").join("nak.exe");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "first").unwrap();
+        let mut has_refused = false;
+        let rename = |from: &Path, to: &Path| {
+            if to == installed && !has_refused {
+                has_refused = true;
+                return Err(io::Error::from(ErrorKind::PermissionDenied));
+            }
+            fs::rename(from, to)
+        };
+        assert!(os::replace_exe(&installed, b"second", rename).is_err());
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
+        assert_eq!(fs::read_dir(installed.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    // Catches an uninstall that removes the copy while an update holds its lock, which the swap would then write back
+    // without a shortcut and an apps entry, and an uninstall that fails when the folder of the copy is gone
+    #[test]
+    fn an_uninstall_is_refused_while_the_lock_is_held_and_needs_no_lock_without_the_folder() {
+        let root = TempDir::create("install-uninstall-lock");
+        let first = root.path.join("first");
+        fs::write(&first, "first").unwrap();
+        let installed = root.path.join("nak").join("nak.exe");
+        assert!(lock_existing_exe(&installed).unwrap().is_none());
+        copy_exe(&first, &installed).unwrap();
+        let held = lock_exe(&installed).unwrap().unwrap();
+        assert_eq!(lock_existing_exe(&installed).err(), Some(HELD_LOCK_ERROR.to_owned()));
+        drop(held);
+        assert!(lock_existing_exe(&installed).unwrap().is_some());
+    }
+
+    // Catches two windows that swap one exe at once, and a start that removes the new exe another window writes
+    #[test]
+    fn a_held_lock_skips_the_install_and_the_cleanup() {
+        let root = TempDir::create("install-held-lock");
+        let [first, second] = ["first", "second"].map(|name| root.path.join(name));
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        let installed = root.path.join("nak").join("nak.exe");
+        copy_exe(&first, &installed).unwrap();
+        let leftover = installed.with_file_name(os::NEW_EXE_NAME);
+        fs::write(&leftover, "partial").unwrap();
+        let held = lock_exe(&installed).unwrap().unwrap();
+        assert!(lock_exe(&installed).unwrap().is_none());
+        assert_eq!(copy_exe(&second, &installed), Err(HELD_LOCK_ERROR.to_owned()));
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
+        assert!(leftover.exists());
+        drop(held);
+        lock_exe(&installed).unwrap().unwrap().remove_leftovers();
+        assert!(!leftover.exists());
+    }
+
+    // Catches a swap on Linux that removes the binary before the new one takes its path, which a start in between would
+    // not find
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keeps_a_whole_binary_at_its_path_through_the_swap() {
+        let root = TempDir::create("install-linux-swap");
+        let installed = root.path.join("bin").join("nak");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "first").unwrap();
+        let rename = |from: &Path, to: &Path| -> io::Result<()> {
+            assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
+            fs::rename(from, to)?;
+            assert_eq!(fs::read_to_string(&installed).unwrap(), "second");
+            Ok(())
+        };
+        os::replace_exe(&installed, b"second", rename).unwrap();
+        assert_eq!(fs::read_dir(installed.parent().unwrap()).unwrap().count(), 1);
+        let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&installed).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    // Catches a swap whose rollback fails too, which would report a failed replace while the program is gone, a rollback
+    // that waits on a new exe a scanner may hold, and a start cleanup that deletes the old copy, the only one left
+    #[cfg(windows)]
+    #[test]
+    fn windows_puts_the_old_copy_back_at_the_next_start_when_the_rollback_fails() {
+        let root = TempDir::create("install-failed-rollback");
+        let installed = root.path.join("nak").join("nak.exe");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "first").unwrap();
+        let old = installed.with_file_name(os::OLD_EXE_NAME);
+        let new = installed.with_file_name(os::NEW_EXE_NAME);
+        let mut has_new_at_restore = None;
+        let rename = |from: &Path, to: &Path| {
+            if from == old {
+                has_new_at_restore = Some(new.exists());
+            }
+            if to == installed {
+                return Err(io::Error::from(ErrorKind::PermissionDenied));
+            }
+            fs::rename(from, to)
+        };
+        let error = os::replace_exe(&installed, b"second", rename).unwrap_err();
+        assert_eq!(has_new_at_restore, Some(true));
+        assert!(error.contains(&old.display().to_string()));
+        assert!(!installed.exists());
+        assert_eq!(fs::read_to_string(&old).unwrap(), "first");
+        lock_exe(&installed).unwrap().unwrap().remove_leftovers();
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
+        assert!(!old.exists());
+        fs::write(&old, "older").unwrap();
+        lock_exe(&installed).unwrap().unwrap().remove_leftovers();
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
+        assert!(!old.exists());
+    }
+
+    // Catches the mark that a browser puts on a downloaded exe going along to the installed copy, which the Start Menu
+    // would then open behind a warning of Windows
+    #[cfg(windows)]
+    #[test]
+    fn windows_installs_the_copy_without_the_mark_of_a_download() {
+        let root = TempDir::create("install-mark-of-the-web");
+        let downloaded = root.path.join("downloaded.exe");
+        fs::write(&downloaded, "exe").unwrap();
+        let mark = |path: &Path| {
+            let mut stream = path.as_os_str().to_owned();
+            stream.push(":Zone.Identifier");
+            PathBuf::from(stream)
+        };
+        fs::write(mark(&downloaded), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        let installed = root.path.join("Programs").join("nak").join("nak.exe");
+        copy_exe(&downloaded, &installed).unwrap();
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "exe");
+        assert!(!mark(&installed).exists());
     }
 
     #[cfg(windows)]
@@ -471,26 +790,6 @@ mod tests {
             .unwrap();
         assert!(copy_portable_data(&portable, &home_data).is_err());
         assert!(is_unused_data_dir(&home_data));
-    }
-
-    // Catches the mark that a browser puts on a downloaded exe going along to the installed copy, which the Start Menu
-    // would then open behind a warning of Windows
-    #[cfg(windows)]
-    #[test]
-    fn windows_installs_the_copy_without_the_mark_of_a_download() {
-        let root = TempDir::create("install-mark-of-the-web");
-        let downloaded = root.path.join("downloaded.exe");
-        fs::write(&downloaded, "exe").unwrap();
-        let mark = |path: &Path| {
-            let mut stream = path.as_os_str().to_owned();
-            stream.push(":Zone.Identifier");
-            PathBuf::from(stream)
-        };
-        fs::write(mark(&downloaded), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
-        let installed = root.path.join("Programs").join("nak").join("nak.exe");
-        os::copy_exe(&downloaded, &installed).unwrap();
-        assert_eq!(fs::read_to_string(&installed).unwrap(), "exe");
-        assert!(!mark(&installed).exists());
     }
 
     // Catches a table of methods of IShellLinkW or IPersistFile out of the order Windows gives, which would call another

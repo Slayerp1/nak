@@ -22,7 +22,7 @@ use crate::data_dir::{
 use crate::frame_log::format_frame_log;
 use crate::net::{NetClient, WakeProxy};
 use crate::os;
-use crate::os::install::{InstallChoices, Installation, find_installed_exe, read_installation};
+use crate::os::install::{InstallChoices, Installation, find_installed_exe, read_exe_path, read_installation};
 use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::pins::PinStore;
@@ -82,6 +82,8 @@ const FLAGS: [Flag; 17] = [
 ];
 
 pub fn run() -> ExitCode {
+    // An update can replace the binary while this process runs, so its path is read before anything else
+    let _ = read_exe_path();
     crash_report::install_panic_hook();
     let timer = StartupTimer::start();
     let mut shows_dialog = true;

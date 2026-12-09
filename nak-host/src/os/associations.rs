@@ -4,8 +4,9 @@
 //! so `parse_options` takes it as the one address of the launch. On Linux the entry of the applications menu of an
 //! installed nak lives here too, since it shares the icons of the registration.
 
-use std::env;
 use std::path::Path;
+
+use crate::os::install::{read_exe_path, to_unicode_path};
 
 pub use os::{read_registration_of, register_exe, unregister_exe};
 #[cfg(target_os = "linux")]
@@ -27,22 +28,19 @@ pub enum Registration {
 }
 
 pub fn read_registration() -> Registration {
-    read_registration_of(&read_exe_path().unwrap_or_default())
+    read_registration_of(read_exe_text().unwrap_or_default())
 }
 
 pub fn register() -> Result<(), String> {
-    register_exe(&read_exe_path()?)
+    register_exe(read_exe_text()?)
 }
 
 pub fn unregister() -> Result<(), String> {
-    unregister_exe(&read_exe_path().unwrap_or_default())
+    unregister_exe(read_exe_text().unwrap_or_default())
 }
 
-fn read_exe_path() -> Result<String, String> {
-    let exe = env::current_exe().map_err(|error| format!("cannot read the path of nak: {error}"))?;
-    exe.into_os_string()
-        .into_string()
-        .map_err(|exe| format!("the path {} is not valid Unicode", exe.to_string_lossy()))
+fn read_exe_text() -> Result<&'static str, String> {
+    read_exe_path().and_then(to_unicode_path)
 }
 
 // An open command written by `register` starts with the quoted path of the exe, alone in the registry and on the Exec

@@ -2,7 +2,7 @@
 
 ## Release builds
 
-`release.py` runs each step of `release.yml` and `nightly.yml` so local builds match CI runners. `check-paths` fails if a binary contains paths from the build machine, and `check-test-seams` fails if a binary contains strings from the `update-e2e-test` feature of `nak-host`.
+`release.py` runs each step of `release.yml` so local builds match CI runners. `check-paths` fails if a binary contains paths from the build machine, and `check-test-seams` fails if a binary contains strings from the `update-e2e-test` feature of `nak-host`.
 
 ```bash
 python scripts/release.py build --target x86_64-unknown-linux-gnu --tagged

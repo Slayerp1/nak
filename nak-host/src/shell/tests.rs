@@ -2624,8 +2624,12 @@ fn a_text_drag_into_the_bottom_belt_scrolls_to_the_end_and_selects_the_last_line
         .find(|&index| solver.element_text(index).starts_with("Copyright"))
         .unwrap();
     let rect = solver.node_rect(index);
-    let text = solver.element_text(index).trim_end();
-    let last_line = text.lines().last().unwrap().to_owned();
+    let last_text = (0..solver.elements().len())
+        .rev()
+        .map(|index| solver.element_text(index).trim_end())
+        .find(|text| !text.is_empty())
+        .unwrap();
+    let last_line = last_text.lines().last().unwrap().to_owned();
     let move_to = |shell: &mut Shell, y: i32| {
         shell.apply_pointer_move(PhysicalPosition::new(f64::from(rect.x + 10), f64::from(y)));
     };

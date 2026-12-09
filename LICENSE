@@ -1,0 +1,16 @@
+NAK is under two licenses, with the full texts in licenses/.
+
+nak-host, which builds the nak program, is under the Mozilla Public License 2.0 (licenses/MPL-2.0).
+
+nak-abi, nak-ui, nak-sdk, nak-pack, nak-transport and nakd are under the MIT license or the Apache License 2.0, at your option (licenses/MIT and licenses/Apache-2.0).
+
+The example apps in guests/ and guests-fullstack/ are under the MIT No Attribution license (licenses/MIT-0), so code copied from them needs no notice.
+
+Parts under other licenses:
+
+- The Inter and Cascadia Mono fonts in nak-host/fonts are under the SIL Open Font License 1.1, with the license beside each font.
+- nak-host/riscv-tests comes from riscv-tests under the BSD 3-Clause license, in nak-host/riscv-tests/LICENSE.
+- guests/doom builds doom.nak with doomgeneric, which is under the GNU General Public License 2.0, so doom.nak is under that license too.
+  The full source of doom.nak is in https://github.com/nak-labs/doomgeneric.
+
+THIRD_PARTY_LICENSES lists the crates linked into nak, nakd and nak-pack with their licenses.

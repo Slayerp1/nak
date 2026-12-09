@@ -15,7 +15,15 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGES = ("nak-host", "nakd", "nak-pack")
 BINARIES = ("nak", "nakd", "nak-pack")
 RELEASE_TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
-ARCHIVE_DOCS = ("README.md", "CHANGELOG.md")
+ARCHIVE_DOCS = (
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "THIRD_PARTY_LICENSES",
+    "licenses/MPL-2.0",
+    "licenses/MIT",
+    "licenses/Apache-2.0",
+)
 TEST_SEAM_PREFIX = b"NAK_E2E_"
 CONTEXT_BYTES = 120
 ZLIB_LEVEL = 9
@@ -165,8 +173,8 @@ def write_package(target, label, out):
     out.mkdir(parents=True, exist_ok=True)
     binaries = list_target_binaries(target)
     folder = f"nak-{label}-{target}"
-    entries = [(path, True) for path in binaries]
-    entries += [(ROOT / name, False) for name in ARCHIVE_DOCS]
+    entries = [(path, path.name, True) for path in binaries]
+    entries += [(ROOT / name, name, False) for name in ARCHIVE_DOCS]
     mtime = read_commit_time()
     archive = out / format_archive_name(label, target)
     if "windows" in target:
@@ -199,7 +207,7 @@ def write_guests(label, out):
             run([str(nak_pack), "pack", str(elf_dir / name), "--key", str(key), "--out", str(Path(temp) / f"{name}.nak")])
         key.unlink()
         packed = sorted(path for path in Path(temp).iterdir() if path.suffix in (".nak", ".sym"))
-        write_zip(archive, f"nak-guests-{label}", [(path, False) for path in packed], read_commit_time())
+        write_zip(archive, f"nak-guests-{label}", [(path, path.name, False) for path in packed], read_commit_time())
     print(f"wrote {archive} with {len(names)} guests")
 
 
@@ -309,8 +317,8 @@ def read_commit_time():
 def write_zip(archive, folder, entries, mtime):
     stamp = tuple(time.gmtime(max(mtime, ZIP_EPOCH))[:6])
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as output:
-        for path, executable in entries:
-            info = zipfile.ZipInfo(f"{folder}/{path.name}", date_time=stamp)
+        for path, name, executable in entries:
+            info = zipfile.ZipInfo(f"{folder}/{name}", date_time=stamp)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = ((EXECUTABLE_MODE if executable else FILE_MODE) | REGULAR_FILE) << 16
             output.writestr(info, path.read_bytes())
@@ -318,8 +326,8 @@ def write_zip(archive, folder, entries, mtime):
 
 def write_tar(archive, folder, entries, mtime):
     with tarfile.open(archive, "w:gz", compresslevel=9) as output:
-        for path, executable in entries:
-            info = tarfile.TarInfo(f"{folder}/{path.name}")
+        for path, name, executable in entries:
+            info = tarfile.TarInfo(f"{folder}/{name}")
             info.size = path.stat().st_size
             info.mtime = mtime
             info.mode = EXECUTABLE_MODE if executable else FILE_MODE

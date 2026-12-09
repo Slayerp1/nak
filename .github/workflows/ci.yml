@@ -154,3 +154,71 @@ jobs:
 
       - name: Test
         run: cargo test --locked --offline --workspace
+
+  dependencies:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: |
+            .
+            guests
+
+      - name: Install cargo-deny and cargo-about
+        run: |
+          cargo install --locked cargo-deny@0.22.3
+          cargo install --locked cargo-about@0.9.3 --features cli
+
+      - name: Fetch crates
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path guests/Cargo.toml
+
+      - name: Licenses, bans and sources
+        run: |
+          cargo deny --locked --offline check licenses bans sources
+          cargo deny --locked --offline --manifest-path guests/Cargo.toml --config deny.toml check licenses bans sources
+
+      - name: Third-party licenses match Cargo.lock
+        run: python3 scripts/licenses.py --check
+
+      - name: Package the crates for crates.io
+        run: cargo publish --dry-run --locked -p nak-abi -p nak-ui -p nak-sdk -p nak-pack
+
+      - name: Advisories
+        run: |
+          cargo deny --locked check advisories
+          cargo deny --locked --manifest-path guests/Cargo.toml --config deny.toml check advisories
+
+  minimal-versions:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install Rust
+        run: |
+          rustup toolchain install nightly-2026-11-07 --profile minimal
+          rustup default nightly-2026-11-07
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the lowest versions the manifests allow
+        run: cargo update -Z direct-minimal-versions
+
+      - name: Check
+        run: cargo check --workspace --all-targets

@@ -7,6 +7,7 @@
 
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
@@ -18,6 +19,8 @@ mod changelog;
 
 const CHANGELOG_PATH: &str = "../CHANGELOG.md";
 const CHANGELOG_OUT_NAME: &str = "CHANGELOG.md.zlib";
+const THIRD_PARTY_PATH: &str = "../THIRD_PARTY_LICENSES";
+const THIRD_PARTY_OUT_NAME: &str = "THIRD_PARTY_LICENSES.zlib";
 const UPDATE_TARGET_VARIABLE: &str = "NAK_UPDATE_TARGET";
 const E2E_FEATURE_VARIABLE: &str = "CARGO_FEATURE_UPDATE_E2E_TEST";
 const FONTS_DIR: &str = "fonts";
@@ -51,6 +54,7 @@ fn main() {
         fs::write(out.join(format!("{name}.zlib")), compressed).expect("write the compressed font");
     }
     write_changelog(&out);
+    write_third_party_licenses(&out);
     // link.exe and lld-link take a .res file as a linker input, and GNU ld needs it compiled to COFF first
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         write_icon_resources(&out);
@@ -63,15 +67,28 @@ fn main() {
 fn write_changelog(out: &Path) {
     println!("cargo:rerun-if-changed={CHANGELOG_PATH}");
     println!("cargo:rerun-if-env-changed={UPDATE_TARGET_VARIABLE}");
-    let is_release = env::var_os(UPDATE_TARGET_VARIABLE).is_some_and(|target| !target.is_empty());
     let version = env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION for build scripts");
-    let release = (is_release && env::var_os(E2E_FEATURE_VARIABLE).is_none()).then_some(version.as_str());
+    let release = (is_release_build() && env::var_os(E2E_FEATURE_VARIABLE).is_none()).then_some(version.as_str());
     let compressed = match check_embedded_changelog(fs::read_to_string(CHANGELOG_PATH), release) {
         Ok(Some(text)) => compress_to_vec_zlib(text.as_bytes(), ZLIB_LEVEL),
         Ok(None) => Vec::new(),
         Err(error) => panic!("{error}"),
     };
     fs::write(out.join(CHANGELOG_OUT_NAME), compressed).expect("write the compressed changelog");
+}
+
+fn write_third_party_licenses(out: &Path) {
+    println!("cargo:rerun-if-changed={THIRD_PARTY_PATH}");
+    let compressed = match fs::read_to_string(THIRD_PARTY_PATH) {
+        Ok(text) => compress_to_vec_zlib(text.as_bytes(), ZLIB_LEVEL),
+        Err(error) if error.kind() == ErrorKind::NotFound && !is_release_build() => Vec::new(),
+        Err(error) => panic!("cannot read THIRD_PARTY_LICENSES: {error}"),
+    };
+    fs::write(out.join(THIRD_PARTY_OUT_NAME), compressed).expect("write the compressed third-party licenses");
+}
+
+fn is_release_build() -> bool {
+    env::var_os(UPDATE_TARGET_VARIABLE).is_some_and(|target| !target.is_empty())
 }
 
 // Explorer numbers the icon groups of an exe in resource id order, so nak.ico is index 0 and nak-file.ico index 1

@@ -3,9 +3,13 @@ name = "nakd"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+publish = false
 description = "Server daemon and library serving Ed25519-signed .nak apps, static assets, Router handlers, and upstream gateways over nak://."
+license.workspace = true
 repository.workspace = true
-readme.workspace = true
+homepage.workspace = true
+readme = "README.md"
 keywords = ["server", "daemon", "protocol", "network", "ed25519"]
 categories = ["network-programming", "command-line-utilities"]
 

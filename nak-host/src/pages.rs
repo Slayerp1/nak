@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::array;
+use std::sync::OnceLock;
+
+use miniz_oxide::inflate::decompress_to_vec_zlib;
 
 use crate::APP_VERSION;
 use crate::RELEASE_DATE;
@@ -48,6 +51,7 @@ const PAGES: [HostPage; 5] = [
 ];
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
 const CASCADIA_LICENSE: &str = include_str!("../fonts/CascadiaCode-LICENSE");
+const THIRD_PARTY_LICENSES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/THIRD_PARTY_LICENSES.zlib"));
 const PAGE_PADDING: u16 = 24;
 const HEADER_GAP: u16 = 8;
 const ROW_GAP: u16 = 8;
@@ -1445,7 +1449,19 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
         ui.text(text, INTER_LICENSE);
         ui.text(heading, "Cascadia Mono");
         ui.text(text, CASCADIA_LICENSE);
+        ui.text(heading, "Crates");
+        ui.text(text, read_third_party_licenses());
     });
+}
+
+fn read_third_party_licenses() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        decompress_to_vec_zlib(THIRD_PARTY_LICENSES)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    })
 }
 
 fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
@@ -2232,16 +2248,26 @@ mod tests {
         }
     }
 
-    // Catches a licenses page that drops the license of a font the binary embeds, which the OFL asks for with every copy
+    // Catches a licenses page that drops the license of a font or of a crate the binary embeds, which the OFL, MIT and BSD
+    // ask for with every copy, and a build that embeds an empty list of crates
     #[test]
-    fn the_licenses_page_shows_the_license_of_inter_and_of_cascadia_mono() {
+    fn the_licenses_page_shows_the_licenses_of_the_fonts_and_of_the_crates() {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
         HostPage::Licenses.build(&mut ui, &SettingsState::default(), &mut DeterministicAtlas::default());
         let texts: Vec<&str> = (0..solver.elements().len())
             .map(|index| solver.element_text(index))
             .collect();
-        for text in ["Inter", INTER_LICENSE, "Cascadia Mono", CASCADIA_LICENSE] {
+        let crates = read_third_party_licenses();
+        assert!(!crates.is_empty(), "the build embedded no THIRD_PARTY_LICENSES");
+        for text in [
+            "Inter",
+            INTER_LICENSE,
+            "Cascadia Mono",
+            CASCADIA_LICENSE,
+            "Crates",
+            crates,
+        ] {
             assert!(texts.contains(&text), "{text:?} is missing from the page");
         }
     }

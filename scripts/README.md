@@ -1,5 +1,15 @@
 # Scripts
 
+## Licenses
+
+`licenses.py` writes `THIRD_PARTY_LICENSES` from `Cargo.lock` with `cargo-about` 0.9.3. It lists the crates linked into `nak`, `nakd` and `nak-pack` on Windows and Linux, grouped by license text. `--check` fails when the file differs, as the `dependencies` job of CI does.
+
+```bash
+cargo install --locked cargo-about@0.9.3 --features cli
+python scripts/licenses.py
+python scripts/licenses.py --check
+```
+
 ## Release builds
 
 `release.py` runs each step of `release.yml` so local builds match CI runners. `check-paths` fails if a binary contains paths from the build machine, and `check-test-seams` fails if a binary contains strings from the `update-e2e-test` feature of `nak-host`.

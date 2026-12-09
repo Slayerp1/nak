@@ -405,6 +405,7 @@ pub trait FontMetrics {
 /// this frame gives `None`.
 pub trait GlyphBitmaps {
     fn find_glyph(&mut self, ch: char, font_size: u16, subpixel_phase: u8) -> Option<GlyphBitmap>;
+    fn largest_ink_area(&self, font_size: u16) -> u64;
 }
 
 /// The fonts a solve draws text with, in two halves, so Pass 4 measures a line and rasterizes its glyphs at once.
@@ -5379,13 +5380,14 @@ impl LayoutSolver {
 
                 let Fonts { metrics, glyphs } = &mut *fonts;
                 let mut unwritten_glyphs = 0;
-                // @PERF Each primitive of the text charges the square of its font size, counted once for the element, and
-                // its lines write into the slot cut where the budget ends, so the loop of the glyphs is the loop it was
-                // before the budget. A charge in that loop made the hit test and emit of the dashboard 18 to 39 % slower,
-                // and a charge for each line 3 %. A selection, a line under or through the text and a caret charge their
-                // area too
-                let em = u64::from(resolve_font_size(element.font_size) & FONT_PX_MASK);
-                let glyph_pixels = (em * em).max(1);
+                // @PERF Each primitive of the text charges the square of its font size or the largest ink baked at that size,
+                // counted once for the element, and its lines write into the slot cut where the budget ends, so the loop of
+                // the glyphs is the loop it was before the budget. A charge in that loop made the hit test and emit of the
+                // dashboard 18 to 39 % slower, and a charge for each line 3 %. A selection, a line under or through the text
+                // and a caret charge their area too
+                let font_size = resolve_font_size(element.font_size);
+                let em = u64::from(font_size & FONT_PX_MASK);
+                let glyph_pixels = (em * em).max(glyphs.largest_ink_area(font_size)).max(1);
                 let free_slots = (out_primitives.len() - written) as u64;
                 let text_room = if glyph_pixels.saturating_mul(free_slots) <= remaining_pixels {
                     out_primitives.len()
@@ -5510,7 +5512,17 @@ impl LayoutSolver {
                         caret_rect = Some(caret_box);
                     }
                 });
-                let text_pixels = (written - text_from) as u64 * glyph_pixels;
+                // @SECURITY A glyph with more ink than any before it at this size, baked inside this text, raises the charge of
+                // every primitive of the text, so the primitives past the budget at the raised charge are taken back as dropped
+                let charged_pixels = (em * em).max(glyphs.largest_ink_area(font_size)).max(1);
+                if charged_pixels > glyph_pixels {
+                    let kept = remaining_pixels
+                        .div_ceil(charged_pixels)
+                        .min((written - text_from) as u64) as usize;
+                    dropped += written - text_from - kept;
+                    written = text_from + kept;
+                }
+                let text_pixels = (written - text_from) as u64 * charged_pixels;
                 remaining_pixels = remaining_pixels.saturating_sub(text_pixels).saturating_sub(drawn_marks);
                 // A glyph with no room in the atlas or in the slot counts as dropped, so the solve is never kept and the next
                 // frame draws it

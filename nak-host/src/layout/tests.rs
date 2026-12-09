@@ -218,6 +218,8 @@ pub(crate) const PATH_RECORD: [u32; 5] = build_image_record(
     (IMAGE_MODE_BITS & !IMAGE_FIT_MASK) | IMAGE_FIT_NONE | IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT,
 );
 pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
+const WIDE_GLYPH_PX: u16 = 16;
+const WIDE_GLYPH_VIEW: [u16; 2] = [64, 48];
 
 type ReadRequests = Result<Vec<(Sqe, Vec<u8>)>, LayoutError>;
 type SqeEdit = fn(&mut Sqe);
@@ -230,6 +232,54 @@ impl GlyphBitmaps for DrawnGlyphs {
         self.0.push(ch);
         DeterministicAtlas::default().find_glyph(ch, font_size, phase)
     }
+    fn largest_ink_area(&self, font_size: u16) -> u64 {
+        DeterministicAtlas::default().largest_ink_area(font_size)
+    }
+}
+
+#[derive(Default)]
+struct WideGlyphs {
+    largest_ink_area: u64,
+    lookups: usize,
+}
+
+impl GlyphBitmaps for WideGlyphs {
+    fn find_glyph(&mut self, _ch: char, _font_size: u16, _phase: u8) -> Option<GlyphBitmap> {
+        self.lookups += 1;
+        self.largest_ink_area = u64::from(WIDE_GLYPH_PX) * u64::from(WIDE_GLYPH_PX);
+        Some(GlyphBitmap {
+            width: WIDE_GLYPH_PX,
+            height: WIDE_GLYPH_PX,
+            atlas_offset: 64,
+            ..GlyphBitmap::default()
+        })
+    }
+
+    fn largest_ink_area(&self, _font_size: u16) -> u64 {
+        self.largest_ink_area
+    }
+}
+
+fn solve_wide_glyphs(solver: &mut LayoutSolver, fonts: &mut Fonts<DeterministicAtlas, WideGlyphs>) -> [u64; 3] {
+    let [width, height] = WIDE_GLYPH_VIEW.map(i32::from);
+    let mut primitives = vec![GpuPrimitive::default(); 2_000];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, width, height),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        fonts,
+        &mut primitives,
+    );
+    assert!(solved.is_past_pixel_budget);
+    let charged = (primitives[..solved.emitted_primitives].iter())
+        .map(GpuPrimitive::calculate_drawn_area)
+        .sum();
+    let budget = MAX_DRAWN_VIEW_AREAS * (width * height) as u64;
+    [charged, budget, solved.emitted_primitives as u64]
 }
 
 /// `DeterministicAtlas` with a count of the advances it measured.
@@ -3936,6 +3986,57 @@ fn stacked_lines_under_and_through_text_stop_at_the_pixel_budget() {
     let budget = MAX_DRAWN_VIEW_AREAS * 640 * 480;
     assert!(charged <= budget + largest, "{charged} of {budget}");
     assert!(solved.is_past_pixel_budget);
+}
+
+// Catches glyphs with more ink than the square of their font size that charge that square
+#[test]
+fn stacked_wide_glyphs_stop_at_the_pixel_budget() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let text = Style::new().overlay().expand_w().expand_h().font_size(1);
+    ui.container(Style::new().expand_w().expand_h(), |ui| {
+        for _ in 0..1_000 {
+            ui.text(text.text_color(HOST_TEXT_COLOR), "W");
+        }
+    });
+    let mut fonts = Fonts {
+        metrics: DeterministicAtlas::default(),
+        glyphs: WideGlyphs::default(),
+    };
+    let [charged, budget, _] = solve_wide_glyphs(&mut solver, &mut fonts);
+    let ink_area = fonts.glyphs.largest_ink_area;
+    assert!(
+        charged >= budget && charged <= budget + ink_area,
+        "{charged} of {budget}"
+    );
+}
+
+// Catches a glyph of more ink baked inside a text that keeps the glyphs past the budget, and glyphs past it looked up
+#[test]
+fn a_wide_glyph_baked_inside_a_text_takes_back_its_glyphs_past_the_pixel_budget() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let text = Style::new()
+        .expand_w()
+        .expand_h()
+        .font_size(1)
+        .text_color(HOST_TEXT_COLOR);
+    let lines = vec!["W".repeat(80); 17].join("\n");
+    ui.container(Style::new().expand_w().expand_h(), |ui| {
+        ui.text(text, &lines);
+    });
+    let mut fonts = Fonts {
+        metrics: DeterministicAtlas::default(),
+        glyphs: WideGlyphs::default(),
+    };
+    let [charged, budget, emitted] = solve_wide_glyphs(&mut solver, &mut fonts);
+    let ink_area = fonts.glyphs.largest_ink_area;
+    assert_eq!(fonts.glyphs.lookups, 17 * 80);
+    assert_eq!([charged, emitted], [budget, budget / ink_area]);
+    fonts.glyphs.lookups = 0;
+    let [charged, _, emitted] = solve_wide_glyphs(&mut solver, &mut fonts);
+    assert_eq!([charged, emitted], [budget, budget / ink_area]);
+    assert_eq!(fonts.glyphs.lookups as u64, emitted);
 }
 
 // Catches an index hit test that skips id 0 elements or finds an element of a solve that was forgotten, swapped out
@@ -10123,6 +10224,9 @@ fn pass4_looks_up_no_glyph_past_a_full_slot_of_primitives() {
             self.0 += 1;
             DeterministicAtlas::default().find_glyph(ch, font_size, phase)
         }
+        fn largest_ink_area(&self, font_size: u16) -> u64 {
+            DeterministicAtlas::default().largest_ink_area(font_size)
+        }
     }
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
@@ -10843,6 +10947,9 @@ fn a_text_between_two_whole_font_sizes_draws_the_glyphs_of_the_nearest_whole_siz
         fn find_glyph(&mut self, ch: char, font_size: u16, phase: u8) -> Option<GlyphBitmap> {
             self.0.push(font_size & FONT_PX_MASK);
             DeterministicAtlas::default().find_glyph(ch, font_size, phase)
+        }
+        fn largest_ink_area(&self, font_size: u16) -> u64 {
+            DeterministicAtlas::default().largest_ink_area(font_size)
         }
     }
     let fluid = Style::new().text_color(HOST_TEXT_COLOR);

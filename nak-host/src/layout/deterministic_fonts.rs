@@ -79,6 +79,11 @@ impl GlyphBitmaps for DeterministicAtlas {
             atlas_offset: 64 + ((subpixel_phase as u32) & 3) * 16,
         })
     }
+
+    fn largest_ink_area(&self, font_size: u16) -> u64 {
+        let fs = u64::from((font_size & FONT_PX_MASK).max(1));
+        (fs * 6).div_ceil(10) * fs
+    }
 }
 
 impl Default for DeterministicFonts {

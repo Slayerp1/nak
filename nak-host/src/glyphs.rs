@@ -480,6 +480,13 @@ impl GlyphBitmaps for GlyphCache {
         }
         self.bake_glyph(ch, font_size, phase)
     }
+
+    #[inline]
+    fn largest_ink_area(&self, font_size: u16) -> u64 {
+        (self.sizes[calculate_size_index(font_size)])
+            .as_ref()
+            .map_or(0, |table| table.largest_ink_area)
+    }
 }
 
 impl GlyphCache {
@@ -527,9 +534,12 @@ impl GlyphCache {
             Box::new(GlyphTable {
                 ascii: [[UNBAKED; PHASE_COUNT]; BLOCK_CODEPOINTS],
                 blocks: Vec::new(),
+                largest_ink_area: 0,
             })
         });
         table.find_or_insert(codepoint)[usize::from(phase)] = glyph;
+        let ink_area = u64::from(glyph.width) * u64::from(glyph.height);
+        table.largest_ink_area = table.largest_ink_area.max(ink_area);
         Some(glyph)
     }
 
@@ -559,6 +569,7 @@ type GlyphBlock = [GlyphPhases; BLOCK_CODEPOINTS];
 struct GlyphTable {
     ascii: GlyphBlock,
     blocks: Vec<(u32, Box<GlyphBlock>)>,
+    largest_ink_area: u64,
 }
 
 impl GlyphTable {
@@ -1727,6 +1738,26 @@ mod tests {
         assert!(!glyphs.fonts.glyphs.has_missing_glyphs());
         assert_eq!(fill_page(&mut glyphs), Some(true));
         assert_eq!(glyphs.fonts.glyphs.epoch(), 2);
+    }
+
+    // Catches a bake that leaves the largest ink of its size behind, and a largest ink that outlives a flip
+    #[test]
+    fn the_largest_ink_of_a_size_follows_its_widest_glyph_until_a_flip() {
+        let mut glyphs = BakedGlyphs::new(SMALL_PAGE_BYTES);
+        glyphs.fonts.glyphs.start_frame(1, None);
+        let (wide, _) = glyphs.bake('W', 40, 0).unwrap();
+        glyphs.bake('i', 40, 0).unwrap();
+        let wide_area = u64::from(wide.width) * u64::from(wide.height);
+        assert!(wide_area > 0);
+        assert_eq!(glyphs.fonts.glyphs.largest_ink_area(40), wide_area);
+        assert_eq!(glyphs.fonts.glyphs.largest_ink_area(41), 0);
+        let epoch = glyphs.fonts.glyphs.epoch();
+        let flipped_at = (41..400).find(|&font_size| {
+            glyphs.bake('W', font_size, 0).unwrap();
+            glyphs.fonts.glyphs.epoch() != epoch
+        });
+        assert!(flipped_at.is_some());
+        assert_eq!(glyphs.fonts.glyphs.largest_ink_area(40), 0);
     }
 
     // Catches a glyph larger than a page that flips the pages on every frame, which drops every other glyph of the window

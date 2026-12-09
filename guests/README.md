@@ -457,6 +457,7 @@ During development, press `F12` to open DevTools and inspect your app's live Fra
 - **Keep `.text` small:** Prefer `error.as_str()` and flat text tuples (such as `("Load failed: ", err.as_str())`) over `format_args!("{err:?}")`, which pulls 6 to 13 KB of `core::fmt::Debug` into `.nak`. Keep stateful logic out of `const N` generic wrappers (such as `TextSlot<const N>`) so it is not monomorphized once per buffer size.
 - **Region defaults:** Frame Arena defaults to **1 MB** (min 64 KB, max 16 MB), heap to **1 MB** (max 64 MB), and stack to **256 KB** (max 4 MB). Elements written past the end of the Frame Arena are dropped silently (check `ui.has_overflowed()` to break early out of large loops).
 - **Instruction budget:** First frame gets **160,000,000** instructions, subsequent frames get **35,000,000**. Exceeding the budget, panicking, or breaking a frame rule stops the app cleanly and displays an error banner in its pane.
+- **Pixel budget:** Boxes, shadows, images, text and scrollbars of a frame cover at most **64 times** the area of the pane. The primitive that crosses it still draws, and every later one in paint order is dropped. DevTools counts them as dropped primitives, and the pane's Console gets one line the first time.
 
 ### Images, pixel buffers, and math
 

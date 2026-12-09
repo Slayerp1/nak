@@ -103,5 +103,15 @@ fn format_status_line(status: &UpdateStatus) -> String {
     let error = status.error.as_deref().unwrap_or("none");
     let dot = u8::from(status.has_dot());
     let checking = u8::from(status.is_checking);
-    format!("card={card}|dot={dot}|install={install}|checking={checking}|error={error}\n")
+    let controls = [
+        status.can_start_install(),
+        status.offers_release_page(),
+        status.can_check(),
+    ]
+    .map(u8::from);
+    let [install_button, release_page, check_button] = controls;
+    format!(
+        "card={card}|dot={dot}|install={install}|checking={checking}|error={error}|install_button={install_button}\
+         |release_page={release_page}|check_button={check_button}\n"
+    )
 }

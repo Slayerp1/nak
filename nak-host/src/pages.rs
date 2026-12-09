@@ -1545,24 +1545,22 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
         });
         let buttons = Style::new().row().wrap().center_cross().gap(CONTROL_GAP);
         ui.container(buttons, |ui| {
-            match &update.card {
-                UpdateCard::Available { can_install: true, .. } => {
-                    let label = format_install_label(update.install == InstallActivity::Running);
-                    ui.button(disable_id_if(INSTALL_UPDATE, update.is_busy()), label, Variant::Primary);
-                }
-                UpdateCard::Available { .. } | UpdateCard::UnknownSigner => {
-                    let style = ui.style_button(OPEN_RELEASE_PAGE, Variant::Secondary);
-                    let style = ui.style_link_to(OPEN_RELEASE_PAGE, style, RELEASE_PAGE_URL);
-                    ui.text(style, "Open on GitHub");
-                }
-                UpdateCard::Installed { .. } | UpdateCard::Current => {}
+            if update.offers_install() {
+                let label = format_install_label(update.install == InstallActivity::Running);
+                let id = disable_id_if(INSTALL_UPDATE, !update.can_start_install());
+                ui.button(id, label, Variant::Primary);
+            }
+            if update.offers_release_page() {
+                let style = ui.style_button(OPEN_RELEASE_PAGE, Variant::Secondary);
+                let style = ui.style_link_to(OPEN_RELEASE_PAGE, style, RELEASE_PAGE_URL);
+                ui.text(style, "Open on GitHub");
             }
             let label = if update.is_checking {
                 "Checking..."
             } else {
                 "Check for updates"
             };
-            write_button(ui, CHECK_FOR_UPDATES, label, update.is_started && !update.is_busy());
+            write_button(ui, CHECK_FOR_UPDATES, label, update.can_check());
         });
     });
 }

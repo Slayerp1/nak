@@ -6,7 +6,7 @@ use nak_pack::{UpdateFile, build_endorsement, build_unsigned_update, derive_pubk
 use super::*;
 use crate::APP_VERSION;
 use crate::data_dir::FileStamp;
-use crate::os::install::Installation;
+use crate::os::install::{Installation, lock_exe};
 use crate::update::tests::MemoryReleases;
 use crate::update::{InstallActivity, InstalledRecord, ReleaseSource, UpdateCard, UpdateState};
 
@@ -37,6 +37,21 @@ const DAY_SECS: u64 = 24 * 60 * 60;
 const LEFTOVER_NAME: &str = "nak.exe.old";
 #[cfg(not(windows))]
 const LEFTOVER_NAME: &str = ".nak.new";
+const CHECK_ONLY: Controls = Controls {
+    install: false,
+    release_page: false,
+    check: true,
+};
+const INSTALL_AND_CHECK: Controls = Controls {
+    install: true,
+    release_page: false,
+    check: true,
+};
+const RELEASE_PAGE_AND_CHECK: Controls = Controls {
+    install: false,
+    release_page: true,
+    check: true,
+};
 
 // Catches a page without the dot, the changelog or the Install of a verified newer release, a Menu button or Updates
 // item without the dot, an Updates item that opens another page, a swap that leaves the old exe, a state without the
@@ -103,12 +118,13 @@ fn an_update_by_the_daily_key_lights_the_dot_installs_and_reaches_a_second_windo
     assert_eq!(second.active_view().format_address(), "about:updates");
 }
 
-// Catches a manifest of an unknown key that lights the dot or draws an Install, a download whose bytes are inflated
-// before their hash is checked or that replaces the exe, and a redirect to http that the check follows
+// Catches a manifest of an unknown key that lights the dot or draws an Install, a redirect to http that the check
+// follows, and a check that fails or meets an unknown key and leaves no Check for updates to try again
 #[test]
-fn an_unknown_key_a_wrong_hash_and_an_http_redirect_leave_the_installed_exe() {
+fn an_unknown_key_and_a_failed_check_leave_the_exe_and_a_check_that_tries_again() {
     let newer = find_next_minor(read_running());
     let keys = build_keys(&[D1], &[]);
+    let mut buffers = FrameBuffers::new();
 
     let place = Place::create("update-lifecycle-stranger");
     let releases = MemoryReleases::new(&[(MANIFEST_URL, build_manifest(&STRANGER, newer, None, None))]);
@@ -118,32 +134,18 @@ fn an_unknown_key_a_wrong_hash_and_an_http_redirect_leave_the_installed_exe() {
     assert_eq!(update.card, UpdateCard::UnknownSigner, "{update:?}");
     assert!(!update.has_dot());
     assert!(update.error.is_some());
-    let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut window);
-    assert!(has_view_element(window.view(0), OPEN_RELEASE_PAGE));
-    assert!(!has_view_element(window.view(0), INSTALL_UPDATE));
+    assert_eq!(read_controls(&mut window, &mut buffers), RELEASE_PAGE_AND_CHECK);
     let texts = read_page_texts(window.view(0));
     assert!(
         !texts.iter().any(|text| text == "Install" || text == "Installing..."),
         "{texts:?}"
     );
-
-    let place = Place::create("update-lifecycle-hash");
-    let zlib = compress_to_vec_zlib(NEW_EXE, 6);
-    let manifest = build_manifest_of(&D1, newer, &zlib, None, None);
-    let not_zlib = vec![0xFF; zlib.len()];
-    let releases = MemoryReleases::new(&[(MANIFEST_URL, manifest), (&build_binary_url(newer), not_zlib)]);
-    let mut window = place.start_window(&keys, &releases, Automatic::Off);
-    check_now(&mut window);
-    assert!(window.updater.install_update());
+    click_view_element(&mut window, &mut buffers, CHECK_FOR_UPDATES);
     wait_for_jobs(&mut window);
-    let error = match &window.settings.update.install {
-        InstallActivity::Failed(error) => error,
-        other => panic!("{other:?}"),
-    };
-    assert!(error.contains("SHA-256"), "{error}");
+    assert_eq!(window.settings.update.card, UpdateCard::UnknownSigner);
+    assert_eq!(read_controls(&mut window, &mut buffers), RELEASE_PAGE_AND_CHECK);
+    assert_eq!(releases.take_requests(), [MANIFEST_URL, MANIFEST_URL]);
     assert_eq!(fs::read(&place.exe).unwrap(), OLD_EXE);
-    assert_eq!(place.read_state().installed, None);
 
     let place = Place::create("update-lifecycle-http");
     let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://github.com/update-v1\r\nContent-Length: 0\r\n\r\n".to_vec();
@@ -154,7 +156,132 @@ fn an_unknown_key_a_wrong_hash_and_an_http_redirect_leave_the_installed_exe() {
     assert_eq!(update.card, UpdateCard::Current, "{update:?}");
     assert!(update.error.is_some());
     assert_eq!(releases.take_requests(), [MANIFEST_URL]);
+    assert_eq!(read_controls(&mut window, &mut buffers), CHECK_ONLY);
+    releases.set_body(MANIFEST_URL, &build_manifest(&D1, newer, None, None));
+    click_view_element(&mut window, &mut buffers, CHECK_FOR_UPDATES);
+    wait_for_jobs(&mut window);
+    let update = &window.settings.update;
+    let available = UpdateCard::Available {
+        version: newer,
+        can_install: true,
+    };
+    assert_eq!((&update.card, &update.error), (&available, &None), "{update:?}");
+    assert_eq!(read_controls(&mut window, &mut buffers), INSTALL_AND_CHECK);
     assert_eq!(fs::read(&place.exe).unwrap(), OLD_EXE);
+}
+
+// Catches a download that differs from the signed target and leaves Install on, so every click downloads the same
+// bytes, an install that inflates the bytes before their hash is checked or replaces the exe, and an Install or an
+// error line that a newer manifest with another target leaves as they were
+#[test]
+fn a_download_that_differs_from_the_signed_target_keeps_install_off_until_another_manifest() {
+    let newer = find_next_minor(read_running());
+    let next = find_next_minor(newer);
+    let keys = build_keys(&[D1], &[]);
+    let zlib = compress_to_vec_zlib(NEW_EXE, 6);
+    let binary_url = build_binary_url(newer);
+    let mut buffers = FrameBuffers::new();
+    for (name, asset, error) in [
+        (
+            "hash",
+            vec![0xFF; zlib.len()],
+            "downloaded file does not match its signed SHA-256",
+        ),
+        (
+            "size",
+            zlib[..zlib.len() - 1].to_vec(),
+            "downloaded file size does not match the signed manifest",
+        ),
+    ] {
+        let place = Place::create(&format!("update-lifecycle-{name}"));
+        let manifest = build_manifest_of(&D1, newer, &zlib, None, None);
+        let releases = MemoryReleases::new(&[(MANIFEST_URL, manifest), (&binary_url, asset)]);
+        let mut window = place.start_window(&keys, &releases, Automatic::Off);
+        check_now(&mut window);
+        buffers.draw(&mut window);
+        click_view_element(&mut window, &mut buffers, INSTALL_UPDATE);
+        wait_for_jobs(&mut window);
+        assert_eq!(read_controls(&mut window, &mut buffers), CHECK_ONLY, "{name}");
+        let texts = read_page_texts(window.view(0));
+        assert!(texts.iter().any(|text| text == error), "{texts:?}");
+        assert!(!window.updater.install_update());
+        click_view_element(&mut window, &mut buffers, CHECK_FOR_UPDATES);
+        wait_for_jobs(&mut window);
+        assert_eq!(read_controls(&mut window, &mut buffers), CHECK_ONLY, "{name}");
+        assert_eq!(
+            releases.take_requests(),
+            [MANIFEST_URL, binary_url.as_str(), MANIFEST_URL]
+        );
+        assert_eq!(fs::read(&place.exe).unwrap(), OLD_EXE);
+        assert_eq!(place.read_state().installed, None);
+
+        releases.set_body(MANIFEST_URL, &build_manifest_of(&D1, next, &zlib, None, None));
+        releases.set_body(&build_binary_url(next), &zlib);
+        click_view_element(&mut window, &mut buffers, CHECK_FOR_UPDATES);
+        wait_for_jobs(&mut window);
+        assert_eq!(read_controls(&mut window, &mut buffers), INSTALL_AND_CHECK, "{name}");
+        let texts = read_page_texts(window.view(0));
+        assert!(!texts.iter().any(|text| text == error), "{texts:?}");
+        click_view_element(&mut window, &mut buffers, INSTALL_UPDATE);
+        wait_for_jobs(&mut window);
+        assert_eq!(window.settings.update.card, UpdateCard::Installed { version: next });
+        assert_eq!(fs::read(&place.exe).unwrap(), NEW_EXE);
+    }
+}
+
+// Catches a failure that a retry can pass, a server that answers 503 or a lock that another window holds, which turns
+// Install off, and a next click that does not install once the server answers or the lock is free
+#[test]
+fn a_server_failure_or_a_held_lock_leaves_install_on_and_the_next_click_installs() {
+    let newer = find_next_minor(read_running());
+    let keys = build_keys(&[D1], &[]);
+    let zlib = compress_to_vec_zlib(NEW_EXE, 6);
+    let manifest = build_manifest_of(&D1, newer, &zlib, None, None);
+    let binary_url = build_binary_url(newer);
+    let installed = UpdateCard::Installed { version: newer };
+    let mut buffers = FrameBuffers::new();
+
+    let place = Place::create("update-lifecycle-unavailable");
+    let manifest_response = [
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", manifest.len()).as_bytes(),
+        &manifest,
+    ]
+    .concat();
+    let unavailable = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let releases = MemoryReleases::from_responses(&[(MANIFEST_URL, manifest_response), (&binary_url, unavailable)]);
+    let mut window = place.start_window(&keys, &releases, Automatic::Off);
+    check_now(&mut window);
+    buffers.draw(&mut window);
+    click_view_element(&mut window, &mut buffers, INSTALL_UPDATE);
+    wait_for_jobs(&mut window);
+    assert_eq!(read_controls(&mut window, &mut buffers), INSTALL_AND_CHECK);
+    let texts = read_page_texts(window.view(0));
+    assert!(texts.iter().any(|text| text == "server returned HTTP 503"), "{texts:?}");
+    assert_eq!(fs::read(&place.exe).unwrap(), OLD_EXE);
+    releases.set_body(&binary_url, &zlib);
+    click_view_element(&mut window, &mut buffers, INSTALL_UPDATE);
+    wait_for_jobs(&mut window);
+    assert_eq!(window.settings.update.card, installed);
+    assert_eq!(fs::read(&place.exe).unwrap(), NEW_EXE);
+
+    let place = Place::create("update-lifecycle-held");
+    let releases = MemoryReleases::new(&[(MANIFEST_URL, manifest), (&binary_url, zlib)]);
+    let mut window = place.start_window(&keys, &releases, Automatic::Off);
+    check_now(&mut window);
+    let lock = lock_exe(&place.exe).unwrap().unwrap();
+    for _ in 0..2 {
+        buffers.draw(&mut window);
+        click_view_element(&mut window, &mut buffers, INSTALL_UPDATE);
+        wait_for_jobs(&mut window);
+        assert_eq!(window.settings.update.install, InstallActivity::Held);
+        assert_eq!(read_controls(&mut window, &mut buffers), INSTALL_AND_CHECK);
+        assert_eq!(fs::read(&place.exe).unwrap(), OLD_EXE);
+    }
+    drop(lock);
+    click_view_element(&mut window, &mut buffers, INSTALL_UPDATE);
+    wait_for_jobs(&mut window);
+    assert_eq!(window.settings.update.card, installed);
+    assert_eq!(fs::read(&place.exe).unwrap(), NEW_EXE);
 }
 
 // Catches a release marked as the latest by mistake that replaces a newer stored manifest, which would take back the
@@ -326,6 +453,14 @@ enum Automatic {
     Off,
 }
 
+// The controls of the card that a click acts on, Install and Check for updates when enabled
+#[derive(Debug, PartialEq)]
+struct Controls {
+    install: bool,
+    release_page: bool,
+    check: bool,
+}
+
 struct Place {
     data: TempDir,
     _install: TempDir,
@@ -443,6 +578,16 @@ fn wait_for_jobs(shell: &mut Shell) {
         if !shell.receive_updater_replies() {
             thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+fn read_controls(shell: &mut Shell, buffers: &mut FrameBuffers) -> Controls {
+    buffers.draw(shell);
+    let view = shell.view(0);
+    Controls {
+        install: has_view_element(view, INSTALL_UPDATE),
+        release_page: has_view_element(view, OPEN_RELEASE_PAGE),
+        check: has_view_element(view, CHECK_FOR_UPDATES),
     }
 }
 

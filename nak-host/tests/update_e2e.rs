@@ -29,6 +29,10 @@ const BINARY_ASSET_PATH: &str = "/assets/nak.zlib";
 const WAIT_LIMIT: Duration = Duration::from_secs(180);
 const POLL_WAIT: Duration = Duration::from_millis(50);
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
+const CHECK_ONLY: &str = "|install_button=0|release_page=0|check_button=1";
+const INSTALL_AND_CHECK: &str = "|install_button=1|release_page=0|check_button=1";
+const RELEASE_PAGE_AND_CHECK: &str = "|install_button=0|release_page=1|check_button=1";
+const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 #[cfg(target_os = "linux")]
 const FOCUS_ATTEMPTS: usize = 5;
 #[cfg(target_os = "linux")]
@@ -41,13 +45,18 @@ const EXE_NAME: &str = "nak";
 const PACK_NAME: &str = "nak-pack.exe";
 #[cfg(not(windows))]
 const PACK_NAME: &str = "nak-pack";
+#[cfg(windows)]
+const LOCK_NAME: &str = "nak.exe.lock";
+#[cfg(not(windows))]
+const LOCK_NAME: &str = ".nak.lock";
 
 // Catches an update that does not reach a real install, a swap that fails while two windows run the exe, a second
-// window that keeps offering the install after the swap, a new start that runs the old version, a download with a wrong
-// hash that replaces the exe, and a manifest of an unknown key that offers an install
+// window that keeps offering the install after the swap, a new start that runs the old version, a failure that
+// replaces the exe, a failed download that leaves Install on where a retry downloads the same bytes, a failure a retry
+// can pass that turns Install off, and a manifest of an unknown key that offers an install
 #[test]
 #[ignore = "builds nak twice and opens windows, run by hand"]
-fn nak_updates_itself_from_v1_to_v2_and_refuses_a_wrong_hash_and_an_unknown_key() {
+fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry_can_use() {
     let root = Root::create();
     let builds = Builds::create(&root.path);
     let triple = format!("{}-{}", env::consts::ARCH, TARGET_SUFFIX);
@@ -84,27 +93,42 @@ fn nak_updates_itself_from_v1_to_v2_and_refuses_a_wrong_hash_and_an_unknown_key(
     wait_until("the start removes the leftovers of the swap", || !place.has_leftovers());
     drop(third);
 
-    eprintln!("stage 2, a download whose hash does not match");
+    eprintln!("stage 2, downloads that differ from the signed target");
     let mut wrong = zlib.clone();
     let last = wrong.len() - 5;
     wrong[last] ^= 0xFF;
-    server.set_release(manifest, wrong);
+    server.set_release(manifest.clone(), wrong);
     let place = Place::install(&root, &builds, "hash", server.port);
-    let mut window = place.open_window(&root, "hash", true);
-    let line = window.wait_for_line("|install=failed ");
+    let line = place.open_failed_window(&root, &builds, "hash", "|install=failed ", CHECK_ONLY);
     assert!(line.contains("SHA-256"), "{line}");
-    assert_eq!(fs::read(&place.exe).unwrap(), fs::read(&builds.v1).unwrap());
-    assert!(!place.has_leftovers());
-    drop(window);
+    server.set_release(manifest.clone(), zlib[..zlib.len() - 1].to_vec());
+    let place = Place::install(&root, &builds, "size", server.port);
+    let line = place.open_failed_window(&root, &builds, "size", "|install=failed ", CHECK_ONLY);
+    assert!(line.contains("size"), "{line}");
 
-    eprintln!("stage 3, a manifest of a key this nak does not trust");
+    eprintln!("stage 3, failures that a retry can pass");
+    server.set_release(manifest, zlib.clone());
+    server.set_unavailable(&[BINARY_ASSET_PATH]);
+    let place = Place::install(&root, &builds, "unavailable", server.port);
+    let line = place.open_failed_window(&root, &builds, "unavailable", "|install=failed ", INSTALL_AND_CHECK);
+    assert!(line.contains("HTTP 503"), "{line}");
+    server.set_unavailable(&[]);
+    let place = Place::install(&root, &builds, "held", server.port);
+    let lock = place.hold_lock();
+    place.open_failed_window(&root, &builds, "held", "|install=held|", INSTALL_AND_CHECK);
+    drop(lock);
+    server.set_unavailable(&[MANIFEST_ASSET_PATH]);
+    let place = Place::install(&root, &builds, "check", server.port);
+    let failed_check = "card=current|dot=0|install=idle|checking=0|error=server returned HTTP 503";
+    place.open_failed_window(&root, &builds, "check", failed_check, CHECK_ONLY);
+    server.set_unavailable(&[]);
+
+    eprintln!("stage 4, a manifest of a key this nak does not trust");
     server.set_release(stranger_manifest, zlib);
     server.take_requests();
     let place = Place::install(&root, &builds, "stranger", server.port);
-    let mut window = place.open_window(&root, "stranger", true);
-    window.wait_for_line("card=unknown signer|dot=0|install=idle|checking=0|error=update manifest");
-    drop(window);
-    assert_eq!(fs::read(&place.exe).unwrap(), fs::read(&builds.v1).unwrap());
+    let stranger = "card=unknown signer|dot=0|install=idle|checking=0|error=update manifest";
+    place.open_failed_window(&root, &builds, "stranger", stranger, RELEASE_PAGE_AND_CHECK);
     assert!(
         !server
             .take_requests()
@@ -278,6 +302,24 @@ impl Place {
         }
     }
 
+    fn open_failed_window(&self, root: &Root, builds: &Builds, name: &str, part: &str, controls: &str) -> String {
+        let mut window = self.open_window(root, name, true);
+        let line = window.wait_for_line(part);
+        assert!(line.ends_with(controls), "{line}");
+        drop(window);
+        assert_eq!(fs::read(&self.exe).unwrap(), fs::read(&builds.v1).unwrap());
+        assert!(!self.has_leftovers());
+        line
+    }
+
+    fn hold_lock(&self) -> fs::File {
+        let lock = (fs::OpenOptions::new().create(true).truncate(false).write(true))
+            .open(self.install.join(LOCK_NAME))
+            .unwrap();
+        lock.try_lock().unwrap();
+        lock
+    }
+
     fn has_leftovers(&self) -> bool {
         fs::read_dir(&self.install)
             .unwrap()
@@ -339,6 +381,7 @@ struct Releases {
     zlib         : Vec<u8>,
     binary_path  : String,
     holds_binary : bool,
+    unavailable  : Vec<&'static str>,
     requests     : Vec<String>,
 }
 
@@ -374,6 +417,10 @@ impl Server {
         let mut releases = self.releases.0.lock().unwrap();
         releases.manifest = manifest;
         releases.zlib = zlib;
+    }
+
+    fn set_unavailable(&self, paths: &[&'static str]) {
+        self.releases.0.lock().unwrap().unavailable = paths.to_vec();
     }
 
     fn hold_binary(&self) {
@@ -416,7 +463,9 @@ fn answer(mut stream: TcpStream, releases: &(Mutex<Releases>, Condvar)) {
     let (lock, released) = releases;
     let mut state = lock.lock().unwrap();
     state.requests.push(path.clone());
-    let response = if path == MANIFEST_PATH {
+    let response = if state.unavailable.contains(&path.as_str()) {
+        UNAVAILABLE.to_vec()
+    } else if path == MANIFEST_PATH {
         build_redirect(MANIFEST_ASSET_PATH)
     } else if path == state.binary_path {
         build_redirect(BINARY_ASSET_PATH)

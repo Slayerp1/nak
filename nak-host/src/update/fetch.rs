@@ -53,6 +53,23 @@ pub(crate) enum FetchError {
     ChangelogNotUtf8,
 }
 
+impl FetchError {
+    /// Whether the downloaded file differs from the target the manifest signed. TLS covers the transfer, so the
+    /// asset on GitHub holds these bytes and a retry of the same manifest downloads them again.
+    pub(crate) fn is_bad_download(&self) -> bool {
+        matches!(
+            self,
+            Self::WrongSize
+                | Self::WrongHash
+                | Self::NotZlib
+                | Self::InflatesPastSize
+                | Self::InflatesShortOfSize
+                | Self::BytesAfterStream
+                | Self::Http(HttpError::BodyTooLarge)
+        )
+    }
+}
+
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

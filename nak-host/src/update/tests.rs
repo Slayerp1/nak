@@ -44,7 +44,7 @@ const NEWEST: ReleaseVersion = ReleaseVersion {
 /// The releases of GitHub from memory, whole HTTP responses by URL read through the framing and the redirects of the
 /// program, 404 for any other URL.
 pub(crate) struct MemoryReleases {
-    responses: HashMap<String, Vec<u8>>,
+    responses: Mutex<HashMap<String, Vec<u8>>>,
     requests: Mutex<Vec<String>>,
 }
 
@@ -54,7 +54,7 @@ impl MemoryReleases {
             .iter()
             .map(|(url, body)| ((*url).to_owned(), build_ok_response(body)));
         Arc::new(Self {
-            responses: responses.collect(),
+            responses: Mutex::new(responses.collect()),
             requests: Mutex::new(Vec::new()),
         })
     }
@@ -62,9 +62,16 @@ impl MemoryReleases {
     pub(crate) fn from_responses(responses: &[(&str, Vec<u8>)]) -> Arc<Self> {
         let responses = responses.iter().map(|(url, raw)| ((*url).to_owned(), raw.clone()));
         Arc::new(Self {
-            responses: responses.collect(),
+            responses: Mutex::new(responses.collect()),
             requests: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn set_body(&self, url: &str, body: &[u8]) {
+        self.responses
+            .lock()
+            .unwrap()
+            .insert(url.to_owned(), build_ok_response(body));
     }
 
     pub(crate) fn take_requests(&self) -> Vec<String> {
@@ -74,7 +81,7 @@ impl MemoryReleases {
     fn answer(&self, url: &HttpsUrl, _request: &[u8]) -> Result<Cursor<Vec<u8>>, FetchError> {
         let url = url.to_string();
         self.requests.lock().unwrap().push(url.clone());
-        let response = match self.responses.get(&url) {
+        let response = match self.responses.lock().unwrap().get(&url) {
             Some(response) => response.clone(),
             None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
         };

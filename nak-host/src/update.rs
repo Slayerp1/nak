@@ -156,6 +156,8 @@ pub struct UpdateStatus {
     pub install            : InstallActivity,
     pub is_checking        : bool,
     pub is_installing_copy : bool,
+    /// True after a download that differs from the signed target, until a check brings another manifest.
+    pub is_install_refused : bool,
     /// True once the first-run and held-folder prompts are resolved and the updater is active.
     pub is_started         : bool,
     pub last_checked_secs  : Option<u64>,
@@ -174,6 +176,25 @@ impl UpdateStatus {
     /// folder or first-run installation choices.
     pub fn is_busy(&self) -> bool {
         self.is_checking || self.is_installing_copy || self.install == InstallActivity::Running
+    }
+
+    pub fn offers_install(&self) -> bool {
+        matches!(self.card, UpdateCard::Available { can_install: true, .. })
+    }
+
+    pub fn can_start_install(&self) -> bool {
+        self.offers_install() && !self.is_busy() && !self.is_install_refused
+    }
+
+    pub fn offers_release_page(&self) -> bool {
+        matches!(
+            self.card,
+            UpdateCard::Available { can_install: false, .. } | UpdateCard::UnknownSigner
+        )
+    }
+
+    pub fn can_check(&self) -> bool {
+        self.is_started && !self.is_busy()
     }
 }
 
@@ -249,26 +270,27 @@ pub struct UpdaterReplies {
 
 #[rustfmt::skip]
 pub struct Updater {
-    keys          : TrustedKeys,
-    source        : Arc<dyn ReleaseSource>,
-    wake          : WakeProxy,
-    gate          : SwapGate,
-    reply_sender  : Sender<JobReply>,
-    replies       : Receiver<JobReply>,
-    policy        : Option<UpdatePolicy>,
-    data_dir      : Option<PathBuf>,
-    is_started    : bool,
-    has_checked   : bool,
-    is_checking   : bool,
-    install_job   : Option<InstallJob>,
-    install       : InstallActivity,
-    state         : UpdateState,
-    seen_state    : SeenFile,
-    write_error   : Option<String>,
-    manifest      : Option<VerifiedManifest>,
-    status        : UpdateStatus,
+    keys             : TrustedKeys,
+    source           : Arc<dyn ReleaseSource>,
+    wake             : WakeProxy,
+    gate             : SwapGate,
+    reply_sender     : Sender<JobReply>,
+    replies          : Receiver<JobReply>,
+    policy           : Option<UpdatePolicy>,
+    data_dir         : Option<PathBuf>,
+    is_started       : bool,
+    has_checked      : bool,
+    is_checking      : bool,
+    install_job      : Option<InstallJob>,
+    install          : InstallActivity,
+    state            : UpdateState,
+    seen_state       : SeenFile,
+    write_error      : Option<String>,
+    manifest         : Option<VerifiedManifest>,
+    refused_manifest : Option<VerifiedManifest>,
+    status           : UpdateStatus,
     #[cfg(test)]
-    startup_tasks : Option<thread::JoinHandle<()>>,
+    startup_tasks    : Option<thread::JoinHandle<()>>,
 }
 
 impl Updater {
@@ -292,6 +314,7 @@ impl Updater {
             seen_state: SeenFile::Unread,
             write_error: None,
             manifest: None,
+            refused_manifest: None,
             status: UpdateStatus::default(),
             #[cfg(test)]
             startup_tasks: None,
@@ -405,7 +428,7 @@ impl Updater {
         else {
             return false;
         };
-        if self.is_busy() {
+        if self.is_busy() || self.refused_manifest.is_some() {
             return false;
         }
         let job = UpdateInstallJob {
@@ -458,7 +481,12 @@ impl Updater {
                     self.install = match outcome {
                         Ok(InstallOutcome::Swapped | InstallOutcome::AlreadyInstalled) => InstallActivity::Idle,
                         Ok(InstallOutcome::Held) => InstallActivity::Held,
-                        Err(error) => InstallActivity::Failed(error),
+                        Err(failure) => {
+                            if failure.is_bad_download {
+                                self.refused_manifest = self.manifest.clone();
+                            }
+                            InstallActivity::Failed(failure.text)
+                        }
                     };
                 }
                 JobReply::CopyInstalled(result) => {
@@ -548,6 +576,10 @@ impl Updater {
             Some(manifest) => self.manifest = manifest,
             None => self.verify_manifest(now_secs),
         }
+        if self.refused_manifest.is_some() && self.refused_manifest != self.manifest {
+            self.refused_manifest = None;
+            self.install = InstallActivity::Idle;
+        }
     }
 
     // A stored manifest that this build cannot verify stays in the file for the build that wrote it
@@ -584,6 +616,7 @@ impl Updater {
             install: self.install.clone(),
             is_checking: self.is_checking,
             is_installing_copy: matches!(self.install_job, Some(InstallJob::Copy)),
+            is_install_refused: self.refused_manifest.is_some(),
             is_started: self.is_started,
             last_checked_secs: self.state.last_success_secs,
             error: (self.write_error.clone())
@@ -672,7 +705,7 @@ enum JobReply {
     Checked(StateWrite),
     Installed {
         write: Option<StateWrite>,
-        outcome: Result<InstallOutcome, String>,
+        outcome: Result<InstallOutcome, InstallFailure>,
     },
     CopyInstalled(Result<(), String>),
 }
@@ -681,6 +714,20 @@ enum InstallOutcome {
     Swapped,
     AlreadyInstalled,
     Held,
+}
+
+struct InstallFailure {
+    text: String,
+    is_bad_download: bool,
+}
+
+impl From<String> for InstallFailure {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            is_bad_download: false,
+        }
+    }
 }
 
 struct StateWrite {
@@ -773,7 +820,7 @@ impl UpdateInstallJob {
         }
     }
 
-    fn install(&self) -> Result<(Option<StateWrite>, InstallOutcome), String> {
+    fn install(&self) -> Result<(Option<StateWrite>, InstallOutcome), InstallFailure> {
         let Some(lock) = lock_exe(&self.exe)? else {
             return Ok((None, InstallOutcome::Held));
         };
@@ -799,7 +846,10 @@ impl UpdateInstallJob {
         }
         let bytes = (self.source)
             .download_target(self.version, &self.target.as_target())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| InstallFailure {
+                text: error.to_string(),
+                is_bad_download: error.is_bad_download(),
+            })?;
         let pass = lock.replace_exe(&bytes, &self.gate)?;
         let record = read_file_stamp(&self.exe).map(|stamp| InstalledRecord {
             version: self.version,

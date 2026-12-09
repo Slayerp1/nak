@@ -1,0 +1,375 @@
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from release import RELEASE_TARGETS, ReleaseError, cut_changelog_section, format_update_name, list_release_assets
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_REPOSITORY = "nak-labs/nak"
+WORKFLOW = ".github/workflows/release.yml"
+UPDATE_FILE = "update-v1"
+ZLIB_PATTERN = "nak-*.zlib"
+DRY_ATTESTATION = "attestation.json"
+RUNNER_ENVIRONMENT = "github-hosted"
+KEY_LIST_FILE = "nak-host/src/update.rs"
+SIGNING_PATHS = (
+    "nak-pack",
+    "nak-abi",
+    "nak-transport",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo",
+    "scripts/sign-release.py",
+    "scripts/release.py",
+)
+TAG_FORM = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+KEY_LIST = re.compile(r"const (COMPILED|REVOKED)_UPDATE_KEYS: \[\[u8; 32\]; \d+\] = \[(.*?)\];", re.DOTALL)
+NO_RELEASE = "release not found"
+UPDATE_MAGIC = b"NAKU"
+UPDATE_FORMAT = 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Sign the update manifest of a draft release and publish it.")
+    parser.add_argument("tag", help="the tag of the draft, such as v0.1.0")
+    parser.add_argument("--key", required=True, type=Path, help="the 32-byte update key")
+    parser.add_argument("--endorsement", type=Path, help="the endorsement file of the key")
+    parser.add_argument("--first-release", action="store_true", help="sign a release while no release is latest")
+    parser.add_argument("--repo", default=DEFAULT_REPOSITORY, help="the repository of the draft")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--dry", type=Path, help="sign the files of a local release build in this folder")
+    modes.add_argument("--no-publish", action="store_true", help="stop before the upload of the manifest")
+    args = parser.parse_args()
+    try:
+        sign_release(args)
+    except (SignError, ReleaseError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+class SignError(Exception):
+    pass
+
+
+def sign_release(args):
+    match = TAG_FORM.match(args.tag)
+    if match is None:
+        raise SignError(f"{args.tag} is not a tag of the form vX.Y.Z")
+    version = tuple(int(part) for part in match.groups())
+    source = Path(capture_text(["git", "rev-parse", "--show-toplevel"], Path.cwd()).strip())
+    commit = find_tag_commit(source, args.tag)
+    print(f"{args.tag} at commit {commit} of {source}")
+    check_signing_tree(commit)
+    if not is_ancestor(source, commit, "refs/heads/main"):
+        raise SignError(f"the commit of {args.tag} is not on the local main")
+    latest = None
+    if args.dry is None:
+        check_remote_tag(source, args.tag, commit)
+        latest = find_latest_release(args.repo, version, args.first_release)
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        if args.dry is None:
+            draft = read_draft(args.repo, args.tag)
+            digests = read_draft_digests(draft, args.tag)
+            files = download_update_files(args.repo, args.tag, folder, digests)
+            results = []
+            for file in files:
+                results += verify_attestation(args.repo, file, args.tag, commit)
+        else:
+            digests = read_folder_digests(args.dry, args.tag)
+            files = copy_update_files(args.dry, folder)
+            results = json.loads((args.dry / DRY_ATTESTATION).read_text(encoding="utf-8"))
+        check_attested(results, digests, args.repo, args.tag, commit)
+        changelog_text = capture_text(["git", "show", f"{commit}:CHANGELOG.md"], source)
+        changelog = folder / "CHANGELOG.md"
+        changelog.write_text(changelog_text, encoding="utf-8", newline="\n")
+        notes = folder / "notes.md"
+        section = cut_changelog_section(changelog_text, ".".join(map(str, version)))
+        notes.write_text(section, encoding="utf-8", newline="\n")
+        manifest = folder / UPDATE_FILE
+        command = ["cargo", "run", "--quiet", "--release", "--locked", "--offline", "-p", "nak-pack", "--"]
+        command += ["sign-update", *map(str, files), "--release", ".".join(map(str, version)), "--key", str(args.key)]
+        command += ["--changelog", str(changelog), "--out", str(manifest)]
+        if args.endorsement is not None:
+            command += ["--endorsement", str(args.endorsement)]
+        run(command, ROOT)
+        signer, endorser = read_manifest_keys(manifest.read_bytes())
+        check_trusted_signer(source, commit, signer, endorser)
+        if latest is not None:
+            check_trusted_signer(source, find_tag_commit(source, latest), signer, endorser)
+        manifest_digest = calculate_sha256(manifest)
+        if args.dry is not None:
+            shutil.copyfile(manifest, args.dry / UPDATE_FILE)
+            print(f"wrote {args.dry / UPDATE_FILE}, sha256 {manifest_digest}")
+            return
+        if args.no_publish:
+            print(f"{UPDATE_FILE} sha256 {manifest_digest}, {manifest.stat().st_size} bytes, the draft stays as it is")
+            return
+        upload_manifest(args.repo, args.tag, draft, manifest, manifest_digest)
+        check_draft_unchanged(args.repo, args.tag, draft, digests, manifest_digest)
+        publish(args.repo, args.tag, notes)
+
+
+def find_tag_commit(source, tag):
+    result = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"], cwd=source,
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        raise SignError(f"the tag {tag} is not in {source}, fetch it first")
+    return result.stdout.strip()
+
+
+def check_signing_tree(commit):
+    changed = capture_text(["git", "status", "--porcelain", "--", *SIGNING_PATHS], ROOT).strip()
+    if changed:
+        raise SignError(f"the signing code in {ROOT} has changes:\n{changed}")
+    head = capture_text(["git", "rev-parse", "HEAD"], ROOT).strip()
+    if head != commit and not is_ancestor(ROOT, head, "refs/heads/main"):
+        raise SignError(f"HEAD of {ROOT} is not on the local main and differs from the tagged commit")
+
+
+def is_ancestor(repo, commit, ref):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", commit, ref], cwd=repo).returncode == 0
+
+
+def check_remote_tag(source, tag, commit):
+    lines = capture_text(["git", "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"], source).split()
+    refs = dict(zip(lines[1::2], lines[0::2]))
+    remote = refs.get(f"refs/tags/{tag}^{{}}", refs.get(f"refs/tags/{tag}"))
+    if remote != commit:
+        raise SignError(f"the tag {tag} of origin points at {remote}, the local tag at {commit}")
+
+
+def find_latest_release(repo, version, first_release):
+    result = subprocess.run(["gh", "release", "view", "--repo", repo, "--json", "tagName"], capture_output=True,
+                            text=True)
+    if result.returncode != 0:
+        if NO_RELEASE not in result.stderr:
+            raise SignError(f"gh release view failed: {result.stderr.strip()}")
+        if not first_release:
+            raise SignError(f"{repo} does not have a latest release, pass --first-release for the first one")
+        print(f"{repo} does not have a latest release yet")
+        return None
+    if first_release:
+        raise SignError(f"{repo} has a latest release already, --first-release does not apply")
+    latest = json.loads(result.stdout)["tagName"]
+    match = TAG_FORM.match(latest)
+    if match is None:
+        raise SignError(f"the latest release {latest} is not of the form vX.Y.Z")
+    latest_version = tuple(int(part) for part in match.groups())
+    if version <= latest_version:
+        raise SignError(f"the latest release is {latest}, and {repo} publishes only a release above it")
+    print(f"the latest release is {latest}")
+    return latest
+
+
+def read_draft(repo, tag):
+    fields = "isDraft,databaseId,assets,tagName"
+    draft = json.loads(capture_text(["gh", "release", "view", tag, "--repo", repo, "--json", fields], ROOT))
+    if not draft["isDraft"]:
+        raise SignError(f"the release {tag} is published already")
+    return draft
+
+
+def read_draft_digests(draft, tag):
+    digests = {}
+    for asset in draft["assets"]:
+        digest = asset.get("digest") or ""
+        if not digest.startswith("sha256:"):
+            raise SignError(f"the asset {asset['name']} of the draft does not carry a sha256 digest")
+        digests[asset["name"]] = digest.removeprefix("sha256:")
+    digests.pop(UPDATE_FILE, None)
+    check_asset_set(digests, tag)
+    return digests
+
+
+def read_folder_digests(dry, tag):
+    names = [path for path in dry.iterdir() if path.is_file() and path.name not in (DRY_ATTESTATION, UPDATE_FILE)]
+    digests = {path.name: calculate_sha256(path) for path in names}
+    check_asset_set(digests, tag)
+    return digests
+
+
+def check_asset_set(digests, tag):
+    expected = set(list_release_assets(tag))
+    missing = sorted(expected - set(digests))
+    extra = sorted(set(digests) - expected)
+    if missing or extra:
+        raise SignError(f"the files of {tag} differ from the release, missing {missing}, extra {extra}")
+
+
+def download_update_files(repo, tag, folder, digests):
+    run(["gh", "release", "download", tag, "--repo", repo, "--pattern", ZLIB_PATTERN, "--dir", str(folder)], ROOT)
+    files = list_update_files(folder)
+    for file in files:
+        if calculate_sha256(file) != digests.get(file.name):
+            raise SignError(f"the download of {file.name} differs from the digest of the draft")
+    return files
+
+
+def copy_update_files(dry, folder):
+    for file in sorted(dry.glob(ZLIB_PATTERN)):
+        shutil.copyfile(file, folder / file.name)
+    return list_update_files(folder)
+
+
+def list_update_files(folder):
+    files = sorted(folder.glob(ZLIB_PATTERN))
+    expected = sorted(format_update_name(target) for target in RELEASE_TARGETS)
+    if [file.name for file in files] != expected:
+        raise SignError(f"the update files are {[file.name for file in files]}, the release needs {expected}")
+    return files
+
+
+def verify_attestation(repo, file, tag, commit):
+    command = ["gh", "attestation", "verify", str(file), "--repo", repo]
+    command += ["--signer-workflow", f"{repo}/{WORKFLOW}", "--source-ref", f"refs/tags/{tag}"]
+    command += ["--source-digest", commit, "--deny-self-hosted-runners", "--format", "json"]
+    result = subprocess.run(command, cwd=ROOT, capture_output=True)
+    if result.returncode != 0:
+        raise SignError(f"the attestation of {file.name} failed: {result.stderr.decode(errors='replace').strip()}")
+    return json.loads(result.stdout)
+
+
+def check_attested(results, digests, repo, tag, commit):
+    expected = {
+        "sourceRepositoryURI": f"https://github.com/{repo}",
+        "sourceRepositoryRef": f"refs/tags/{tag}",
+        "sourceRepositoryDigest": commit,
+        "buildSignerURI": f"https://github.com/{repo}/{WORKFLOW}@refs/tags/{tag}",
+        "runnerEnvironment": RUNNER_ENVIRONMENT,
+    }
+    attested = set()
+    mismatches = []
+    for result in results:
+        verification = result.get("verificationResult", {})
+        certificate = verification.get("signature", {}).get("certificate", {})
+        wrong = [f"{name} is {certificate.get(name)!r}" for name, value in expected.items()
+                 if certificate.get(name) != value]
+        if wrong:
+            mismatches.append(", ".join(wrong))
+            continue
+        for subject in verification.get("statement", {}).get("subject", []):
+            attested.add((subject.get("name"), subject.get("digest", {}).get("sha256")))
+    for name, digest in sorted(digests.items()):
+        if (name, digest) not in attested:
+            reasons = f", other attestations: {'; '.join(mismatches)}" if mismatches else ""
+            raise SignError(f"{name} with sha256 {digest} is not attested by {WORKFLOW} at {commit}{reasons}")
+        print(f"{name}: attested, sha256 {digest}")
+
+
+def read_manifest_keys(data):
+    offset = 0
+
+    def take(count):
+        nonlocal offset
+        if offset + count > len(data):
+            raise SignError(f"{UPDATE_FILE} ends early")
+        offset += count
+        return data[offset - count:offset]
+
+    if take(4) != UPDATE_MAGIC or int.from_bytes(take(2), "little") != UPDATE_FORMAT:
+        raise SignError(f"{UPDATE_FILE} does not start with the header of format {UPDATE_FORMAT}")
+    take(6)
+    for _ in range(take(1)[0]):
+        take(take(1)[0])
+        take(32 + 4 + 4)
+    take(int.from_bytes(take(4), "little"))
+    endorser = None
+    if take(1)[0] == 1:
+        endorser = take(32)
+        take(8 + 64)
+    signer = take(32)
+    take(64)
+    if offset != len(data):
+        raise SignError(f"{UPDATE_FILE} holds bytes after its signature")
+    return signer, endorser
+
+
+def check_trusted_signer(source, commit, signer, endorser):
+    compiled, revoked = read_key_lists(source, commit)
+    where = f"{KEY_LIST_FILE} at {commit}"
+    if signer in revoked:
+        raise SignError(f"the signer {signer.hex()} is revoked in {where}")
+    if signer in compiled:
+        print(f"the signer {signer.hex()} is a key of {where}")
+        return
+    if endorser is not None and endorser in compiled and endorser not in revoked:
+        print(f"the signer {signer.hex()} is endorsed by {endorser.hex()}, a key of {where}")
+        return
+    raise SignError(f"the signer {signer.hex()} is not trusted by the keys of {where}")
+
+
+def read_key_lists(source, commit):
+    text = capture_text(["git", "show", f"{commit}:{KEY_LIST_FILE}"], source)
+    lists = {}
+    for kind, body in KEY_LIST.findall(text):
+        values = bytes(int(value, 16) for value in re.findall(r"0x([0-9a-fA-F]{2})", body))
+        if len(values) % 32:
+            raise SignError(f"a key of {kind} in {KEY_LIST_FILE} at {commit} is not 32 bytes")
+        lists[kind] = {values[index:index + 32] for index in range(0, len(values), 32)}
+    if set(lists) != {"COMPILED", "REVOKED"}:
+        raise SignError(f"{KEY_LIST_FILE} at {commit} does not hold both key lists")
+    return lists["COMPILED"], lists["REVOKED"]
+
+
+def upload_manifest(repo, tag, draft, manifest, manifest_digest):
+    uploaded = next((asset for asset in draft["assets"] if asset["name"] == UPDATE_FILE), None)
+    if uploaded is not None and uploaded.get("digest") == f"sha256:{manifest_digest}":
+        print(f"the draft holds this {UPDATE_FILE} already")
+        return
+    run(["gh", "release", "upload", tag, "--repo", repo, "--clobber", str(manifest)], ROOT)
+
+
+def check_draft_unchanged(repo, tag, draft, digests, manifest_digest):
+    current = read_draft(repo, tag)
+    if current["databaseId"] != draft["databaseId"]:
+        raise SignError(f"the draft {tag} was replaced by another release")
+    now = read_draft_digests(current, tag)
+    if now != digests:
+        raise SignError(f"the files of the draft {tag} changed after their check")
+    uploaded = next((asset for asset in current["assets"] if asset["name"] == UPDATE_FILE), {})
+    if uploaded.get("digest") != f"sha256:{manifest_digest}":
+        raise SignError(f"the {UPDATE_FILE} of the draft differs from the signed one")
+
+
+def publish(repo, tag, notes):
+    command = ["gh", "release", "edit", tag, "--repo", repo, "--draft=false", "--title", tag]
+    command += ["--notes-file", str(notes), "--latest"]
+    print("+ " + " ".join(command), flush=True)
+    if subprocess.run(command, cwd=ROOT).returncode != 0:
+        kept = Path.cwd() / f"notes-{tag}.md"
+        shutil.copyfile(notes, kept)
+        command[command.index(str(notes))] = str(kept)
+        raise SignError("the publish failed, run it again with:\n" + " ".join(command))
+    released = json.loads(capture_text(["gh", "release", "view", tag, "--repo", repo, "--json", "isImmutable"], ROOT))
+    if not released["isImmutable"]:
+        raise SignError(f"{tag} is published but its release is mutable, turn on release immutability for {repo}")
+    print(f"published {tag}, immutable")
+
+
+def calculate_sha256(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def run(command, cwd):
+    print("+ " + " ".join(command), flush=True)
+    if subprocess.run(command, cwd=cwd).returncode != 0:
+        raise SignError(f"{' '.join(command[:3])} failed")
+
+
+def capture_text(command, cwd):
+    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+    if result.returncode != 0:
+        raise SignError(f"{' '.join(command[:3])} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+if __name__ == "__main__":
+    sys.exit(main())

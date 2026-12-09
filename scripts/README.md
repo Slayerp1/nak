@@ -1,4 +1,24 @@
-# Measurement scripts
+# Scripts
+
+## Release builds
+
+`release.py` runs each step of `release.yml` and `nightly.yml`, so a step runs the same way on a runner and on a local machine. `check-paths` fails when a binary holds a path of the machine that built it.
+
+```bash
+python scripts/release.py build --target x86_64-unknown-linux-gnu --tagged
+python scripts/release.py check-paths --target x86_64-unknown-linux-gnu
+```
+
+A release holds `nak-<tag>-x86_64-pc-windows-msvc.zip`, `nak-<tag>-x86_64-unknown-linux-gnu.tar.gz`, `nak-x86_64-pc-windows-msvc.zlib`, `nak-x86_64-unknown-linux-gnu.zlib`, `nak-guests-<tag>.zip` and `update-v1`.
+
+`sign-release.py` checks the attestation of each file of a draft release, signs `update-v1` and publishes the draft as the latest release. `--no-publish` stops before the upload of `update-v1`, `--first-release` signs while the repository has no latest release, and `--dry` runs the checks and the signing on a folder of local files.
+
+```bash
+python scripts/sign-release.py v0.1.0 --key <file> --no-publish
+python scripts/sign-release.py v0.1.0 --key <file>
+```
+
+## Measurements
 
 The dashboard comparisons with Chrome and Firefox live in the `dashboard-bench` repository.
 

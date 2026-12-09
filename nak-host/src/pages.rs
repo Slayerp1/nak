@@ -6,8 +6,8 @@ use std::sync::OnceLock;
 use miniz_oxide::inflate::decompress_to_vec_zlib;
 
 use crate::APP_VERSION;
-use crate::RELEASE_DATE;
 use crate::data_dir::{DataDirSignals, DownloadPlace};
+use crate::format_app_version;
 use crate::glyphs::{DISCORD_ICON_TEXT, UPDATE_ICON_TEXT};
 use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
 use crate::net::{CatalogApp, KeySource, LoadError, RemoteAddress};
@@ -1204,11 +1204,7 @@ fn write_home_header(ui: &mut Ui<&mut LayoutSolver>) {
         let version = Style::new()
             .cq_font_size(HOME_SMALL_PX[0], HOME_SMALL_PX[1])
             .cq_linear();
-        let number = APP_VERSION;
-        match RELEASE_DATE {
-            Some(date) => ui.text(version, format_args!("version {number} ({date})")),
-            None => ui.text(version, format_args!("version {number}")),
-        };
+        ui.text(version, format_args!("version {}", format_app_version()));
     });
     let welcome = (Style::new().wrap().max_w(HOME_TEXT_MAX_WIDTH))
         .cq_font_size(HOME_TEXT_PX[0], HOME_TEXT_PX[1])

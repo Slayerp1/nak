@@ -12,14 +12,13 @@ use ash::vk;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use winit::event_loop::EventLoop;
 
-use crate::APP_VERSION;
-use crate::RELEASE_DATE;
 use crate::console;
 use crate::crash_report;
 use crate::data_dir::{
     CRASHES_DIR_NAME, DATA_DIR_VARIABLE, DataDir, DataDirSignals, find_data_dir, find_move_target,
     read_data_dir_signals,
 };
+use crate::format_app_version;
 use crate::frame_log::format_frame_log;
 use crate::net::{NetClient, WakeProxy};
 use crate::os;
@@ -782,11 +781,7 @@ fn format_usage_error(error: &UsageError, has_colors: bool) -> String {
 }
 
 fn format_version() -> String {
-    let version = APP_VERSION;
-    match RELEASE_DATE {
-        Some(date) => format!("nak {version} ({date})"),
-        None => format!("nak {version}"),
-    }
+    format!("nak {}", format_app_version())
 }
 
 fn paint(text: &str, style: &str, has_colors: bool) -> String {

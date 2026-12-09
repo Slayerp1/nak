@@ -27,6 +27,7 @@ ARCHIVE_DOCS = (
 STATIC_CRT_TARGET_SUFFIX = "windows-msvc"
 STATIC_CRT_FLAG = "-Ctarget-feature=+crt-static"
 CRT_DLL_NAME = b"vcruntime140"
+SHORT_COMMIT_LENGTH = 8
 TEST_SEAM_PREFIX = b"NAK_E2E_"
 CONTEXT_BYTES = 120
 ZLIB_LEVEL = 9
@@ -135,7 +136,14 @@ def build_binaries(target, tagged):
         version, date = read_release_heading(read_workspace_version())
         env["NAK_UPDATE_TARGET"] = target
         env["NAK_RELEASE_DATE"] = date
+        env.pop("NAK_COMMIT", None)
         print(f"release {version} of {date} for {target}")
+    else:
+        commit = capture(["git", "rev-parse", f"--short={SHORT_COMMIT_LENGTH}", "HEAD"]).strip()
+        env["NAK_COMMIT"] = commit
+        env.pop("NAK_RELEASE_DATE", None)
+        env.pop("NAK_UPDATE_TARGET", None)
+        print(f"dev build of {commit} for {target}")
     for flag in flags:
         print(f"rustflag {flag}")
     command = ["cargo", "build", "--release", "--locked", "--offline", "--target", target]

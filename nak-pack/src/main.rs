@@ -42,6 +42,10 @@ const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
     Some(date) if !date.is_empty() => Some(date),
     _ => None,
 };
+const BUILD_COMMIT: Option<&str> = match option_env!("NAK_COMMIT") {
+    Some(commit) if !commit.is_empty() => Some(commit),
+    _ => None,
+};
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Packs an rv32im ELF into a signed .nak app.";
 const ERROR_LABEL: &str = "error:";
@@ -1207,9 +1211,10 @@ fn format_usage_error(message: &str, has_colors: bool) -> String {
 
 fn format_version() -> String {
     let version = env!("CARGO_PKG_VERSION");
-    match RELEASE_DATE {
-        Some(date) => format!("nak-pack {version} ({date})"),
-        None => format!("nak-pack {version}"),
+    match (RELEASE_DATE, BUILD_COMMIT) {
+        (Some(date), _) => format!("nak-pack {version} ({date})"),
+        (None, Some(commit)) => format!("nak-pack {version} (dev {commit})"),
+        (None, None) => format!("nak-pack {version}"),
     }
 }
 

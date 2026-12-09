@@ -25,6 +25,10 @@ const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
     Some(date) if !date.is_empty() => Some(date),
     _ => None,
 };
+const BUILD_COMMIT: Option<&str> = match option_env!("NAK_COMMIT") {
+    Some(commit) if !commit.is_empty() => Some(commit),
+    _ => None,
+};
 const DAEMON_NAME: &str = "nakd";
 const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Serves signed .nak apps over nak://.";
@@ -623,9 +627,10 @@ fn format_version(binary: &str) -> String {
     if binary != DAEMON_NAME {
         return format!("{binary} ({DAEMON_NAME} {version})");
     }
-    match RELEASE_DATE {
-        Some(date) => format!("{DAEMON_NAME} {version} ({date})"),
-        None => format!("{DAEMON_NAME} {version}"),
+    match (RELEASE_DATE, BUILD_COMMIT) {
+        (Some(date), _) => format!("{DAEMON_NAME} {version} ({date})"),
+        (None, Some(commit)) => format!("{DAEMON_NAME} {version} (dev {commit})"),
+        (None, None) => format!("{DAEMON_NAME} {version}"),
     }
 }
 

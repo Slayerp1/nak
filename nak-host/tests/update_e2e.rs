@@ -31,6 +31,7 @@ const POLL_WAIT: Duration = Duration::from_millis(50);
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
 const CHECK_ONLY: &str = "|install_button=0|release_page=0|check_button=1";
 const INSTALL_AND_CHECK: &str = "|install_button=1|release_page=0|check_button=1";
+const RELEASE_PAGE_AND_CHECK: &str = "|install_button=0|release_page=1|check_button=1";
 const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 #[cfg(target_os = "linux")]
 const FOCUS_ATTEMPTS: usize = 5;
@@ -98,11 +99,11 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     wrong[last] ^= 0xFF;
     server.set_release(manifest.clone(), wrong);
     let place = Place::install(&root, &builds, "hash", server.port);
-    let line = place.open_failed_window(&root, &builds, "hash", "|install=failed ", CHECK_ONLY);
+    let line = place.open_failed_window(&root, &builds, "hash", "|install=failed ", RELEASE_PAGE_AND_CHECK);
     assert!(line.contains("SHA-256"), "{line}");
     server.set_release(manifest.clone(), zlib[..zlib.len() - 1].to_vec());
     let place = Place::install(&root, &builds, "size", server.port);
-    let line = place.open_failed_window(&root, &builds, "size", "|install=failed ", CHECK_ONLY);
+    let line = place.open_failed_window(&root, &builds, "size", "|install=failed ", RELEASE_PAGE_AND_CHECK);
     assert!(line.contains("size"), "{line}");
 
     eprintln!("stage 3, failures that a retry can pass");

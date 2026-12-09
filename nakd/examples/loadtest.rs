@@ -51,7 +51,8 @@ Usage: loadtest --server <ip:port> [options]
   --cached                  Sends the SHA-256 of the image from the first open with every later open
   --slug <slug>             App of a query or an action
   --path <path>             Route of a query or an action
-  --body-bytes <n>          Body of an action, 0 by default";
+  --body-bytes <n>          Body of an action, 0 by default
+  --body-hex <hex>          Body of an action, given in hex";
 const USAGE_EXIT_CODE: u8 = 2;
 const PORT: Token = Token(0);
 const RECV_BUDGET: usize = 64;
@@ -141,19 +142,29 @@ impl Job {
         matches!(self.kind, JobKind::Open { is_cached: true, .. })
     }
 
-    fn find_status(&self, reply: &[u8]) -> Option<Status> {
+    fn find_status(&self, reply: &[u8]) -> Result<Status, String> {
         match self.kind {
             JobKind::Open { .. } => {
-                let header = Flight1ResponseHeader::from_le_bytes(reply.get(..FLIGHT1_PREFIX_BYTES)?.try_into().ok()?);
+                let prefix = reply
+                    .get(..FLIGHT1_PREFIX_BYTES)
+                    .and_then(|bytes| bytes.try_into().ok());
+                let header = Flight1ResponseHeader::from_le_bytes(prefix.ok_or("a reply shorter than its header")?);
                 match header.status {
-                    FLIGHT1_NAK_UP_TO_DATE => Some(Status::UpToDate),
-                    FLIGHT1_NAK_FOLLOWS | FLIGHT1_CATALOG_FOLLOWS => Some(Status::Served),
-                    _ => None,
+                    FLIGHT1_NAK_UP_TO_DATE => Ok(Status::UpToDate),
+                    FLIGHT1_NAK_FOLLOWS | FLIGHT1_CATALOG_FOLLOWS => Ok(Status::Served),
+                    status => Err(format!("open status {status}")),
                 }
             }
             JobKind::Call { .. } => {
-                let header = ResponseHeader::from_le_bytes(reply.get(..RESPONSE_PREFIX_BYTES)?.try_into().ok()?);
-                (header.outcome == OUTCOME_OK).then_some(Status::Served)
+                let prefix = reply
+                    .get(..RESPONSE_PREFIX_BYTES)
+                    .and_then(|bytes| bytes.try_into().ok());
+                let header = ResponseHeader::from_le_bytes(prefix.ok_or("a reply shorter than its header")?);
+                if header.outcome == OUTCOME_OK {
+                    Ok(Status::Served)
+                } else {
+                    Err(format!("outcome {} code {}", header.outcome, header.code))
+                }
             }
         }
     }
@@ -215,20 +226,19 @@ struct Outcome {
 
 impl Outcome {
     fn record(&mut self, job: &Job, request_len: usize, result: &Result<Reply, Failure>, latency: Duration) {
-        let status = match result {
-            Ok(reply) => job.find_status(&reply.bytes),
-            Err(_) => None,
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => return self.fail(error.to_string()),
         };
-        match (status, result) {
-            (Some(status), Ok(reply)) => {
+        match job.find_status(&reply.bytes) {
+            Ok(status) => {
                 self.latencies.push(latency.as_secs_f64());
                 self.bytes += (request_len + reply.len) as u64;
                 if matches!(status, Status::UpToDate) {
                     self.up_to_date += 1;
                 }
             }
-            (_, Err(error)) => self.fail(error.to_string()),
-            (None, Ok(_)) => self.fail("refused by the server".to_owned()),
+            Err(refusal) => self.fail(format!("refused by the server, {refusal}")),
         }
     }
 
@@ -331,6 +341,9 @@ impl QuicLink {
                 return Err("QUIC handshake timed out".into());
             }
             link.turn(deadline);
+        }
+        if let Some(reason) = link.lost.take() {
+            return Err(reason.into());
         }
         Ok(link)
     }
@@ -590,6 +603,7 @@ fn parse_options() -> Result<Option<Options>, Failure> {
     let mut slug = String::new();
     let mut path = String::new();
     let mut body_bytes = 0;
+    let mut body_hex = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -601,7 +615,10 @@ fn parse_options() -> Result<Option<Options>, Failure> {
                 match flag.as_str() {
                     "--server" => server = Some(value.parse::<SocketAddr>()?),
                     "--server-name" => server_name = Some(value),
-                    "--publisher-key" => publisher_key = Some(parse_key(&value)?),
+                    "--publisher-key" => {
+                        let key = parse_hex(&value)?.try_into();
+                        publisher_key = Some(key.map_err(|_| "--publisher-key takes 64 hex digits")?);
+                    }
                     "--src" => src = Some(value.parse::<IpAddr>()?),
                     "--transport" => {
                         is_quic = match value.as_str() {
@@ -620,6 +637,7 @@ fn parse_options() -> Result<Option<Options>, Failure> {
                     "--slug" => slug = value,
                     "--path" => path = value,
                     "--body-bytes" => body_bytes = value.parse()?,
+                    "--body-hex" => body_hex = Some(parse_hex(&value)?),
                     other => return Err(format!("unknown flag {other}").into()),
                 }
             }
@@ -657,23 +675,23 @@ fn parse_options() -> Result<Option<Options>, Failure> {
         timeout: Duration::try_from_secs_f64(timeout_secs)?,
         job: Job {
             kind,
-            body: Bytes::from(vec![BODY_FILL; body_bytes]),
+            body: Bytes::from(body_hex.unwrap_or_else(|| vec![BODY_FILL; body_bytes])),
         },
     }))
 }
 
-fn parse_key(hex: &str) -> Result<[u8; 32], Failure> {
-    let mut key = [0; 32];
-    if hex.len() != key.len() * 2 {
-        return Err("--publisher-key takes 64 hex digits".into());
+fn parse_hex(hex: &str) -> Result<Vec<u8>, Failure> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(format!("{hex} has an odd count of hex digits").into());
     }
-    for (index, byte) in key.iter_mut().enumerate() {
-        let digits = hex
-            .get(index * 2..index * 2 + 2)
-            .ok_or("--publisher-key takes hex digits")?;
-        *byte = u8::from_str_radix(digits, 16)?;
-    }
-    Ok(key)
+    (0..hex.len() / 2)
+        .map(|index| {
+            let digits = hex
+                .get(index * 2..index * 2 + 2)
+                .ok_or("a hex value takes ASCII digits")?;
+            Ok(u8::from_str_radix(digits, 16)?)
+        })
+        .collect()
 }
 
 fn run(options: Options) -> Result<(), Failure> {
@@ -707,7 +725,10 @@ fn run_worker(options: &Options, pace: Pace, barrier: &Barrier, window: &Mutex<O
     let mut outcome = Outcome::default();
     let connector = Connector::build(options);
     let mut link = match &connector {
-        Ok(connector) if !options.is_new_conn => connector.connect(options).ok(),
+        Ok(connector) if !options.is_new_conn => connector
+            .connect(options)
+            .inspect_err(|error| outcome.first_error = Some(error.to_string()))
+            .ok(),
         _ => None,
     };
     barrier.wait();

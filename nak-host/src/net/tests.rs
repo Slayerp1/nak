@@ -455,7 +455,7 @@ fn forward_tcp(listener: TcpListener, target: u16, has_forwarded: Arc<AtomicBool
 }
 
 fn list_seeded_targets() -> Vec<SeededTarget> {
-    let mut targets: Vec<SeededTarget> = vec![
+    vec![
         (
             "host_verify_nak",
             &crate::fuzz::play_nak,
@@ -481,14 +481,13 @@ fn list_seeded_targets() -> Vec<SeededTarget> {
             &crate::fuzz::read_http_response,
             crate::net::http_fuzz::build_http_seeds,
         ),
-    ];
-    #[cfg(target_arch = "x86_64")]
-    targets.push((
-        "host_cpu_vs_jit",
-        &crate::fuzz::compare_engines,
-        crate::sandbox::fuzz::build_engine_seeds,
-    ));
-    targets
+        #[cfg(target_arch = "x86_64")]
+        (
+            "host_cpu_vs_jit",
+            &crate::fuzz::compare_engines,
+            crate::sandbox::fuzz::build_engine_seeds,
+        ),
+    ]
 }
 
 /// A missing or empty folder fails, so a renamed target is not skipped.

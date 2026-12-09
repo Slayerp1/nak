@@ -54,6 +54,7 @@ pub fn install_panic_hook() {
     }));
 }
 
+#[cfg(target_arch = "x86_64")]
 pub fn abort_with_report(report: &str) -> ! {
     claim_report();
     let written = write_report_file(report);

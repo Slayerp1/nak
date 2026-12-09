@@ -1,8 +1,8 @@
 #![expect(clippy::expect_used, reason = "a fuzz harness reports a finding by panicking")]
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 use std::fs;
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 use std::path::Path;
 
 use super::guest_programs::*;
@@ -32,7 +32,7 @@ const MAX_EXTRA_PAGES: u32 = 16;
 const MMU_SECTION_COUNT: usize = 5;
 #[cfg(test)]
 const SEED_GUESTS: [&str; 3] = ["hello", "counter", "clock"];
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 const GENERATED_SEEDS: u64 = 8;
 #[cfg(test)]
 const PASS0_GUESTS: [&str; 5] = ["responsive", "fluid", "form", "hello", "pictures_by_bytes"];

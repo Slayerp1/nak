@@ -174,7 +174,7 @@ impl NativeCode {
         }
     }
 
-    fn build(image: &VerifiedNak<'_>, rank: impl FnOnce(&[u32]) -> Vec<usize>) -> io::Result<Self> {
+    pub(super) fn build(image: &VerifiedNak<'_>, rank: impl FnOnce(&[u32]) -> Vec<usize>) -> io::Result<Self> {
         let words: Vec<u32> = image
             .envelope
             .code

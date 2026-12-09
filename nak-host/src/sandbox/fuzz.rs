@@ -5,16 +5,16 @@ use std::fs;
 #[cfg(test)]
 use std::path::Path;
 
+use super::guest_programs::*;
 #[cfg(target_arch = "x86_64")]
 use super::interpreter::Cpu;
 #[cfg(target_arch = "x86_64")]
 use super::jit::NativeCode;
 #[cfg(target_arch = "x86_64")]
 use super::random_program::{Random, generate_program, sign_generated_program};
-use super::test_support::*;
 use super::*;
 use nak_abi::frame::FrameContext;
-use nak_abi::nak_file::{NakHeader, OS_PAGE_BYTES, SectionLayout};
+use nak_abi::nak_file::{MIN_FRAME_ARENA_BYTES, NakHeader, OS_PAGE_BYTES, STACK_TOP, SectionLayout};
 
 const RENDER_FUEL: u32 = 100_000;
 const RENDER_CALLS: usize = 2;
@@ -24,13 +24,18 @@ const VIEW_H: u16 = 800;
 const ENGINE_FUEL: u32 = 2_000;
 #[cfg(target_arch = "x86_64")]
 const MAX_RAW_WORDS: usize = 4096;
+#[cfg(target_arch = "x86_64")]
+const MAX_SAMPLE_SLICE: u32 = 16;
+#[cfg(target_arch = "x86_64")]
+const MAX_SAMPLE_STOPS: u32 = 4;
+const MAX_EXTRA_PAGES: u32 = 16;
 const MMU_SECTION_COUNT: usize = 5;
 #[cfg(test)]
 const SEED_GUESTS: [&str; 3] = ["hello", "counter", "clock"];
 #[cfg(test)]
 const GENERATED_SEEDS: u64 = 8;
 #[cfg(test)]
-const PASS0_GUESTS: [&str; 4] = ["dashboard", "showcase", "responsive", "fluid"];
+const PASS0_GUESTS: [&str; 5] = ["responsive", "fluid", "form", "hello", "pictures_by_bytes"];
 
 pub(crate) fn play_nak(data: &[u8]) {
     let _ = verify_nak(data);
@@ -86,31 +91,75 @@ pub(crate) fn compare_engines(data: &[u8]) {
         return;
     };
     let ranking = random.shuffle_registers();
-    let Ok(native) = NativeCode::new(&nak)
-        .and_then(|code| code.rebuild(Cpu::new(&nak).code_words(), nak.envelope.layout.entry_pc, &ranking))
-    else {
+    let Ok(native) = NativeCode::build(&nak, move |_| ranking) else {
         return;
     };
     let interpreted = run_engine(&nak, ENGINE_FUEL, Cpu::call);
-    let before_end = interpreted.result.ok().and_then(|executed| executed.checked_sub(1));
-    let fuels = [Some(ENGINE_FUEL), before_end, Some(random.draw_below(ENGINE_FUEL + 1))];
-    for fuel in fuels.into_iter().flatten() {
+    let boundary = match interpreted.result {
+        Ok(executed) => executed,
+        Err(GuestFault {
+            trap: SandboxTrap::OutOfFuel { .. },
+            ..
+        }) => ENGINE_FUEL,
+        Err(_) => find_trap_fuel(&nak),
+    };
+    let mut fuels = vec![
+        0,
+        1,
+        boundary.saturating_sub(1),
+        boundary,
+        ENGINE_FUEL,
+        random.draw_below(boundary + 1),
+    ];
+    fuels.sort_unstable();
+    fuels.dedup();
+    for fuel in fuels {
+        let expected = (fuel != ENGINE_FUEL).then(|| run_engine(&nak, fuel, Cpu::call));
         assert_eq!(
             run_engine(&nak, fuel, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel)),
-            run_engine(&nak, fuel, Cpu::call),
+            *expected.as_ref().unwrap_or(&interpreted),
             "fuel {fuel}"
         );
     }
+    let slice = 1 + random.draw_below(MAX_SAMPLE_SLICE);
+    let stop_after = random.draw_below(MAX_SAMPLE_STOPS);
+    let mut taken = 0;
+    let sampled = run_engine(&nak, ENGINE_FUEL, |cpu, mem, a0, fuel| {
+        let mut slice_remaining = slice;
+        native.call_sampled(cpu, mem, a0, fuel, slice, &mut slice_remaining, |_, _, _| {
+            taken += 1;
+            taken <= stop_after
+        })
+    });
+    assert_eq!(
+        sampled, interpreted,
+        "sampled with slice {slice} and {stop_after} samples"
+    );
 }
 
 pub(crate) fn play_mmu(data: &[u8]) {
-    let [rodata_low, rodata_high, data_low, data_high, heap_pages, ops @ ..] = data else {
+    let [
+        rodata_low,
+        rodata_high,
+        data_low,
+        data_high,
+        bss_low,
+        bss_high,
+        heap_pages,
+        stack_pages,
+        arena_pages,
+        ops @ ..,
+    ] = data
+    else {
         return;
     };
     let rodata_size = u32::from(u16::from_le_bytes([*rodata_low, *rodata_high]));
     let data_size = u32::from(u16::from_le_bytes([*data_low, *data_high]));
     let mut header = test_header(4, rodata_size, data_size);
+    header.bss_size = u32::from(u16::from_le_bytes([*bss_low, *bss_high]));
     header.heap_size = u32::from(*heap_pages) * OS_PAGE_BYTES;
+    header.stack_size = (1 + u32::from(*stack_pages) % MAX_EXTRA_PAGES) * OS_PAGE_BYTES;
+    header.frame_arena_size = MIN_FRAME_ARENA_BYTES + u32::from(*arena_pages) % MAX_EXTRA_PAGES * OS_PAGE_BYTES;
     let sections = (0..rodata_size + data_size).map(|byte| (byte * 0x9D) as u8);
     let payload: Vec<u8> = ret().to_le_bytes().into_iter().chain(sections).collect();
     let image = signed_image(header, &payload);
@@ -132,13 +181,30 @@ pub(crate) fn play_mmu(data: &[u8]) {
                 tail
             }
             _ => {
-                let (stored, tail) = rest.split_at(rest.len().min(usize::from(*a3)));
+                let Some((&len, rest)) = rest.split_first() else {
+                    return;
+                };
+                let (stored, tail) = rest.split_at(rest.len().min(usize::from(len)));
                 let result = mem.store_bytes(address, stored);
                 assert_eq!(result, write_model(&mut model, address, stored), "copy at {address:#x}");
                 tail
             }
         };
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn find_trap_fuel(nak: &VerifiedNak<'_>) -> u32 {
+    let fuels: Vec<u32> = (0..=ENGINE_FUEL).collect();
+    fuels.partition_point(|&fuel| {
+        matches!(
+            run_engine(nak, fuel, Cpu::call).result,
+            Err(GuestFault {
+                trap: SandboxTrap::OutOfFuel { .. },
+                ..
+            })
+        )
+    }) as u32
 }
 
 #[cfg(test)]
@@ -174,14 +240,14 @@ pub(crate) fn build_engine_seeds() -> Vec<(String, Vec<u8>)> {
 
 #[cfg(test)]
 pub(crate) fn build_mmu_seeds() -> Vec<(String, Vec<u8>)> {
-    let sizes = [0x00, 0x10, 0x00, 0x08, 2];
+    let sizes = [0x00, 0x10, 0x00, 0x08, 0x00, 0x10, 2, 1, 1];
     let ops: Vec<u8> = (0..2 * MMU_SECTION_COUNT as u8)
         .flat_map(|base| {
             let [low, high] = if base < MMU_SECTION_COUNT as u8 { 0_i16 } else { -4 }.to_le_bytes();
             let kind = base << 4 | 2 << 2;
             [kind, low, high, 0, 0, kind | 1, low, high, 0, 0, 0x5A, 0x5A, 0x5A, 0x5A]
         })
-        .chain([2 | 5 << 4, 0xFC, 0xFF, 0, 8])
+        .chain([2 | 5 << 4, 0xFC, 0xFF, 0, 0, 8])
         .chain([0xAA; 8])
         .collect();
     vec![("sections".to_string(), [&sizes[..], &ops].concat())]
@@ -245,13 +311,30 @@ fn build_mmu_model(l: &SectionLayout, nak: &VerifiedNak<'_>) -> [MmuSection; MMU
     };
     let rodata_pages = l.rodata_size.next_multiple_of(OS_PAGE_BYTES);
     let data_pages = l.data_bss_size.next_multiple_of(OS_PAGE_BYTES);
-    [
+    let model = [
         section(l.rodata_offset, rodata_pages, nak.envelope.rodata, false),
         section(l.data_offset, data_pages, nak.envelope.data, true),
         section(l.stack_offset, l.stack_top - l.stack_offset, &[], true),
         section(l.frame_arena_offset, l.frame_arena_size, &[], true),
         section(l.heap_offset, l.heap_size, &[], true),
-    ]
+    ];
+    let mut ranges: Vec<[u64; 2]> = (model.iter())
+        .map(|section| {
+            [
+                u64::from(section.offset),
+                u64::from(section.offset) + section.bytes.len() as u64,
+            ]
+        })
+        .collect();
+    ranges.sort_unstable();
+    let is_apart = ranges.windows(2).all(|pair| pair[0][1] <= pair[1][0]);
+    let is_aligned = model.iter().all(|section| section.offset.is_multiple_of(OS_PAGE_BYTES));
+    let is_inside = ranges.last().is_some_and(|&[_, end]| end <= u64::from(STACK_TOP));
+    assert!(
+        is_apart && is_aligned && is_inside,
+        "the sections of the layout: {ranges:x?}"
+    );
+    model
 }
 
 fn find_mmu_address(model: &[MmuSection; MMU_SECTION_COUNT], kind: u8, [a0, a1, a2, a3]: [u8; 4]) -> u32 {

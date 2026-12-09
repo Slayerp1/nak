@@ -3,10 +3,10 @@ use nak_abi::nak_file::NakHeader;
 use nak_abi::nak_file::SectionLayout;
 
 use super::*;
-use crate::sandbox::test_support::test_header;
+use crate::sandbox::guest_programs::test_header;
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE};
 
-const MAX_ARENA_BYTES: usize = 32 << 20;
+const MAX_ARENA_BYTES: usize = 4 << 20;
 const ARENA_ALIGN: usize = 64;
 const PRIMITIVE_CAPACITY: usize = 1024;
 const WRITE_HEADER_BYTES: usize = 6;

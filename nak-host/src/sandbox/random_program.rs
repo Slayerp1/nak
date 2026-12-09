@@ -1,9 +1,9 @@
 #![expect(clippy::unwrap_used, reason = "a generated program has a valid header")]
 
+use super::guest_programs::*;
 use super::interpreter::{
     A0, EBREAK, ECALL, OP_BRANCH, OP_IMM, OP_JALR, OP_LOAD, OP_MISC_MEM, OP_REG, OP_STORE, OP_SYSTEM, RA, SP, UNIMP,
 };
-use super::test_support::*;
 use nak_abi::nak_file::SectionLayout;
 
 const PROLOGUE_REGISTERS: u32 = 16;

@@ -868,7 +868,6 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "mio",
  "nak-abi",
- "nak-pack",
  "nak-transport",
  "nak-ui",
  "png",

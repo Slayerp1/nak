@@ -28,12 +28,14 @@ use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
 #[cfg(any(test, fuzzing))]
 pub(crate) mod fuzz;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod guest_programs;
 mod interpreter;
 #[cfg(target_arch = "x86_64")]
 mod jit;
 #[cfg(all(any(test, fuzzing), target_arch = "x86_64"))]
 mod random_program;
-#[cfg(any(test, fuzzing))]
+#[cfg(test)]
 pub(crate) mod test_support;
 
 /// Size of each of the Lower and Upper Guard Pages around the 4 GB Arena.
@@ -2270,7 +2272,10 @@ mod os {
     }
 
     fn find_layout(len: usize) -> io::Result<Layout> {
-        Layout::from_size_align(len, OS_PAGE_BYTES as usize).map_err(|_| io::ErrorKind::InvalidInput.into())
+        match Layout::from_size_align(len, OS_PAGE_BYTES as usize) {
+            Ok(layout) if len > 0 => Ok(layout),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

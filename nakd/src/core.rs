@@ -20,14 +20,14 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use quinn_proto::{
     Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, Endpoint, EndpointConfig, Event,
-    FinishError, ReadError, StreamEvent, StreamId, Transmit, VarInt, WriteError,
+    FinishError, Incoming, ReadError, StreamEvent, StreamId, Transmit, VarInt, WriteError,
 };
 use rustls::ServerConnection;
 
 use nak_abi::delegation::NO_EXPIRATION_SECS;
 use nak_abi::wire::{
-    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PROTOCOL, MUX_INITIAL_REQ_STREAM_CREDIT, MUX_MAX_STREAMS,
-    OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_BUSY,
+    ERR_BODY_IGNORED, ERR_BUSY, ERR_CANCELLED, ERR_PROTOCOL, MAX_0RTT_REPLAY_BYTES, MUX_INITIAL_REQ_STREAM_CREDIT,
+    MUX_MAX_STREAMS, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT, ResponseHeader, TRANSPORT_ERR_BUSY,
     TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
 use nak_transport::{
@@ -65,6 +65,8 @@ pub use exchange::fuzz::check_request_head;
 pub(crate) const RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 const LINK_WRITE_BUDGET: usize = 256 * 1024;
 const MAX_ENDPOINT_REPLIES: usize = 512;
+const INCOMING_BUFFER_BYTES: u64 = 2 * MAX_0RTT_REPLAY_BYTES as u64;
+const INCOMING_MEMORY_DIVISOR: usize = 16;
 const TIMER_FLOOR: Duration = Duration::from_millis(1);
 const RESPONSE_BYTES: usize = size_of::<ResponseHeader>();
 /// The allocation of `Bytes::from_owner` and the slot that `quinn-proto` or `TcpMux` keeps for each tracked chunk.
@@ -346,7 +348,7 @@ impl ServerConfigs {
             sizing.ticket_capacity,
             clock.clone(),
         ));
-        let quic = build_server_quic_config(
+        let mut quic = build_server_quic_config(
             site.cert_der.clone(),
             &site.server_seed,
             sessions,
@@ -357,6 +359,19 @@ impl ServerConfigs {
         let tcp = build_server_tls_config(site.cert_der.clone(), &site.server_seed, clock)
             .map_err(|error| format!("failed to build TLS config: {error}"))?;
         let shared = SharedLimits::new(site.limits, sizing, site.not_after, site.startup_secs);
+        // @SECURITY Queued `Incoming` hold half-open slots, so `admit_quic` answers before `quinn` drops one with no
+        // reply, and the bytes `quinn` buffers for them stay inside one sixteenth of `--max-memory` across the threads,
+        // since its defaults of 10 MiB and 100 MiB sit outside it
+        let retried_cap = shared.retried_cap();
+        let memory_share = site.limits.max_memory_bytes / INCOMING_MEMORY_DIVISOR / sizing.io_workers.max(1);
+        Arc::make_mut(&mut quic)
+            .max_incoming(retried_cap + 1)
+            .incoming_buffer_size(INCOMING_BUFFER_BYTES)
+            .incoming_buffer_size_total(
+                (retried_cap as u64 * INCOMING_BUFFER_BYTES)
+                    .min(memory_share as u64)
+                    .max(INCOMING_BUFFER_BYTES),
+            );
         Ok(Self {
             endpoint: Arc::new(EndpointConfig::default()),
             public: Some(PublicConfigs { quic, tcp }),
@@ -415,6 +430,7 @@ pub(crate) struct ServerCore {
     /// Active QUIC connections with pending transmits, rotated one batch per `poll_transmit` call for fairness.
     ready_quic         : VecDeque<(ConnectionHandle, u64)>,
     received_quic      : Vec<ConnectionHandle>,
+    accept_queue       : VecDeque<QueuedIncoming>,
 
     links              : HashMap<LinkId, LinkPeer>,
     next_link_id       : usize,
@@ -465,6 +481,7 @@ impl ServerCore {
             next_quic_gen: 0,
             ready_quic: VecDeque::new(),
             received_quic: Vec::new(),
+            accept_queue: VecDeque::new(),
             links: HashMap::new(),
             next_link_id: 0,
             ready_links: VecDeque::new(),
@@ -542,36 +559,12 @@ impl ServerCore {
                 };
                 let mut reply = Vec::new();
                 match self.jobs.shared.admit_quic(ip_key, validation, now) {
-                    QuicDecision::Accept(guard) => match self.endpoint.accept(incoming, now, &mut reply, None) {
-                        Ok((handle, connection)) => {
-                            let generation = self.next_quic_gen;
-                            self.next_quic_gen += 1;
-                            self.quic.insert(
-                                handle,
-                                QuicPeer {
-                                    connection,
-                                    exchanges: ExchangeMap::default(),
-                                    gates: PeerGates::new(ip_key),
-                                    tracked_send: Arc::new(AtomicUsize::new(0)),
-                                    guard,
-                                    handshake_deadline: Some(now + HANDSHAKE_TIMEOUT),
-                                    generation,
-                                    queued_tx: false,
-                                    is_received: false,
-                                    armed_deadline: None,
-                                    reset_in_flight: ResetInFlight::default(),
-                                },
-                            );
-                            self.enqueue_received(handle);
-                        }
-                        Err(error) => {
-                            drop(guard);
-                            self.jobs.record_rejection(classify_quic_error(&error.cause), now);
-                            if let Some(transmit) = error.response {
-                                self.push_endpoint_reply(transmit, reply);
-                            }
-                        }
-                    },
+                    QuicDecision::Accept(guard) => self.accept_queue.push_back(QueuedIncoming {
+                        incoming,
+                        guard,
+                        ip_key,
+                        handshake_deadline: now + HANDSHAKE_TIMEOUT,
+                    }),
                     QuicDecision::Retry => {
                         if let Ok(transmit) = self.endpoint.retry(incoming, &mut reply) {
                             self.push_endpoint_reply(transmit, reply);
@@ -616,6 +609,28 @@ impl ServerCore {
         self.resume_memory_paused(now);
     }
 
+    pub(crate) fn accept_queued(&mut self, now: Instant) {
+        let Some(queued) = self.accept_queue.pop_front() else {
+            return;
+        };
+        if now >= queued.handshake_deadline {
+            drop(queued.guard);
+            self.endpoint.ignore(queued.incoming);
+            self.jobs.record_rejection(RejectionReason::HandshakeTimeout, now);
+        } else {
+            self.accept_incoming(queued, now);
+        }
+    }
+
+    pub(crate) fn has_queued_incoming(&self) -> bool {
+        !self.accept_queue.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_incoming_len(&self) -> usize {
+        self.accept_queue.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn handle_datagram(
         &mut self,
@@ -626,6 +641,9 @@ impl ServerCore {
         data: BytesMut,
     ) {
         self.receive_datagram(now, remote, local_ip, ecn, data);
+        while self.has_queued_incoming() {
+            self.accept_queued(now);
+        }
         self.drive_received(now);
     }
 
@@ -1835,6 +1853,46 @@ impl ServerCore {
         }
     }
 
+    fn accept_incoming(&mut self, queued: QueuedIncoming, now: Instant) {
+        let QueuedIncoming {
+            incoming,
+            guard,
+            ip_key,
+            handshake_deadline,
+        } = queued;
+        let mut reply = Vec::new();
+        match self.endpoint.accept(incoming, now, &mut reply, None) {
+            Ok((handle, connection)) => {
+                let generation = self.next_quic_gen;
+                self.next_quic_gen += 1;
+                self.quic.insert(
+                    handle,
+                    QuicPeer {
+                        connection,
+                        exchanges: ExchangeMap::default(),
+                        gates: PeerGates::new(ip_key),
+                        tracked_send: Arc::new(AtomicUsize::new(0)),
+                        guard,
+                        handshake_deadline: Some(handshake_deadline),
+                        generation,
+                        queued_tx: false,
+                        is_received: false,
+                        armed_deadline: None,
+                        reset_in_flight: ResetInFlight::default(),
+                    },
+                );
+                self.enqueue_received(handle);
+            }
+            Err(error) => {
+                drop(guard);
+                self.jobs.record_rejection(classify_quic_error(&error.cause), now);
+                if let Some(transmit) = error.response {
+                    self.push_endpoint_reply(transmit, reply);
+                }
+            }
+        }
+    }
+
     fn push_endpoint_reply(&mut self, transmit: Transmit, bytes: Vec<u8>) {
         if self.endpoint_replies.len() < MAX_ENDPOINT_REPLIES {
             self.endpoint_replies.push_back((transmit, bytes));
@@ -2252,6 +2310,22 @@ impl ServerCore {
         let next = link.find_next_deadline();
         update_timer(&mut self.timers, &mut link.armed_deadline, next, PeerId::Link(id));
     }
+}
+
+impl Drop for ServerCore {
+    /// Hands each queued attempt back to its `Endpoint`, since `quinn` warns of a leak for an `Incoming` that is dropped.
+    fn drop(&mut self) {
+        for queued in self.accept_queue.drain(..) {
+            self.endpoint.ignore(queued.incoming);
+        }
+    }
+}
+
+struct QueuedIncoming {
+    incoming: Incoming,
+    guard: PeerGuard,
+    ip_key: IpKey,
+    handshake_deadline: Instant,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

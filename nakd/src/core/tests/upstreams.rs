@@ -1,7 +1,7 @@
 use std::io::{self, ErrorKind, Write};
 use std::time::Duration;
 
-use quinn_proto::{ClientConfig, ReadError};
+use quinn_proto::ReadError;
 
 use nak_abi::wire::{
     ERR_VIEW_CLOSED, MAX_RESPONSE_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME, OUTCOME_APP_ERROR, OUTCOME_GATEWAY_ERROR,
@@ -2712,8 +2712,4 @@ fn hold_ip_sockets(
 
 pub(super) fn read_forwarded_header(forwarded: &[u8]) -> RequestHeader {
     RequestHeader::from_le_bytes(forwarded[..REQUEST_BYTES].try_into().unwrap())
-}
-
-fn build_quic_config() -> ClientConfig {
-    build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap()
 }

@@ -60,6 +60,9 @@ const LINK_ACCEPT_BUDGET: usize = 64;
 const UPSTREAM_BUFFER_BYTES: usize = 64 * 1024;
 const IDLE_UPSTREAM_TTL: Duration = Duration::from_secs(25);
 const UDP_RECV_BATCH_BUDGET: usize = 64;
+// @PERF An accept takes 0.31 to 0.42 ms of the 2 vCPU of the VPS, and a turn that ran 224 of them before its flush held
+// the replies of open connections 74 to 88 ms p50 at 1,000 cold clients
+const ACCEPT_SLICE: Duration = Duration::from_millis(2);
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 // @PERF A spin open at every gap tripled the CPU per request at one connection, open under this gap it left that row as it was
 const DENSE_SUBMIT_GAP: Duration = Duration::from_micros(25);
@@ -986,6 +989,11 @@ impl IoLoop {
         }
         self.flush_links(now);
         self.flush_udp(now);
+        if self.core.has_queued_incoming() {
+            has_router_job |= self.submit_jobs();
+            let sent_at = self.run_accept_slice(now, Instant::now() + ACCEPT_SLICE);
+            self.flush_udp(sent_at);
+        }
         // @INVARIANT Submit jobs after `flush_links` and `flush_udp` so `ReadChunk` requests queued inside
         // `poll_link_bytes` leave in the same turn without waiting for another socket event
         has_router_job |= self.submit_jobs();
@@ -1019,6 +1027,16 @@ impl IoLoop {
         self.flush_links(now);
         self.flush_udp(now);
         self.submit_jobs();
+    }
+
+    fn run_accept_slice(&mut self, now: Instant, deadline: Instant) -> Instant {
+        self.core.accept_queued(now);
+        while self.core.has_queued_incoming() && Instant::now() < deadline {
+            self.core.accept_queued(now);
+        }
+        let sent_at = Instant::now();
+        self.core.drive_received(sent_at);
+        sent_at
     }
 
     fn drain_completions(&mut self, now: Instant) {
@@ -1061,6 +1079,7 @@ impl IoLoop {
         if !self.ready_reads.is_empty()
             || has_ready_listeners
             || has_ready_udp
+            || self.core.has_queued_incoming()
             || self.core.has_ready_links()
             || !self.upstream_events.is_empty()
             || self.core.has_ready_upstreams()

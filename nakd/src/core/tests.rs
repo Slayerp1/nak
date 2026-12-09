@@ -1232,6 +1232,9 @@ impl Harness {
                         self.core
                             .receive_datagram(now, client.addr, Some(SERVER.ip()), None, datagram);
                     }
+                    while self.core.has_queued_incoming() {
+                        self.core.accept_queued(now);
+                    }
                     self.core.drive_received(now);
                     buffer.clear();
                     has_moved = true;
@@ -1426,6 +1429,9 @@ impl Drop for Harness {
         if thread::panicking() {
             return;
         }
+        for queued in self.core.accept_queue.drain(..) {
+            self.core.endpoint.ignore(queued.incoming);
+        }
         self.core.quic.clear();
         self.core.links.clear();
         self.core.jobs.upstreams.conns.clear();
@@ -1591,6 +1597,10 @@ fn ipv4_client(host: u8, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, host)), port)
 }
 
+fn build_quic_config() -> ClientConfig {
+    build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap()
+}
+
 /// Writes the records that `tls` holds and the `raw` bytes after them to the link, and returns the bytes and the state
 /// of one flush of the link.
 fn exchange_tls(harness: &mut Harness, id: LinkId, tls: &mut ClientConnection, raw: &[u8]) -> (Vec<u8>, LinkState) {
@@ -1728,6 +1738,7 @@ fn build_unary_ok(body: &[u8]) -> Vec<u8> {
     [&header.to_le_bytes()[..], body].concat()
 }
 
+mod accept_queue;
 mod cached;
 mod gateway;
 mod heap;

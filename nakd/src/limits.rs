@@ -1140,7 +1140,7 @@ impl SharedLimits {
         // and an Initial that echoes it claims its address at once, so one address holds as many half-open handshakes
         // as its connection and handshake caps allow, inside one quarter of `max_connections`. The threshold stays at
         // half that quarter at the most, so the Initials without a `Retry` leave room for those that echo one
-        let retried_cap = (self.limits.max_connections / 4).max(1);
+        let retried_cap = self.retried_cap();
         let half_open_cap = match validation {
             AddressValidation::Retry => retried_cap,
             AddressValidation::Unvalidated | AddressValidation::Token => RETRY_THRESHOLD.min(retried_cap / 2),
@@ -1167,6 +1167,10 @@ impl SharedLimits {
             AddressValidation::Unvalidated | AddressValidation::Token => None,
         };
         QuicDecision::Accept(PeerGuard::new(self.clone(), counters, PeerKind::Quic))
+    }
+
+    pub(crate) fn retried_cap(&self) -> usize {
+        (self.limits.max_connections / 4).max(1)
     }
 
     pub(crate) fn admit_tcp(self: &Arc<Self>, ip_key: IpKey, now: Instant) -> Result<PeerGuard, RejectionReason> {

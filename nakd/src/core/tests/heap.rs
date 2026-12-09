@@ -860,10 +860,6 @@ fn build_warm_request() -> Vec<u8> {
     [head, body].concat()
 }
 
-fn build_quic_config() -> ClientConfig {
-    build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap()
-}
-
 fn build_hub() -> (Arc<Mutex<Vec<StreamWriter>>>, Harness) {
     let hub: Arc<Mutex<Vec<StreamWriter>>> = Arc::default();
     let room = hub.clone();

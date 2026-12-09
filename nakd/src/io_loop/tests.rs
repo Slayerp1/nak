@@ -2,7 +2,8 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use quinn_proto::{Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, StreamId};
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
@@ -11,7 +12,9 @@ use nak_abi::wire::{
     OUTCOME_OK, ResponseHeader, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE, WIRE_OP_ACTION,
     WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
-use nak_transport::{Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_BYTES, TlsMux, build_client_tls_config};
+use nak_transport::{
+    Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_BYTES, TlsMux, build_client_quic_config, build_client_tls_config,
+};
 
 use crate::core::{ExchangeId, Gate};
 use crate::counting_allocator::read_live_bytes;
@@ -30,6 +33,8 @@ const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 const POLL_ROUNDS: usize = 10;
 const WAIT_BOUND: Duration = Duration::from_secs(30);
 const PROMOTED_BODY_BYTES: usize = 3 * MUX_INITIAL_REQ_STREAM_CREDIT as usize;
+const BURST_CLIENTS: usize = DEFAULT_MAX_CONNECTIONS_PER_IP * 3 / 4;
+const QUIC_DATAGRAM_BYTES: usize = 64 * 1024;
 
 #[test]
 fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_at_expiry() {
@@ -1091,6 +1096,74 @@ fn a_stream_socket_writes_every_slice_of_a_vectored_write_in_one_call() {
     assert_eq!(socket.write_vectored(&slices).unwrap(), 300);
 }
 
+#[test]
+fn an_accept_slice_past_its_deadline_still_accepts_the_oldest_attempt_and_the_loop_turns_again_for_the_rest() {
+    let (_dir, _keys, mut io_loop, addr) = start_test_loop("accept-slice", Vec::new());
+    let mut clients: Vec<RealQuicClient> = (0..2).map(|_| RealQuicClient::connect(addr)).collect();
+    for client in &mut clients {
+        client.step(&[]);
+    }
+    let bound = Instant::now() + WAIT_BOUND;
+    while io_loop.core.queued_incoming_len() < 2 {
+        assert!(Instant::now() < bound, "the Initials did not reach the loop");
+        io_loop.enqueue_udp(0);
+        io_loop.drain_udp_reads(Instant::now());
+    }
+    let now = Instant::now();
+    assert_eq!(io_loop.find_next_deadline(now), Some(now));
+    let sent_at = io_loop.run_accept_slice(now, now);
+    assert_eq!(io_loop.core.queued_incoming_len(), 1);
+    assert_eq!(io_loop.find_next_deadline(now), Some(now));
+    io_loop.flush_udp(sent_at);
+    clients[0].wait_for_datagram();
+    io_loop.run_accept_slice(now, now);
+    assert!(!io_loop.core.has_queued_incoming());
+}
+
+#[test]
+fn a_turn_that_accepts_a_queued_attempt_sends_its_handshake_flight_in_the_same_turn() {
+    let (_dir, _keys, mut io_loop, addr) = start_test_loop("accept-turn", Vec::new());
+    let mut client = RealQuicClient::connect(addr);
+    client.step(&[]);
+    let bound = Instant::now() + WAIT_BOUND;
+    while !io_loop.core.has_queued_incoming() {
+        assert!(Instant::now() < bound, "the Initial did not reach the loop");
+        io_loop.enqueue_udp(0);
+        io_loop.drain_udp_reads(Instant::now());
+    }
+    run_checked_turn(
+        &mut io_loop,
+        &Events::with_capacity(1),
+        Instant::now(),
+        STREAM_READ_BUDGET,
+    );
+    assert!(!io_loop.core.has_queued_incoming());
+    client.wait_for_datagram();
+}
+
+#[test]
+fn cold_quic_clients_that_dial_a_real_server_at_once_all_finish_the_handshake_and_a_request() {
+    let dir = TempDir::create("accept-burst");
+    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    let keys = TempDir::create("accept-burst-keys");
+    let server = start_server(&dir, &keys, Router::new());
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.port());
+    let request = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
+    let mut clients: Vec<RealQuicClient> = (0..BURST_CLIENTS).map(|_| RealQuicClient::connect(addr)).collect();
+    let bound = Instant::now() + WAIT_BOUND;
+    while clients.iter().any(|client| !client.is_done) {
+        assert!(Instant::now() < bound, "a client did not finish its request");
+        for client in &mut clients {
+            client.step(&request);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    for client in &clients {
+        let header = ResponseHeader::from_le_bytes(client.reply[..size_of::<ResponseHeader>()].try_into().unwrap());
+        assert_eq!(header.outcome, OUTCOME_OK);
+    }
+}
+
 fn start_server(dir: &TempDir, keys: &TempDir, router: Router) -> Server {
     start_server_with_upstreams(dir, keys, router, Vec::new())
 }
@@ -1193,6 +1266,98 @@ impl RealClient {
             }
         }
         received
+    }
+}
+
+struct RealQuicClient {
+    socket: std::net::UdpSocket,
+    endpoint: Endpoint,
+    handle: ConnectionHandle,
+    connection: Connection,
+    stream: Option<StreamId>,
+    reply: Vec<u8>,
+    is_done: bool,
+}
+
+impl RealQuicClient {
+    fn connect(server: SocketAddr) -> Self {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
+        let endpoint_config = Arc::new(EndpointConfig::default());
+        let mut endpoint = Endpoint::new(endpoint_config, None, true, None);
+        let (handle, connection) = endpoint.connect(Instant::now(), config, server, "127.0.0.1").unwrap();
+        Self {
+            socket,
+            endpoint,
+            handle,
+            connection,
+            stream: None,
+            reply: Vec::new(),
+            is_done: false,
+        }
+    }
+
+    fn wait_for_datagram(&self) {
+        self.socket.set_nonblocking(false).unwrap();
+        self.socket.set_read_timeout(Some(WAIT_BOUND)).unwrap();
+        let mut datagram = vec![0u8; QUIC_DATAGRAM_BYTES];
+        let peeked = self.socket.peek_from(&mut datagram);
+        self.socket.set_nonblocking(true).unwrap();
+        assert!(peeked.is_ok(), "the server sent nothing to this client: {peeked:?}");
+    }
+
+    fn step(&mut self, request: &[u8]) {
+        let now = Instant::now();
+        let mut datagram = vec![0u8; QUIC_DATAGRAM_BYTES];
+        while let Ok((len, from)) = self.socket.recv_from(&mut datagram) {
+            let data = BytesMut::from(&datagram[..len]);
+            let event = self.endpoint.handle(now, from, None, None, data, &mut Vec::new());
+            if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+                self.connection.handle_event(event);
+            }
+        }
+        if self.connection.poll_timeout().is_some_and(|at| now >= at) {
+            self.connection.handle_timeout(now);
+        }
+        while let Some(event) = self.connection.poll() {
+            match event {
+                Event::Connected => {
+                    let stream = self.connection.streams().open(Dir::Bi).unwrap();
+                    self.connection.send_stream(stream).write(request).unwrap();
+                    self.connection.send_stream(stream).finish().unwrap();
+                    self.stream = Some(stream);
+                }
+                Event::ConnectionLost { reason } => panic!("the connection was lost: {reason}"),
+                _ => {}
+            }
+        }
+        if let Some(stream) = self.stream
+            && !self.is_done
+            && let Ok(mut chunks) = self.connection.recv_stream(stream).read(true)
+        {
+            loop {
+                match chunks.next(usize::MAX) {
+                    Ok(Some(chunk)) => self.reply.extend_from_slice(&chunk.bytes),
+                    Ok(None) => {
+                        self.is_done = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = chunks.finalize();
+        }
+        while let Some(event) = self.connection.poll_endpoint_events() {
+            if let Some(reply) = self.endpoint.handle_event(self.handle, event) {
+                self.connection.handle_event(reply);
+            }
+        }
+        let mut buffer = Vec::new();
+        while let Some(transmit) = self.connection.poll_transmit(now, 1, &mut buffer) {
+            let _ = self.socket.send_to(&buffer[..transmit.size], transmit.destination);
+            buffer.clear();
+        }
     }
 }
 

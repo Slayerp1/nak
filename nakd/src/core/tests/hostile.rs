@@ -3187,7 +3187,7 @@ pub(super) fn send_client_flight(core: &mut ServerCore, client: &mut QuicClient,
     sent
 }
 
-fn receive_client_flight(core: &mut ServerCore, client: &mut QuicClient, now: Instant) -> usize {
+pub(super) fn receive_client_flight(core: &mut ServerCore, client: &mut QuicClient, now: Instant) -> usize {
     let mut sent = 0;
     let mut buffer = Vec::new();
     while let Some(transmit) = client.connection.poll_transmit(now, 1, &mut buffer) {

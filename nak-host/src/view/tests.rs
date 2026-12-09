@@ -488,12 +488,16 @@ impl View {
 
     /// Sends the calls of the guest through `net`, as a guest that a load made does.
     pub(crate) fn attach_test_origin(&mut self, net: NetClient) {
+        self.attach_test_origin_at(net, RemoteAddress::parse("nak://127.0.0.1:9/").unwrap());
+    }
+
+    pub(crate) fn attach_test_origin_at(&mut self, net: NetClient, remote: RemoteAddress) {
         let ViewSource::Guest(guest) = &mut self.source else {
             panic!("the View holds a guest");
         };
         guest.net = Some(GuestNet::new(Some(CallOrigin {
             net,
-            remote: RemoteAddress::parse("nak://127.0.0.1:9/").unwrap(),
+            remote,
             pin: None,
             slug: String::new(),
         })));
@@ -4319,6 +4323,12 @@ pub(crate) fn open_picture_view(bytes: &[u8]) -> View {
 /// A View of a guest that shows the picture of each of `paths` in a box of 40 by 20 px, whose fetches went out on the
 /// recording client.
 pub(crate) fn open_path_picture_view(paths: &[&str]) -> (View, SentCommands) {
+    let (client, sent) = build_recording_client();
+    let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
+    (open_path_picture_view_at(paths, client, remote), sent)
+}
+
+pub(crate) fn open_path_picture_view_at(paths: &[&str], net: NetClient, remote: RemoteAddress) -> View {
     let [root, _] = build_picture_frame(&[]);
     let mut elements = vec![root];
     let mut offset = 0;
@@ -4336,8 +4346,7 @@ pub(crate) fn open_path_picture_view(paths: &[&str]) -> (View, SentCommands) {
         &PATH_RECORD,
         paths.concat().as_bytes(),
     ));
-    let (client, sent) = build_recording_client();
-    view.attach_test_origin(client);
+    view.attach_test_origin_at(net, remote);
     view.render(build_picture_context(), &mut FrameTimings::default());
     let view_rect = ClipRect::from_viewport(0, 0, 400, 300);
     view.solve(
@@ -4347,8 +4356,8 @@ pub(crate) fn open_path_picture_view(paths: &[&str]) -> (View, SentCommands) {
         &mut HostFonts::new(),
         &mut [GpuPrimitive::default(); 16],
     );
-    view.start_picture_fetches(Instant::now());
-    (view, sent)
+    view.start_picture_fetches(Instant::now(), true);
+    view
 }
 
 pub(crate) fn build_picture_file(body: Vec<u8>) -> CallResult {
@@ -5463,6 +5472,30 @@ fn a_header_that_arrives_while_a_job_is_out_sizes_the_frame_on_screen_and_the_fr
     job.run();
     view.adopt_render(job, None, &mut FrameTimings::default());
     assert_eq!(view.collect_picture_sizes(), [size_word]);
+}
+
+// Catches a pane that drops the copy of a picture it shows while the pane beside it holds a copy its frames left out.
+#[test]
+fn panes_on_screen_drop_their_copies_one_tier_at_a_time_across_every_pane() {
+    let (mut shows, sent_shows) = open_path_picture_view(&["/a.png"]);
+    let (mut left_out, sent_left_out) = open_path_picture_view(&["/b.png"]);
+    for (view, sent) in [(&mut shows, &sent_shows), (&mut left_out, &sent_left_out)] {
+        let ticket = sent.collect().pictures[0].0;
+        assert!(view.complete_call(ticket, build_picture_file(PNG.to_vec())));
+        for job in view.take_path_headers(usize::MAX) {
+            view.accept_path_header(job.id, CopyHeader::read(job.copy_serial, &job.bytes));
+        }
+    }
+    let ViewSource::Guest(guest) = &mut left_out.source else {
+        panic!("the View holds a guest");
+    };
+    let now = Instant::now();
+    (guest.paths).bind(&mut LayoutSolver::new(), None, &mut RequestLog::default(), now);
+    assert!(limit_path_copies(&mut [&mut shows, &mut left_out], PNG.len()));
+    assert_eq!(
+        [shows.copied_path_bytes(), left_out.copied_path_bytes()],
+        [PNG.len(), 0]
+    );
 }
 
 // Catches a picture by path whose pixels fail to decode that leaves the Console without the reason

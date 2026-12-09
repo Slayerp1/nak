@@ -1,7 +1,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::rc::Rc;
@@ -26,8 +27,8 @@ use crate::layout::tests::{
 };
 use crate::layout::{LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
 use crate::measure::measure;
-use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client};
-use crate::net::{CallResult, Fetched, FetchedApp, LoadError, LoadTimings, PublisherChain, RemoteLoad};
+use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client, connect_client, create_folder};
+use crate::net::{CallResult, Fetched, FetchedApp, LoadError, LoadTimings, PublisherChain, RemoteLoad, Transports};
 use crate::os::clipboard::take_copied_text;
 use crate::os::files::{FolderOwner, take_opened_urls};
 use crate::pages::pick_key_colors;
@@ -37,13 +38,13 @@ use crate::pipeline::{build_guests, filter_primitives, find_sticky_bar, read_gue
 use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
 use crate::sandbox::test_support::{
-    DATA_PICTURE, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
+    DATA_PICTURE, NOP, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
     build_field_steps_image, build_filled_field_image, build_flagged_requesting_frame_image,
     build_focusing_frame_image, build_holding_frame_image, build_hovering_frame_image, build_listed_image,
     build_navigating_input_image, build_panic_image, build_redrawing_picture_frame_image, build_request,
     build_requesting_frame_image, build_rotated_key, build_slow_timed_redraw_image, build_static_frame_image,
     build_timed_redraw_image, build_waking_frame_image, counted_loop_image, counted_output_loop_image, rotate_image,
-    signed_image, test_header,
+    sign_code, signed_image, test_header,
 };
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
 use crate::screenshot::solve_and_decode_pictures;
@@ -53,12 +54,14 @@ use crate::scroll::{
 };
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{FirstRun, HeldDataDir, Settings, SettingsAction, SettingsState};
+use crate::sim_world::network::{Answer, SimNet};
 use crate::tooltip::TOOLTIP_DELAY;
+use crate::view::path_images::MAX_PICTURE_FILE_BYTES;
 use crate::view::tests::{
     PUBLIC_ADDRESS, SentEvent, build_catalog_apps, build_fetched, build_fetched_app, build_fetched_image,
     build_image_table, build_picture_file, build_rotated_app, count_catalog_links, create_test_instance,
-    find_pin_failure_button, open_catalog_view, open_path_picture_view, open_picture_view, open_rodata_picture_view,
-    parse_public_remote, parse_public_remote_with_key,
+    find_pin_failure_button, open_catalog_view, open_path_picture_view, open_path_picture_view_at, open_picture_view,
+    open_rodata_picture_view, parse_public_remote, parse_public_remote_with_key,
 };
 use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, US_PER_SECOND, calculate_hot_frame_instructions};
 use decode_threads::{DecodeReply, DecodeResult};
@@ -78,9 +81,10 @@ use nak_abi::frame::{
     FRAME_OUTPUT_REQUEST_REDRAW,
 };
 use nak_abi::key;
-use nak_abi::queue::{OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
+use nak_abi::queue::{CQE_OUTCOME_TRANSPORT_ERROR, OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
 use nak_abi::rotation::PublisherIdentity;
-use nak_abi::wire::{TRANSPORT_ERR_BUSY, TRANSPORT_ERR_TIMEOUT};
+use nak_abi::wire::{TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_TIMEOUT};
+use nak_transport::Transport;
 use nak_ui::{
     CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width, child_id,
 };
@@ -12238,6 +12242,187 @@ fn a_view_keeps_the_headers_past_the_bound_of_the_queue_and_hands_them_once_it_h
     shell.decoders.drop_closed_headers(|_| false);
     shell.hand_path_headers();
     assert_eq!(shell.decoders.count_waiting_headers(), 1);
+}
+
+// Catches headers handed from the first tab on, so the files a tab behind the active one fetched take the room of the
+// queue ahead of the pictures on screen.
+#[test]
+fn the_headers_of_the_active_tab_take_the_room_of_the_queue_ahead_of_a_tab_behind_it() {
+    let (behind, sent_behind) = open_path_picture_view(&["/a.png"]);
+    let (active, sent_active) = open_path_picture_view(&["/b.png"]);
+    let mut shell = Shell::new(behind);
+    shell.open_tab(Ok(active), 1280, 800);
+    shell.decoders.hold_headers();
+    let serial = shell.view(0).serial();
+    let filler = EncodedId {
+        entry: [0; 2],
+        generation: 0,
+    };
+    while shell.decoders.drop_closed_headers(|_| true) > 1 {
+        shell.decoders.hand_header(serial, filler, 0, Arc::default());
+    }
+    for (tab, sent) in [(0, &sent_behind), (1, &sent_active)] {
+        let ticket = sent.collect().pictures[0].0;
+        let file = build_picture_file(PNG.to_vec());
+        assert!(shell.tabs[tab].views[0].complete_call(ticket, file));
+    }
+    shell.hand_path_headers();
+    assert!(shell.tabs[1].views[0].take_path_headers(usize::MAX).is_empty());
+    assert_eq!(shell.tabs[0].views[0].take_path_headers(usize::MAX).len(), 1);
+}
+
+// Catches fetches of the tab on screen that the copy of a hidden tab stopped and that wait for an input of the user once
+// the header of that copy lets them start again, since a reply for a hidden View asks for no frame.
+#[test]
+fn the_header_of_a_hidden_tab_that_frees_the_limit_asks_for_the_frame_that_starts_the_stopped_fetches() {
+    let (behind, sent_behind) = open_path_picture_view(&["/a.png"]);
+    let (active, sent_active) = open_path_picture_view(&["/b.png"]);
+    let mut shell = Shell::new(behind);
+    shell.open_tab(Ok(active), 1280, 800);
+    shell.path_copy_limit = PNG.len();
+    let (_answers, held) = mpsc::channel();
+    shell.loads = held;
+    let ticket = sent_behind.collect().pictures[0].0;
+    let active_ticket = sent_active.collect().pictures[0].0;
+    assert!(shell.tabs[0].views[0].complete_call(ticket, build_picture_file(PNG.to_vec())));
+    assert_eq!(shell.apply_loads(1280, 800), AppliedLoads::Unchanged);
+    assert_eq!(sent_active.collect().cancels, [active_ticket]);
+    let give_up = Instant::now() + LOAD_WAIT;
+    while shell.tabs[0].views[0].count_pinned_path_bytes() > 0 {
+        assert!(
+            Instant::now() < give_up,
+            "the thread reads the header of the hidden tab"
+        );
+        shell.receive_worker_replies();
+        thread::sleep(LOAD_POLL_WAIT);
+    }
+    assert_eq!(shell.apply_loads(1280, 800), AppliedLoads::CallAnswers);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let again = sent_active.collect().pictures;
+    assert_eq!(again.len(), 1);
+    assert_eq!(&again[0].1.path[..], b"/b.png");
+}
+
+// Catches copies of pictures by path that each tab keeps up to the whole limit, so ten tabs hold ten times the limit,
+// and copies that leave from the tab on screen or from the tab hidden last while a tab hidden longer holds its copy. The
+// files come from `nakd` over the network thread, and the threads read their headers and decode them.
+#[test]
+fn the_copies_of_pictures_by_path_of_every_tab_share_one_limit_and_leave_from_the_tab_hidden_longest() {
+    let app = sign_code(&[NOP]);
+    let files = [("index.nak", &app[..]), ("a.png", PNG), ("b.png", PNG), ("c.png", PNG)];
+    let folder = create_folder("path-copies", &files);
+    let server = LocalServer::start(&folder.path, &TEST_KEY);
+    let remote = RemoteAddress::parse(&server.format_link("/", None)).unwrap();
+    let (net, loads) = connect_client(Transports::BOTH);
+    let open = |path: &str| open_path_picture_view_at(&[path], net.clone(), remote.clone());
+    let mut shell = Shell::new(open("/a.png"));
+    shell.loads = loads;
+    shell.path_copy_limit = 2 * PNG.len();
+    let mut buffers = FrameBuffers::new();
+    let mut show_pictures = |shell: &mut Shell| {
+        let give_up = Instant::now() + LOAD_WAIT;
+        loop {
+            shell.apply_loads(1280, 800);
+            shell.receive_worker_replies();
+            buffers.draw(shell);
+            let view = shell.view(0);
+            if view.copied_path_bytes() == PNG.len() && view.count_pinned_path_bytes() == 0 {
+                return;
+            }
+            assert!(Instant::now() < give_up, "the picture of the tab on screen arrives");
+            thread::sleep(LOAD_POLL_WAIT);
+        }
+    };
+    let collect_copies = |shell: &Shell| -> Vec<usize> {
+        (shell.tabs.iter())
+            .map(|tab| tab.views[0].copied_path_bytes())
+            .collect()
+    };
+    show_pictures(&mut shell);
+    shell.open_tab(Ok(open("/b.png")), 1280, 800);
+    show_pictures(&mut shell);
+    assert_eq!(collect_copies(&shell), [PNG.len(); 2]);
+    shell.open_tab(Ok(open("/c.png")), 1280, 800);
+    show_pictures(&mut shell);
+    assert_eq!(collect_copies(&shell), [0, PNG.len(), PNG.len()]);
+}
+
+// Catches a picture file past `MAX_PICTURE_FILE_BYTES` that `nakd` serves whole and the Host keeps as a copy, which
+// the length in the head of its answer refuses before the body moves.
+#[test]
+fn a_picture_file_one_byte_past_the_file_limit_breaks_at_the_head_of_its_answer_with_a_row() {
+    let app = sign_code(&[NOP]);
+    let folder = create_folder("path-file-limit", &[("index.nak", &app[..])]);
+    let mut large = File::create(folder.path.join("large.png")).unwrap();
+    large.write_all(PNG).unwrap();
+    large.set_len(u64::from(MAX_PICTURE_FILE_BYTES) + 1).unwrap();
+    drop(large);
+    let server = LocalServer::start(&folder.path, &TEST_KEY);
+    let remote = RemoteAddress::parse(&server.format_link("/", None)).unwrap();
+    let (net, loads) = connect_client(Transports::BOTH);
+    let mut shell = Shell::new(open_path_picture_view_at(&["/large.png"], net, remote));
+    shell.loads = loads;
+    let give_up = Instant::now() + LOAD_WAIT;
+    while shell.view(0).waits_for_network() {
+        assert!(Instant::now() < give_up, "the fetch of the large file ends");
+        shell.apply_loads(1280, 800);
+        thread::sleep(LOAD_POLL_WAIT);
+    }
+    let view = shell.view(0);
+    let rows = view.guest().unwrap().requests().rows();
+    let row = rows.iter().find(|row| row.path == "/large.png").unwrap();
+    assert_eq!(
+        (row.outcome, row.code),
+        (CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_OVERSIZED)
+    );
+    assert_eq!(view.collect_picture_sizes(), [0]);
+    assert_eq!(view.copied_path_bytes(), 0);
+}
+
+// Catches fetches that go on once the copies that cannot leave fill the limit, so every file on its way lands on top of
+// it, fetches that the full limit stops for good, and a limit full of copies that can leave that starts no fetch. The
+// copy of the first picture waits for its header, then for its decode, and the other two wait in their handlers.
+#[test]
+fn copies_that_cannot_leave_and_fill_the_limit_stop_the_fetches_in_flight_until_one_can_leave() {
+    let mut sim = SimNet::new(43, Transport::Quic);
+    sim.server().script("/a.png", [Answer::ok(PNG)]);
+    for path in ["/b.png", "/c.png"] {
+        sim.server().script(path, [Answer::Hold, Answer::ok(PNG)]);
+    }
+    let paths = ["/a.png", "/b.png", "/c.png"];
+    let view = open_path_picture_view_at(&paths, sim.client().clone(), sim.remote().clone());
+    let mut shell = Shell::new(view);
+    let (answers, held) = mpsc::channel();
+    shell.loads = held;
+    shell.path_copy_limit = PNG.len();
+    let deliver = |shell: &mut Shell, sim: &mut SimNet| {
+        sim.settle();
+        for event in sim.take_events() {
+            answers.send(event).unwrap();
+        }
+        shell.apply_loads(1280, 800);
+    };
+    deliver(&mut shell, &mut sim);
+    assert_eq!(sim.server().count_held("/b.png"), 1);
+    assert!(!shell.view(0).waits_for_network());
+    let mut buffers = FrameBuffers::new();
+    let give_up = Instant::now() + LOAD_WAIT;
+    loop {
+        shell.receive_worker_replies();
+        buffers.draw(&mut shell);
+        deliver(&mut shell, &mut sim);
+        let view = shell.view(0);
+        if view.collect_picture_sizes().iter().all(|&size| size != 0) && view.count_pinned_path_bytes() == 0 {
+            break;
+        }
+        assert!(Instant::now() < give_up, "every picture arrives");
+        thread::sleep(LOAD_POLL_WAIT);
+    }
+    buffers.draw(&mut shell);
+    assert!(shell.view(0).copied_path_bytes() <= PNG.len());
+    assert_eq!(sim.server().count_handler_runs("/b.png"), 2);
+    assert_eq!(sim.server().count_handler_runs("/c.png"), 2);
 }
 
 // Catches a decode delivered by its entry without a check of its View, which lands on another View that shows the same

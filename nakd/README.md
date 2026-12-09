@@ -51,7 +51,7 @@ fn main() -> ExitCode {
 }
 ```
 
-* **Mounting and fallthrough:** Routes on the top `Router` serve `index.nak` (or a single `.nak` file target), while `.app("notes", sub)` mounts routes for `notes.nak` on the top `Router` only. Unmatched `QUERY` calls fall through to static files inside the served folder, while unmatched `ACTION` and `STREAM` calls answer `NotFound`. `ui.image_path` sends a `QUERY` that a matching `.query` route can answer (capped at `16 MiB` by `Reply`, against `512 MiB` from static files or an upstream).
+* **Mounting and fallthrough:** Routes on the top `Router` serve `index.nak` (or a single `.nak` file target), while `.app("notes", sub)` mounts routes for `notes.nak` on the top `Router` only. Unmatched `QUERY` calls fall through to static files inside the served folder, while unmatched `ACTION` and `STREAM` calls answer `NotFound`. `ui.image_path` sends a `QUERY` that a matching `.query` route can answer, capped at `16 MiB` by `Reply`. Static files and an upstream serve up to `512 MiB`, and the `nak` client accepts up to `128 MiB` for one picture.
 * **Route patterns and `Request`:** Patterns support static segments, named `:param` segments, and a trailing `/*rest` segment. Matching ranks static segments over named ones over `*rest`, with ties going to the route added first. Handlers inspect `Request` via `path()`, `param(name)`, `query_param(name)`, `peer_ip()`, `find_meta(key)`, `body()`, `content_type()`, and `is_0rtt()`, and answer with `Reply::text`, `Reply::bytes`, `Reply::new`, `Reply::with_code`, or `Reply::retry_1rtt()`. Call `.router_workers(n)` on the top `Router` to override the default router thread count (`available_parallelism` clamped to `2..=16`).
 * **Streams:** `StreamWriter` is `Send + Sync`, so a shared hub can store writers and push from any thread with `try_send_message` (for `Stream::next_message`) or `try_send_chunk` (for `Stream::next_chunk`). Dropping a `StreamWriter` finishes the stream with `FIN` once queued bytes drain. `SendError::Full` means the per-stream `512 KiB` queue is full, `SendError::Busy` means server memory is at its cap, `SendError::Oversized` means the item exceeds `512 KiB` (including the 4-byte length prefix for messages), and `SendError::Closed` (or `writer.is_closed()`) means the client disconnected or cancelled the stream.
 
@@ -163,7 +163,7 @@ Write one 12-byte little-endian `ResponseHeader` (Python `struct` format `"<BBHI
 
 ### Body Length, Limits, and Streaming
 
-* Finite unary replies (`body_len_hint < 0xFFFF_FFFF`) write exact `body_len_hint` bytes after the header. `nakd` caps unary responses at `512 MiB` (`ui.image_path`), while guest `Query` and `Action` buffers cap at `16 MiB`. Writing past `body_len_hint` closes the socket and records an upstream failure.
+* Finite unary replies (`body_len_hint < 0xFFFF_FFFF`) write exact `body_len_hint` bytes after the header. `nakd` caps unary responses at `512 MiB`. The `nak` client accepts up to `128 MiB` for `ui.image_path` and `16 MiB` for guest `Query` and `Action` buffers. Writing past `body_len_hint` closes the socket and records an upstream failure.
 * Unknown-length unary replies (`body_len_hint == 0xFFFF_FFFF`) write up to `512 MiB` and close the write half (EOF) to finish. Prefer a finite `body_len_hint` on `QUERY` to keep the socket pooled and let `Query` auto-resize past `32 KiB`.
 * Server-pushed streams (`WIRE_OP_STREAM` with `OUTCOME_OK` and `body_len_hint == 0xFFFF_FFFF`) lift the `512 MiB` cap and `60 s` timer:
   * Write raw payload batches for `Stream::next_chunk`.

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use super::NEXT_TICKET;
+use super::path_images::MAX_PICTURE_FILE_BYTES;
 use crate::console::ConsoleLog;
 use crate::input_region::Completion;
 use crate::layout::SqeEntry;
@@ -23,10 +24,10 @@ use nak_abi::queue::{
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_RESPONSE_BYTES, MAX_SQE_META_PAIRS, MAX_SQE_RECV_BYTES,
-    MAX_STREAM_CHUNK_BYTES, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
-    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS,
-    WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM, validate_meta_bytes,
+    CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_SQE_META_PAIRS, MAX_SQE_RECV_BYTES, MAX_STREAM_CHUNK_BYTES,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_OVERSIZED,
+    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_ACTION, WIRE_OP_QUERY,
+    WIRE_OP_STREAM, validate_meta_bytes,
 };
 
 const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
@@ -167,7 +168,7 @@ impl GuestNet {
             meta: Vec::new(),
             body: Bytes::new(),
             content_type: 0,
-            recv_len: MAX_RESPONSE_BYTES,
+            recv_len: MAX_PICTURE_FILE_BYTES,
             timeout: PICTURE_TIMEOUT,
             deadline: now + PICTURE_TIMEOUT,
         };

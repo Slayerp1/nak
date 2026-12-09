@@ -199,7 +199,6 @@ fn a_copy_past_the_budget_leaves_and_its_picture_fetches_again_when_a_decode_ask
     let old_id = solver.encoded_pictures()[0].id;
     let mut large = PNG.to_vec();
     large.resize(LARGE_COPY, 0);
-    images.copy_budget = LARGE_COPY;
     images.finish(tickets[0], build_file(large.clone()), &mut log, now);
     images.accept_header(
         old_id,
@@ -210,7 +209,7 @@ fn a_copy_past_the_budget_leaves_and_its_picture_fetches_again_when_a_decode_ask
     let mut solver = build_gallery(&["/new.png"]);
     images.bind(&mut solver, Some(&net), &mut log, now);
     images.finish(tickets[1], build_file(large.clone()), &mut log, now);
-    images.drop_copies(&solver, iter::empty());
+    images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn);
     assert!(images.find_source(old_id).is_none());
     images.start_fetches(&solver, iter::once(old_id), &mut net, now);
     let again = sent.collect().pictures;
@@ -227,13 +226,15 @@ fn a_copy_past_the_budget_leaves_and_its_picture_fetches_again_when_a_decode_ask
     assert!(images.find_source(old_id).is_some());
 }
 
-// Catches a copy budget that the copies of the current frame pass without a limit, a drop that takes a copy whose
-// decode is pending, which fetches it again in every frame, and a drop that takes a copy the page keeps ahead of one
-// the frames left out.
+// Catches copies of the current frame that stay past the limit, a drop that takes a copy whose decode is pending, which
+// fetches it again in every frame, and a drop that takes a copy the page keeps ahead of one the frames left out, or a
+// copy the View draws ahead of one in its stop margin.
 #[test]
-fn copies_past_the_budget_leave_unseen_first_then_outside_the_kept_slots_and_a_pending_decode_keeps_its_copy() {
+fn copies_past_the_limit_leave_unseen_then_outside_the_kept_slots_then_kept_then_drawn_and_a_pending_decode_stays() {
+    const MIB: usize = 1 << 20;
     let mut rows = vec![""; 60];
     rows[0] = "/top.png";
+    rows[15] = "/near.png";
     rows[30] = "/mid.png";
     rows[59] = "/far.png";
     let mut gallery = build_gallery(&rows);
@@ -242,13 +243,15 @@ fn copies_past_the_budget_leave_unseen_first_then_outside_the_kept_slots_and_a_p
     let mut log = RequestLog::default();
     let now = Instant::now();
     let mut file = PNG.to_vec();
-    file.resize(1 << 20, 0);
-    images.copy_budget = 4 << 20;
+    file.resize(MIB, 0);
     let mut unseen = build_gallery(&["/unseen.png"]);
     bind_and_fetch(&mut images, &mut unseen, &mut net, 0, now);
     let mut finish_all = |images: &mut PathImages| {
         for (ticket, _) in sent.collect().pictures {
             images.finish(ticket, build_file(file.clone()), &mut log, now);
+        }
+        for job in images.take_header_jobs(usize::MAX) {
+            images.accept_header(job.id, read_job_header(&job, parse_header(PNG)), &mut log, None);
         }
     };
     finish_all(&mut images);
@@ -256,20 +259,28 @@ fn copies_past_the_budget_leave_unseen_first_then_outside_the_kept_slots_and_a_p
         bind_and_fetch(&mut images, &mut gallery, &mut net, scroll, now);
         finish_all(&mut images);
     }
-    let mid = gallery.encoded_pictures()[1].id;
+    bind_and_fetch(&mut images, &mut gallery, &mut net, 0, now);
+    let mid = gallery.encoded_pictures()[2].id;
     let collect_copies = |images: &PathImages| -> Vec<&str> {
-        ["/unseen.png", "/top.png", "/mid.png", "/far.png"]
+        ["/unseen.png", "/top.png", "/near.png", "/mid.png", "/far.png"]
             .into_iter()
             .filter(|path| images.entries[&images.generations[*path]].bytes.is_some())
             .collect()
     };
-    images.copy_budget = 3 << 20;
-    images.drop_copies(&gallery, iter::once(mid));
-    assert_eq!(collect_copies(&images), ["/top.png", "/mid.png", "/far.png"]);
-    images.copy_budget = 2 << 20;
-    images.drop_copies(&gallery, iter::once(mid));
-    assert_eq!(collect_copies(&images), ["/top.png", "/mid.png"]);
-    assert_eq!(images.copied_bytes, 2 << 20);
+    assert_eq!(images.copied_bytes(), 5 * MIB);
+    let steps: [&[&str]; 4] = [
+        &["/top.png", "/near.png", "/mid.png", "/far.png"],
+        &["/top.png", "/near.png", "/mid.png"],
+        &["/top.png", "/mid.png"],
+        &["/mid.png"],
+    ];
+    for left in steps {
+        assert_eq!(images.drop_copies(&gallery, iter::once(mid), MIB, CopyTier::Drawn), MIB);
+        assert_eq!(collect_copies(&images), left);
+    }
+    assert_eq!(images.drop_copies(&gallery, iter::once(mid), MIB, CopyTier::Drawn), 0);
+    assert_eq!(images.copied_bytes(), MIB);
+    assert_eq!(images.count_pinned_bytes(iter::once(mid)), MIB);
 }
 
 // Catches a picture broken while a fetch of it is in flight whose fetch goes on, so its answer writes a body into the
@@ -344,7 +355,6 @@ fn a_header_that_renews_the_generation_keeps_the_fetch_in_flight_on_the_new_one(
     let mut large = PNG.to_vec();
     large.resize(LARGE_COPY, 0);
     images.finish(tickets[0], build_file(large.clone()), &mut log, now);
-    images.copy_budget = LARGE_COPY;
     images.accept_header(
         old_id,
         read_current_header(&images, old_id, parse_header(PNG)),
@@ -354,7 +364,7 @@ fn a_header_that_renews_the_generation_keeps_the_fetch_in_flight_on_the_new_one(
     let mut solver = build_gallery(&["/new.png"]);
     images.bind(&mut solver, Some(&net), &mut log, now);
     images.finish(tickets[1], build_file(large), &mut log, now);
-    images.drop_copies(&solver, iter::empty());
+    images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn);
     images.start_fetches(&solver, iter::once(old_id), &mut net, now);
     let again = sent.collect().pictures[0].0;
     let other = encode_png([2, 2], &[9; 16]);
@@ -372,10 +382,10 @@ fn a_header_that_renews_the_generation_keeps_the_fetch_in_flight_on_the_new_one(
     assert!(jobs.iter().any(|job| job.id == renewed && *job.bytes == other));
 }
 
-// Catches the header of a copy that left for the budget while its job ran, which lands on the copy a refetch brought and
-// breaks the picture, sets the header of other bytes, or renews the generation with the header of the old file
+// Catches a copy that leaves for the limit while its header job holds its bytes, which then stay in memory outside the
+// count, and whose picture has no file once its header lands.
 #[test]
-fn the_header_of_a_copy_a_refetch_replaced_leaves_the_picture_as_it_is() {
+fn a_copy_whose_header_job_is_out_stays_past_the_limit_until_its_header_lands() {
     let mut solver = build_gallery(&["/old.png", "/new.png"]);
     let (mut net, sent) = build_net();
     let mut images = PathImages::default();
@@ -386,27 +396,28 @@ fn the_header_of_a_copy_a_refetch_replaced_leaves_the_picture_as_it_is() {
     let old_id = solver.encoded_pictures()[0].id;
     let mut large = PNG.to_vec();
     large.resize(LARGE_COPY, 0);
-    images.copy_budget = LARGE_COPY;
     images.finish(tickets[0], build_file(large.clone()), &mut log, now);
     let first = images.take_header_jobs(usize::MAX);
     let mut solver = build_gallery(&["/new.png"]);
     images.bind(&mut solver, Some(&net), &mut log, now);
-    images.finish(tickets[1], build_file(large.clone()), &mut log, now);
-    images.drop_copies(&solver, iter::empty());
-    images.start_fetches(&solver, iter::once(old_id), &mut net, now);
-    let again = sent.collect().pictures[0].0;
-    images.finish(again, build_file(large), &mut log, now);
-    let stale = read_job_header(&first[0], Err(BrokenImage::UnknownFormat));
-    assert!(!images.accept_header(old_id, stale, &mut log, Some(&net)));
-    let second = images.take_header_jobs(usize::MAX);
-    let current = (second.iter()).find(|job| job.id == old_id).unwrap();
+    images.finish(tickets[1], build_file(large), &mut log, now);
+    assert_eq!(images.count_pinned_bytes(iter::empty()), 2 * LARGE_COPY);
+    assert_eq!(
+        images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn),
+        0
+    );
     assert!(images.accept_header(
         old_id,
-        read_job_header(current, parse_header(PNG)),
+        read_job_header(&first[0], parse_header(PNG)),
         &mut log,
         Some(&net)
     ));
     assert!(images.find_source(old_id).is_some());
+    assert_eq!(
+        images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn),
+        LARGE_COPY
+    );
+    assert!(images.find_source(old_id).is_none());
 }
 
 // Catches a refetched file with the header of the copy before it and other bytes, which keeps the generation, so the
@@ -423,7 +434,6 @@ fn a_refetched_file_with_the_same_header_and_other_bytes_retires_the_old_generat
     let old_id = solver.encoded_pictures()[0].id;
     let mut large = PNG.to_vec();
     large.resize(LARGE_COPY, 0);
-    images.copy_budget = LARGE_COPY;
     images.finish(tickets[0], build_file(large.clone()), &mut log, now);
     let first = images.take_header_jobs(usize::MAX);
     images.accept_header(
@@ -435,7 +445,7 @@ fn a_refetched_file_with_the_same_header_and_other_bytes_retires_the_old_generat
     let mut solver = build_gallery(&["/new.png"]);
     images.bind(&mut solver, Some(&net), &mut log, now);
     images.finish(tickets[1], build_file(large), &mut log, now);
-    images.drop_copies(&solver, iter::empty());
+    images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn);
     images.start_fetches(&solver, iter::once(old_id), &mut net, now);
     let again = sent.collect().pictures[0].0;
     let mut other = PNG.to_vec();

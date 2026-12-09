@@ -9,7 +9,7 @@ pub(crate) use network::SplitMix64;
 
 mod boundary;
 mod guest;
-mod network;
+pub(crate) mod network;
 mod oracles;
 mod seeds;
 mod tests;

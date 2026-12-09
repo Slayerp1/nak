@@ -7,6 +7,7 @@
 use std::array;
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::iter;
 use std::mem;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -52,9 +53,10 @@ use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
 use crate::update::{GitHubReleases, TrustedKeys, UpdatePolicy, Updater, read_unix_secs};
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
+use crate::view::path_images::MAX_PATH_COPY_BYTES;
 use crate::view::{
     BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE, RenderDeadlines, RenderJob,
-    View, calculate_elapsed_us,
+    View, calculate_elapsed_us, limit_path_copies,
 };
 use decode_threads::{DecodeReply, DecodeResult, DecodeThreads, order_decode_requests};
 use devtools::{
@@ -274,6 +276,8 @@ pub struct Shell {
     has_presented          : bool,
     updater                : Updater,
     pending_install        : Option<SettingsAction>,
+    path_copy_limit        : usize,
+    has_stopped_fetches    : bool,
 }
 
 impl Shell {
@@ -341,6 +345,8 @@ impl Shell {
                 Arc::new(GitHubReleases),
             ),
             pending_install: None,
+            path_copy_limit: MAX_PATH_COPY_BYTES,
+            has_stopped_fetches: false,
             wake,
             inline_job: None,
             render_deadlines: None,
@@ -570,6 +576,10 @@ impl Shell {
             }
         }
         self.hand_path_headers();
+        // Only a frame starts the fetches the limit stopped, and a header or a decode of a hidden View that lets them
+        // start again asks for none
+        let had_stopped_fetches = self.has_stopped_fetches;
+        has_call_answer |= self.limit_path_copies() && had_stopped_fetches && !self.is_window_hidden;
         while let Ok(failure) = self.external_failures.try_recv() {
             applied |= self.push_console_line(failure.view_serial, &failure.line);
         }
@@ -899,8 +909,9 @@ impl Shell {
         }
         // The fetches run outside the test of the image work, so a route without pictures stops those of the one before it
         let now = Instant::now();
+        let may_start = self.limit_path_copies();
         for index in 0..view_count {
-            self.view_mut(index).start_picture_fetches(now);
+            self.view_mut(index).start_picture_fetches(now, may_start);
         }
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
             if defers_render[index] {
@@ -2034,19 +2045,37 @@ impl Shell {
         has_shown_change && tab_index == active && !view.is_hidden()
     }
 
-    // A header past the room of the queue stays with its View, and the reply of a header or a decode wakes the next call
+    // A header past the room of the queue stays with its View, and the reply of a header or a decode wakes the next call.
+    // The Views of the active tab hand theirs first, from its active View, so the headers of the tabs behind it do not
+    // keep the pictures on screen waiting
     fn hand_path_headers(&mut self) {
-        let Self { tabs, decoders, .. } = self;
+        let Self {
+            tabs, active, decoders, ..
+        } = self;
+        let active = *active;
         let mut room = decoders.drop_closed_headers(|serial| {
             (tabs.iter()).any(|tab| tab.views.iter().any(|view| view.serial() == serial))
         });
-        for view in tabs.iter_mut().flat_map(|tab| tab.views.iter_mut()) {
-            let serial = view.serial();
-            for job in view.take_path_headers(room) {
-                decoders.hand_header(serial, job.id, job.copy_serial, job.bytes);
-                room -= 1;
+        let tab_order = iter::once(active).chain((0..tabs.len()).filter(|&index| index != active));
+        for tab_index in tab_order {
+            let tab = &mut tabs[tab_index];
+            let count = tab.views.len();
+            for step in 0..count {
+                let view = &mut tab.views[(tab.active_view + step) % count];
+                let serial = view.serial();
+                for job in view.take_path_headers(room) {
+                    decoders.hand_header(serial, job.id, job.copy_serial, job.bytes);
+                    room -= 1;
+                }
             }
         }
+    }
+
+    fn limit_path_copies(&mut self) -> bool {
+        let mut views: Vec<&mut View> = (self.tabs.iter_mut()).flat_map(|tab| tab.views.iter_mut()).collect();
+        let may_start = limit_path_copies(&mut views, self.path_copy_limit);
+        self.has_stopped_fetches = !may_start;
+        may_start
     }
 
     fn hand_decode_requests(&mut self) {

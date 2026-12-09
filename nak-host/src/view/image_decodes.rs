@@ -126,6 +126,11 @@ impl ImageDecodes {
         &self.margin_requests
     }
 
+    /// The pictures the last placement asked to decode, the drawn ones first and then those of the decode margin.
+    pub(crate) fn requested_ids(&self) -> impl Iterator<Item = EncodedId> + '_ {
+        (self.requests.iter().chain(&self.margin_requests)).map(|request| request.id)
+    }
+
     pub(crate) fn take_requests(&mut self) -> Vec<DecodeRequest> {
         mem::take(&mut self.requests)
     }

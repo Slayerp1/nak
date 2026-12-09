@@ -501,15 +501,17 @@ impl ImageHeader {
     }
 
     /// The bytes a decode of the whole picture takes with its mip chain and the memory of its decoder, whatever level it
-    /// is asked for. An orientation that turns the picture fills a second chain once the decoder let go of its memory.
+    /// is asked for. Once the decoder let go of its memory, a decode past level 0 copies the levels it keeps out of the
+    /// chain, and an orientation that turns the picture fills a second chain.
     pub(crate) fn calculate_decoded_bytes(&self) -> u64 {
-        let chain = self.count_pixels() * RGBA_BYTES as u64 * 4 / 3;
-        let with_decoder = chain + u64::from(self.decoder_bytes);
-        if self.orientation == 1 {
-            with_decoder
+        let size = self.oriented_size();
+        let chain = calculate_chain_bytes(size, 0) as u64;
+        let after_decoder = if self.orientation == 1 {
+            chain + calculate_chain_bytes(size, 1) as u64
         } else {
-            (2 * chain).max(with_decoder)
-        }
+            2 * chain
+        };
+        (chain + u64::from(self.decoder_bytes)).max(after_decoder)
     }
 
     fn count_pixels(&self) -> u64 {

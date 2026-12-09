@@ -136,23 +136,29 @@ fn the_level_within_some_bytes_is_the_first_whose_chain_fits_down_to_1_by_1() {
     assert_eq!(levels, [0, 1, 1, 2, 2, 2, 2]);
 }
 
-// Catches a turned picture counted at the bytes of one buffer, while its turn fills a second one beside the first, a
-// picture of orientation 1 counted twice, and a turned picture whose decoder holds more than its chain counted at the
-// two chains, below the chain and the decoder it holds before the turn.
+// Catches a turned picture counted at the bytes of one buffer, while its turn fills a second one beside the first, an
+// upright picture counted without the levels a decode past level 0 copies out beside its chain, an upright picture
+// counted at two chains, and a turned picture whose decoder holds more than its chain counted at the two chains, below
+// the chain and the decoder it holds before the turn.
 #[test]
-fn a_turned_picture_counts_twice_the_bytes_of_its_decode() {
+fn a_turned_picture_counts_two_chains_and_an_upright_one_its_chain_and_the_levels_a_decode_copies_out() {
     let upright = parse_header(PNG).unwrap();
+    let copied_out = decode_levels(PNG, upright, 1).unwrap().bytes.len() as u64;
+    assert_eq!(copied_out, 28);
     let counted = (1..=8).map(|orientation| {
         let header = ImageHeader { orientation, ..upright };
         header.calculate_decoded_bytes()
     });
-    assert_eq!(Vec::from_iter(counted), [128, 256, 256, 256, 256, 256, 256, 256]);
+    assert_eq!(
+        Vec::from_iter(counted),
+        [124 + copied_out, 248, 248, 248, 248, 248, 248, 248]
+    );
     let decoding = ImageHeader {
         orientation: 6,
         decoder_bytes: 1000,
         ..upright
     };
-    assert_eq!(decoding.calculate_decoded_bytes(), 128 + 1000);
+    assert_eq!(decoding.calculate_decoded_bytes(), 124 + 1000);
 }
 
 // Catches an extended WebP whose canvas hides a larger frame, which image-webp allocates from the frame, for a lossy
@@ -224,7 +230,10 @@ fn a_multi_scan_jpeg_counts_two_bytes_per_pixel_and_component_beside_its_pixels(
         let header = parse_header(&file).unwrap();
         assert_eq!(header.format, ImageFormat::MultiScanJpeg);
         assert_eq!(header.decoder_bytes, 2 * 4 * 4000 * 4008);
-        assert_eq!(header.calculate_decoded_bytes(), 4000 * 4000 * 16 / 3 + 128_256_000);
+        assert_eq!(
+            header.calculate_decoded_bytes(),
+            calculate_chain_bytes([4000; 2], 0) as u64 + 128_256_000
+        );
     }
     let past_an_mcu = parse_header(&with_jpeg_side(PROGRESSIVE_JPEG, 4001)).unwrap();
     assert_eq!(past_an_mcu.decoder_bytes, 2 * 4 * 4032 * 4032);

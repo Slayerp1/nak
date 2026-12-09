@@ -13,12 +13,14 @@ use crate::layout::{LayoutSolver, TargetError};
 use crate::net::CallResult;
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR};
 use nak_abi::wire::{
-    MAX_RESPONSE_BYTES, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
+    TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
 };
 
 pub(crate) const MAX_PICTURE_FETCHES: usize = 16;
-const MAX_PATH_COPY_BYTES: usize = MAX_RESPONSE_BYTES as usize;
+pub(crate) const MAX_PICTURE_FILE_BYTES: u32 = 128 << 20;
+/// The file copies of the pictures by path of every View of a window together.
+pub(crate) const MAX_PATH_COPY_BYTES: usize = 512 << 20;
 const PATH_GENERATION: u64 = 1 << 63;
 const RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 const REFUSALS: usize = 3;
@@ -38,13 +40,22 @@ pub(crate) struct PathImages {
     generations      : HashMap<String, u64>,
     tickets          : HashMap<u64, u64>,
     copied_bytes     : usize,
-    copy_budget      : usize,
     last_generation  : u64,
     bind             : u64,
     logged_refusals  : [bool; REFUSALS],
     dead_generations : Vec<EncodedId>,
     header_jobs      : Vec<HeaderJob>,
     broken_lines     : Vec<String>,
+}
+
+/// The order in which the file copies of a View leave for the limit, the ones the frames left out first and the ones
+/// the View draws last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CopyTier {
+    Unseen,
+    OutsideKept,
+    Kept,
+    Drawn,
 }
 
 pub(crate) struct HeaderJob {
@@ -77,7 +88,6 @@ impl Default for PathImages {
             generations: HashMap::new(),
             tickets: HashMap::new(),
             copied_bytes: 0,
-            copy_budget: MAX_PATH_COPY_BYTES,
             last_generation: 0,
             bind: 0,
             logged_refusals: [false; REFUSALS],
@@ -336,29 +346,77 @@ impl PathImages {
             .min()
     }
 
-    /// Evicts cached file copies past `copy_budget`, dropping unseen entries (oldest first) before seen entries outside
-    /// `kept_path_slots`, while keeping any copy with a pending decode.
-    pub(crate) fn drop_copies(&mut self, solver: &LayoutSolver, decode_ids: impl Iterator<Item = EncodedId>) {
-        if self.copied_bytes <= self.copy_budget {
-            return;
-        }
+    /// Drops file copies until `wanted` bytes left or every copy that may leave did, and returns the bytes dropped. Unseen
+    /// entries leave first (oldest first), then seen entries outside `kept_path_slots`, then the kept ones the solve did
+    /// not draw, then the drawn ones, up to the tier `last`. A copy whose header is not read yet and a copy a decode asks
+    /// for stay.
+    pub(crate) fn drop_copies(
+        &mut self,
+        solver: &LayoutSolver,
+        decode_ids: impl Iterator<Item = EncodedId>,
+        wanted: usize,
+        last: CopyTier,
+    ) -> usize {
         let pictures = solver.encoded_pictures();
         let kept: HashSet<u64> = (solver.kept_path_slots().iter())
             .map(|&slot| pictures[slot as usize].id.generation)
-            .chain(decode_ids.map(|id| id.generation))
             .collect();
+        let drawn: HashSet<u64> = (pictures.iter().zip(solver.encoded_draws()))
+            .filter(|(_, drawn)| **drawn != [0; 2])
+            .map(|(picture, _)| picture.id.generation)
+            .collect();
+        let asked: HashSet<u64> = decode_ids.map(|id| id.generation).collect();
         let bind = self.bind;
-        let mut droppable: Vec<(bool, u64, u64)> = (self.entries.iter())
-            .filter(|(generation, entry)| entry.bytes.is_some() && !kept.contains(generation))
-            .map(|(&generation, entry)| (entry.last_bind == bind, entry.last_bind, generation))
+        let mut droppable: Vec<(CopyTier, u64, u64)> = (self.entries.iter())
+            .filter(|(generation, entry)| entry.bytes.is_some() && !is_pinned(entry, **generation, &asked))
+            .map(|(&generation, entry)| {
+                let tier = match (
+                    entry.last_bind == bind,
+                    kept.contains(&generation),
+                    drawn.contains(&generation),
+                ) {
+                    (false, _, _) => CopyTier::Unseen,
+                    (true, false, _) => CopyTier::OutsideKept,
+                    (true, true, false) => CopyTier::Kept,
+                    (true, true, true) => CopyTier::Drawn,
+                };
+                (tier, entry.last_bind, generation)
+            })
+            .filter(|&(tier, _, _)| tier <= last)
             .collect();
         droppable.sort_unstable();
+        let mut dropped = 0;
         for (_, _, generation) in droppable {
-            if self.copied_bytes <= self.copy_budget {
-                return;
+            if dropped >= wanted {
+                break;
             }
-            let dropped = (self.entries.get_mut(&generation)).and_then(|entry| entry.bytes.take());
-            self.copied_bytes -= dropped.map_or(0, |bytes| bytes.len());
+            let bytes = (self.entries.get_mut(&generation)).and_then(|entry| entry.bytes.take());
+            dropped += bytes.map_or(0, |bytes| bytes.len());
+        }
+        self.copied_bytes -= dropped;
+        dropped
+    }
+
+    /// The bytes of the copies `drop_copies` keeps, those whose header is not read yet and those a decode asks for.
+    pub(crate) fn count_pinned_bytes(&self, decode_ids: impl Iterator<Item = EncodedId>) -> usize {
+        let asked: HashSet<u64> = decode_ids.map(|id| id.generation).collect();
+        (self.entries.iter())
+            .filter(|(generation, entry)| is_pinned(entry, **generation, &asked))
+            .filter_map(|(_, entry)| entry.bytes.as_ref())
+            .map(|bytes| bytes.len())
+            .sum()
+    }
+
+    pub(crate) fn copied_bytes(&self) -> usize {
+        self.copied_bytes
+    }
+
+    /// Stops every fetch in flight, which `start_fetches` starts again while its picture is wanted or a decode asks for
+    /// its file.
+    pub(crate) fn stop_fetches(&mut self, net: &GuestNet) {
+        for ticket in self.tickets.keys().copied().collect::<Vec<_>>() {
+            net.cancel_picture_fetch(ticket);
+            self.end_fetch(ticket);
         }
     }
 
@@ -579,6 +637,11 @@ enum Fetch {
 /// Whether `id` names a picture by path, whose generation sets the bit that `EncodedImages` does not reach.
 pub(crate) fn is_path_id(id: EncodedId) -> bool {
     id.generation & PATH_GENERATION != 0
+}
+
+// A copy stays while its header is not read yet, since the header job holds its bytes, and while a decode asks for it
+fn is_pinned(entry: &PathEntry, generation: u64, asked: &HashSet<u64>) -> bool {
+    !entry.is_header_current || asked.contains(&generation)
 }
 
 fn build_id(generation: u64) -> EncodedId {

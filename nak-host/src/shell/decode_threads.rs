@@ -186,7 +186,6 @@ impl DecodeThreads {
     pub fn hold_headers(&mut self) {
         self.spawned = lock_queue(&self.shared.queue).cap;
     }
-
     fn spawn_thread(&mut self) -> bool {
         let shared = Arc::clone(&self.shared);
         let replies = self.reply_sender.clone();
@@ -274,21 +273,29 @@ impl DecodeQueue {
         }
     }
 
-    // Only the first waiting job of each View is looked at, so a large picture is never passed by the small ones of its
-    // View behind it, and a View whose levels fill its budget does not hold back the others. A job runs by itself in its
-    // View once the decoded levels of that View count 0, so decodes never run ahead of the uploads one at a time
+    // Only the first waiting job of each View is looked at, so a large picture is not passed by the small ones of its View
+    // behind it, and a View whose levels fill its budget does not hold back the others. A job runs by itself in its View
+    // once the decoded levels of that View count 0, and by itself in every View once the levels of all of them count 0,
+    // so decodes do not run ahead of the uploads one at a time. The first job that fits its View but passes
+    // `DECODE_BUDGET_BYTES` holds back every job behind it, so the decodes of the other Views do not keep it waiting for good
     fn find_admitted(&self) -> Option<usize> {
         if self.running.len() >= self.cap {
             return None;
         }
-        (self.waiting.iter().enumerate()).position(|(index, job)| {
+        let total: u64 = self.counted_bytes.values().sum();
+        for (index, job) in self.waiting.iter().enumerate() {
             let view_serial = job.id.view_serial;
-            let is_first_of_view =
-                !(self.waiting.iter().take(index)).any(|earlier| earlier.id.view_serial == view_serial);
+            if (self.waiting.iter().take(index)).any(|earlier| earlier.id.view_serial == view_serial) {
+                continue;
+            }
+            let bytes = job.source.header.calculate_decoded_bytes();
             let counted = self.counted_bytes.get(&view_serial).copied().unwrap_or_default();
-            is_first_of_view
-                && (counted == 0 || counted + job.source.header.calculate_decoded_bytes() <= self.view_budget)
-        })
+            if counted != 0 && counted + bytes > self.view_budget {
+                continue;
+            }
+            return (total == 0 || total + bytes <= DECODE_BUDGET_BYTES).then_some(index);
+        }
+        None
     }
 
     fn count_bytes(&mut self, view_serial: u64, added: u64, removed: u64) {
@@ -511,8 +518,9 @@ mod tests {
     }
 
     // Catches a large head that waits for good once its bytes pass the budget with nothing counted, a job admitted past
-    // the budget or the cap beside a running one, a small job that passes the large head of its View, a budget under the
-    // 341 MiB of a picture of 8192 by 8192 beside a small one, and a full View that holds back another View.
+    // the budget or the cap beside a running one, a small job that passes the large head of its View, a picture of 8192
+    // by 8192, whose decode of a smaller level holds 427 MiB, admitted beside a small one, and a View full at its share
+    // that holds back another View.
     #[test]
     fn only_the_first_job_of_each_view_is_admitted_past_its_budget_with_nothing_counted_and_under_it_beside_others() {
         let mut queue = DecodeQueue {
@@ -536,17 +544,33 @@ mod tests {
         assert_eq!(queue.running.len(), queue.cap);
         queue.finish(2, 0);
         queue.waiting = [build_job(7, LARGE_SIDE)].into();
+        assert!(!queue.can_admit());
+        queue.finish(5, 0);
         assert!(queue.can_admit());
-        queue.counted_bytes.insert(1, DECODE_BUDGET_BYTES);
-        let other_view = DecodeJob {
-            id: JobId {
-                view_serial: 2,
-                ..JobId::from_request(1, &REQUEST)
-            },
-            ..build_job(9, 6)
-        };
-        queue.waiting = [build_job(8, 6), other_view].into();
+        queue.view_budget = DECODE_BUDGET_BYTES / 2;
+        queue.counted_bytes.insert(1, DECODE_BUDGET_BYTES / 2);
+        queue.waiting = [build_job(8, 6), build_view_job(9, 2, 6)].into();
         assert_eq!(queue.admit().map(|job| job.ticket), Some(9));
+    }
+
+    // Catches four Views that each start a picture past the budget of all of them at once, and a picture past that budget
+    // that the small decodes of the other Views keep waiting for good, which they do when it holds back none of them.
+    #[test]
+    fn a_job_past_the_budget_of_every_view_runs_alone_and_holds_back_the_jobs_behind_it() {
+        let mut queue = DecodeQueue {
+            cap: 4,
+            view_budget: DECODE_BUDGET_BYTES / 4,
+            ..DecodeQueue::default()
+        };
+        queue.waiting = (1..=4).map(|view| build_view_job(view, view, HUGE_SIDE)).collect();
+        assert_eq!(queue.admit().map(|job| job.ticket), Some(1));
+        assert!(!queue.can_admit());
+        let small_levels = build_job(0, 6).source.header.calculate_decoded_bytes();
+        queue.finish(1, small_levels);
+        queue.waiting = [build_view_job(2, 2, HUGE_SIDE), build_view_job(5, 5, 6)].into();
+        assert!(!queue.can_admit());
+        queue.count_bytes(1, 0, small_levels);
+        assert_eq!(queue.admit().map(|job| job.ticket), Some(2));
     }
 
     // Catches bytes that leave the count when the decode returns while its levels live, a head that runs by itself once
@@ -783,6 +807,16 @@ mod tests {
                 header: parse_header(&with_png_size(side, side)).unwrap(),
                 bytes: Arc::default(),
             },
+        }
+    }
+
+    fn build_view_job(ticket: u64, view_serial: u64, side: u32) -> DecodeJob {
+        DecodeJob {
+            id: JobId {
+                view_serial,
+                ..JobId::from_request(1, &REQUEST)
+            },
+            ..build_job(ticket, side)
         }
     }
 

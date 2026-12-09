@@ -54,7 +54,7 @@ use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, 
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
-use path_images::{CopyHeader, HeaderJob, PathImages, is_path_id};
+use path_images::{CopyHeader, CopyTier, HeaderJob, PathImages, is_path_id};
 
 mod guest_net;
 pub mod history;
@@ -254,6 +254,8 @@ pub struct View {
     redraw_at_us          : u64,
     output_flags          : u32,
     is_hidden             : bool,
+    /// When the View hid last, so the copies of the pictures of the View hidden longest leave first.
+    hidden_at             : Option<Instant>,
     /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
     guest_sees_hidden     : bool,
     last_hidden_run_at_us : u64,
@@ -540,7 +542,11 @@ impl View {
         if is_hidden {
             self.image_decodes.drop_levels();
         }
-        mem::replace(&mut self.is_hidden, is_hidden) != is_hidden
+        let has_changed = mem::replace(&mut self.is_hidden, is_hidden) != is_hidden;
+        if has_changed {
+            self.hidden_at = is_hidden.then(Instant::now);
+        }
+        has_changed
     }
 
     /// Whether a hidden View has a guest that has not received a hidden frame since it hid, which goes out at once.
@@ -2440,8 +2446,6 @@ impl View {
         if guest.paths.holds_ticket(ticket) {
             if guest.paths.finish(ticket, result, &mut guest.requests, Instant::now()) {
                 self.bind_path_pictures(Instant::now());
-            } else {
-                self.drop_path_copies();
             }
             return true;
         }
@@ -2487,22 +2491,50 @@ impl View {
         }
     }
 
-    /// Starts due fetches for wanted path pictures and cancels fetches scrolled past the stop margin (no-op when
-    /// hidden).
-    pub fn start_picture_fetches(&mut self, now: Instant) {
+    /// Starts due fetches for wanted path pictures and cancels fetches scrolled past the stop margin, when `may_start`
+    /// and the View shows. `limit_path_copies` gives `may_start`.
+    pub fn start_picture_fetches(&mut self, now: Instant, may_start: bool) {
         let ViewSource::Guest(Guest {
             net: Some(net), paths, ..
         }) = &mut self.source
         else {
             return;
         };
-        if self.is_hidden || !paths.has_fetch_work() {
+        if !may_start || self.is_hidden || !paths.has_fetch_work() {
             return;
         }
-        let decode_ids = (self.image_decodes.requests().iter())
-            .chain(self.image_decodes.margin_requests())
-            .map(|request| request.id);
-        paths.start_fetches(&self.solver, decode_ids, net, now);
+        paths.start_fetches(&self.solver, self.image_decodes.requested_ids(), net, now);
+    }
+
+    pub(crate) fn copied_path_bytes(&self) -> usize {
+        self.guest().map_or(0, |guest| guest.paths.copied_bytes())
+    }
+
+    /// The bytes of the copies that stay whatever the limit of `limit_path_copies`. A hidden View hands no decode to the
+    /// threads, so the decodes it asked for before it hid keep no copy.
+    pub(crate) fn count_pinned_path_bytes(&self) -> usize {
+        let is_hidden = self.is_hidden;
+        let decode_ids = self.image_decodes.requested_ids().filter(|_| !is_hidden);
+        self.guest()
+            .map_or(0, |guest| guest.paths.count_pinned_bytes(decode_ids))
+    }
+
+    pub(crate) fn drop_path_copies(&mut self, wanted: usize, last: CopyTier) -> usize {
+        let ViewSource::Guest(guest) = &mut self.source else {
+            return 0;
+        };
+        let is_hidden = self.is_hidden;
+        let decode_ids = self.image_decodes.requested_ids().filter(|_| !is_hidden);
+        guest.paths.drop_copies(&self.solver, decode_ids, wanted, last)
+    }
+
+    pub(crate) fn stop_picture_fetches(&mut self) {
+        if let ViewSource::Guest(Guest {
+            net: Some(net), paths, ..
+        }) = &mut self.source
+        {
+            paths.stop_fetches(net);
+        }
     }
 
     pub(crate) fn waits_for_network(&self) -> bool {
@@ -2668,6 +2700,7 @@ impl View {
             redraw_at_us: 0,
             output_flags: 0,
             is_hidden: false,
+            hidden_at: None,
             guest_sees_hidden: false,
             last_hidden_run_at_us: 0,
             zoom_pct: None,
@@ -3208,18 +3241,7 @@ impl View {
         if has_changed {
             self.solve_cache.forget();
         }
-        self.drop_path_copies();
         has_changed
-    }
-
-    fn drop_path_copies(&mut self) {
-        let ViewSource::Guest(guest) = &mut self.source else {
-            return;
-        };
-        let decode_ids = (self.image_decodes.requests().iter())
-            .chain(self.image_decodes.margin_requests())
-            .map(|request| request.id);
-        guest.paths.drop_copies(&self.solver, decode_ids);
     }
 
     // Handled inside `View` without `Shell` so a guest cannot cancel a user-initiated load or close an active address
@@ -3981,6 +4003,41 @@ pub(crate) fn create_instance(
         verify_us,
         prefetches_route: verified.prefetches_route(),
     })
+}
+
+/// Holds the file copies of the pictures by path of `views` within `limit`, and returns whether new fetches may start.
+/// The copies past the limit leave from the hidden Views first, every copy of one View before the next and the View
+/// hidden longest first. The Views on screen then give theirs one tier at a time, so a pane does not drop the pictures
+/// it draws while the pane beside it holds copies its frames left out. New fetches start while the copies that stay
+/// whatever the limit hold less than it, and once they reach it every fetch in flight stops, so the files on their way
+/// do not land on top of the limit.
+pub(crate) fn limit_path_copies(views: &mut [&mut View], limit: usize) -> bool {
+    views.sort_by_key(|view| (!view.is_hidden, view.hidden_at));
+    let mut copied: usize = views.iter().map(|view| view.copied_path_bytes()).sum();
+    let count = views.len();
+    let shown = views.iter().position(|view| !view.is_hidden).unwrap_or(count);
+    let hidden_turns = (0..shown).map(|index| (index, CopyTier::Drawn));
+    let tiers = [CopyTier::Unseen, CopyTier::OutsideKept, CopyTier::Kept, CopyTier::Drawn];
+    let shown_turns = tiers
+        .into_iter()
+        .flat_map(|tier| (shown..count).map(move |index| (index, tier)));
+    for (index, last) in hidden_turns.chain(shown_turns) {
+        if copied <= limit {
+            break;
+        }
+        copied -= views[index].drop_path_copies(copied - limit, last);
+    }
+    if copied < limit {
+        return true;
+    }
+    let pinned: usize = views.iter().map(|view| view.count_pinned_path_bytes()).sum();
+    let may_start = pinned < limit;
+    if !may_start {
+        for view in views.iter_mut() {
+            view.stop_picture_fetches();
+        }
+    }
+    may_start
 }
 
 fn calculate_hold_us(rtt_us: u64) -> u64 {

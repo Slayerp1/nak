@@ -1,0 +1,76 @@
+# 5. C and Other Languages
+
+NAK's sandbox executes standard 32-bit RISC-V (`rv32im`) ELF binaries, so any language that compiles to `rv32im` can build `.nak` apps without Rust.
+
+## What is needed for a Language Port
+
+To target NAK from another language, a port provides four pieces:
+
+1. **Linker layout (`nak-sdk/link.x`):** Place `.text` at VMA `0x0001_0000`, `.rodata` on the next 16 KiB page boundary, `.data`/`.bss` in the writable data region, and a non-alloc `.nak_manifest` section holding `NakManifestSection` (ABI version, 16-byte `app_id`, `app_version`, `permissions`, `stack_size`, `frame_arena_size`, `heap_size`, `flags`, `title`, and `description`).
+2. **Entry point (`nak_render`):** Export `void nak_render(NakFrameContext *frame)` matching the `rv32im` ILP32 calling convention. The sandbox jumps to `nak_render` on every frame and traps cleanly on return.
+3. **ABI structs and constants:** Mirror `nak-abi` v1 (`NakFrameContext`, `NakUiElement`, style-extension words in `nak_ext_table`, `NakInputEvent`, `NakSqe`, `NakCqe`, `NakWatchEntry`) with exact `#[repr(C)]` sizes, alignments, and field offsets. Verify them at compile time (as `guests/hello-c/nak.h` does with its `NAK_CHECK` negative-array typedef macro, cross-checked against `nak-abi` by `nak-pack/tests/c_header.rs`).
+4. **Packing (`nak-pack pack`):** Sign the resulting `rv32im` ELF into a `.nak` file and `.sym` table:
+   ```bash
+   nak-pack pack path/to/app.elf --key dev.key --out app.nak
+   ```
+
+## Side-by-Side: Rust (`nak-sdk`) vs C99 (`nak.h`)
+
+[`guests/hello-c/nak.h`](../guests/hello-c/nak.h) provides the complete v1 ABI structs and a minimal immediate-mode runtime in a single C99 header. Here is how core constructs translate between Rust and C99:
+
+| Concept | Rust (`nak-sdk`) | C99 (`guests/hello-c/nak.h`) |
+| :--- | :--- | :--- |
+| Manifest & entry | `nak_main!(render, state: App = ..., title = "Hello");` | `NAK_MANIFEST("Hello", "...");` + `void nak_render(NakFrameContext *frame)` |
+| Persistent state | `App` struct passed as `&mut App` | File-scope `static` variables (zero-initialized stays in `.bss`) |
+| Element IDs | `const ADD: u64 = id("add");` | `uint64_t add = nak_id("add");` (same FNV hash) |
+| Read click | `if frame.clicked_id() == ADD { ... }` | `if (frame->clicked_id == add) { ... }` |
+| Container nesting | `ui.container(style, \|ui\| { ... });` | `nak_ui_open(&ui, elem); ... nak_ui_close(&ui);` |
+| Static text (zero-copy) | `ui.text(style, "Hello")` | `nak_ui_text_static(&ui, elem, "Hello");` |
+| Dynamic / stack text | `ui.text(style, ("Clicks: ", n))` | `nak_ui_text_n(&ui, elem, buf, len);` (copies into Frame Arena) |
+| Disabled button | `ui.button(DISABLED_ID, "Reset", Variant::Ghost);` | `nak_ui_button(&ui, NAK_DISABLED_ID, "Reset");` |
+| Logging | `nak_sdk::log::info("ready");` | `nak_log_info(&ui, "ready");` |
+
+### Minimal C99 Counter
+
+A trimmed example based on [`guests/hello-c/hello.c`](../guests/hello-c/hello.c) (the full file also renders the live count with `nak_ui_text_n` and a disabled Reset button):
+
+```c
+#include "nak.h"
+
+NAK_MANIFEST("Hello from C", "A counter written in C on nak.h");
+
+static uint32_t clicks;
+
+void nak_render(NakFrameContext *frame) {
+    uint64_t add = nak_id("add");
+    if (frame->clicked_id == add) {
+        clicks++;
+    }
+    NakUi ui;
+    nak_ui_begin(&ui, frame);
+    NakUiElement page = { .padding = {24, 24, 24, 24}, .gap = 12, .bg_color = NAK_THEME_MOCHA_BG };
+    nak_ui_open(&ui, page);
+    NakUiElement heading = { .font_size = 24, .text_color = NAK_THEME_MOCHA_TEXT };
+    nak_ui_text_static(&ui, heading, "Hello from C");
+    nak_ui_button(&ui, add, "Add one");
+    nak_ui_close(&ui);
+    nak_ui_end(&ui);
+}
+```
+
+Build and run `hello-c` with Zig (`make`), `clang` (`make TOOLCHAIN=clang`), or `riscv64-unknown-elf-gcc` (`make TOOLCHAIN=gcc`):
+
+```bash
+cd guests/hello-c
+make NAK_PACK=../../target/release/nak-pack
+../../target/release/nak hello-c.nak
+```
+
+## Notes on `guests/hello-c` and `guests/doom`
+
+- **`guests/hello-c`** is MIT-0 licensed and currently provides low-level element emission, basic text/button helpers, heap allocation, route reading, and Console logging. Expanding `nak.h` into a full C99 widget and networking SDK is an open contributor task.
+- **`guests/doom`** compiles a real 80-file C codebase (`doomgeneric`) to `rv32im` with `zig cc` and renders into a NAK pixel buffer. Note that `guests/doom` lives in its own separate Cargo workspace (so the main `guests/` workspace never requires Zig or DOOM), and `doom.nak` is licensed under **GPL-2.0** (unlike the other examples in `guests/`, which are MIT-0).
+
+---
+
+**Companion examples:** [`guests/hello-c`](../guests/hello-c/README.md), [`guests/doom`](../guests/doom/README.md) · **Reference:** [`nak://` URI Scheme Specification](uri-scheme.md)

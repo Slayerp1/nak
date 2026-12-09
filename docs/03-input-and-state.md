@@ -1,0 +1,51 @@
+# 3. Input, Timers, and State
+
+Because NAK runs `render()` only on demand, the Host handles pointer hover visuals, tooltips, text editing, focus traversal, and scrolling natively. Your guest runs only when state actually changes or when you opt into a wake source.
+
+## IDs, Pointer Targets, and Host-Side Hover
+
+Assign stable `u64` IDs with `id("save")`, `item_id("row", i)`, or `child_id(parent, part)`:
+
+- Assigning an ID alone does not capture pointer events. Add `Style::takes_pointer()` on custom clickable boxes, hover cards, or opaque bars (built-in widgets set it automatically). Pass `DISABLED_ID` to render a control disabled.
+- Keep IDs unique across controls, text fields, scroll containers, and watched elements. Two pointer targets with the same ID share clicks and hover, while duplicate text-field or watch IDs reject the frame.
+- **Host-side hover and pressed styles:** attach `Style::hover(Paint::new()...)` and `Style::active(Paint::new()...)` so the Host updates hover and active visuals without waking `render()`. A child without `takes_pointer()` follows its nearest pointer-target ancestor for group hover.
+- **Guest hover queries:** call `ui.is_hovered(ID)` only when hover must change the element tree itself. Calling it tells the Host to wake `render()` whenever the hovered pointer target changes.
+
+## Controls, Focus, and `TextBuffer`
+
+Read discrete input at the top of `render()` before emitting widgets:
+
+```rust
+if let Some(i) = item_index(frame.clicked_id(), "row") {
+    app.selected = i;
+}
+if frame.submitted_id() == NAME || frame.clicked_id() == SUBMIT {
+    submit(app);
+}
+```
+
+- **Keyboard navigation:** `Tab`, `Enter`, and `Space` move across and activate interactive controls automatically. Inside `ui.style_choice_group()` or `Style::radio_group()`, `Tab` stops once on the selected item and arrow keys cycle choices.
+- **Text fields and areas:** store `TextBuffer<N>` in `App` and pass `&mut app.name` to `ui.text_field` or `ui.text_area` (for password masking or custom styles, use `ui.text_input(ui.style_text_field(ID).password(), &mut buf, "...")`, with built-in `Ctrl+Z`/`Ctrl+Y` undo). The Host updates the buffer during typing and delivers edits before an `Enter` submission. Call `frame.sync_text(ID, &mut app.filter)` at the top of `render()` only when you read the buffer before emitting its field (such as live filtering).
+- **Tooltips and top-layer popups:** call `ui.tooltip("Save")` right after a widget (or first inside a container) for Host-managed hover/focus tooltips, and `ellipsis().tooltip_when_cut()` for truncated text. `ui.popover`, `ui.dropdown`, `ui.select`, `ui.context_menu`, and `ui.modal` render in the top layer with automatic clamping and dismissal via outside click or `Esc` (`frame.is_dismissed(ID)`).
+
+## Drag Handles
+
+Add `Style::draggable()` (or use `ui.resize_edge_x`, `ui.resize_edge_y`, `ui.resize_corner`) to capture pointer moves, releases, and cancels without triggering text selection. Drain `frame.events()` for `event.pointer()` and read `pointer.x_subpx / SUBPX_PER_UNIT` and `pointer.action` (`POINTER_ACTION_DOWN`, `MOVE`, `UP`, `CANCEL`), as shown in [`guests/fluid`](../guests/fluid/src/main.rs).
+
+## Animations and Scheduled Wakes
+
+- **Display-rate animation:** call `ui.request_redraw()` each frame while running and step from `frame.timestamp_us()`, clamping large deltas so paused or backgrounded tabs stay smooth. Use `Style::offset(dx, dy)` or `offset_permille(dx, dy)` to move a subtree without re-laying out siblings.
+- **One-shot visible timer:** compute a target microsecond timestamp and call `ui.request_redraw_at(ts)` so the app sleeps until that moment (and skips waking while the tab is hidden).
+- **Background timer:** call `ui.request_wake_at(ts)` to wake even when the tab is hidden (for example, updating the tab title with `ui.title(...)`). Check `if frame.is_hidden() { return; }` after updating state and title to skip building UI elements while hidden.
+
+## Raw Input Capture
+
+Games and interactive canvases call `ui.request_capture()` so clicking the pane (or pressing `Enter` when no control is focused) locks and forwards raw keyboard, mouse motion, wheel, and text events to the guest. Holding `Esc` releases capture back to the Host. Read held keys with `frame.is_scancode_down(key::W)` and drain motion, wheel, and committed text from `frame.events()`.
+
+## Layout and Scroll Watches
+
+Attach `Style::watch_size_and_visibility()` or `Style::watch_scroll()` to an element with a unique ID when the guest must react to laid-out device pixel sizes, visibility, or scroll offsets (for example, sizing a pixel canvas to its box or loading the next page of an infinite list). Read the result on subsequent frames via `frame.find_watch(ID)`. Watch entries are capped at `frame_arena_size / 512` per frame (128 on a 64 KiB arena, up to 32,768 on a 16 MiB arena).
+
+---
+
+**Companion examples:** [`guests/form`](../guests/form/src/main.rs), [`guests/animation`](../guests/animation/src/main.rs), [`guests/clock`](../guests/clock/src/main.rs), [`guests/keys`](../guests/keys/src/main.rs) · **Next:** [4. Networking, Keys, and `nakd`](04-networking-and-nakd.md)

@@ -212,3 +212,32 @@ while True:
             else:
                 conn.sendall(struct.pack("<BBHII", 2, 0, 0, 9, 0))  # GATEWAY_ERROR, NotFound
 ```
+
+## 6. Running and Deploying `nakd`
+
+`nakd` serves `.nak` apps and static files from a folder (`index.nak` is the root app and `<slug>.nak` is served at `/<slug>`). It preloads `.nak` files at startup, so restart it after repacking an app.
+
+### Local Development
+
+```bash
+nakd --key dev.key ./site
+```
+
+`--key` signs an in-memory delegation for local or LAN testing and prints the `nak://127.0.0.1:9000/...` address with `?nak-key=`.
+
+**Windows Firewall note (`nakd --bind`):** The first time `nakd` binds a non-loopback address on Windows, Windows Defender Firewall shows an allow prompt. Clicking **Cancel** writes a persistent **Block** rule for that `nakd.exe` path, which silently drops remote QUIC and TCP traffic until you change or remove it under **Windows Security -> Firewall & network protection -> Allow an app through firewall**.
+
+### Deploying on a VPS
+
+1. Open **UDP 443** (QUIC) and **TCP 443** (TLS 1.3 fallback) on your VPS firewall and point your DNS `A`/`AAAA` records at the server IP.
+2. Upload your packed `.nak` (and optional `.sym`) files into `/srv/nak/site/`. Place `cert.der` (signed offline via `nak-pack delegate`) and the server-only `server.key` (`chmod 600`) in `/etc/nak/` outside the served folder (`nakd` refuses to start if `--server-key` sits inside the served directory).
+3. Start any `--upstream` backends on loopback (`127.0.0.1:<port>` or `unix:/run/nak/<app>.sock`), then run `nakd` on port 443 (grant `AmbientCapabilities=CAP_NET_BIND_SERVICE` in systemd so `nakd` runs as an unprivileged user):
+
+```bash
+nakd --bind 0.0.0.0 --bind :: --port 443 \
+  --delegation /etc/nak/cert.der --server-key /etc/nak/server.key \
+  --upstream studio=127.0.0.1:9602 \
+  /srv/nak/site
+```
+
+4. Share `nak://example.com` (or `nak://example.com?nak-key=<publisher-pubkey-hex>` for first-visit verification).

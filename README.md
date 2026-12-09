@@ -1,9 +1,9 @@
 <p align="center">
-  <img src=".github/assets/nak-protocol.svg" width="125" height="48" align="middle" alt="nak:// protocol" />
+  <img src="https://raw.githubusercontent.com/nak-labs/nak/main/.github/assets/nak-protocol.svg" width="125" height="48" align="middle" alt="nak:// protocol" />
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="nak-host/assets/nak.svg" width="96" height="96" align="middle" alt="NAK logo" />
+  <img src="https://raw.githubusercontent.com/nak-labs/nak/main/nak-host/assets/nak.svg" width="96" height="96" align="middle" alt="NAK logo" />
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="nak-host/assets/nak-file.svg" width="76" height="76" align="middle" alt=".nak app file" />&emsp;&emsp;&emsp;
+  <img src="https://raw.githubusercontent.com/nak-labs/nak/main/nak-host/assets/nak-file.svg" width="76" height="76" align="middle" alt=".nak app file" />&emsp;&emsp;&emsp;
 </p>
 
 <h1 align="center">NAK</h1>
@@ -18,7 +18,7 @@ A NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, l
 
 ## Try NAK
 
-**Requirements:** Windows or Linux (`x86_64` JIT, portable interpreter elsewhere) with a **Vulkan 1.3+** GPU and up-to-date driver (roughly any desktop or laptop GPU from the last decade). macOS, Android, and iOS support are on the [roadmap](./ROADMAP.md).
+**Requirements:** Windows or Linux (`x86_64` JIT, portable interpreter elsewhere) with a **Vulkan 1.3+** GPU and up-to-date driver (roughly any desktop or laptop GPU from the last decade). macOS, Android, and iOS support are on the [roadmap](https://github.com/nak-labs/nak/blob/main/ROADMAP.md).
 
 ### Prebuilt Binaries
 
@@ -41,30 +41,34 @@ This builds `nak` and opens `about:home`.
 - **Host-side layout, zero idle work:** Apps run only when state changes (load, input, timers, network completions). Window resizes and scrolling run the native host layout solver directly with zero guest instructions unless the app opts in, and an idle window draws zero frames.
 - **Single-draw-call GPU renderer:** Text is rasterized on demand (embedded Inter and Cascadia Mono with OS system font fallback), and the entire window (tabs, split panes, F12 DevTools, and every open app) renders in 1 `vkCmdDraw` using 64-bit GPU pointers and dynamic rendering.
 
+![NAK architecture from nakd server through the client sandbox, layout solver, and single-draw-call Vulkan renderer](https://raw.githubusercontent.com/nak-labs/nak/main/docs/assets/architecture-overview.png)
+
+See [Memory Layout](https://github.com/nak-labs/nak/blob/main/docs/01-first-app.md#memory-layout) for a guest's 4 GiB address space and [SECURITY.md](https://github.com/nak-labs/nak/blob/main/SECURITY.md) for trust and `unsafe` boundaries.
+
 ## Build Your Own App
 
-- **[NAK Guide (`docs/`)](./docs/README.md):** Progressive chapters covering your first app, layout & responsive design, input & routes, `nak://` networking & `nakd`, and targeting NAK from C or other languages.
-- **Examples:** Runnable Rust and C apps [(`guests/`)](./guests/README.md) and full-stack networked apps ([`guests-fullstack/`](./guests-fullstack)).
+- **[NAK Guide (`docs/`)](https://github.com/nak-labs/nak/blob/main/docs/README.md):** Progressive chapters covering your first app, layout & responsive design, input & routes, `nak://` networking & `nakd`, and targeting NAK from C or other languages.
+- **Examples:** Runnable Rust and C apps [(`guests/`)](https://github.com/nak-labs/nak/blob/main/guests/README.md) and full-stack networked apps ([`guests-fullstack/`](https://github.com/nak-labs/nak/tree/main/guests-fullstack)).
 - **[API Reference](https://nak-labs.github.io/nak/):** Live rustdoc for `nak-sdk`, `nak-ui`, and `nak-abi` (or build locally with `cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi -p nakd --open`).
-- **[Server & Upstream Protocol (`nakd/README.md`)](./nakd/README.md):** Embedding `nakd::Router` or running backends behind `nakd --upstream`.
+- **[Server & Upstream Protocol (`nakd/README.md`)](https://github.com/nak-labs/nak/blob/main/nakd/README.md):** Embedding `nakd::Router` or running backends behind `nakd --upstream`.
 
 ## Repository Layout
 
 | Path&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | What it is |
 | :--- | :--- |
-| [`nak-host`](./nak-host) | Native `nak` desktop client (MMU sandbox, JIT/interpreter, layout engine, text rasterizer, Vulkan 1.3 renderer, and shell). |
-| [`nakd`](./nakd) | `nak/1` server daemon and Rust library (`Router`) serving signed `.nak` apps, static assets, and `--upstream` backends over QUIC and TLS 1.3/TCP. |
-| [`nak-transport`](./nak-transport) | `#![forbid(unsafe_code)]` `nak/1` QUIC, TLS 1.3 delegation verifier, TCP credit mux, and connect racer. |
-| [`nak-pack`](./nak-pack) | CLI tool for generating/rotating signing keys, signing server delegations, and building/packing `.nak` files. |
-| [`nak-sdk`](./nak-sdk) | Rust `#![no_std]` SDK for `.nak` apps (`nak_main!`, state, Frame Arena & `.heap`, origin requests, routing). |
-| [`nak-ui`](./nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
-| [`nak-abi`](./nak-abi) | Shared binary format, `nak/1` wire contract, and delegation types. |
-| [`guests`](./guests) | Example `.nak` apps in Rust and C, plus `doom`. |
-| [`guests-fullstack`](./guests-fullstack) | Full-stack networked apps with server backends ([`studio`](./guests-fullstack/studio) and [`gallery`](./guests-fullstack/gallery)). |
+| [`nak-host`](https://github.com/nak-labs/nak/tree/main/nak-host) | Native `nak` desktop client (MMU sandbox, JIT/interpreter, layout engine, text rasterizer, Vulkan 1.3 renderer, and shell). |
+| [`nakd`](https://github.com/nak-labs/nak/tree/main/nakd) | `nak/1` server daemon and Rust library (`Router`) serving signed `.nak` apps, static assets, and `--upstream` backends over QUIC and TLS 1.3/TCP. |
+| [`nak-transport`](https://github.com/nak-labs/nak/tree/main/nak-transport) | `#![forbid(unsafe_code)]` `nak/1` QUIC, TLS 1.3 delegation verifier, TCP credit mux, and connect racer. |
+| [`nak-pack`](https://github.com/nak-labs/nak/tree/main/nak-pack) | CLI tool for generating/rotating signing keys, signing server delegations, and building/packing `.nak` files. |
+| [`nak-sdk`](https://github.com/nak-labs/nak/tree/main/nak-sdk) | Rust `#![no_std]` SDK for `.nak` apps (`nak_main!`, state, Frame Arena & `.heap`, origin requests, routing). |
+| [`nak-ui`](https://github.com/nak-labs/nak/tree/main/nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
+| [`nak-abi`](https://github.com/nak-labs/nak/tree/main/nak-abi) | Shared binary format, `nak/1` wire contract, and delegation types. |
+| [`guests`](https://github.com/nak-labs/nak/tree/main/guests) | Example `.nak` apps in Rust and C, plus `doom`. |
+| [`guests-fullstack`](https://github.com/nak-labs/nak/tree/main/guests-fullstack) | Full-stack networked apps with server backends ([`studio`](https://github.com/nak-labs/nak/tree/main/guests-fullstack/studio) and [`gallery`](https://github.com/nak-labs/nak/tree/main/guests-fullstack/gallery)). |
 
 ## License
 
-See [LICENSE](./LICENSE): `nak-host` is under **MPL-2.0**, `nak-abi`, `nak-ui`, `nak-sdk`, `nak-pack`, `nak-transport`, and `nakd` are under **MIT OR Apache-2.0**, and example apps in `guests/` and `guests-fullstack/` are under **MIT-0** (with `doom.nak` under GPL-2.0 and embedded fonts under OFL-1.1).
+See [LICENSE](https://github.com/nak-labs/nak/blob/main/LICENSE): `nak-host` is under **MPL-2.0**, `nak-abi`, `nak-ui`, `nak-sdk`, `nak-pack`, `nak-transport`, and `nakd` are under **MIT OR Apache-2.0**, and example apps in `guests/` and `guests-fullstack/` are under **MIT-0** (with `doom.nak` under GPL-2.0 and embedded fonts under OFL-1.1).
 
 ## Acknowledgements
 

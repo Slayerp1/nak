@@ -1,0 +1,67 @@
+# 2. Layout and Responsive UI
+
+NAK runs a 5-pass integer layout solver on the Host. A window resize re-runs that native solver directly on your last frame without running guest code, unless your app queried a viewport threshold or attached a watch whose box changed.
+
+## Boxes, Alignment, and Styles
+
+- `ui.container(style, |ui| ...)` stacks children vertically, and `ui.row(style, |ui| ...)` lays them out horizontally. The first element emitted is the root (`ui.style_page()` gives a vertically scrolling root on `ui.theme.bg`).
+- Every `Style` builder method is `const fn` and `Style` is `Copy`, so reusable styles compose at compile time (`const CARD: Style = Style::new().pad(16).gap(8).radius(8);`).
+- Lengths are integer logical pixels and colors are straight-alpha `0xRRGGBBAA` (`rgb`, `hex`, or `oklch!` at compile time).
+- When a `Style` carries hover/active paints, bounds, or fluid lengths (`Style<Ext>`) inside a loop, call `let row = ui.bake(...);` once before the loop so the style extension is written once per frame instead of once per row.
+
+## The 3-Level Responsive Stack
+
+Prefer lower levels first. Levels 1 and 2 run entirely on the Host during resize without waking the guest (unless an element carries a layout watch).
+
+### Level 1: Layout Modes (Host-only)
+
+Use declarative sizing and reflow on containers:
+
+- `expand_w()` / `expand_h()`, `grow_w(weight)` / `grow_h(weight)`, `w_permille(n)`, and `min_w` / `max_w`
+- `w_view_permille(n)` / `h_view_permille(n)` for viewport-relative sizes (bounded by `min_*` / `max_*`)
+- `wrap()` and `wrap_columns()` for equal-width wrapping card grids that keep column width on a short last line
+- `row_or_col()` to place children side by side while they fit and stack them vertically below their minimum widths
+- `masonry()` for multi-column staggered grids, and `optional()` for decorative children that drop when space runs out
+
+### Level 2: Fluid Container Lengths (Host-only)
+
+Mark a container with `cq_track(floor, ceil)` (and optionally `cq_name(TAG)` for nested tracks) so descendants interpolate padding, gaps, font sizes, radii, and widths smoothly across the container's width:
+
+```rust
+let main = Style::new().expand_w().cq_track(360, 1000);
+ui.container(main, |ui| {
+    ui.container(Style::new().expand_w().cq_pad(16, 28).cq_gap(8, 18), |ui| {
+        ui.text(Style::new().bold().cq_font_size(20, 32), "Notes");
+    });
+});
+```
+
+Use `cq_of(TAG)` to bind a descendant (or top-layer drawer) to a named ancestor track rather than the nearest unnamed track. Fluid ranges interpolate in either direction (`cq_w(416, 32)` shrinks as the container widens).
+
+### Level 3: Structural Breakpoints (Guest Validity Intervals)
+
+When the element tree itself must change (for example, swapping a sidebar for a top-bar menu), compare `ui.viewport_width()` or `ui.viewport_height()` with `.at_least(px)` or `.below(px)` on every frame:
+
+```rust
+let has_sidebar = ui.viewport_width().at_least(900);
+let has_inline_nav = !has_sidebar && ui.viewport_width().at_least(560);
+```
+
+Each comparison narrows the viewport interval for which the emitted frame stays valid. While the user drags the window inside that interval, `render()` does not run. The Host wakes `render()` once on the frame the viewport crosses a boundary. Do not cache the boolean result in `App`, because skipping the comparison stops recording the interval. Call `.every_px()` only when a view genuinely needs every single pixel of resize.
+
+## Scrolling, Virtual Lists, and Sticky Headers
+
+- Containers clip overflow unless given `scroll_y()` or `scroll_x()`. Give every non-root scroll container a unique ID so its scroll offset persists across frames.
+- Add `hide_scrollbar()` to hide the overlay thumb, or `stick_to_bottom()` for chat and log feeds. Call `ui.scroll_into_view(ID, ScrollAlign::Start)` (or `ScrollAlign::Nearest`) to bring an emitted element into sight. Scroll anchoring keeps identified rows stable when content above them changes.
+- For large lists, combine `Style::virtual_list(above_h, below_h)` with `VirtualList` and `VirtualRows` to emit only rows near the viewport (see the `100,000 rows` card in [`guests/showcase`](../guests/showcase/src/main.rs)).
+- Pin headers with `sticky_y()`, `sticky_x()`, or `sticky_xy()` (plus `anchor_bottom()`, `anchor_right()`, and `offset(x, y)`). Give sticky bars an opaque background and `takes_pointer()` so clicks do not pass through to rows scrolling underneath.
+
+## Images and Pixel Buffers
+
+- **Embedded PNG, JPEG, or WebP:** pass `include_bytes!` to `ui.image_bytes(style, bytes)`. The Host parses dimensions and EXIF orientation from the header on frame 0 so layout stays stable, then decodes pixels asynchronously on background threads.
+- **Origin images:** call `ui.image_path(style, ("/photos/", id, ".webp"))` to fetch an image from the app's `nak://` origin via `QUERY` (see [Chapter 4](04-networking-and-nakd.md)). Give the box an explicit size, because an unloaded image lays out at 0 by 0 until its header arrives.
+- **Raw RGBA pixel buffer:** allocate `pixels: &'static mut [[u8; 4]]` via `heap_alloc_slice` and emit `ui.pixels(style, pixels, w, h)` with `fit_fill().pixelated()` for 1:1 canvas or game output.
+
+---
+
+**Companion examples:** [`guests/responsive`](../guests/responsive/src/main.rs), [`guests/fluid`](../guests/fluid/src/main.rs), [`guests/showcase`](../guests/showcase/src/main.rs), [`guests/dashboard`](../guests/dashboard/src/main.rs) · **Next:** [3. Input, Timers, and State](03-input-and-state.md)

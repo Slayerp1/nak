@@ -302,13 +302,17 @@ fn two_stores_on_one_folder_keep_both_hosts_and_the_first_written_key_of_one_hos
     assert_eq!(pins.hosts.len(), 2);
 
     let shared = parse_remote("nak://shared.example.org/app");
-    record(&mut first, &shared, KEY_A, 1);
-    first.wait_for_writes();
-    second.in_flight = Some(Vec::new());
+    let three = parse_remote("nak://three.example.org/app");
+    let lock = take_file_lock(&dir);
+    record(&mut second, &three, KEY_A, 1);
     record(&mut second, &shared, KEY_B, 1);
-    second.in_flight = None;
-    second.send_pending();
+    drop(lock);
+    let answer = hold_answer(&second);
+    let first_status = first.record_load(&shared, &build_test_image(KEY_A, 1));
+    first.wait_for_writes();
+    second.take_answer(answer);
     second.wait_for_writes();
+    assert_eq!(first_status, Ok(KeyStatus::FirstVisit));
     let host = HostKey::from_remote(&shared);
     let pins = Pins::parse(&read_file(&dir)).unwrap();
     assert_eq!(pins.hosts[&host].value.genesis, KEY_A);
@@ -854,6 +858,84 @@ fn a_trust_on_a_page_the_store_moved_past_changes_no_saved_key() {
     assert_eq!(position, Some(current));
 }
 
+// Catches a window with a write in flight that reads a stale store, and trusts on pages built before another window
+// rotated that land over the rotation under the lock of the file, whole or in part
+#[test]
+fn a_trust_on_pages_another_window_moved_past_leaves_its_rotated_pins_and_positions_on_disk() {
+    let dir = TempDir::create("pins-stale-trust-under-lock");
+    let mut stale = open_store(&dir);
+    let mut rotating = open_store(&dir);
+    let remote = parse_remote(PUBLIC_ADDRESS);
+    let pinned = parse_remote("nak://pinned.example.org/app");
+    let unpinned = parse_remote("nak://unpinned.example.org/app");
+    let unpinned_sibling = parse_remote("nak://unpinned-sibling.example.org/app");
+    let claimed = parse_remote("nak://claimed.example.org/app");
+    let claimed_sibling = parse_remote("nak://claimed-sibling.example.org/app");
+    let one = parse_remote("nak://one.example.org/app");
+    let [first_key, server_key, fork] = [[0xe5; 32], [0xf6; 32], [0xd4; 32]];
+    let [k0, k1, k2] = [KEY_A, KEY_B, [0xc3; 32]];
+    let [h0, h1, h2] = [[0x41; 32], [0x42; 32], [0x43; 32]];
+    let [g0, g1, claimed_key] = [[0x31; 32], [0x32; 32], [0x34; 32]];
+    let id = build_chain_identity;
+    stale.record_host(&remote, &id(&[first_key])).unwrap();
+    stale.record_host(&pinned, &id(&[k0, k1])).unwrap();
+    stale.record_host(&unpinned_sibling, &id(&[h0, h1])).unwrap();
+    stale.record_host(&claimed_sibling, &id(&[g0, g1])).unwrap();
+    stale.wait_for_writes();
+    assert!(rotating.validate_load(&remote).unwrap().is_some());
+
+    let lock = take_file_lock(&dir);
+    stale.record_host(&one, &id(&[first_key])).unwrap();
+    let pages = [
+        (&remote, stale.record_host(&remote, &id(&[fork])).unwrap_err()),
+        (&pinned, stale.record_host(&pinned, &id(&[k0, fork])).unwrap_err()),
+        (&unpinned, stale.record_host(&unpinned, &id(&[h0, fork])).unwrap_err()),
+        (&claimed, stale.record_host(&claimed, &id(&[g0, fork])).unwrap_err()),
+    ];
+    for (remote, page) in &pages {
+        stale.trust_key(remote, page);
+    }
+    assert_eq!(stale.pending.len(), pages.len());
+    drop(lock);
+    let answer = hold_answer(&stale);
+    trust_server_key(&mut rotating, &remote, server_key);
+    let rotations = [
+        rotating.record_host(&pinned, &id(&[k0, k1, k2])),
+        rotating.record_host(&unpinned_sibling, &id(&[h0, h1, h2])),
+        rotating.record_host(&claimed, &id(&[claimed_key])),
+    ];
+    rotating.wait_for_writes();
+    let rotated = read_file(&dir);
+    let was_in_flight = stale.in_flight.is_some();
+    let read_in_flight = [stale.validate_load(&pinned), stale.validate_load(&remote)];
+    let pins_in_flight = stale.pins.clone();
+    stale.take_answer(answer);
+    stale.wait_for_writes();
+
+    let pinned_status = Ok(KeyStatus::Pinned);
+    assert_eq!(
+        rotations,
+        [pinned_status.clone(), pinned_status, Ok(KeyStatus::FirstVisit)]
+    );
+    assert!(was_in_flight);
+    let [pinned_read, remote_read] = read_in_flight.map(|read| read.unwrap().unwrap());
+    assert_eq!(pinned_read.position, Some(id(&[k0, k1, k2]).id));
+    assert_eq!(remote_read.host.map(|pin| pin.genesis), Some(server_key));
+    assert_eq!(read_file(&dir), rotated);
+    let written = Pins::parse(&read_file(&dir)).unwrap();
+    let find_genesis = |remote| (written.hosts.get(&HostKey::from_remote(remote))).map(|pin| pin.value.genesis);
+    assert_eq!(find_genesis(&remote), Some(server_key));
+    assert_eq!(find_genesis(&pinned), Some(k0));
+    assert_eq!(find_genesis(&unpinned), None);
+    assert_eq!(find_genesis(&claimed), Some(claimed_key));
+    assert_eq!(written.positions[&k0].value, id(&[k0, k1, k2]).id);
+    assert_eq!(written.positions[&h0].value, id(&[h0, h1, h2]).id);
+    assert_eq!(written.positions[&g0].value, id(&[g0, g1]).id);
+    assert_eq!(pins_in_flight, written);
+    assert!(stale.validate_load(&remote).unwrap().is_some());
+    assert_eq!(stale.pins, written);
+}
+
 /// Presses Trust this key on the page of a server of `shown`, built from the pin this store holds for `remote`.
 fn trust_server_key(store: &mut PinStore, remote: &RemoteAddress, shown: [u8; 32]) {
     let saved = store.find_host_pin(remote).expect("the host is pinned");
@@ -868,6 +950,11 @@ fn trust_server_key(store: &mut PinStore, remote: &RemoteAddress, shown: [u8; 32
 /// Holds the lock of the file as another window would, so a write of the store waits until the lock drops.
 fn take_file_lock(dir: &TempDir) -> File {
     lock_file(&dir.path, PINS_FILE_NAME).unwrap()
+}
+
+/// Holds the answer of the write in flight of `store`, so another window writes before the store takes it.
+fn hold_answer(store: &PinStore) -> Result<Written, WriteError> {
+    store.writer.as_ref().unwrap().answers.recv().unwrap()
 }
 
 fn parse_remote(text: &str) -> RemoteAddress {

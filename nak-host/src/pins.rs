@@ -248,34 +248,44 @@ impl PinStore {
         if self.error.is_some() {
             return;
         }
-        let shown = match *refused {
+        let key = HostKey::from_remote(remote);
+        let replaced_pin = self.find_host_pin(remote).map(|pin| pin.genesis);
+        let pinned_at = (self.read_unix_secs)();
+        let change = match *refused {
             LoadError::PinMismatch {
                 saved,
                 shown,
                 source: KeySource::Server,
-            } if self.find_host_pin(remote).map(|pin| pin.genesis) == Some(saved.genesis) => {
-                PublisherIdentity::unrotated(shown)
-            }
+            } if replaced_pin == Some(saved.genesis) => PinChange::ReplaceHostPin {
+                key,
+                pin: HostPin {
+                    genesis: shown,
+                    pinned_at,
+                },
+                replaced: saved.genesis,
+            },
+            // @INVARIANT A key position holds at least one link, or the file that holds it reads as damaged
             LoadError::KeyPositionConflict {
                 saved_signing_key,
                 shown,
                 is_downgrade: false,
-            } if self.find_position(&shown.genesis).map(|position| position.active) == Some(saved_signing_key) => shown,
+            } if shown.chain_len > 0
+                && self.find_position(&shown.genesis).map(|position| position.active) == Some(saved_signing_key) =>
+            {
+                PinChange::ReplacePosition {
+                    key,
+                    pin: HostPin {
+                        genesis: shown.genesis,
+                        pinned_at,
+                    },
+                    replaced_pin,
+                    position: shown,
+                    replaced_active: saved_signing_key,
+                }
+            }
             _ => return,
         };
-        let pin = HostPin {
-            genesis: shown.genesis,
-            pinned_at: (self.read_unix_secs)(),
-        };
-        let mut changes = vec![PinChange::ReplaceHostPin {
-            key: HostKey::from_remote(remote),
-            pin,
-        }];
-        // @INVARIANT A key position holds at least one link, or the file that holds it reads as damaged
-        if shown.chain_len > 0 {
-            changes.push(PinChange::ReplacePosition(shown));
-        }
-        self.make_changes(changes);
+        self.make_changes(vec![change]);
     }
 
     /// The key positions that a load or a trusted key moved since the last call, for the calls of the open guests.
@@ -345,12 +355,9 @@ impl PinStore {
         (same_key.first_host.is_some() || other_apps > 0).then_some(same_key)
     }
 
-    /// Takes the answers of the writer, then reads the file again when its trailer moved and a write is not in flight.
+    /// Takes the answers of the writer, then reads the file again when its trailer moved.
     fn refresh(&mut self) {
         self.take_writer_answers();
-        if self.in_flight.is_some() {
-            return;
-        }
         let Some(dir) = &self.dir else {
             return;
         };
@@ -375,7 +382,7 @@ impl PinStore {
                 self.pins = pins;
                 self.seen = seen;
                 self.error = None;
-                for change in &self.pending {
+                for change in self.in_flight.iter().flatten().chain(&self.pending) {
                     self.pins.apply(change);
                 }
             }
@@ -478,7 +485,7 @@ impl PinStore {
             }
             match &change {
                 PinChange::MovePosition(chain) => self.moved.push(chain.id),
-                PinChange::ReplacePosition(position) => self.moved.push(*position),
+                PinChange::ReplacePosition { position, .. } => self.moved.push(*position),
                 PinChange::PinHost { .. } | PinChange::ReplaceHostPin { .. } | PinChange::RaiseFloor { .. } => {}
             }
             if self.dir.is_some() {
@@ -807,7 +814,12 @@ impl Pins {
                 }
                 Entry::Occupied(_) => false,
             },
-            PinChange::ReplaceHostPin { key, pin } => {
+            // @SECURITY A replacement lands only over the pin and the position its page was built from, so a window that
+            // checked a trusted key against a stale page cannot write it over the key another window moved meanwhile
+            PinChange::ReplaceHostPin { key, pin, replaced } => {
+                if self.hosts.get(key).map(|saved| saved.value.genesis) != Some(*replaced) {
+                    return false;
+                }
                 self.hosts.insert(
                     key.clone(),
                     Saved {
@@ -849,7 +861,25 @@ impl Pins {
                 }
                 Entry::Occupied(_) => false,
             },
-            PinChange::ReplacePosition(position) => {
+            PinChange::ReplacePosition {
+                key,
+                pin,
+                replaced_pin,
+                position,
+                replaced_active,
+            } => {
+                if self.hosts.get(key).map(|saved| saved.value.genesis) != *replaced_pin
+                    || self.positions.get(&position.genesis).map(|saved| saved.value.active) != Some(*replaced_active)
+                {
+                    return false;
+                }
+                self.hosts.insert(
+                    key.clone(),
+                    Saved {
+                        value: *pin,
+                        extra: Vec::new(),
+                    },
+                );
                 self.positions.insert(
                     position.genesis,
                     Saved {
@@ -899,6 +929,7 @@ enum PinChange {
     ReplaceHostPin {
         key: HostKey,
         pin: HostPin,
+        replaced: [u8; 32],
     },
     RaiseFloor {
         key: AppKey,
@@ -906,8 +937,14 @@ enum PinChange {
     },
     /// Moves the key position of a publisher forward along the chain that holds it.
     MovePosition(PublisherChain),
-    /// Takes the key position of a fork that the person trusts, longer or shorter.
-    ReplacePosition(PublisherIdentity),
+    /// Takes the key position of a fork that the person trusts, longer or shorter, with the pin of its host.
+    ReplacePosition {
+        key: HostKey,
+        pin: HostPin,
+        replaced_pin: Option<[u8; 32]>,
+        position: PublisherIdentity,
+        replaced_active: [u8; 32],
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

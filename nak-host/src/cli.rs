@@ -22,7 +22,9 @@ use crate::data_dir::{
 use crate::frame_log::format_frame_log;
 use crate::net::{NetClient, WakeProxy};
 use crate::os;
-use crate::os::install::{InstallChoices, Installation, find_installed_exe, read_exe_path, read_installation};
+use crate::os::install::{
+    InstallChoices, Installation, SwapGate, find_installed_exe, read_exe_path, read_installation,
+};
 use crate::os::startup::StartupTimer;
 use crate::pages::HostPage;
 use crate::pins::PinStore;
@@ -33,6 +35,7 @@ use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screen
 use crate::settings::{FirstRun, HeldDataDir, Settings, SettingsState, write_first_run_answer};
 use crate::shell::Shell;
 use crate::typed_address::{make_absolute, parse_command_line_address};
+use crate::update::UpdatePolicy;
 use crate::view::history::ViewAddress;
 use crate::view::{GuestAddress, ROOT_ROUTE, View};
 use crate::window::{App, VulkanStartup};
@@ -108,7 +111,7 @@ pub fn run() -> ExitCode {
             };
             let portable = resolve_data_dir(None).filter(|dir| dir.is_portable() && find_held_signals(dir).is_none());
             let portable = portable.as_ref().map(|dir| dir.path.as_path());
-            os::install::install(choices, portable).and_then(|()| answer_first_run_for(None))
+            os::install::install(choices, portable, &SwapGate::default()).and_then(|_| answer_first_run_for(None))
         }
         Ok(Action::Uninstall) => os::install::uninstall(),
         Ok(Action::Open(options)) => {
@@ -209,7 +212,8 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
         early_dir.unwrap_or_else(|| resolve_window_data_dir(options.data_dir.as_deref()));
     let exe = env::current_exe().ok();
     let data_home = os::files::find_data_home().ok();
-    let is_installed = matches!(read_installation(), Installation::ThisCopy { .. });
+    let installation = read_installation();
+    let is_installed = matches!(installation, Installation::ThisCopy { .. });
     // An uninstall removes the folder of the installed copy, so its data does not move there
     let exe_dir = exe.as_deref().and_then(Path::parent).filter(|_| !is_installed);
     let find_target = |dir: &DataDir| find_move_target(dir, exe_dir, data_home.as_deref());
@@ -233,6 +237,7 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
         settings.first_run = offer_first_run(settings.data_dir.as_ref());
     }
     shell.set_settings(settings);
+    shell.set_update_policy(UpdatePolicy::of_this_build(installation, measures));
     shell.install_wake(event_loop.create_proxy());
     if options.frame_log.is_some() {
         shell.start_frame_log();

@@ -50,6 +50,7 @@ use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState}
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
+use crate::update::{GitHubReleases, TrustedKeys, UpdatePolicy, Updater, read_unix_secs};
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
 use crate::view::{
     BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE, RenderDeadlines, RenderJob,
@@ -271,6 +272,8 @@ pub struct Shell {
     view_bake_budget       : Option<Duration>,
     has_deferred_pictures  : bool,
     has_presented          : bool,
+    updater                : Updater,
+    pending_install        : Option<SettingsAction>,
 }
 
 impl Shell {
@@ -332,6 +335,12 @@ impl Shell {
             shown_address_preview: None,
             workers: RenderWorkers::new(Arc::clone(&wake)),
             decoders: DecodeThreads::new(Arc::clone(&wake)),
+            updater: Updater::new(
+                Arc::clone(&wake),
+                TrustedKeys::of_this_build(),
+                Arc::new(GitHubReleases),
+            ),
+            pending_install: None,
             wake,
             inline_job: None,
             render_deadlines: None,
@@ -436,6 +445,11 @@ impl Shell {
         self.follow_data_dir();
     }
 
+    /// A Shell without a policy does not check for updates or touch the installed copy.
+    pub fn set_update_policy(&mut self, policy: UpdatePolicy) {
+        self.updater.set_policy(policy);
+    }
+
     pub fn hold_address(&mut self, remote: RemoteAddress) {
         self.held_address = Some(remote);
     }
@@ -451,6 +465,7 @@ impl Shell {
     /// The home page reads the registration from the first present on, so the cold start does not wait on the registry.
     pub fn finish_first_present(&mut self) -> bool {
         self.has_presented = true;
+        self.updater.run_startup_tasks();
         self.refresh_settings()
     }
 
@@ -461,11 +476,23 @@ impl Shell {
         let has_read_file = self.settings.read_changed_file();
         let has_new_reports = has_settings_page && self.settings.scan_crash_reports();
         let has_new_system_state = shows_registration && self.settings.refresh_system();
-        let has_changed = has_read_file || has_new_reports || has_new_system_state;
+        let has_started_updates = self.start_updates();
+        let has_new_update_state = self.updater.refresh(read_unix_secs());
+        let has_changed =
+            has_read_file || has_new_reports || has_new_system_state || has_started_updates || has_new_update_state;
         if has_changed {
-            self.rebuild_from_settings();
+            self.show_update_status();
         }
         self.refresh_utc_offset() || has_changed
+    }
+
+    pub fn check_updates_if_due(&mut self) -> bool {
+        let checks_updates = self.settings.values.checks_updates;
+        let has_changed = self.updater.check_if_due(checks_updates, read_unix_secs());
+        if has_changed {
+            self.show_update_status();
+        }
+        has_changed
     }
 
     // @PERF Only a frame that adopted a job sets the deadlines, because a frame that drew from the solve cache has
@@ -587,6 +614,7 @@ impl Shell {
         while let Some(reply) = self.decoders.try_receive_reply() {
             has_shown_change |= self.deliver_decode(reply);
         }
+        has_shown_change |= self.receive_updater_replies() && !self.is_window_hidden;
         let has_new_offset = self.dispatch_hidden_renders();
         has_shown_change || (has_new_offset && !self.is_window_hidden)
     }
@@ -4113,12 +4141,34 @@ impl Shell {
                 | SettingsAction::ChooseInstall
                 | SettingsAction::ChoosePortable
         );
+        // A check writes update.state into the folder it started with, and an install reads the choices of the click,
+        // so the actions that change them wait for both
+        let waits_for_updater = needs_store_written_first
+            || matches!(
+                action,
+                SettingsAction::ToggleInstallShortcut
+                    | SettingsAction::ToggleInstallRegisters
+                    | SettingsAction::ToggleSavesBesideExe
+                    | SettingsAction::TogglePortableRegisters
+            );
+        if waits_for_updater && self.updater.is_busy() {
+            return;
+        }
         if needs_store_written_first {
             self.pins = PinStore::new(None, Arc::clone(&self.wake));
         }
-        self.settings.apply_action(action);
+        // An install can wait up to 30 s for a scanner that holds the new exe, so it runs on the updater thread
+        match self.settings.build_install_request(action) {
+            Some(request) => {
+                if self.updater.install_copy(request) {
+                    self.pending_install = Some(action);
+                }
+            }
+            None => self.settings.apply_action(action),
+        }
         self.follow_data_dir();
-        self.rebuild_from_settings();
+        self.start_updates();
+        self.show_update_status();
         if self.settings.held_data_dir.is_none()
             && let Some(remote) = self.held_address.take()
         {
@@ -4128,9 +4178,10 @@ impl Shell {
     }
 
     // A new data folder gets a new store of saved keys, so the keys of the old folder do not reach it, and the crash
-    // reports go to the new folder
+    // reports and update.state go to the new folder
     fn follow_data_dir(&mut self) {
         let dir = self.settings.data_dir.as_ref().map(|dir| dir.path.as_path());
+        self.updater.set_data_dir(dir, read_unix_secs());
         if dir == self.pins.dir() {
             return;
         }
@@ -4138,6 +4189,37 @@ impl Shell {
         if let Some(dir) = dir {
             crash_report::set_crash_dir(dir.join(CRASHES_DIR_NAME));
         }
+    }
+
+    // Before the answers of the first start and of a held folder the window writes into the folder of the computer,
+    // which a person who then picks Portable did not choose
+    fn start_updates(&mut self) -> bool {
+        if !self.has_presented || self.settings.first_run.is_some() || self.settings.held_data_dir.is_some() {
+            return false;
+        }
+        self.updater
+            .start(self.settings.values.checks_updates, read_unix_secs())
+    }
+
+    fn receive_updater_replies(&mut self) -> bool {
+        let replies = self.updater.receive_replies(read_unix_secs());
+        let finished = (replies.finished_install).and_then(|installed| Some((installed, self.pending_install.take()?)));
+        let Some((installed, action)) = finished else {
+            if replies.has_changed {
+                self.show_update_status();
+            }
+            return replies.has_changed;
+        };
+        self.settings.finish_install(action, installed);
+        self.follow_data_dir();
+        self.start_updates();
+        self.show_update_status();
+        true
+    }
+
+    fn show_update_status(&mut self) {
+        self.settings.update = self.updater.status().clone();
+        self.rebuild_from_settings();
     }
 
     // @INVARIANT A change of the address bar setting moves the views and their bars, so the reveal of an old

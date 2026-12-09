@@ -5,10 +5,10 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{self, Path, PathBuf};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::os::files::{
     FolderOwner, find_downloads_dir, find_marked_files, is_sharing_violation, read_dir_owner, restrict_dir_to_owner,
@@ -19,6 +19,7 @@ pub const DATA_DIR_VARIABLE: &str = "NAK_DATA_DIR";
 pub const CRASHES_DIR_NAME: &str = "crashes";
 pub const CRASH_REPORT_PREFIX: &str = "nak-crash-";
 pub const CRASH_REPORT_SUFFIX: &str = ".txt";
+pub const FILE_STAMP_BYTES: usize = 8 + 1 + 8 + 4;
 const FLAG_SOURCE: &str = "Set by --data-dir";
 const VARIABLE_SOURCE: &str = "Set by NAK_DATA_DIR";
 const PORTABLE_SOURCE: &str = "The nak-data folder next to the program";
@@ -30,6 +31,7 @@ const TEMPORARY_EXTENSION: &str = "tmp";
 const OLD_SUFFIX: &str = ".old";
 const RENAME_RETRIES: u32 = 3;
 const RENAME_RETRY_WAIT: Duration = Duration::from_millis(20);
+const NANOS_PER_SEC: u32 = 1_000_000_000;
 
 pub struct DataDir {
     pub path: PathBuf,
@@ -81,6 +83,54 @@ impl FileStamp {
         Self {
             modified: metadata.modified().ok(),
             len: metadata.len(),
+        }
+    }
+
+    /// A modified time before 1970 encodes as unread, so it does not match itself after a decode.
+    pub fn encode(&self) -> [u8; FILE_STAMP_BYTES] {
+        let since_epoch = self.modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        let mut bytes = [0; FILE_STAMP_BYTES];
+        let (len, rest) = bytes.split_at_mut(8);
+        let (mark, rest) = rest.split_at_mut(1);
+        let (secs, nanos) = rest.split_at_mut(8);
+        len.copy_from_slice(&self.len.to_le_bytes());
+        if let Some(since_epoch) = since_epoch {
+            mark.fill(1);
+            secs.copy_from_slice(&since_epoch.as_secs().to_le_bytes());
+            nanos.copy_from_slice(&since_epoch.subsec_nanos().to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; FILE_STAMP_BYTES]) -> Option<Self> {
+        let (len, rest) = bytes.split_first_chunk::<8>()?;
+        let (&mark, rest) = rest.split_first()?;
+        let (secs, rest) = rest.split_first_chunk::<8>()?;
+        let nanos = u32::from_le_bytes(*rest.first_chunk::<4>()?);
+        let (len, secs) = (u64::from_le_bytes(*len), u64::from_le_bytes(*secs));
+        let modified = match mark {
+            0 if secs == 0 && nanos == 0 => None,
+            1 if nanos < NANOS_PER_SEC => Some(UNIX_EPOCH.checked_add(Duration::new(secs, nanos))?),
+            _ => return None,
+        };
+        Some(Self { modified, len })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SeenFile {
+    #[default]
+    Unread,
+    Missing,
+    Present(FileStamp),
+}
+
+impl SeenFile {
+    pub fn read(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(metadata) => Self::Present(FileStamp::from_metadata(&metadata)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Unread,
         }
     }
 }
@@ -239,6 +289,18 @@ pub fn create_data_dir(dir: &Path) -> Result<(), String> {
     restrict_dir_to_owner(DirBuilder::new().recursive(true))
         .create(dir)
         .map_err(|error| format_file_error("create", dir, &error))
+}
+
+pub fn read_stamped_file(path: &Path, max_bytes: u64) -> io::Result<Option<(Vec<u8>, FileStamp)>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let stamp = FileStamp::from_metadata(&file.metadata()?);
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes)?;
+    Ok(Some((bytes, stamp)))
 }
 
 pub fn format_file_error(action: &str, path: &Path, error: &io::Error) -> String {

@@ -903,7 +903,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
         if let Some(held) = &settings.held_data_dir {
             write_held_data_dir(ui, held);
         } else if let Some(first_run) = &settings.first_run {
-            write_first_run(ui, first_run);
+            write_first_run(ui, first_run, settings.update.is_busy());
         }
     });
 }
@@ -946,7 +946,7 @@ fn write_question_notes<T: AsRef<str>>(
     });
 }
 
-fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun) {
+fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, is_busy: bool) {
     let write_intro = |ui: &mut Ui<&mut LayoutSolver>, styles: QuestionStyles| {
         ui.text(styles.text, "Choose how nak runs on this computer.");
     };
@@ -955,8 +955,8 @@ fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun) {
             ui.banner(Tone::Danger, error.as_str(), |_| {});
         }
         ui.container(Style::new().row().gap(QUESTION_GAP), |ui| {
-            write_first_run_portable(ui, first_run, styles.muted);
-            write_first_run_install(ui, first_run, styles.muted);
+            write_first_run_portable(ui, first_run, styles.muted, is_busy);
+            write_first_run_install(ui, first_run, styles.muted, is_busy);
         });
         let footer = Style::new().expand_w().center_cross();
         ui.container(footer, |ui| {
@@ -965,24 +965,30 @@ fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun) {
     });
 }
 
-fn write_first_run_install(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, muted: Style) {
+fn write_first_run_install(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, muted: Style, is_busy: bool) {
     let install_dir = first_run.install_dir.display();
     let summary = format!("Copies {PROGRAM_NAME} to {install_dir}.");
-    let button = (FIRST_RUN_INSTALL, "Install", Variant::Primary);
+    let button = (disable_id_if(FIRST_RUN_INSTALL, is_busy), "Install", Variant::Primary);
     write_question_card(ui, "Install", &summary, button, |ui| {
         let shortcut = first_run.adds_shortcut;
-        write_first_run_toggle(ui, muted, FIRST_RUN_INSTALL_SHORTCUT, SHORTCUT_LABEL, shortcut, &[]);
+        let id = disable_id_if(FIRST_RUN_INSTALL_SHORTCUT, is_busy);
+        write_first_run_toggle(ui, muted, id, SHORTCUT_LABEL, shortcut, &[]);
         let label = "Open .nak files and nak:// links with nak";
         let registers = first_run.registers_installed;
-        write_first_run_toggle(ui, muted, FIRST_RUN_INSTALL_REGISTERS, label, registers, &[]);
+        let id = disable_id_if(FIRST_RUN_INSTALL_REGISTERS, is_busy);
+        write_first_run_toggle(ui, muted, id, label, registers, &[]);
         let data_dir = first_run.install_data_dir.display();
         ui.text(muted, format_args!("Settings are saved in {data_dir}."));
     });
 }
 
-fn write_first_run_portable(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, muted: Style) {
+fn write_first_run_portable(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, muted: Style, is_busy: bool) {
     let summary = format!("Runs {PROGRAM_NAME} from its current folder.");
-    let button = (FIRST_RUN_PORTABLE, "Use portable", Variant::Secondary);
+    let button = (
+        disable_id_if(FIRST_RUN_PORTABLE, is_busy),
+        "Use portable",
+        Variant::Secondary,
+    );
     write_question_card(ui, "Portable", &summary, button, |ui| {
         if let Some(saves_beside_exe) = first_run.saves_beside_exe {
             let home = first_run.install_data_dir.display();
@@ -990,7 +996,7 @@ fn write_first_run_portable(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun
                 format!("Settings are saved in a nak-data folder beside {PROGRAM_NAME}."),
                 format!("Turn it off to save settings on this computer, in {home}."),
             ];
-            let id = FIRST_RUN_SAVES_BESIDE_EXE;
+            let id = disable_id_if(FIRST_RUN_SAVES_BESIDE_EXE, is_busy);
             write_first_run_toggle(ui, muted, id, SAVES_BESIDE_EXE_LABEL, saves_beside_exe, &notes);
         }
         let label = format!("Open .nak files and nak:// links with this {PROGRAM_NAME}");
@@ -999,7 +1005,8 @@ fn write_first_run_portable(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun
             "The home page then shows the old path and a Register button.".to_owned(),
         ];
         let registers = first_run.registers_portable;
-        write_first_run_toggle(ui, muted, FIRST_RUN_PORTABLE_REGISTERS, &label, registers, &notes);
+        let id = disable_id_if(FIRST_RUN_PORTABLE_REGISTERS, is_busy);
+        write_first_run_toggle(ui, muted, id, &label, registers, &notes);
     });
 }
 
@@ -1622,7 +1629,7 @@ fn write_search_url_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyle
 
 fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     write_section(ui, "System", |ui| {
-        if write_install_setting(ui, styles, &settings.installation) {
+        if write_install_setting(ui, styles, &settings.installation, settings.update.is_busy()) {
             write_separator(ui);
         }
         let registration = &settings.registration;
@@ -1664,7 +1671,7 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
                         } else {
                             MOVE_BESIDE_PROGRAM_LABEL
                         };
-                        write_button(ui, MOVE_DATA_DIR, label, true);
+                        write_button(ui, MOVE_DATA_DIR, label, !settings.update.is_busy());
                     }
                 });
             }
@@ -1691,7 +1698,12 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
 }
 
 // Returns whether the row is on the page, which a system without the folder of the installed copy leaves out
-fn write_install_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, installation: &Installation) -> bool {
+fn write_install_setting(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    installation: &Installation,
+    is_busy: bool,
+) -> bool {
     let exe = match installation {
         Installation::Unavailable => return false,
         Installation::NotInstalled { exe } | Installation::AnotherCopy { exe } | Installation::ThisCopy { exe } => exe,
@@ -1710,7 +1722,7 @@ fn write_install_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
         // The installed copy leaves its own removal to the system, since a window whose exe moved away would register or
         // install a path that is gone
         match installation {
-            Installation::NotInstalled { .. } => write_button(ui, INSTALL, "Install", true),
+            Installation::NotInstalled { .. } => write_button(ui, INSTALL, "Install", !is_busy),
             Installation::AnotherCopy { .. } => write_button(ui, UNINSTALL, "Uninstall", true),
             _ => {}
         }
@@ -1924,6 +1936,10 @@ fn write_button(ui: &mut Ui<&mut LayoutSolver>, id: u64, label: &str, is_enabled
     ui.text(style, label);
 }
 
+fn disable_id_if(id: u64, is_disabled: bool) -> u64 {
+    if is_disabled { DISABLED_ID } else { id }
+}
+
 // The size rounds up, with one decimal under 10 KB, so a small app does not read as 0 KB
 fn format_size(size: u32) -> String {
     let tenths = (size.saturating_mul(TENTHS_PER_KB)).div_ceil(BYTES_PER_KB);
@@ -1948,6 +1964,7 @@ mod tests {
     use crate::layout::{DeterministicAtlas, DeterministicFonts};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
+    use crate::update::{InstallActivity, UpdateStatus};
     use nak_abi::element::{
         CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CURSOR_NOT_ALLOWED, DISABLED_ID,
         LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, ROLE_TOOLTIP, UiElement,
@@ -2147,6 +2164,50 @@ mod tests {
         assert!(!actions.contains(&SettingsAction::ToggleSavesBesideExe));
         assert!(actions.contains(&SettingsAction::ChoosePortable));
         assert!(texts.iter().any(|text| text == "cannot create the folder"));
+    }
+
+    // Catches a Move, a Portable answer or a switch of the first start clicked while a check writes update.state into the
+    // folder it started with or an install reads the choices of its click
+    #[test]
+    fn a_check_or_an_install_disables_the_buttons_that_change_the_folder_or_the_choices() {
+        let collect_settings = |settings: &SettingsState| {
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0);
+            HostPage::Settings.build(&mut ui, settings, &mut DeterministicAtlas::default());
+            (solver.elements().iter())
+                .filter_map(|element| find_settings_action(element.id, &settings.values))
+                .filter(|action| matches!(action, SettingsAction::Install | SettingsAction::MoveDataDir))
+                .collect::<Vec<_>>()
+        };
+        let install_dir = PathBuf::from("programs").join("nak");
+        let mut settings = SettingsState::default();
+        settings.installation = Installation::NotInstalled {
+            exe: install_dir.join("nak.exe"),
+        };
+        let default_dir = find_data_dir(None, None, None, Some(Path::new("home"))).unwrap();
+        settings.move_target = find_move_target(&default_dir, Some(Path::new("program")), None);
+        settings.data_dir = Some(default_dir);
+        settings.first_run = Some(FirstRun::new(install_dir, PathBuf::from("home").join("nak"), false));
+        assert_eq!(collect_home(&settings).0.len(), 6);
+        assert_eq!(collect_settings(&settings).len(), 2);
+        for busy in [
+            UpdateStatus {
+                is_checking: true,
+                ..UpdateStatus::default()
+            },
+            UpdateStatus {
+                is_installing_copy: true,
+                ..UpdateStatus::default()
+            },
+            UpdateStatus {
+                install: InstallActivity::Running,
+                ..UpdateStatus::default()
+            },
+        ] {
+            settings.update = busy;
+            assert_eq!(collect_home(&settings).0, []);
+            assert_eq!(collect_settings(&settings), []);
+        }
     }
 
     // Catches a padding of the home page that grows with the width and scrolls a wide View that holds the column

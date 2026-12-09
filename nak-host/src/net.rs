@@ -56,10 +56,6 @@ pub(crate) use utf8::{MAX_UTF8_BYTES, find_whole_len};
 mod address;
 mod catalog;
 mod connection;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the updater thread of the next substep reads its responses")
-)]
 mod http;
 mod image_cache;
 mod job;

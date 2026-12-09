@@ -7,9 +7,10 @@ use std::env;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use crate::crash_report::ignore_poison;
 use crate::data_dir::{
     build_home_data_dir, copy_data_dir, format_file_error, is_unused_data_dir, open_lock_file, rename_with_retries,
 };
@@ -21,6 +22,7 @@ pub use os::find_installed_exe;
 const SWAP_RENAME_RETRIES: u32 = 40;
 const SWAP_RENAME_WAIT: Duration = Duration::from_millis(50);
 const HELD_LOCK_ERROR: &str = "another nak process is already installing or updating this copy";
+const CLOSED_GATE_ERROR: &str = "nak is closing, so the executable was not replaced";
 
 static EXE_PATH: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
@@ -28,6 +30,25 @@ static EXE_PATH: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 pub struct InstallChoices {
     pub adds_shortcut: bool,
     pub registers: bool,
+}
+
+/// Installation request triggered from `about:settings` or the first-run screen, executed on the updater worker thread.
+pub struct InstallRequest {
+    pub choices: InstallChoices,
+    pub portable: Option<PathBuf>,
+    /// Optional completion hook (such as recording the first-run answer) run inside the swap gate after installation.
+    pub after_install: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
+}
+
+impl InstallRequest {
+    // A window that closes waits for the install from the swap on, so a copy does not lose its shortcut, its apps
+    // entry, half of its data or the answer of the first start
+    pub fn run(self, gate: &SwapGate) -> Result<(), String> {
+        let pass = install(self.choices, self.portable.as_deref(), gate)?;
+        let answered = self.after_install.map_or(Ok(()), |after_install| after_install());
+        drop(pass);
+        answered
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -53,19 +74,40 @@ pub struct ExeLock {
 }
 
 impl ExeLock {
-    /// A failure leaves the exe that was there.
-    pub fn replace_exe(&self, bytes: &[u8]) -> Result<(), String> {
-        os::replace_exe(&self.exe, bytes, rename_exe)
+    /// A failure leaves the exe that was there. The pass that comes back holds the gate until the caller drops it.
+    pub fn replace_exe<'g>(&self, bytes: &[u8], gate: &'g SwapGate) -> Result<SwapPass<'g>, String> {
+        os::replace_exe(&self.exe, bytes, rename_exe, || gate.enter())
     }
 
     /// Removes the `.old` and `.new` files that a cut or an older running copy left beside the exe.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the start of a window calls it with the updater")
-    )]
     pub fn remove_leftovers(&self) {
         os::remove_leftovers(&self.exe);
     }
+}
+
+/// Synchronization gate guarding the rename phase of an executable swap. Closing the window waits for an in-progress
+/// swap to finish, and any swap attempted after close is rejected so the folder is never left without its binary.
+#[derive(Clone, Default)]
+pub struct SwapGate {
+    is_closed: Arc<Mutex<bool>>,
+}
+
+impl SwapGate {
+    pub fn close(&self) {
+        *ignore_poison(self.is_closed.lock()) = true;
+    }
+
+    fn enter(&self) -> Result<SwapPass<'_>, String> {
+        let is_closed = ignore_poison(self.is_closed.lock());
+        if *is_closed {
+            return Err(CLOSED_GATE_ERROR.to_owned());
+        }
+        Ok(SwapPass { _is_closed: is_closed })
+    }
+}
+
+pub struct SwapPass<'g> {
+    _is_closed: MutexGuard<'g, bool>,
 }
 
 /// The path of the exe this process started from. `run` reads it first, since on Linux the path of a binary that an
@@ -108,11 +150,16 @@ pub fn lock_exe(exe: &Path) -> Result<Option<ExeLock>, String> {
 /// The window that installs keeps running from where it started, and the shortcut and the links open the installed copy
 /// from then on. `portable`, the `nak-data` folder this nak uses, is copied to the data folder of the computer when that
 /// folder holds no data yet.
-pub fn install(choices: InstallChoices, portable: Option<&Path>) -> Result<(), String> {
+pub fn install<'g>(
+    choices: InstallChoices,
+    portable: Option<&Path>,
+    gate: &'g SwapGate,
+) -> Result<SwapPass<'g>, String> {
     let installed = find_installed_exe()?;
-    if !matches!(read_installation(), Installation::ThisCopy { .. }) {
-        copy_exe(read_exe_path()?, &installed)?;
-    }
+    let pass = match read_installation() {
+        Installation::ThisCopy { .. } => gate.enter()?,
+        _ => copy_exe(read_exe_path()?, &installed, gate)?,
+    };
     let installed_text = to_unicode_path(&installed)?;
     if choices.adds_shortcut {
         os::write_shortcut(installed_text)?;
@@ -123,10 +170,10 @@ pub fn install(choices: InstallChoices, portable: Option<&Path>) -> Result<(), S
     if choices.registers {
         associations::register_exe(installed_text)?;
     }
-    match portable {
-        Some(portable) => copy_portable_data(portable, &build_home_data_dir(&find_data_home()?)),
-        None => Ok(()),
+    if let Some(portable) = portable {
+        copy_portable_data(portable, &build_home_data_dir(&find_data_home()?))?;
     }
+    Ok(pass)
 }
 
 /// The data folder stays, and a registration of another copy of nak stays too. It fails while an install or an update
@@ -143,19 +190,36 @@ pub fn uninstall() -> Result<(), String> {
     lock.map_or(Ok(()), os::remove_exe)
 }
 
+pub fn remove_install_leftovers() {
+    let Ok(installed) = find_installed_exe() else {
+        return;
+    };
+    if installed.parent().is_some_and(Path::is_dir)
+        && let Ok(Some(lock)) = lock_exe(&installed)
+    {
+        lock.remove_leftovers();
+    }
+}
+
+/// Updates `DisplayVersion` in the OS installed-apps entry when it already exists with a different version, keeping it
+/// in sync after an update or manual binary replacement.
+pub fn write_installed_version() -> Result<(), String> {
+    os::write_apps_entry_version(env!("CARGO_PKG_VERSION"))
+}
+
 pub(crate) fn to_unicode_path(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| format!("the path {} is not valid Unicode", path.display()))
 }
 
-fn copy_exe(from: &Path, to: &Path) -> Result<(), String> {
+fn copy_exe<'g>(from: &Path, to: &Path, gate: &'g SwapGate) -> Result<SwapPass<'g>, String> {
     let Some(dir) = to.parent() else {
         return Err(format!("{} has no folder", to.display()));
     };
     fs::create_dir_all(dir).map_err(|error| format_file_error("create", dir, &error))?;
     let lock = lock_exe(to)?.ok_or(HELD_LOCK_ERROR)?;
     let bytes = fs::read(from).map_err(|error| format_file_error("read", from, &error))?;
-    lock.replace_exe(&bytes)
+    lock.replace_exe(&bytes, gate)
 }
 
 fn lock_existing_exe(exe: &Path) -> Result<Option<ExeLock>, String> {
@@ -214,7 +278,7 @@ mod os {
     use super::{ExeLock, remove_file, rename_exe};
     use crate::data_dir::{format_file_error, retry_while_held};
     use crate::os::files::find_data_home;
-    use crate::os::registry::{delete_key, encode_wide, write_value};
+    use crate::os::registry::{delete_key, encode_wide, read_value, write_value};
 
     pub(super) const LOCK_FILE_NAME: &str = "nak.exe.lock";
     pub(super) const NEW_EXE_NAME: &str = "nak.exe.new";
@@ -229,6 +293,7 @@ mod os {
     const SHORTCUT_NAME: &str = "NAK.lnk";
     const APPS_ENTRY_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\nak";
     const APP_NAME: &str = "NAK";
+    const VERSION_VALUE_NAME: &str = "DisplayVersion";
     const IID_SHELL_LINK_W: GUID = GUID::from_u128(0x000214F9_0000_0000_C000_000000000046);
     const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010B_0000_0000_C000_000000000046);
     const REMEMBERS_SAVED_FILE: i32 = 1;
@@ -262,12 +327,13 @@ mod os {
 
     // Windows renames an exe that runs, so the old exe moves aside under another name and the new one takes its name.
     // The wait for a scanner runs before the folder loses its exe, and the old exe returns when the new one fails to
-    // take its name
-    pub(super) fn replace_exe(
+    // take its name. The renames run inside what `enter` returns
+    pub(super) fn replace_exe<G>(
         exe: &Path,
         bytes: &[u8],
         mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), String> {
+        enter: impl FnOnce() -> Result<G, String>,
+    ) -> Result<G, String> {
         let Some(dir) = exe.parent() else {
             return Err(format!("{} has no folder", exe.display()));
         };
@@ -276,9 +342,10 @@ mod os {
         let prepared = write_new_exe(&new, bytes)
             .map_err(|error| format_file_error("write", &new, &error))
             .and_then(|()| wait_for_scanners(&new))
-            .and_then(|()| move_exe_aside(exe, &old, &mut rename));
-        let has_old = match prepared {
-            Ok(has_old) => has_old,
+            .and_then(|()| enter())
+            .and_then(|pass| move_exe_aside(exe, &old, &mut rename).map(|has_old| (pass, has_old)));
+        let (pass, has_old) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
                 let _ = fs::remove_file(&new);
                 return Err(error);
@@ -300,7 +367,7 @@ mod os {
         if has_old {
             let _ = fs::remove_file(&old);
         }
-        Ok(())
+        Ok(pass)
     }
 
     // A .old that an older window still runs stays until a later start. A .old without the exe beside it is the only
@@ -352,9 +419,17 @@ mod os {
         let dir = Path::new(exe).parent().and_then(Path::to_str).unwrap_or_default();
         write_value(APPS_ENTRY_KEY, "DisplayName", APP_NAME)?;
         write_value(APPS_ENTRY_KEY, "DisplayIcon", exe)?;
-        write_value(APPS_ENTRY_KEY, "DisplayVersion", env!("CARGO_PKG_VERSION"))?;
+        write_value(APPS_ENTRY_KEY, VERSION_VALUE_NAME, env!("CARGO_PKG_VERSION"))?;
         write_value(APPS_ENTRY_KEY, "InstallLocation", dir)?;
         write_value(APPS_ENTRY_KEY, "UninstallString", &format!("\"{exe}\" --uninstall"))
+    }
+
+    // An entry that the uninstall removed stays removed
+    pub(super) fn write_apps_entry_version(version: &str) -> Result<(), String> {
+        match read_value(APPS_ENTRY_KEY, VERSION_VALUE_NAME) {
+            Some(written) if written != version => write_value(APPS_ENTRY_KEY, VERSION_VALUE_NAME, version),
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn remove_apps_entry() -> Result<(), String> {
@@ -524,28 +599,34 @@ mod os {
     }
 
     // A rename replaces a binary that runs, where a write into it fails with ETXTBSY, and the path holds a whole binary
-    // before the rename and after it
-    pub(super) fn replace_exe(
+    // before the rename and after it. The rename runs inside what `enter` returns
+    pub(super) fn replace_exe<G>(
         exe: &Path,
         bytes: &[u8],
         mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), String> {
+        enter: impl FnOnce() -> Result<G, String>,
+    ) -> Result<G, String> {
         let Some(dir) = exe.parent() else {
             return Err(format!("{} has no folder", exe.display()));
         };
         let new = dir.join(NEW_EXE_NAME);
         let replaced = write_new_exe(&new, bytes)
             .map_err(|error| format_file_error("write", &new, &error))
-            .and_then(|()| rename(&new, exe).map_err(|error| format_file_error("replace", exe, &error)));
+            .and_then(|()| enter())
+            .and_then(|pass| {
+                rename(&new, exe)
+                    .map(|()| pass)
+                    .map_err(|error| format_file_error("replace", exe, &error))
+            });
         if replaced.is_err() {
             let _ = fs::remove_file(&new);
         }
-        replaced?;
+        let pass = replaced?;
         // rename(2) keeps the entry of the folder in memory until the folder is synced, and the swap holds without it
         if let Ok(folder) = File::open(dir) {
             let _ = folder.sync_all();
         }
-        Ok(())
+        Ok(pass)
     }
 
     pub(super) fn remove_leftovers(exe: &Path) {
@@ -561,6 +642,10 @@ mod os {
     }
 
     pub(super) fn write_apps_entry(_exe: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub(super) fn write_apps_entry_version(_version: &str) -> Result<(), String> {
         Ok(())
     }
 
@@ -604,8 +689,8 @@ mod tests {
         fs::write(&first, "first").unwrap();
         fs::write(&second, "second").unwrap();
         let installed = root.path.join("Programs").join("nak").join("nak.exe");
-        copy_exe(&first, &installed).unwrap();
-        copy_exe(&second, &installed).unwrap();
+        copy_exe(&first, &installed, &SwapGate::default()).unwrap();
+        copy_exe(&second, &installed, &SwapGate::default()).unwrap();
         assert_eq!(fs::read_to_string(&installed).unwrap(), "second");
         assert!(!installed.with_extension("exe.old").exists());
         let lock = lock_existing_exe(&installed).unwrap().unwrap();
@@ -633,8 +718,9 @@ mod tests {
         let first = root.path.join("first");
         fs::write(&first, "first").unwrap();
         let installed = root.path.join("Programs").join("nak").join("nak.exe");
-        copy_exe(&first, &installed).unwrap();
-        assert!(copy_exe(&root.path.join("missing"), &installed).is_err());
+        copy_exe(&first, &installed, &SwapGate::default()).unwrap();
+        let gate = SwapGate::default();
+        assert!(copy_exe(&root.path.join("missing"), &installed, &gate).is_err());
         assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
     }
 
@@ -654,9 +740,28 @@ mod tests {
             }
             fs::rename(from, to)
         };
-        assert!(os::replace_exe(&installed, b"second", rename).is_err());
+        assert!(os::replace_exe(&installed, b"second", rename, || Ok(())).is_err());
         assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
         assert_eq!(fs::read_dir(installed.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    // Catches a swap that starts its renames after the window closed, which the end of the process would cut with the
+    // folder left without its exe
+    #[test]
+    fn a_closed_gate_refuses_the_swap_and_keeps_the_exe_that_was_there() {
+        let root = TempDir::create("install-closed-gate");
+        let installed = root.path.join("nak").join("nak.exe");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "first").unwrap();
+        let gate = SwapGate::default();
+        gate.close();
+        let lock = lock_exe(&installed).unwrap().unwrap();
+        assert_eq!(
+            lock.replace_exe(b"second", &gate).err(),
+            Some(CLOSED_GATE_ERROR.to_owned())
+        );
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
+        assert!(!installed.with_file_name(os::NEW_EXE_NAME).exists());
     }
 
     // Catches an uninstall that removes the copy while an update holds its lock, which the swap would then write back
@@ -668,7 +773,7 @@ mod tests {
         fs::write(&first, "first").unwrap();
         let installed = root.path.join("nak").join("nak.exe");
         assert!(lock_existing_exe(&installed).unwrap().is_none());
-        copy_exe(&first, &installed).unwrap();
+        copy_exe(&first, &installed, &SwapGate::default()).unwrap();
         let held = lock_exe(&installed).unwrap().unwrap();
         assert_eq!(lock_existing_exe(&installed).err(), Some(HELD_LOCK_ERROR.to_owned()));
         drop(held);
@@ -683,12 +788,16 @@ mod tests {
         fs::write(&first, "first").unwrap();
         fs::write(&second, "second").unwrap();
         let installed = root.path.join("nak").join("nak.exe");
-        copy_exe(&first, &installed).unwrap();
+        copy_exe(&first, &installed, &SwapGate::default()).unwrap();
         let leftover = installed.with_file_name(os::NEW_EXE_NAME);
         fs::write(&leftover, "partial").unwrap();
         let held = lock_exe(&installed).unwrap().unwrap();
         assert!(lock_exe(&installed).unwrap().is_none());
-        assert_eq!(copy_exe(&second, &installed), Err(HELD_LOCK_ERROR.to_owned()));
+        let gate = SwapGate::default();
+        assert_eq!(
+            copy_exe(&second, &installed, &gate).err(),
+            Some(HELD_LOCK_ERROR.to_owned())
+        );
         assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
         assert!(leftover.exists());
         drop(held);
@@ -711,7 +820,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&installed).unwrap(), "second");
             Ok(())
         };
-        os::replace_exe(&installed, b"second", rename).unwrap();
+        os::replace_exe(&installed, b"second", rename, || Ok(())).unwrap();
         assert_eq!(fs::read_dir(installed.parent().unwrap()).unwrap().count(), 1);
         let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&installed).unwrap().permissions());
         assert_eq!(mode & 0o777, 0o755);
@@ -738,7 +847,7 @@ mod tests {
             }
             fs::rename(from, to)
         };
-        let error = os::replace_exe(&installed, b"second", rename).unwrap_err();
+        let error = os::replace_exe(&installed, b"second", rename, || Ok(())).unwrap_err();
         assert_eq!(has_new_at_restore, Some(true));
         assert!(error.contains(&old.display().to_string()));
         assert!(!installed.exists());
@@ -767,7 +876,7 @@ mod tests {
         };
         fs::write(mark(&downloaded), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
         let installed = root.path.join("Programs").join("nak").join("nak.exe");
-        copy_exe(&downloaded, &installed).unwrap();
+        copy_exe(&downloaded, &installed, &SwapGate::default()).unwrap();
         assert_eq!(fs::read_to_string(&installed).unwrap(), "exe");
         assert!(!mark(&installed).exists());
     }

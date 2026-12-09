@@ -217,11 +217,13 @@ impl ApplicationHandler for App {
                 }
                 self.update_minimized_property(Instant::now(), false);
             }
+            // The rules of a due check run on focus only, since the pointer that enters the window reads the settings too
             WindowEvent::Focused(true) => {
                 if self.minimized_poll_at.is_some() {
                     self.update_minimized_property(Instant::now(), true);
                 }
-                if self.shell.refresh_settings() {
+                let has_new_settings = self.shell.refresh_settings();
+                if self.shell.check_updates_if_due() || has_new_settings {
                     self.request_redraw();
                 }
             }

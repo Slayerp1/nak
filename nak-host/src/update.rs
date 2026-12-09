@@ -1,5 +1,835 @@
-//! The signed self-update of `nak`, which reads its manifest and binary from the releases of the repository on GitHub.
-//! Every byte it installs passes the manifest signature and the sha256 that the signature covers.
+//! Signed self-update coordination for `nak`: checks GitHub Releases for `update-v1`, persists verified state in
+//! `update.state`, computes the card and warning dot state, and runs downloads and executable swaps on a worker thread.
 #![forbid(unsafe_code)]
 
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use nak_abi::update::{MAX_UPDATE_MANIFEST_BYTES, ParsedUpdate, ReleaseVersion, UpdateTarget};
+use nak_transport::{UpdateCheckError, verify_update_manifest};
+
+use crate::UPDATE_TARGET;
+use crate::crash_report::ignore_poison;
+use crate::data_dir::{FileStamp, SeenFile, format_file_error, read_stamped_file, update_atomically};
+use crate::net::WakeProxy;
+use crate::os::install::{
+    InstallRequest, Installation, SwapGate, lock_exe, remove_install_leftovers, write_installed_version,
+};
+use fetch::{FetchError, Pacer, build_tls_config, inflate_changelog, open_hop};
+use state::STATE_FILE_NAME;
+pub use state::{CheckFailure, FailureKind, InstalledRecord, UpdateState};
+
 mod fetch;
+mod state;
+
+const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const RETRY_INTERVAL_SECS: u64 = 60 * 60;
+const MAX_STATE_BYTES: u64 = MAX_UPDATE_MANIFEST_BYTES as u64 + 4096;
+const UPDATER_THREAD_NAME: &str = "nak-updater";
+const SPAWN_ERROR: &str = "failed to start the update worker thread";
+/// Real release signing keys are populated in the release substep, until then manifests are not trusted.
+const COMPILED_UPDATE_KEYS: [[u8; 32]; 0] = [];
+const REVOKED_UPDATE_KEYS: [[u8; 32]; 0] = [];
+
+/// Compiled Ed25519 trust anchors and revoked keys used to verify `update-v1` manifests.
+#[derive(Clone, Debug, Default)]
+pub struct TrustedKeys {
+    pub compiled: Vec<[u8; 32]>,
+    pub revoked: Vec<[u8; 32]>,
+}
+
+impl TrustedKeys {
+    pub fn of_this_build() -> Self {
+        Self {
+            compiled: COMPILED_UPDATE_KEYS.to_vec(),
+            revoked: REVOKED_UPDATE_KEYS.to_vec(),
+        }
+    }
+
+    fn verify<'a>(&self, manifest: &'a [u8], now_secs: Option<u64>) -> Result<ParsedUpdate<'a>, UpdateCheckError> {
+        verify_update_manifest(manifest, &self.compiled, &self.revoked, now_secs)
+    }
+}
+
+/// Build and runtime eligibility policy controlling automatic update checks and in-app installation.
+#[derive(Clone, Debug)]
+pub struct UpdatePolicy {
+    /// Target triple from `NAK_UPDATE_TARGET` in official release builds. Builds without it check only on user request.
+    pub target: Option<&'static str>,
+    pub running: Option<ReleaseVersion>,
+    pub installation: Installation,
+    pub checks_automatically: bool,
+}
+
+impl UpdatePolicy {
+    pub fn of_this_build(installation: Installation, measures: bool) -> Self {
+        Self {
+            target: UPDATE_TARGET,
+            running: ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
+            installation,
+            checks_automatically: !measures,
+        }
+    }
+}
+
+/// Transport seam for the updater worker thread. Production reads from GitHub Releases and tests serve from memory.
+pub trait ReleaseSource: Send + Sync {
+    fn fetch_manifest(&self) -> Result<Vec<u8>, FetchError>;
+
+    fn download_target(&self, version: ReleaseVersion, target: &UpdateTarget<'_>) -> Result<Vec<u8>, FetchError>;
+}
+
+/// Production [`ReleaseSource`] fetching signed manifests and target binaries from GitHub Releases over HTTPS.
+pub struct GitHubReleases;
+
+impl ReleaseSource for GitHubReleases {
+    fn fetch_manifest(&self) -> Result<Vec<u8>, FetchError> {
+        let config = build_tls_config()?;
+        let pacer = Pacer::for_check(Box::new(Instant::now));
+        fetch::fetch_manifest(|url, request| open_hop(&config, &pacer, url, request))
+    }
+
+    fn download_target(&self, version: ReleaseVersion, target: &UpdateTarget<'_>) -> Result<Vec<u8>, FetchError> {
+        let config = build_tls_config()?;
+        let pacer = Pacer::for_download(Box::new(Instant::now));
+        fetch::download_target(|url, request| open_hop(&config, &pacer, url, request), version, target)
+    }
+}
+
+/// High-level update state rendered by `about:updates` and reflected by the menu warning dot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UpdateCard {
+    #[default]
+    Current,
+    /// A newer verified release is available. `can_install` is false when this copy cannot replace itself in place,
+    /// when the build lacks `NAK_UPDATE_TARGET`, or when the manifest omits this target triple.
+    Available { version: ReleaseVersion, can_install: bool },
+    /// The newer release has already been swapped into place and will take effect on the next start.
+    Installed { version: ReleaseVersion },
+    /// The latest manifest could not be verified with this build's trust anchors and must be opened on GitHub.
+    UnknownSigner,
+}
+
+/// Progress or terminal outcome of an in-app update download and executable swap.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum InstallActivity {
+    #[default]
+    Idle,
+    Running,
+    /// Another `nak` process currently holds the executable lock for this installation.
+    Held,
+    Failed(String),
+}
+
+/// Snapshot of updater state exposed to `SettingsState` and host pages.
+#[rustfmt::skip]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateStatus {
+    pub card               : UpdateCard,
+    pub install            : InstallActivity,
+    pub is_checking        : bool,
+    pub is_installing_copy : bool,
+    pub last_checked_secs  : Option<u64>,
+    /// Failure message from a check after the last success, or from reading or writing `update.state`.
+    pub error              : Option<String>,
+    pub changelog          : Option<Arc<str>>,
+}
+
+impl UpdateStatus {
+    /// Returns whether the menu and Updates warning dot should be shown.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the Menu dot reads it"))]
+    pub fn has_dot(&self) -> bool {
+        matches!(self.card, UpdateCard::Available { .. })
+    }
+
+    /// Returns true while a check, copy install, or update swap is in flight, gating actions that change the data
+    /// folder or first-run installation choices.
+    pub fn is_busy(&self) -> bool {
+        self.is_checking || self.is_installing_copy || self.install == InstallActivity::Running
+    }
+}
+
+#[rustfmt::skip]
+pub struct CardFacts<'a> {
+    pub installation : &'a Installation,
+    pub running      : ReleaseVersion,
+    pub installed    : Option<&'a InstalledRecord>,
+    pub exe_stamp    : Option<FileStamp>,
+    pub manifest     : Option<&'a VerifiedManifest>,
+    pub failure      : Option<&'a CheckFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedManifest {
+    pub version: ReleaseVersion,
+    pub target: Option<ReleaseTarget>,
+    pub changelog: Arc<str>,
+}
+
+impl VerifiedManifest {
+    pub fn verify(
+        bytes: &[u8],
+        keys: &TrustedKeys,
+        now_secs: Option<u64>,
+        triple: Option<&str>,
+    ) -> Result<Self, CheckFailure> {
+        let update = keys.verify(bytes, now_secs).map_err(describe_check_error)?;
+        let changelog = inflate_changelog(update.changelog_zlib).map_err(describe_fetch_error)?;
+        Ok(Self {
+            version: update.version,
+            target: triple
+                .and_then(|triple| update.find_target(triple))
+                .map(ReleaseTarget::from_target),
+            changelog: changelog.into(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReleaseTarget {
+    triple: String,
+    sha256: [u8; 32],
+    inflated_bytes: u32,
+    compressed_bytes: u32,
+}
+
+impl ReleaseTarget {
+    fn from_target(target: &UpdateTarget<'_>) -> Self {
+        Self {
+            triple: target.triple.to_owned(),
+            sha256: target.sha256,
+            inflated_bytes: target.inflated_bytes,
+            compressed_bytes: target.compressed_bytes,
+        }
+    }
+
+    fn as_target(&self) -> UpdateTarget<'_> {
+        UpdateTarget {
+            triple: &self.triple,
+            sha256: self.sha256,
+            inflated_bytes: self.inflated_bytes,
+            compressed_bytes: self.compressed_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct UpdaterReplies {
+    pub has_changed: bool,
+    pub finished_install: Option<Result<(), String>>,
+}
+
+#[rustfmt::skip]
+pub struct Updater {
+    keys         : TrustedKeys,
+    source       : Arc<dyn ReleaseSource>,
+    wake         : WakeProxy,
+    gate         : SwapGate,
+    reply_sender : Sender<JobReply>,
+    replies      : Receiver<JobReply>,
+    policy       : Option<UpdatePolicy>,
+    data_dir     : Option<PathBuf>,
+    is_started   : bool,
+    has_checked  : bool,
+    is_checking  : bool,
+    install_job  : Option<InstallJob>,
+    install      : InstallActivity,
+    state        : UpdateState,
+    seen_state   : SeenFile,
+    write_error  : Option<String>,
+    manifest     : Option<VerifiedManifest>,
+    status       : UpdateStatus,
+}
+
+impl Updater {
+    pub fn new(wake: WakeProxy, keys: TrustedKeys, source: Arc<dyn ReleaseSource>) -> Self {
+        let (reply_sender, replies) = mpsc::channel();
+        Self {
+            keys,
+            source,
+            wake,
+            gate: SwapGate::default(),
+            reply_sender,
+            replies,
+            policy: None,
+            data_dir: None,
+            is_started: false,
+            has_checked: false,
+            is_checking: false,
+            install_job: None,
+            install: InstallActivity::Idle,
+            state: UpdateState::default(),
+            seen_state: SeenFile::Unread,
+            write_error: None,
+            manifest: None,
+            status: UpdateStatus::default(),
+        }
+    }
+
+    /// Sets the eligibility policy for this window. Until a policy is set, the updater reads no files, starts no
+    /// background threads, and never touches the installed executable.
+    pub fn set_policy(&mut self, policy: UpdatePolicy) {
+        self.policy = Some(policy);
+    }
+
+    pub fn status(&self) -> &UpdateStatus {
+        &self.status
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.is_checking || self.install_job.is_some()
+    }
+
+    pub fn run_startup_tasks(&self) {
+        let Some(policy) = self.policy.as_ref().filter(|policy| policy.checks_automatically) else {
+            return;
+        };
+        let is_this_copy = matches!(policy.installation, Installation::ThisCopy { .. });
+        let _ = thread::Builder::new()
+            .name(UPDATER_THREAD_NAME.to_owned())
+            .spawn(move || {
+                remove_install_leftovers();
+                if is_this_copy {
+                    let _ = write_installed_version();
+                }
+            });
+    }
+
+    /// Loads `update.state` and starts an automatic check if one is due. Called once the first-run and held-folder
+    /// prompts are settled so no update file is written before the user chooses their data folder.
+    pub fn start(&mut self, checks_updates: bool, now_secs: Option<u64>) -> bool {
+        if self.policy.is_none() || self.is_started {
+            return false;
+        }
+        self.is_started = true;
+        self.read_state(now_secs);
+        self.start_due_check(checks_updates, now_secs);
+        self.update_status()
+    }
+
+    pub fn set_data_dir(&mut self, dir: Option<&Path>, now_secs: Option<u64>) -> bool {
+        if self.data_dir.as_deref() == dir {
+            return false;
+        }
+        self.data_dir = dir.map(Path::to_path_buf);
+        self.seen_state = SeenFile::Unread;
+        if !self.is_started {
+            return false;
+        }
+        self.read_state(now_secs);
+        self.update_status()
+    }
+
+    pub fn refresh(&mut self, now_secs: Option<u64>) -> bool {
+        let Some(dir) = self.data_dir.as_deref().filter(|_| self.is_started) else {
+            return false;
+        };
+        if SeenFile::read(&dir.join(STATE_FILE_NAME)) == self.seen_state {
+            return false;
+        }
+        self.read_state(now_secs);
+        self.update_status()
+    }
+
+    // The status reads the stamp of the installed exe here once per focus, which catches an exe replaced by hand
+    pub fn check_if_due(&mut self, checks_updates: bool, now_secs: Option<u64>) -> bool {
+        let has_started = self.start_due_check(checks_updates, now_secs);
+        self.update_status() || has_started
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "the button of about:updates calls it"))]
+    pub fn check_now(&mut self, now_secs: Option<u64>) -> bool {
+        if !self.is_started || self.is_busy() {
+            return false;
+        }
+        let has_started = self.start_check(now_secs);
+        self.update_status() || has_started
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "the button of about:updates calls it"))]
+    pub fn install_update(&mut self) -> bool {
+        let (Some(policy), Some(manifest)) = (&self.policy, &self.manifest) else {
+            return false;
+        };
+        let Installation::ThisCopy { exe } = &policy.installation else {
+            return false;
+        };
+        let (UpdateCard::Available { can_install: true, .. }, Some(target)) = (&self.status.card, &manifest.target)
+        else {
+            return false;
+        };
+        if self.is_busy() {
+            return false;
+        }
+        let job = UpdateInstallJob {
+            source: Arc::clone(&self.source),
+            exe: exe.clone(),
+            data_dir: self.data_dir.clone(),
+            base: self.state.clone(),
+            version: manifest.version,
+            target: target.clone(),
+            gate: self.gate.clone(),
+        };
+        if !self.spawn(move || job.run()) {
+            self.install = InstallActivity::Failed(SPAWN_ERROR.to_owned());
+            return self.update_status();
+        }
+        self.install_job = Some(InstallJob::Update);
+        self.install = InstallActivity::Running;
+        self.update_status()
+    }
+
+    pub fn install_copy(&mut self, request: InstallRequest) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let gate = self.gate.clone();
+        if !self.spawn(move || JobReply::CopyInstalled(request.run(&gate))) {
+            let failure = JobReply::CopyInstalled(Err(SPAWN_ERROR.to_owned()));
+            send_reply(&self.reply_sender, &self.wake, failure);
+        }
+        self.install_job = Some(InstallJob::Copy);
+        self.update_status();
+        true
+    }
+
+    pub fn receive_replies(&mut self, now_secs: Option<u64>) -> UpdaterReplies {
+        let mut replies = UpdaterReplies::default();
+        let mut has_reply = false;
+        while let Ok(reply) = self.replies.try_recv() {
+            has_reply = true;
+            match reply {
+                JobReply::Checked(write) => {
+                    self.is_checking = false;
+                    self.apply_write(write, now_secs);
+                }
+                JobReply::Installed { write, outcome } => {
+                    self.install_job = None;
+                    if let Some(write) = write {
+                        self.apply_write(write, now_secs);
+                    }
+                    self.install = match outcome {
+                        Ok(InstallOutcome::Swapped | InstallOutcome::AlreadyInstalled) => InstallActivity::Idle,
+                        Ok(InstallOutcome::Held) => InstallActivity::Held,
+                        Err(error) => InstallActivity::Failed(error),
+                    };
+                }
+                JobReply::CopyInstalled(result) => {
+                    if let Some(InstallJob::Copy) = self.install_job.take() {
+                        replies.finished_install = Some(result);
+                    }
+                }
+            }
+        }
+        replies.has_changed = has_reply && self.update_status();
+        replies
+    }
+
+    fn start_due_check(&mut self, checks_updates: bool, now_secs: Option<u64>) -> bool {
+        let Some(policy) = &self.policy else {
+            return false;
+        };
+        let is_allowed = policy.target.is_some() && policy.checks_automatically && checks_updates;
+        if !self.is_started || self.is_busy() || !is_allowed {
+            return false;
+        }
+        let is_due = match (now_secs, &self.data_dir) {
+            (Some(now_secs), Some(_)) => is_check_due(&self.state, now_secs),
+            _ => !self.has_checked,
+        };
+        is_due && self.start_check(now_secs)
+    }
+
+    fn start_check(&mut self, now_secs: Option<u64>) -> bool {
+        let Some(policy) = &self.policy else {
+            return false;
+        };
+        let job = CheckJob {
+            source: Arc::clone(&self.source),
+            keys: self.keys.clone(),
+            triple: policy.target,
+            now_secs,
+            data_dir: self.data_dir.clone(),
+            base: self.state.clone(),
+        };
+        if !self.spawn(move || JobReply::Checked(job.run())) {
+            self.write_error = Some(SPAWN_ERROR.to_owned());
+            return false;
+        }
+        self.has_checked = true;
+        self.is_checking = true;
+        true
+    }
+
+    fn spawn(&self, job: impl FnOnce() -> JobReply + Send + 'static) -> bool {
+        let sender = self.reply_sender.clone();
+        let wake = Arc::clone(&self.wake);
+        let spawned = thread::Builder::new()
+            .name(UPDATER_THREAD_NAME.to_owned())
+            .spawn(move || send_reply(&sender, &wake, job()));
+        spawned.is_ok()
+    }
+
+    // A file that is there and cannot be read keeps the state of this process, so the dot, the stored manifest, the
+    // 24 hours and the guard of an install stay
+    fn read_state(&mut self, now_secs: Option<u64>) {
+        let Some(dir) = &self.data_dir else {
+            self.verify_manifest(now_secs);
+            return;
+        };
+        match read_state_file(dir) {
+            Ok((state, seen_state)) => {
+                self.state = state;
+                self.seen_state = seen_state;
+                self.write_error = None;
+                self.verify_manifest(now_secs);
+            }
+            Err(error) => {
+                self.seen_state = SeenFile::read(&dir.join(STATE_FILE_NAME));
+                self.write_error = Some(error);
+            }
+        }
+    }
+
+    fn apply_write(&mut self, write: StateWrite, now_secs: Option<u64>) {
+        self.state = write.state;
+        if let Some(stamp) = write.stamp {
+            self.seen_state = SeenFile::Present(stamp);
+        }
+        self.write_error = write.error;
+        match write.known_manifest {
+            Some(manifest) => self.manifest = manifest,
+            None => self.verify_manifest(now_secs),
+        }
+    }
+
+    // A stored manifest that this build cannot verify stays in the file for the build that wrote it
+    fn verify_manifest(&mut self, now_secs: Option<u64>) {
+        let triple = self.policy.as_ref().and_then(|policy| policy.target);
+        let stored = self.state.manifest.as_deref();
+        self.manifest = stored.and_then(|bytes| VerifiedManifest::verify(bytes, &self.keys, now_secs, triple).ok());
+    }
+
+    fn update_status(&mut self) -> bool {
+        let Some(policy) = &self.policy else {
+            return false;
+        };
+        let exe_stamp = match &policy.installation {
+            Installation::ThisCopy { exe } => read_file_stamp(exe),
+            _ => None,
+        };
+        let card = policy.running.map_or(UpdateCard::Current, |running| {
+            build_card(&CardFacts {
+                installation: &policy.installation,
+                running,
+                installed: self.state.installed.as_ref(),
+                exe_stamp,
+                manifest: self.manifest.as_ref(),
+                failure: self.state.failure.as_ref(),
+            })
+        });
+        let has_changelog = matches!(card, UpdateCard::Available { .. } | UpdateCard::Installed { .. });
+        let status = UpdateStatus {
+            changelog: (self.manifest.as_ref())
+                .filter(|_| has_changelog)
+                .map(|manifest| Arc::clone(&manifest.changelog)),
+            card,
+            install: self.install.clone(),
+            is_checking: self.is_checking,
+            is_installing_copy: matches!(self.install_job, Some(InstallJob::Copy)),
+            last_checked_secs: self.state.last_success_secs,
+            error: (self.write_error.clone())
+                .or_else(|| self.state.failure.as_ref().map(|failure| failure.text.clone())),
+        };
+        if status == self.status {
+            return false;
+        }
+        self.status = status;
+        true
+    }
+}
+
+impl Drop for Updater {
+    // A window that closes during the renames of a swap waits for them, and a swap after this is refused
+    fn drop(&mut self) {
+        self.gate.close();
+    }
+}
+
+/// Pure decision function deriving the [`UpdateCard`] from the installation mode, running version, recorded swap
+/// stamp, verified manifest, and latest check failure.
+pub fn build_card(facts: &CardFacts<'_>) -> UpdateCard {
+    let is_this_copy = matches!(facts.installation, Installation::ThisCopy { .. });
+    let installed = (facts.installed)
+        .filter(|record| is_this_copy && Some(record.stamp) == facts.exe_stamp)
+        .map(|record| record.version);
+    match facts.manifest.filter(|manifest| manifest.version > facts.running) {
+        Some(manifest) => match installed.filter(|&installed| manifest.version <= installed) {
+            Some(installed) => UpdateCard::Installed { version: installed },
+            None => UpdateCard::Available {
+                version: manifest.version,
+                can_install: is_this_copy && manifest.target.is_some(),
+            },
+        },
+        None if facts.failure.is_some_and(|failure| failure.kind == FailureKind::Signer) => UpdateCard::UnknownSigner,
+        None => UpdateCard::Current,
+    }
+}
+
+/// Returns true when 24 hours have passed since the last successful check and at least 1 hour has passed since any
+/// failed attempt. Timestamps in the future are treated as due so a clock jump cannot silence checks.
+pub fn is_check_due(state: &UpdateState, now_secs: u64) -> bool {
+    let is_stale =
+        (state.last_success_secs).is_none_or(|success| success > now_secs || now_secs - success >= CHECK_INTERVAL_SECS);
+    let has_recent_failure = state.failure.is_some()
+        && (state.last_attempt_secs)
+            .is_some_and(|attempt| attempt <= now_secs && now_secs - attempt < RETRY_INTERVAL_SECS);
+    is_stale && !has_recent_failure
+}
+
+pub fn read_unix_secs() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_secs())
+}
+
+enum InstallJob {
+    Update,
+    Copy,
+}
+
+enum JobReply {
+    Checked(StateWrite),
+    Installed {
+        write: Option<StateWrite>,
+        outcome: Result<InstallOutcome, String>,
+    },
+    CopyInstalled(Result<(), String>),
+}
+
+enum InstallOutcome {
+    Swapped,
+    AlreadyInstalled,
+    Held,
+}
+
+struct StateWrite {
+    state: UpdateState,
+    stamp: Option<FileStamp>,
+    error: Option<String>,
+    /// The manifest of `state` as the job verified it, `None` when the job did not verify it.
+    known_manifest: Option<Option<VerifiedManifest>>,
+}
+
+#[rustfmt::skip]
+struct CheckJob {
+    source   : Arc<dyn ReleaseSource>,
+    keys     : TrustedKeys,
+    triple   : Option<&'static str>,
+    now_secs : Option<u64>,
+    data_dir : Option<PathBuf>,
+    base     : UpdateState,
+}
+
+impl CheckJob {
+    fn run(self) -> StateWrite {
+        let fetched = (self.source.fetch_manifest())
+            .map_err(describe_fetch_error)
+            .and_then(|bytes| {
+                let manifest = VerifiedManifest::verify(&bytes, &self.keys, self.now_secs, self.triple)?;
+                Ok((bytes, manifest))
+            });
+        let mut known_manifest = None;
+        let mut write = write_state(self.data_dir.as_deref(), &self.base, |state| {
+            known_manifest = self.record(state, &fetched);
+        });
+        write.known_manifest = known_manifest;
+        write
+    }
+
+    // A fetched manifest below the stored one leaves the stored one, so a release marked as the latest by mistake does
+    // not take back a version that the windows already offer
+    fn record(
+        &self,
+        state: &mut UpdateState,
+        fetched: &Result<(Vec<u8>, VerifiedManifest), CheckFailure>,
+    ) -> Option<Option<VerifiedManifest>> {
+        state.last_attempt_secs = self.now_secs.or(state.last_attempt_secs);
+        let (bytes, manifest) = match fetched {
+            Ok(fetched) => fetched,
+            Err(failure) => {
+                state.failure = Some(failure.clone());
+                return None;
+            }
+        };
+        state.last_success_secs = self.now_secs.or(state.last_success_secs);
+        state.failure = None;
+        let stored = (state.manifest.as_deref())
+            .and_then(|stored| VerifiedManifest::verify(stored, &self.keys, self.now_secs, self.triple).ok());
+        match stored {
+            Some(stored) if stored.version > manifest.version => Some(Some(stored)),
+            _ => {
+                state.manifest = Some(bytes.clone());
+                Some(Some(manifest.clone()))
+            }
+        }
+    }
+}
+
+#[rustfmt::skip]
+struct UpdateInstallJob {
+    source   : Arc<dyn ReleaseSource>,
+    exe      : PathBuf,
+    data_dir : Option<PathBuf>,
+    base     : UpdateState,
+    version  : ReleaseVersion,
+    target   : ReleaseTarget,
+    gate     : SwapGate,
+}
+
+impl UpdateInstallJob {
+    // Under the lock the state is read again, so a version another window installed is not downloaded twice, and
+    // installed_version is written before the lock goes
+    fn run(self) -> JobReply {
+        match self.install() {
+            Ok((write, outcome)) => JobReply::Installed {
+                write,
+                outcome: Ok(outcome),
+            },
+            Err(error) => JobReply::Installed {
+                write: None,
+                outcome: Err(error),
+            },
+        }
+    }
+
+    fn install(&self) -> Result<(Option<StateWrite>, InstallOutcome), String> {
+        let Some(lock) = lock_exe(&self.exe)? else {
+            return Ok((None, InstallOutcome::Held));
+        };
+        let (current, stamp) = match &self.data_dir {
+            Some(dir) => match read_state_file(dir)? {
+                (state, SeenFile::Present(stamp)) => (state, Some(stamp)),
+                (state, _) => (state, None),
+            },
+            None => (self.base.clone(), None),
+        };
+        let exe_stamp = read_file_stamp(&self.exe);
+        let installed = (current.installed)
+            .filter(|record| Some(record.stamp) == exe_stamp)
+            .map(|record| record.version);
+        if installed.is_some_and(|installed| installed >= self.version) {
+            let write = StateWrite {
+                state: current,
+                stamp,
+                error: None,
+                known_manifest: None,
+            };
+            return Ok((Some(write), InstallOutcome::AlreadyInstalled));
+        }
+        let bytes = (self.source)
+            .download_target(self.version, &self.target.as_target())
+            .map_err(|error| error.to_string())?;
+        let pass = lock.replace_exe(&bytes, &self.gate)?;
+        let record = read_file_stamp(&self.exe).map(|stamp| InstalledRecord {
+            version: self.version,
+            stamp,
+        });
+        let write = write_state(self.data_dir.as_deref(), &current, |state| state.installed = record);
+        drop(pass);
+        drop(lock);
+        Ok((Some(write), InstallOutcome::Swapped))
+    }
+}
+
+/// A state in the file that does not parse counts as empty, and this write replaces it.
+fn write_state(dir: Option<&Path>, base: &UpdateState, mut change: impl FnMut(&mut UpdateState)) -> StateWrite {
+    let mut written = None;
+    let result = match dir {
+        Some(dir) => update_atomically(dir, STATE_FILE_NAME, false, |current| {
+            let mut state = current.and_then(UpdateState::parse).unwrap_or_default();
+            change(&mut state);
+            let bytes = state.encode();
+            written = Some(state);
+            Ok(bytes)
+        })
+        .map(Some),
+        None => Ok(None),
+    };
+    match (result, written) {
+        (Ok(stamp), Some(state)) => StateWrite {
+            state,
+            stamp,
+            error: None,
+            known_manifest: None,
+        },
+        (result, _) => {
+            let mut state = base.clone();
+            change(&mut state);
+            StateWrite {
+                state,
+                stamp: None,
+                error: result.err(),
+                known_manifest: None,
+            }
+        }
+    }
+}
+
+fn read_state_file(dir: &Path) -> Result<(UpdateState, SeenFile), String> {
+    let path = dir.join(STATE_FILE_NAME);
+    match read_stamped_file(&path, MAX_STATE_BYTES) {
+        Ok(Some((bytes, stamp))) => Ok((UpdateState::parse(&bytes).unwrap_or_default(), SeenFile::Present(stamp))),
+        Ok(None) => Ok((UpdateState::default(), SeenFile::Missing)),
+        Err(error) => Err(format_file_error("read", &path, &error)),
+    }
+}
+
+// The reply wakes the event loop, which takes it in the next turn and lets go of the buttons the job held
+fn send_reply(sender: &Sender<JobReply>, wake: &WakeProxy, reply: JobReply) {
+    if sender.send(reply).is_ok()
+        && let Some(proxy) = &*ignore_poison(wake.lock())
+    {
+        let _ = proxy.send_event(());
+    }
+}
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    fs::metadata(path)
+        .ok()
+        .map(|metadata| FileStamp::from_metadata(&metadata))
+}
+
+fn describe_fetch_error(error: FetchError) -> CheckFailure {
+    CheckFailure {
+        kind: FailureKind::Check,
+        text: error.to_string(),
+    }
+}
+
+// A revoked key stays a plain failure, since the release on GitHub that it signed is the one to keep away from
+fn describe_check_error(error: UpdateCheckError) -> CheckFailure {
+    let kind = match error {
+        UpdateCheckError::UnknownSigner
+        | UpdateCheckError::UntrustedEndorser
+        | UpdateCheckError::EndorsementExpired { .. }
+        | UpdateCheckError::ClockUnreadable { .. } => FailureKind::Signer,
+        UpdateCheckError::Malformed(_)
+        | UpdateCheckError::RevokedSigner
+        | UpdateCheckError::RevokedEndorser
+        | UpdateCheckError::BadEndorsement
+        | UpdateCheckError::BadSignature => FailureKind::Check,
+    };
+    CheckFailure {
+        kind,
+        text: format!("update manifest {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests;

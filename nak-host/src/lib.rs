@@ -24,7 +24,6 @@ mod symbols;
 mod text_edit;
 mod tooltip;
 mod typed_address;
-#[expect(dead_code, reason = "the updater thread of the next substep calls the fetch")]
 mod update;
 mod view;
 mod window;
@@ -44,5 +43,12 @@ pub use cli::run;
 
 pub(crate) const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
     Some(date) if !date.is_empty() => Some(date),
+    _ => None,
+};
+
+/// The target of the `nak-<target>.zlib` that this exe updates from, set by the release build. A build without it does
+/// not check for updates on its own.
+pub(crate) const UPDATE_TARGET: Option<&str> = match option_env!("NAK_UPDATE_TARGET") {
+    Some(target) if !target.is_empty() => Some(target),
     _ => None,
 };

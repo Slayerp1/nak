@@ -2,22 +2,23 @@
 //! does not know, and every value is recalculated from the OS defaults plus the keys of the file.
 #![forbid(unsafe_code)]
 
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::fs;
 use std::mem;
 use std::path::{Path, PathBuf};
 
 use crate::data_dir::{
-    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, DataDirSignals, FileStamp, copy_data_dir,
-    create_data_dir, format_file_error, is_unused_data_dir, move_data_dir_aside, remove_mark_of_web, update_atomically,
+    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, DataDirSignals, SeenFile, copy_data_dir,
+    create_data_dir, format_file_error, is_unused_data_dir, move_data_dir_aside, read_stamped_file, remove_mark_of_web,
+    update_atomically,
 };
 use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::open_in_shell;
-use crate::os::install::{InstallChoices, Installation, install, read_installation, uninstall};
+use crate::os::install::{InstallChoices, InstallRequest, Installation, read_installation, uninstall};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
+use crate::update::UpdateStatus;
 
 const SETTINGS_FILE_NAME: &str = "settings.cfg";
 const SMOOTH_SCROLL_KEY: &str = "smooth_scroll";
@@ -46,6 +47,8 @@ const KNOWN_KEYS: [&str; 11] = [
 ];
 /// Outside `KNOWN_KEYS`, so a reset to the defaults does not bring the question of the first start back.
 const FIRST_RUN_KEY: &str = "first_run_answered";
+/// Outside `KNOWN_KEYS`, so a reset to the defaults does not turn the daily check of updates back on.
+const CHECK_UPDATES_KEY: &str = "check_updates";
 const ANSWERED: &str = "true";
 const ON: &str = "on";
 const OFF: &str = "off";
@@ -85,6 +88,7 @@ pub struct Settings {
     pub zooms_with_wheel         : bool,
     pub shows_tab_dots           : bool,
     pub search_url               : Option<RemoteAddress>,
+    pub checks_updates           : bool,
 }
 
 impl Default for Settings {
@@ -99,6 +103,7 @@ impl Default for Settings {
             zooms_with_wheel: true,
             shows_tab_dots: true,
             search_url: None,
+            checks_updates: true,
         }
     }
 }
@@ -221,6 +226,7 @@ pub struct SettingsState {
     pub search_draft    : Option<SearchDraft>,
     pub first_run       : Option<FirstRun>,
     pub held_data_dir   : Option<HeldDataDir>,
+    pub update          : UpdateStatus,
     os_defaults    : Settings,
     seen_file      : SeenFile,
     text           : String,
@@ -284,15 +290,13 @@ impl SettingsState {
             }
             SettingsAction::Register => self.change_system(register),
             SettingsAction::Unregister => self.change_system(unregister),
-            SettingsAction::Install => {
-                if self.uses_system {
-                    let choices = InstallChoices {
-                        adds_shortcut: true,
-                        registers: true,
-                    };
-                    self.error = install(choices, self.find_portable_path()).err();
-                    self.refresh_system();
-                }
+            // The Shell sends an install of the system to the updater thread, so only the answer is left here
+            SettingsAction::Install => self.finish_install(action, Ok(())),
+            SettingsAction::ChooseInstall => {
+                let answered = self
+                    .find_first_run_answer_dir()
+                    .map_or(Ok(()), |dir| write_first_run_answer(&dir));
+                self.finish_install(action, answered);
             }
             SettingsAction::Uninstall => self.change_system(uninstall),
             SettingsAction::MoveDataDir => self.move_data_dir(),
@@ -304,7 +308,6 @@ impl SettingsState {
                     first_run.flip_switch(action);
                 }
             }
-            SettingsAction::ChooseInstall => self.choose_install(),
             SettingsAction::ChoosePortable => self.choose_portable(),
             SettingsAction::UseHeldDataDir => self.use_held_data_dir(),
             SettingsAction::StartClean => self.held_data_dir = None,
@@ -331,6 +334,59 @@ impl SettingsState {
         }
     }
 
+    pub fn build_install_request(&self, action: SettingsAction) -> Option<InstallRequest> {
+        if !self.uses_system {
+            return None;
+        }
+        let (choices, answer_dir) = match (action, &self.first_run) {
+            (SettingsAction::Install, _) => {
+                let choices = InstallChoices {
+                    adds_shortcut: true,
+                    registers: true,
+                };
+                (choices, None)
+            }
+            (SettingsAction::ChooseInstall, Some(first_run)) => {
+                let choices = InstallChoices {
+                    adds_shortcut: first_run.adds_shortcut,
+                    registers: first_run.registers_installed,
+                };
+                (choices, self.find_first_run_answer_dir())
+            }
+            _ => return None,
+        };
+        let after_install = answer_dir.map(|dir| {
+            Box::new(move || write_first_run_answer(&dir)) as Box<dyn FnOnce() -> Result<(), String> + Send>
+        });
+        Some(InstallRequest {
+            choices,
+            portable: self.find_portable_path().map(Path::to_path_buf),
+            after_install,
+        })
+    }
+
+    /// The answer of the first start goes after the copy of the `nak-data` folder, which skips a folder that holds
+    /// settings.cfg.
+    pub fn finish_install(&mut self, action: SettingsAction, installed: Result<(), String>) {
+        match action {
+            SettingsAction::Install if self.uses_system => {
+                self.error = installed.err();
+                self.refresh_system();
+            }
+            SettingsAction::ChooseInstall => {
+                let Some(dir) = self.find_first_run_answer_dir() else {
+                    return;
+                };
+                self.refresh_system();
+                match installed {
+                    Ok(()) => self.finish_first_run(&dir),
+                    Err(error) => self.fail_first_run(error),
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// An empty text removes the key.
     pub fn write_search_url(&mut self, text: &str) {
         let value = (!text.is_empty()).then_some(text);
@@ -344,12 +400,7 @@ impl SettingsState {
         let Some(data_dir) = &self.data_dir else {
             return false;
         };
-        let on_disk = match fs::metadata(data_dir.path.join(SETTINGS_FILE_NAME)) {
-            Ok(metadata) => SeenFile::Present(FileStamp::from_metadata(&metadata)),
-            Err(error) if error.kind() == ErrorKind::NotFound => SeenFile::Missing,
-            Err(_) => SeenFile::Unread,
-        };
-        if on_disk == self.seen_file {
+        if SeenFile::read(&data_dir.path.join(SETTINGS_FILE_NAME)) == self.seen_file {
             return false;
         }
         self.error = self.read_file().err();
@@ -402,22 +453,14 @@ impl SettingsState {
         };
         let path = data_dir.path.join(SETTINGS_FILE_NAME);
         self.seen_file = SeenFile::Unread;
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.seen_file = SeenFile::Missing;
-                self.set_text(String::new());
-                return Ok(());
-            }
-            Err(error) => return Err(format_file_error("read", &path, &error)),
+        let read = read_stamped_file(&path, u64::MAX).map_err(|error| format_file_error("read", &path, &error))?;
+        let Some((bytes, stamp)) = read else {
+            self.seen_file = SeenFile::Missing;
+            self.set_text(String::new());
+            return Ok(());
         };
-        let mut bytes = Vec::new();
-        let metadata = file
-            .metadata()
-            .and_then(|metadata| file.read_to_end(&mut bytes).map(|_| metadata))
-            .map_err(|error| format_file_error("read", &path, &error))?;
         let text = decode_text(&bytes, &path)?.to_owned();
-        self.seen_file = SeenFile::Present(FileStamp::from_metadata(&metadata));
+        self.seen_file = SeenFile::Present(stamp);
         self.set_text(text);
         Ok(())
     }
@@ -502,30 +545,6 @@ impl SettingsState {
             && let Err(error) = fs::remove_dir_all(&old)
         {
             self.error.get_or_insert(format_file_error("remove", &old, &error));
-        }
-    }
-
-    // The key goes after the copy of the nak-data folder, which skips a folder that holds settings.cfg
-    fn choose_install(&mut self) {
-        let Some(first_run) = &self.first_run else {
-            return;
-        };
-        let choices = InstallChoices {
-            adds_shortcut: first_run.adds_shortcut,
-            registers: first_run.registers_installed,
-        };
-        let dir = match &self.data_dir {
-            Some(data_dir) if data_dir.is_named() => data_dir.path.clone(),
-            _ => first_run.install_data_dir.clone(),
-        };
-        let mut installed = Ok(());
-        if self.uses_system {
-            installed = install(choices, self.find_portable_path());
-            self.refresh_system();
-        }
-        match installed.and_then(|()| write_first_run_answer(&dir)) {
-            Ok(()) => self.finish_first_run(&dir),
-            Err(error) => self.fail_first_run(error),
         }
     }
 
@@ -633,6 +652,15 @@ impl SettingsState {
         Some(data_dir.path.join(CRASHES_DIR_NAME))
     }
 
+    // A folder named by --data-dir or NAK_DATA_DIR keeps the answer of the first start
+    fn find_first_run_answer_dir(&self) -> Option<PathBuf> {
+        let first_run = self.first_run.as_ref()?;
+        Some(match &self.data_dir {
+            Some(data_dir) if data_dir.is_named() => data_dir.path.clone(),
+            _ => first_run.install_data_dir.clone(),
+        })
+    }
+
     // A held nak-data folder and one left after Start clean are not the folder of this window, so Install leaves them
     fn find_portable_path(&self) -> Option<&Path> {
         let data_dir = self.data_dir.as_ref().filter(|data_dir| data_dir.is_portable())?;
@@ -651,14 +679,6 @@ pub fn write_first_run_answer(dir: &Path) -> Result<(), String> {
         Ok(format_lines(&split_lines(text), &[change]).into_bytes())
     })
     .map(|_| ())
-}
-
-#[derive(Debug, Default, PartialEq)]
-enum SeenFile {
-    #[default]
-    Unread,
-    Missing,
-    Present(FileStamp),
 }
 
 struct KeyChange<'a> {
@@ -719,6 +739,7 @@ fn find_value<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
 fn apply_known_keys(values: &mut Settings, lines: &[&str]) -> Option<String> {
     let invalid: Vec<String> = KNOWN_KEYS
         .into_iter()
+        .chain([CHECK_UPDATES_KEY])
         .filter_map(|key| {
             let value = find_value(lines, key)?;
             let applied = apply_value(values, key, value);
@@ -751,6 +772,7 @@ fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
         DEFAULT_SEARCH_URL_KEY => {
             values.search_url = Some(RemoteAddress::parse_search_engine(value).ok()?);
         }
+        CHECK_UPDATES_KEY => values.checks_updates = parse_choice(value, OFF, ON)?,
         _ => {}
     }
     Some(())
@@ -855,6 +877,7 @@ pub(crate) mod tests {
         zooms_with_wheel: true,
         shows_tab_dots: true,
         search_url: None,
+        checks_updates: true,
     };
 
     pub(crate) fn read_temp_settings(dir: &TempDir, os_defaults: Settings) -> SettingsState {
@@ -870,8 +893,7 @@ pub(crate) mod tests {
     }
 
     fn read_seen_file(dir: &TempDir) -> SeenFile {
-        let metadata = fs::metadata(dir.path.join(SETTINGS_FILE_NAME)).unwrap();
-        SeenFile::Present(FileStamp::from_metadata(&metadata))
+        SeenFile::read(&dir.path.join(SETTINGS_FILE_NAME))
     }
 
     fn delete_key(state: &mut SettingsState, key: &str) {
@@ -1027,6 +1049,27 @@ pub(crate) mod tests {
         assert!(state.banner().is_none());
         assert!(!state.values.scroll.track_pages);
         assert!(!state.values.always_shows_address_bar);
+    }
+
+    // Catches a reset to the defaults that turns the daily check of updates back on, and an invalid value that turns
+    // it off without a warning
+    #[test]
+    fn check_updates_outlives_a_reset_and_warns_on_an_invalid_value() {
+        let dir = TempDir::create("settings-check-updates");
+        let path = dir.path.join(SETTINGS_FILE_NAME);
+        fs::write(&path, "check_updates=off\nwheel_lines=5\n").unwrap();
+        let mut state = read_settings(&dir);
+        assert!(!state.values.checks_updates);
+        state.apply_action(SettingsAction::ResetToDefaults);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "check_updates=off\n");
+        assert!(!state.values.checks_updates);
+        fs::write(&path, "check_updates=maybe\n").unwrap();
+        assert!(state.read_changed_file());
+        assert!(state.values.checks_updates);
+        assert_eq!(
+            state.banner().unwrap(),
+            "Invalid value in settings.cfg, default used for check_updates=maybe"
+        );
     }
 
     #[test]
@@ -1427,6 +1470,24 @@ pub(crate) mod tests {
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
         let installed = find_data_dir(None, None, None, Some(&home)).unwrap();
         assert!(SettingsState::read(OS_DEFAULTS, Some(installed)).is_first_run_answered());
+    }
+
+    // Catches an install request of the first start whose answer waits for the event loop, which a window that closes
+    // after the install loses
+    #[test]
+    fn the_install_request_of_the_first_start_writes_its_answer_itself() {
+        let root = TempDir::create("first-run-request");
+        let home = root.path.join("home");
+        let find = || find_data_dir(None, None, None, Some(&home)).unwrap();
+        let mut state = SettingsState::read(OS_DEFAULTS, Some(find()));
+        ask_first_run(&mut state, &home);
+        state.uses_system = true;
+        let install = state.build_install_request(SettingsAction::Install).unwrap();
+        assert!(install.after_install.is_none());
+        let request = state.build_install_request(SettingsAction::ChooseInstall).unwrap();
+        assert!(!SettingsState::read(OS_DEFAULTS, Some(find())).is_first_run_answered());
+        (request.after_install.unwrap())().unwrap();
+        assert!(SettingsState::read(OS_DEFAULTS, Some(find())).is_first_run_answered());
     }
 
     // Catches an answer outside a folder named by --data-dir and a second window that keeps asking

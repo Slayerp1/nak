@@ -225,6 +225,21 @@ struct Outcome {
     up_to_date  : u64,
     first_error : Option<String>,
     setup_error : Option<String>,
+    packets     : Packets,
+}
+
+/// The packets that the closed QUIC connections of a worker sent and lost, from the path stats of `quinn`.
+#[derive(Clone, Copy, Default)]
+struct Packets {
+    sent: u64,
+    lost: u64,
+}
+
+impl Packets {
+    fn add(&mut self, other: Packets) {
+        self.sent += other.sent;
+        self.lost += other.lost;
+    }
 }
 
 impl Outcome {
@@ -255,6 +270,7 @@ impl Outcome {
         self.bytes += other.bytes;
         self.failures += other.failures;
         self.up_to_date += other.up_to_date;
+        self.packets.add(other.packets);
         if self.first_error.is_none() {
             self.first_error = other.first_error;
         }
@@ -311,7 +327,7 @@ trait Link {
         deadline: Instant,
     ) -> Result<Reply, Failure>;
     fn rest(&mut self, pause: Duration);
-    fn close(&mut self);
+    fn close(&mut self) -> Packets;
 }
 
 #[rustfmt::skip]
@@ -482,9 +498,14 @@ impl Link for QuicLink {
         }
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> Packets {
         self.connection.close(Instant::now(), 0u32.into(), Bytes::new());
         self.transmit();
+        let path = self.connection.stats().path;
+        Packets {
+            sent: path.sent_packets,
+            lost: path.lost_packets,
+        }
     }
 }
 
@@ -587,9 +608,10 @@ impl Link for TcpLink {
         thread::sleep(pause);
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> Packets {
         self.mux.close();
         let _ = self.mux.write_tls(&mut self.scratch, &mut self.socket);
+        Packets::default()
     }
 }
 
@@ -764,6 +786,7 @@ fn run_worker(options: &Options, pace: Pace, barrier: &Barrier, window: &Mutex<O
         let started = Instant::now();
         let result = exchange(
             &mut link,
+            &mut outcome.packets,
             &connector,
             options,
             &request,
@@ -783,7 +806,7 @@ fn run_worker(options: &Options, pace: Pace, barrier: &Barrier, window: &Mutex<O
         );
     }
     if let Some(mut link) = link {
-        link.close();
+        outcome.packets.add(link.close());
     }
     outcome
 }
@@ -793,6 +816,7 @@ fn run_worker(options: &Options, pace: Pace, barrier: &Barrier, window: &Mutex<O
 /// request it opens for.
 fn exchange(
     link: &mut Option<Box<dyn Link>>,
+    packets: &mut Packets,
     connector: &Connector,
     options: &Options,
     request: &[u8],
@@ -808,7 +832,7 @@ fn exchange(
     if result.is_ok() && !options.is_new_conn {
         *link = Some(current);
     } else {
-        current.close();
+        packets.add(current.close());
     }
     result
 }
@@ -870,6 +894,12 @@ fn format_summary(options: &Options, total: &mut Outcome) -> String {
         pick(0.99),
         total.latencies.last().copied().unwrap_or(0.0) * 1e3,
     );
+    if options.is_quic {
+        line.push_str(&format!(
+            " quic_sent={} quic_lost={}",
+            total.packets.sent, total.packets.lost
+        ));
+    }
     if let Some(error) = &total.first_error {
         line.push_str(&format!(" first_error=\"{error}\""));
     }

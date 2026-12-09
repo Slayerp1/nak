@@ -78,11 +78,11 @@ fn a_lost_address_reports_a_tls_failure_and_moves_on_with_the_tcp_error_after_a_
             LossVerdict::Fail(LoadError::Validity(expired)),
         ),
         (
-            "a TLS error on QUIC",
-            tls("NoApplicationProtocol"),
+            "a server without nak/1 on QUIC",
+            Some(AttemptError::NoNakProtocol),
             connect("refused"),
             earlier.clone(),
-            LossVerdict::Fail(LoadError::Tls("NoApplicationProtocol".to_owned())),
+            LossVerdict::Fail(LoadError::NoNakProtocol),
         ),
         (
             "the refusal of TCP over the timeout of QUIC",

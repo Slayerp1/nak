@@ -22,8 +22,8 @@ use nak_abi::nak_file::MAX_IMAGE_BYTES;
 use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
 use nak_abi::rotation::{PublisherIdentity, read_chain_key, validate_chain_signer};
 use nak_abi::wire::{
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_PROTOCOL_ERROR,
-    TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+    NAK1_WIRE_VERSION, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND,
+    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT, wire_version_from_reset,
 };
 #[cfg(test)]
 use nak_transport::Clock;
@@ -264,6 +264,10 @@ pub enum LoadError {
     Tls(String),
     /// The server refused the TLS of nak with `HandshakeFailure`, as a web server does, since nak signs with Ed25519 only.
     NotNakServer,
+    NoNakProtocol,
+    WireVersion {
+        server_version: u8,
+    },
     Validity(ValidityRefusal),
     KeyMismatch,
     PublisherMismatch,
@@ -289,6 +293,25 @@ pub enum LoadError {
 }
 
 impl LoadError {
+    /// A reset that names the wire version of this nak is a protocol error, since a server refuses only another version.
+    pub fn from_reset(code: u64) -> Self {
+        match wire_version_from_reset(code) {
+            Some(server_version) if server_version != NAK1_WIRE_VERSION => Self::WireVersion { server_version },
+            Some(server) => Self::Protocol(format!(
+                "a reset that refuses wire version {server}, the version of this nak"
+            )),
+            None => Self::Truncated,
+        }
+    }
+
+    pub fn needs_newer_nak(&self) -> bool {
+        match self {
+            Self::WireVersion { server_version } => *server_version > NAK1_WIRE_VERSION,
+            Self::Verify(error) => error.needs_newer_nak(),
+            _ => false,
+        }
+    }
+
     pub fn is_pin_failure(&self) -> bool {
         matches!(
             self,
@@ -303,7 +326,7 @@ impl LoadError {
             Self::Io(_) | Self::Truncated => TRANSPORT_ERR_RESET_OR_TRUNCATED,
             Self::Busy => TRANSPORT_ERR_BUSY,
             Self::NotFound => TRANSPORT_ERR_NOT_FOUND,
-            Self::Protocol(_) => TRANSPORT_ERR_PROTOCOL_ERROR,
+            Self::Protocol(_) | Self::WireVersion { .. } => TRANSPORT_ERR_PROTOCOL_ERROR,
             Self::File(_)
             | Self::Folder
             | Self::TooLarge(_)
@@ -312,6 +335,7 @@ impl LoadError {
             | Self::Unanswered
             | Self::Tls(_)
             | Self::NotNakServer
+            | Self::NoNakProtocol
             | Self::Validity(_)
             | Self::KeyMismatch
             | Self::PublisherMismatch
@@ -347,6 +371,11 @@ impl fmt::Display for LoadError {
             Self::Protocol(error) => write!(f, "nak/1 protocol error: {error}"),
             Self::Tls(alert) => write!(f, "TLS handshake failed ({alert})"),
             Self::NotNakServer => f.write_str("this server does not accept the TLS of nak, it is likely a web server"),
+            Self::NoNakProtocol => f.write_str("either this is not a nak server or it requires a newer version of nak"),
+            Self::WireVersion { server_version } if *server_version > NAK1_WIRE_VERSION => {
+                f.write_str("this server requires a newer version of nak")
+            }
+            Self::WireVersion { .. } => f.write_str("this server uses an older protocol and needs an update"),
             Self::Validity(refusal) => refusal.fmt(f),
             Self::KeyMismatch => f.write_str("server delegation key does not match the pinned nak-key in the URL"),
             Self::PublisherMismatch => f.write_str("app signature key does not match the server's publisher key"),
@@ -407,9 +436,9 @@ pub struct Transports {
 
 impl Transports {
     pub const BOTH: Self = Self { quic: true, tcp: true };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "e2e-test"))]
     pub const QUIC_ONLY: Self = Self { quic: true, tcp: false };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "e2e-test"))]
     pub const TCP_ONLY: Self = Self { quic: false, tcp: true };
 }
 
@@ -426,13 +455,11 @@ pub struct NetClient {
 
 impl NetClient {
     pub fn new(results: Sender<NetEvent>, wake: WakeProxy) -> Self {
-        Self {
-            results,
-            wake,
-            transports: Transports::BOTH,
-            worker: Arc::new(OnceLock::new()),
-            images: Arc::default(),
-        }
+        #[cfg(feature = "e2e-test")]
+        let transports = crate::e2e::read_transports().unwrap_or(Transports::BOTH);
+        #[cfg(not(feature = "e2e-test"))]
+        let transports = Transports::BOTH;
+        Self::with_transports(results, wake, transports)
     }
 
     pub fn load(&self, remote: &RemoteAddress, pin: Option<PinExpectation>, ticket: u64) {
@@ -554,7 +581,6 @@ impl NetClient {
         notify(&self.results, &self.wake, failure);
     }
 
-    #[cfg(test)]
     pub fn with_transports(results: Sender<NetEvent>, wake: WakeProxy, transports: Transports) -> Self {
         Self {
             results,

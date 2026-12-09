@@ -1480,10 +1480,12 @@ fn decide_after_lost(
         .flatten()
         .find(|error| matches!(error, AttemptError::Validity(_)))
         .or_else(|| {
-            errors
-                .iter()
-                .flatten()
-                .find(|error| matches!(error, AttemptError::Tls(_) | AttemptError::NotNakServer))
+            errors.iter().flatten().find(|error| {
+                matches!(
+                    error,
+                    AttemptError::Tls(_) | AttemptError::NotNakServer | AttemptError::NoNakProtocol
+                )
+            })
         })
     {
         return LossVerdict::Fail(error.clone().into_load_error());
@@ -2027,7 +2029,8 @@ impl Origin {
             Signal::Bytes { bytes, .. } => job.feed_bytes(&bytes, now),
             Signal::End { .. } => job.handle_fin(),
             Signal::Reset { code, .. } if code == u64::from(ERR_BUSY) && job.retries_busy_reset() => JobProgress::Busy,
-            _ => JobProgress::Failed(LoadError::Truncated),
+            Signal::Reset { code, .. } => JobProgress::Failed(LoadError::from_reset(code)),
+            Signal::Connected { .. } | Signal::Failed(_) => return,
         };
         if let Some(rtt) = conn.rtt() {
             job.rtt_us = rtt.as_micros() as u64;

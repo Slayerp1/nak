@@ -373,6 +373,7 @@ pub(crate) struct SharedLimits {
     busy                   : [AtomicU64; BUSY_COUNT],
     reset_replies          : AtomicU64,
     reset_bodies           : AtomicU64,
+    wire_version_refusals  : AtomicU64,
     gate_timeouts          : [AtomicU64; GATE_TIMEOUT_COUNT],
     queued                 : PerGate<AtomicU64>,
     upstream_failures      : Mutex<Vec<UpstreamFailures>>,
@@ -462,6 +463,7 @@ impl SharedLimits {
             busy: std::array::from_fn(|_| AtomicU64::new(0)),
             reset_replies: AtomicU64::new(0),
             reset_bodies: AtomicU64::new(0),
+            wire_version_refusals: AtomicU64::new(0),
             gate_timeouts: Default::default(),
             queued: PerGate::from_fn(|_| AtomicU64::new(0)),
             upstream_failures: Mutex::new(Vec::new()),
@@ -1055,6 +1057,11 @@ impl SharedLimits {
         self.arm_summary(now);
     }
 
+    pub(crate) fn record_wire_version_refusal(&self, now: Instant) {
+        self.wire_version_refusals.fetch_add(1, Ordering::SeqCst);
+        self.arm_summary(now);
+    }
+
     pub(crate) fn record_pace_reset(&self, is_upload: bool, now: Instant) {
         let resets = if is_upload {
             &self.reset_bodies
@@ -1233,6 +1240,7 @@ impl SharedLimits {
                 lines.extend(self.take_reply_failure_summary(&window));
                 lines.extend(self.take_upstream_failure_summary(&window));
                 lines.extend(self.take_busy_summary(&window));
+                lines.extend(self.take_wire_version_summary(&window));
                 lines.extend(self.take_pace_reset_summary(&window));
                 lines.extend(self.take_gate_timeout_summary(&window));
                 lines.extend(self.take_queued_summary(&window));
@@ -1344,6 +1352,11 @@ impl SharedLimits {
         let counts = self.busy.each_ref().map(|counter| counter.swap(0, Ordering::SeqCst));
         let labels = BusyReason::ALL.map(BusyReason::label);
         format_reason_line("returned Busy for", "request", window, &labels, &counts)
+    }
+
+    fn take_wire_version_summary(&self, window: &str) -> Option<String> {
+        let count = self.wire_version_refusals.swap(0, Ordering::SeqCst);
+        format_reason_line("refused", "request", window, &["wire_version"], &[count])
     }
 
     fn take_pace_reset_summary(&self, window: &str) -> Option<String> {
@@ -2000,6 +2013,10 @@ impl PeerGuard {
 
     pub(crate) fn record_busy(&self, reason: BusyReason, now: Instant) {
         self.shared.record_busy(reason, now);
+    }
+
+    pub(crate) fn record_wire_version_refusal(&self, now: Instant) {
+        self.shared.record_wire_version_refusal(now);
     }
 
     // @SECURITY Attach per-IP memory and open-file counters as soon as a single-use 0-RTT session ticket opens an early

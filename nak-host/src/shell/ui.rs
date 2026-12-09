@@ -28,6 +28,7 @@ pub(super) const BAR_BACK_ID_NAME: &str = "bar_back";
 pub(super) const BAR_FORWARD_ID_NAME: &str = "bar_forward";
 pub(super) const BAR_RELOAD_ID_NAME: &str = "bar_reload";
 pub(super) const RETRY_LOAD_ID_NAME: &str = "retry_load";
+pub(super) const BANNER_UPDATES_ID_NAME: &str = "banner_updates";
 pub(super) const SEARCH_ID_NAME: &str = "search";
 pub(super) const DISMISS_LOAD_ID_NAME: &str = "dismiss_load";
 pub(super) const VIEW_CLOSE_ID_NAME: &str = "view_close";
@@ -568,14 +569,12 @@ fn write_cell(
                 });
             }
             if let Some(failed) = load_banner {
-                let text = format!(
-                    "{} did not load, {}",
-                    failed.request.remote.format_without_key(),
-                    failed.error
-                );
-                ui.banner(Tone::Danger, text.as_str(), |ui| {
+                ui.banner(Tone::Danger, failed.format_text().as_str(), |ui| {
                     let retry = item_id(RETRY_LOAD_ID_NAME, index as u32);
                     ui.button(retry, "Retry", Variant::Secondary);
+                    if failed.error.needs_newer_nak() {
+                        write_updates_button(ui, index);
+                    }
                     if let Some(text) = search_offer {
                         write_search_button(ui, index, text);
                     }
@@ -587,6 +586,10 @@ fn write_cell(
                 ui.banner(banner.tone, &banner.text, |ui| {
                     let reload = item_id(RELOAD_VIEW_ID_NAME, index as u32);
                     ui.button(reload, "Reload", Variant::Secondary);
+                    // One Updates button per View, since both banners would give it one id
+                    if banner.offers_updates && !load_banner.is_some_and(|failed| failed.error.needs_newer_nak()) {
+                        write_updates_button(ui, index);
+                    }
                     if let Some(text) = search_offer.filter(|_| load_banner.is_none()) {
                         write_search_button(ui, index, text);
                     }
@@ -598,6 +601,14 @@ fn write_cell(
             }
         });
     });
+}
+
+fn write_updates_button(ui: &mut Ui<&mut LayoutSolver>, index: usize) {
+    ui.button(
+        item_id(BANNER_UPDATES_ID_NAME, index as u32),
+        "Updates",
+        Variant::Secondary,
+    );
 }
 
 fn write_search_button(ui: &mut Ui<&mut LayoutSolver>, index: usize, text: &str) {

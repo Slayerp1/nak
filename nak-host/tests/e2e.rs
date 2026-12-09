@@ -1,6 +1,7 @@
-//! The end-to-end tests of the updater and of a copy beside the installed one. Two debug builds of nak with the
-//! `update-e2e-test` feature, an install of the first with `--install`, windows of the installed copy and of the builds,
-//! and a server on the loopback address with releases that `nak-pack` signs.
+//! The end-to-end tests of the updater, of a copy beside the installed one and of the banners of a server that needs a
+//! newer nak. Two debug builds of nak with the `e2e-test` feature, an install of the first with `--install`,
+//! windows of the installed copy and of the builds, a server on the loopback address with releases that `nak-pack`
+//! signs, and a debug build of nakd with the `e2e-test` feature.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -11,7 +12,7 @@
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -46,6 +47,10 @@ const EXE_NAME: &str = "nak";
 const PACK_NAME: &str = "nak-pack.exe";
 #[cfg(not(windows))]
 const PACK_NAME: &str = "nak-pack";
+#[cfg(windows)]
+const SERVER_NAME: &str = "nakd.exe";
+#[cfg(not(windows))]
+const SERVER_NAME: &str = "nakd";
 #[cfg(windows)]
 const LOCK_NAME: &str = "nak.exe.lock";
 #[cfg(not(windows))]
@@ -210,6 +215,81 @@ fn a_copy_beside_another_version_of_the_installed_one_shows_a_banner_and_replace
     assert_eq!(fs::read(&place.exe).unwrap(), fs::read(&builds.v2).unwrap());
 }
 
+// Catches a server of a newer or an older wire version, or without the ALPN nak/1, whose banner shows a bare protocol or
+// TLS error, an Updates button missing where a newer nak passes the failure or shown where it does not, an Updates
+// button that opens another page than about:updates, and a Reload that does not load again or ends in another banner,
+// over QUIC and over TCP
+#[test]
+#[ignore = "builds nak and nakd and opens windows, run by hand"]
+fn a_server_that_needs_another_nak_shows_its_banner_and_updates_opens_about_updates_on_both_transports() {
+    let root = Root::create("wire");
+    let builds = WireBuilds::create(&root.path);
+    let key = root.path.join("publisher.key");
+    fs::write(&key, TEST_SEED).unwrap();
+    let apps = root.path.join("apps");
+    fs::create_dir_all(&apps).unwrap();
+    let rows = [
+        WireRow {
+            name: "newer",
+            variable: "NAK_E2E_WIRE_VERSION",
+            value: "2",
+            text: "this server requires a newer version of nak".to_owned(),
+            offers_updates: true,
+        },
+        WireRow {
+            name: "older",
+            variable: "NAK_E2E_WIRE_VERSION",
+            value: "0",
+            text: "this server uses an older protocol and needs an update".to_owned(),
+            offers_updates: false,
+        },
+        WireRow {
+            name: "alpn",
+            variable: "NAK_E2E_ALPN",
+            value: "nak/2",
+            text: "either this is not a nak server or it requires a newer version of nak".to_owned(),
+            offers_updates: false,
+        },
+    ];
+    for transport in ["quic", "tcp"] {
+        for row in &rows {
+            let name = format!("{}-{transport}", row.name);
+            eprintln!("{name}");
+            let server = WireServer::start(&root, &builds.nakd, &name, &key, &apps, row);
+            let mut command = Command::new(&builds.nak);
+            command
+                .arg(format!("nak://127.0.0.1:{}/", server.port))
+                .env("NAK_DATA_DIR", root.path.join(format!("data-{name}")))
+                .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string())
+                .env("NAK_E2E_TRANSPORT", transport)
+                .env("NAK_E2E_AUTO_BANNER", "1")
+                .env_remove("NAK_E2E_AUTO_INSTALL")
+                .env_remove("NAK_E2E_AUTO_REPLACE");
+            let mut window = open_window(&root, &name, command);
+            let failed_page = format!("page=nak://127.0.0.1:{}/|", server.port);
+            let banner = format!("|banner=nak://127.0.0.1:{}/ did not load, {}|", server.port, row.text);
+            let button = format!("updates_button={}", u8::from(row.offers_updates));
+            let first = window.wait_for_line_where(|line| line.starts_with(&failed_page) && line.contains(&banner));
+            assert!(first.ends_with(&button), "{first}");
+            if row.offers_updates {
+                window.wait_for_line_where(|line| {
+                    line.starts_with("page=about:updates|") && line.contains("|banner=none|")
+                });
+                let retry = window
+                    .wait_for_line_where(|line| line.starts_with("page=about:updates|") && line.contains(&banner));
+                assert!(retry.ends_with(&button), "{retry}");
+            }
+            let first_view = find_field(&first, "view");
+            let again = window.wait_for_line_where(|line| {
+                line.starts_with(&failed_page) && line.contains(&banner) && find_field(line, "view") != first_view
+            });
+            assert!(again.ends_with(&button), "{again}");
+            drop(window);
+            drop(server);
+        }
+    }
+}
+
 #[cfg(windows)]
 const TARGET_SUFFIX: &str = "pc-windows-msvc";
 #[cfg(not(windows))]
@@ -249,64 +329,13 @@ impl Builds {
     // The two builds share the target folder update-e2e, so only nak-host builds twice
     // NAK_E2E_BUILDS names a folder with both builds and nak-pack made elsewhere, for a machine without Rust
     fn create(root: &Path) -> Self {
-        if let Some(made) = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from) {
-            let [v1, v2] = [V1, V2].map(|version| {
-                let dir = root.join(format!("build-{version}"));
-                fs::create_dir_all(&dir).unwrap();
-                fs::copy(made.join(version).join(EXE_NAME), dir.join(EXE_NAME)).unwrap();
-                dir.join(EXE_NAME)
-            });
-            return Self {
-                v1,
-                v2,
-                pack: made.join(PACK_NAME),
-            };
-        }
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-        let target = env::var_os("CARGO_TARGET_DIR")
-            .map_or_else(|| workspace.join("target"), PathBuf::from)
-            .join("update-e2e");
-        let triple = format!("{}-{}", env::consts::ARCH, TARGET_SUFFIX);
-        let build = |version: &str| {
-            let status = Command::new(env!("CARGO"))
-                .current_dir(&workspace)
-                .args([
-                    "build",
-                    "--offline",
-                    "-p",
-                    "nak-host",
-                    "--bin",
-                    "nak",
-                    "--features",
-                    "update-e2e-test",
-                ])
-                .env("CARGO_TARGET_DIR", &target)
-                .env("CARGO_PROFILE_DEV_DEBUG", "0")
-                .env("NAK_E2E_VERSION", version)
-                .env("NAK_UPDATE_TARGET", &triple)
-                .status()
-                .unwrap();
-            assert!(status.success(), "the build of {version} failed");
-            let dir = root.join(format!("build-{version}"));
-            fs::create_dir_all(&dir).unwrap();
-            let exe = dir.join(EXE_NAME);
-            fs::copy(target.join("debug").join(EXE_NAME), &exe).unwrap();
-            exe
+        let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+        let [v1, v2] = [V1, V2].map(|version| find_nak(root, made.as_deref(), version));
+        let pack = match &made {
+            Some(made) => made.join(PACK_NAME),
+            None => build_binary("nak-pack", None, &[]),
         };
-        let v1 = build(V1);
-        let v2 = build(V2);
-        let status = Command::new(env!("CARGO"))
-            .current_dir(&workspace)
-            .args(["build", "--offline", "-p", "nak-pack", "--bin", "nak-pack"])
-            .env("CARGO_TARGET_DIR", &target)
-            .status()
-            .unwrap();
-        assert!(status.success(), "the build of nak-pack failed");
-        Self {
-            v1,
-            v2,
-            pack: target.join("debug").join(PACK_NAME),
-        }
+        Self { v1, v2, pack }
     }
 
     fn sign(&self, release: &Path, zlib: &Path, seed: &[u8; 32], name: &str) -> Vec<u8> {
@@ -451,19 +480,23 @@ impl Window {
     }
 
     fn wait_for_line(&mut self, part: &str) -> String {
-        let line = self.wait_for_line_within(part, WAIT_LIMIT);
-        line.unwrap_or_else(|| panic!("{} did not reach {part:?}\n{}", self.name, self.read_log()))
+        self.wait_for_line_where(|line| line.contains(part))
     }
 
-    fn wait_for_line_within(&mut self, part: &str, limit: Duration) -> Option<String> {
+    fn wait_for_line_where(&mut self, is_wanted: impl Fn(&str) -> bool) -> String {
+        let line = self.wait_for_line_within(is_wanted, WAIT_LIMIT);
+        line.unwrap_or_else(|| panic!("{} did not reach the line\n{}", self.name, self.read_log()))
+    }
+
+    fn wait_for_line_within(&mut self, is_wanted: impl Fn(&str) -> bool, limit: Duration) -> Option<String> {
         let started = Instant::now();
         while started.elapsed() < limit {
-            if let Some(line) = self.read_log().lines().find(|line| line.contains(part)) {
+            if let Some(line) = self.read_log().lines().find(|line| is_wanted(line)) {
                 eprintln!("{}: {line}", self.name);
                 return Some(line.to_owned());
             }
             if let Ok(Some(status)) = self.child.try_wait() {
-                panic!("{} ended with {status} before {part:?}\n{}", self.name, self.read_log());
+                panic!("{} ended with {status}\n{}", self.name, self.read_log());
             }
             thread::sleep(POLL_WAIT);
         }
@@ -480,6 +513,76 @@ impl Drop for Window {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+struct WireServer {
+    port: u16,
+    child: Child,
+}
+
+impl WireServer {
+    fn start(root: &Root, nakd: &Path, name: &str, key: &Path, apps: &Path, row: &WireRow) -> Self {
+        let port = find_free_port();
+        let error_log = root.path.join(format!("{name}.nakd.error.log"));
+        let output_log = root.path.join(format!("{name}.nakd.output.log"));
+        let mut child = Command::new(nakd)
+            .arg("--key")
+            .arg(key)
+            .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
+            .arg(apps)
+            .env_remove("NAK_E2E_WIRE_VERSION")
+            .env_remove("NAK_E2E_ALPN")
+            .env(row.variable, row.value)
+            .stdout(Stdio::from(fs::File::create(output_log).unwrap()))
+            .stderr(Stdio::from(fs::File::create(&error_log).unwrap()))
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!(
+                    "nakd ended with {status}\n{}",
+                    fs::read_to_string(&error_log).unwrap_or_default()
+                );
+            }
+            assert!(started.elapsed() < WAIT_LIMIT, "nakd did not listen on {port}");
+            thread::sleep(POLL_WAIT);
+        }
+        Self { port, child }
+    }
+}
+
+impl Drop for WireServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct WireBuilds {
+    nak: PathBuf,
+    nakd: PathBuf,
+}
+
+impl WireBuilds {
+    // NAK_E2E_BUILDS names a folder with the first build of nak and nakd made elsewhere, for a machine without Rust
+    fn create(root: &Path) -> Self {
+        let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+        let nak = find_nak(root, made.as_deref(), V1);
+        let nakd = match &made {
+            Some(made) => made.join(SERVER_NAME),
+            None => build_binary("nakd", Some("e2e-test"), &[]),
+        };
+        Self { nak, nakd }
+    }
+}
+
+struct WireRow {
+    name: &'static str,
+    variable: &'static str,
+    value: &'static str,
+    text: String,
+    offers_updates: bool,
 }
 
 #[rustfmt::skip]
@@ -628,6 +731,60 @@ fn find_closed_port() -> u16 {
         .port()
 }
 
+fn find_nak(root: &Path, made: Option<&Path>, version: &str) -> PathBuf {
+    let dir = root.join(format!("build-{version}"));
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(EXE_NAME);
+    let built = match made {
+        Some(made) => made.join(version).join(EXE_NAME),
+        None => {
+            let triple = format!("{}-{}", env::consts::ARCH, TARGET_SUFFIX);
+            let envs = [("NAK_E2E_VERSION", version), ("NAK_UPDATE_TARGET", triple.as_str())];
+            build_binary("nak-host", Some("e2e-test"), &envs)
+        }
+    };
+    fs::copy(built, &exe).unwrap();
+    exe
+}
+
+fn build_binary(package: &str, feature: Option<&str>, envs: &[(&str, &str)]) -> PathBuf {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let target = env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| workspace.join("target"), PathBuf::from)
+        .join("update-e2e");
+    let name = match package {
+        "nak-host" => EXE_NAME,
+        "nakd" => SERVER_NAME,
+        _ => PACK_NAME,
+    };
+    let bin = name.trim_end_matches(".exe");
+    let mut command = Command::new(env!("CARGO"));
+    command
+        .current_dir(&workspace)
+        .args(["build", "--offline", "-p", package, "--bin", bin])
+        .args(feature.map(|feature| ["--features", feature]).into_iter().flatten())
+        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .envs(envs.iter().copied());
+    assert!(command.status().unwrap().success(), "the build of {package} failed");
+    target.join("debug").join(name)
+}
+
+fn find_field<'a>(line: &'a str, name: &str) -> &'a str {
+    let prefix = format!("{name}=");
+    (line.split('|').find_map(|field| field.strip_prefix(prefix.as_str()))).unwrap_or_default()
+}
+
+// nakd binds the port on UDP and TCP, so a port free on TCP alone can fail its start
+fn find_free_port() -> u16 {
+    loop {
+        let port = find_closed_port();
+        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 fn wait_until(what: &str, is_reached: impl Fn() -> bool) {
     let started = Instant::now();
     while !is_reached() {
@@ -712,7 +869,7 @@ fn focus_second_window(place: &Place, root: &Root, _first: &Window, second: &mut
         cover.wait_for_line("card=");
         drop(cover);
         if second
-            .wait_for_line_within("card=installed 0.98.2|dot=0", FOCUS_WAIT)
+            .wait_for_line_within(|line| line.contains("card=installed 0.98.2|dot=0"), FOCUS_WAIT)
             .is_some()
         {
             return;

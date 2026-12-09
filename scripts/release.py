@@ -48,7 +48,7 @@ def main():
     check = commands.add_parser("check-paths", help="fail when a file holds a path of this machine")
     check.add_argument("--target", help="add nak, nakd and nak-pack of this target")
     check.add_argument("files", nargs="*", type=Path)
-    seams = commands.add_parser("check-test-seams", help="fail when a file holds the test seams of update-e2e-test")
+    seams = commands.add_parser("check-test-seams", help="fail when a file holds the test seams of the e2e-test feature")
     seams.add_argument("--target", help="add nak, nakd and nak-pack of this target")
     seams.add_argument("files", nargs="*", type=Path)
     runtime = commands.add_parser("check-runtime", help="fail when a file needs the Visual C++ runtime DLL")
@@ -181,8 +181,8 @@ def check_test_seams(files):
             hits.append(read_context(data, start))
             start = data.find(TEST_SEAM_PREFIX, start + len(TEST_SEAM_PREFIX))
         for text in hits:
-            print(f"{file}: update-e2e-test seam {text}")
-        print(f"{file}: {len(hits)} string(s) of the update-e2e-test feature")
+            print(f"{file}: test seam {text}")
+        print(f"{file}: {len(hits)} string(s) of the e2e-test feature")
         failures += len(hits)
     return 1 if failures else 0
 

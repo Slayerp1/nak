@@ -34,6 +34,8 @@ const ED25519_PKCS8_V1_PREFIX: [u8; 16] = [
 const MIN_SESSION_SHARDS: usize = 16;
 const TICKETS_PER_SHARD: usize = 1024;
 const SECS_PER_DAY: u64 = 86_400;
+#[cfg(feature = "e2e-test")]
+const ALPN_VARIABLE: &str = "NAK_E2E_ALPN";
 
 pub trait Clock: TimeProvider + TimeSource {
     /// Unix seconds since 1970-01-01 UTC, or `None` if the clock is set before 1970.
@@ -449,6 +451,10 @@ fn build_leaf_server_config(
         .with_no_client_auth()
         .with_single_cert(vec![CertificateDer::from(cert_der)], wrap_ed25519_pkcs8(server_seed))?;
     config.alpn_protocols = vec![ALPN_NAK_1.to_vec()];
+    #[cfg(feature = "e2e-test")]
+    if let Some(alpn) = std::env::var_os(ALPN_VARIABLE) {
+        config.alpn_protocols = vec![alpn.into_encoded_bytes()];
+    }
     Ok(config)
 }
 

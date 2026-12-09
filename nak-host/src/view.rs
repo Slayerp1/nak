@@ -128,6 +128,7 @@ pub(crate) const fn calculate_hot_frame_instructions(instruction_limit: u32) -> 
 pub struct Banner {
     pub tone: Tone,
     pub text: String,
+    pub offers_updates: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -238,6 +239,16 @@ pub struct LoadRequest {
 pub struct LoadBanner {
     pub request: LoadRequest,
     pub error: LoadError,
+}
+
+impl LoadBanner {
+    pub fn format_text(&self) -> String {
+        format!(
+            "{} did not load, {}",
+            self.request.remote.format_without_key(),
+            self.error
+        )
+    }
 }
 
 #[rustfmt::skip]
@@ -2703,7 +2714,13 @@ impl View {
         } else {
             Tone::Danger
         };
-        Some(Banner { tone, text })
+        let offers_updates =
+            matches!(&self.state, ViewState::Failed(ViewError::Load(error)) if error.needs_newer_nak());
+        Some(Banner {
+            tone,
+            text,
+            offers_updates,
+        })
     }
 
     fn from_source(source: ViewSource) -> Self {

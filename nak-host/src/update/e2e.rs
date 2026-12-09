@@ -1,10 +1,9 @@
-//! Test seams for the end-to-end tests of the updater and of a copy beside the installed one, compiled only in debug
-//! builds with the `update-e2e-test` feature. Redirects release fetches to a local port and logs each `UpdateStatus`
-//! transition and each banner of a copy for the test harness.
+//! Test seams of the updater and of a copy beside the installed one, compiled only in debug builds with the `e2e-test`
+//! feature. Redirects release fetches to a local port and logs each `UpdateStatus` transition and each banner of a copy
+//! for the test harness.
 
 use std::env;
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,10 +12,10 @@ use nak_abi::update::{ReleaseVersion, UpdateTarget};
 
 use super::fetch::{self, FetchError};
 use super::{InstallActivity, ReleaseSource, UpdateCard, UpdateStatus};
-use crate::crash_report::ignore_poison;
+use crate::e2e::{append_changed_line, append_line};
 use crate::net::{Host, HttpsUrl};
 
-/// Test Ed25519 public key (seed `[0x45; 32]`) added to trusted keys under `update-e2e-test`.
+/// Test Ed25519 public key (seed `[0x45; 32]`) added to trusted keys under `e2e-test`.
 pub const TEST_UPDATE_KEY: [u8; 32] = [
     0x63, 0x55, 0x69, 0x1C, 0x17, 0x8A, 0x8F, 0xF9, 0x10, 0x07, 0xA7, 0x47, 0x8A, 0xFB, 0x95, 0x5E, 0xF7, 0x35, 0x2C,
     0x63, 0xE7, 0xB2, 0x57, 0x03, 0x98, 0x4C, 0xF7, 0x8B, 0x26, 0xE2, 0x1A, 0x56,
@@ -24,7 +23,6 @@ pub const TEST_UPDATE_KEY: [u8; 32] = [
 const RELEASES_PORT_VARIABLE: &str = "NAK_E2E_RELEASES_PORT";
 const AUTO_INSTALL_VARIABLE: &str = "NAK_E2E_AUTO_INSTALL";
 const AUTO_REPLACE_VARIABLE: &str = "NAK_E2E_AUTO_REPLACE";
-const STATUS_LOG_VARIABLE: &str = "NAK_E2E_STATUS_LOG";
 const RELEASES_PATH: &str = "/nak-labs/nak/releases";
 
 static HAS_AUTO_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -76,12 +74,7 @@ pub fn write_copy_line(copy: &CopyLine<'_>) {
         u8::from(copy.is_replacing),
         copy.error.unwrap_or("none")
     );
-    let mut last = ignore_poison(LAST_COPY_LINE.lock());
-    if *last == line || (last.is_empty() && !copy.has_banner) {
-        return;
-    }
-    last.clone_from(&line);
-    append_line(&line);
+    append_changed_line(&LAST_COPY_LINE, line, copy.has_banner);
 }
 
 /// Returns true once when `NAK_E2E_AUTO_INSTALL` is set and the card offers an in-place install.
@@ -104,20 +97,6 @@ fn open_local_hop(url: &HttpsUrl, request: &[u8]) -> Result<TcpStream, FetchErro
     let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, url.port())).map_err(FetchError::Connect)?;
     socket.write_all(request).map_err(FetchError::Io)?;
     Ok(socket)
-}
-
-fn append_line(line: &str) {
-    let Some(path) = env::var_os(STATUS_LOG_VARIABLE) else {
-        return;
-    };
-    let written = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(line.as_bytes()));
-    if let Err(error) = written {
-        let _ = writeln!(io::stderr(), "cannot write the status log: {error}");
-    }
 }
 
 fn format_status_line(status: &UpdateStatus) -> String {

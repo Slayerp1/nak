@@ -2,6 +2,8 @@ mod cli;
 mod console;
 mod crash_report;
 mod data_dir;
+#[cfg(feature = "e2e-test")]
+mod e2e;
 mod encoded_images;
 mod frame_log;
 mod glyphs;
@@ -44,13 +46,13 @@ mod sim_world;
 #[doc(hidden)]
 pub use cli::run;
 
-#[cfg(all(feature = "update-e2e-test", not(debug_assertions)))]
-compile_error!("the update-e2e-test feature serves the end-to-end test of the updater and does not build in a release");
+#[cfg(all(feature = "e2e-test", not(debug_assertions)))]
+compile_error!("the e2e-test feature serves the end-to-end tests of nak and does not build in a release");
 
-/// Running version of `nak`, overridable via `NAK_E2E_VERSION` under the `update-e2e-test` feature.
-#[cfg(not(feature = "update-e2e-test"))]
+/// Running version of `nak`, overridable via `NAK_E2E_VERSION` under the `e2e-test` feature.
+#[cfg(not(feature = "e2e-test"))]
 pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-#[cfg(feature = "update-e2e-test")]
+#[cfg(feature = "e2e-test")]
 pub(crate) const APP_VERSION: &str = match option_env!("NAK_E2E_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),

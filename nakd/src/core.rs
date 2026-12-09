@@ -50,9 +50,9 @@ use crate::sync::{AtomicBool, Receiver, Sender, TryRecvError, Waker};
 use crate::upstream::{BodyProgress, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 
 use exchange::{
-    BodyFlow, Exchange, ExchangeMap, IdHasher, Origin, PaceJudge, Violation, WireResponse, answer_gate_timeouts,
-    calculate_counted_bytes, can_park_body, find_body_deadline, find_header_deadline, find_next_deadline,
-    find_send_deadline, remove_if_done,
+    BodyFlow, Exchange, ExchangeMap, FeedError, IdHasher, Origin, PaceJudge, Violation, WireResponse,
+    answer_gate_timeouts, calculate_counted_bytes, calculate_wire_version_reset, can_park_body, find_body_deadline,
+    find_header_deadline, find_next_deadline, find_send_deadline, remove_if_done,
 };
 pub(crate) use gates::{Ask, Gate, PerGate};
 use gates::{AskTest, PeerGates, try_pass, try_take_grant};
@@ -2776,14 +2776,14 @@ impl QuicPeer {
                         // An upload returns a second `Taken` when its body completes, after a first one without a start
                         Ok(Some(taken)) => parsed = Some(taken),
                         Ok(None) => {}
-                        Err(violation) => {
-                            outcome = Err(violation);
+                        Err(error) => {
+                            outcome = Err(error);
                             break;
                         }
                     }
                 }
                 Ok(None) => {
-                    outcome = exchange.handle_recv_fin();
+                    outcome = exchange.handle_recv_fin().map_err(FeedError::from);
                     break;
                 }
                 Err(ReadError::Blocked) => break,
@@ -2794,7 +2794,18 @@ impl QuicPeer {
             }
         }
         let _ = chunks.finalize();
-        outcome?;
+        match outcome {
+            Ok(()) => {}
+            Err(FeedError::WireVersion) => {
+                let _ = self.connection.recv_stream(id).stop(VarInt::from_u32(ERR_BODY_IGNORED));
+                let code = VarInt::from_u32(calculate_wire_version_reset());
+                (self.reset_in_flight).reset(&mut self.connection, id, code, 0);
+                self.exchanges.remove(&id);
+                self.guard.record_wire_version_refusal(now);
+                return Ok(());
+            }
+            Err(FeedError::Violation) => return Err(Violation),
+        }
         // @SECURITY `quinn-proto` rolls the window ahead of each read, so every read sets it to the credit of the exchange
         // less its bytes read, and `MAX_STREAM_DATA` stays at that credit from byte 0
         if !exchange.is_recv_done {
@@ -3592,7 +3603,7 @@ impl MuxPeer {
             return Ok(());
         };
         let was_parsed = exchange.expected_len.is_some();
-        let taken = exchange.feed_bytes(
+        let fed = exchange.feed_bytes(
             bytes,
             Origin::Tcp(self.remote_ip),
             can_park,
@@ -3602,7 +3613,18 @@ impl MuxPeer {
             ExchangeId::Link { id, stream_id },
             jobs,
             now,
-        )?;
+        );
+        let taken = match fed {
+            Ok(taken) => taken,
+            Err(FeedError::WireVersion) => {
+                mux.stop_recv(stream_id, ERR_BODY_IGNORED);
+                mux.reset_send(stream_id, calculate_wire_version_reset());
+                self.exchanges.remove(&stream_id);
+                self.guard.record_wire_version_refusal(now);
+                return Ok(());
+            }
+            Err(FeedError::Violation) => return Err(Violation),
+        };
         if exchange.is_uploading() {
             // The head stays parked with the other heads, and the body bytes after it return their credit at once. The
             // mark comes before the consume, which a paused credit holds for a stream without it

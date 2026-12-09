@@ -24,6 +24,9 @@ rustls-pki-types.workspace = true
 mio.workspace = true
 quinn-udp.workspace = true
 
+[features]
+e2e-test = []
+
 [dev-dependencies]
 nak-pack.workspace = true
 sha2.workspace = true

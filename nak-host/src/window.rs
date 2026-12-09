@@ -561,6 +561,9 @@ impl App {
             input_to_present_us,
             frame_started,
         );
+        #[cfg(feature = "e2e-test")]
+        let has_frame_request =
+            has_frame_request || self.shell.press_banner_for_test(frame_size.width, frame_size.height);
         if needs_timings_frame || has_frame_request {
             self.request_redraw();
         }

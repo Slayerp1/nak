@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use nak_abi::wire::{MAX_REQUEST_HEADERS_BYTES, is_valid_slug};
 
-use super::{Op, Origin, ParsedRequest, Violation, parse_request};
+use super::{FeedError, Op, Origin, ParsedRequest, parse_request};
 
 /// A head parses the same from its exact bytes, and a shorter prefix waits, since a head arrives in pieces.
 pub fn check_request_head(data: &[u8]) {
@@ -42,7 +42,7 @@ struct Head<'a> {
     op: Discriminant<Op<'a>>,
 }
 
-fn read_head<'a>(parsed: Result<Option<ParsedRequest<'a>>, Violation>) -> Result<Option<Head<'a>>, ()> {
+fn read_head<'a>(parsed: Result<Option<ParsedRequest<'a>>, FeedError>) -> Result<Option<Head<'a>>, ()> {
     let Some(request) = parsed.map_err(|_| ())? else {
         return Ok(None);
     };

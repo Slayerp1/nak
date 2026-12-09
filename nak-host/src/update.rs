@@ -25,7 +25,7 @@ use fetch::{FetchError, MANIFEST_URL, Pacer, RELEASE_DOWNLOAD_URL, build_tls_con
 pub use state::{CheckFailure, FailureKind, InstalledRecord, UpdateState};
 use state::{STATE_FILE_NAME, cap_failure_text};
 
-#[cfg(feature = "update-e2e-test")]
+#[cfg(feature = "e2e-test")]
 pub mod e2e;
 mod fetch;
 mod state;
@@ -59,11 +59,11 @@ pub struct TrustedKeys {
 impl TrustedKeys {
     pub fn of_this_build() -> Self {
         #[cfg_attr(
-            not(feature = "update-e2e-test"),
+            not(feature = "e2e-test"),
             expect(unused_mut, reason = "the test key joins the list")
         )]
         let mut compiled = COMPILED_UPDATE_KEYS.to_vec();
-        #[cfg(feature = "update-e2e-test")]
+        #[cfg(feature = "e2e-test")]
         compiled.push(e2e::TEST_UPDATE_KEY);
         Self {
             compiled,
@@ -122,9 +122,9 @@ impl ReleaseSource for GitHubReleases {
     }
 }
 
-/// Builds the release source for this binary, using GitHub Releases or the local `update-e2e-test` server.
+/// Builds the release source for this binary, using GitHub Releases or the local `e2e-test` server.
 pub fn build_release_source() -> Arc<dyn ReleaseSource> {
-    #[cfg(feature = "update-e2e-test")]
+    #[cfg(feature = "e2e-test")]
     if let Some(local) = e2e::LocalReleases::from_env() {
         return Arc::new(local);
     }
@@ -671,7 +671,7 @@ impl Updater {
             return false;
         }
         self.status = status;
-        #[cfg(feature = "update-e2e-test")]
+        #[cfg(feature = "e2e-test")]
         {
             e2e::write_status_line(&self.status);
             if e2e::takes_auto_install(&self.status) {

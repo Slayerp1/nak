@@ -50,6 +50,14 @@ fn a_local_unknown_ca_reads_as_another_key_a_refused_handshake_as_a_web_server_a
         (peer(AlertDescription::CertificateExpired), tls("CertificateExpired")),
         (peer(AlertDescription::HandshakeFailure), AttemptError::NotNakServer),
         (local(AlertDescription::HandshakeFailure), tls("HandshakeFailure")),
+        (
+            peer(AlertDescription::NoApplicationProtocol),
+            AttemptError::NoNakProtocol,
+        ),
+        (
+            local(AlertDescription::NoApplicationProtocol),
+            AttemptError::NoNakProtocol,
+        ),
     ];
     for (error, expected) in rows {
         assert_eq!(classify_quic_error(&error), expected, "{error}");
@@ -83,9 +91,9 @@ fn a_local_unknown_ca_reads_as_another_key_a_refused_handshake_as_a_web_server_a
         ),
         (
             rustls::Error::AlertReceived(AlertDescription::NoApplicationProtocol),
-            tls("NoApplicationProtocol"),
+            AttemptError::NoNakProtocol,
         ),
-        (rustls::Error::NoApplicationProtocol, tls("NoApplicationProtocol")),
+        (rustls::Error::NoApplicationProtocol, AttemptError::NoNakProtocol),
         (
             rustls::Error::AlertReceived(AlertDescription::HandshakeFailure),
             AttemptError::NotNakServer,

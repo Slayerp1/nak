@@ -696,6 +696,24 @@ fn a_forwarded_head_holds_34_pairs_in_4352_bytes_of_metadata_past_the_limits_of_
     }
 }
 
+// Catches a reset code outside the range read as a version, and a range that ends before the last version of a byte
+#[test]
+fn a_reset_code_names_the_wire_version_of_the_server_only_inside_its_range() {
+    let rows = [
+        (u64::from(ERR_BUSY), None),
+        (0xFF, None),
+        (0x100, Some(0)),
+        (0x101, Some(NAK1_WIRE_VERSION)),
+        (0x102, Some(2)),
+        (0x1FF, Some(u8::MAX)),
+        (0x200, None),
+        (u64::MAX, None),
+    ];
+    for (code, expected) in rows {
+        assert_eq!(wire_version_from_reset(code), expected, "{code:#x}");
+    }
+}
+
 fn build_header() -> NakHeader {
     NakHeader {
         magic: NAK_MAGIC,

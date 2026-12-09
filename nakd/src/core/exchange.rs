@@ -15,14 +15,14 @@ use quinn_proto::VarInt;
 
 use nak_abi::route::{RouteParts, split_route, strip_slug};
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, FLIGHT1_CATALOG_FOLLOWS, FLIGHT1_HAS_ROUTE_PAYLOAD,
-    FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND, Flight1RequestHeader, Flight1ResponseHeader,
-    MAX_REQUEST_HEADERS_BYTES, MAX_ROUTE_BYTES, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_BYTES, MAX_UPSTREAM_META_PAIRS,
-    MUX_INITIAL_REQ_STREAM_CREDIT, OUTCOME_GATEWAY_ERROR, OUTCOME_OK, REQ_FLAG_0RTT, RequestHeader, ResponseHeader,
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_REQUEST_TOO_LARGE,
-    TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY,
-    is_valid_slug, validate_flight1_request_header, validate_meta_bytes, validate_request_header,
-    validate_upstream_request_header,
+    CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, ERR_WIRE_VERSION_BASE, FLIGHT1_CATALOG_FOLLOWS,
+    FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND, Flight1RequestHeader,
+    Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES, MAX_ROUTE_BYTES, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_BYTES,
+    MAX_UPSTREAM_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT, NAK1_WIRE_VERSION, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
+    REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
+    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug, validate_flight1_request_header,
+    validate_meta_bytes, validate_request_header, validate_upstream_request_header,
 };
 
 use crate::catalog::Route;
@@ -434,11 +434,11 @@ impl Exchange {
         exchange_id: ExchangeId,
         jobs: &mut JobQueues,
         now: Instant,
-    ) -> Result<Option<Taken>, Violation> {
+    ) -> Result<Option<Taken>, FeedError> {
         self.received += bytes.len();
         if let Some(expected) = self.expected_len {
             if self.received > expected {
-                return Err(Violation);
+                return Err(FeedError::Violation);
             }
             self.append_upload(bytes, now);
             return Ok(self.finish_upload().map(|start| Taken {
@@ -477,7 +477,7 @@ impl Exchange {
         let head_len = request.head_len;
         let expected = head_len + request.body_len;
         if self.received > expected {
-            return Err(Violation);
+            return Err(FeedError::Violation);
         }
         self.expected_len = Some(expected);
         let mut taken = Taken {
@@ -1000,6 +1000,24 @@ impl WireResponse {
 #[derive(Debug)]
 pub(super) struct Violation;
 
+/// A failure of the bytes of a request. A `Violation` closes the connection with `ERR_PROTOCOL`, and a request of
+/// another wire version resets its stream with the code of `calculate_wire_version_reset` and leaves the connection open.
+#[derive(Debug)]
+pub(super) enum FeedError {
+    Violation,
+    WireVersion,
+}
+
+impl From<Violation> for FeedError {
+    fn from(_: Violation) -> Self {
+        Self::Violation
+    }
+}
+
+pub(super) fn calculate_wire_version_reset() -> u32 {
+    ERR_WIRE_VERSION_BASE + u32::from(server_wire_version())
+}
+
 pub(super) fn find_header_deadline<K>(exchanges: &ExchangeMap<K>) -> Option<Instant> {
     exchanges.values().filter_map(|exchange| exchange.header_deadline).min()
 }
@@ -1248,7 +1266,13 @@ fn calculate_head_len(bytes: &[u8]) -> usize {
 }
 
 /// Parses a stream's opening request once its header, slug, route, and metadata have arrived.
-fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<ParsedRequest<'_>>, Violation> {
+fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<ParsedRequest<'_>>, FeedError> {
+    let Some(&wire_version) = bytes.first() else {
+        return Ok(None);
+    };
+    if wire_version != server_wire_version() {
+        return Err(FeedError::WireVersion);
+    }
     let Some(&op) = bytes.get(1) else {
         return Ok(None);
     };
@@ -1292,7 +1316,7 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
         return Ok(None);
     };
     if !is_valid_slug(slug) {
-        return Err(Violation);
+        return Err(FeedError::Violation);
     }
     let op = match header.wire_op {
         WIRE_OP_LIST_APPS => Op::ListApps,
@@ -1373,6 +1397,16 @@ fn parse_gateway_request(bytes: &[u8]) -> Result<Option<ParsedGatewayRequest<'_>
         },
         client_ip: pairs.client_ip,
     }))
+}
+
+#[cfg(not(feature = "e2e-test"))]
+const fn server_wire_version() -> u8 {
+    NAK1_WIRE_VERSION
+}
+
+#[cfg(feature = "e2e-test")]
+fn server_wire_version() -> u8 {
+    crate::e2e::read_wire_version().unwrap_or(NAK1_WIRE_VERSION)
 }
 
 // @SECURITY On QUIC a stream opened while handshaking arrived in 0-RTT, so a header there without `REQ_FLAG_0RTT` is

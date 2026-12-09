@@ -5,9 +5,9 @@ use std::time::Duration;
 use nak_abi::delegation::DelegationSan;
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    ERR_CANCELLED, MAX_RESPONSE_BYTES, MAX_SLUG_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_BYTES,
-    MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_HEADERS, MUX_MAX_DATA_PAYLOAD, MUX_MAX_STREAMS, MuxFrameHeader,
-    TRANSPORT_ERR_OVERSIZED, WIRE_OP_STREAM,
+    ERR_CANCELLED, ERR_WIRE_VERSION_BASE, Flight1RequestHeader, MAX_RESPONSE_BYTES, MAX_SLUG_BYTES,
+    MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_BYTES, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_HEADERS,
+    MUX_MAX_DATA_PAYLOAD, MUX_MAX_STREAMS, MuxFrameHeader, NAK1_WIRE_VERSION, TRANSPORT_ERR_OVERSIZED, WIRE_OP_STREAM,
 };
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::MIN_SERVER_SEND_WINDOW;
@@ -2542,9 +2542,72 @@ fn a_malformed_head_stopped_in_the_batch_that_opened_it_closes_the_tcp_connectio
     let mut harness = Harness::new();
     let mut client = harness.connect_tcp();
     let mut query = build_request(WIRE_OP_QUERY, b"", b"/hello.bin", b"", 0);
-    query[offset_of!(RequestHeader, wire_version)] = 9;
+    query[offset_of!(RequestHeader, wire_op)] = 99;
     let (_, is_open) = send_in_one_batch(&mut harness, &mut client, &query, true);
     assert!(!is_open);
+}
+
+// Catches a request of another wire version that closes its connection with `ERR_PROTOCOL` as a malformed head does,
+// a reset that names another version than the one of the server, and a refusal left out of the summary
+#[test]
+fn a_request_of_another_wire_version_is_reset_with_the_version_of_the_server_and_its_connection_serves_on_both_transports()
+ {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::new();
+        harness.dir.write("small.txt", b"small-ok");
+        let mut client = Client::connect(&mut harness, transport);
+        for wire_version in [0, 2] {
+            let mut query = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
+            query[offset_of!(RequestHeader, wire_version)] = wire_version;
+            let stream = client.send_unfinished(&mut harness, &query);
+            let reset_code = match client.read(&mut harness, stream) {
+                Seen::Reset(_, code) => Some(code),
+                _ => None,
+            };
+            let expected = ERR_WIRE_VERSION_BASE + u32::from(NAK1_WIRE_VERSION);
+            assert_eq!(reset_code, Some(expected), "{transport:?} {wire_version}");
+        }
+        let small = client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0));
+        assert_eq!(
+            client.read(&mut harness, small),
+            Seen::Done(build_unary_ok(b"small-ok")),
+            "{transport:?}"
+        );
+        assert_eq!(harness.core.shared().request_windows(), 0, "{transport:?}");
+        let lines = harness.core.shared().run_housekeeping(harness.now, NOW);
+        assert!(
+            lines.iter().any(|line| line == "refused 2 requests (wire_version=2)"),
+            "{transport:?} {lines:?}"
+        );
+    }
+}
+
+// Catches the first request of an old client, a Flight 1 in 0-RTT, refused with `ERR_PROTOCOL` as before, or by a check
+// that the operation or the early flag reaches first, and a refused stream that keeps its request window
+#[test]
+fn a_flight1_of_another_wire_version_in_0rtt_is_reset_and_its_connection_serves() {
+    let mut harness = Harness::new();
+    harness.dir.write("small.txt", b"small-ok");
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
+    let mut warm = harness.connect_quic(config.clone());
+    assert!(matches!(
+        harness.ask_quic(&mut warm, &build_open(b"/", 0)),
+        Reply::Bytes(_)
+    ));
+    let mut early = harness.start_quic(config);
+    assert!(early.connection.has_0rtt());
+    let mut open = build_open(b"/", REQ_FLAG_0RTT);
+    open[offset_of!(Flight1RequestHeader, wire_version)] = 2;
+    let stream = early.write(&open, true);
+    harness.pump_quic(&mut early);
+    assert!(early.connection.accepted_0rtt());
+    let expected = ERR_WIRE_VERSION_BASE + u32::from(NAK1_WIRE_VERSION);
+    assert_eq!(read_reset_code(&mut early, stream), Some(VarInt::from_u32(expected)));
+    assert_eq!(harness.core.shared().request_windows(), 0);
+    assert_eq!(
+        harness.ask_quic(&mut early, &build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0)),
+        Reply::Bytes(build_unary_ok(b"small-ok"))
+    );
 }
 
 #[test]

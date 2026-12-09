@@ -17,6 +17,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use nak_abi::delegation::DelegationSan;
 use nak_abi::nak_file::{EnvelopeError, HeaderError};
 use nak_abi::rotation::{MAX_KEY_ROTATIONS, PublisherIdentity};
+use nak_abi::wire::{ERR_BUSY, ERR_WIRE_VERSION_BASE};
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, ValidityRefusal, build_server_tls_config};
@@ -227,8 +228,20 @@ fn a_tcp_server_that_does_not_select_nak_1_is_refused() {
         1,
     );
     let (_, kind) = wait_for_event(&loads);
-    let refused = LoadError::Tls("NoApplicationProtocol".to_owned());
-    assert!(matches!(kind, NetEventKind::Load(Err(ref error)) if *error == refused));
+    assert!(matches!(kind, NetEventKind::Load(Err(LoadError::NoNakProtocol))));
+}
+
+// Catches a reset of another server version read as a truncated answer, a reset of the version of this nak offered as
+// an update, and an older server offered an update of nak
+#[test]
+fn a_reset_in_the_wire_version_range_names_the_version_of_the_server() {
+    let reset = |version: u8| LoadError::from_reset(u64::from(ERR_WIRE_VERSION_BASE + u32::from(version)));
+    assert_eq!(reset(2), LoadError::WireVersion { server_version: 2 });
+    assert!(reset(2).needs_newer_nak());
+    assert_eq!(reset(0), LoadError::WireVersion { server_version: 0 });
+    assert!(!reset(0).needs_newer_nak());
+    assert!(matches!(reset(NAK1_WIRE_VERSION), LoadError::Protocol(_)));
+    assert_eq!(LoadError::from_reset(u64::from(ERR_BUSY)), LoadError::Truncated);
 }
 
 // Catches a web server, whose key signs with no scheme that nak offers, read as a bare TLS failure
@@ -461,6 +474,7 @@ fn an_image_of_a_newer_abi_asks_for_a_newer_nak() {
     ];
     for error in newer {
         assert!(error.needs_newer_nak(), "{error:?}");
+        assert!(LoadError::Verify(error.clone()).needs_newer_nak(), "{error:?}");
         assert!(!LoadError::Verify(error).to_string().contains("Envelope"));
     }
     assert!(!header(HeaderError::UnsupportedAbiVersion(MIN_ABI_VERSION - 1)).needs_newer_nak());

@@ -26,7 +26,7 @@ const HELD_LOCK_ERROR: &str = "another nak process is already installing or upda
 const CLOSED_GATE_ERROR: &str = "nak is closing, so the executable was not replaced";
 const NOT_INSTALLED_ERROR: &str = "nak is not installed on this computer anymore";
 
-#[cfg(feature = "update-e2e-test")]
+#[cfg(feature = "e2e-test")]
 const E2E_INSTALL_DIR_VARIABLE: &str = "NAK_E2E_INSTALL_DIR";
 
 static EXE_PATH: OnceLock<Result<PathBuf, String>> = OnceLock::new();
@@ -148,13 +148,13 @@ pub fn read_exe_path() -> Result<&'static Path, String> {
     path.as_deref().map_err(String::clone)
 }
 
-/// Returns the per-user installed executable path, redirected to `NAK_E2E_INSTALL_DIR` under `update-e2e-test`.
+/// Returns the per-user installed executable path, redirected to `NAK_E2E_INSTALL_DIR` under `e2e-test`.
 pub fn find_installed_exe() -> Result<PathBuf, String> {
-    #[cfg(feature = "update-e2e-test")]
+    #[cfg(feature = "e2e-test")]
     return env::var_os(E2E_INSTALL_DIR_VARIABLE)
         .map(|dir| PathBuf::from(dir).join(os::EXE_NAME))
         .ok_or_else(|| format!("{E2E_INSTALL_DIR_VARIABLE} is not set"));
-    #[cfg(not(feature = "update-e2e-test"))]
+    #[cfg(not(feature = "e2e-test"))]
     os::find_installed_exe()
 }
 
@@ -215,7 +215,7 @@ pub fn install<'g>(
     // The end-to-end tests leave the apps entry and the links alone, which the tests of this module and of the
     // associations cover, so a run that crashes leaves none of them behind. The shortcut follows APPDATA and
     // XDG_DATA_HOME, which those tests point at their own folder
-    if cfg!(not(feature = "update-e2e-test")) {
+    if cfg!(not(feature = "e2e-test")) {
         os::write_apps_entry(installed_text)?;
         if choices.registers {
             associations::register_exe(installed_text)?;
@@ -234,7 +234,7 @@ pub fn uninstall() -> Result<(), String> {
     let installed_text = to_unicode_path(&installed)?;
     let lock = lock_existing_exe(&installed)?;
     os::remove_shortcut()?;
-    if cfg!(not(feature = "update-e2e-test")) {
+    if cfg!(not(feature = "e2e-test")) {
         if associations::read_registration_of(installed_text) == Registration::RegisteredToThisNak {
             associations::unregister_exe(installed_text)?;
         }
@@ -265,7 +265,7 @@ pub fn has_install_leftovers(installed: &Path) -> bool {
 pub fn write_installed_version(installed: &Path, version: &str) -> Result<(), String> {
     write_version_file(installed, version)?;
     // The unit tests of the updater swap a copy in a temporary folder, and the apps entry is the one of this computer
-    match cfg!(any(test, feature = "update-e2e-test")) {
+    match cfg!(any(test, feature = "e2e-test")) {
         true => Ok(()),
         false => os::write_apps_entry_version(version),
     }
@@ -426,7 +426,7 @@ mod os {
     }
 
     #[cfg_attr(
-        feature = "update-e2e-test",
+        feature = "e2e-test",
         expect(dead_code, reason = "the test of the updater installs elsewhere")
     )]
     pub fn find_installed_exe() -> Result<PathBuf, String> {
@@ -712,7 +712,7 @@ mod os {
     const EXE_MODE: u32 = 0o755;
 
     #[cfg_attr(
-        feature = "update-e2e-test",
+        feature = "e2e-test",
         expect(dead_code, reason = "the test of the updater installs elsewhere")
     )]
     pub fn find_installed_exe() -> Result<PathBuf, String> {

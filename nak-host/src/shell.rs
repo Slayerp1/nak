@@ -82,13 +82,13 @@ use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
 use tab::{OpenError, Tab};
 use ui::{
-    ADDRESS_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, COPY_KEY,
-    CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip, DEVTOOLS, DISMISS_LOAD_ID_NAME,
-    DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU,
-    MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, OPEN_SHORTCUTS, OPEN_UPDATES,
-    RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME,
-    VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring,
-    write_cells, write_cut_tooltip, write_dividers, write_viewport_size, write_window_bar,
+    ADDRESS_ID_NAME, BANNER_UPDATES_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip,
+    BarTips, COPY_KEY, CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip, DEVTOOLS,
+    DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME,
+    KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS,
+    OPEN_SHORTCUTS, OPEN_UPDATES, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT,
+    TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview,
+    write_autoscroll_ring, write_cells, write_cut_tooltip, write_dividers, write_viewport_size, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -1000,6 +1000,47 @@ impl Shell {
         timings.frames_presented = frames_presented;
         self.record_frame(has_resized, input, input_to_present_us, frame_started);
         self.devtools.add_frame(frame_started)
+    }
+
+    #[cfg(feature = "e2e-test")]
+    pub fn press_banner_for_test(&mut self, window_w: u32, window_h: u32) -> bool {
+        use crate::e2e::{BannerLine, BannerPress, takes_banner_press, write_banner_line};
+
+        let index = self.tab().active_view;
+        let view = self.view(index);
+        let solver = &self.shell_solver;
+        let text = match view.load_banner() {
+            Some(failed) => Some(failed.format_text()),
+            None => view.build_banner().map(|banner| banner.text),
+        };
+        let address = view.format_address();
+        let updates = item_id(BANNER_UPDATES_ID_NAME, index as u32);
+        let line = BannerLine {
+            address: &address,
+            view_serial: view.serial(),
+            banner: (text.as_deref())
+                .filter(|text| (0..solver.elements().len()).any(|element| solver.element_text(element) == *text)),
+            has_updates: solver.elements().iter().any(|element| element.id == updates),
+        };
+        write_banner_line(&line);
+        match takes_banner_press(&line) {
+            Some(BannerPress::Updates) => self.apply_shell_action(updates, window_w, window_h),
+            Some(BannerPress::OpenFailedAddress) => {
+                let failed = &self.tabs[0];
+                let address = failed.views[failed.active_view].format_address().into_owned();
+                let Ok(Some(typed)) = self.resolve_bar_text(&address) else {
+                    return false;
+                };
+                self.navigate(index, Navigation::Open(typed), window_w, window_h);
+                true
+            }
+            Some(BannerPress::Reload) => {
+                self.select_tab(0);
+                let reload = item_id(RELOAD_VIEW_ID_NAME, self.tab().active_view as u32);
+                self.apply_shell_action(reload, window_w, window_h)
+            }
+            None => false,
+        }
     }
 
     pub fn record_gpu(&mut self, name_of_gpu: &str, driver_info: &str) {
@@ -2825,6 +2866,8 @@ impl Shell {
                     self.reload_view(index, window_w, window_h);
                 } else if let Some(index) = self.find_view_index(RELOAD_VIEW_ID_NAME, id) {
                     self.reload_view(index, window_w, window_h);
+                } else if self.find_view_index(BANNER_UPDATES_ID_NAME, id).is_some() {
+                    self.open_tab(Ok(View::from_page(HostPage::Updates)), window_w, window_h);
                 } else if let Some(index) = self.find_view_index(VIEW_CLOSE_ID_NAME, id) {
                     self.close_view(index, window_w, window_h);
                 } else if let Some(index) = self.find_view_index(SELECT_VIEW_ID_NAME, id) {
@@ -4329,12 +4372,12 @@ impl Shell {
         self.build_pages();
         self.revealed_view = self.find_reveal_zone_view();
         self.input.pending_shell_change = true;
-        #[cfg(feature = "update-e2e-test")]
+        #[cfg(feature = "e2e-test")]
         self.press_replace_for_test();
     }
 
     // The end-to-end test reads the home page as it was built, so a banner or a button that the page leaves out fails it
-    #[cfg(feature = "update-e2e-test")]
+    #[cfg(feature = "e2e-test")]
     fn press_replace_for_test(&mut self) {
         let action = SettingsAction::ReplaceInstalled;
         let values = &self.settings.values;

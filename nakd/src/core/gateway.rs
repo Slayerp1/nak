@@ -106,17 +106,19 @@ impl GatewayPeer {
         let exchange_id = ExchangeId::Link { id, stream_id: key };
         let can_park = can_park_body(&self.exchanges, &key);
         let exchange = self.exchanges.get_mut(&key).ok_or(Violation)?;
-        let taken = exchange.feed_bytes(
-            bytes,
-            Origin::Gateway,
-            can_park,
-            backends,
-            &mut self.gates,
-            &mut self.guard,
-            exchange_id,
-            jobs,
-            now,
-        )?;
+        let taken = exchange
+            .feed_bytes(
+                bytes,
+                Origin::Gateway,
+                can_park,
+                backends,
+                &mut self.gates,
+                &mut self.guard,
+                exchange_id,
+                jobs,
+                now,
+            )
+            .map_err(|_| Violation)?;
         let start = match taken {
             Some(taken) => {
                 if taken.stops_body && !exchange.is_recv_done {

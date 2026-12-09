@@ -17,6 +17,9 @@
 #![cfg_attr(all(test, loom), allow(dead_code, unused_imports))]
 #![warn(clippy::indexing_slicing)]
 
+#[cfg(all(feature = "e2e-test", not(debug_assertions)))]
+compile_error!("the e2e-test feature serves the end-to-end tests of nak and does not build in a release");
+
 mod catalog;
 mod cli;
 mod core;
@@ -32,6 +35,8 @@ mod upstream;
 
 #[cfg(test)]
 mod counting_allocator;
+#[cfg(feature = "e2e-test")]
+mod e2e;
 #[cfg(all(any(test, fuzzing), not(loom)))]
 #[doc(hidden)]
 pub mod fuzz;

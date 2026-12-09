@@ -114,6 +114,10 @@ pub const ERR_VIEW_CLOSED: u32 = 5;
 pub const ERR_PROTOCOL: u32 = 6;
 /// Stream reset code (`7`) when the server resets a reply or a stream while requests wait for memory.
 pub const ERR_BUSY: u32 = 7;
+/// First stream reset code (`0x100`) of the range `0x100..=0x1FF` with which a server refuses a request of another wire
+/// version. The code is this base plus the wire version of the server, the same on QUIC and the TCP mux, and the
+/// connection stays open.
+pub const ERR_WIRE_VERSION_BASE: u32 = 0x100;
 
 /// Maximum byte length of an app slug (`a-z`, `0-9`, `-`, `_`).
 pub const MAX_SLUG_BYTES: usize = 64;
@@ -619,6 +623,17 @@ pub fn is_valid_slug(slug: &[u8]) -> bool {
         && slug
             .iter()
             .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_'))
+}
+
+/// Returns the wire version of the server that reset a request with `code`, for a code in the range that starts at
+/// `ERR_WIRE_VERSION_BASE`.
+pub const fn wire_version_from_reset(code: u64) -> Option<u8> {
+    let base = ERR_WIRE_VERSION_BASE as u64;
+    if code >= base && code - base <= u8::MAX as u64 {
+        Some((code - base) as u8)
+    } else {
+        None
+    }
 }
 
 /// Validates a client `RequestHeader` (excluding the variable-length slug, route, and metadata bytes).

@@ -1082,9 +1082,10 @@ fn calculate_resize_size(step: u32, scale_permille: u16) -> PhysicalSize<u32> {
     )
 }
 
-// X11 has no Wayland frame callbacks, so drags and pointer capture switch to FIFO there while Wayland stays on MAILBOX
+// X11 has no Wayland frame callbacks, so animations, drags and pointer capture switch to FIFO there, while the frame
+// callbacks of Wayland pace every frame and keep it on MAILBOX
 fn should_pace_with_fifo(is_x11: bool, paces_redraw: bool, is_dragging: bool, has_capture: bool) -> bool {
-    !PACES_REDRAW && (paces_redraw || (is_x11 && (is_dragging || has_capture)))
+    !PACES_REDRAW && is_x11 && (paces_redraw || is_dragging || has_capture)
 }
 
 fn is_rounded_to(asked: PhysicalSize<u32>, size: PhysicalSize<u32>) -> bool {
@@ -1257,14 +1258,14 @@ mod tests {
         assert_eq!(run.awaited_size, None);
     }
 
-    // Catches an X11 drag or pointer capture left unpaced in MAILBOX, and a Wayland drag that switches to FIFO even
-    // though frame callbacks already pace it.
+    // Catches an X11 animation, drag or pointer capture left unpaced in MAILBOX, and a Wayland window that switches to
+    // FIFO although frame callbacks already pace it.
     #[test]
-    fn x11_drags_and_capture_switch_to_fifo_while_wayland_drags_stay_on_mailbox() {
+    fn x11_animations_drags_and_capture_switch_to_fifo_while_wayland_stays_on_mailbox() {
+        assert_eq!(should_pace_with_fifo(true, true, false, false), !PACES_REDRAW);
         assert_eq!(should_pace_with_fifo(true, false, true, false), !PACES_REDRAW);
         assert_eq!(should_pace_with_fifo(true, false, false, true), !PACES_REDRAW);
         assert!(!should_pace_with_fifo(true, false, false, false));
-        assert!(!should_pace_with_fifo(false, false, true, true));
-        assert_eq!(should_pace_with_fifo(false, true, false, false), !PACES_REDRAW);
+        assert!(!should_pace_with_fifo(false, true, true, true));
     }
 }

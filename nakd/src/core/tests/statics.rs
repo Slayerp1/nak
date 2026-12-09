@@ -59,9 +59,9 @@ fn a_static_prefix_beside_an_upstream_serves_its_files_and_the_rest_of_the_app_g
 }
 
 // Catches a file that a `..` segment or a link inside the folder of the prefix reaches in the rest of the folder of the
-// app, which the upstream hides
+// app, which the upstream hides. A `..` fails the route check of the client and closes its connection first
 #[test]
-fn a_path_under_the_prefix_that_leaves_its_folder_through_dot_dot_or_a_link_answers_not_found() {
+fn a_path_under_the_prefix_that_leaves_its_folder_through_a_link_answers_not_found_and_through_dot_dot_closes() {
     let mut harness = Harness::with_statics(&[HELLO_UPSTREAM], &["hello:/photos"]);
     let dir = harness.dir.path().to_owned();
     std::fs::create_dir_all(dir.join("hello/photos")).unwrap();
@@ -74,8 +74,9 @@ fn a_path_under_the_prefix_that_leaves_its_folder_through_dot_dot_or_a_link_answ
         &dir.join("hello").join("private"),
     );
     for transport in [Transport::Quic, Transport::Tcp] {
+        let dot_dot = build_request(WIRE_OP_QUERY, b"hello", b"/photos/../secret.txt", b"", 0);
+        assert_eq!(harness.ask(transport, &dot_dot), Reply::Closed, "{transport:?}");
         for path in [
-            "/photos/../secret.txt",
             "/photos/up/secret.txt",
             "/photos/side/notes.txt",
             "/photos/up/private/notes.txt",

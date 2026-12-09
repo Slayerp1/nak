@@ -13,7 +13,7 @@ use crate::limits::{
     HEADER_TIMEOUT, MemoryRules, REJECTION_SUMMARY_INTERVAL, fits_router_reserved, is_gate_open, job_passes,
 };
 use crate::router::{Reply as RouteReply, RouteBound};
-use crate::test_support::NOW;
+use crate::test_support::{NOW, build_limits_for_cap};
 
 const ROUTER_REPLY: usize = 1 << 20;
 const UNIT_HEAD: usize = 1;
@@ -197,10 +197,7 @@ fn a_walk_with_socket_slots_keeps_each_body_counted_until_its_response_starts_wi
 #[test]
 fn a_release_that_opens_a_gate_over_the_cap_wakes_the_thread_of_its_head_and_a_release_of_an_address_the_threads_on_its_mask()
  {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 1024,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(1024));
     let now = Instant::now();
     let mut waiting_peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     let heads = shared.charge_waiting(waiting_peer.ip_counters(), 600);
@@ -213,10 +210,7 @@ fn a_release_that_opens_a_gate_over_the_cap_wakes_the_thread_of_its_head_and_a_r
     assert_eq!(read_wakes(&mut polls), [false, true]);
     drop((head, heads));
 
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
     let mut full_ip = shared.admit_tcp(IpKey::V4(2), now).unwrap();
     let mut quiet_ip = shared.admit_tcp(IpKey::V4(3), now).unwrap();
     full_ip.sync_memory(shared.rules().ip_cap, 0);
@@ -233,10 +227,7 @@ fn a_release_that_opens_a_gate_over_the_cap_wakes_the_thread_of_its_head_and_a_r
 
 #[test]
 fn a_head_of_start_wakes_its_thread_when_a_job_ends_and_when_memory_frees_past_the_value_of_its_bound() {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
     let cap = shared.rules().cap;
     let bound = MAX_SQE_RECV_BYTES as usize;
     let mut jobs: Vec<_> = (0..2)
@@ -329,10 +320,7 @@ fn a_reply_moves_out_of_the_reservation_of_its_slot_and_only_its_excess_is_charg
 
 #[test]
 fn a_job_of_16_mib_held_while_its_ip_runs_a_job_wakes_the_thread_on_the_mask_of_its_ip_when_that_job_ends() {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 128 << 20,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(128 << 20));
     let bound = MAX_SQE_RECV_BYTES as usize;
     let busy = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     let mut held = shared
@@ -373,10 +361,7 @@ fn a_job_of_16_mib_that_the_memory_of_its_address_holds_wakes_the_thread_on_its_
 #[test]
 fn a_body_fits_the_global_cap_and_the_share_of_its_ip_exactly_and_an_upload_beside_two_chunks_waits_for_them() {
     let now = Instant::now();
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
     let peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     let ip_cap = shared.rules().ip_cap;
     assert_eq!(ip_cap, MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_BYTES);
@@ -438,10 +423,7 @@ fn a_16_mib_body_with_its_head_fits_an_idle_server_of_17_mib_and_a_body_past_the
 #[test]
 fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or_wake_the_waiter_of_its_ip_or_the_head_of_bodies()
  {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
     let now = Instant::now();
     let rules = shared.rules();
     let body_len = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
@@ -476,9 +458,8 @@ fn a_body_that_the_share_of_its_ip_or_the_cap_refuses_does_not_move_a_counter_or
 #[test]
 fn the_next_chunk_of_a_large_file_reads_while_waiting_opens_hold_the_counter_at_the_cap() {
     let limits = ServerLimits {
-        max_memory_bytes: 96 * 1024,
         max_connections_per_ip: 1,
-        ..ServerLimits::default()
+        ..build_limits_for_cap(96 * 1024)
     };
     let mut harness = Harness::with_limits(limits);
     let big = vec![0x5Au8; 4 * STATIC_CHUNK_BYTES];
@@ -523,13 +504,7 @@ fn the_next_chunk_of_a_large_file_reads_while_waiting_opens_hold_the_counter_at_
 #[test]
 fn a_small_query_at_the_cap_waits_at_the_router_gate_on_tcp_and_runs_once_the_memory_past_the_gates_frees() {
     let router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
-    let mut harness = Harness::with_router(
-        ServerLimits {
-            max_memory_bytes: 96 * 1024,
-            ..ServerLimits::default()
-        },
-        router,
-    );
+    let mut harness = Harness::with_router(build_limits_for_cap(96 * 1024), router);
     harness.dir.write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_BYTES]);
     let mut client = harness.connect_tcp_at(SocketAddr::new(CLIENT.ip(), 50_001)).unwrap();
     let mut slow = harness.connect_tcp_at(SocketAddr::new(CLIENT.ip(), 50_002)).unwrap();
@@ -833,10 +808,7 @@ fn a_reserved_body_finishes_beside_eight_bodies_at_a_full_memory_counter_where_t
 #[test]
 fn a_head_of_bodies_wakes_its_thread_on_a_release_of_memory_and_of_waiting_bytes_that_frees_its_need_and_on_none_short_of_it()
  {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
     let now = Instant::now();
     let rules = shared.rules();
     let need = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
@@ -1897,10 +1869,7 @@ fn find_bucket(len: usize) -> u8 {
         .unwrap_or(UNIT_BOUNDS.len() - 1) as u8
 }
 
-fn build_shared(max_memory_bytes: usize) -> Arc<SharedLimits> {
-    let limits = ServerLimits {
-        max_memory_bytes,
-        ..ServerLimits::default()
-    };
+fn build_shared(cap: usize) -> Arc<SharedLimits> {
+    let limits = build_limits_for_cap(cap);
     SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW)
 }

@@ -17,9 +17,10 @@ use super::upstreams::{Client, Key, Link, Seen, find_head_len};
 use super::*;
 use crate::limits::clock::{WINDOW_LEN, calculate_boundary};
 use crate::limits::pace::MAX_LEVEL;
-use crate::limits::{BODY_TIMEOUT, REJECTION_SUMMARY_INTERVAL};
+use crate::limits::{BODY_TIMEOUT, MIN_IP_MEMORY, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{Reply as RouteReply, RouteBound};
 use crate::stream::StreamWriter;
+use crate::test_support::build_limits_for_cap;
 
 const STALLED_REPLY: usize = 16 << 20;
 const STALLED_UPLOAD: usize = 8 << 20;
@@ -425,10 +426,7 @@ fn a_stalled_reply_of_16_mib_survives_3_g_while_only_the_waiting_clock_runs_on_b
 
 #[test]
 fn a_reply_takes_the_level_of_the_server_clock_where_an_upload_takes_the_higher_level_of_the_waiting_clock() {
-    let (_polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    });
+    let (_polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
     let rules = shared.rules();
     let need = 1 << 20;
     let _head = park_in_server_line(&shared, 1, IpKey::V4(10), AskTest::Body { need });
@@ -581,8 +579,12 @@ fn a_stream_held_at_byte_65_535_of_its_chunk_of_64_kib_keeps_that_chunk_counted_
 fn one_hundred_twenty_uploads_with_a_head_of_8_kib_and_a_body_of_one_byte_on_one_connection_are_past_the_floor_and_answered_busy_on_both_transports()
  {
     for transport in [Transport::Quic, Transport::Tcp] {
-        let mut harness = build_stall_harness(16 << 20, build_stall_router());
+        // A counter of 64 MiB leaves its addresses at the floor of their share and its request windows room for the
+        // uploads of one connection
+        let mut harness = build_stall_harness(64 << 20, build_stall_router());
         let shared = harness.core.shared().clone();
+        assert_eq!(shared.rules().ip_cap, MIN_IP_MEMORY, "{transport:?}");
+        assert!(shared.ip_request_window_cap() >= HEAD_UPLOADS, "{transport:?}");
         let mut waiter = Client::connect_at(&mut harness, transport, ipv4_client(30, 50_000));
         let mut heads = Client::connect_at(&mut harness, transport, ipv4_client(20, 50_000));
         let path = [b"/up?".as_slice(), &vec![b'h'; MAX_ROUTE_BYTES - 4]].concat();
@@ -735,10 +737,9 @@ fn after_an_ask_of_16_mib_passes_the_asks_of_64_kib_of_the_next_window_set_pass_
             Ok(RouteReply::bytes(vec![5u8; len]))
         });
         let limits = ServerLimits {
-            max_memory_bytes: 64 << 20,
             max_connections: 64,
             max_connections_per_ip: 64,
-            ..ServerLimits::default()
+            ..build_limits_for_cap(64 << 20)
         };
         let mut harness = Harness::with_router(limits, router);
         let shared = harness.core.shared().clone();
@@ -951,10 +952,7 @@ fn sixty_four_stalled_replies_of_512_kib_of_one_address_lose_to_one_pass_as_many
 #[test]
 fn a_head_that_waits_for_a_router_thread_on_free_memory_or_for_router_reserved_bytes_at_a_full_counter_starts_no_clock()
 {
-    let (_polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    });
+    let (_polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
     let cap = shared.rules().cap;
     let jobs: Vec<_> = std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_BYTES).ok()).collect();
     let head = park_in_server_line(
@@ -1166,10 +1164,7 @@ fn a_core_whose_peers_are_silent_takes_its_look_at_the_wake_of_a_starting_clock_
 #[test]
 fn the_list_of_address_clocks_empties_max_level_plus_one_boundaries_after_the_last_assertion_of_its_address_with_no_clock_running_after_it()
  {
-    let (_polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    });
+    let (_polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
     let guard = fill_share_of_address(&shared, IpKey::V4(5), Instant::now());
     let ip = guard.ip_counters().unwrap().clone();
     let levels = u64::from(MAX_LEVEL);
@@ -1498,10 +1493,7 @@ fn a_static_reply_that_a_pass_resets_while_its_next_chunk_is_read_stays_counted_
 
 #[test]
 fn a_clock_that_starts_inside_a_run_wakes_no_thread_and_the_start_that_opens_a_run_wakes_every_thread() {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
     let guards: Vec<PeerGuard> = (5..7)
         .map(|host| fill_share_of_address(&shared, IpKey::V4(host), Instant::now()))
         .collect();
@@ -1657,8 +1649,8 @@ struct TwoCores {
 }
 
 impl TwoCores {
-    fn new(max_memory_bytes: usize) -> Self {
-        let harness = build_stall_harness(max_memory_bytes, build_stall_router());
+    fn new(cap: usize) -> Self {
+        let harness = build_stall_harness(cap, build_stall_router());
         let polls = register_polls(harness.core.shared(), TEST_IO_WORKERS);
         let other = ServerCore::new(harness.catalog.clone(), &harness.configs, 1, true);
         Self { harness, other, polls }
@@ -1743,14 +1735,8 @@ impl ResetScene {
     }
 }
 
-fn build_stall_harness(max_memory_bytes: usize, router: Router) -> Harness {
-    Harness::with_router(
-        ServerLimits {
-            max_memory_bytes,
-            ..ServerLimits::default()
-        },
-        router,
-    )
+fn build_stall_harness(cap: usize, router: Router) -> Harness {
+    Harness::with_router(build_limits_for_cap(cap), router)
 }
 
 fn build_stall_router() -> Router {
@@ -1830,10 +1816,9 @@ fn build_query(path: &[u8]) -> Vec<u8> {
 
 fn build_job_limits() -> ServerLimits {
     ServerLimits {
-        max_memory_bytes: 24 << 20,
         max_connections: 64,
         max_connections_per_ip: 64,
-        ..ServerLimits::default()
+        ..build_limits_for_cap(24 << 20)
     }
 }
 

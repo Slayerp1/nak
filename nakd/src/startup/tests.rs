@@ -10,8 +10,8 @@ use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 use super::*;
 use crate::limits::{IpKey, SharedLimits};
 use crate::test_support::{
-    NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_rotated_image, build_rotated_key,
-    build_test_sizing,
+    NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_limits_for_cap, build_rotated_image,
+    build_rotated_key, build_test_sizing,
 };
 
 const NOT_AFTER: u64 = NOW + 30 * SECS_PER_DAY;
@@ -769,9 +769,10 @@ fn the_memory_per_ip_of_a_backend_refuses_0_a_value_past_its_cap_and_one_under_a
 
 #[test]
 fn an_address_of_a_backend_at_1_of_1_runs_as_many_jobs_of_16_mib_as_the_server_where_its_eighth_runs_one() {
+    let max_memory_bytes = build_limits_for_cap(64 << 20).max_memory_bytes;
     let jobs = [None, Some(64 << 20)].map(|max_memory_per_ip_bytes| {
         let options = BackendOptions {
-            max_memory_bytes: 64 << 20,
+            max_memory_bytes,
             max_memory_per_ip_bytes,
             ..BackendOptions::new("127.0.0.1:0")
         };

@@ -80,7 +80,7 @@ fn a_link_target_sorts_by_its_start_with_two_slashes_before_one() {
 }
 
 #[test]
-fn a_route_check_refuses_length_characters_and_dot_or_empty_segments_of_the_path_only() {
+fn a_route_check_refuses_length_characters_dot_or_empty_segments_and_separators_of_the_path_only() {
     let path = ["/", &"p".repeat(MAX_ROUTE_BYTES - 7)].concat();
     let at_limit = RouteParts {
         path: &path,
@@ -106,6 +106,13 @@ fn a_route_check_refuses_length_characters_and_dot_or_empty_segments_of_the_path
         ("/a/.%2e/b", Err(RouteError::DotSegment)),
         ("/a/%2e./b", Err(RouteError::DotSegment)),
         ("/a//b", Err(RouteError::EmptySegment)),
+        ("/api/..\\admin", Err(RouteError::Separator)),
+        ("/api/..%2fadmin", Err(RouteError::Separator)),
+        ("/api/..%2Fadmin", Err(RouteError::Separator)),
+        ("/api/..%5cadmin", Err(RouteError::Separator)),
+        ("/api/%5C", Err(RouteError::Separator)),
+        ("/search?q=a%2fb\\c#x%5c", Ok(())),
+        ("/a%2", Ok(())),
         ("/v0.1", Ok(())),
         ("/v%2e1", Ok(())),
         ("/%2e%2ex", Ok(())),

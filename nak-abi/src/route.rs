@@ -21,9 +21,9 @@ pub struct RouteParts<'a> {
 }
 
 impl RouteParts<'_> {
-    /// Refuses more than `MAX_ROUTE_BYTES` bytes, whitespace or a character `is_forbidden_metadata_char` refuses, and a
-    /// `.`, `..` or empty segment of the path, with `%2e` read as `.`. A `.`, a `..` or a `//` in the query or the
-    /// fragment passes.
+    /// Refuses more than `MAX_ROUTE_BYTES` bytes, whitespace or a character `is_forbidden_metadata_char` refuses, a
+    /// `.`, `..` or empty segment of the path, with `%2e` read as `.`, and a `\`, `%2f` or `%5c` in the path. A `.`,
+    /// a `..`, a `//` or an escaped separator in the query or the fragment passes.
     pub fn validate(&self) -> Result<(), RouteError> {
         let query_len = self.query.map_or(0, |query| query.len() + 1);
         let fragment_len = self.fragment.map_or(0, |fragment| fragment.len() + 1);
@@ -45,6 +45,11 @@ impl RouteParts<'_> {
         }
         if self.path.contains("//") {
             return Err(RouteError::EmptySegment);
+        }
+        // @SECURITY A backend that reads `\` or an escaped slash as a separator turns `/api/..\admin` into a path
+        // outside the prefix that a server matched
+        if self.path.contains('\\') || holds_escaped_separator(self.path) {
+            return Err(RouteError::Separator);
         }
         Ok(())
     }
@@ -75,6 +80,8 @@ pub enum RouteError {
     DotSegment,
     /// The path holds an empty segment between two slashes.
     EmptySegment,
+    /// The path holds a `\`, or a `/` or `\` escaped as `%2f` or `%5c` in either case.
+    Separator,
 }
 
 /// What a link target names, by the start of its text.
@@ -215,6 +222,10 @@ fn is_dot_segment(segment: &str) -> bool {
         || [1, 3]
             .into_iter()
             .any(|at| segment.get(..at).is_some_and(is_dot) && segment.get(at..).is_some_and(is_dot))
+}
+
+fn holds_escaped_separator(path: &str) -> bool {
+    (path.as_bytes().windows(3)).any(|window| matches!(window, [b'%', b'2', b'f' | b'F'] | [b'%', b'5', b'c' | b'C']))
 }
 
 fn parse_hex_pair(&[high, low]: &[u8; 2]) -> Option<u8> {

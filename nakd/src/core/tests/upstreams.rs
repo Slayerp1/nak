@@ -13,7 +13,7 @@ use super::memory::{count_parked_bodies, fill_memory_of_another_ip, fill_share_o
 use super::*;
 use crate::limits::{BODY_TIMEOUT, IpCounters, REJECTION_SUMMARY_INTERVAL};
 use crate::router::Reply as RouteReply;
-use crate::test_support::NOW;
+use crate::test_support::{NOW, build_limits_for_cap};
 use crate::upstream::{ForwardedHead, encode_request};
 
 pub(super) const UPSTREAM: &str = "127.0.0.1:9001";
@@ -81,6 +81,36 @@ fn a_prefix_sends_its_requests_upstream_and_the_rest_of_its_app_reads_files_or_a
         );
         assert!(harness.core.jobs.upstreams.conns.is_empty());
         assert_eq!(harness.core.jobs.upstreams.next_id, routed.len());
+    }
+}
+
+// Catches a path checked for its leading slash only, so a `..` reaches a backend past the prefix it was matched on, a
+// fragment misses a `--static` prefix and falls to the root upstream, and control bytes reach the log of a backend
+#[test]
+fn a_path_that_fails_the_route_check_of_the_client_closes_the_connection_before_an_upstream_is_dialed() {
+    let rows: [(&[u8], &[u8]); 7] = [
+        (b"hello", b"/api/../admin"),
+        (b"hello", b"/api/%2e%2e/admin"),
+        (b"hello", b"/api/..\\admin"),
+        (b"hello", b"/api/..%2fadmin"),
+        (b"hello", b"/api/feed\x1b[31m"),
+        (b"", b"/photos#bypass"),
+        (b"", b"/feed#x"),
+    ];
+    for transport in [Transport::Quic, Transport::Tcp] {
+        for (slug, path) in rows {
+            let mut harness = Harness::with_statics(&["hello:/api=127.0.0.1:9001", "127.0.0.1:9002"], &["/photos"]);
+            let request = build_request(WIRE_OP_QUERY, slug, path, b"", 0);
+            let row = format!("{transport:?} {slug:?} {}", String::from_utf8_lossy(path));
+            assert_eq!(harness.ask(transport, &request), Reply::Closed, "{row}");
+            assert_eq!(harness.core.jobs.upstreams.next_id, 0, "{row}");
+        }
+        let mut harness = Harness::new();
+        assert_eq!(
+            harness.ask(transport, &build_open(b"/hello#frag", 0)),
+            Reply::Closed,
+            "{transport:?}"
+        );
     }
 }
 
@@ -951,10 +981,7 @@ fn a_parked_body_answers_timeout_at_its_deadline_with_its_body_stopped_beside_a_
 #[test]
 fn a_body_past_the_bounds_by_the_charged_length_of_its_head_gets_request_too_large_and_one_that_fits_an_idle_server_by_it_is_served()
  {
-    let limits = ServerLimits {
-        max_memory_bytes: 1 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(1 << 20);
     let too_large = Seen::Done(build_gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE));
     for transport in [Transport::Quic, Transport::Tcp] {
         let router = Router::new().action("/r", |request| Ok(RouteReply::text(request.body().len().to_string())));
@@ -1052,10 +1079,7 @@ fn a_freed_socket_slot_wakes_the_thread_of_the_head_of_upstream() {
 
 #[test]
 fn four_uploads_of_16_mib_from_one_ip_read_their_heads_while_the_gates_are_closed_and_free_their_bodies() {
-    let limits = ServerLimits {
-        max_memory_bytes: 8 * (4 * BODY_16_MIB + (1 << 20)),
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(8 * (4 * BODY_16_MIB + (1 << 20)));
     let mut harness = Harness::with_upstreams(limits, &[UPSTREAM]);
     let body = vec![6u8; BODY_16_MIB];
     let request = build_upload(WIRE_OP_ACTION, b"/upload", &body);
@@ -2131,14 +2155,7 @@ fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_busy_answer
 #[test]
 fn a_static_read_a_file_open_a_router_job_and_an_upstream_socket_that_wait_count_in_the_queued_line() {
     let router = Router::new().query("/q", |_| Ok(crate::router::Reply::text("q")));
-    let mut harness = Harness::with_backends(
-        ServerLimits {
-            max_memory_bytes: 1 << 20,
-            ..ServerLimits::default()
-        },
-        router,
-        &["hello=127.0.0.1:9001"],
-    );
+    let mut harness = Harness::with_backends(build_limits_for_cap(1 << 20), router, &["hello=127.0.0.1:9001"]);
     harness.dir.write("big.bin", &vec![0x5Au8; 4 * STATIC_CHUNK_BYTES]);
     harness.dir.write("small.txt", b"small");
     let shared = harness.core.shared().clone();

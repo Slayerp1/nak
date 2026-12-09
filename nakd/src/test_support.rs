@@ -26,10 +26,14 @@ use nak_abi::nak_file::{
     MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES, SYM_HASH_BYTES,
     TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
 };
-use nak_abi::wire::{Flight1RequestHeader, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader, WIRE_OP_OPEN_APP};
+use nak_abi::wire::{
+    Flight1RequestHeader, MUX_INITIAL_REQ_STREAM_CREDIT, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader,
+    WIRE_OP_OPEN_APP,
+};
 use nak_pack::{PublisherKeyFile, build_rotated_key_file, parse_publisher_key_file};
 
 use crate::core::{AcceptedLink, BackendSetup, LinkId, LinkState, ServerConfigs, ServerCore};
+use crate::limits::calculate_memory_split;
 use crate::os::raise_open_file_limit;
 use crate::router::Router;
 use crate::startup::{BackendOptions, ServerLimits, ServerSizing};
@@ -206,6 +210,19 @@ impl LoopSocket {
         if mem::take(&mut self.is_write_armed) && self.is_held {
             core.enqueue_link(self.id);
         }
+    }
+}
+
+/// The limits whose counter takes `cap`, with the `max_memory_bytes` that leaves `cap` beside its request windows.
+pub(crate) fn build_limits_for_cap(cap: usize) -> ServerLimits {
+    let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
+    let max_memory_bytes = (0..)
+        .map(|slots| cap + slots * window)
+        .find(|&bytes| calculate_memory_split(bytes).counter_cap == cap)
+        .expect("a count of slots leaves the cap");
+    ServerLimits {
+        max_memory_bytes,
+        ..ServerLimits::default()
     }
 }
 

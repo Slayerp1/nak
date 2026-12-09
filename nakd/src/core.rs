@@ -38,8 +38,9 @@ use nak_transport::{
 use crate::catalog::Catalog;
 use crate::limits::clock::{WINDOW_LEN, calculate_boundary, calculate_window};
 use crate::limits::{
-    AskId, BusyReason, GatePass, Grant, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpCounters, IpKey, LineTicket, MemoryGuard,
-    PeerGuard, QuicDecision, Refusal, RejectionReason, RouterJobSlot, SharedLimits, TicketPlace, UPSTREAM_TIMEOUT,
+    AddressValidation, AskId, BusyReason, GatePass, Grant, HANDSHAKE_TIMEOUT, HEADER_TIMEOUT, IpCounters, IpKey,
+    LineTicket, MemoryGuard, PeerGuard, QuicDecision, Refusal, RejectionReason, RouterJobSlot, SharedLimits,
+    TicketPlace, UPSTREAM_TIMEOUT,
 };
 use crate::router::{LeaseHandle, ReadyRouterRequest, Router, RouterJob};
 use crate::startup::{BackendLimits, ServerSizing, Site};
@@ -528,9 +529,15 @@ impl ServerCore {
         match self.endpoint.handle(now, remote, local_ip, ecn, data, &mut buffer) {
             Some(DatagramEvent::NewConnection(incoming)) => {
                 let ip_key = IpKey::from_ip(incoming.remote_address().ip());
-                let is_validated = incoming.remote_address_validated();
+                let validation = if !incoming.may_retry() {
+                    AddressValidation::Retry
+                } else if incoming.remote_address_validated() {
+                    AddressValidation::Token
+                } else {
+                    AddressValidation::Unvalidated
+                };
                 let mut reply = Vec::new();
-                match self.jobs.shared.admit_quic(ip_key, is_validated, now) {
+                match self.jobs.shared.admit_quic(ip_key, validation, now) {
                     QuicDecision::Accept(guard) => match self.endpoint.accept(incoming, now, &mut reply, None) {
                         Ok((handle, connection)) => {
                             let generation = self.next_quic_gen;

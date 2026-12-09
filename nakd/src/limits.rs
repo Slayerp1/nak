@@ -46,12 +46,9 @@ const IP_SHARDS: usize = 64;
 const TRACKED_IPS_PER_CONNECTION: usize = 4;
 const MIN_TRACKED_IPS: usize = 1024;
 const STREAM_SHARE_DIVISOR: usize = 8;
-/// The most request halves of one address that are open without an upload reservation, 32 MiB of initial stream
-/// windows, the bound the connection windows of 512 KiB gave 64 connections before the windows of a stream.
-const MAX_IP_REQUEST_WINDOWS: usize = 512;
-/// Request halves without an upload reservation per connection of the server, 2 GiB of initial stream windows at the
-/// default 4096 connections, as the connection windows of 512 KiB gave them before the windows of a stream.
-const REQUEST_WINDOWS_PER_CONNECTION: usize = 8;
+/// The part of `max_memory_bytes` that the windows of request halves open without an upload reservation take, one
+/// eighth, and the counter of the server takes the rest.
+const REQUEST_WINDOW_DIVISOR: usize = 8;
 const WORKER_BITS: usize = 64;
 const NO_WORKER: usize = usize::MAX;
 
@@ -138,6 +135,17 @@ pub(crate) enum QuicDecision {
     Retry,
     Refuse(RejectionReason),
     Ignore(RejectionReason),
+}
+
+/// What the first Initial of a QUIC connection proves about its source address.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AddressValidation {
+    /// A cold Initial, whose source address may be spoofed.
+    Unvalidated,
+    /// A `NEW_TOKEN` that an earlier connection of the address banked.
+    Token,
+    /// The token of a `Retry` that this server sent to the address for this connection.
+    Retry,
 }
 
 pub(crate) enum GatePass {
@@ -299,6 +307,26 @@ pub(crate) fn fits_router_reserved(reserved: usize, bound: usize, cap: usize) ->
     reserved == 0 || reserved.saturating_add(bound) <= cap / 2
 }
 
+/// Splits `max_memory_bytes` between the windows of request halves open without an upload reservation and the cap of
+/// the counter.
+// @SECURITY The windows hold unread bytes that the counter does not see, so they take one eighth of `max_memory_bytes`
+// in slots of the initial window of a stream, one slot at the least, and the counter takes the rest
+pub(crate) fn calculate_memory_split(max_memory_bytes: usize) -> MemorySplit {
+    let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
+    let request_windows = (max_memory_bytes / REQUEST_WINDOW_DIVISOR / window).max(1);
+    MemorySplit {
+        request_windows,
+        counter_cap: max_memory_bytes.saturating_sub(request_windows * window),
+    }
+}
+
+/// The slots of the request windows of a server and the cap of its counter, which together take its `max_memory_bytes`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemorySplit {
+    pub(crate) request_windows: usize,
+    pub(crate) counter_cap: usize,
+}
+
 #[rustfmt::skip]
 pub(crate) struct SharedLimits {
     limits                 : ServerLimits,
@@ -358,18 +386,14 @@ impl SharedLimits {
         // flooring memory at one full request body plus one static chunk so a single stream cannot stall on the share
         // of its IP
         let share = sizing.address_share;
-        let scaled_memory = share.calculate_part(limits.max_memory_bytes);
-        let rules = MemoryRules::new(limits.max_memory_bytes, scaled_memory, MIN_IP_MEMORY);
+        let split = calculate_memory_split(limits.max_memory_bytes);
+        let max_request_windows = split.request_windows;
+        // @SECURITY An address holds the windows of one connection at the most
+        let ip_request_window_cap = MUX_MAX_STREAMS.min(max_request_windows);
+        let scaled_memory = share.calculate_part(split.counter_cap).min(split.counter_cap);
+        let rules = MemoryRules::new(split.counter_cap, scaled_memory, MIN_IP_MEMORY);
         let ip_file_cap = share.calculate_part(sizing.max_open_files).max(1);
         let ip_upstream_cap = share.calculate_part(sizing.max_upstream_sockets).max(1);
-        // @SECURITY An address holds as many request halves open without an upload reservation as half its share covers at
-        // the initial window of a stream, so its connections together take that half at the most
-        let ip_request_window_cap =
-            (rules.ip_cap / 2 / MUX_INITIAL_REQ_STREAM_CREDIT as usize).clamp(1, MAX_IP_REQUEST_WINDOWS);
-        let max_request_windows = limits
-            .max_connections
-            .saturating_mul(REQUEST_WINDOWS_PER_CONNECTION)
-            .max(ip_request_window_cap);
         // @SECURITY The replies a connection holds unacknowledged stay within half the share of its address
         let max_send_window = ((rules.ip_cap / 2) as u64).min(MAX_SERVER_SEND_WINDOW);
         let tracked_ips = limits
@@ -513,7 +537,7 @@ impl SharedLimits {
     }
 
     pub(crate) fn is_over_memory_cap(&self) -> bool {
-        self.memory_used.load(Ordering::SeqCst) >= self.limits.max_memory_bytes
+        self.memory_used.load(Ordering::SeqCst) >= self.rules.cap
     }
 
     /// Reads the whole counter on the global and per-IP scopes, the rule of the TCP request credit, which comes before
@@ -1085,41 +1109,57 @@ impl SharedLimits {
         self.arm_summary(now);
     }
 
-    pub(crate) fn admit_quic(self: &Arc<Self>, ip_key: IpKey, is_validated: bool, now: Instant) -> QuicDecision {
-        let reject = |reason| {
-            if is_validated {
-                QuicDecision::Refuse(reason)
-            } else {
-                QuicDecision::Ignore(reason)
-            }
+    pub(crate) fn admit_quic(
+        self: &Arc<Self>,
+        ip_key: IpKey,
+        validation: AddressValidation,
+        now: Instant,
+    ) -> QuicDecision {
+        let reject = |reason| match validation {
+            AddressValidation::Unvalidated => QuicDecision::Ignore(reason),
+            AddressValidation::Token | AddressValidation::Retry => QuicDecision::Refuse(reason),
         };
         if self.active_connections.load(Ordering::Relaxed) >= self.limits.max_connections {
             return reject(RejectionReason::MaxConnections);
         }
-        // @SECURITY Keep `per_ip` read-only before handshake `Connected` even when `is_validated` holds so spoofed
+        // @SECURITY Keep `per_ip` read-only before handshake `Connected` for an Initial without a `Retry` so spoofed
         // Initials carrying harvested `NEW_TOKEN`s cannot consume a victim IP's connection slots or handshake budget
-        if let Err(reason) = self.validate_ip_room(ip_key, now) {
+        if validation != AddressValidation::Retry
+            && let Err(reason) = self.validate_ip_room(ip_key, now)
+        {
             return reject(reason);
         }
-        // @SECURITY Cap validated half-open handshakes at one quarter of `max_connections` so banked `NEW_TOKEN` bursts
-        // from one IP cannot starve TCP or established QUIC admissions
-        let half_open_cap = if is_validated {
-            (self.limits.max_connections / 4).max(1)
-        } else {
-            RETRY_THRESHOLD
+        // @SECURITY Past `RETRY_THRESHOLD` half-open handshakes a cold Initial and a banked `NEW_TOKEN` get a `Retry`,
+        // and an Initial that echoes it claims its address at once, so one address holds as many half-open handshakes
+        // as its connection and handshake caps allow, inside one quarter of `max_connections`. The threshold stays at
+        // half that quarter at the most, so the Initials without a `Retry` leave room for those that echo one
+        let retried_cap = (self.limits.max_connections / 4).max(1);
+        let half_open_cap = match validation {
+            AddressValidation::Retry => retried_cap,
+            AddressValidation::Unvalidated | AddressValidation::Token => RETRY_THRESHOLD.min(retried_cap / 2),
         };
         if !try_increment_bounded(&self.half_open_quic, half_open_cap) {
-            return if is_validated {
-                reject(RejectionReason::MaxConnections)
-            } else {
-                QuicDecision::Retry
+            return match validation {
+                AddressValidation::Retry => reject(RejectionReason::MaxConnections),
+                AddressValidation::Unvalidated | AddressValidation::Token => QuicDecision::Retry,
             };
         }
         if !try_increment_bounded(&self.active_connections, self.limits.max_connections) {
             self.half_open_quic.fetch_sub(1, Ordering::Relaxed);
             return reject(RejectionReason::MaxConnections);
         }
-        QuicDecision::Accept(PeerGuard::new(self.clone(), None, PeerKind::Quic))
+        let counters = match validation {
+            AddressValidation::Retry => match self.try_take_ip(ip_key, now, true) {
+                Ok(counters) => Some(counters),
+                Err(reason) => {
+                    self.half_open_quic.fetch_sub(1, Ordering::Relaxed);
+                    self.active_connections.fetch_sub(1, Ordering::Relaxed);
+                    return reject(reason);
+                }
+            },
+            AddressValidation::Unvalidated | AddressValidation::Token => None,
+        };
+        QuicDecision::Accept(PeerGuard::new(self.clone(), counters, PeerKind::Quic))
     }
 
     pub(crate) fn admit_tcp(self: &Arc<Self>, ip_key: IpKey, now: Instant) -> Result<PeerGuard, RejectionReason> {
@@ -2567,6 +2607,14 @@ impl IpCounters {
 impl SharedLimits {
     pub(crate) fn request_windows(&self) -> usize {
         self.request_windows.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn max_request_windows(&self) -> usize {
+        self.max_request_windows
+    }
+
+    pub(crate) fn ip_request_window_cap(&self) -> usize {
+        self.ip_request_window_cap
     }
 
     pub(crate) fn server_clock(&self) -> &Clock {

@@ -436,6 +436,7 @@ fn format_route_error(error: RouteError, text: &str) -> String {
         }
         RouteError::DotSegment => format!("the path of {text} holds a . or .. segment"),
         RouteError::EmptySegment => format!("the path of {text} holds an empty segment (//)"),
+        RouteError::Separator => format!("the path of {text} holds a \\, %2f or %5c"),
         _ => format!("the route of {text} is not valid"),
     }
 }

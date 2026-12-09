@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use nak_abi::delegation::DelegationSan;
+use nak_abi::route::split_route;
 use nak_abi::wire::{
     ERR_CANCELLED, MAX_RESPONSE_BYTES, MAX_SLUG_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_BYTES,
     MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_HEADERS, MUX_MAX_DATA_PAYLOAD, MUX_MAX_STREAMS, MuxFrameHeader,
@@ -14,12 +15,14 @@ use nak_transport::MIN_SERVER_SEND_WINDOW;
 use super::memory::{fill_memory_of_another_ip, fill_share_of_address, read_wakes};
 use super::upstreams::{Client, Link, Seen};
 use super::*;
-use crate::limits::{HANDSHAKE_TIMEOUT, HANDSHAKE_WINDOW, HEADER_TIMEOUT, REJECTION_SUMMARY_INTERVAL, RETRY_THRESHOLD};
+use crate::limits::{
+    AddressValidation, HANDSHAKE_TIMEOUT, HANDSHAKE_WINDOW, HEADER_TIMEOUT, REJECTION_SUMMARY_INTERVAL, RETRY_THRESHOLD,
+};
 use crate::router::Reply as RouteReply;
 use crate::startup::{SECS_PER_DAY, first_expiry_warning_secs};
 use crate::static_files::{STATIC_CHUNK_BYTES, StaticOpenError};
 use crate::stream::StreamWriter;
-use crate::test_support::{NOW, SERVER_KEY, build_test_sizing, mark_early};
+use crate::test_support::{NOW, SERVER_KEY, build_limits_for_cap, build_test_sizing, mark_early};
 
 const RAW_TLS_PART: usize = 16 << 10;
 const TEST_STATIC_CAP: u32 = 64 << 10;
@@ -214,14 +217,13 @@ fn catalog_responses_count_only_their_packet_records_while_static_chunks_count_i
 fn closed_quic_peers_count_their_unacked_chunks_until_drained_and_a_request_they_held_at_a_gate_runs_after() {
     for is_closed_by_server in [true, false] {
         let router = Router::new().query("/feed", |_| Ok(RouteReply::text("feed")));
-        let limits = ServerLimits {
-            max_memory_bytes: 96 * 1024,
-            ..ServerLimits::default()
-        };
-        let mut harness = Harness::with_router(limits, router);
+        let mut harness = Harness::with_router(ServerLimits::default(), router);
         harness
             .dir
             .write("two_chunks.bin", &vec![0x42u8; 2 * STATIC_CHUNK_BYTES]);
+        // Another address holds the counter 96 KiB under its cap, so the chunks of the stalled peers pass it, and its
+        // request windows leave each stalled peer the slot of a second request
+        let filler = fill_memory_of_another_ip(&harness, 96 * 1024);
         let start = harness.now;
         let mut waiting = harness.connect_tcp_at(ipv4_client(40, 53_200)).unwrap();
         waiting.link.mux_mut().set_keep_alive(true, start);
@@ -292,16 +294,14 @@ fn closed_quic_peers_count_their_unacked_chunks_until_drained_and_a_request_they
             harness.read_tcp_reply(&mut waiting, feed),
             Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"feed"))
         );
+        drop(filler);
         assert_eq!(harness.core.shared().memory_used(), 0);
     }
 }
 
 #[test]
 fn global_memory_cap_pauses_the_tcp_credit_and_recovers_without_deadlock() {
-    let small_limits = ServerLimits {
-        max_memory_bytes: 96 * 1024,
-        ..ServerLimits::default()
-    };
+    let small_limits = build_limits_for_cap(96 * 1024);
     let big_file = vec![0x42u8; 4 * STATIC_CHUNK_BYTES];
     let query_big = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
 
@@ -436,7 +436,7 @@ fn quic_client_handshake_crypto_abort_records_tls_rejection_and_clears_half_open
 }
 
 #[test]
-fn quic_retry_activates_strictly_above_128_half_open_and_validated_tokens_bypass_retry() {
+fn quic_retry_activates_strictly_above_128_half_open_for_cold_initials_and_banked_tokens() {
     let mut harness = Harness::with_limits(ServerLimits {
         max_connections_per_ip: 2,
         ..ServerLimits::default()
@@ -502,15 +502,76 @@ fn quic_retry_activates_strictly_above_128_half_open_and_validated_tokens_bypass
         Reply::Bytes(_)
     ));
 
-    // A client carrying the validated NEW_TOKEN bypasses Retry even while 128 handshakes remain half-open
+    // A client carrying a banked NEW_TOKEN gets a Retry while 128 handshakes remain half-open and completes after it
     let mut token_client = harness.start_quic_at(token_config, ipv4_client(250, 54_998));
     send_client_flight(&mut harness.core, &mut token_client, harness.now);
-    let token_replies = drain_server_flight(&mut harness.core, harness.now);
-    assert!(!token_replies.is_empty());
-    assert_ne!(token_replies[0].1[0] & 0xF0, 0xF0);
-    feed_client_packets(&mut token_client, &token_replies, harness.now);
+    let token_retry = drain_server_flight(&mut harness.core, harness.now);
+    assert_eq!(token_retry.len(), 1);
+    assert_eq!(token_retry[0].1[0] & 0xF0, 0xF0);
+    feed_client_packets(&mut token_client, &token_retry, harness.now);
     harness.pump_quic(&mut token_client);
     assert!(!token_client.connection.is_handshaking());
+}
+
+// Catches an Initial past `RETRY_THRESHOLD` that does not claim its address, so one address that echoes `Retry` or
+// spends banked `NEW_TOKEN`s holds every half-open slot and the handshakes of every other address are refused
+#[test]
+fn one_address_past_the_retry_threshold_stops_at_its_connection_cap_and_other_addresses_still_connect() {
+    let per_ip = 8;
+    let mut harness = Harness::with_limits(ServerLimits {
+        max_connections_per_ip: per_ip,
+        max_handshakes_per_ip: 16,
+        ..ServerLimits::default()
+    });
+    let clock = Arc::new(SystemClock);
+    let token_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let source_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 200));
+    let token_config = build_client_quic_config(None, clock.clone(), Arc::default()).unwrap();
+    let mut warm = harness.connect_quic_at(token_config.clone(), SocketAddr::new(token_ip, 54_999));
+    warm.connection.close(harness.now, VarInt::from_u32(0), Bytes::new());
+    harness.pump_quic(&mut warm);
+    harness.now += IDLE_TIMEOUT + HANDSHAKE_WINDOW;
+    harness.core.handle_timeout(harness.now);
+    assert_eq!(harness.core.shared().half_open_quic(), 0);
+
+    let cold_config = build_client_quic_config(None, clock, Arc::default()).unwrap();
+    let mut held = Vec::new();
+    for index in 0..RETRY_THRESHOLD {
+        let mut client = harness.start_quic_at(cold_config.clone(), SocketAddr::new(source_ip, 54_000 + index as u16));
+        send_client_flight(&mut harness.core, &mut client, harness.now);
+        let replies = drain_server_flight(&mut harness.core, harness.now);
+        assert_ne!(replies[0].1[0] & 0xF0, 0xF0, "a Retry at {index}");
+        held.push(client);
+    }
+    for index in RETRY_THRESHOLD..RETRY_THRESHOLD + per_ip {
+        let mut client = harness.start_quic_at(cold_config.clone(), SocketAddr::new(source_ip, 54_000 + index as u16));
+        send_client_flight(&mut harness.core, &mut client, harness.now);
+        let retry = drain_server_flight(&mut harness.core, harness.now);
+        assert_eq!(retry[0].1[0] & 0xF0, 0xF0, "{index}");
+        feed_client_packets(&mut client, &retry, harness.now);
+        send_client_flight(&mut harness.core, &mut client, harness.now);
+        let replies = drain_server_flight(&mut harness.core, harness.now);
+        feed_client_packets(&mut client, &replies, harness.now);
+        assert!(!client.connection.is_closed(), "{index}");
+        held.push(client);
+    }
+    assert_eq!(harness.core.shared().half_open_quic(), RETRY_THRESHOLD + per_ip);
+    let mut past_cap = harness.start_quic_at(cold_config, SocketAddr::new(source_ip, 55_100));
+    for _ in 0..2 {
+        send_client_flight(&mut harness.core, &mut past_cap, harness.now);
+        let replies = drain_server_flight(&mut harness.core, harness.now);
+        feed_client_packets(&mut past_cap, &replies, harness.now);
+    }
+    assert_eq!(harness.core.shared().half_open_quic(), RETRY_THRESHOLD + per_ip);
+
+    let mut token_client = harness.start_quic_at(token_config, SocketAddr::new(token_ip, 55_000));
+    send_client_flight(&mut harness.core, &mut token_client, harness.now);
+    let token_retry = drain_server_flight(&mut harness.core, harness.now);
+    assert_eq!(token_retry[0].1[0] & 0xF0, 0xF0);
+    feed_client_packets(&mut token_client, &token_retry, harness.now);
+    harness.pump_quic(&mut token_client);
+    assert!(!token_client.connection.is_handshaking());
+    assert!(!token_client.connection.is_closed());
 }
 
 #[test]
@@ -1017,6 +1078,16 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
     let mut tcp_client = harness.connect_tcp_at(ipv4_client(51, 57_501)).unwrap();
     for route in rejected_routes {
         let req = build_request(WIRE_OP_QUERY, b"", route.as_bytes(), b"", 0);
+        // A route the check of the client refuses closes its connection, and the folder refuses it on its own
+        if split_route(route).validate().is_err() {
+            for transport in [Transport::Quic, Transport::Tcp] {
+                assert_eq!(harness.ask(transport, &req), Reply::Closed, "{transport:?} {route:?}");
+            }
+            let guard = harness.core.shared().try_acquire_file(None).unwrap();
+            let opened = harness.static_files.open_and_read_first("", route, guard);
+            assert!(opened.is_err(), "{route:?}");
+            continue;
+        }
         assert_eq!(harness.ask_quic(&mut quic_client, &req), not_found, "Quic {route:?}");
         let sid = tcp_client
             .link
@@ -1603,10 +1674,7 @@ fn a_socket_stalled_for_the_idle_timeout_closes_its_connection_while_slow_progre
 
 #[test]
 fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succeed() {
-    let mut harness = Harness::with_limits(ServerLimits {
-        max_memory_bytes: 144 * 1024 * 1024,
-        ..ServerLimits::default()
-    });
+    let mut harness = Harness::with_limits(build_limits_for_cap(144 * 1024 * 1024));
     harness.dir.write("big.bin", &vec![0xA5u8; 2 * STATIC_CHUNK_BYTES]);
     harness
         .dir
@@ -1827,9 +1895,11 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
     while harness.drain_jobs() {}
     assert_eq!(harness.core.shared().open_files(), 128);
 
-    // Validated NEW_TOKEN half-open bursts cap at one quarter of max_connections, preserving TCP admission
+    // Banked NEW_TOKEN half-open bursts stop at the Retry threshold, half of one quarter of max_connections on a server
+    // this small, preserving TCP admission
+    let max_connections = 8;
     let mut quarter_harness = Harness::with_limits(ServerLimits {
-        max_connections: 8,
+        max_connections,
         max_connections_per_ip: 8,
         max_handshakes_per_ip: 16,
         ..ServerLimits::default()
@@ -1856,7 +1926,10 @@ fn per_ip_file_and_memory_shares_isolate_saturated_ip_while_honest_clients_succe
         let _ = drain_server_flight(&mut quarter_harness.core, quarter_harness.now);
         banked_clients.push(client);
     }
-    assert_eq!(quarter_harness.core.shared().half_open_quic(), 2);
+    assert_eq!(
+        quarter_harness.core.shared().half_open_quic(),
+        RETRY_THRESHOLD.min(max_connections / 4 / 2)
+    );
     assert!(quarter_harness.connect_tcp_at(ipv4_client(141, 58_770)).is_some());
 }
 
@@ -1914,10 +1987,7 @@ fn deferred_stop_on_in_flight_disk_job_holds_stream_slot_until_completion_on_qui
 
 #[test]
 fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
-    let mut mem_harness = Harness::with_limits(ServerLimits {
-        max_memory_bytes: 96 * 1024,
-        ..ServerLimits::default()
-    });
+    let mut mem_harness = Harness::with_limits(build_limits_for_cap(96 * 1024));
     let two_chunks = vec![0x3Cu8; 2 * STATIC_CHUNK_BYTES];
     mem_harness.dir.write("two.bin", &two_chunks);
     mem_harness.dir.write("small.txt", b"small-ok");
@@ -2067,10 +2137,7 @@ fn paused_reads_dispatch_ahead_of_paused_opens_when_memory_recovers() {
 
 #[test]
 fn a_release_under_the_cap_wakes_the_thread_in_the_credit_pause_and_the_thread_of_each_head_and_no_other() {
-    let limits = ServerLimits {
-        max_memory_bytes: 1024,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(1024);
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
     let mut polls = register_polls(&shared, TEST_IO_WORKERS);
     let mut guard = shared.admit_tcp(IpKey::from_ip(CLIENT.ip()), Instant::now()).unwrap();
@@ -2204,7 +2271,10 @@ fn tcp_stops_at_the_cap_of_the_open_file_limit_while_quic_still_admits() {
     let next = IpKey::V4(u32::MAX);
     assert_eq!(shared.admit_tcp(next, now).err(), Some(RejectionReason::MaxConnections));
     assert_eq!(shared.active_connections(), sizing.max_links);
-    assert!(matches!(shared.admit_quic(next, false, now), QuicDecision::Accept(_)));
+    assert!(matches!(
+        shared.admit_quic(next, AddressValidation::Unvalidated, now),
+        QuicDecision::Accept(_)
+    ));
 
     guards.pop();
     assert!(shared.admit_tcp(next, now).is_ok());
@@ -2212,10 +2282,7 @@ fn tcp_stops_at_the_cap_of_the_open_file_limit_while_quic_still_admits() {
 
 #[test]
 fn a_connection_at_the_memory_share_of_its_ip_is_refused_as_per_ip_memory_on_both_transports() {
-    let limits = ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(64 << 20);
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
     let now = Instant::now();
     let ip = IpKey::V4(5);
@@ -2225,7 +2292,7 @@ fn a_connection_at_the_memory_share_of_its_ip_is_refused_as_per_ip_memory_on_bot
     let refused = shared.admit_tcp(ip, now).err();
     assert_eq!(refused, Some(RejectionReason::PerIpMemory));
     assert!(matches!(
-        shared.admit_quic(ip, true, now),
+        shared.admit_quic(ip, AddressValidation::Token, now),
         QuicDecision::Refuse(RejectionReason::PerIpMemory)
     ));
     shared.record_rejection(0, refused.unwrap(), now);
@@ -2237,10 +2304,7 @@ fn a_connection_at_the_memory_share_of_its_ip_is_refused_as_per_ip_memory_on_bot
 
 #[test]
 fn a_new_ip_connects_at_a_full_memory_counter_and_an_ip_at_its_share_stays_out_on_both_transports() {
-    let limits = ServerLimits {
-        max_memory_bytes: 96 * 1024,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(96 * 1024);
     let list = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
     let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -2530,8 +2594,8 @@ fn an_upload_admitted_at_once_whose_head_and_first_bytes_fill_its_stream_window_
 }
 
 // Catches an open request half charged past the bytes it read, which lets a few addresses fill the counter of the
-// server with grants, an address that holds more than its 512 slots over its connections on either transport, and a
-// slot that a closed request half keeps. A
+// server with grants, an address that holds more than the windows of one connection over its connections on either
+// transport, and a slot that a closed request half keeps. A
 // stream whose next byte the client holds back leaves the server in the state of a hole at that byte, which the client
 // of the harness cannot keep, since its loss recovery fills it
 #[test]
@@ -2541,7 +2605,6 @@ fn the_streams_of_an_address_on_its_most_connections_hold_its_slots_and_are_char
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     harness.dir.write("small.txt", b"small");
     let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
-    let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
     let action = build_request(WIRE_OP_ACTION, b"", b"/up", b"", 1);
     let query = build_request(WIRE_OP_QUERY, b"", b"/absent.txt", b"", 0);
     let rows: [&[u8]; 3] = [&action, &query, &query[..4]];
@@ -2556,7 +2619,7 @@ fn the_streams_of_an_address_on_its_most_connections_hold_its_slots_and_are_char
         assert!(charged <= bytes.len(), "{charged} for {bytes:?}");
     }
 
-    let slots = (harness.core.shared().rules().ip_cap / 2 / window).min(512);
+    let slots = harness.core.shared().ip_request_window_cap();
     let connections = ServerLimits::default().max_connections_per_ip;
     let mut clients: Vec<QuicClient> = (0..connections)
         .map(|at| harness.connect_quic_at(config.clone(), ipv4_client(77, 51_000 + at as u16)))
@@ -2578,7 +2641,7 @@ fn the_streams_of_an_address_on_its_most_connections_hold_its_slots_and_are_char
         send_held_acks(&mut harness, client);
     }
     let charged = harness.core.shared().collect_counters().ip_memory() - before;
-    assert_eq!((slots, charged), (512, slots * rows[2].len()));
+    assert_eq!((slots, charged), (MUX_MAX_STREAMS, slots * rows[2].len()));
     let refused = (streams.iter())
         .filter(|&&(at, stream)| read_reset_code(&mut clients[at], stream) == Some(VarInt::from_u32(ERR_BUSY)))
         .count();
@@ -2735,16 +2798,13 @@ fn four_uploads_of_16_mib_cancelled_behind_one_address_leave_its_share_empty_and
 #[test]
 fn small_uploads_whose_fin_is_held_keep_their_slots_and_the_stream_past_them_gets_busy() {
     let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
-    let limits = ServerLimits {
-        max_memory_bytes: 32 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(32 << 20);
     let mut harness = Harness::with_router(limits, router);
-    let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
-    let slots = harness.core.shared().rules().ip_cap / 2 / window;
+    let slots = harness.core.shared().ip_request_window_cap();
     let head = build_request(WIRE_OP_ACTION, b"", b"/up", b"", 1);
+    let connections = slots / MUX_MAX_STREAMS + 1;
     let mut busy = 0;
-    for at in 0..slots / MUX_MAX_STREAMS + 1 {
+    for at in 0..connections {
         let mut client = harness.connect_tcp_at(ipv4_client(80, 51_000 + at as u16)).unwrap();
         for _ in 0..MUX_MAX_STREAMS {
             let mux = client.link.mux_mut();
@@ -2755,21 +2815,17 @@ fn small_uploads_whose_fin_is_held_keep_their_slots_and_the_stream_past_them_get
             .filter(|event| matches!(event, MuxEvent::Reset { code, .. } if *code == ERR_BUSY))
             .count();
     }
-    assert_eq!((slots, busy), (128, MUX_MAX_STREAMS));
+    assert_eq!(busy, connections * MUX_MAX_STREAMS - slots);
 }
 
 // Catches a request half closed in a batch whose slot waits for the next `sync_memory`, so the next stream of the same
 // batch finds the address at its cap and gets `Busy`
 #[test]
 fn a_refused_request_gives_its_slot_to_the_next_stream_of_the_same_batch() {
-    let limits = ServerLimits {
-        max_memory_bytes: 32 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(32 << 20);
     let mut harness = Harness::with_limits(limits);
     harness.dir.write("small.txt", b"small");
-    let window = MUX_INITIAL_REQ_STREAM_CREDIT as usize;
-    let slots = harness.core.shared().rules().ip_cap / 2 / window;
+    let slots = harness.core.shared().ip_request_window_cap();
     let query = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
     let mut held = harness.connect_tcp_at(ipv4_client(81, 51_000)).unwrap();
     for _ in 0..slots - 1 {
@@ -2790,11 +2846,27 @@ fn a_refused_request_gives_its_slot_to_the_next_stream_of_the_same_batch() {
     );
 }
 
-// Catches a server without a pool of request windows, where addresses under their own caps together grant windows past
-// what the connections of the server held before, a pool that keeps a slot after its FIN, and a pool under the slots of
-// one address, which refuses streams on a server of one connection
+// Catches request windows sized apart from the memory cap, which held 2 GiB of unread bytes beside a counter of
+// 512 MiB at the defaults, and a counter whose cap leaves the windows out of the memory cap
 #[test]
-fn the_request_windows_of_all_addresses_share_a_pool_of_8_per_connection_and_one_connection_keeps_its_128_streams() {
+fn the_request_windows_and_the_counter_together_stay_within_the_memory_cap() {
+    for mib in [1, 17, 32, 512, 1536] {
+        let limits = ServerLimits {
+            max_memory_bytes: mib << 20,
+            ..ServerLimits::default()
+        };
+        let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
+        let windows = shared.max_request_windows() * MUX_INITIAL_REQ_STREAM_CREDIT as usize;
+        assert_eq!(windows, limits.max_memory_bytes / 8, "{mib} MiB");
+        assert_eq!(windows + shared.rules().cap, limits.max_memory_bytes, "{mib} MiB");
+    }
+}
+
+// Catches addresses under their own caps that together hold windows past the eighth of the memory cap, a pool that
+// keeps a slot after its FIN, and a pool under the windows of one connection, which refuses streams on a server of one
+// connection
+#[test]
+fn the_request_windows_of_all_addresses_share_an_eighth_of_the_memory_cap_and_one_connection_keeps_its_128_streams() {
     let partial = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
     let open_partial = |harness: &mut Harness, client: &mut TcpClient, count: usize| {
         let streams: Vec<u32> = (0..count)
@@ -2810,22 +2882,21 @@ fn the_request_windows_of_all_addresses_share_a_pool_of_8_per_connection_and_one
         (streams, busy)
     };
     let limits = ServerLimits {
-        max_connections: 64,
-        max_connections_per_ip: 2,
+        max_memory_bytes: 128 << 20,
         ..ServerLimits::default()
     };
     let mut harness = Harness::with_limits(limits);
     harness.dir.write("small.txt", b"small");
+    let full = harness.core.shared().max_request_windows() / MUX_MAX_STREAMS;
     let mut held = Vec::new();
-    for host in [82, 83] {
-        for port in 0..2 {
-            let mut client = harness.connect_tcp_at(ipv4_client(host, 51_000 + port)).unwrap();
-            let (streams, busy) = open_partial(&mut harness, &mut client, MUX_MAX_STREAMS);
-            assert_eq!(busy, 0, "{host}");
-            held.push((client, streams));
-        }
+    for at in 0..full {
+        let host = 82 + at as u8;
+        let mut client = harness.connect_tcp_at(ipv4_client(host, 51_000)).unwrap();
+        let (streams, busy) = open_partial(&mut harness, &mut client, MUX_MAX_STREAMS);
+        assert_eq!(busy, 0, "{host}");
+        held.push((client, streams));
     }
-    let mut late = harness.connect_tcp_at(ipv4_client(84, 51_000)).unwrap();
+    let mut late = harness.connect_tcp_at(ipv4_client(82 + full as u8, 51_000)).unwrap();
     assert_eq!(open_partial(&mut harness, &mut late, 1).1, 1);
     let (client, streams) = &mut held[0];
     (client.link.mux_mut()).send_data(streams[0], Bytes::copy_from_slice(&partial[4..]), true);
@@ -2973,10 +3044,7 @@ fn an_early_burst_without_a_client_finished_buffers_the_minimum_send_window() {
 fn a_quic_peer_that_stops_acknowledging_holds_twice_its_congestion_window_up_to_the_send_window_of_the_server() {
     let mib = 1 << 20;
     for (memory, is_capped) in [(ServerLimits::default().max_memory_bytes, false), (6 * mib, true)] {
-        let mut harness = Harness::with_limits(ServerLimits {
-            max_memory_bytes: memory,
-            ..ServerLimits::default()
-        });
+        let mut harness = Harness::with_limits(build_limits_for_cap(memory));
         let max = harness.core.shared().max_send_window();
         let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
         let mut client = harness.connect_quic(config);

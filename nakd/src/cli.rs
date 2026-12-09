@@ -524,7 +524,7 @@ fn format_help(binary: &str, has_colors: bool) -> String {
     let _ = writeln!(help, "{}", paint("LIMITS", HEADING_STYLE, has_colors));
     let _ = writeln!(
         help,
-        "      {} <MiB>                Maximum server buffer memory in MiB (default: {DEFAULT_MAX_MEMORY_MIB})",
+        "      {} <MiB>                Maximum memory of buffers and request windows in MiB, an eighth for the windows (default: {DEFAULT_MAX_MEMORY_MIB})",
         flag("--max-memory")
     );
     let _ = writeln!(
@@ -580,7 +580,7 @@ fn format_backend_help(binary: &str, has_colors: bool) -> String {
     let _ = writeln!(help, "{}", paint("LIMITS", HEADING_STYLE, has_colors));
     let _ = writeln!(
         help,
-        "      {} <MiB>         Maximum server buffer memory in MiB (default: {DEFAULT_MAX_MEMORY_MIB})",
+        "      {} <MiB>         Maximum memory of buffers and request windows in MiB, an eighth for the windows (default: {DEFAULT_MAX_MEMORY_MIB})",
         flag("--max-memory")
     );
     let _ = writeln!(

@@ -704,7 +704,8 @@ impl Exchange {
     // in their `MemoryGuard`, so those states do not add to this sum and their bytes count once. The head and the buffer
     // of a parked body stay outside the counter inside the window of its stream, as the unread bytes of a QUIC stream
     // do, so its need stays its charged head with its whole body. A granted window counts only for the bytes that used
-    // it, and the slots of `RequestWindowSlot` bound the windows granted
+    // it, and the slots of `RequestWindowSlot` bound the windows granted to one eighth of `max_memory_bytes`, which the
+    // cap of the counter leaves out
     fn heap_bytes(&self) -> usize {
         let flow = match &self.body_flow {
             BodyFlow::InFlight(_) => STATIC_CHUNK_BYTES,
@@ -1382,11 +1383,15 @@ fn validate_early_flag(flags: u16, is_early: bool, origin: Origin) -> Result<(),
     Ok(())
 }
 
+// @SECURITY A path passes the route check of the client without a fragment, so `--static`, the catalog, the router
+// and `--upstream` match one form of it and a backend does not resolve a `..` past the prefix it was matched on
 fn parse_path(bytes: &[u8]) -> Result<&str, Violation> {
-    core::str::from_utf8(bytes)
-        .ok()
-        .filter(|path| path.starts_with('/'))
-        .ok_or(Violation)
+    let path = core::str::from_utf8(bytes).map_err(|_| Violation)?;
+    let parts = split_route(path);
+    if !path.starts_with('/') || parts.fragment.is_some() || parts.validate().is_err() {
+        return Err(Violation);
+    }
+    Ok(path)
 }
 
 fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {

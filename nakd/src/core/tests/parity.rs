@@ -15,7 +15,7 @@ use crate::limits::{OpenFileGuard, RouterJobSlot};
 use crate::router::{AppError, Reply as RouteReply};
 use crate::startup::BackendOptions;
 use crate::stream::StreamWriter;
-use crate::test_support::{LoopSocket, build_test_backend, flush_ready_links};
+use crate::test_support::{LoopSocket, build_limits_for_cap, build_test_backend, flush_ready_links};
 
 const STOP_CODE: u32 = 77;
 const RESET_CODE: u32 = 55;
@@ -1274,10 +1274,7 @@ fn build_scenarios() -> Vec<Scenario> {
     let meta_at = build_meta(b"k", &vec![b'v'; MAX_SQE_META_BYTES - 5]);
     let meta_past = build_meta(b"k", &vec![b'v'; MAX_SQE_META_BYTES - 4]);
     let upstream_ok: &[Act] = &[SendAll, Dial, WriteUp, FeedUp(Small), Read];
-    let cap_of_1m = ServerLimits {
-        max_memory_bytes: MIB1,
-        ..ServerLimits::default()
-    };
+    let cap_of_1m = build_limits_for_cap(MIB1);
     #[rustfmt::skip]
     let one_offs = [
         Scenario::new("idle connection keepalive 130s",                          build_query(b"", b"/f1.bin"),                                          &[Advance(130), SendAll, Read]),

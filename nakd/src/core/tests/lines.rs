@@ -14,7 +14,7 @@ use super::*;
 use crate::limits::clock::WINDOW_LEN;
 use crate::limits::{BODY_TIMEOUT, GrantKind, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{Reply as RouteReply, RouteBound};
-use crate::test_support::NOW;
+use crate::test_support::{NOW, build_limits_for_cap};
 
 const STALLED_REPLY: usize = 16 << 20;
 const OLDER_BODY: usize = 1 << 20;
@@ -32,10 +32,7 @@ const HELD_PEERS_PER_ADDRESS: u16 = 32;
 #[test]
 fn two_releases_past_the_value_of_one_head_wake_its_thread_once_and_a_head_that_still_waits_after_its_try_wakes_on_the_next()
  {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 1024,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(1024));
     let mut holder = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     holder.sync_memory(1100, 0);
     let head = park_in_server_line(&shared, 1, IpKey::V4(9), AskTest::Read);
@@ -60,10 +57,7 @@ fn two_releases_past_the_value_of_one_head_wake_its_thread_once_and_a_head_that_
 
 #[test]
 fn a_release_before_the_second_read_of_an_install_or_after_its_bit_wakes_the_thread_of_the_head() {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 1024,
-        ..ServerLimits::default()
-    });
+    let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(1024));
     let mut holder = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
     holder.sync_memory(1100, 0);
     holder.sync_memory(1000, 0);
@@ -97,10 +91,7 @@ fn a_read_beside_16_mib_waiting_at_24_mib_wakes_at_27_5_mib_and_a_start_of_16_mi
         ),
     ];
     for (cap, used, waiting, test, freed) in cases {
-        let (mut polls, shared) = build_shared_with_polls(ServerLimits {
-            max_memory_bytes: cap,
-            ..ServerLimits::default()
-        });
+        let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(cap));
         let gate = test.gate();
         let mut holder = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
         holder.sync_memory(used, waiting);
@@ -124,10 +115,7 @@ fn the_wake_values_of_a_head_equal_its_test_on_random_states_of_the_cap_the_need
     };
     let mut passes = [0; WAKE_KINDS];
     for state in 0..WAKE_STATES {
-        let limits = ServerLimits {
-            max_memory_bytes: (17 << 20) + draw(983 << 20),
-            ..ServerLimits::default()
-        };
+        let limits = build_limits_for_cap((17 << 20) + draw(983 << 20));
         let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
         let cap = limits.max_memory_bytes;
         let need = draw(MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_BYTES);
@@ -599,13 +587,7 @@ fn a_thread_whose_pass_frees_16_mib_leaves_them_to_the_small_head_of_another_thr
         let router = Router::new()
             .query("/big", |_| Ok(RouteReply::bytes(vec![7u8; STALLED_REPLY])))
             .action("/up", |_| Ok(RouteReply::text("up")));
-        let mut harness = Harness::with_router(
-            ServerLimits {
-                max_memory_bytes: 64 << 20,
-                ..ServerLimits::default()
-            },
-            router,
-        );
+        let mut harness = Harness::with_router(build_limits_for_cap(64 << 20), router);
         let shared = harness.core.shared().clone();
         let cap = shared.rules().cap;
         let mut polls = register_polls(&shared, TEST_IO_WORKERS);
@@ -676,10 +658,7 @@ fn an_address_that_refuses_its_front_ask_holds_its_younger_ask_of_that_thread_wi
     let open = |body_len: usize| build_request(WIRE_OP_ACTION, b"", b"/up", b"", body_len as u32);
     for transport in [Transport::Quic, Transport::Tcp] {
         let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
-        let limits = ServerLimits {
-            max_memory_bytes: 64 << 20,
-            ..ServerLimits::default()
-        };
+        let limits = build_limits_for_cap(64 << 20);
         let mut harness = Harness::with_router(limits, router);
         let shared = harness.core.shared().clone();
         let cap = shared.rules().cap;
@@ -714,11 +693,10 @@ fn an_address_that_refuses_its_front_ask_holds_its_younger_ask_of_that_thread_wi
 #[test]
 fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_quic_and_in_the_credit_pause_on_tcp() {
     let limits = ServerLimits {
-        max_memory_bytes: 512 << 20,
         max_connections: 16_384,
         max_connections_per_ip: 64,
         max_handshakes_per_ip: 128,
-        ..ServerLimits::default()
+        ..build_limits_for_cap(512 << 20)
     };
     for transport in [Transport::Quic, Transport::Tcp] {
         let mut harness = Harness::with_router(limits, Router::new());
@@ -851,10 +829,7 @@ fn an_ask_held_at_its_address_is_served_at_the_next_tick_once_the_bound_of_its_r
             };
             Ok(RouteReply::bytes(vec![3u8; len]))
         });
-        let limits = ServerLimits {
-            max_memory_bytes: 128 << 20,
-            ..ServerLimits::default()
-        };
+        let limits = build_limits_for_cap(128 << 20);
         let mut harness = Harness::with_router(limits, router);
         let shared = harness.core.shared().clone();
         let ip_cap = shared.rules().ip_cap;
@@ -889,10 +864,7 @@ fn an_ask_held_at_its_address_is_served_at_the_next_tick_once_the_bound_of_its_r
 #[test]
 fn a_job_that_raises_the_bound_of_a_route_past_half_the_cap_and_drops_its_slot_between_the_stores_of_an_install_and_its_bit_lets_the_head_pass_there()
  {
-    let (_polls, shared) = build_shared_with_polls(ServerLimits {
-        max_memory_bytes: 24 << 20,
-        ..ServerLimits::default()
-    });
+    let (_polls, shared) = build_shared_with_polls(build_limits_for_cap(24 << 20));
     let cap = shared.rules().cap;
     let jobs: Vec<_> = std::iter::from_fn(|| shared.try_acquire_router_job(None, STATIC_CHUNK_BYTES).ok()).collect();
     let mut holder = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
@@ -1431,10 +1403,7 @@ fn build_raised_large_harness() -> Harness {
             Ok(RouteReply::bytes(vec![3u8; len]))
         })
         .query("/small", |_| Ok(RouteReply::text("small")));
-    let limits = ServerLimits {
-        max_memory_bytes: 128 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(128 << 20);
     let mut harness = Harness::with_router(limits, router);
     let mut raiser = Client::connect_at(&mut harness, Transport::Quic, ipv4_client(40, 50_000));
     raiser.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/large", b"", 0));

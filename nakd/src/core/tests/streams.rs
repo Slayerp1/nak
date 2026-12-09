@@ -9,6 +9,7 @@ use super::upstreams::{Client, Link};
 use super::*;
 use crate::router::{AppError, Reply as RouteReply};
 use crate::stream::{SendError, StreamWriter};
+use crate::test_support::build_limits_for_cap;
 
 const QUEUE_BYTES: usize = 512 * 1024;
 const ROOMS: usize = 130;
@@ -99,13 +100,7 @@ fn a_writer_refuses_an_oversized_message_and_a_full_queue_and_takes_a_chunk_of_z
 fn a_writer_answers_busy_while_the_gates_are_closed_and_sends_while_its_ip_holds_a_reserved_16_mib_body() {
     let hub = Hub::default();
     let router = build_hub_router(&hub).action("/upload", |_| Ok(RouteReply::text("ok")));
-    let mut harness = Harness::with_router(
-        ServerLimits {
-            max_memory_bytes: 64 << 20,
-            ..ServerLimits::default()
-        },
-        router,
-    );
+    let mut harness = Harness::with_router(build_limits_for_cap(64 << 20), router);
     let cap = harness.core.shared().rules().cap;
     assert_eq!(
         harness.core.shared().rules().ip_cap,
@@ -316,13 +311,7 @@ fn a_burst_of_pushes_sends_one_stream_ready_and_a_push_after_the_drain_sends_a_s
 fn a_writer_reads_busy_while_its_client_holds_back_its_acks_long_before_two_mib_of_one_byte_chunks() {
     let cap = 1 << 20;
     let hub = Hub::default();
-    let mut harness = Harness::with_router(
-        ServerLimits {
-            max_memory_bytes: cap,
-            ..ServerLimits::default()
-        },
-        build_hub_router(&hub),
-    );
+    let mut harness = Harness::with_router(build_limits_for_cap(cap), build_hub_router(&hub));
     let mut client =
         harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     open_quic_room(&mut harness, &mut client);

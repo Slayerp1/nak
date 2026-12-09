@@ -19,7 +19,7 @@ use nak_pack::{
 use nak_transport::{DelegationCheckError, VerifiedDelegation, format_utc, verify_delegation};
 
 use crate::catalog::{Catalog, read_single_file_stem};
-use crate::limits::MIN_IP_MEMORY;
+use crate::limits::{MIN_IP_MEMORY, calculate_memory_split};
 use crate::os::raise_open_file_limit;
 use crate::static_files::StaticFiles;
 use crate::upstream::Upstreams;
@@ -65,7 +65,8 @@ const NOFILE_HINT: &str = "LimitNOFILE= in a systemd unit, ulimit -n in a shell"
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ServerLimits {
-    /// Maximum counted heap buffer memory in bytes across the server.
+    /// Maximum memory in bytes of the counted buffers of the server with the unread bytes of its request windows,
+    /// which take one eighth of it.
     pub max_memory_bytes       : usize,
     /// Maximum concurrent QUIC and TCP connections across the server.
     pub max_connections        : usize,
@@ -161,7 +162,8 @@ pub struct BackendOptions {
     /// Listener address in the same form as `--upstream`, either a loopback IP with its port (`127.0.0.1:9001`,
     /// `[::1]:9001`, or port `0` for an OS-assigned ephemeral port) or `unix:/absolute/path` on Unix.
     pub listen: String,
-    /// Maximum counted heap buffer memory in bytes across the backend process.
+    /// Maximum memory in bytes of the counted buffers of the backend with the unread bytes of its request windows,
+    /// which take one eighth of it.
     pub max_memory_bytes: usize,
     /// Maximum counted heap buffer memory in bytes per `nak-client-ip` (or IPv6 `/56` prefix). `None` gives each
     /// address one eighth of `max_memory_bytes`, floored at `16 MiB + 64 KiB` (clamped to `max_memory_bytes`).
@@ -502,9 +504,12 @@ impl ServerSizing {
         open_file_limit: Option<u64>,
         router_workers: usize,
     ) -> Result<Self, String> {
+        // The share is a part of the counter, so an address of a backend holds `ip_memory_bytes` up to the counter
         let address_share = AddressShare {
             num: limits.ip_memory_bytes,
-            den: limits.server.max_memory_bytes,
+            den: calculate_memory_split(limits.server.max_memory_bytes)
+                .counter_cap
+                .max(1),
         };
         Self::build(
             &limits.server,

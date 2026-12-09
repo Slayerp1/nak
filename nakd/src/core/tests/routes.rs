@@ -14,7 +14,7 @@ use crate::limits::{BODY_TIMEOUT, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{AppError, Reply as RouteReply};
 use crate::startup::{DEFAULT_MAX_MEMORY_MIB, ServerSizing};
 use crate::stream::StreamWriter;
-use crate::test_support::NOW;
+use crate::test_support::{NOW, build_limits_for_cap};
 
 #[test]
 fn an_early_stream_without_its_flag_closes_and_a_flagged_stream_after_the_handshake_is_served() {
@@ -147,13 +147,7 @@ fn a_short_fin_closes_before_the_handler_runs_and_a_byte_past_the_body_closes_af
 #[test]
 fn a_body_past_the_cap_gets_request_too_large_with_a_stop_and_its_handler_does_not_run() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut harness = Harness::with_router(
-        ServerLimits {
-            max_memory_bytes: 8 << 20,
-            ..ServerLimits::default()
-        },
-        build_counted_post(&calls),
-    );
+    let mut harness = Harness::with_router(build_limits_for_cap(8 << 20), build_counted_post(&calls));
     let head = build_request(WIRE_OP_ACTION, b"", b"/post", b"", MAX_SQE_SEND_BYTES_PER_FRAME);
     let too_large = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_REQUEST_TOO_LARGE));
 
@@ -191,13 +185,7 @@ fn a_body_past_the_cap_gets_request_too_large_with_a_stop_and_its_handler_does_n
 #[test]
 fn partial_bodies_at_the_global_cap_leave_an_honest_upload_able_to_finish() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut harness = Harness::with_router(
-        ServerLimits {
-            max_memory_bytes: 2 << 20,
-            ..ServerLimits::default()
-        },
-        build_counted_post(&calls),
-    );
+    let mut harness = Harness::with_router(build_limits_for_cap(2 << 20), build_counted_post(&calls));
     harness.dir.write("big.bin", &vec![0x42u8; 4 * STATIC_CHUNK_BYTES]);
     let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut partial = harness.connect_quic_at(config.clone(), ipv4_client(1, 51_100));
@@ -676,10 +664,7 @@ fn a_router_job_cancelled_before_a_router_thread_takes_it_leaves_no_job_out_and_
 
 #[test]
 fn a_second_job_of_16_mib_waits_on_the_memory_of_its_ip() {
-    let limits = ServerLimits {
-        max_memory_bytes: 128 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(128 << 20);
     let router = Router::new().query("/q", |_| Ok(RouteReply::text("q")));
     let sizing = ServerSizing::calculate(&limits, 1, 2, 64, None, router.calculate_workers(64), 0).unwrap();
     let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
@@ -699,10 +684,7 @@ fn a_second_job_of_16_mib_waits_on_the_memory_of_its_ip() {
 fn an_ip_that_does_not_read_runs_one_job_per_router_slot_and_the_next_ones_wait_at_the_gate_until_it_reads() {
     let reply_len = MAX_SQE_RECV_BYTES as usize;
     let router = Router::new().query("/big", move |_| Ok(RouteReply::bytes(vec![7u8; reply_len])));
-    let limits = ServerLimits {
-        max_memory_bytes: 128 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(128 << 20);
     let mut harness = Harness::with_router(limits, router);
     let ip_cap = harness.core.shared().rules().ip_cap;
     let slots = build_test_sizing(&limits).max_router_jobs;
@@ -780,10 +762,7 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
 {
     let bound = MAX_SQE_RECV_BYTES as usize;
     let now = Instant::now();
-    let limits = ServerLimits {
-        max_memory_bytes: 30 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(30 << 20);
     let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
     let uploader = shared.admit_tcp(IpKey::V4(1), now).unwrap();
     let querier = shared.admit_tcp(IpKey::V4(2), now).unwrap();
@@ -804,10 +783,7 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
     );
 
     for memory_mib in [24, 128, 200] {
-        let limits = ServerLimits {
-            max_memory_bytes: memory_mib << 20,
-            ..ServerLimits::default()
-        };
+        let limits = build_limits_for_cap(memory_mib << 20);
         let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
         let peer = shared.admit_tcp(IpKey::V4(3), now).unwrap();
         let upload = peer.try_acquire_body(24 + bound);
@@ -823,10 +799,7 @@ fn a_query_with_a_bound_of_half_the_cap_passes_alone_beside_an_upload_in_transit
 fn the_first_large_reply_of_a_route_passes_the_cap_by_its_excess_once_and_the_next_job_reserves_its_bucket() {
     let reply_len = MAX_SQE_RECV_BYTES as usize;
     let router = Router::new().query("/big", move |_| Ok(RouteReply::bytes(vec![7u8; reply_len])));
-    let limits = ServerLimits {
-        max_memory_bytes: 64 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(64 << 20);
     let mut harness = Harness::with_router(limits, router);
     let shared = harness.core.shared().clone();
     let cap = shared.rules().cap;
@@ -974,10 +947,7 @@ fn a_stream_route_frees_its_reservation_when_its_closure_returns_and_an_app_erro
 #[test]
 fn large_routes_reserve_half_of_the_cap_at_most_and_leave_the_other_half_to_transfers() {
     let bound = MAX_SQE_RECV_BYTES as usize;
-    let limits = ServerLimits {
-        max_memory_bytes: 256 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(256 << 20);
     let sizing = ServerSizing::calculate(&limits, 1, 2, 16, None, 16, 0).unwrap();
     assert!(sizing.max_router_jobs * bound >= limits.max_memory_bytes);
     let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
@@ -1004,10 +974,7 @@ fn large_routes_reserve_half_of_the_cap_at_most_and_leave_the_other_half_to_tran
 fn the_jobs_at_the_first_large_reply_of_a_route_follow_the_router_slots() {
     let reply_len = 1 << 20;
     let router = Router::new().query("/grow", move |_| Ok(RouteReply::bytes(vec![5u8; reply_len])));
-    let limits = ServerLimits {
-        max_memory_bytes: 32 << 20,
-        ..ServerLimits::default()
-    };
+    let limits = build_limits_for_cap(32 << 20);
     let slots = build_test_sizing(&limits).max_router_jobs;
     let mut harness = Harness::with_router(limits, router);
     let shared = harness.core.shared().clone();
@@ -1104,10 +1071,7 @@ fn small_handlers_run_on_every_router_thread_at_once_beside_a_file_and_an_upload
     let router = Router::new().query("/q", |_| Ok(RouteReply::text("q")));
     let workers = router.calculate_workers(16);
     for memory_mib in [256, DEFAULT_MAX_MEMORY_MIB] {
-        let limits = ServerLimits {
-            max_memory_bytes: memory_mib << 20,
-            ..ServerLimits::default()
-        };
+        let limits = build_limits_for_cap(memory_mib << 20);
         let sizing = ServerSizing::calculate(&limits, 1, 2, 16, None, workers, 0).unwrap();
         let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
         let now = Instant::now();

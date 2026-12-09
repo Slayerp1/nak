@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::thread;
 
+use super::devtools::{DEVTOOLS_CORNER, DEVTOOLS_LEFT_EDGE, DEVTOOLS_TOP_EDGE};
 use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
 use super::*;
 use crate::console::LineKind;
@@ -8746,6 +8747,68 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     buffers.draw(&mut shell);
     assert_eq!(shell.find_view_under_pointer(), Some(1));
     assert_eq!(read_thumb_width(&shell, &buffers, 1), SCROLLBAR_THUMB_PX);
+}
+
+// Catches an edge of DevTools that a press does not drag, a drag that loses its cursor or its lit line once the pointer
+// leaves the strip, a panel past the window under the bar, a corner that moves one edge, and a panel that keeps its
+// dragged size in a window too small for it.
+#[test]
+fn a_drag_of_an_edge_of_devtools_sizes_the_panel_inside_the_window_and_keeps_the_edge_lit() {
+    let count_lit_lines = |shell: &Shell| {
+        let elements = shell.shell_solver.elements();
+        let strip = elements
+            .iter()
+            .position(|element| element.id == DEVTOOLS_LEFT_EDGE)
+            .unwrap();
+        let panel = elements[strip].parent_index;
+        (elements.iter())
+            .filter(|element| element.parent_index == panel && element.bg_color == Theme::MOCHA.primary)
+            .count()
+    };
+    let move_pointer = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        buffers.draw(shell);
+        buffers.draw(shell);
+    };
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_licenses_panes(0);
+    shell.devtools.visible = true;
+    buffers.draw(&mut shell);
+    let least = shell.devtools.size;
+    let most = [1280 - 16, 800 - 32 - 16];
+    let edges = [
+        (DEVTOOLS_LEFT_EDGE, CursorIcon::ColResize, [true, false], 1),
+        (DEVTOOLS_TOP_EDGE, CursorIcon::RowResize, [false, true], 1),
+        (DEVTOOLS_CORNER, CursorIcon::NwseResize, [true, true], 2),
+    ];
+    for (id, cursor, moves, lit_lines) in edges {
+        shell.devtools.size = least;
+        buffers.draw(&mut shell);
+        let strip = find_shell_rect(&shell, id).unwrap();
+        let grab = [strip.x + strip.w / 2, strip.y + strip.h / 2];
+        move_pointer(&mut shell, &mut buffers, grab);
+        assert_eq!(shell.shell_hot_id, id);
+        assert_eq!(shell.pick_cursor_icon(false), cursor);
+        assert_eq!(count_lit_lines(&shell), lit_lines);
+        press_left(&mut shell);
+        let step = moves.map(|moved| if moved { 50 } else { 0 });
+        move_pointer(&mut shell, &mut buffers, [grab[0] - step[0], grab[1] - step[1]]);
+        let grown: [i32; 2] = array::from_fn(|axis| i32::from(least[axis]) + step[axis]);
+        assert_eq!(shell.devtools.size.map(i32::from), grown);
+        move_pointer(&mut shell, &mut buffers, [grab[0] + 200, grab[1] + 200]);
+        assert_eq!(shell.pick_cursor_icon(false), cursor);
+        assert_eq!(count_lit_lines(&shell), lit_lines);
+        assert_eq!(shell.devtools.size, least);
+        move_pointer(&mut shell, &mut buffers, [-2000, -2000]);
+        let widest: [u16; 2] = array::from_fn(|axis| if moves[axis] { most[axis] } else { least[axis] });
+        assert_eq!(shell.devtools.size, widest);
+        assert!(release_left(&mut shell));
+    }
+    buffers.draw_at(&mut shell, 800, 600);
+    let top = find_shell_rect(&shell, DEVTOOLS_TOP_EDGE).unwrap();
+    let left = find_shell_rect(&shell, DEVTOOLS_LEFT_EDGE).unwrap();
+    assert_eq!([top.w, left.h], [800 - 16, 600 - 32 - 16]);
+    assert_eq!(shell.devtools.size, most);
 }
 
 // Catches the point of three views where the shorter divider ends on the longer one, which a drag would move by one cut.

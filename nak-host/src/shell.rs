@@ -57,8 +57,8 @@ use crate::view::{
 };
 use decode_threads::{DecodeReply, DecodeResult, DecodeThreads, order_decode_requests};
 use devtools::{
-    DEVTOOLS_TABS, DevTools, DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, format_hex, write_devtools,
-    write_inspector_boxes,
+    DEVTOOLS_TABS, DevTools, DevToolsDrag, DevToolsEdges, DevToolsShown, DevToolsTab, ENGINE, InspectedElement,
+    PRESENT_MODE, format_hex, write_devtools, write_inspector_boxes,
 };
 use guest_input::{Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode};
 use nak_abi::element::{
@@ -971,6 +971,11 @@ impl Shell {
         self.send_pointer_drag();
         match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => return self.move_divider(divider),
+            Mode::Dragging(Drag::DevTools(drag)) => {
+                let pointer = [pointer_x, pointer_y].map(i32::from);
+                let scale_permille = self.scale_permille();
+                return self.devtools.resize(drag, pointer, self.body_rect, scale_permille);
+            }
             Mode::Dragging(Drag::Scrollbar {
                 view_index,
                 bar,
@@ -2884,6 +2889,14 @@ impl Shell {
             Mode::Dragging(_) | Mode::EditingAddress { is_dragging: true, .. } => 0,
             _ => self.shell_hot_id,
         };
+        let devtools_shown = DevToolsShown {
+            size: self.devtools.calculate_shown_size(body_rect, scale_permille),
+            lit: match self.mode {
+                Mode::Dragging(Drag::DevTools(drag)) => drag.edges,
+                Mode::Dragging(_) | Mode::EditingAddress { is_dragging: true, .. } => DevToolsEdges::default(),
+                _ => DevToolsEdges::from_id(self.shell_hot_id).unwrap_or_default(),
+            },
+        };
         let edited = match &self.mode {
             Mode::EditingAddress { edit, .. } => Some(edit.text()),
             _ => None,
@@ -2957,7 +2970,16 @@ impl Shell {
                 ui.container(overlay, |ui| {
                     let layer = Style::new().expand_w().expand_h().pad(BODY_PADDING);
                     ui.container(layer, |ui| {
-                        write_devtools(ui, devtools, tab, inspected, default_zoom_pct, metrics, scale_permille);
+                        write_devtools(
+                            ui,
+                            devtools,
+                            tab,
+                            inspected,
+                            devtools_shown,
+                            default_zoom_pct,
+                            metrics,
+                            scale_permille,
+                        );
                     });
                 });
             }
@@ -3211,6 +3233,16 @@ impl Shell {
             } else {
                 self.input.pending_shell_change |= self.tab_mut().reset_dividers();
             }
+            return;
+        }
+        if let Some(edges) = DevToolsEdges::from_id(shell_hot_id) {
+            self.mode = Mode::Dragging(Drag::DevTools(DevToolsDrag {
+                edges,
+                start_pointer: [self.input.pointer_x, self.input.pointer_y].map(i32::from),
+                start_size: self
+                    .devtools
+                    .calculate_shown_size(self.body_rect, self.scale_permille()),
+            }));
             return;
         }
         if shell_hot_id == DISABLED_ID {
@@ -5157,7 +5189,11 @@ impl Shell {
             || matches!(
                 self.mode,
                 Mode::Dragging(
-                    Drag::Divider(_) | Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::Autoscroll { .. }
+                    Drag::Divider(_)
+                        | Drag::DevTools(_)
+                        | Drag::Scrollbar { .. }
+                        | Drag::ScrollbarTrack { .. }
+                        | Drag::Autoscroll { .. }
                 )
             )
         {
@@ -5294,6 +5330,13 @@ impl Shell {
         let hot_id = match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => divider,
             Mode::Dragging(Drag::Guest { cursor, .. }) => return cursor,
+            Mode::Dragging(Drag::DevTools(drag)) => {
+                return match drag.edges {
+                    DevToolsEdges { left: true, top: true } => CursorIcon::NwseResize,
+                    DevToolsEdges { left: true, .. } => CursorIcon::ColResize,
+                    _ => CursorIcon::RowResize,
+                };
+            }
             Mode::Dragging(Drag::Text { .. } | Drag::Field { .. }) | Mode::EditingAddress { is_dragging: true, .. } => {
                 return CursorIcon::Text;
             }
@@ -5604,6 +5647,7 @@ enum Mode {
 #[derive(Copy, Clone)]
 enum Drag {
     Divider(u64),
+    DevTools(DevToolsDrag),
     Scrollbar {
         view_index: usize,
         bar: Scrollbar,

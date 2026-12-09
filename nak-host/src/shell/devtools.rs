@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
+use std::array;
 use std::borrow::Cow;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
+use super::BODY_PADDING;
 use super::tab::Tab;
 use super::ui::write_box_at;
 use crate::console::{ConsoleLine, LineKind};
@@ -35,7 +37,7 @@ use nak_abi::wire::{
     TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS,
     TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
-use nak_ui::{Style, TextSource, Tone, Ui, Variant, id, with_alpha};
+use nak_ui::{Cursor, Style, TextSource, Tone, Ui, Variant, id, with_alpha};
 
 pub(super) const DEVTOOLS_TABS: [DevToolsTab; 5] = [
     DevToolsTab::Performance,
@@ -46,18 +48,28 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 5] = [
 ];
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 pub(super) const ENGINE: u64 = id("engine");
+pub(super) const DEVTOOLS_LEFT_EDGE: u64 = id("devtools_left_edge");
+pub(super) const DEVTOOLS_TOP_EDGE: u64 = id("devtools_top_edge");
+pub(super) const DEVTOOLS_CORNER: u64 = id("devtools_corner");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_HEIGHT: u16 = 546;
+// The panel over its tabs at 14 px, the least size a drag leaves it
+const DEVTOOLS_MIN_SIZE: [u16; 2] = [488, 546];
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
+const DEVTOOLS_ROW_PITCH: u16 = 19;
 const DEVTOOLS_FONT_PX: u16 = 14;
 const DEVTOOLS_KEY_WIDTH: u16 = 104;
-const CONSOLE_SHOWN_ROWS: usize = 24;
-const CONSOLE_TEXT_WIDTH: u16 = 340;
+const DEVTOOLS_KEY_GAP: u16 = 8;
+const DEVTOOLS_EDGE_PX: u16 = 6;
+const DEVTOOLS_CORNER_PX: u16 = 14;
+const DEVTOOLS_EDGE_LINE_PX: u16 = 2;
+// The lit edge stops short of the rounded corners of the panel by their radius
+const DEVTOOLS_EDGE_INSET: u16 = 8;
+const CONSOLE_ROWS_AT_MIN_HEIGHT: usize = 24;
 const CONSOLE_LINE_CHARS: usize = 200;
 const HOST_MARK: &str = "Host";
-const SHOWN_REQUESTS: usize = 10;
+const REQUESTS_AT_MIN_HEIGHT: usize = 10;
 const PRESENT_BUTTON_HEIGHT: u16 = 24;
 const PRESENT_BUTTON_PADDING: u16 = 8;
 const GAUGE_HEIGHT: u16 = 8;
@@ -156,6 +168,7 @@ pub(super) struct DevTools {
     pub(super) driver_info            : String,
     pub(super) timing_window          : TimingWindow,
     pub(super) refresh_period         : Option<Duration>,
+    pub(super) size                   : [u16; 2],
 }
 
 impl DevTools {
@@ -170,6 +183,7 @@ impl DevTools {
             driver_info: String::new(),
             timing_window: TimingWindow::default(),
             refresh_period: None,
+            size: DEVTOOLS_MIN_SIZE,
         }
     }
 
@@ -188,6 +202,35 @@ impl DevTools {
         // The panel of this frame was built before its timings entered the window, so a frame after a pause asks for
         // one more frame to show its own numbers
         starts_after_pause && self.is_showing(DevToolsTab::Performance)
+    }
+
+    // The size of the last drag between the least size and the window under the bar, so a window that shrinks shrinks
+    // the panel, and the least size wins in a window smaller than it
+    pub(super) fn calculate_shown_size(&self, body: ClipRect, scale_permille: u16) -> [u16; 2] {
+        fit_size_to_body(self.size, body, scale_permille)
+    }
+
+    // The panel keeps its right and bottom edges, so a pointer that moves left or up grows it by the same logical pixels
+    pub(super) fn resize(
+        &mut self,
+        drag: DevToolsDrag,
+        pointer: [i32; 2],
+        body: ClipRect,
+        scale_permille: u16,
+    ) -> bool {
+        let moves = [drag.edges.left, drag.edges.top];
+        let size = array::from_fn(|axis| {
+            if !moves[axis] {
+                return drag.start_size[axis];
+            }
+            let grown = to_logical_offset((drag.start_pointer[axis] - pointer[axis]).into(), scale_permille);
+            let size = i64::from(drag.start_size[axis]) + grown;
+            u16::try_from(size.max(0)).unwrap_or(u16::MAX)
+        });
+        let shown = fit_size_to_body(size, body, scale_permille);
+        let changed = shown != self.size;
+        self.size = shown;
+        changed
     }
 }
 
@@ -220,6 +263,30 @@ impl DevToolsTab {
             Self::Console => "Console",
         }
     }
+}
+
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(super) struct DevToolsEdges {
+    pub(super) left: bool,
+    pub(super) top: bool,
+}
+
+impl DevToolsEdges {
+    pub(super) fn from_id(id: u64) -> Option<Self> {
+        match id {
+            DEVTOOLS_LEFT_EDGE => Some(Self { left: true, top: false }),
+            DEVTOOLS_TOP_EDGE => Some(Self { left: false, top: true }),
+            DEVTOOLS_CORNER => Some(Self { left: true, top: true }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct DevToolsDrag {
+    pub(super) edges: DevToolsEdges,
+    pub(super) start_pointer: [i32; 2],
+    pub(super) start_size: [u16; 2],
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -320,17 +387,20 @@ pub(super) fn write_devtools(
     devtools: &DevTools,
     tab: &Tab,
     inspected: Option<InspectedElement>,
+    shown: DevToolsShown,
     default_zoom_pct: u16,
     metrics: &mut TextMetrics,
     scale_permille: u16,
 ) {
     let current = devtools.tab;
+    let [width, height] = shown.size;
     let panel = ui
         .style_panel()
         .overlay()
         .anchor_right()
         .anchor_bottom()
-        .h(DEVTOOLS_HEIGHT)
+        .min_w(width)
+        .h(height)
         .pad(DEVTOOLS_PADDING)
         .gap(DEVTOOLS_GAP)
         .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
@@ -358,9 +428,10 @@ pub(super) fn write_devtools(
                 write_elements_rows(ui, tab, inspected, default_zoom_pct);
             }
             DevToolsTab::Memory => write_memory_rows(ui, tab.active_view()),
-            DevToolsTab::Network => write_network_rows(ui, tab.active_view()),
-            DevToolsTab::Console => write_console_rows(ui, tab.active_view(), metrics, scale_permille),
+            DevToolsTab::Network => write_network_rows(ui, tab.active_view(), height),
+            DevToolsTab::Console => write_console_rows(ui, tab.active_view(), shown.size, metrics, scale_permille),
         });
+        write_edges(ui, shown);
     });
 }
 
@@ -391,6 +462,12 @@ pub(super) fn format_hex(bytes: &[u8]) -> String {
     hex
 }
 
+#[derive(Copy, Clone)]
+pub(super) struct DevToolsShown {
+    pub(super) size: [u16; 2],
+    pub(super) lit: DevToolsEdges,
+}
+
 struct LayoutFlagName {
     mask: u32,
     value: u32,
@@ -403,13 +480,14 @@ impl LayoutFlagName {
     }
 }
 
+#[rustfmt::skip]
 struct BoxedRow<'a> {
-    key: &'a str,
-    label: &'a str,
-    boxed: &'a str,
-    box_width: u16,
-    rest: &'a str,
-    color: u32,
+    key       : &'a str,
+    label     : &'a str,
+    boxed     : &'a str,
+    box_width : u16,
+    rest      : &'a str,
+    color     : u32,
 }
 
 struct RequestCells {
@@ -680,7 +758,7 @@ fn write_frame_gauge(ui: &mut Ui<&mut LayoutSolver>, element_bytes: u64, tail_by
     });
 }
 
-fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
+fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, height: u16) {
     if let Some(catalog) = view.catalog() {
         write_row(ui, "address", &catalog.remote.format_without_key());
         write_key_row(ui, view);
@@ -724,22 +802,23 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
         ui.tooltip(&format_hex(&header.pubkey));
     });
     write_ms_row(ui, "verify", guest.verify_us());
-    write_request_rows(ui, guest.requests());
+    let shown_requests = REQUESTS_AT_MIN_HEIGHT + count_rows_past_min_height(height);
+    write_request_rows(ui, guest.requests(), shown_requests);
 }
 
-fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog) {
+fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog, shown_requests: usize) {
     let rows = requests.rows();
     if rows.is_empty() {
         return;
     }
-    let older = requests.older_count() + rows.len().saturating_sub(SHOWN_REQUESTS);
+    let older = requests.older_count() + rows.len().saturating_sub(shown_requests);
     if older > 0 {
         let noun = if older == 1 { "request" } else { "requests" };
         write_row(ui, "", format_args!("{older} older {noun}"));
     }
     let header = ui.style_text_muted().font_size(DEVTOOLS_FONT_PX);
     write_request_cells(ui, "op", header, ["path", "result", "code", "size", "time"]);
-    for row in rows.iter().skip(rows.len().saturating_sub(SHOWN_REQUESTS)) {
+    for row in rows.iter().skip(rows.len().saturating_sub(shown_requests)) {
         let key = match row.op {
             OP_ACTION => "ACTION",
             OP_STREAM_OPEN => "STREAM",
@@ -847,17 +926,30 @@ fn format_transport_error(code: u32) -> &'static str {
 // The panel does not scroll, so it shows the newest lines that fit, each cut to one line, under the count of the older
 // ones. The count of a repeated line sits in the key column in the color of text, so a line that comes in every frame
 // keeps its place. The Host marks its own lines with a badge, which the text of an app cannot draw
-// Each line wraps in a column of `CONSOLE_TEXT_WIDTH` and shows `CONSOLE_LINE_CHARS` characters at most, so the rows of
-// a line are counted before the solve and the newest lines that fit `CONSOLE_SHOWN_ROWS` are shown
-fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, metrics: &mut TextMetrics, scale_permille: u16) {
+// Each line wraps in the column right of the keys and shows `CONSOLE_LINE_CHARS` characters at most, so the rows of a
+// line are counted before the solve on the device widths the solve gives that column, and the newest lines that fit the
+// rows of the height of the panel are shown
+fn write_console_rows(
+    ui: &mut Ui<&mut LayoutSolver>,
+    view: &View,
+    [width, height]: [u16; 2],
+    metrics: &mut TextMetrics,
+    scale_permille: u16,
+) {
     let lines = view.console().lines();
     let font_size = to_device_font_size(DEVTOOLS_FONT_PX, scale_permille);
-    let text_w = to_device_px(CONSOLE_TEXT_WIDTH.into(), scale_permille) as i32;
+    let to_device = |px: u16| i64::from(to_device_px(px.into(), scale_permille));
+    let text_w = to_device(width)
+        - 2 * to_device(DEVTOOLS_PADDING)
+        - to_device(DEVTOOLS_KEY_WIDTH)
+        - to_device(DEVTOOLS_KEY_GAP);
+    let text_w = i32::try_from(text_w.max(1)).unwrap_or(i32::MAX);
+    let shown_rows = CONSOLE_ROWS_AT_MIN_HEIGHT + count_rows_past_min_height(height);
     let mut rows = 0;
     let mut older = lines.len();
     for (index, line) in lines.iter().enumerate().rev() {
         let line_rows = count_wrapped_lines(metrics, &format_console_text(line), font_size, text_w);
-        if rows + line_rows + usize::from(index > 0) > CONSOLE_SHOWN_ROWS {
+        if rows + line_rows + usize::from(index > 0) > shown_rows {
             break;
         }
         rows += line_rows;
@@ -867,7 +959,7 @@ fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, metrics: &mut
         write_row(ui, "", format_args!("{older} older lines"));
     }
     for line in lines.iter().skip(older) {
-        ui.row(Style::new().expand_w().gap(8), |ui| {
+        ui.row(Style::new().expand_w().gap(DEVTOOLS_KEY_GAP), |ui| {
             ui.row(Style::new().w(DEVTOOLS_KEY_WIDTH).gap(8), |ui| {
                 if line.kind == LineKind::Host {
                     ui.text(ui.style_badge(Tone::Info).h(0), HOST_MARK);
@@ -883,7 +975,7 @@ fn write_console_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, metrics: &mut
                 LineKind::Error => ui.theme.tone_color(Tone::Danger),
             };
             let text = Style::new()
-                .w(CONSOLE_TEXT_WIDTH)
+                .expand_w()
                 .wrap()
                 .font_size(DEVTOOLS_FONT_PX)
                 .text_color(color);
@@ -989,11 +1081,52 @@ fn write_row_with(
     key: &str,
     value: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
-    ui.row(row.expand_w().gap(8), |ui| {
+    ui.row(row.expand_w().gap(DEVTOOLS_KEY_GAP), |ui| {
         let key_style = ui.style_text_muted().w(DEVTOOLS_KEY_WIDTH).font_size(DEVTOOLS_FONT_PX);
         ui.text(key_style, key);
         value(ui);
     });
+}
+
+// The strips take the pointer over the padding of the panel, the corner over both of them, and the line of an edge lights
+// from the state of the shell while the pointer is over its strip or a drag holds it. An overlay starts inside the
+// padding, so each one moves back by the padding to the outer box
+fn write_edges(ui: &mut Ui<&mut LayoutSolver>, shown: DevToolsShown) {
+    let [width, height] = shown.size;
+    let outside = -i32::from(DEVTOOLS_PADDING);
+    let inset = i32::from(DEVTOOLS_EDGE_INSET);
+    let line = Style::new().overlay().bg(ui.theme.primary);
+    if shown.lit.left {
+        let left = line
+            .w(DEVTOOLS_EDGE_LINE_PX)
+            .h(height.saturating_sub(2 * DEVTOOLS_EDGE_INSET));
+        ui.element(left.offset(outside, outside + inset));
+    }
+    if shown.lit.top {
+        let top = line
+            .w(width.saturating_sub(2 * DEVTOOLS_EDGE_INSET))
+            .h(DEVTOOLS_EDGE_LINE_PX);
+        ui.element(top.offset(outside + inset, outside));
+    }
+    let strip = Style::new().overlay().takes_pointer();
+    let left = strip.w(DEVTOOLS_EDGE_PX).h(height).id(DEVTOOLS_LEFT_EDGE);
+    ui.element(left.offset(outside, outside).cursor(Cursor::ColResize));
+    let top = strip.w(width).h(DEVTOOLS_EDGE_PX).id(DEVTOOLS_TOP_EDGE);
+    ui.element(top.offset(outside, outside).cursor(Cursor::RowResize));
+    let corner = strip.w(DEVTOOLS_CORNER_PX).h(DEVTOOLS_CORNER_PX).id(DEVTOOLS_CORNER);
+    ui.element(corner.offset(outside, outside).cursor(Cursor::NwseResize));
+}
+
+fn fit_size_to_body(size: [u16; 2], body: ClipRect, scale_permille: u16) -> [u16; 2] {
+    let room = [body.width(), body.height()].map(|device_px| {
+        let logical = to_logical_size(device_px.into(), scale_permille) - 2 * i64::from(BODY_PADDING);
+        u16::try_from(logical.max(0)).unwrap_or(u16::MAX)
+    });
+    array::from_fn(|axis| size[axis].min(room[axis]).max(DEVTOOLS_MIN_SIZE[axis]))
+}
+
+fn count_rows_past_min_height(height: u16) -> usize {
+    usize::from(height.saturating_sub(DEVTOOLS_MIN_SIZE[1]) / DEVTOOLS_ROW_PITCH)
 }
 
 fn pick_frame_tone(frame_max_us: f64, refresh_period: Duration) -> Tone {
@@ -1308,10 +1441,11 @@ mod tests {
         }
     }
 
-    // Catches a panel wider than its row of tabs or one that follows the window, a panel off the right edge of the window,
-    // a gauge that keeps a fixed width in a wider panel, and gauge parts measured on another width than the bar
+    // Catches a least panel wider than its row of tabs, a panel that ignores the width of a drag or passes the window, a
+    // panel off the right edge of the window, a gauge that keeps a fixed width in a wider panel, and gauge parts measured
+    // on another width than the bar
     #[test]
-    fn the_panel_is_as_wide_as_its_tabs_on_every_window_and_the_gauge_follows() {
+    fn the_panel_takes_the_width_of_its_drag_inside_the_window_and_the_gauge_follows() {
         let rest = ScrollStates::default();
         let image = counted_loop_image(1);
         let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
@@ -1321,7 +1455,15 @@ mod tests {
         devtools.tab = DevToolsTab::Memory;
         let body = i32::from(BODY_PADDING);
         let padding = i32::from(DEVTOOLS_PADDING);
-        for window_w in [700, 1280, 2000] {
+        let windows = [700, 1280, 2000].map(|window_w| ClipRect::from_viewport(0, 0, window_w, 800));
+        let dragged_widths = [DEVTOOLS_MIN_SIZE[0], 900, u16::MAX];
+        for (window, dragged_w) in windows
+            .into_iter()
+            .flat_map(|window| dragged_widths.map(|w| (window, w)))
+        {
+            let window_w = i32::from(window.width());
+            devtools.size = [dragged_w, DEVTOOLS_MIN_SIZE[1]];
+            let shown = build_shown(&devtools, window);
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0);
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
@@ -1331,15 +1473,16 @@ mod tests {
                     &devtools,
                     &tab,
                     None,
+                    shown,
                     DEFAULT_ZOOM_PCT,
                     &mut HostFonts::new().metrics,
                     DEFAULT_SCALE_PERMILLE,
                 )
             });
-            let window = ClipRect::from_viewport(0, 0, window_w, 800);
             solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
             let [panel, tabs] = [1, 3].map(|index| solver.node_rect(index));
-            assert_eq!(panel.w, tabs.w + 2 * padding, "window {window_w}");
+            let expected_w = i32::from(dragged_w).clamp(tabs.w + 2 * padding, window_w - 2 * body);
+            assert_eq!(panel.w, expected_w, "window {window_w}, drag {dragged_w}");
             assert_eq!(panel.x + panel.w, window_w - body, "window {window_w}");
             let first_part = (solver.elements().iter())
                 .position(|element| element.layout_flags & LAYOUT_WIDTH_PERMILLE != 0)
@@ -1494,13 +1637,17 @@ mod tests {
         devtools.add_frame(started);
         devtools.add_frame(started + Duration::from_millis(1));
         devtools.timings = timings;
-        let windows = [700, 1280].map(|width| ClipRect::from_viewport(0, 0, width, 600));
-
-        for (devtools_tab, window) in DEVTOOLS_TABS
-            .into_iter()
-            .flat_map(|devtools_tab| windows.map(|window| (devtools_tab, window)))
-        {
+        let windows = [[700, 600], [1280, 1000]].map(|[w, h]| ClipRect::from_viewport(0, 0, w, h));
+        let sizes = [DEVTOOLS_MIN_SIZE, [u16::MAX; 2]];
+        let cases = DEVTOOLS_TABS.into_iter().flat_map(|devtools_tab| {
+            windows
+                .into_iter()
+                .flat_map(move |window| sizes.map(|size| (devtools_tab, window, size)))
+        });
+        for (devtools_tab, window, size) in cases {
             devtools.tab = devtools_tab;
+            devtools.size = size;
+            let shown = build_shown(&devtools, window);
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0);
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
@@ -1511,6 +1658,7 @@ mod tests {
                     &devtools,
                     &tab,
                     inspected,
+                    shown,
                     DEFAULT_ZOOM_PCT,
                     metrics,
                     DEFAULT_SCALE_PERMILLE,
@@ -1519,15 +1667,18 @@ mod tests {
             solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
             let [panel, tabs] = [1, 3].map(|index| solver.node_rect(index));
             let padding = i32::from(DEVTOOLS_PADDING);
+            assert!(tabs.w + 2 * padding <= panel.w);
             assert_eq!(
-                panel.w,
-                tabs.w + 2 * padding,
-                "{} for {} widened past its tabs at window {}",
+                [panel.w, panel.h],
+                shown.size.map(i32::from),
+                "{} for {} left the size {:?} at window {}",
                 devtools_tab.label(),
                 tab.active_view().format_address(),
+                shown.size,
                 window.width()
             );
-            for index in 2..solver.count_solved_nodes() {
+            let edges = find_edges_start(&solver);
+            for index in (2..edges).filter(|&index| !is_in_top_layer(&solver, index)) {
                 let rect = solver.node_rect(index);
                 assert!(
                     rect.x >= panel.x + padding
@@ -1550,7 +1701,37 @@ mod tests {
         }
     }
 
+    // A tooltip is a top layer that sits outside the panel where its trigger leaves room
+    fn is_in_top_layer(solver: &LayoutSolver, index: usize) -> bool {
+        let elements = solver.elements();
+        let mut index = index;
+        while index > 0 {
+            let placement = (elements[index].layout_flags & PLACEMENT_MASK) >> PLACEMENT_SHIFT;
+            if matches!(placement, PLACEMENT_TOP_LAYER | PLACEMENT_TOP_LAYER_HOVER) {
+                return true;
+            }
+            index = elements[index].parent_index as usize;
+        }
+        false
+    }
+
+    // The strips of the edges come last in the panel, outside the rows the padding holds
+    fn find_edges_start(solver: &LayoutSolver) -> usize {
+        (solver.elements().iter())
+            .position(|element| element.id == DEVTOOLS_LEFT_EDGE)
+            .expect("the panel writes its edges")
+    }
+
+    fn build_shown(devtools: &DevTools, window: ClipRect) -> DevToolsShown {
+        DevToolsShown {
+            size: devtools.calculate_shown_size(window, DEFAULT_SCALE_PERMILLE),
+            lit: DevToolsEdges::default(),
+        }
+    }
+
     fn solve_devtools(devtools: &DevTools, tab: &Tab, inspected: Option<InspectedElement>) -> LayoutSolver {
+        let window = ClipRect::from_viewport(0, 0, 1280, 800);
+        let shown = build_shown(devtools, window);
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
         let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
@@ -1561,12 +1742,12 @@ mod tests {
                 devtools,
                 tab,
                 inspected,
+                shown,
                 DEFAULT_ZOOM_PCT,
                 metrics,
                 DEFAULT_SCALE_PERMILLE,
             );
         });
-        let window = ClipRect::from_viewport(0, 0, 1280, 800);
         solver.solve(
             window,
             &ScrollStates::default(),
@@ -1582,9 +1763,9 @@ mod tests {
     }
 
     // Catches a row budget of the Console that runs past the bottom of the panel with lines of one row each, which take a
-    // gap of the column per row
+    // gap of the column per row, and one that keeps the rows of the least height in a taller panel
     #[test]
-    fn a_console_of_one_row_lines_fits_inside_the_panel() {
+    fn a_console_of_one_row_lines_fills_the_height_of_the_panel_without_passing_it() {
         let image = counted_loop_image(1);
         let created = create_test_instance(&image, None, 0.0);
         let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
@@ -1596,17 +1777,42 @@ mod tests {
         let tab = Tab::new(0, view);
         let mut devtools = DevTools::new();
         devtools.tab = DevToolsTab::Console;
-        let solver = solve_devtools(&devtools, &tab, None);
-        let panel = solver.node_rect(1);
-        let bottom = (2..solver.count_solved_nodes())
-            .map(|index| solver.node_rect(index))
-            .map(|rect| rect.y + rect.h)
-            .max()
-            .expect("the Console shows its lines");
-        assert!(
-            bottom <= panel.y + panel.h - i32::from(DEVTOOLS_PADDING),
-            "{bottom} {panel:?}"
-        );
+        let pitch = i32::from(DEVTOOLS_ROW_PITCH);
+        for height in [DEVTOOLS_MIN_SIZE[1], DEVTOOLS_MIN_SIZE[1] + 5 * DEVTOOLS_ROW_PITCH + 7] {
+            devtools.size = [DEVTOOLS_MIN_SIZE[0], height];
+            let solver = solve_devtools(&devtools, &tab, None);
+            let panel = solver.node_rect(1);
+            let bottom = (2..find_edges_start(&solver))
+                .map(|index| solver.node_rect(index))
+                .map(|rect| rect.y + rect.h)
+                .max()
+                .expect("the Console shows its lines");
+            let floor = panel.y + panel.h - i32::from(DEVTOOLS_PADDING);
+            assert!(bottom <= floor, "{bottom} {panel:?}");
+            assert!(bottom > floor - 2 * pitch, "{bottom} {panel:?}");
+        }
+    }
+
+    // Catches a table of requests that keeps its ten rows of the least height in a taller panel
+    #[test]
+    fn a_taller_panel_shows_a_request_more_for_each_row_it_gains() {
+        let image = counted_loop_image(1);
+        let created = create_test_instance(&image, None, 0.0);
+        let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
+        let mut view = View::new(address, image, created, None, KeyStatus::File);
+        view.fill_test_request_log();
+        let tab = Tab::new(0, view);
+        let mut devtools = DevTools::new();
+        devtools.tab = DevToolsTab::Network;
+        let shown = [0, 5].map(|rows| {
+            devtools.size = [DEVTOOLS_MIN_SIZE[0], DEVTOOLS_MIN_SIZE[1] + rows * DEVTOOLS_ROW_PITCH];
+            let solver = solve_devtools(&devtools, &tab, None);
+            let keys = ["QUERY", "ACTION", "STREAM", "PICTURE"];
+            (0..solver.elements().len())
+                .filter(|&index| keys.contains(&solver.element_text(index)))
+                .count()
+        });
+        assert_eq!(shown, [REQUESTS_AT_MIN_HEIGHT, REQUESTS_AT_MIN_HEIGHT + 5]);
     }
 
     #[test]

@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::net::{Host, HttpError, HttpsUrl, ResponseLimits, ResponseReader, is_globally_reachable};
 
-const MANIFEST_URL: &str = "https://github.com/nak-labs/nak/releases/latest/download/update-v1";
-const RELEASE_DOWNLOAD_URL: &str = "https://github.com/nak-labs/nak/releases/download";
+pub(crate) const MANIFEST_URL: &str = "https://github.com/nak-labs/nak/releases/latest/download/update-v1";
+pub(crate) const RELEASE_DOWNLOAD_URL: &str = "https://github.com/nak-labs/nak/releases/download";
 const MAX_REDIRECTS: usize = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -216,17 +216,19 @@ pub(crate) fn build_tls_config() -> Result<Arc<ClientConfig>, FetchError> {
 /// The bytes of `update-v1` of the latest release, before any check of its signature.
 pub(crate) fn fetch_manifest<R: Read>(
     open: impl FnMut(&HttpsUrl, &[u8]) -> Result<R, FetchError>,
+    manifest_url: &str,
 ) -> Result<Vec<u8>, FetchError> {
     let limits = ResponseLimits::for_body(MAX_UPDATE_MANIFEST_BYTES as u64);
-    get_following_redirects(open, HttpsUrl::parse(MANIFEST_URL)?, limits)
+    get_following_redirects(open, HttpsUrl::parse(manifest_url)?, limits)
 }
 
 pub(crate) fn download_target<R: Read>(
     open: impl FnMut(&HttpsUrl, &[u8]) -> Result<R, FetchError>,
+    download_url: &str,
     version: ReleaseVersion,
     target: &UpdateTarget<'_>,
 ) -> Result<Vec<u8>, FetchError> {
-    let url = HttpsUrl::parse(&format!("{RELEASE_DOWNLOAD_URL}/v{version}/nak-{}.zlib", target.triple))?;
+    let url = HttpsUrl::parse(&format!("{download_url}/v{version}/nak-{}.zlib", target.triple))?;
     let limits = ResponseLimits::for_body(u64::from(target.compressed_bytes));
     let zlib = get_following_redirects(open, url, limits)?;
     check_download(&zlib, target)

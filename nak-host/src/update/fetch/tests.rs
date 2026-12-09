@@ -101,10 +101,13 @@ fn build_trickle(bytes: Vec<u8>, chunk: usize, step: Duration, now: &Rc<Cell<Ins
 fn run_fetch(responses: &[&[u8]]) -> (Result<Vec<u8>, FetchError>, Vec<String>) {
     let mut hops = Vec::new();
     let mut responses = responses.iter();
-    let result = fetch_manifest(|url, _| {
-        hops.push(url.to_string());
-        Ok(Cursor::new(responses.next().copied().unwrap_or_default()))
-    });
+    let result = fetch_manifest(
+        |url, _| {
+            hops.push(url.to_string());
+            Ok(Cursor::new(responses.next().copied().unwrap_or_default()))
+        },
+        MANIFEST_URL,
+    );
     (result, hops)
 }
 
@@ -202,13 +205,16 @@ fn a_trickle_under_a_tls_record_ends_at_the_deadline_of_the_check() {
     let trickle = build_trickle(response, 1, Duration::from_secs(1), &now);
     let last_timeout = Rc::clone(&trickle.last_timeout);
     let mut trickle = Some(trickle);
-    let result = fetch_manifest(|_, _| {
-        let socket = trickle.take().unwrap();
-        Ok(WholeRecords {
-            inner: PacedSocket::new(socket, &pacer),
-            record: Cursor::new(Vec::new()),
-        })
-    });
+    let result = fetch_manifest(
+        |_, _| {
+            let socket = trickle.take().unwrap();
+            Ok(WholeRecords {
+                inner: PacedSocket::new(socket, &pacer),
+                record: Cursor::new(Vec::new()),
+            })
+        },
+        MANIFEST_URL,
+    );
     assert!(matches!(result, Err(FetchError::Timeout)), "{result:?}");
     assert_eq!(now.get() - start, CHECK_DEADLINE);
     assert_eq!(last_timeout.get(), Duration::from_secs(1));
@@ -237,6 +243,7 @@ fn a_download_stalls_on_a_trickle_and_passes_a_slow_setup_of_three_hops() {
             let socket = build_trickle(hops.next().unwrap(), usize::MAX, Duration::ZERO, &now);
             Ok(PacedSocket::new(socket, &pacer))
         },
+        RELEASE_DOWNLOAD_URL,
         VERSION,
         &target,
     );
@@ -245,6 +252,7 @@ fn a_download_stalls_on_a_trickle_and_passes_a_slow_setup_of_three_hops() {
     let mut trickle = Some(build_trickle(asset, 1, Duration::from_secs(1), &now));
     let result = download_target(
         |_, _| Ok(PacedSocket::new(trickle.take().unwrap(), &pacer)),
+        RELEASE_DOWNLOAD_URL,
         VERSION,
         &target,
     );

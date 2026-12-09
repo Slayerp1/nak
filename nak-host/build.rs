@@ -1,6 +1,7 @@
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
+    clippy::panic,
     reason = "a panic of a build script fails the build with its message"
 )]
 
@@ -10,6 +11,15 @@ use std::path::{Path, PathBuf};
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
+use changelog::check_embedded_changelog;
+
+#[path = "build/changelog.rs"]
+mod changelog;
+
+const CHANGELOG_PATH: &str = "../CHANGELOG.md";
+const CHANGELOG_OUT_NAME: &str = "CHANGELOG.md.zlib";
+const UPDATE_TARGET_VARIABLE: &str = "NAK_UPDATE_TARGET";
+const E2E_FEATURE_VARIABLE: &str = "CARGO_FEATURE_UPDATE_E2E_TEST";
 const FONTS_DIR: &str = "fonts";
 const FONT_FILES: [&str; 6] = [
     "Inter-Regular.ttf",
@@ -40,10 +50,28 @@ fn main() {
         let compressed = compress_to_vec_zlib(&ttf, ZLIB_LEVEL);
         fs::write(out.join(format!("{name}.zlib")), compressed).expect("write the compressed font");
     }
+    write_changelog(&out);
     // link.exe and lld-link take a .res file as a linker input, and GNU ld needs it compiled to COFF first
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         write_icon_resources(&out);
     }
+}
+
+// The package that cargo publish builds holds no file outside nak-host, so a build without the file embeds an empty
+// history. The two builds of the end-to-end test of the updater carry their own versions, so their history is not
+// held to them.
+fn write_changelog(out: &Path) {
+    println!("cargo:rerun-if-changed={CHANGELOG_PATH}");
+    println!("cargo:rerun-if-env-changed={UPDATE_TARGET_VARIABLE}");
+    let is_release = env::var_os(UPDATE_TARGET_VARIABLE).is_some_and(|target| !target.is_empty());
+    let version = env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION for build scripts");
+    let release = (is_release && env::var_os(E2E_FEATURE_VARIABLE).is_none()).then_some(version.as_str());
+    let compressed = match check_embedded_changelog(fs::read_to_string(CHANGELOG_PATH), release) {
+        Ok(Some(text)) => compress_to_vec_zlib(text.as_bytes(), ZLIB_LEVEL),
+        Ok(None) => Vec::new(),
+        Err(error) => panic!("{error}"),
+    };
+    fs::write(out.join(CHANGELOG_OUT_NAME), compressed).expect("write the compressed changelog");
 }
 
 // Explorer numbers the icon groups of an exe in resource id order, so nak.ico is index 0 and nak-file.ico index 1

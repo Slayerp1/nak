@@ -564,9 +564,13 @@ pub fn format_pinned_date(pinned_at: u64, unix_secs: u64) -> Option<String> {
     if pinned_at == 0 || pinned_at > unix_secs.saturating_add(SECS_PER_DAY) {
         return None;
     }
-    let days = (pinned_at / SECS_PER_DAY) as i64;
-    let (year, month, day) = calculate_civil_date(days);
-    Some(format!("{year:04}-{month:02}-{day:02}"))
+    Some(format_utc_date(pinned_at))
+}
+
+/// Formats a Unix timestamp in seconds as a UTC `YYYY-MM-DD` date.
+pub fn format_utc_date(unix_secs: u64) -> String {
+    let (year, month, day) = calculate_civil_date((unix_secs / SECS_PER_DAY) as i64);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// The publisher of an image with the keys of its chain, `None` for an image that does not parse.

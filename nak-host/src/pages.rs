@@ -2,26 +2,29 @@
 
 use std::array;
 
+use crate::APP_VERSION;
 use crate::RELEASE_DATE;
 use crate::data_dir::{DataDirSignals, DownloadPlace};
-use crate::glyphs::DISCORD_ICON_TEXT;
+use crate::glyphs::{DISCORD_ICON_TEXT, UPDATE_ICON_TEXT};
 use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
 use crate::net::{CatalogApp, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::FolderOwner;
 use crate::os::install::{Installation, read_exe_path};
-use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date};
+use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date, format_utc_date};
 use crate::scale::{ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{
     CloseLastView, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction,
     SettingsState,
 };
+use crate::update::{InstallActivity, RELEASE_PAGE_URL, UpdateCard, UpdateStatus, read_history};
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_MONO};
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
 use nak_abi::route::decode_percent;
+use nak_abi::update::{ChangelogLine, ReleaseVersion, parse_changelog_line};
 use nak_abi::{encode_pubkey_hex, icon};
 use nak_ui::{
     Ext, Paint, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id, slider_step_from_key,
@@ -35,11 +38,13 @@ const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const SETTINGS_ADDRESS: &str = "about:settings";
 const SHORTCUTS_ADDRESS: &str = "about:shortcuts";
-const PAGES: [HostPage; 4] = [
+const UPDATES_ADDRESS: &str = "about:updates";
+const PAGES: [HostPage; 5] = [
     HostPage::Home,
     HostPage::Licenses,
     HostPage::Settings,
     HostPage::Shortcuts,
+    HostPage::Updates,
 ];
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
 const CASCADIA_LICENSE: &str = include_str!("../fonts/CascadiaCode-LICENSE");
@@ -180,6 +185,15 @@ const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
+const CHECK_UPDATES_TOGGLE: u64 = id("updates_check_daily");
+const CHECK_FOR_UPDATES: u64 = id("updates_check_now");
+const INSTALL_UPDATE: u64 = id("updates_install");
+const OPEN_RELEASE_PAGE: u64 = id("updates_open_release_page");
+const CHANGELOG_GAP: u16 = 6;
+const RELEASE_BAR_PX: u8 = 3;
+const RELEASE_BAR_PADDING_Y: u16 = 4;
+const STATUS_ICON_PX: u16 = 32;
+const ITEM_MARK: &str = "\u{2022}";
 #[cfg(windows)]
 const INSTALL_NOTE: &str = "Adds a Start Menu shortcut, and the installed copy opens .nak files and nak:// links";
 #[cfg(target_os = "linux")]
@@ -320,6 +334,7 @@ pub enum HostPage {
     Licenses,
     Settings,
     Shortcuts,
+    Updates,
 }
 
 impl HostPage {
@@ -343,6 +358,7 @@ impl HostPage {
             Self::Licenses => LICENSES_ADDRESS,
             Self::Settings => SETTINGS_ADDRESS,
             Self::Shortcuts => SHORTCUTS_ADDRESS,
+            Self::Updates => UPDATES_ADDRESS,
         }
     }
 
@@ -352,6 +368,7 @@ impl HostPage {
             Self::Licenses => "Licenses",
             Self::Settings => "Settings",
             Self::Shortcuts => KEYBOARD_SHORTCUTS_TITLE,
+            Self::Updates => "Updates",
         }
     }
 
@@ -361,6 +378,7 @@ impl HostPage {
             Self::Licenses => build_licenses(ui),
             Self::Settings => build_settings(ui, settings),
             Self::Shortcuts => build_shortcuts(ui, settings, metrics),
+            Self::Updates => build_updates(ui, settings),
         }
     }
 }
@@ -707,6 +725,9 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         OPEN_CRASH_REPORTS => SettingsAction::OpenCrashReports,
         OPEN_DATA_DIR => SettingsAction::OpenDataDir,
         RESET_TO_DEFAULTS => SettingsAction::ResetToDefaults,
+        CHECK_UPDATES_TOGGLE => SettingsAction::ToggleCheckUpdates,
+        CHECK_FOR_UPDATES => SettingsAction::CheckForUpdates,
+        INSTALL_UPDATE => SettingsAction::InstallUpdate,
         _ => {
             let step = PICTURE_MEMORY_CHOICES.iter().position(|&choice| choice == id)?;
             SettingsAction::SetPictureMemory(PICTURE_MEMORY_STEPS[step])
@@ -811,6 +832,26 @@ struct QuestionStyles {
 struct SettingStyles {
     row: Style,
     text: Style,
+}
+
+impl SettingStyles {
+    fn bake(ui: &mut Ui<&mut LayoutSolver>) -> Self {
+        Self {
+            row: ui.bake(SETTING_ROW),
+            text: ui.bake(SETTING_TEXT),
+        }
+    }
+}
+
+struct ReleaseNotes<'a> {
+    version: ReleaseVersion,
+    date: &'a str,
+    lines: Vec<NoteLine<'a>>,
+}
+
+enum NoteLine<'a> {
+    Section(&'a str),
+    Item(&'a str),
 }
 
 struct SettingLabel<'a> {
@@ -918,7 +959,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
         if let Some(held) = &settings.held_data_dir {
             write_held_data_dir(ui, held);
         } else if let Some(first_run) = &settings.first_run {
-            write_first_run(ui, first_run, settings.update.is_busy());
+            write_first_run(ui, first_run, &settings.update);
         }
     });
 }
@@ -961,7 +1002,8 @@ fn write_question_notes<T: AsRef<str>>(
     });
 }
 
-fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, is_busy: bool) {
+fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, update: &UpdateStatus) {
+    let is_busy = update.is_busy();
     let write_intro = |ui: &mut Ui<&mut LayoutSolver>, styles: QuestionStyles| {
         ui.text(styles.text, "Choose how nak runs on this computer.");
     };
@@ -971,7 +1013,7 @@ fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, is_busy
         }
         ui.container(Style::new().row().gap(QUESTION_GAP), |ui| {
             write_first_run_portable(ui, first_run, styles.muted, is_busy);
-            write_first_run_install(ui, first_run, styles.muted, is_busy);
+            write_first_run_install(ui, first_run, styles.muted, update);
         });
         let footer = Style::new().expand_w().center_cross();
         ui.container(footer, |ui| {
@@ -980,10 +1022,12 @@ fn write_first_run(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, is_busy
     });
 }
 
-fn write_first_run_install(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, muted: Style, is_busy: bool) {
+fn write_first_run_install(ui: &mut Ui<&mut LayoutSolver>, first_run: &FirstRun, muted: Style, update: &UpdateStatus) {
+    let is_busy = update.is_busy();
     let install_dir = first_run.install_dir.display();
     let summary = format!("Copies {PROGRAM_NAME} to {install_dir}.");
-    let button = (disable_id_if(FIRST_RUN_INSTALL, is_busy), "Install", Variant::Primary);
+    let label = format_install_label(update.is_installing_copy);
+    let button = (disable_id_if(FIRST_RUN_INSTALL, is_busy), label, Variant::Primary);
     write_question_card(ui, "Install", &summary, button, |ui| {
         let shortcut = first_run.adds_shortcut;
         let id = disable_id_if(FIRST_RUN_INSTALL_SHORTCUT, is_busy);
@@ -1157,7 +1201,7 @@ fn write_home_header(ui: &mut Ui<&mut LayoutSolver>) {
         let version = Style::new()
             .cq_font_size(HOME_SMALL_PX[0], HOME_SMALL_PX[1])
             .cq_linear();
-        let number = env!("CARGO_PKG_VERSION");
+        let number = APP_VERSION;
         match RELEASE_DATE {
             Some(date) => ui.text(version, format_args!("version {number} ({date})")),
             None => ui.text(version, format_args!("version {number}")),
@@ -1405,10 +1449,7 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
 }
 
 fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
-    let styles = SettingStyles {
-        row: ui.bake(SETTING_ROW),
-        text: ui.bake(SETTING_TEXT),
-    };
+    let styles = SettingStyles::bake(ui);
     write_page_column(ui, "Settings", |ui| {
         if let Some(banner) = settings.banner() {
             ui.banner(Tone::Warning, banner, |_| {});
@@ -1424,6 +1465,177 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
             });
         });
     });
+}
+
+fn build_updates(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
+    let styles = SettingStyles::bake(ui);
+    let update = &settings.update;
+    write_page_column(ui, "Updates", |ui| {
+        write_update_status(ui, update);
+        if let Some(changelog) = &update.changelog {
+            write_release_notes(ui, changelog, ReleaseVersion::parse(APP_VERSION));
+        }
+        write_section(ui, "Settings", |ui| {
+            let notes = ["nak contacts GitHub once a day and notifies you when one is available"];
+            write_setting(ui, styles, "Check for updates every day", &notes, |ui| {
+                ui.toggle(CHECK_UPDATES_TOGGLE, "", settings.values.checks_updates);
+            });
+        });
+        write_titled_block(ui, "History", |ui| match read_history() {
+            "" => {
+                let line = Style::new().wrap().pad_xy(HEADING_INDENT, 0);
+                ui.text(line, "Release history is not included in this build");
+            }
+            history => write_release_notes(ui, history, None),
+        });
+    });
+}
+
+// The title says up to date only after a check that passed with no error since, and the line of the running version
+// and the last check stays under every card
+fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
+    let theme = ui.theme;
+    let checked = match update.last_checked_secs.map(format_utc_date) {
+        Some(date) => format!("Running nak {APP_VERSION}. Last checked on {date}"),
+        None => format!("Running nak {APP_VERSION}. Not checked yet"),
+    };
+    let is_known_current = update.last_checked_secs.is_some() && update.error.is_none() && !update.is_checking;
+    let (title, note, note_color) = match &update.card {
+        UpdateCard::Current if is_known_current => (format!("nak {APP_VERSION} is up to date"), None, theme.text),
+        UpdateCard::Current => (format!("nak {APP_VERSION}"), None, theme.text),
+        UpdateCard::Available { version, .. } => {
+            let (install_note, color) = match &update.install {
+                InstallActivity::Held => (Some("Another nak window is installing this update"), theme.text),
+                InstallActivity::Failed(error) => (Some(error.as_str()), theme.danger),
+                InstallActivity::Idle | InstallActivity::Running => (None, theme.text),
+            };
+            (format!("nak {version} is available"), install_note, color)
+        }
+        UpdateCard::Installed { version } => (
+            format!("nak {version} is installed"),
+            Some("Starts the next time you open nak"),
+            theme.text,
+        ),
+        UpdateCard::UnknownSigner => (
+            "Cannot verify the latest release".to_owned(),
+            Some("Check the releases page on GitHub"),
+            theme.text,
+        ),
+    };
+    let line = Style::new().row().center_cross().expand_w().gap(SETTING_COLUMN_GAP);
+    ui.container(line, |ui| {
+        let icon_color = if update.has_dot() {
+            theme.primary
+        } else {
+            theme.text_muted
+        };
+        ui.text(
+            Style::new().font_size(STATUS_ICON_PX).text_color(icon_color),
+            UPDATE_ICON_TEXT,
+        );
+        ui.container(Style::new().expand_w().gap(LABEL_GAP), |ui| {
+            ui.text(Style::new().wrap().font_size(HEADING_FONT_PX), title.as_str());
+            ui.text(Style::new().wrap(), checked.as_str());
+            if let Some(note) = note {
+                ui.text(Style::new().wrap().text_color(note_color), note);
+            }
+            if let Some(error) = &update.error {
+                ui.text(Style::new().wrap().text_color(theme.danger), error.as_str());
+            }
+        });
+        let buttons = Style::new().row().wrap().center_cross().gap(CONTROL_GAP);
+        ui.container(buttons, |ui| {
+            match &update.card {
+                UpdateCard::Available { can_install: true, .. } => {
+                    let label = format_install_label(update.install == InstallActivity::Running);
+                    ui.button(disable_id_if(INSTALL_UPDATE, update.is_busy()), label, Variant::Primary);
+                }
+                UpdateCard::Available { .. } | UpdateCard::UnknownSigner => {
+                    let style = ui.style_button(OPEN_RELEASE_PAGE, Variant::Secondary);
+                    let style = ui.style_link_to(OPEN_RELEASE_PAGE, style, RELEASE_PAGE_URL);
+                    ui.text(style, "Open on GitHub");
+                }
+                UpdateCard::Installed { .. } | UpdateCard::Current => {}
+            }
+            let label = if update.is_checking {
+                "Checking..."
+            } else {
+                "Check for updates"
+            };
+            write_button(ui, CHECK_FOR_UPDATES, label, update.is_started && !update.is_busy());
+        });
+    });
+}
+
+// A changelog of the manifest holds every release, so the releases at or below `above` are left out
+fn write_release_notes(ui: &mut Ui<&mut LayoutSolver>, changelog: &str, above: Option<ReleaseVersion>) {
+    let theme = ui.theme;
+    let release_style = Style::new().bold().font_size(LABEL_FONT_PX);
+    let muted = Style::new().text_color(theme.text_muted);
+    let item_style = Style::new().wrap().expand_w();
+    let release_block = Style::new()
+        .expand_w()
+        .gap(CHANGELOG_GAP)
+        .pad_xy(SETTING_PADDING_X, RELEASE_BAR_PADDING_Y)
+        .border_left(theme.surface_active, RELEASE_BAR_PX);
+    let column = Style::new()
+        .expand_w()
+        .gap(SECTION_GAP / 2)
+        .pad_xy(SETTING_PADDING_X, SETTING_PADDING_Y);
+    ui.container(column, |ui| {
+        for release in collect_release_notes(changelog, above) {
+            ui.container(release_block, |ui| {
+                ui.container(Style::new().row().center_cross().gap(CONTROL_GAP), |ui| {
+                    ui.text(release_style, format_args!("nak {}", release.version));
+                    ui.text(Style::new(), release.date);
+                });
+                for line in release.lines {
+                    match line {
+                        NoteLine::Section(title) => {
+                            ui.text(muted, title);
+                        }
+                        NoteLine::Item(item) => {
+                            ui.container(Style::new().row().expand_w().gap(CONTROL_GAP), |ui| {
+                                ui.text(muted, ITEM_MARK);
+                                ui.text(item_style, item);
+                            });
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn collect_release_notes(changelog: &str, above: Option<ReleaseVersion>) -> Vec<ReleaseNotes<'_>> {
+    let mut releases: Vec<ReleaseNotes<'_>> = Vec::new();
+    let mut is_shown = false;
+    for line in changelog.lines().filter_map(parse_changelog_line) {
+        let note = match line {
+            ChangelogLine::Release { version, date } => {
+                is_shown = above.is_none_or(|above| version > above);
+                if is_shown {
+                    releases.push(ReleaseNotes {
+                        version,
+                        date,
+                        lines: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            ChangelogLine::Section(title) => NoteLine::Section(title),
+            ChangelogLine::Item(item) => NoteLine::Item(item),
+            ChangelogLine::Blank => continue,
+        };
+        if let Some(release) = releases.last_mut().filter(|_| is_shown) {
+            release.lines.push(note);
+        }
+    }
+    releases
+}
+
+fn format_install_label(is_installing: bool) -> &'static str {
+    if is_installing { "Installing..." } else { "Install" }
 }
 
 fn write_page_column(ui: &mut Ui<&mut LayoutSolver>, title: &str, content: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
@@ -1655,7 +1867,7 @@ fn write_search_url_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyle
 
 fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     write_section(ui, "System", |ui| {
-        if write_install_setting(ui, styles, &settings.installation, settings.update.is_busy()) {
+        if write_install_setting(ui, styles, &settings.installation, &settings.update) {
             write_separator(ui);
         }
         let registration = &settings.registration;
@@ -1728,7 +1940,7 @@ fn write_install_setting(
     ui: &mut Ui<&mut LayoutSolver>,
     styles: SettingStyles,
     installation: &Installation,
-    is_busy: bool,
+    update: &UpdateStatus,
 ) -> bool {
     let exe = match installation {
         Installation::Unavailable => return false,
@@ -1748,7 +1960,10 @@ fn write_install_setting(
         // The installed copy leaves its own removal to the system, since a window whose exe moved away would register or
         // install a path that is gone
         match installation {
-            Installation::NotInstalled { .. } => write_button(ui, INSTALL, "Install", !is_busy),
+            Installation::NotInstalled { .. } => {
+                let label = format_install_label(update.is_installing_copy);
+                write_button(ui, INSTALL, label, !update.is_busy());
+            }
             Installation::AnotherCopy { .. } => write_button(ui, UNINSTALL, "Uninstall", true),
             _ => {}
         }
@@ -1759,6 +1974,10 @@ fn write_install_setting(
 // A section and each of its rows take the id of their title, the place a button that sends the person to one setting
 // opens the page at
 fn write_section(ui: &mut Ui<&mut LayoutSolver>, title: &str, settings: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
+    write_titled_block(ui, title, |ui| write_card(ui, settings));
+}
+
+fn write_titled_block(ui: &mut Ui<&mut LayoutSolver>, title: &str, content: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
     let theme = ui.theme;
     ui.container(Style::new().id(id(title)).expand_w().gap(HEADING_GAP), |ui| {
         let heading = Style::new()
@@ -1766,7 +1985,7 @@ fn write_section(ui: &mut Ui<&mut LayoutSolver>, title: &str, settings: impl FnO
             .font_size(HEADING_FONT_PX)
             .text_color(theme.primary);
         ui.text(heading, title);
-        write_card(ui, settings);
+        content(ui);
     });
 }
 
@@ -2233,6 +2452,144 @@ mod tests {
             settings.update = busy;
             assert_eq!(collect_home(&settings).0, []);
             assert_eq!(collect_settings(&settings), []);
+        }
+    }
+
+    // Catches an Install button of the settings page or of the first start that reads Install while the copy installs
+    // on the updater thread, where a scanner can hold the new exe for up to 30 s
+    #[test]
+    fn a_copy_install_reads_installing_on_the_install_buttons_of_settings_and_of_the_first_start() {
+        let find_buttons = |page: HostPage, settings: &SettingsState, id: u64| {
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0);
+            page.build(&mut ui, settings, &mut DeterministicAtlas::default());
+            (0..solver.elements().len())
+                .filter(|&index| [id, DISABLED_ID].contains(&solver.elements()[index].id))
+                .map(|index| solver.element_text(index).to_owned())
+                .filter(|text| text.starts_with("Install"))
+                .collect::<Vec<_>>()
+        };
+        let install_dir = PathBuf::from("programs").join("nak");
+        let mut settings = SettingsState::default();
+        settings.installation = Installation::NotInstalled {
+            exe: install_dir.join("nak.exe"),
+        };
+        settings.first_run = Some(FirstRun::new(install_dir, PathBuf::from("home").join("nak"), false));
+        for is_installing_copy in [false, true] {
+            settings.update = UpdateStatus {
+                is_installing_copy,
+                ..UpdateStatus::default()
+            };
+            let label = format_install_label(is_installing_copy);
+            assert_eq!(find_buttons(HostPage::Settings, &settings, INSTALL), [label]);
+            assert_eq!(find_buttons(HostPage::Home, &settings, FIRST_RUN_INSTALL), [label]);
+        }
+    }
+
+    // Catches a title that says up to date without a check that passed, during a check or after a failed one, a line of
+    // an install of another window that stays under a card it does not belong to, a note of another card drawn in the
+    // danger color after a failed install, and a card that drops the line of the running version and the last check
+    #[test]
+    fn the_status_of_about_updates_says_up_to_date_only_after_a_check_that_passed() {
+        let collect = |update: UpdateStatus| {
+            let mut settings = SettingsState::default();
+            settings.update = update;
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0);
+            let [text_color, danger_color] = [ui.theme.text, ui.theme.danger];
+            HostPage::Updates.build(&mut ui, &settings, &mut DeterministicAtlas::default());
+            let viewport = ClipRect::from_viewport(0, 0, 1280, 8000);
+            let scrolls = crate::scroll::ScrollStates::default();
+            let mut fonts = DeterministicFonts::default();
+            solver.solve(viewport, &scrolls, -1, -1, 0, None, None, &mut fonts, &mut []);
+            let texts: Vec<String> = (0..solver.elements().len())
+                .map(|index| solver.element_text(index).to_owned())
+                .collect();
+            let ids: Vec<u64> = solver.elements().iter().map(|element| element.id).collect();
+            let colors: Vec<u32> = solver.elements().iter().map(|element| element.text_color).collect();
+            (texts, ids, colors, [text_color, danger_color])
+        };
+        let checked = UpdateStatus {
+            is_started: true,
+            last_checked_secs: Some(1_765_200_000),
+            ..UpdateStatus::default()
+        };
+        let newer = ReleaseVersion {
+            major: u16::MAX,
+            minor: 0,
+            patch: 0,
+        };
+        let held = InstallActivity::Held;
+        let failed = InstallActivity::Failed("the download failed".to_owned());
+        let held_text = "Another nak window is installing this update";
+        let up_to_date = format!("nak {APP_VERSION} is up to date");
+        let version_line = format!("Running nak {APP_VERSION}. Last checked on 2025-12-08");
+        let current_rows = [
+            (UpdateStatus::default(), false),
+            (checked.clone(), true),
+            (
+                UpdateStatus {
+                    error: Some("server returned HTTP 503".to_owned()),
+                    ..checked.clone()
+                },
+                false,
+            ),
+            (
+                UpdateStatus {
+                    is_checking: true,
+                    ..checked.clone()
+                },
+                false,
+            ),
+        ];
+        for (update, is_up_to_date) in current_rows {
+            let (texts, ..) = collect(update.clone());
+            assert_eq!(texts.contains(&up_to_date), is_up_to_date, "{update:?} {texts:?}");
+        }
+        for (card, card_note) in [
+            (
+                UpdateCard::Installed { version: newer },
+                Some("Starts the next time you open nak"),
+            ),
+            (UpdateCard::UnknownSigner, Some("Check the releases page on GitHub")),
+            (
+                UpdateCard::Available {
+                    version: newer,
+                    can_install: true,
+                },
+                None,
+            ),
+        ] {
+            let is_available = matches!(card, UpdateCard::Available { .. });
+            for (install, note) in [(held.clone(), held_text), (failed.clone(), "the download failed")] {
+                let is_failure = matches!(install, InstallActivity::Failed(_));
+                let update = UpdateStatus {
+                    card: card.clone(),
+                    install,
+                    ..checked.clone()
+                };
+                let (texts, ids, colors, [text_color, danger_color]) = collect(update);
+                assert_eq!(
+                    texts.iter().any(|text| text == note),
+                    is_available,
+                    "{card:?} {texts:?}"
+                );
+                let shown_note = card_note.unwrap_or(note);
+                let at = texts.iter().position(|text| text == shown_note).unwrap();
+                let note_color = if is_available && is_failure {
+                    danger_color
+                } else {
+                    text_color
+                };
+                assert_eq!(colors[at], note_color, "{card:?} {shown_note}");
+                assert!(texts.contains(&version_line), "{card:?} {texts:?}");
+                assert_eq!(ids.contains(&INSTALL_UPDATE), is_available, "{card:?}");
+                assert_eq!(
+                    ids.contains(&OPEN_RELEASE_PAGE),
+                    card == UpdateCard::UnknownSigner,
+                    "{card:?}"
+                );
+            }
         }
     }
 

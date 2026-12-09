@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use super::shortcuts::{ShellAction, find_shortcut_label};
 use super::tab::{MAX_VIEWS, OpenError, Tab};
 use super::{AddressPreview, BAR_HEIGHT, BODY_PADDING, ShellPopover, ViewportSize, is_bar_always_shown};
-use crate::glyphs::{KEYBOARD_ICON_TEXT, TextMetrics};
+use crate::glyphs::{KEYBOARD_ICON_TEXT, TextMetrics, UPDATE_ICON_TEXT};
 use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::net::RemoteAddress;
 use crate::pages::{pick_key_colors, write_key, write_key_dots};
@@ -40,6 +40,7 @@ pub(super) const MENU: u64 = id("menu");
 pub(super) const OPEN_LICENSES: u64 = id("open_licenses");
 pub(super) const OPEN_SETTINGS: u64 = id("open_settings");
 pub(super) const OPEN_SHORTCUTS: u64 = id("open_shortcuts");
+pub(super) const OPEN_UPDATES: u64 = id("open_updates");
 pub(super) const OPEN_SEARCH_SETTINGS: u64 = id("open_search_settings");
 pub(super) const MENU_DEVTOOLS: u64 = id("menu_devtools");
 pub(super) const NEW_TAB: u64 = id("new_tab");
@@ -127,6 +128,7 @@ pub(super) fn write_window_bar(
     window_w: u32,
     has_capture: bool,
     has_settings_warning: bool,
+    has_update_dot: bool,
     menu_visible: bool,
     shows_tab_dots: bool,
     tooltips: &mut BarTips,
@@ -147,9 +149,9 @@ pub(super) fn write_window_bar(
             ui.icon_button(MENU, icon::MENU, Variant::Ghost);
             write_tooltip(ui, tooltips, anchor, MENU, || "Menu".into());
             if menu_visible {
-                write_menu(ui, has_settings_warning);
+                write_menu(ui, has_settings_warning, has_update_dot);
             }
-            if has_settings_warning {
+            if has_settings_warning || has_update_dot {
                 write_warning_dot(ui, Style::new().overlay().anchor_right().pad(BAR_DOT_INSET));
             }
         });
@@ -735,7 +737,7 @@ fn format_key_sentence(key: &PublisherKey, remote: Option<&RemoteAddress>) -> St
     }
 }
 
-fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
+fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool, has_update_dot: bool) {
     ui.dropdown(MENU_PANEL, |ui| {
         write_menu_item(
             ui,
@@ -744,6 +746,7 @@ fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool) {
             "Settings",
             has_settings_warning,
         );
+        write_menu_item(ui, OPEN_UPDATES, UPDATE_ICON_TEXT, "Updates", has_update_dot);
         write_menu_item(ui, OPEN_SHORTCUTS, KEYBOARD_ICON_TEXT, "Keyboard shortcuts", false);
         write_menu_item(ui, OPEN_LICENSES, icon_text(icon::LICENSES), "Licenses", false);
         write_menu_item(ui, MENU_DEVTOOLS, icon_text(icon::DEVTOOLS), "DevTools", false);

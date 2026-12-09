@@ -12,6 +12,7 @@ use ash::vk;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use winit::event_loop::EventLoop;
 
+use crate::APP_VERSION;
 use crate::RELEASE_DATE;
 use crate::console;
 use crate::crash_report;
@@ -781,7 +782,7 @@ fn format_usage_error(error: &UsageError, has_colors: bool) -> String {
 }
 
 fn format_version() -> String {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = APP_VERSION;
     match RELEASE_DATE {
         Some(date) => format!("nak {version} ({date})"),
         None => format!("nak {version}"),

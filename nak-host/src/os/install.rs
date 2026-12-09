@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use crate::APP_VERSION;
 use crate::crash_report::ignore_poison;
 use crate::data_dir::{
     build_home_data_dir, copy_data_dir, format_file_error, is_unused_data_dir, open_lock_file, rename_with_retries,
@@ -17,12 +18,13 @@ use crate::data_dir::{
 use crate::os::associations::{self, Registration};
 use crate::os::files::find_data_home;
 
-pub use os::find_installed_exe;
-
 const SWAP_RENAME_RETRIES: u32 = 40;
 const SWAP_RENAME_WAIT: Duration = Duration::from_millis(50);
 const HELD_LOCK_ERROR: &str = "another nak process is already installing or updating this copy";
 const CLOSED_GATE_ERROR: &str = "nak is closing, so the executable was not replaced";
+
+#[cfg(feature = "update-e2e-test")]
+const E2E_INSTALL_DIR_VARIABLE: &str = "NAK_E2E_INSTALL_DIR";
 
 static EXE_PATH: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
@@ -65,6 +67,16 @@ pub enum Installation {
     AnotherCopy {
         exe: PathBuf,
     },
+}
+
+impl Installation {
+    /// Returns the path of the installed executable, or `None` when the install folder is unavailable.
+    pub fn installed_exe(&self) -> Option<&Path> {
+        match self {
+            Self::Unavailable => None,
+            Self::NotInstalled { exe } | Self::ThisCopy { exe } | Self::AnotherCopy { exe } => Some(exe),
+        }
+    }
 }
 
 /// The lock beside an exe, which a replace of that exe and the removal of its leftovers need.
@@ -118,6 +130,16 @@ pub fn read_exe_path() -> Result<&'static Path, String> {
     path.as_deref().map_err(String::clone)
 }
 
+/// Returns the per-user installed executable path, redirected to `NAK_E2E_INSTALL_DIR` under `update-e2e-test`.
+pub fn find_installed_exe() -> Result<PathBuf, String> {
+    #[cfg(feature = "update-e2e-test")]
+    return env::var_os(E2E_INSTALL_DIR_VARIABLE)
+        .map(|dir| PathBuf::from(dir).join(os::EXE_NAME))
+        .ok_or_else(|| format!("{E2E_INSTALL_DIR_VARIABLE} is not set"));
+    #[cfg(not(feature = "update-e2e-test"))]
+    os::find_installed_exe()
+}
+
 pub fn read_installation() -> Installation {
     let Ok(installed) = find_installed_exe() else {
         return Installation::Unavailable;
@@ -161,14 +183,18 @@ pub fn install<'g>(
         _ => copy_exe(read_exe_path()?, &installed, gate)?,
     };
     let installed_text = to_unicode_path(&installed)?;
-    if choices.adds_shortcut {
-        os::write_shortcut(installed_text)?;
-    } else {
-        os::remove_shortcut()?;
-    }
-    os::write_apps_entry(installed_text)?;
-    if choices.registers {
-        associations::register_exe(installed_text)?;
+    // The end-to-end test of the updater leaves the shortcut, the apps entry and the links alone, which the tests of
+    // this module and of the associations cover, so a run that crashes leaves none of them behind
+    if cfg!(not(feature = "update-e2e-test")) {
+        if choices.adds_shortcut {
+            os::write_shortcut(installed_text)?;
+        } else {
+            os::remove_shortcut()?;
+        }
+        os::write_apps_entry(installed_text)?;
+        if choices.registers {
+            associations::register_exe(installed_text)?;
+        }
     }
     if let Some(portable) = portable {
         copy_portable_data(portable, &build_home_data_dir(&find_data_home()?))?;
@@ -182,20 +208,19 @@ pub fn uninstall() -> Result<(), String> {
     let installed = find_installed_exe()?;
     let installed_text = to_unicode_path(&installed)?;
     let lock = lock_existing_exe(&installed)?;
-    if associations::read_registration_of(installed_text) == Registration::RegisteredToThisNak {
-        associations::unregister_exe(installed_text)?;
+    if cfg!(not(feature = "update-e2e-test")) {
+        if associations::read_registration_of(installed_text) == Registration::RegisteredToThisNak {
+            associations::unregister_exe(installed_text)?;
+        }
+        os::remove_shortcut()?;
+        os::remove_apps_entry()?;
     }
-    os::remove_shortcut()?;
-    os::remove_apps_entry()?;
     lock.map_or(Ok(()), os::remove_exe)
 }
 
-pub fn remove_install_leftovers() {
-    let Ok(installed) = find_installed_exe() else {
-        return;
-    };
+pub fn remove_install_leftovers(installed: &Path) {
     if installed.parent().is_some_and(Path::is_dir)
-        && let Ok(Some(lock)) = lock_exe(&installed)
+        && let Ok(Some(lock)) = lock_exe(installed)
     {
         lock.remove_leftovers();
     }
@@ -204,7 +229,10 @@ pub fn remove_install_leftovers() {
 /// Updates `DisplayVersion` in the OS installed-apps entry when it already exists with a different version, keeping it
 /// in sync after an update or manual binary replacement.
 pub fn write_installed_version() -> Result<(), String> {
-    os::write_apps_entry_version(env!("CARGO_PKG_VERSION"))
+    match cfg!(feature = "update-e2e-test") {
+        true => Ok(()),
+        false => os::write_apps_entry_version(APP_VERSION),
+    }
 }
 
 pub(crate) fn to_unicode_path(path: &Path) -> Result<&str, String> {
@@ -276,6 +304,7 @@ mod os {
     use windows_sys::core::{GUID, HRESULT};
 
     use super::{ExeLock, remove_file, rename_exe};
+    use crate::APP_VERSION;
     use crate::data_dir::{format_file_error, retry_while_held};
     use crate::os::files::find_data_home;
     use crate::os::registry::{delete_key, encode_wide, read_value, write_value};
@@ -285,7 +314,7 @@ mod os {
     pub(super) const OLD_EXE_NAME: &str = "nak.exe.old";
     const PROGRAMS_DIR_NAME: &str = "Programs";
     const INSTALL_DIR_NAME: &str = "nak";
-    const EXE_NAME: &str = "nak.exe";
+    pub(super) const EXE_NAME: &str = "nak.exe";
     const SCANNER_WAIT_RETRIES: u32 = 600;
     const SCANNER_WAIT: Duration = Duration::from_millis(50);
     const START_MENU_VARIABLE: &str = "APPDATA";
@@ -320,6 +349,10 @@ mod os {
         save                : unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT,
     }
 
+    #[cfg_attr(
+        feature = "update-e2e-test",
+        expect(dead_code, reason = "the test of the updater installs elsewhere")
+    )]
     pub fn find_installed_exe() -> Result<PathBuf, String> {
         let data_home = find_data_home()?;
         Ok(data_home.join(PROGRAMS_DIR_NAME).join(INSTALL_DIR_NAME).join(EXE_NAME))
@@ -419,7 +452,7 @@ mod os {
         let dir = Path::new(exe).parent().and_then(Path::to_str).unwrap_or_default();
         write_value(APPS_ENTRY_KEY, "DisplayName", APP_NAME)?;
         write_value(APPS_ENTRY_KEY, "DisplayIcon", exe)?;
-        write_value(APPS_ENTRY_KEY, VERSION_VALUE_NAME, env!("CARGO_PKG_VERSION"))?;
+        write_value(APPS_ENTRY_KEY, VERSION_VALUE_NAME, APP_VERSION)?;
         write_value(APPS_ENTRY_KEY, "InstallLocation", dir)?;
         write_value(APPS_ENTRY_KEY, "UninstallString", &format!("\"{exe}\" --uninstall"))
     }
@@ -587,9 +620,13 @@ mod os {
     pub(super) const LOCK_FILE_NAME: &str = ".nak.lock";
     pub(super) const NEW_EXE_NAME: &str = ".nak.new";
     const BIN_DIR: &str = ".local/bin";
-    const EXE_NAME: &str = "nak";
+    pub(super) const EXE_NAME: &str = "nak";
     const EXE_MODE: u32 = 0o755;
 
+    #[cfg_attr(
+        feature = "update-e2e-test",
+        expect(dead_code, reason = "the test of the updater installs elsewhere")
+    )]
     pub fn find_installed_exe() -> Result<PathBuf, String> {
         let home = env::var_os("HOME")
             .map(PathBuf::from)

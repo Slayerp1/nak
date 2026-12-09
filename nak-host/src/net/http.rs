@@ -4,6 +4,7 @@
 use std::{fmt, mem};
 
 use super::address::{Host, parse_authority, strip_scheme};
+use crate::APP_VERSION;
 
 pub const MAX_HEAD_BYTES: usize = 64 * 1024;
 pub const MAX_HEADERS: usize = 128;
@@ -64,7 +65,7 @@ impl HttpsUrl {
              Connection: close\r\n\r\n",
             self.target,
             self.format_authority(),
-            env!("CARGO_PKG_VERSION"),
+            APP_VERSION,
         )
         .into_bytes()
     }

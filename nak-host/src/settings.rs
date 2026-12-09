@@ -166,6 +166,9 @@ pub enum SettingsAction {
     OpenCrashReports,
     OpenDataDir,
     ResetToDefaults,
+    ToggleCheckUpdates,
+    CheckForUpdates,
+    InstallUpdate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,6 +346,12 @@ impl SettingsState {
                 self.search_draft = None;
                 self.write_keys(&KNOWN_KEYS.map(|key| KeyChange { key, value: None }));
             }
+            SettingsAction::ToggleCheckUpdates => {
+                let value = if self.values.checks_updates { OFF } else { ON };
+                self.write_key(CHECK_UPDATES_KEY, value);
+            }
+            // The Shell sends these two to the updater thread
+            SettingsAction::CheckForUpdates | SettingsAction::InstallUpdate => {}
         }
     }
 

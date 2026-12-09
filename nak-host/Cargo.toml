@@ -40,6 +40,7 @@ memchr.workspace = true
 
 [features]
 panic-probe = []
+update-e2e-test = []
 
 [dev-dependencies]
 bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
@@ -53,6 +54,7 @@ socket2.workspace = true
 ed25519-dalek.workspace = true
 
 [build-dependencies]
+nak-abi.workspace = true
 miniz_oxide.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -41,47 +41,64 @@ const NEWEST: ReleaseVersion = ReleaseVersion {
     patch: 0,
 };
 
-struct MemoryReleases {
+/// The releases of GitHub from memory, whole HTTP responses by URL read through the framing and the redirects of the
+/// program, 404 for any other URL.
+pub(crate) struct MemoryReleases {
     responses: HashMap<String, Vec<u8>>,
     requests: Mutex<Vec<String>>,
 }
 
 impl MemoryReleases {
-    fn new(responses: &[(&str, Vec<u8>)]) -> Arc<Self> {
-        let responses = responses.iter().map(|(url, body)| ((*url).to_owned(), body.clone()));
+    pub(crate) fn new(bodies: &[(&str, Vec<u8>)]) -> Arc<Self> {
+        let responses = bodies
+            .iter()
+            .map(|(url, body)| ((*url).to_owned(), build_ok_response(body)));
         Arc::new(Self {
             responses: responses.collect(),
             requests: Mutex::new(Vec::new()),
         })
     }
 
+    pub(crate) fn from_responses(responses: &[(&str, Vec<u8>)]) -> Arc<Self> {
+        let responses = responses.iter().map(|(url, raw)| ((*url).to_owned(), raw.clone()));
+        Arc::new(Self {
+            responses: responses.collect(),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn take_requests(&self) -> Vec<String> {
+        std::mem::take(&mut self.requests.lock().unwrap())
+    }
+
     fn answer(&self, url: &HttpsUrl, _request: &[u8]) -> Result<Cursor<Vec<u8>>, FetchError> {
         let url = url.to_string();
         self.requests.lock().unwrap().push(url.clone());
         let response = match self.responses.get(&url) {
-            Some(body) => [
-                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes(),
-                body,
-            ]
-            .concat(),
+            Some(response) => response.clone(),
             None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
         };
         Ok(Cursor::new(response))
-    }
-
-    fn take_requests(&self) -> Vec<String> {
-        std::mem::take(&mut self.requests.lock().unwrap())
     }
 }
 
 impl ReleaseSource for MemoryReleases {
     fn fetch_manifest(&self) -> Result<Vec<u8>, FetchError> {
-        fetch::fetch_manifest(|url, request| self.answer(url, request))
+        fetch::fetch_manifest(|url, request| self.answer(url, request), fetch::MANIFEST_URL)
     }
 
     fn download_target(&self, version: ReleaseVersion, target: &UpdateTarget<'_>) -> Result<Vec<u8>, FetchError> {
-        fetch::download_target(|url, request| self.answer(url, request), version, target)
+        let open = |url: &HttpsUrl, request: &[u8]| self.answer(url, request);
+        fetch::download_target(open, fetch::RELEASE_DOWNLOAD_URL, version, target)
     }
+}
+
+fn build_ok_response(body: &[u8]) -> Vec<u8> {
+    [
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes(),
+        body,
+    ]
+    .concat()
 }
 
 /// Releases from memory that answer each call only after the test sends a token, so the test orders the jobs.

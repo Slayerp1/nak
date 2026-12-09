@@ -4,14 +4,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use nak_abi::update::{MAX_UPDATE_MANIFEST_BYTES, ParsedUpdate, ReleaseVersion, UpdateTarget};
 use nak_transport::{UpdateCheckError, verify_update_manifest};
 
+use crate::APP_VERSION;
 use crate::UPDATE_TARGET;
 use crate::crash_report::ignore_poison;
 use crate::data_dir::{FileStamp, SeenFile, format_file_error, read_stamped_file, update_atomically};
@@ -19,10 +20,12 @@ use crate::net::WakeProxy;
 use crate::os::install::{
     InstallRequest, Installation, SwapGate, lock_exe, remove_install_leftovers, write_installed_version,
 };
-use fetch::{FetchError, Pacer, build_tls_config, inflate_changelog, open_hop};
+use fetch::{FetchError, MANIFEST_URL, Pacer, RELEASE_DOWNLOAD_URL, build_tls_config, inflate_changelog, open_hop};
 use state::STATE_FILE_NAME;
 pub use state::{CheckFailure, FailureKind, InstalledRecord, UpdateState};
 
+#[cfg(feature = "update-e2e-test")]
+mod e2e;
 mod fetch;
 mod state;
 
@@ -31,6 +34,9 @@ const RETRY_INTERVAL_SECS: u64 = 60 * 60;
 const MAX_STATE_BYTES: u64 = MAX_UPDATE_MANIFEST_BYTES as u64 + 4096;
 const UPDATER_THREAD_NAME: &str = "nak-updater";
 const SPAWN_ERROR: &str = "failed to start the update worker thread";
+/// Latest GitHub Releases page opened when an update must be downloaded manually.
+pub const RELEASE_PAGE_URL: &str = "https://github.com/nak-labs/nak/releases/latest";
+const EMBEDDED_CHANGELOG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/CHANGELOG.md.zlib"));
 /// Real release signing keys are populated in the release substep, until then manifests are not trusted.
 const COMPILED_UPDATE_KEYS: [[u8; 32]; 0] = [];
 const REVOKED_UPDATE_KEYS: [[u8; 32]; 0] = [];
@@ -44,8 +50,15 @@ pub struct TrustedKeys {
 
 impl TrustedKeys {
     pub fn of_this_build() -> Self {
+        #[cfg_attr(
+            not(feature = "update-e2e-test"),
+            expect(unused_mut, reason = "the test key joins the list")
+        )]
+        let mut compiled = COMPILED_UPDATE_KEYS.to_vec();
+        #[cfg(feature = "update-e2e-test")]
+        compiled.push(e2e::TEST_UPDATE_KEY);
         Self {
-            compiled: COMPILED_UPDATE_KEYS.to_vec(),
+            compiled,
             revoked: REVOKED_UPDATE_KEYS.to_vec(),
         }
     }
@@ -69,7 +82,7 @@ impl UpdatePolicy {
     pub fn of_this_build(installation: Installation, measures: bool) -> Self {
         Self {
             target: UPDATE_TARGET,
-            running: ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
+            running: ReleaseVersion::parse(APP_VERSION),
             installation,
             checks_automatically: !measures,
         }
@@ -90,14 +103,24 @@ impl ReleaseSource for GitHubReleases {
     fn fetch_manifest(&self) -> Result<Vec<u8>, FetchError> {
         let config = build_tls_config()?;
         let pacer = Pacer::for_check(Box::new(Instant::now));
-        fetch::fetch_manifest(|url, request| open_hop(&config, &pacer, url, request))
+        fetch::fetch_manifest(|url, request| open_hop(&config, &pacer, url, request), MANIFEST_URL)
     }
 
     fn download_target(&self, version: ReleaseVersion, target: &UpdateTarget<'_>) -> Result<Vec<u8>, FetchError> {
         let config = build_tls_config()?;
         let pacer = Pacer::for_download(Box::new(Instant::now));
-        fetch::download_target(|url, request| open_hop(&config, &pacer, url, request), version, target)
+        let open = |url: &_, request: &_| open_hop(&config, &pacer, url, request);
+        fetch::download_target(open, RELEASE_DOWNLOAD_URL, version, target)
     }
+}
+
+/// Builds the release source for this binary, using GitHub Releases or the local `update-e2e-test` server.
+pub fn build_release_source() -> Arc<dyn ReleaseSource> {
+    #[cfg(feature = "update-e2e-test")]
+    if let Some(local) = e2e::LocalReleases::from_env() {
+        return Arc::new(local);
+    }
+    Arc::new(GitHubReleases)
 }
 
 /// High-level update state rendered by `about:updates` and reflected by the menu warning dot.
@@ -133,6 +156,8 @@ pub struct UpdateStatus {
     pub install            : InstallActivity,
     pub is_checking        : bool,
     pub is_installing_copy : bool,
+    /// True once the first-run and held-folder prompts are resolved and the updater is active.
+    pub is_started         : bool,
     pub last_checked_secs  : Option<u64>,
     /// Failure message from a check after the last success, or from reading or writing `update.state`.
     pub error              : Option<String>,
@@ -141,7 +166,6 @@ pub struct UpdateStatus {
 
 impl UpdateStatus {
     /// Returns whether the menu and Updates warning dot should be shown.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Menu dot reads it"))]
     pub fn has_dot(&self) -> bool {
         matches!(self.card, UpdateCard::Available { .. })
     }
@@ -225,24 +249,26 @@ pub struct UpdaterReplies {
 
 #[rustfmt::skip]
 pub struct Updater {
-    keys         : TrustedKeys,
-    source       : Arc<dyn ReleaseSource>,
-    wake         : WakeProxy,
-    gate         : SwapGate,
-    reply_sender : Sender<JobReply>,
-    replies      : Receiver<JobReply>,
-    policy       : Option<UpdatePolicy>,
-    data_dir     : Option<PathBuf>,
-    is_started   : bool,
-    has_checked  : bool,
-    is_checking  : bool,
-    install_job  : Option<InstallJob>,
-    install      : InstallActivity,
-    state        : UpdateState,
-    seen_state   : SeenFile,
-    write_error  : Option<String>,
-    manifest     : Option<VerifiedManifest>,
-    status       : UpdateStatus,
+    keys          : TrustedKeys,
+    source        : Arc<dyn ReleaseSource>,
+    wake          : WakeProxy,
+    gate          : SwapGate,
+    reply_sender  : Sender<JobReply>,
+    replies       : Receiver<JobReply>,
+    policy        : Option<UpdatePolicy>,
+    data_dir      : Option<PathBuf>,
+    is_started    : bool,
+    has_checked   : bool,
+    is_checking   : bool,
+    install_job   : Option<InstallJob>,
+    install       : InstallActivity,
+    state         : UpdateState,
+    seen_state    : SeenFile,
+    write_error   : Option<String>,
+    manifest      : Option<VerifiedManifest>,
+    status        : UpdateStatus,
+    #[cfg(test)]
+    startup_tasks : Option<thread::JoinHandle<()>>,
 }
 
 impl Updater {
@@ -267,6 +293,8 @@ impl Updater {
             write_error: None,
             manifest: None,
             status: UpdateStatus::default(),
+            #[cfg(test)]
+            startup_tasks: None,
         }
     }
 
@@ -284,19 +312,36 @@ impl Updater {
         self.is_checking || self.install_job.is_some()
     }
 
-    pub fn run_startup_tasks(&self) {
+    // The cleanup takes the installed exe of the policy, which a test points at its temporary folder
+    pub fn run_startup_tasks(&mut self) {
         let Some(policy) = self.policy.as_ref().filter(|policy| policy.checks_automatically) else {
             return;
         };
         let is_this_copy = matches!(policy.installation, Installation::ThisCopy { .. });
-        let _ = thread::Builder::new()
+        let installed = policy.installation.installed_exe().map(Path::to_path_buf);
+        let spawned = thread::Builder::new()
             .name(UPDATER_THREAD_NAME.to_owned())
             .spawn(move || {
-                remove_install_leftovers();
+                if let Some(installed) = installed {
+                    remove_install_leftovers(&installed);
+                }
                 if is_this_copy {
                     let _ = write_installed_version();
                 }
             });
+        #[cfg(test)]
+        {
+            self.startup_tasks = spawned.ok();
+        }
+        #[cfg(not(test))]
+        drop(spawned);
+    }
+
+    #[cfg(test)]
+    pub fn wait_for_startup_tasks(&mut self) {
+        if let Some(tasks) = self.startup_tasks.take() {
+            tasks.join().unwrap();
+        }
     }
 
     /// Loads `update.state` and starts an automatic check if one is due. Called once the first-run and held-folder
@@ -341,7 +386,6 @@ impl Updater {
         self.update_status() || has_started
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "the button of about:updates calls it"))]
     pub fn check_now(&mut self, now_secs: Option<u64>) -> bool {
         if !self.is_started || self.is_busy() {
             return false;
@@ -350,7 +394,6 @@ impl Updater {
         self.update_status() || has_started
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "the button of about:updates calls it"))]
     pub fn install_update(&mut self) -> bool {
         let (Some(policy), Some(manifest)) = (&self.policy, &self.manifest) else {
             return false;
@@ -541,6 +584,7 @@ impl Updater {
             install: self.install.clone(),
             is_checking: self.is_checking,
             is_installing_copy: matches!(self.install_job, Some(InstallJob::Copy)),
+            is_started: self.is_started,
             last_checked_secs: self.state.last_success_secs,
             error: (self.write_error.clone())
                 .or_else(|| self.state.failure.as_ref().map(|failure| failure.text.clone())),
@@ -549,14 +593,26 @@ impl Updater {
             return false;
         }
         self.status = status;
+        #[cfg(feature = "update-e2e-test")]
+        {
+            e2e::write_status_line(&self.status);
+            if e2e::takes_auto_install(&self.status) {
+                self.install_update();
+            }
+        }
         true
     }
 }
 
 impl Drop for Updater {
-    // A window that closes during the renames of a swap waits for them, and a swap after this is refused
+    // A window that closes during the renames of a swap waits for them, and a swap after this is refused. A test window
+    // waits for the startup cleanup too, so the temporary folder of the test outlives it on Windows
     fn drop(&mut self) {
         self.gate.close();
+        #[cfg(test)]
+        if let Some(tasks) = self.startup_tasks.take() {
+            let _ = tasks.join();
+        }
     }
 }
 
@@ -589,6 +645,15 @@ pub fn is_check_due(state: &UpdateState, now_secs: u64) -> bool {
         && (state.last_attempt_secs)
             .is_some_and(|attempt| attempt <= now_secs && now_secs - attempt < RETRY_INTERVAL_SECS);
     is_stale && !has_recent_failure
+}
+
+/// Returns the embedded `CHANGELOG.md` history for this build, or an empty string if none was embedded.
+pub fn read_history() -> &'static str {
+    static HISTORY: OnceLock<String> = OnceLock::new();
+    HISTORY.get_or_init(|| match EMBEDDED_CHANGELOG {
+        [] => String::new(),
+        zlib => inflate_changelog(zlib).unwrap_or_default(),
+    })
 }
 
 pub fn read_unix_secs() -> Option<u64> {
@@ -832,4 +897,4 @@ fn describe_check_error(error: UpdateCheckError) -> CheckFailure {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

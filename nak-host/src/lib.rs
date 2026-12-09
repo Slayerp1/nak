@@ -28,6 +28,9 @@ mod update;
 mod view;
 mod window;
 
+#[cfg(test)]
+#[path = "../build/changelog.rs"]
+mod build_changelog;
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzz;
@@ -40,6 +43,18 @@ mod sim_world;
 
 #[doc(hidden)]
 pub use cli::run;
+
+#[cfg(all(feature = "update-e2e-test", not(debug_assertions)))]
+compile_error!("the update-e2e-test feature serves the end-to-end test of the updater and does not build in a release");
+
+/// Running version of `nak`, overridable via `NAK_E2E_VERSION` under the `update-e2e-test` feature.
+#[cfg(not(feature = "update-e2e-test"))]
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(feature = "update-e2e-test")]
+pub(crate) const APP_VERSION: &str = match option_env!("NAK_E2E_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 pub(crate) const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
     Some(date) if !date.is_empty() => Some(date),

@@ -13058,3 +13058,4 @@ fn a_short_path_names_the_open_nak_only_while_no_file_of_that_name_exists() {
 
 mod publisher_lifecycle;
 mod route_prefetch;
+mod update_lifecycle;

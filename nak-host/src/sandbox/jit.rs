@@ -25,6 +25,7 @@ use super::interpreter::{
 };
 use super::os::{self, native_code};
 use super::{GuestFault, MmuSandbox, SandboxTrap, TOTAL_RESERVE_BYTES, VerifiedNak};
+use crate::APP_VERSION;
 use crate::crash_report::abort_with_report;
 use nak_abi::nak_file::{ARENA_CODE_OFFSET, OS_PAGE_BYTES};
 use x86_64::{Encoder, GuestRegister, HostRegister, PINNED_COUNT};
@@ -331,7 +332,7 @@ impl NativeCode {
         // @SAFETY The window lies inside the committed code pages, which stay readable for the life of `self`
         let code = unsafe { core::slice::from_raw_parts(self.base.as_ptr().add(start), REPORTED_CODE_BYTES) };
         let mut lines = vec![
-            format!("nak {}", env!("CARGO_PKG_VERSION")),
+            format!("nak {APP_VERSION}"),
             format!("os {} {}", env::consts::OS, env::consts::ARCH),
             format!("cpu {}", read_cpu_name()),
             format!(

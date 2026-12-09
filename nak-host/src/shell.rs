@@ -51,7 +51,7 @@ use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState}
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
 use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
-use crate::update::{GitHubReleases, TrustedKeys, UpdatePolicy, Updater, read_unix_secs};
+use crate::update::{TrustedKeys, UpdatePolicy, Updater, build_release_source, read_unix_secs};
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
 use crate::view::{
     BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE, RenderDeadlines, RenderJob,
@@ -85,7 +85,7 @@ use ui::{
     ADDRESS_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip, BarTips, COPY_KEY,
     CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip, DEVTOOLS, DISMISS_LOAD_ID_NAME,
     DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME, KEY_PANEL, MENU,
-    MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, OPEN_SHORTCUTS,
+    MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, OPEN_SHORTCUTS, OPEN_UPDATES,
     RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME,
     VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring,
     write_cells, write_cut_tooltip, write_dividers, write_viewport_size, write_window_bar,
@@ -337,11 +337,7 @@ impl Shell {
             shown_address_preview: None,
             workers: RenderWorkers::new(Arc::clone(&wake)),
             decoders: DecodeThreads::new(Arc::clone(&wake)),
-            updater: Updater::new(
-                Arc::clone(&wake),
-                TrustedKeys::of_this_build(),
-                Arc::new(GitHubReleases),
-            ),
+            updater: Updater::new(Arc::clone(&wake), TrustedKeys::of_this_build(), build_release_source()),
             pending_install: None,
             has_stopped_fetches: false,
             wake,
@@ -2733,6 +2729,7 @@ impl Shell {
                 self.open_tab(Ok(licenses), window_w, window_h);
             }
             OPEN_SHORTCUTS => self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h),
+            OPEN_UPDATES => self.open_tab(Ok(View::from_page(HostPage::Updates)), window_w, window_h),
             OPEN_SETTINGS | OPEN_SEARCH_SETTINGS => {
                 if self.tab().open_error == Some(OpenError::SearchEngineUnset) {
                     self.tab_mut().open_error = None;
@@ -2934,6 +2931,7 @@ impl Shell {
         let address_preview = self.shown_address_preview.as_ref();
         let revealed_view = self.revealed_view;
         let has_settings_warning = self.settings.banner().is_some();
+        let has_update_dot = self.settings.update.has_dot();
         let always_shows_address_bar = self.settings.values.always_shows_address_bar;
         let shows_tab_dots = self.settings.values.shows_tab_dots;
         let has_search_engine = self.settings.values.search_url.is_some();
@@ -2984,6 +2982,7 @@ impl Shell {
                 window_w,
                 has_capture,
                 has_settings_warning,
+                has_update_dot,
                 menu_visible,
                 shows_tab_dots,
                 &mut tooltips,
@@ -4180,6 +4179,17 @@ impl Shell {
         if waits_for_updater && self.updater.is_busy() {
             return;
         }
+        let has_update_change = match action {
+            SettingsAction::CheckForUpdates => Some(self.updater.check_now(read_unix_secs())),
+            SettingsAction::InstallUpdate => Some(self.updater.install_update()),
+            _ => None,
+        };
+        if let Some(has_changed) = has_update_change {
+            if has_changed {
+                self.show_update_status();
+            }
+            return;
+        }
         if needs_store_written_first {
             self.pins = PinStore::new(None, Arc::clone(&self.wake));
         }
@@ -4191,6 +4201,10 @@ impl Shell {
                 }
             }
             None => self.settings.apply_action(action),
+        }
+        // A daily check turned on starts the check that is due at once, before the next focus of the window
+        if action == SettingsAction::ToggleCheckUpdates {
+            self.check_updates_if_due();
         }
         self.follow_data_dir();
         self.start_updates();

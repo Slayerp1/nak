@@ -15,6 +15,7 @@ use std::sync::{LockResult, Mutex, PoisonError};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::APP_VERSION;
 use crate::data_dir::{CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX};
 use crate::encoded_images;
 use crate::os::files::{restrict_dir_to_owner, restrict_file_to_owner};
@@ -131,7 +132,7 @@ fn format_panic_report(info: &PanicHookInfo<'_>) -> String {
         |location| format!("{}:{}:{}", location.file(), location.line(), location.column()),
     );
     [
-        format!("nak {}", env!("CARGO_PKG_VERSION")),
+        format!("nak {APP_VERSION}"),
         format!("os {} {}", env::consts::OS, env::consts::ARCH),
         format!("thread {}", thread.name().unwrap_or("without a name")),
         format!("panic at {location}"),

@@ -12322,6 +12322,7 @@ fn every_page_of_the_host_passes_the_check_of_the_scroll_ids() {
         HostPage::Licenses,
         HostPage::Settings,
         HostPage::Shortcuts,
+        HostPage::Updates,
     ] {
         let mut ui = solver.begin_host_frame(0);
         page.build(&mut ui, &settings, &mut DeterministicAtlas::default());

@@ -32,6 +32,9 @@ pub const DISCORD_ICON_TEXT: &str = "\u{E019}";
 /// A keyboard, the mark of the keyboard shortcuts in the menu of the Host, which `nak_abi::icon` leaves out too.
 pub const KEYBOARD_ICON: char = '\u{E01A}';
 pub const KEYBOARD_ICON_TEXT: &str = "\u{E01A}";
+/// Download-tray icon for the Updates menu item and page, kept host-only outside `nak_abi::icon`.
+pub const UPDATE_ICON: char = '\u{E01B}';
+pub const UPDATE_ICON_TEXT: &str = "\u{E01B}";
 #[rustfmt::skip]
 const FONT_FILES: [&[u8]; FONT_FILE_COUNT] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/Inter-Regular.ttf.zlib")),
@@ -99,7 +102,7 @@ const UNBAKED: GlyphBitmap = GlyphBitmap {
     atlas_offset: u32::MAX,
 };
 const ICON_FIRST: u32 = icon::CLOSE as u32;
-const HOST_ICON_COUNT: u32 = icon::COUNT + 2;
+const HOST_ICON_COUNT: u32 = icon::COUNT + 3;
 #[rustfmt::skip]
 const ICONS: [(char, &str); HOST_ICON_COUNT as usize] = [
     (icon::CLOSE,         "M6 6 L18 18 M18 6 L6 18"),
@@ -129,6 +132,7 @@ const ICONS: [(char, &str); HOST_ICON_COUNT as usize] = [
     (icon::COMMENT,       "M4 5 H20 V16 H11 L7 20 V16 H4 Z"),
     (DISCORD_ICON,        "M8.5 6 C6.8 6.3 5.5 6.8 4.3 7.6 C2.6 10.9 2.2 14.1 2.6 17.2 C4.2 18.4 5.8 19.1 7.3 19.5 L8.4 17.6 M15.5 6 C17.2 6.3 18.5 6.8 19.7 7.6 C21.4 10.9 21.8 14.1 21.4 17.2 C19.8 18.4 18.2 19.1 16.7 19.5 L15.6 17.6 M6.5 16.5 C10 18 14 18 17.5 16.5 M8.5 6 L9 7.4 C11 7 13 7 15 7.4 L15.5 6 M10.6 12.5 A1.3 1.3 0 1 1 8 12.5 A1.3 1.3 0 1 1 10.6 12.5 Z M16 12.5 A1.3 1.3 0 1 1 13.4 12.5 A1.3 1.3 0 1 1 16 12.5 Z"),
     (KEYBOARD_ICON,       "M3 6 H21 V18 H3 Z M7 10 H8 M11.5 10 H12.5 M16 10 H17 M8 14 H16"),
+    (UPDATE_ICON,         "M12 3 V15 M7 10 L12 15 L17 10 M4 20 H20"),
 ];
 const ICON_VIEWBOX: f32 = 24.0;
 const ICON_STROKE_WIDTH: f32 = 2.0;

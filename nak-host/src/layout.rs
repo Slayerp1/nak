@@ -64,11 +64,13 @@ use nak_abi::wire::{MAX_ROUTE_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, Theme, Ui};
 use scroll::{CLOSES_ALL, OpenScroll};
 #[cfg(test)]
+pub(crate) use sqe::SqeField;
+#[cfg(any(test, fuzzing))]
 pub(crate) use sqe::fuzz as sqe_fuzz;
-pub use sqe::{SqeEntry, SqeField, SqeList, SqeRefusal};
+pub use sqe::{SqeEntry, SqeList, SqeRefusal};
 pub(crate) use sqe::{capture_panic_lines, capture_sqes};
 use sticky::StickyNode;
-pub use top_layer::{CutText, GroupStep, OpenLayer, PressDismissals, TooltipTrigger};
+pub use top_layer::{GroupStep, OpenLayer, PressDismissals, TooltipTrigger};
 use top_layer::{TopLayer, lies_in};
 
 mod anchor;

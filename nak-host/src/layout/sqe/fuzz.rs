@@ -3,7 +3,9 @@
 use nak_abi::ABI_VERSION;
 use nak_abi::frame::FrameContext;
 use nak_abi::nak_file::{MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SectionLayout};
-use nak_abi::queue::{MAX_SQES, Sqe};
+use nak_abi::queue::MAX_SQES;
+#[cfg(test)]
+use nak_abi::queue::Sqe;
 use nak_abi::wire::MAX_SQE_SEND_BYTES_PER_FRAME;
 
 use super::*;
@@ -105,10 +107,12 @@ pub(crate) fn play_sqes(data: &[u8]) -> bool {
     true
 }
 
+#[cfg(test)]
 pub(crate) fn find_layout() -> SectionLayout {
     SectionLayout::from_header(&build_header()).expect("a valid header of the fuzz body")
 }
 
+#[cfg(test)]
 pub(crate) fn build_input(sqes: &[Sqe], bytes: &[u8]) -> Vec<u8> {
     let mut input = vec![0; 7];
     input[..2].copy_from_slice(&(sqes.len() as u16).to_le_bytes());

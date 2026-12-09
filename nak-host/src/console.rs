@@ -80,6 +80,7 @@ impl ConsoleLog {
         self.label = clean_text(Cow::Borrowed(label)).into_owned();
     }
 
+    #[cfg(test)]
     pub fn label(&self) -> &str {
         &self.label
     }

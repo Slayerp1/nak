@@ -32,13 +32,17 @@ use net_loop::Command;
 #[cfg(not(test))]
 use net_loop::NetLoop;
 
-pub use address::{Host, RemoteAddress, format_host_with_port, is_nak_address, is_public_server_name, parse_authority};
+#[cfg(any(test, fuzzing))]
+pub(crate) use address::fuzz as address_fuzz;
+pub use address::{RemoteAddress, format_host_with_port, is_nak_address, is_public_server_name, parse_authority};
 #[cfg(test)]
 pub(crate) use connection::MemorySocket;
 #[cfg(test)]
 pub(crate) use image_cache::MAX_IMAGES;
 #[cfg(test)]
 pub(crate) use job::PICTURE_BYTES_BUDGET;
+#[cfg(any(test, fuzzing))]
+pub(crate) use job::fuzz as job_fuzz;
 #[cfg(test)]
 pub(crate) use net_loop::{NetLoop, PictureProbe};
 pub(crate) use utf8::{MAX_UTF8_BYTES, find_whole_len};

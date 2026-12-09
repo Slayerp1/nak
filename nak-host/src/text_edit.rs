@@ -65,6 +65,7 @@ impl TextEdit {
         &self.preedit
     }
 
+    #[cfg(test)]
     pub fn caret(&self) -> usize {
         self.caret
     }

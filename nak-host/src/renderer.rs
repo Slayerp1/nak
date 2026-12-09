@@ -21,11 +21,10 @@ use crate::glyphs::GLYPH_PAGE_PAIR_BYTES;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::os::startup::StartupTimer;
 use crate::view::{calculate_elapsed_us, calculate_us_between};
-pub use gpu_images::{
-    DecodedImage, FoundImage, ImageKey, ImageNeed, ImageSource, ImageTable, MAX_DRAWN_BYTES, MAX_KEPT_BYTES,
-    NEW_IMAGES_PER_FRAME,
-};
+pub use gpu_images::{DecodedImage, FoundImage, ImageKey, ImageNeed, ImageSource, ImageTable};
 use gpu_images::{ImageStore, staging_slot_mut};
+#[cfg(test)]
+pub(crate) use gpu_images::{MAX_DRAWN_BYTES, MAX_KEPT_BYTES, NEW_IMAGES_PER_FRAME};
 pub(crate) use gpu_images::{MAX_STALLED_FRAMES, StagedStrips};
 
 use nak_ui::Theme;

@@ -377,11 +377,9 @@ fn a_rotated_server_proves_its_genesis_key_and_the_saved_key_position_before_a_r
 #[test]
 fn every_corpus_input_passes_the_fuzz_targets_of_nak_host() {
     replay_corpus(&[
-        ("host_address", &address::fuzz::check_address),
-        ("host_job", &job::fuzz::play_job),
-        ("host_sqe", &|data| {
-            crate::layout::sqe_fuzz::play_sqes(data);
-        }),
+        ("host_address", &crate::fuzz::check_address),
+        ("host_job", &crate::fuzz::play_job),
+        ("host_sqe", &crate::fuzz::play_sqes),
     ]);
 }
 

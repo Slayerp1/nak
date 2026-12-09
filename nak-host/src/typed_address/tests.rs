@@ -1,3 +1,4 @@
+use super::fuzz::check_bar_text;
 use super::*;
 
 const KEY_HEX: &str = "abababababababababababababababababababababababababababababababab";
@@ -42,32 +43,6 @@ enum Read {
     Remote { shown: String, typed_host: Option<String> },
     Path(PathBuf),
     Refused,
-}
-
-pub(crate) fn check_bar_text(text: &str) {
-    match parse_bar_text(text) {
-        Ok(Some(BarTarget::Open(TypedAddress { address, typed_host }))) => {
-            if let Some(typed_host) = typed_host {
-                assert_eq!(typed_host, text.trim(), "{text:?}");
-                let has_delimiter =
-                    typed_host.contains(['/', ':', '?', '#']) || typed_host.contains(char::is_whitespace);
-                assert!(!has_delimiter, "{text:?}");
-            }
-            match address {
-                ViewAddress::Page(_) => {}
-                ViewAddress::Guest(GuestAddress::File { path, .. }) => {
-                    let path = path.to_str().expect("the bar reads UTF-8");
-                    assert!(!is_shared_or_device_path(path), "{text:?}");
-                }
-                ViewAddress::Guest(GuestAddress::Remote(remote)) => {
-                    let shown = remote.to_string();
-                    assert_eq!(RemoteAddress::parse(&shown), Ok(remote), "{text:?}");
-                }
-            }
-        }
-        Ok(Some(BarTarget::Search(query))) => assert!(!query.is_empty(), "{text:?}"),
-        Ok(None) | Err(_) => {}
-    }
 }
 
 fn read_bar_text(text: &str) -> Read {
@@ -295,7 +270,7 @@ fn the_bar_reads_the_paths_and_the_drives_of_windows() {
     }
 }
 
-// Catches a panic of the bar or a text that breaks a rule of `check_bar_text`, on texts the fuzz binary does not build
+// Catches a panic of the bar or a text that breaks a rule of `check_bar_text`
 #[test]
 fn every_text_of_three_pieces_keeps_the_rules_of_the_bar() {
     for first in TEXT_PIECES {

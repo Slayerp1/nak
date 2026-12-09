@@ -1,6 +1,6 @@
 # Fuzz Targets
 
-This directory is a standalone `cargo-fuzz` workspace holding 13 `libFuzzer` targets for the NAK protocol, parser, transport, server, and client boundaries.
+This directory is a standalone `cargo-fuzz` workspace holding 15 `libFuzzer` targets for the NAK protocol, parser, transport, server, and client boundaries.
 
 Each target binary in `fuzz_targets/` is a thin wrapper around a plain function inside the crate it exercises (compiled only under `cfg(any(test, fuzzing))`), so the exact same code runs both under `cargo-fuzz` on nightly and under `cargo test` on stable.
 
@@ -10,10 +10,8 @@ Each target binary in `fuzz_targets/` is a thin wrapper around a plain function 
 | :--- | :--- | :--- |
 | `nak-abi` | `wire_headers`, `wire_meta_query`, `catalog`, `nak_envelope` | [`nak-abi/src/fuzz.rs`](../nak-abi/src/fuzz.rs) |
 | `nak-transport` | `delegation`, `mux_single`, `mux_pair` | [`nak-transport/src/fuzz.rs`](../nak-transport/src/fuzz.rs) |
-| `nakd` | `core_tcp`, `nakd_parse_request`, `nakd_response_reader`, `nakd_flags_paths` | [`nakd/src/fuzz.rs`](../nakd/src/fuzz.rs) and child `fuzz.rs` modules |
-| `nak-host` | `host_address`, `host_job` | [`nak-host/src/net/address/fuzz.rs`](../nak-host/src/net/address/fuzz.rs) and [`nak-host/src/net/job/fuzz.rs`](../nak-host/src/net/job/fuzz.rs) |
-
-Because `nak-host` builds a binary crate that `nak-fuzz` cannot link as a library, `host_address.rs` and `host_job.rs` compile `address.rs` and `job.rs` directly from source through `#[path = "../../nak-host/src/net"]`.
+| `nakd` | `core_tcp`, `core_gateway`, `nakd_parse_request`, `nakd_response_reader`, `nakd_flags_paths` | [`nakd/src/fuzz.rs`](../nakd/src/fuzz.rs) and child `fuzz.rs` modules |
+| `nak-host` | `host_address`, `host_job`, `host_sqe` | [`nak-host/src/fuzz.rs`](../nak-host/src/fuzz.rs) and child `fuzz.rs` modules |
 
 ## Corpus Repository
 

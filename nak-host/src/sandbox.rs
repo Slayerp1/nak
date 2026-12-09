@@ -2225,8 +2225,12 @@ mod os {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl<'a> GuestArena<'a> {
+    #[expect(
+        clippy::expect_used,
+        reason = "a test or a fuzz body builds the arena from a header it wrote"
+    )]
     pub(crate) fn from_slice(bytes: &'a [u8], header: &nak_abi::nak_file::NakHeader) -> Self {
         let layout = SectionLayout::from_header(header).expect("valid test header");
         let heap_end = (layout.heap_offset as usize) + (layout.heap_size as usize);
@@ -2252,6 +2256,7 @@ impl<'a> GuestArena<'a> {
     }
 
     /// The bytes `append_slice` copies, read in place for a test that compares guest memory.
+    #[cfg(test)]
     pub(crate) fn slice(&self, offset: u32, len: u32, frame_bytes_used: u32) -> Option<&'a [u8]> {
         let readable_tail = self.calculate_readable_tail(frame_bytes_used);
         let src = self.find_readable(offset, len, readable_tail)?;

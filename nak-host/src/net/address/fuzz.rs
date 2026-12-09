@@ -15,9 +15,7 @@ pub(crate) fn check_address(data: &[u8]) {
         return;
     };
     let _ = is_nak_address(text);
-    // The fuzz target builds this module from its file without the address bar, so the corpus replay of the tests checks it
-    #[cfg(test)]
-    crate::typed_address::tests::check_bar_text(text);
+    crate::typed_address::fuzz::check_bar_text(text);
     let Ok(parsed) = RemoteAddress::parse(text) else {
         return;
     };

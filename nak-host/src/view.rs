@@ -3775,10 +3775,6 @@ impl Guest {
         &self.requests
     }
 
-    pub fn rtt_us(&self) -> u64 {
-        self.rtt_us
-    }
-
     fn lend_job(&mut self, context: FrameContext, is_opening: bool, is_hidden: bool) -> RenderJob {
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let in_flight = InstanceState::InFlight {

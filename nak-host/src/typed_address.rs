@@ -345,5 +345,7 @@ enum HostForm {
     ListedName,
 }
 
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzz;
 #[cfg(test)]
 pub(crate) mod tests;

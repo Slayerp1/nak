@@ -47,7 +47,7 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 5] = [
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 pub(super) const ENGINE: u64 = id("engine");
 const DEVTOOLS_ALPHA: u8 = 0xE0;
-const DEVTOOLS_HEIGHT: u16 = 523;
+const DEVTOOLS_HEIGHT: u16 = 546;
 const DEVTOOLS_PADDING: u16 = 8;
 const DEVTOOLS_GAP: u16 = 6;
 const DEVTOOLS_ROW_GAP: u16 = 2;
@@ -336,7 +336,17 @@ pub(super) fn write_devtools(
         .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
         .id(DEVTOOLS_PANEL)
         .takes_pointer();
+    let shown_view = match current {
+        DevToolsTab::Elements => inspected.and_then(|inspected| tab.views.get(inspected.view_index)),
+        _ => Some(tab.active_view()),
+    };
     ui.container(panel, |ui| {
+        let title = Style::new()
+            .expand_w()
+            .tooltip_when_cut()
+            .font_size(DEVTOOLS_FONT_PX)
+            .text_color(ui.theme.text);
+        ui.text(title, shown_view.map_or(Cow::Borrowed(""), View::format_title).as_ref());
         ui.container(ui.style_choice_group(), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
                 ui.choice(devtools_tab.id(), devtools_tab.label(), devtools_tab == current);
@@ -1328,7 +1338,7 @@ mod tests {
             });
             let window = ClipRect::from_viewport(0, 0, window_w, 800);
             solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
-            let [panel, tabs] = [1, 2].map(|index| solver.node_rect(index));
+            let [panel, tabs] = [1, 3].map(|index| solver.node_rect(index));
             assert_eq!(panel.w, tabs.w + 2 * padding, "window {window_w}");
             assert_eq!(panel.x + panel.w, window_w - body, "window {window_w}");
             let first_part = (solver.elements().iter())
@@ -1507,7 +1517,7 @@ mod tests {
                 );
             });
             solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
-            let [panel, tabs] = [1, 2].map(|index| solver.node_rect(index));
+            let [panel, tabs] = [1, 3].map(|index| solver.node_rect(index));
             let padding = i32::from(DEVTOOLS_PADDING);
             assert_eq!(
                 panel.w,
@@ -1540,7 +1550,7 @@ mod tests {
         }
     }
 
-    fn solve_devtools(devtools: &DevTools, tab: &Tab) -> LayoutSolver {
+    fn solve_devtools(devtools: &DevTools, tab: &Tab, inspected: Option<InspectedElement>) -> LayoutSolver {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
         let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
@@ -1550,7 +1560,7 @@ mod tests {
                 ui,
                 devtools,
                 tab,
-                None,
+                inspected,
                 DEFAULT_ZOOM_PCT,
                 metrics,
                 DEFAULT_SCALE_PERMILLE,
@@ -1586,7 +1596,7 @@ mod tests {
         let tab = Tab::new(0, view);
         let mut devtools = DevTools::new();
         devtools.tab = DevToolsTab::Console;
-        let solver = solve_devtools(&devtools, &tab);
+        let solver = solve_devtools(&devtools, &tab, None);
         let panel = solver.node_rect(1);
         let bottom = (2..solver.count_solved_nodes())
             .map(|index| solver.node_rect(index))
@@ -1610,7 +1620,7 @@ mod tests {
             let tab = Tab::new(0, view);
             let mut devtools = DevTools::new();
             devtools.tab = DevToolsTab::Network;
-            let solver = solve_devtools(&devtools, &tab);
+            let solver = solve_devtools(&devtools, &tab, None);
             let size_index = (2..solver.count_solved_nodes())
                 .find(|&index| solver.element_text(index) == size)
                 .unwrap_or_else(|| panic!("the request row shows {size}"));
@@ -1625,6 +1635,41 @@ mod tests {
             [size_cell.x, size_cell.w, time_cell.x, time_cell.w]
         });
         assert_eq!(columns[0], columns[1]);
+    }
+
+    // Catches a title row that names the active pane on the Elements tab, where the rows read the pane under the pointer,
+    // or a pane other than the active one on the other tabs
+    #[test]
+    fn the_title_row_names_the_app_of_the_pane_each_tab_reads() {
+        let image = counted_loop_image(1);
+        let created = create_test_instance(&image, None, 0.0);
+        let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
+        let mut tab = Tab::new(0, View::new(address, image, created, None, KeyStatus::File));
+        tab.add_view();
+        let page = &mut tab.views[1];
+        page.render(FrameContext::default(), &mut FrameTimings::default());
+        let page_rect = ClipRect::from_viewport(0, 0, 600, 400);
+        page.solve(page_rect, -1, -1, &mut HostFonts::new(), &mut []);
+        tab.active_view = 0;
+        let titles = tab.views.iter().map(|view| view.format_title().into_owned());
+        let [active, pointed] = <[String; 2]>::try_from(titles.collect::<Vec<_>>()).unwrap();
+        assert_ne!(active, pointed);
+        let inspected = Some(InspectedElement {
+            serial: 0,
+            view_index: 1,
+            element_index: 0,
+        });
+        let mut devtools = DevTools::new();
+        for devtools_tab in DEVTOOLS_TABS {
+            devtools.tab = devtools_tab;
+            let solver = solve_devtools(&devtools, &tab, inspected);
+            let expected = if devtools_tab == DevToolsTab::Elements {
+                &pointed
+            } else {
+                &active
+            };
+            assert_eq!(solver.element_text(2), expected, "{}", devtools_tab.label());
+        }
     }
 
     // Catches a flag of the element that the inspector leaves out of its flags row, and a sticky placement named by a

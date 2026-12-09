@@ -8750,8 +8750,9 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
 }
 
 // Catches an edge of DevTools that a press does not drag, a drag that loses its cursor or its lit line once the pointer
-// leaves the strip, a panel past the window under the bar, a corner that moves one edge, and a panel that keeps its
-// dragged size in a window too small for it.
+// leaves the strip, a panel past the window under the bar, a corner that moves one edge, a panel that keeps its
+// dragged size in a window too small for it, a drag in a small window that drops the dragged size of the other axis,
+// and a drag that outlives the panel F12 hides.
 #[test]
 fn a_drag_of_an_edge_of_devtools_sizes_the_panel_inside_the_window_and_keeps_the_edge_lit() {
     let count_lit_lines = |shell: &Shell| {
@@ -8775,7 +8776,9 @@ fn a_drag_of_an_edge_of_devtools_sizes_the_panel_inside_the_window_and_keeps_the
     shell.devtools.visible = true;
     buffers.draw(&mut shell);
     let least = shell.devtools.size;
-    let most = [1280 - 16, 800 - 32 - 16];
+    let calculate_room =
+        |[window_w, window_h]: [u16; 2]| [window_w - 2 * BODY_PADDING, window_h - BAR_HEIGHT - 2 * BODY_PADDING];
+    let most = calculate_room([1280, 800]);
     let edges = [
         (DEVTOOLS_LEFT_EDGE, CursorIcon::ColResize, [true, false], 1),
         (DEVTOOLS_TOP_EDGE, CursorIcon::RowResize, [false, true], 1),
@@ -8807,8 +8810,24 @@ fn a_drag_of_an_edge_of_devtools_sizes_the_panel_inside_the_window_and_keeps_the
     buffers.draw_at(&mut shell, 800, 600);
     let top = find_shell_rect(&shell, DEVTOOLS_TOP_EDGE).unwrap();
     let left = find_shell_rect(&shell, DEVTOOLS_LEFT_EDGE).unwrap();
-    assert_eq!([top.w, left.h], [800 - 16, 600 - 32 - 16]);
+    assert_eq!([top.w, left.h], calculate_room([800, 600]).map(i32::from));
     assert_eq!(shell.devtools.size, most);
+
+    shell.devtools.size = [most[0], least[1]];
+    buffers.draw_at(&mut shell, 800, 600);
+    let strip = find_shell_rect(&shell, DEVTOOLS_TOP_EDGE).unwrap();
+    let grab = [strip.x + strip.w / 2, strip.y + strip.h / 2];
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(grab[0]), f64::from(grab[1])));
+    buffers.draw_at(&mut shell, 800, 600);
+    shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), 800, 600);
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(grab[0]), f64::from(grab[1] - 3)));
+    assert_eq!(shell.devtools.size, [most[0], least[1] + 3]);
+
+    shell.apply_shell_action(DEVTOOLS, 800, 600);
+    assert!(!shell.devtools.visible);
+    assert!(matches!(shell.mode, Mode::Idle));
+    buffers.draw_at(&mut shell, 800, 600);
+    assert_ne!(shell.pick_cursor_icon(false), CursorIcon::RowResize);
 }
 
 // Catches the point of three views where the shorter divider ends on the longer one, which a drag would move by one cut.

@@ -57,8 +57,8 @@ use crate::view::{
 };
 use decode_threads::{DecodeReply, DecodeResult, DecodeThreads, order_decode_requests};
 use devtools::{
-    DEVTOOLS_TABS, DevTools, DevToolsDrag, DevToolsEdges, DevToolsShown, DevToolsTab, ENGINE, InspectedElement,
-    PRESENT_MODE, format_hex, write_devtools, write_inspector_boxes,
+    DEVTOOLS_CORNER, DEVTOOLS_EDGES, DEVTOOLS_LEFT_EDGE, DEVTOOLS_TABS, DEVTOOLS_TOP_EDGE, DevTools, DevToolsDrag,
+    DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, format_hex, write_devtools, write_inspector_boxes,
 };
 use guest_input::{Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode};
 use nak_abi::element::{
@@ -2699,7 +2699,12 @@ impl Shell {
             PREVIOUS_SPLIT => self.cycle_split(true),
             OPEN_IN_NEW_TAB => self.open_view_copy(false, window_w, window_h),
             OPEN_IN_NEW_VIEW => self.open_view_copy(true, window_w, window_h),
-            DEVTOOLS | MENU_DEVTOOLS => self.devtools.visible = !self.devtools.visible,
+            DEVTOOLS | MENU_DEVTOOLS => {
+                self.devtools.visible = !self.devtools.visible;
+                if !self.devtools.visible && matches!(self.mode, Mode::Dragging(Drag::DevTools(_))) {
+                    self.mode = Mode::Idle;
+                }
+            }
             PRESENT_MODE => self.devtools.present_mode_requested = true,
             ENGINE => {
                 let index = self.tab().active_view;
@@ -2884,19 +2889,13 @@ impl Shell {
         let tab = &tabs[active];
         let body_rect = self.body_rect;
         let pane_rects = tab.calculate_pane_rects(body_rect);
-        let highlighted_divider = match self.mode {
+        let highlighted_id = match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => divider,
+            Mode::Dragging(Drag::DevTools(drag)) => drag.edge,
             Mode::Dragging(_) | Mode::EditingAddress { is_dragging: true, .. } => 0,
             _ => self.shell_hot_id,
         };
-        let devtools_shown = DevToolsShown {
-            size: self.devtools.calculate_shown_size(body_rect, scale_permille),
-            lit: match self.mode {
-                Mode::Dragging(Drag::DevTools(drag)) => drag.edges,
-                Mode::Dragging(_) | Mode::EditingAddress { is_dragging: true, .. } => DevToolsEdges::default(),
-                _ => DevToolsEdges::from_id(self.shell_hot_id).unwrap_or_default(),
-            },
-        };
+        let devtools_size = self.devtools.calculate_shown_size(body_rect, scale_permille);
         let edited = match &self.mode {
             Mode::EditingAddress { edit, .. } => Some(edit.text()),
             _ => None,
@@ -2948,7 +2947,7 @@ impl Shell {
                 &mut tooltips,
             );
             let dividers = tab.calculate_dividers(body_rect);
-            write_dividers(ui, dividers, highlighted_divider, scale_permille);
+            write_dividers(ui, dividers, highlighted_id, scale_permille);
             if tab.views.len() > 1 {
                 write_active_border(ui, pane_rects[tab.active_view]);
             }
@@ -2975,7 +2974,8 @@ impl Shell {
                             devtools,
                             tab,
                             inspected,
-                            devtools_shown,
+                            devtools_size,
+                            highlighted_id,
                             default_zoom_pct,
                             metrics,
                             scale_permille,
@@ -3235,9 +3235,9 @@ impl Shell {
             }
             return;
         }
-        if let Some(edges) = DevToolsEdges::from_id(shell_hot_id) {
+        if DEVTOOLS_EDGES.contains(&shell_hot_id) {
             self.mode = Mode::Dragging(Drag::DevTools(DevToolsDrag {
-                edges,
+                edge: shell_hot_id,
                 start_pointer: [self.input.pointer_x, self.input.pointer_y].map(i32::from),
                 start_size: self
                     .devtools
@@ -5329,14 +5329,8 @@ impl Shell {
     fn pick_cursor_icon(&self, is_hot_pressable: bool) -> CursorIcon {
         let hot_id = match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => divider,
+            Mode::Dragging(Drag::DevTools(drag)) => drag.edge,
             Mode::Dragging(Drag::Guest { cursor, .. }) => return cursor,
-            Mode::Dragging(Drag::DevTools(drag)) => {
-                return match drag.edges {
-                    DevToolsEdges { left: true, top: true } => CursorIcon::NwseResize,
-                    DevToolsEdges { left: true, .. } => CursorIcon::ColResize,
-                    _ => CursorIcon::RowResize,
-                };
-            }
             Mode::Dragging(Drag::Text { .. } | Drag::Field { .. }) | Mode::EditingAddress { is_dragging: true, .. } => {
                 return CursorIcon::Text;
             }
@@ -5353,6 +5347,9 @@ impl Shell {
             DIVIDER_X | DIVIDER_X2 => CursorIcon::ColResize,
             DIVIDER_Y => CursorIcon::RowResize,
             DIVIDER_CROSS => CursorIcon::Move,
+            DEVTOOLS_LEFT_EDGE => CursorIcon::ColResize,
+            DEVTOOLS_TOP_EDGE => CursorIcon::RowResize,
+            DEVTOOLS_CORNER => CursorIcon::NwseResize,
             _ if self.solved_hot_cursor != CURSOR_AUTO => map_cursor_icon(self.solved_hot_cursor),
             _ if self.is_text_input_under_pointer() => CursorIcon::Text,
             _ if is_hot_pressable => CursorIcon::Pointer,

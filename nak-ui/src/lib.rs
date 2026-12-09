@@ -207,6 +207,13 @@ const CHOICE_RADIUS: u16 = 7;
 const CHOICE_GROUP_RADIUS: u16 = 10;
 const SELECTION_ALPHA: u8 = 0x55;
 const PANEL_RADIUS: u16 = 8;
+const RESIZE_EDGE_SIZE: u16 = 14;
+const RESIZE_EDGE_FONT_SIZE: u16 = 20;
+const RESIZE_CORNER_SIZE: u16 = 20;
+const RESIZE_CORNER_FONT_SIZE: u16 = 18;
+const RESIZE_CORNER_PADDING: u16 = 5;
+const RESIZE_LINE_WIDTH: u16 = 2;
+const RESIZE_CORNER_ARM: u16 = 10;
 const BUSY_ALPHA: u8 = 0xB3;
 const BUSY_DOT_SIZE: u16 = 5;
 const BUSY_DOT_GAP: u16 = 4;
@@ -3790,43 +3797,43 @@ impl<'a, S: ElementSink> ResizeHandle<'a, S> {
         let (id, side) = (self.id, self.side);
         let ui = &mut *self.ui;
         let primary = ui.theme.primary;
+        let edge = Style::new().center_main().center_cross();
         let (strip, cursor) = match side {
-            ResizeSide::EdgeX => (
-                Style::new().w(14).expand_h().center_main().center_cross(),
-                Cursor::ColResize,
-            ),
-            ResizeSide::EdgeY => (
-                Style::new().row().h(14).expand_w().center_main().center_cross(),
-                Cursor::RowResize,
-            ),
+            ResizeSide::EdgeX => (edge.w(RESIZE_EDGE_SIZE).expand_h(), Cursor::ColResize),
+            ResizeSide::EdgeY => (edge.row().h(RESIZE_EDGE_SIZE).expand_w(), Cursor::RowResize),
             ResizeSide::Corner => (
-                Style::new().overlay().anchor_right().anchor_bottom().w(20).h(20),
+                Style::new()
+                    .overlay()
+                    .anchor_right()
+                    .anchor_bottom()
+                    .w(RESIZE_CORNER_SIZE)
+                    .h(RESIZE_CORNER_SIZE),
                 Cursor::NwseResize,
             ),
         };
         let strip = strip.id(id).draggable().cursor(cursor);
         if let Some(grip) = self.grip {
             let (font_size, strip) = match side {
-                ResizeSide::Corner => (18, strip.center_main().center_cross()),
-                ResizeSide::EdgeX | ResizeSide::EdgeY => (20, strip),
+                ResizeSide::Corner => (RESIZE_CORNER_FONT_SIZE, strip.center_main().center_cross()),
+                ResizeSide::EdgeX | ResizeSide::EdgeY => (RESIZE_EDGE_FONT_SIZE, strip),
             };
             let color = ui.pick_handle_color(id, ui.theme.text_muted);
             let lit = Paint::new().text_color(primary);
-            let style = strip.font_size(font_size).text_color(color).hover(lit).active(lit);
-            ui.text(style, grip);
+            ui.text(strip.font_size(font_size).text_color(color).hover(lit), grip);
             return;
         }
         let line = Style::new()
             .bg(ui.pick_handle_color(id, TRANSPARENT))
             .hover(Paint::new().bg(primary));
         match side {
-            ResizeSide::EdgeX => ui.container(strip, |ui| ui.element(line.w(2).expand_h())),
-            ResizeSide::EdgeY => ui.container(strip, |ui| ui.element(line.h(2).expand_w())),
+            ResizeSide::EdgeX => ui.container(strip, |ui| ui.element(line.w(RESIZE_LINE_WIDTH).expand_h())),
+            ResizeSide::EdgeY => ui.container(strip, |ui| ui.element(line.h(RESIZE_LINE_WIDTH).expand_w())),
             ResizeSide::Corner => {
-                let corner = strip.pad(5).end_main().end_cross();
+                let corner = strip.pad(RESIZE_CORNER_PADDING).end_main().end_cross();
                 ui.container(corner, |ui| {
-                    ui.element(line.w(2).h(8));
-                    ui.element(line.w(10).h(2));
+                    let arm = RESIZE_CORNER_ARM;
+                    ui.element(line.w(RESIZE_LINE_WIDTH).h(arm - RESIZE_LINE_WIDTH));
+                    ui.element(line.w(arm).h(RESIZE_LINE_WIDTH));
                 });
             }
         }
@@ -3837,13 +3844,6 @@ impl<S: ElementSink> Drop for ResizeHandle<'_, S> {
     fn drop(&mut self) {
         self.write();
     }
-}
-
-#[derive(Copy, Clone)]
-enum ResizeSide {
-    EdgeX,
-    EdgeY,
-    Corner,
 }
 
 /// Static configuration for a virtualized list rendered with `Style::virtual_list` and `VirtualRows::update`.
@@ -4423,6 +4423,13 @@ struct PathRecord {
 struct MergedRecord {
     words: [u32; MAX_EXT_RECORD_WORDS],
     len: usize,
+}
+
+#[derive(Copy, Clone)]
+enum ResizeSide {
+    EdgeX,
+    EdgeY,
+    Corner,
 }
 
 // @PERF Takes the table and returns the record by value, because a call that takes the address of the Ui or of its

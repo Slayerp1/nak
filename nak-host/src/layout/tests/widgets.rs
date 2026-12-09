@@ -423,7 +423,7 @@ fn a_modal_backdrop_takes_the_pointer_outside_its_panel_and_the_panel_and_its_bu
 }
 
 // Catches a resize line that keeps its hover paint once the pointer leaves the strip, and one that goes dark while a drag
-// of its strip goes on outside it, for an edge and a corner without a grip.
+// of its strip goes on outside it, for both edges and a corner without a grip.
 #[test]
 fn a_resize_handle_without_a_grip_lights_on_hover_and_while_its_drag_leaves_the_strip() {
     let edge: fn(&mut Ui<&mut LayoutSolver>) = |ui| {
@@ -437,12 +437,31 @@ fn a_resize_handle_without_a_grip_lights_on_hover_and_while_its_drag_leaves_the_
             ui.resize_corner(GRIP).no_grip();
         });
     };
+    let edge_y: fn(&mut Ui<&mut LayoutSolver>) = |ui| {
+        ui.container(Style::new().w(300).h(200), |ui| {
+            ui.element(Style::new().expand_w().h(100));
+            ui.resize_edge_y(GRIP).no_grip();
+        });
+    };
     let primary = Theme::MOCHA.primary;
-    for (write, lines) in [(edge, 1), (corner, 2)] {
+    for (write, lines) in [(edge, 1), (edge_y, 1), (corner, 2)] {
         let [left, hovered, dragged_out] = [(false, 0), (true, 0), (false, GRIP)]
             .map(|(on_strip, pressed_id)| collect_line_colors(write, on_strip, pressed_id));
         assert_eq!(left, vec![0; lines]);
         assert_eq!(hovered, vec![primary; lines]);
         assert_eq!(dragged_out, vec![primary; lines]);
     }
+}
+
+// Catches a grip that keeps the default icon of its handle in place of the one the guest names.
+#[test]
+fn a_resize_handle_draws_the_grip_it_is_given_and_its_default_one_without() {
+    let solver = capture_and_solve(|ui| {
+        ui.row(Style::new().expand_w().h(200), |ui| {
+            ui.resize_edge_x(GRIP).grip(icon::PLUS);
+            ui.resize_edge_x(GRIP + 1);
+        });
+    });
+    let texts = [GRIP, GRIP + 1].map(|id| solver.element_text(find_element(&solver, id)).to_owned());
+    assert_eq!(texts, [icon::PLUS, icon::RESIZE_X].map(String::from));
 }

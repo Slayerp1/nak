@@ -130,13 +130,11 @@ nak_main!(
 Build the RISC-V ELF, sign it into a `.nak` file in the repository root, and open it in `nak`:
 
 ```bash
-cd guests
-cargo build --release -p <name>
-cd ..
-
-cargo run --release -p nak-pack -- pack guests/target/riscv32im-unknown-none-elf/release/<name> --key dev.key --out <name>.nak
+cargo run --release -p nak-pack -- build --manifest-path guests/Cargo.toml -p <name> --key dev.key --out <name>.nak
 cargo run --release -p nak-host -- <name>.nak
 ```
+
+`nak-pack build` takes `-p` and `--bin` several times, and passes the arguments after `--` to `cargo build`. `nak-pack pack <elf>` signs an ELF built some other way.
 
 Packing also writes a `<name>.sym` symbol table next to the `.nak` file. The host reads function names from it for the crash banner. The signed `.nak` holds the SHA-256 of the table. Pass `--title` or `--description` to override metadata. `nak-pack verify <name>.nak` checks the signature and the `.sym`. With a private `.sym`, `nak-pack symbolize <name>.nak <pc>` gives the function of a crash address. To serve packed apps over `nak://`, run `nakd` as shown in the [Quick Start](../README.md#quick-start).
 

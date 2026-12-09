@@ -1,5 +1,8 @@
 #![warn(clippy::indexing_slicing)]
 
+mod build;
+mod json;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -33,6 +36,8 @@ use nak_pack::{
     parse_publisher_key_file, sign_update_manifest, verify_image,
 };
 
+use crate::build::Build;
+
 const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
     Some(date) if !date.is_empty() => Some(date),
     _ => None,
@@ -45,6 +50,18 @@ const NAME_STYLE: &str = "32";
 const ERROR_STYLE: &str = "1;91";
 const ANSI_TERMINAL_VARIABLES: [&str; 5] = ["TERM", "WT_SESSION", "COLORTERM", "TERM_PROGRAM", "TERMINAL_EMULATOR"];
 const PACK_FLAGS: [&str; 4] = ["--key", "--out", "--title", "--description"];
+const BUILD_FLAGS: [&str; 7] = [
+    "--key",
+    "--out",
+    "--title",
+    "--description",
+    "--manifest-path",
+    "--package",
+    "--bin",
+];
+const CARGO_ARGS_SEPARATOR: &str = "--";
+const MESSAGE_FORMAT_FLAG: &str = "--message-format";
+const MANIFEST_PATH_FLAG: &str = "--manifest-path";
 const DELEGATE_FLAGS: [&str; 6] = ["--key", "--out", "--server-key", "--server-pubkey", "--san", "--days"];
 const ROTATE_FLAGS: [&str; 2] = ["--key", "--out"];
 const SIGN_UPDATE_FLAGS: [&str; 5] = ["--release", "--key", "--changelog", "--endorsement", "--out"];
@@ -73,6 +90,7 @@ fn main() -> ExitCode {
             };
             write_pack(&elf, &key, &out, options)
         }
+        Ok(Action::Build(build)) => build::write_naks(&build),
         Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
         Ok(Action::WriteRotate { key, out }) => write_rotate(&key, &out),
         Ok(Action::WriteSignUpdate(sign_update)) => write_sign_update(&sign_update),
@@ -138,6 +156,18 @@ fn read_pubkey_line(path: &Path) -> Result<String, String> {
 }
 
 fn write_pack(elf_path: &Path, key_path: &Path, out_path: &Path, options: PackOptions<'_>) -> Result<String, String> {
+    check_out_path(out_path)?;
+    let elf = read_file(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
+    let key = read_publisher_key(key_path)?;
+    let options = PackOptions {
+        key_chain: key.key_chain(),
+        ..options
+    };
+    let packed = pack_with_options(&elf, &key.seed, options).map_err(|e| format!("{}: {e}", elf_path.display()))?;
+    write_packed(&packed, out_path)
+}
+
+fn check_out_path(out_path: &Path) -> Result<(), String> {
     let sym_extension = SYM_FILE_SUFFIX.trim_start_matches('.');
     if out_path
         .extension()
@@ -148,14 +178,7 @@ fn write_pack(elf_path: &Path, key_path: &Path, out_path: &Path, options: PackOp
             out_path.display()
         ));
     }
-    let elf = read_file(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
-    let key = read_publisher_key(key_path)?;
-    let options = PackOptions {
-        key_chain: key.key_chain(),
-        ..options
-    };
-    let packed = pack_with_options(&elf, &key.seed, options).map_err(|e| format!("{}: {e}", elf_path.display()))?;
-    write_packed(&packed, out_path)
+    Ok(())
 }
 
 fn write_packed(packed: &Packed, out_path: &Path) -> Result<String, String> {
@@ -559,6 +582,7 @@ enum Action {
         title: Option<String>,
         description: Option<String>,
     },
+    Build(Build),
     WriteDelegate(Delegate),
     WriteRotate {
         key: PathBuf,
@@ -628,6 +652,9 @@ struct Options {
     endorsement   : Option<PathBuf>,
     signer_pubkey : Option<String>,
     release       : Option<String>,
+    manifest_path : Option<PathBuf>,
+    packages      : Vec<String>,
+    bins          : Vec<String>,
 }
 
 impl Options {
@@ -647,6 +674,9 @@ impl Options {
             ("--endorsement", self.endorsement.is_some()),
             ("--signer-pubkey", self.signer_pubkey.is_some()),
             ("--release", self.release.is_some()),
+            ("--manifest-path", self.manifest_path.is_some()),
+            ("--package", !self.packages.is_empty()),
+            ("--bin", !self.bins.is_empty()),
         ];
         given
             .into_iter()
@@ -654,7 +684,15 @@ impl Options {
     }
 }
 
-fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
+fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
+    let cargo_args = match args.iter().position(|arg| arg == CARGO_ARGS_SEPARATOR) {
+        Some(separator) => {
+            let cargo_args = args.split_off(separator + 1);
+            args.pop();
+            cargo_args
+        }
+        None => Vec::new(),
+    };
     let mut args = args.into_iter().peekable();
     let mut words = Vec::new();
     let mut options = Options::default();
@@ -683,12 +721,10 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
             Some(flag @ "--endorsement") => parse_path(flag, &mut args, &mut options.endorsement),
             Some(flag @ "--signer-pubkey") => parse_text(flag, &mut args, &mut options.signer_pubkey),
             Some(flag @ "--release") => parse_text(flag, &mut args, &mut options.release),
-            Some(flag @ "--san") => {
-                let mut san = None;
-                let result = parse_text(flag, &mut args, &mut san);
-                options.sans.extend(san);
-                result
-            }
+            Some(flag @ "--san") => parse_repeated_text(flag, &mut args, &mut options.sans),
+            Some(flag @ "--manifest-path") => parse_path(flag, &mut args, &mut options.manifest_path),
+            Some("-p" | "--package") => parse_repeated_text("--package", &mut args, &mut options.packages),
+            Some(flag @ "--bin") => parse_repeated_text(flag, &mut args, &mut options.bins),
             _ if is_flag(&arg) => Err(format!("unknown option '{}'", arg.display())),
             _ => {
                 words.push(PathBuf::from(arg));
@@ -707,12 +743,13 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
     }
     let mut words = words.into_iter();
     let command = words.next().ok_or(
-        "missing command (expected keygen, pubkey, rotate, pack, delegate, sign-update, endorse, verify, or symbolize)",
+        "missing command (expected keygen, pubkey, rotate, pack, build, delegate, sign-update, endorse, verify, or symbolize)",
     )?;
     let allowed: &[&str] = match command.to_str() {
         Some("keygen" | "pubkey") => &[],
         Some("rotate") => &ROTATE_FLAGS,
         Some("pack") => &PACK_FLAGS,
+        Some("build") => &BUILD_FLAGS,
         Some("delegate") => &DELEGATE_FLAGS,
         Some("sign-update") => &SIGN_UPDATE_FLAGS,
         Some("endorse") => &ENDORSE_FLAGS,
@@ -722,6 +759,12 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
     };
     if let Some(flag) = options.find_flag_outside(allowed) {
         return Err(format!("{} does not take {flag}", command.display()));
+    }
+    if !cargo_args.is_empty() && command.as_os_str() != "build" {
+        return Err(format!(
+            "{} does not take arguments after {CARGO_ARGS_SEPARATOR}",
+            command.display()
+        ));
     }
     let action = match command.to_str() {
         Some("keygen") => Action::WriteKey(words.next().ok_or("keygen requires an output key file path")?),
@@ -740,6 +783,31 @@ fn parse_command(args: Vec<OsString>) -> Result<Action, String> {
                 title: options.title,
                 description: options.description,
             }
+        }
+        Some("build") => {
+            validate_metadata_flag("--title", options.title.as_deref(), MAX_TITLE_BYTES)?;
+            validate_metadata_flag("--description", options.description.as_deref(), MAX_DESCRIPTION_BYTES)?;
+            if let Some(arg) = cargo_args.iter().find(|arg| is_cargo_flag(arg, MESSAGE_FORMAT_FLAG)) {
+                return Err(format!(
+                    "build sets the message format of cargo itself and does not take {}",
+                    arg.display()
+                ));
+            }
+            if cargo_args.iter().any(|arg| is_cargo_flag(arg, MANIFEST_PATH_FLAG)) {
+                return Err(format!(
+                    "build takes {MANIFEST_PATH_FLAG} before {CARGO_ARGS_SEPARATOR}, since cargo runs in the folder of the manifest"
+                ));
+            }
+            Action::Build(Build {
+                manifest_path: options.manifest_path,
+                packages: options.packages,
+                bins: options.bins,
+                key: options.key.ok_or("build requires --key <file>")?,
+                out: options.out,
+                title: options.title,
+                description: options.description,
+                cargo_args,
+            })
         }
         Some("sign-update") => {
             let files: Vec<PathBuf> = words.by_ref().collect();
@@ -890,6 +958,17 @@ fn parse_text(
     }
 }
 
+fn parse_repeated_text(
+    flag: &str,
+    args: &mut Peekable<vec::IntoIter<OsString>>,
+    texts: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut text = None;
+    let result = parse_text(flag, args, &mut text);
+    texts.extend(text);
+    result
+}
+
 fn validate_metadata_flag(flag: &str, text: Option<&str>, max_bytes: usize) -> Result<(), String> {
     match text.map(|text| validate_metadata_str(text.as_bytes(), max_bytes)) {
         Some(Err(MetadataTextError::TooLong(len))) => Err(format!("{flag} is {len} bytes long, above {max_bytes}")),
@@ -900,6 +979,12 @@ fn validate_metadata_flag(flag: &str, text: Option<&str>, max_bytes: usize) -> R
 
 fn is_flag(arg: &OsStr) -> bool {
     arg.as_encoded_bytes().starts_with(b"-")
+}
+
+fn is_cargo_flag(arg: &OsStr, flag: &str) -> bool {
+    arg.as_encoded_bytes()
+        .strip_prefix(flag.as_bytes())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"="))
 }
 
 fn supports_colors(stream: &impl IsTerminal) -> bool {
@@ -937,6 +1022,11 @@ fn format_help(has_colors: bool) -> String {
         help,
         "  {}                   Package and sign <elf> into <nak> and write its .sym symbol table",
         name("pack")
+    );
+    let _ = writeln!(
+        help,
+        "  {}                  Run cargo build for the guest target and pack each binary into a .nak beside its Cargo.toml",
+        name("build")
     );
     let _ = writeln!(
         help,
@@ -978,6 +1068,31 @@ fn format_help(has_colors: bool) -> String {
         help,
         "  {} <text>   Override the app description from the ELF manifest",
         name("--description")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <file> Cargo.toml of the project that build compiles, by default the one cargo finds",
+        name("--manifest-path")
+    );
+    let _ = writeln!(
+        help,
+        "  {}, {} <name>   Package that build compiles, repeatable",
+        name("-p"),
+        name("--package")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <name>           Binary that build compiles and packs, repeatable",
+        name("--bin")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <args>...           Arguments that build passes to cargo build, such as --locked or --features",
+        name("--")
+    );
+    let _ = writeln!(
+        help,
+        "                         Cargo runs in the folder of --manifest-path, so relative paths after -- start from that folder"
     );
     let _ = writeln!(
         help,
@@ -1037,12 +1152,13 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {build_command} {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
         rotate = name("rotate"),
         pack = name("pack"),
+        build_command = name("build"),
         delegate = name("delegate"),
         sign_update = name("sign-update"),
         endorse = name("endorse"),
@@ -1062,6 +1178,10 @@ fn format_usage(has_colors: bool) -> String {
         endorsement = name("--endorsement"),
         signer_pubkey = name("--signer-pubkey"),
         release = name("--release"),
+        manifest_path = name("--manifest-path"),
+        package = name("-p"),
+        bin = name("--bin"),
+        separator = name("--"),
     )
 }
 
@@ -1208,6 +1328,73 @@ mod tests {
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "dev.key", "--out", "a.nak", "--key", "other.key"]),
             Err(message) if message == "cannot pass --key more than once"
+        ));
+    }
+
+    #[test]
+    fn build_repeats_packages_and_bins_and_passes_the_arguments_after_the_separator_to_cargo() {
+        let args = [
+            "build",
+            "-p",
+            "clock",
+            "--package",
+            "hello",
+            "--bin",
+            "clock",
+            "--manifest-path",
+            "guests/Cargo.toml",
+            "--key",
+            "k",
+            "--",
+            "--offline",
+            "--features",
+            "--key",
+        ];
+        assert!(matches!(
+            parse(&args),
+            Ok(Action::Build(build))
+                if build.packages == ["clock", "hello"]
+                    && build.bins == ["clock"]
+                    && build.manifest_path.as_deref() == Some(Path::new("guests/Cargo.toml"))
+                    && build.key.as_os_str() == "k"
+                    && build.out.is_none()
+                    && build.cargo_args == ["--offline", "--features", "--key"]
+        ));
+        assert!(matches!(parse(&["build"]), Err(message) if message == "build requires --key <file>"));
+        assert!(matches!(
+            parse(&["build", "--key", "k", "extra"]),
+            Err(message) if message == "unexpected extra argument 'extra'"
+        ));
+    }
+
+    #[test]
+    fn build_refuses_a_message_format_for_cargo_and_other_commands_refuse_cargo_arguments() {
+        for format in ["--message-format", "--message-format=short"] {
+            assert!(matches!(
+                parse(&["build", "--key", "k", "--", format]),
+                Err(message) if message == format!("build sets the message format of cargo itself and does not take {format}")
+            ));
+        }
+        assert!(matches!(
+            parse(&["build", "--key", "k", "--", "--message-formats"]),
+            Ok(Action::Build(_))
+        ));
+        for manifest in [
+            ["--manifest-path", "app/Cargo.toml"].as_slice(),
+            &["--manifest-path=app/Cargo.toml"],
+        ] {
+            assert!(matches!(
+                parse(&[["build", "--key", "k", "--"].as_slice(), manifest].concat()),
+                Err(message) if message == "build takes --manifest-path before --, since cargo runs in the folder of the manifest"
+            ));
+        }
+        assert!(matches!(
+            parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "--", "--offline"]),
+            Err(message) if message == "pack does not take arguments after --"
+        ));
+        assert!(matches!(
+            parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "-p", "hello"]),
+            Err(message) if message == "pack does not take --package"
         ));
     }
 

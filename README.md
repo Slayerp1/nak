@@ -67,13 +67,11 @@ To move to a new signing key, `nak-pack rotate --key dev.key --out dev2.key` wri
 Example apps live in [`guests/`](./guests). To build `showcase` (a gallery of every built-in widget), pack it into a signed `.nak` file, and open it:
 
 ```bash
-cd guests
-cargo build --release -p showcase
-cd ..
-
-cargo run --release -p nak-pack -- pack guests/target/riscv32im-unknown-none-elf/release/showcase --key dev.key --out showcase.nak
+cargo run --release -p nak-pack -- build --manifest-path guests/Cargo.toml -p showcase --key dev.key --out showcase.nak
 cargo run --release -p nak-host -- showcase.nak
 ```
+
+`nak-pack build` runs `cargo build --release` for the guest target and signs each binary it builds. Without `--out`, the `.nak` goes beside the `Cargo.toml` of its package.
 
 ### 4. Serve apps over `nak://` (optional)
 
@@ -110,7 +108,7 @@ cargo doc --no-deps -p nak-sdk -p nak-ui -p nak-abi -p nakd --open
 | [`nak-host`](./nak-host) | The native `nak` desktop client (sandbox, JIT/interpreter, layout engine, text rasterizer, Vulkan renderer, and shell UI). |
 | [`nakd`](./nakd) | `nak/1` server daemon and Rust library (`Router`) serving signed `.nak` apps, static assets, and `--upstream` gateways over QUIC and TLS 1.3 over TCP. |
 | [`nak-transport`](./nak-transport) | `#![forbid(unsafe_code)]` `nak/1` QUIC, TLS 1.3 delegation verifier, TCP credit mux, and connect racer. |
-| [`nak-pack`](./nak-pack) | CLI tool that generates and rotates signing keys, signs server delegations, and packages compiled apps into signed `.nak` files. |
+| [`nak-pack`](./nak-pack) | CLI tool that generates and rotates signing keys, signs server delegations, and builds and packages apps into signed `.nak` files. |
 | [`nak-sdk`](./nak-sdk) | Rust SDK for building `.nak` apps (entrypoint macro, app state, memory helpers, origin requests, and route navigation). |
 | [`nak-ui`](./nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
 | [`nak-abi`](./nak-abi) | Shared binary format, `nak/1` wire contract, and delegation types between host, daemon, and apps. |

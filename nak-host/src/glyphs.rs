@@ -545,16 +545,20 @@ impl GlyphCache {
         } else {
             GlyphBitmap::default()
         };
+        let size_index = calculate_size_index(font_size);
+        let mut carried_ink_area = 0;
+        // @SECURITY A flip inside a text keeps the largest ink of the size it bakes, which that text charges after its lines
         if self.pages.epoch != epoch {
+            carried_ink_area = (self.sizes[size_index].as_ref()).map_or(0, |table| table.largest_ink_area);
             self.sizes.fill_with(|| None);
             self.table_bytes = 0;
         }
         self.table_bytes += calculate_new_table_bytes(&self.sizes, font_size, codepoint);
-        let table = self.sizes[calculate_size_index(font_size)].get_or_insert_with(|| {
+        let table = self.sizes[size_index].get_or_insert_with(|| {
             Box::new(GlyphTable {
                 ascii: [[UNBAKED; PHASE_COUNT]; BLOCK_CODEPOINTS],
                 blocks: Vec::new(),
-                largest_ink_area: 0,
+                largest_ink_area: carried_ink_area,
             })
         });
         table.find_or_insert(codepoint)[usize::from(phase)] = glyph;
@@ -1296,6 +1300,10 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+    use crate::gpu_primitive::GpuPrimitive;
+    use crate::layout::{ClipRect, LayoutSolver, MAX_DRAWN_VIEW_AREAS};
+    use crate::scroll::ScrollStates;
+    use nak_ui::Style;
 
     const ASCII_FIRST: u32 = 0x20;
     const ASCII_LAST: u32 = 0x7E;
@@ -1317,6 +1325,9 @@ mod tests {
     const CMAP_SUBTABLE_HEADER_BYTES: u32 = 16;
     const CMAP_GROUP_BYTES: u32 = 12;
     const UNMAPPED_PLANE_FIRST: u32 = 0x1_0000;
+    const TINY_FONT_PX: u16 = 3;
+    const TINY_VIEW: [i32; 2] = [8, 4];
+    const TINY_BOX_COLOR: u32 = 0xCDD6_F4FF;
 
     impl GlyphCache {
         pub(crate) fn cursor(&self) -> u32 {
@@ -1876,6 +1887,48 @@ mod tests {
         assert!(!glyphs.fonts.glyphs.has_missing_glyphs());
         assert_eq!(fill_page(&mut glyphs), Some(true));
         assert_eq!(glyphs.fonts.glyphs.epoch(), 2);
+    }
+
+    // Catches a flip inside a text that clears the largest ink of its size, so the text charges its wide glyph at the
+    // square of its font size
+    #[test]
+    fn a_flip_inside_a_text_keeps_the_largest_ink_of_its_size() {
+        let fallback = Rc::new(RefCell::new(FallbackState::new(create_empty_system())));
+        let mut fonts = Fonts {
+            metrics: TextMetrics::new(Rc::clone(&fallback)),
+            glyphs: GlyphCache::new(GLYPH_PAGE_BYTES, GLYPH_TABLE_BYTES + GLYPH_BLOCK_BYTES, fallback),
+        };
+        fonts.glyphs.start_frame(1, None);
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        let stacked = Style::new().overlay().expand_w().expand_h();
+        ui.container(Style::new().expand_w().expand_h(), |ui| {
+            for _ in 1..MAX_DRAWN_VIEW_AREAS {
+                ui.container(stacked.bg(TINY_BOX_COLOR), |_| {});
+            }
+            ui.container(Style::new().overlay().w(7).h(3).bg(TINY_BOX_COLOR), |_| {});
+            ui.text(
+                stacked.font_size(TINY_FONT_PX).text_color(TINY_BOX_COLOR),
+                "\u{2030}\u{3B9}",
+            );
+        });
+        let mut primitives = vec![GpuPrimitive::default(); 128];
+        let solved = solver.solve(
+            ClipRect::from_viewport(0, 0, TINY_VIEW[0], TINY_VIEW[1]),
+            &ScrollStates::default(),
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut fonts,
+            &mut primitives,
+        );
+        let em_area = u64::from(TINY_FONT_PX) * u64::from(TINY_FONT_PX);
+        assert_eq!(fonts.glyphs.epoch(), 1);
+        assert!(fonts.glyphs.largest_ink_area(TINY_FONT_PX) > em_area);
+        assert_eq!(solved.dropped_primitives, 1);
+        assert!(solved.is_past_pixel_budget);
     }
 
     // Catches a bake that leaves the largest ink of its size behind, and a largest ink that outlives a flip

@@ -881,7 +881,11 @@ impl NetLoop {
                 continue;
             };
             if conn.started + HANDSHAKE_TIMEOUT <= now && conn.publisher.is_none() {
-                let error = AttemptError::Connect("connection handshake timed out".to_owned());
+                let error = if conn.is_unanswered() {
+                    AttemptError::Unanswered
+                } else {
+                    AttemptError::Connect("connection handshake timed out".to_owned())
+                };
                 self.lose(key, &mut race, transport, error, origin, conn, now);
                 continue;
             }
@@ -1453,7 +1457,8 @@ impl NetLoop {
 }
 
 /// Chooses the terminal error or next-address fallback once both transports fail on an address.
-/// `KeyMismatch` takes priority over other TLS alerts, while connect errors advance to the next address.
+/// `KeyMismatch` takes priority over other TLS alerts, while connect errors advance to the next address. An address
+/// that answered on neither transport yields `Unanswered`, and a connect error of any address goes first.
 fn decide_after_lost(
     quic: Option<AttemptError>,
     tcp: Option<AttemptError>,
@@ -1483,6 +1488,7 @@ fn decide_after_lost(
     {
         return LossVerdict::Fail(error.clone().into_load_error());
     }
+    let is_unanswered = errors.iter().flatten().any(|error| *error == AttemptError::Unanswered);
     let connect = errors.into_iter().flatten().find_map(|error| match error {
         AttemptError::Connect(reason) | AttemptError::Refused(reason) => Some(LoadError::Connect(reason)),
         _ => None,
@@ -1490,6 +1496,7 @@ fn decide_after_lost(
     LossVerdict::TryNext(
         connect
             .or(last_error)
+            .or(is_unanswered.then_some(LoadError::Unanswered))
             .unwrap_or_else(|| LoadError::Connect("server did not respond".to_owned())),
     )
 }

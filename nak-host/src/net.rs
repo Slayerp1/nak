@@ -253,6 +253,7 @@ pub enum LoadError {
     TooLarge(u64),
     Resolve(String),
     Connect(String),
+    Unanswered,
     Io(String),
     TimedOut,
     Truncated,
@@ -308,6 +309,7 @@ impl LoadError {
             | Self::TooLarge(_)
             | Self::Resolve(_)
             | Self::Connect(_)
+            | Self::Unanswered
             | Self::Tls(_)
             | Self::NotNakServer
             | Self::Validity(_)
@@ -334,6 +336,9 @@ impl fmt::Display for LoadError {
             ),
             Self::Resolve(error) => write!(f, "failed to resolve host: {error}"),
             Self::Connect(error) => write!(f, "failed to connect to server: {error}"),
+            Self::Unanswered => f.write_str(
+                "the server did not answer over QUIC or TCP, so it is not running or a firewall blocks its port",
+            ),
             Self::Io(error) => write!(f, "connection error: {error}"),
             Self::TimedOut => f.write_str("the server did not answer in time"),
             Self::Truncated => f.write_str("the server closed the stream before the whole answer"),

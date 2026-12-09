@@ -98,6 +98,27 @@ fn a_lost_address_reports_a_tls_failure_and_moves_on_with_the_tcp_error_after_a_
             earlier.clone(),
             LossVerdict::TryNext(LoadError::Connect("earlier".to_owned())),
         ),
+        (
+            "no answer on both transports",
+            Some(AttemptError::Unanswered),
+            Some(AttemptError::Unanswered),
+            None,
+            LossVerdict::TryNext(LoadError::Unanswered),
+        ),
+        (
+            "a stalled TLS handshake over a transport without an answer",
+            Some(AttemptError::Unanswered),
+            connect("connection handshake timed out"),
+            None,
+            LossVerdict::TryNext(LoadError::Connect("connection handshake timed out".to_owned())),
+        ),
+        (
+            "an earlier connect error over an address without an answer",
+            Some(AttemptError::Unanswered),
+            Some(AttemptError::Unanswered),
+            earlier.clone(),
+            LossVerdict::TryNext(LoadError::Connect("earlier".to_owned())),
+        ),
     ];
     for (name, quic, tcp, last_error, expected) in rows {
         assert_eq!(decide_after_lost(quic, tcp, last_error), expected, "{name}");
@@ -131,6 +152,39 @@ fn a_refused_tcp_connect_ends_a_quic_attempt_that_has_not_received_a_datagram() 
     net_loop.lose(&key, &mut race, Transport::Tcp, refused, &mut origin, tcp, now);
     assert!(race.quic.is_none());
     assert_eq!(race.racer, ConnectRacer::Lost);
+}
+
+// Catches a server that drops every packet failing with the text of a stalled handshake, or before TCP had its 5 s
+#[test]
+fn a_server_silent_on_both_transports_fails_the_load_as_unanswered_when_the_tcp_handshake_times_out() {
+    let mut rig = ClientRig::start(Instant::now());
+    let started = rig.now;
+    rig.race_to_peer();
+    for at in [FALLBACK_DELAY, HANDSHAKE_TIMEOUT] {
+        rig.now = started + at;
+        rig.turn_without_events();
+    }
+    assert!(rig.take_results().is_empty());
+    rig.now = started + FALLBACK_DELAY + HANDSHAKE_TIMEOUT;
+    rig.turn_without_events();
+    assert_eq!(rig.take_results(), [(1, Err(LoadError::Unanswered))]);
+}
+
+// Catches a server that accepts TCP and stalls in TLS reported as a server that did not answer
+#[test]
+fn a_server_that_accepts_tcp_and_stalls_in_tls_keeps_the_handshake_timeout_of_its_connect_error() {
+    let mut rig = ClientRig::start(Instant::now());
+    let started = rig.now;
+    rig.race_to_peer();
+    rig.now = started + FALLBACK_DELAY;
+    rig.run_mute_until(|rig| match &rig.find_origin().phase {
+        Phase::Racing(race) => race.tcp.as_ref().is_some_and(|tcp| !tcp.is_unanswered()),
+        Phase::Resolving | Phase::Live { .. } => false,
+    });
+    rig.now = started + FALLBACK_DELAY + HANDSHAKE_TIMEOUT;
+    rig.turn_without_events();
+    let stalled = LoadError::Connect("connection handshake timed out".to_owned());
+    assert_eq!(rig.take_results(), [(1, Err(stalled))]);
 }
 
 #[test]

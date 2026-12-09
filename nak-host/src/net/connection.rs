@@ -43,6 +43,9 @@ pub(super) enum AttemptError {
     Validity(ValidityRefusal),
     Connect(String),
     Refused(String),
+    /// The handshake timed out on a QUIC attempt that did not receive a datagram or on a TCP attempt that did not
+    /// connect.
+    Unanswered,
 }
 
 impl AttemptError {
@@ -54,6 +57,7 @@ impl AttemptError {
             Self::NotNakServer => LoadError::NotNakServer,
             Self::Validity(refusal) => LoadError::Validity(refusal),
             Self::Connect(reason) | Self::Refused(reason) => LoadError::Connect(reason),
+            Self::Unanswered => LoadError::Unanswered,
         }
     }
 
@@ -163,7 +167,7 @@ impl Conn {
     pub(super) fn is_unanswered(&self) -> bool {
         match &self.link {
             Link::Quic(quic) => quic.connection.stats().udp_rx.datagrams == 0,
-            Link::Tcp(_) => false,
+            Link::Tcp(tcp) => !tcp.is_connected,
         }
     }
 

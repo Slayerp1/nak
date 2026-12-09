@@ -295,7 +295,7 @@ fn a_cancelled_load_leaves_without_a_result() {
     let (ticket, kind) = wait_for_event(&loads);
     assert_eq!(ticket, 2);
     assert!(
-        matches!(kind, NetEventKind::Load(Err(LoadError::Connect(ref reason))) if reason.contains("timed out")),
+        matches!(kind, NetEventKind::Load(Err(LoadError::Unanswered))),
         "the QUIC error of a client without TCP"
     );
     drop((silent_udp, listener));
@@ -562,7 +562,10 @@ struct EcdsaKey;
 
 impl SigningKey for EcdsaKey {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
-        assert!(!offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256), "{offered:?}");
+        assert!(
+            !offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256),
+            "{offered:?}"
+        );
         None
     }
 

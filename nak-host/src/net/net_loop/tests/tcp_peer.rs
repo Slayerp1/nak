@@ -287,6 +287,48 @@ impl ClientRig {
         panic!("the loop reaches the state the row waits for");
     }
 
+    /// Runs turns on the events of the poll with the peer left mute, which accepts TCP in the kernel and does not speak
+    /// TLS.
+    pub(super) fn run_mute_until(&mut self, is_done: impl Fn(&mut Self) -> bool) {
+        let mut events = Events::with_capacity(EVENT_CAPACITY);
+        for _ in 0..WAIT_TURNS {
+            if is_done(self) {
+                return;
+            }
+            self.net_loop.poll.poll(&mut events, Some(POLL_WAIT)).unwrap();
+            assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
+            self.collect_results();
+        }
+        panic!("the loop reaches the state the row waits for");
+    }
+
+    /// Runs one turn without the events of the poll, so the loop does not see a TCP connect the kernel finished.
+    pub(super) fn turn_without_events(&mut self) {
+        let events = Events::with_capacity(EVENT_CAPACITY);
+        assert!(self.net_loop.run_turn(&events, self.now, TURN_BUDGET));
+        self.collect_results();
+    }
+
+    pub(super) fn race_to_peer(&mut self) {
+        self.net_loop.transports = Transports::BOTH;
+        let key = OriginKey {
+            host: Host::Ip(self.tcp.address.ip()),
+            port: self.tcp.address.port(),
+            expected: None,
+        };
+        let race = (self.net_loop)
+            .start_race(&key, self.tcp.address, VecDeque::new(), None, self.now)
+            .unwrap();
+        let origin = Origin {
+            jobs: vec![self.create_job(1)],
+            phase: Phase::Racing(race),
+            pin: None,
+            busy_tokens: BUSY_BUCKET_HALVES,
+            quic_lost_at: None,
+        };
+        self.net_loop.origins.insert(key, origin);
+    }
+
     pub(super) fn set_cached_identity(&mut self, key: &OriginKey, identity: Option<[u8; 32]>) {
         let identity = identity.map(PublisherIdentity::unrotated);
         let entry = self.net_loop.configs.entries.get_mut(key);

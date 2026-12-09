@@ -282,7 +282,12 @@ fn read_theme() -> BTreeMap<String, Value> {
     read_header()
         .lines()
         .filter_map(|line| line.strip_prefix("#define ")?.split_once(' '))
-        .filter_map(|(name, literal)| Some((name.strip_prefix(THEME_PREFIX)?.to_owned(), parse_literal(literal))))
+        .filter_map(|(name, literal)| {
+            Some((
+                name.strip_prefix(THEME_PREFIX)?.to_owned(),
+                parse_literal(literal.trim()),
+            ))
+        })
         .collect()
 }
 
@@ -292,9 +297,9 @@ fn read_checks() -> BTreeMap<String, usize> {
         let Some(check) = line.strip_prefix(CHECK_PREFIX).and_then(|rest| rest.strip_suffix(");")) else {
             continue;
         };
-        let (name, condition) = check.split_once(", ").unwrap();
-        let (operand, value) = condition.split_once(" == ").unwrap();
-        let (function, arguments) = operand.strip_suffix(')').unwrap().split_once('(').unwrap();
+        let (name, condition) = check.split_once(',').unwrap();
+        let (operand, value) = condition.split_once("==").unwrap();
+        let (function, arguments) = operand.trim().strip_suffix(')').unwrap().split_once('(').unwrap();
         let (type_name, field) = match arguments.split_once(", ") {
             Some((type_name, field)) => (type_name, field),
             None => (arguments, ""),
@@ -310,7 +315,7 @@ fn read_checks() -> BTreeMap<String, usize> {
             _ => panic!("{line}"),
         };
         assert_eq!(name, key, "{line}");
-        checks.insert(key, value.parse().unwrap());
+        checks.insert(key, value.trim().parse().unwrap());
     }
     checks
 }

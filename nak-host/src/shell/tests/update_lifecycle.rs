@@ -399,12 +399,14 @@ fn the_daily_toggle_writes_check_updates_and_turning_it_on_starts_the_check_that
     assert!(!update.is_checking, "{update:?}");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut window);
+    assert!(releases.take_requests().is_empty());
 
+    // The check of a fast machine can end and reach the window inside the click, so its request is what the test reads
     click_view_element(&mut window, &mut buffers, CHECK_UPDATES_TOGGLE);
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), "check_updates=on\n");
     assert!(window.settings.values.checks_updates);
-    assert!(window.settings.update.is_checking, "{:?}", window.settings.update);
     wait_for_jobs(&mut window);
+    assert_eq!(releases.take_requests().len(), 1, "{:?}", window.settings.update);
     assert!(place.data.path.join(STATE_FILE).exists());
 
     buffers.draw(&mut window);

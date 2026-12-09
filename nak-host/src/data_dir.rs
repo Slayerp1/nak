@@ -400,6 +400,7 @@ pub(crate) mod tests {
     use std::env;
     use std::fs::TryLockError;
     use std::process;
+    use std::time::Instant;
 
     use super::*;
 
@@ -651,7 +652,17 @@ pub(crate) mod tests {
             Ok(Vec::new())
         })
         .unwrap();
-        File::open(&lock_path).unwrap().try_lock().unwrap();
+        // A process another test spawns in the moment between its fork and its exec holds a copy of every open
+        // descriptor, the lock file included, so the lock frees once that child execs
+        let after_return = File::open(&lock_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match after_return.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
+                Err(error) => panic!("the lock is held after the update returned {error:?}"),
+            }
+        }
     }
 
     #[test]

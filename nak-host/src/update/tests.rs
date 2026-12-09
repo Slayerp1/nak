@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::{self, Cursor};
 use std::sync::Mutex;
 use std::sync::mpsc::SyncSender;
+use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey};
 use miniz_oxide::deflate::compress_to_vec_zlib;
@@ -234,7 +235,15 @@ fn wait_for_reply(updater: &mut Updater) -> UpdaterReplies {
 }
 
 fn write_state_file(dir: &Path, state: &UpdateState) {
-    fs::write(dir.join(STATE_FILE_NAME), state.encode()).unwrap();
+    let path = dir.join(STATE_FILE_NAME);
+    let before = fs::metadata(&path).and_then(|metadata| metadata.modified()).ok();
+    fs::write(&path, state.encode()).unwrap();
+    // The modified time of a file moves in ticks of the coarse kernel clock, 4 ms on Linux, so a rewrite of the same
+    // length inside one tick keeps the stamp the updater already saw and its refresh skips the file
+    if let Some(before) = before {
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(before + Duration::from_secs(1)).unwrap();
+    }
 }
 
 fn read_stored_state(dir: &Path) -> UpdateState {

@@ -174,9 +174,8 @@ impl HostFonts {
         }
     }
 
-    /// Starts the frame `frame` of the renderer with the bake budget of its Views, which is the budget of its queries to
-    /// the system too, each on a separate clock, and drops every size of the metrics when a block of the frame before went
-    /// past their limit. The budget of the queries stays set after the frame, so the hit tests between frames query under it.
+    /// Starts the frame `frame` of the renderer with the bake budget of its Views, which bounds its queries to the system
+    /// too, and drops every size of the metrics when a block of the frame before went past their limit.
     pub fn start_frame(&mut self, frame: u64, bake_budget: Option<Duration>) {
         if self.metrics.kept_blocks.get() > KEPT_BLOCKS {
             self.metrics.drop_sizes();
@@ -185,13 +184,10 @@ impl HostFonts {
         self.glyphs.fallback.borrow_mut().start_frame(bake_budget);
     }
 
-    /// Starts the clock of the queries to the system again and keeps the count of the queries the frame deferred, so the
-    /// chrome measures its text with a whole budget however much the Views spent, and the frame still asks for a redraw.
     pub fn restart_query_clock(&mut self) {
         self.glyphs.fallback.borrow_mut().restart_query_clock();
     }
 
-    /// The queries to the system that waited for a later frame since the frame started, each of which measured `.notdef`.
     pub fn deferred_query_count(&self) -> u64 {
         self.glyphs.fallback.borrow().deferred_queries
     }
@@ -668,7 +664,6 @@ impl FallbackState {
         Some(&blocks[at].1)
     }
 
-    // A codepoint past the budget of the queries stays unresolved, and a later frame asks the system for it
     fn resolve(&mut self, face: usize, codepoint: u32) -> &FallbackBlock {
         let block = codepoint >> BLOCK_SHIFT;
         let blocks = &mut self.faces[face];
@@ -1346,8 +1341,6 @@ mod tests {
     }
 
     impl SystemFont {
-        /// A font of the system that draws `codepoints`, in rising order, with the capitals of Inter from `A`. It is a copy
-        /// of Inter with one cmap of those codepoints, kept for the process like a mapped file of the system.
         pub(crate) fn map_to_inter_capitals(codepoints: &[u32]) -> Self {
             let inter = read_font_file(INTER_REGULAR_FILE);
             let charmap = FontRef::new(inter).unwrap().charmap();
@@ -1758,9 +1751,7 @@ mod tests {
         }
     }
 
-    // Catches a size that keeps no block of the emoji or the CJK extensions, which measures them on the cold path in every
-    // pass and on every resize, and an index of the blocks of a size past its bound, grown by a codepoint past U+40000 or
-    // by the spare room a growing `Vec` takes
+    // Catches emoji and CJK extensions measured on the cold path, and an index of blocks that grows past 16 KiB
     #[test]
     fn text_under_u40000_measures_from_the_table_of_its_size_and_text_past_it_keeps_the_index_short() {
         let mut metrics = HostFonts::with_empty_system().metrics;
@@ -2029,9 +2020,7 @@ mod tests {
         assert_eq!(queries.get(), usize::from(MAX_QUERIES_PER_BLOCK));
     }
 
-    // Catches fonts of the system kept with no limit, which grow the fonts of a HostFonts by every answer, a limit under the
-    // 254 slots of a block, which leaves the later scripts of a machine with many fonts `.notdef` in every View, and a
-    // 255th font that draws in place of another
+    // Catches a list of fonts without a limit or under the 254 slots of a block, and a 255th font drawn as another
     #[test]
     fn the_255th_font_of_the_system_measures_and_draws_the_notdef_box_of_the_face() {
         let mut answers = 0u16;
@@ -2063,9 +2052,7 @@ mod tests {
         );
     }
 
-    // Catches a query past the budget of the frame that measures the -1 of its unresolved codepoint past U+40000 or past
-    // the limit of the blocks, a glyph of such a query that leaves no mark of a missing glyph, and one that the next
-    // frame does not draw with its font
+    // Catches a deferred query measured as -1 on a cold path, and a deferred glyph left unmarked or unbaked the next frame
     #[test]
     fn a_deferred_query_measures_notdef_on_every_cold_path_and_its_glyph_waits_for_the_next_frame() {
         let (system, queries) = create_counted_system(answer_with_embedded_font);

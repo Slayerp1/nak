@@ -11059,8 +11059,6 @@ impl Drop for GuestFiles {
     }
 }
 
-// The fonts a test machine names for the characters the faces lack, one for each script of `SCRIPT_FIRSTS` and one copy of
-// Inter that the other fonts of the machine slant apart
 struct ScriptFonts {
     scripts: Vec<SystemFont>,
     other: SystemFont,
@@ -11201,8 +11199,7 @@ fn the_opening_bake_of_about_home_and_of_the_dashboard_asks_the_system_nothing()
     }
 }
 
-// Catches a process that keeps 64 fonts of the system, which leaves CJK, Hangul, Thai, Arabic and emoji `.notdef` in every
-// View once a guest measured the characters its faces lack and named the 102 fonts of a machine, as the red team did
+// Catches a process kept at 64 fonts of the system, which left the scripts of every View `.notdef` after one guest
 #[test]
 fn a_guest_that_names_every_font_of_the_machine_leaves_another_view_its_cjk_hangul_thai_arabic_and_emoji() {
     let scripts = build_script_text(SCRIPT_CHARS);
@@ -11259,10 +11256,7 @@ fn a_guest_that_names_every_font_of_the_machine_leaves_another_view_its_cjk_hang
     assert_ne!(text_rect.w, notdef_width);
 }
 
-// Catches queries to the system past the budget of a frame, a budget of zero that holds every query, a chrome that waits
-// on the budget the Views spent, a waiting query measured as its -1 or kept as `.notdef` in the table of its size or of
-// its glyphs, a View that keeps a solve which measured `.notdef`, whose widths stay or whose cleared solve is copied, and
-// a frame that asks for no redraw while a query waits. A View draws its text and the other View holds it below the fold
+// Catches queries past the budget of a frame, a chrome without a budget, and a View that keeps a solve of `.notdef` widths
 #[test]
 fn queries_past_the_budget_wait_for_later_frames_and_every_view_solves_again_until_it_draws_like_a_frame_without_one() {
     let files = [
@@ -11831,8 +11825,6 @@ fn open_two_guests_with_fonts(files: &GuestFiles, fonts: HostFonts) -> Shell {
     shell
 }
 
-// The scripts as the first View draws them in italic and the second View holds them in bold italic below the fold, each
-// pane with the scripts as its title
 fn open_script_panes(files: &GuestFiles, answered_scripts: usize, queries: &Rc<RefCell<Vec<FaceStyle>>>) -> Shell {
     let scripts = build_script_text(1);
     let root = UiElement {
@@ -11866,8 +11858,6 @@ fn open_script_panes(files: &GuestFiles, answered_scripts: usize, queries: &Rc<R
     open_two_guests_with_fonts(files, HostFonts::with_system(GLYPH_PAGE_BYTES, system))
 }
 
-// The system of a machine of `MACHINE_FONT_COUNT` fonts, which answers the first `answered_scripts` scripts with their
-// fonts and lacks the others, answers every other block with one of its other fonts, and logs the face of each query
 fn create_machine_system(answered_scripts: usize, queries: &Rc<RefCell<Vec<FaceStyle>>>) -> SystemQuery {
     let fonts = SCRIPT_FONTS.get_or_init(|| ScriptFonts {
         scripts: (SCRIPT_FIRSTS.iter())
@@ -11900,7 +11890,6 @@ fn build_script_text(chars_per_script: u32) -> String {
         .collect()
 }
 
-// The glyphs a frame draws inside `rect`, each at its place from the corner of `rect`, with its size and its coverage
 fn collect_glyphs_inside(buffers: &FrameBuffers, primitive_count: usize, rect: ClipRect) -> Vec<DrawnGlyph> {
     let glyphs = filter_primitives(&buffers.primitives[..primitive_count], PRIM_KIND_GLYPH_GRAY);
     (glyphs.into_iter())

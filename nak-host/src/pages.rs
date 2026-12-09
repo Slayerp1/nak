@@ -12,7 +12,6 @@ use crate::glyphs::{DISCORD_ICON_TEXT, UPDATE_ICON_TEXT};
 use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
 use crate::net::{CatalogApp, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
-use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::FolderOwner;
 use crate::os::install::{Installation, read_exe_path};
 use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date, format_utc_date};
@@ -1671,12 +1670,10 @@ fn write_page_column(ui: &mut Ui<&mut LayoutSolver>, title: &str, content: impl 
 fn write_scroll_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     let scroll = settings.values.scroll;
     write_section(ui, "Scroll", |ui| {
-        if IS_SMOOTH_SCROLL_SETTABLE {
-            write_setting(ui, styles, "Smooth scrolling", &[], |ui| {
-                ui.toggle(SMOOTH_SCROLL_TOGGLE, "", scroll.is_smooth);
-            });
-            write_separator(ui);
-        }
+        write_setting(ui, styles, "Smooth scrolling", &[], |ui| {
+            ui.toggle(SMOOTH_SCROLL_TOGGLE, "", scroll.is_smooth);
+        });
+        write_separator(ui);
         let speed_note = match scroll.wheel_step {
             WheelStep::Lines(_) => "Lines per wheel notch",
             WheelStep::Page => "One page per wheel notch",
@@ -2699,7 +2696,6 @@ mod tests {
                 .map(SettingsAction::SetPictureMemory)
                 .collect()
         };
-        let smooth = IS_SMOOTH_SCROLL_SETTABLE.then_some(SettingsAction::ToggleSmoothScroll);
         let mut settings = SettingsState::default();
         let scroll_at_start = [
             SettingsAction::DecreaseWheelLines,
@@ -2713,7 +2709,7 @@ mod tests {
             SettingsAction::ToggleTabDots,
             SettingsAction::FetchSymbolsOnLoad,
         ];
-        let expected: Vec<SettingsAction> = (smooth.into_iter().chain(scroll_at_start))
+        let expected: Vec<SettingsAction> = ([SettingsAction::ToggleSmoothScroll].into_iter().chain(scroll_at_start))
             .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_start)
             .chain(collect_memory_choices(512 << 20))
@@ -2755,7 +2751,7 @@ mod tests {
             SettingsAction::OpenCrashReports,
             SettingsAction::OpenDataDir,
         ];
-        let expected: Vec<SettingsAction> = (smooth.into_iter().chain(scroll_at_page))
+        let expected: Vec<SettingsAction> = ([SettingsAction::ToggleSmoothScroll].into_iter().chain(scroll_at_page))
             .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_page)
             .chain(collect_memory_choices(64 << 20))

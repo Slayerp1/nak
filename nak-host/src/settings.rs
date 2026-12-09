@@ -13,7 +13,6 @@ use crate::data_dir::{
 };
 use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
-use crate::os::desktop::IS_SMOOTH_SCROLL_SETTABLE;
 use crate::os::files::open_in_shell;
 use crate::os::install::{InstallChoices, InstallRequest, Installation, read_installation, uninstall};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
@@ -796,7 +795,7 @@ fn apply_known_keys(values: &mut Settings, lines: &[&str]) -> Option<String> {
 fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
     let scroll = &mut values.scroll;
     match key {
-        SMOOTH_SCROLL_KEY if IS_SMOOTH_SCROLL_SETTABLE => {
+        SMOOTH_SCROLL_KEY => {
             scroll.is_smooth = parse_choice(value, OFF, ON)?;
         }
         WHEEL_LINES_KEY => scroll.wheel_step = parse_wheel_step(value)?,
@@ -964,7 +963,7 @@ pub(crate) mod tests {
         assert!(state.values.scroll.track_pages);
         assert_eq!(state.seen_file, read_seen_file(&dir));
         let warning = format!("{INVALID_VALUE_WARNING} smooth_scroll=maybe");
-        assert_eq!(state.banner(), IS_SMOOTH_SCROLL_SETTABLE.then_some(warning.as_str()));
+        assert_eq!(state.banner(), Some(warning.as_str()));
         let read_values = |text: &str| {
             let mut values = OS_DEFAULTS;
             apply_known_keys(&mut values, &split_lines(text));
@@ -978,7 +977,7 @@ pub(crate) mod tests {
         assert!(matches!(read_values("wheel_lines=0").wheel_step, WheelStep::Lines(3)));
         assert!(matches!(read_values("wheel_lines=11").wheel_step, WheelStep::Lines(3)));
         assert!(!read_values("scrollbar_track=left").track_pages);
-        assert_eq!(read_values("smooth_scroll=off").is_smooth, !IS_SMOOTH_SCROLL_SETTABLE);
+        assert!(!read_values("smooth_scroll=off").is_smooth);
     }
 
     #[test]
@@ -1015,7 +1014,7 @@ pub(crate) mod tests {
             "# mine\nfuture_key=2\nwheel_lines=page\nsmooth_scroll=off\n"
         );
         assert!(matches!(state.values.scroll.wheel_step, WheelStep::Page));
-        assert_eq!(state.values.scroll.is_smooth, !IS_SMOOTH_SCROLL_SETTABLE);
+        assert!(!state.values.scroll.is_smooth);
         assert_eq!(state.seen_file, read_seen_file(&dir));
         delete_key(&mut state, SMOOTH_SCROLL_KEY);
         assert_eq!(

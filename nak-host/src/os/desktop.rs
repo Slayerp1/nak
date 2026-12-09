@@ -10,9 +10,7 @@ use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 
 use crate::net::WakeProxy;
-pub use os::{
-    CLOAKS_FIRST_SHOW, DRAWS_IN_RESIZE, IS_SMOOTH_SCROLL_SETTABLE, add_window_icons, read_scroll_preferences,
-};
+pub use os::{CLOAKS_FIRST_SHOW, DRAWS_IN_RESIZE, add_window_icons, read_scroll_preferences};
 
 const CHANGE_ENVIRONMENT: u8 = 1 << 0;
 const CHANGE_CLOCK: u8 = 1 << 1;
@@ -107,7 +105,6 @@ mod os {
     use crate::net::WakeProxy;
     use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences, WheelStep};
 
-    pub const IS_SMOOTH_SCROLL_SETTABLE: bool = true;
     // @PERF A resize draws inside the size message, because request_redraw is a WM_PAINT that waits for an empty queue and
     // the DWM stretches the previous frame until then
     pub const DRAWS_IN_RESIZE: bool = true;
@@ -276,7 +273,6 @@ mod os {
     use crate::os::portal;
     use crate::scroll::ScrollPreferences;
 
-    pub const IS_SMOOTH_SCROLL_SETTABLE: bool = true;
     // A resize asks for a frame, so the frame of a Wayland window waits for the frame callback of the compositor
     pub const DRAWS_IN_RESIZE: bool = false;
     pub const CLOAKS_FIRST_SHOW: bool = false;

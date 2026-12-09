@@ -63,7 +63,11 @@ VertexOutput vs_main(uint32_t vertex_idx : SV_VertexID, uint32_t instance_idx : 
     float2 pad = ((kind == 0u && blur > 0.0) || kind == 3u)
         ? float2(max(blur, 0.5))
         : float2(0.0);
-    float2 pixel_pos = (p.pos - pad) + corner * (p.size + pad * 2.0);
+    float2 clip_min = float2(float(p.clip_min_xy & 0xFFFFu), float(p.clip_min_xy >> 16u));
+    float2 clip_max = float2(float(p.clip_max_xy & 0xFFFFu), float(p.clip_max_xy >> 16u));
+    float2 quad_min = max(p.pos - pad, clip_min);
+    float2 quad_max = max(min(p.pos + p.size + pad, clip_max), quad_min);
+    float2 pixel_pos = quad_min + corner * (quad_max - quad_min);
 
     VertexOutput out;
     out.sv_position = float4((pixel_pos / pc.viewport) * 2.0 - 1.0, 0.0, 1.0);

@@ -394,6 +394,63 @@ pub(crate) mod test_support {
                 .map(|[start, end]| Duration::from_nanos((end.saturating_sub(*start) as f64 * period_ns) as u64))
                 .collect())
         }
+
+        pub(crate) fn count_offscreen_fragments(
+            &mut self,
+            slot: usize,
+            extent: vk::Extent2D,
+            fill: impl FnMut(FrameSlot<'_>) -> usize,
+        ) -> Result<Option<u64>, RendererError> {
+            let features = unsafe { self.instance.get_physical_device_features(self.physical_device) };
+            if features.pipeline_statistics_query != vk::TRUE {
+                return Ok(None);
+            }
+            let primitive_count = self.fill_offscreen_frame(slot, extent, fill)?;
+            let target = self.create_offscreen_target(extent)?;
+            let query_info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::PIPELINE_STATISTICS)
+                .query_count(1)
+                .pipeline_statistics(vk::QueryPipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS);
+            let pool =
+                unsafe { self.device.create_query_pool(&query_info, None) }.map_err(fail_in("vkCreateQueryPool"))?;
+            let to_attachment = [target.build_attachment_barrier()];
+            let command_buffer = self.command_buffers[slot];
+            // @SAFETY The queue is idle before this submit and the wait below drains it, so the command buffer, the
+            // ring slot and the query pool are free on both ends
+            unsafe {
+                self.device
+                    .begin_command_buffer(
+                        command_buffer,
+                        &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .map_err(fail_in("vkBeginCommandBuffer"))?;
+                self.images.record_uploads(&self.device, command_buffer, slot);
+                self.device.cmd_reset_query_pool(command_buffer, pool, 0, 1);
+                self.device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_attachment),
+                );
+                self.device
+                    .cmd_begin_query(command_buffer, pool, 0, vk::QueryControlFlags::empty());
+                self.record_draw(command_buffer, target.view, extent, slot, primitive_count as u32);
+                self.device.cmd_end_query(command_buffer, pool, 0);
+                self.device
+                    .end_command_buffer(command_buffer)
+                    .map_err(fail_in("vkEndCommandBuffer"))?;
+            }
+            self.submit_and_wait(command_buffer)?;
+            let mut fragments = [0u64; 1];
+            unsafe {
+                self.device
+                    .get_query_pool_results(pool, 0, &mut fragments, vk::QueryResultFlags::TYPE_64)
+            }
+            .map_err(fail_in("vkGetQueryPoolResults"))?;
+            unsafe {
+                self.device.destroy_query_pool(pool, None);
+                target.destroy(&self.device);
+            }
+            Ok(Some(fragments[0]))
+        }
     }
 }
 

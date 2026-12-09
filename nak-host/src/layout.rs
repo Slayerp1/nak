@@ -193,6 +193,10 @@ const MAX_TEXT_BYTES: usize = MAX_FRAME_ARENA_BYTES as usize;
 // The bound of every size and position the solver stores. Three of them and the paddings of an element add up inside
 // `i32`, and the page of 10,000 dashboard cards is 604,570 px
 const MAX_PX: i32 = 1 << 29;
+// @SECURITY The primitives of a solve cover at most this many times the area of its View inside their clips, the pad of a
+// blur included, and the solve drops every primitive after the one that crosses the budget. So a frame of boxes stacked
+// on one spot costs the GPU of a View on screen a bounded time per frame
+pub(crate) const MAX_DRAWN_VIEW_AREAS: u64 = 64;
 const CARET_WIDTH_PX: u32 = 1;
 const FOCUS_RING_COLOR: u32 = Theme::MOCHA.primary;
 const FOCUS_RING_WIDTH_PX: u32 = 2;
@@ -1021,11 +1025,12 @@ struct LayoutNodeScratch {
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayoutSolveResult {
-    pub hot_id             : u64,
-    pub hot_index          : Option<u32>,
-    pub is_hot_pressable   : bool,
-    pub emitted_primitives : usize,
-    pub dropped_primitives : usize,
+    pub hot_id               : u64,
+    pub hot_index            : Option<u32>,
+    pub is_hot_pressable     : bool,
+    pub emitted_primitives   : usize,
+    pub dropped_primitives   : usize,
+    pub is_past_pixel_budget : bool,
 }
 
 /// A solve with what the scroll target of `ScrollStates` did in it.
@@ -5231,6 +5236,7 @@ impl LayoutSolver {
     ) -> LayoutSolveResult {
         let mut written = 0usize;
         let mut dropped = 0usize;
+        let mut remaining_pixels = MAX_DRAWN_VIEW_AREAS * u64::from(view_rect.width()) * u64::from(view_rect.height());
         let mut open_top = 0u32;
         self.open_scrolls.clear();
         let n = self.frame.elements.len();
@@ -5268,6 +5274,7 @@ impl LayoutSolver {
                     out_primitives,
                     &mut written,
                     &mut dropped,
+                    &mut remaining_pixels,
                 );
             }
             if element.ext_index != 0 && hot_index.is_some() {
@@ -5295,7 +5302,7 @@ impl LayoutSolver {
                 || element.shadow_blur > 0;
             // @INVARIANT A listed box meets its parent clip, or its shadow meets its shadow clip, or it holds an element listed
             // for its shadow and draws nothing under its clip
-            if has_visible_box && written == out_primitives.len() {
+            if has_visible_box && (written == out_primitives.len() || remaining_pixels == 0) {
                 dropped += 1;
             } else if has_visible_box {
                 let parent_clip = if i == 0 || is_layer {
@@ -5312,6 +5319,7 @@ impl LayoutSolver {
                         out_primitives,
                         &mut written,
                         &mut dropped,
+                        &mut remaining_pixels,
                     );
                     continue;
                 }
@@ -5323,7 +5331,17 @@ impl LayoutSolver {
                 } else {
                     parent_clip
                 };
-                out_primitives[written] = build_box_primitive(element, border_sides, x, y, w, h, clip, PRIM_KIND_BOX);
+                let primitive = build_box_primitive(element, border_sides, x, y, w, h, clip, PRIM_KIND_BOX);
+                // @PERF A box without a blur covers its own clip, the box inside its parent clip, so it charges that clip
+                // with two subtractions where the quad of `vs_main` costs a box about 40 instructions
+                let charge = if element.shadow_blur > 0 {
+                    primitive.calculate_drawn_area()
+                } else {
+                    let [clip_w, clip_h] = [self_clip.max_x - self_clip.min_x, self_clip.max_y - self_clip.min_y];
+                    u64::from(clip_w as u32) * u64::from(clip_h as u32)
+                };
+                remaining_pixels = remaining_pixels.saturating_sub(charge);
+                out_primitives[written] = primitive;
                 written += 1;
             }
 
@@ -5352,11 +5370,27 @@ impl LayoutSolver {
 
                 let Fonts { metrics, glyphs } = &mut *fonts;
                 let mut unwritten_glyphs = 0;
+                // @PERF Each primitive of the text charges the square of its font size, counted once for the element, and
+                // its lines write into the slot cut where the budget ends, so the loop of the glyphs is the loop it was
+                // before the budget. A charge in that loop made the hit test and emit of the dashboard 18 to 39 % slower,
+                // and a charge for each line 3 %. A selection, a line under or through the text and a caret charge their
+                // area too
+                let em = u64::from(resolve_font_size(element.font_size) & FONT_PX_MASK);
+                let glyph_pixels = (em * em).max(1);
+                let free_slots = (out_primitives.len() - written) as u64;
+                let text_room = if glyph_pixels.saturating_mul(free_slots) <= remaining_pixels {
+                    out_primitives.len()
+                } else {
+                    written + remaining_pixels.div_ceil(glyph_pixels).min(free_slots) as usize
+                };
+                let text_from = written;
+                let mut drawn_marks = 0u64;
+                let text_primitives = &mut out_primitives[..text_room];
                 self.for_each_visible_element_line(i, metrics, |size, line| {
-                    let mut is_slot_full = written == out_primitives.len();
+                    let mut is_slot_full = written == text_primitives.len();
                     let mut write = |rect, color, kind_and_offset| {
-                        write_flat_primitive(
-                            out_primitives,
+                        let drawn = write_flat_primitive(
+                            text_primitives,
                             &mut written,
                             &mut dropped,
                             text_clip,
@@ -5364,7 +5398,7 @@ impl LayoutSolver {
                             color,
                             kind_and_offset,
                         );
-                        written == out_primitives.len()
+                        (written == text_primitives.len(), drawn)
                     };
                     let line_end = line.byte_offset + line.text.len();
                     let measure_to = |size: &mut M::Size, byte: usize| {
@@ -5392,7 +5426,7 @@ impl LayoutSolver {
                     let selection_span = (selected_bytes.as_ref()).and_then(|bytes| measure_span(size, bytes));
                     if let Some((box_x, box_w)) = selection_span {
                         let selection_box = ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
-                        write(selection_box, SELECTION_COLOR, box_kind);
+                        drawn_marks += write(selection_box, SELECTION_COLOR, box_kind).1;
                     }
 
                     let baseline_y = line.top_y + line.ascent;
@@ -5411,7 +5445,8 @@ impl LayoutSolver {
                             {
                                 continue;
                             }
-                            // @SECURITY A glyph past a full slot draws nothing, so Pass 4 rasterizes none of the text past it
+                            // @SECURITY A glyph past a full slot or past the pixel budget is not drawn, so Pass 4 rasterizes
+                            // none of the text past it
                             if is_slot_full {
                                 unwritten_glyphs += 1;
                                 continue;
@@ -5432,7 +5467,7 @@ impl LayoutSolver {
                                     ClipRect::from_rect(gx as i32, gy as i32, m.width.into(), m.height.into());
                                 let glyph_kind =
                                     GpuPrimitive::pack_kind_and_offset(PRIM_KIND_GLYPH_GRAY, m.atlas_offset);
-                                is_slot_full = write(glyph_box, text_color, glyph_kind);
+                                is_slot_full = write(glyph_box, text_color, glyph_kind).0;
                             }
                         }
                     }
@@ -5446,7 +5481,7 @@ impl LayoutSolver {
                             let top = baseline_y + i64::from(decoration.top);
                             let thickness = i64::from(decoration.thickness);
                             let rect = ClipRect::from_rect_i64(line.start_x, top, line_w, thickness);
-                            write(rect, text_color, box_kind);
+                            drawn_marks += write(rect, text_color, box_kind).1;
                         }
                     }
 
@@ -5454,7 +5489,7 @@ impl LayoutSolver {
                     if let Some((box_x, box_w)) = preedit_span {
                         let underline_y = line.top_y + line.line_h - preedit_underline_h;
                         let underline = ClipRect::from_rect_i64(box_x, underline_y, box_w, preedit_underline_h);
-                        write(underline, text_color, box_kind);
+                        drawn_marks += write(underline, text_color, box_kind).1;
                     }
 
                     if let Some(byte) = caret
@@ -5462,10 +5497,12 @@ impl LayoutSolver {
                     {
                         let caret_x = line.start_x + measure_to(size, byte.min(line_end));
                         let caret_box = ClipRect::from_rect_i64(caret_x, line.top_y, caret_w, line.line_h);
-                        write(caret_box, text_color, box_kind);
+                        drawn_marks += write(caret_box, text_color, box_kind).1;
                         caret_rect = Some(caret_box);
                     }
                 });
+                let text_pixels = (written - text_from) as u64 * glyph_pixels;
+                remaining_pixels = remaining_pixels.saturating_sub(text_pixels).saturating_sub(drawn_marks);
                 // A glyph with no room in the atlas or in the slot counts as dropped, so the solve is never kept and the next
                 // frame draws it
                 dropped += unwritten_glyphs;
@@ -5479,12 +5516,21 @@ impl LayoutSolver {
         }
         // @INVARIANT The root closes after every element, so its scrollbar and its border lie over every overlay of the page
         while let Some(open) = self.open_scrolls.pop() {
-            self.write_scroll_closing(open, view_rect, scrolls, out_primitives, &mut written, &mut dropped);
+            self.write_scroll_closing(
+                open,
+                view_rect,
+                scrolls,
+                out_primitives,
+                &mut written,
+                &mut dropped,
+                &mut remaining_pixels,
+            );
         }
 
         LayoutSolveResult {
             emitted_primitives: written,
             dropped_primitives: dropped,
+            is_past_pixel_budget: remaining_pixels == 0 && dropped > 0,
             ..LayoutSolveResult::default()
         }
     }
@@ -5802,6 +5848,7 @@ impl LayoutSolver {
         out_primitives: &mut [GpuPrimitive],
         written: &mut usize,
         dropped: &mut usize,
+        remaining_pixels: &mut u64,
     ) {
         let LayoutNodeScratch { x, y, w, h, .. } = self.solved_nodes()[index];
         let [size_word, mode] = self.frame.read_image_block(index);
@@ -5813,13 +5860,16 @@ impl LayoutSolver {
                 ..*element
             };
             let shadow_clip = self.find_shadow_clip(index, view_rect);
-            out_primitives[*written] = build_box_primitive(shadow, 0, x, y, w, h, shadow_clip, PRIM_KIND_SHADOW);
+            let shadow = build_box_primitive(shadow, 0, x, y, w, h, shadow_clip, PRIM_KIND_SHADOW);
+            *remaining_pixels = remaining_pixels.saturating_sub(shadow.calculate_drawn_area());
+            out_primitives[*written] = shadow;
             *written += 1;
         } else if element.shadow_blur > 0 {
             *dropped += 1;
         }
         let border_sides = read_border_sides(&self.frame.ext_words, element);
         let primitive = build_box_primitive(*element, border_sides, x, y, w, h, parent_clip, PRIM_KIND_IMAGE);
+        *remaining_pixels = remaining_pixels.saturating_sub(primitive.calculate_drawn_area());
         let is_nearest = (mode & IMAGE_PIXELATED) != 0;
         out_primitives[*written] = GpuPrimitive {
             shadow_blur: GpuPrimitive::pack_image_dest(dest),
@@ -8639,13 +8689,14 @@ fn write_flat_primitive(
     rect: ClipRect,
     color: u32,
     kind_and_offset: u32,
-) {
-    if clip.intersect(rect).is_empty() {
-        return;
+) -> u64 {
+    let drawn = clip.intersect(rect);
+    if drawn.is_empty() {
+        return 0;
     }
     if *written == out_primitives.len() {
         *dropped += 1;
-        return;
+        return 0;
     }
     out_primitives[*written] = GpuPrimitive {
         pos: [rect.min_x as f32, rect.min_y as f32],
@@ -8660,6 +8711,9 @@ fn write_flat_primitive(
         border_width_and_sides: 0,
     };
     *written += 1;
+    // The intersect is not empty, so its sides are positive
+    let [drawn_w, drawn_h] = [drawn.max_x - drawn.min_x, drawn.max_y - drawn.min_y].map(|side| u64::from(side as u32));
+    drawn_w * drawn_h
 }
 
 fn measure_unwrapped_text(size: &mut impl SizeMetrics, text: &str, needs_width: bool) -> UnwrappedText {

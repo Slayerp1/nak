@@ -299,6 +299,60 @@ const BLOCK_PICTURE_BOX: [u16; 2] = [401, 301];
 const DEDICATED_SIDE: [u16; 2] = [2048, 2048];
 const SETTLE_FRAMES: usize = 64;
 const SHOWCASE_BANNER_ID: u64 = nak_ui::id("nak_ui::banner");
+const STACKED_BOXES: usize = 100;
+const BLURRED_BOX: GpuPrimitive = GpuPrimitive {
+    pos: [100.0, 100.0],
+    size: [300.0, 200.0],
+    bg_color: 0x4060_A0C0,
+    border_color: 0xF0E0_D0FF,
+    radius: 16.0,
+    shadow_blur: 40.0f32.to_bits(),
+    clip_min_xy: GpuPrimitive::pack_xy(150, 150),
+    clip_max_xy: GpuPrimitive::pack_xy(500, 260),
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0),
+    border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(3, 0),
+};
+const BOX_IN_ONE_PIXEL: GpuPrimitive = GpuPrimitive {
+    pos: [0.0, 0.0],
+    size: [OFFSCREEN_EXTENT.width as f32, OFFSCREEN_EXTENT.height as f32],
+    shadow_blur: 255.0f32.to_bits(),
+    clip_min_xy: GpuPrimitive::pack_xy(0, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(1, 1),
+    border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(255, 0),
+    ..BLURRED_BOX
+};
+const CLIPPED_SHADOW: GpuPrimitive = GpuPrimitive {
+    pos: [60.0, 320.0],
+    size: [200.0, 100.0],
+    bg_color: 0x0000_0080,
+    radius: 12.0,
+    shadow_blur: 30.0f32.to_bits(),
+    clip_min_xy: GpuPrimitive::pack_xy(0, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(250, 430),
+    kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_SHADOW, 0),
+    border_width_and_sides: 0,
+    ..BLURRED_BOX
+};
+const RADIUS_PAST_HALF_BOX: GpuPrimitive = GpuPrimitive {
+    pos: [10.0, 10.0],
+    size: [100.0, 60.0],
+    radius: 400.0,
+    shadow_blur: 8.0f32.to_bits(),
+    clip_min_xy: GpuPrimitive::pack_xy(40, 0),
+    clip_max_xy: GpuPrimitive::pack_xy(800, 50),
+    border_width_and_sides: GpuPrimitive::pack_border_width_and_sides(4, 0),
+    ..BLURRED_BOX
+};
+const FAR_SCROLLED_BOX: GpuPrimitive = GpuPrimitive {
+    pos: [-100_000.0, -100_000.0],
+    size: [100_500.0, 100_500.0],
+    radius: 40.0,
+    shadow_blur: 6.0f32.to_bits(),
+    clip_min_xy: GpuPrimitive::pack_xy(300, 300),
+    clip_max_xy: GpuPrimitive::pack_xy(600, 600),
+    ..BLURRED_BOX
+};
+const CLIPPED_SCENES: [GpuPrimitive; 4] = [BLURRED_BOX, CLIPPED_SHADOW, RADIUS_PAST_HALF_BOX, FAR_SCROLLED_BOX];
 
 pub(crate) fn build_guests() {
     static BUILD_GUESTS: Once = Once::new();
@@ -3890,6 +3944,65 @@ fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_
         }
     }
     assert!(blended_pixels > 0, "no ink pixel is covered by a single glyph");
+}
+
+// Catches a quad of the vertex stage that covers its box past the clip, which shades and discards a fragment for every
+// pixel of the box, so boxes of the size of the window in a container of one pixel cost the GPU a window each
+#[test]
+fn pipeline_c_boxes_clipped_to_one_pixel_shade_only_the_fragments_of_their_clip() {
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let counted = base.count_offscreen_fragments(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+        slot.primitives[..STACKED_BOXES].fill(BOX_IN_ONE_PIXEL);
+        STACKED_BOXES
+    });
+    let Some(fragments) = counted.unwrap() else {
+        eprintln!("skipped, the GPU has no pipelineStatisticsQuery");
+        return;
+    };
+    // A quad of one pixel runs one fragment and at most three helpers beside it for the derivatives
+    let boxes = STACKED_BOXES as u64;
+    assert!((boxes..=4 * boxes).contains(&fragments), "{fragments} fragments");
+}
+
+// Catches a quad cut to its clip that moves the place inside the box the fragments read, which draws the edge, the border,
+// the corners or the blur of a clipped box elsewhere than the same box drawn whole
+#[test]
+fn pipeline_c_a_clipped_box_draws_inside_its_clip_the_pixels_of_the_whole_box() {
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let width = OFFSCREEN_EXTENT.width as u16;
+    for clipped in CLIPPED_SCENES {
+        let whole = GpuPrimitive {
+            clip_min_xy: GpuPrimitive::pack_xy(0, 0),
+            clip_max_xy: GpuPrimitive::pack_xy(width, OFFSCREEN_EXTENT.height as u16),
+            ..clipped
+        };
+        let [clipped_pixels, whole_pixels] = [clipped, whole].map(|primitive| {
+            (base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+                slot.primitives[0] = primitive;
+                1
+            }))
+            .unwrap()
+        });
+        let [min, max] = [clipped.clip_min_xy, clipped.clip_max_xy].map(|xy| [xy & 0xFFFF, xy >> 16]);
+        for y in min[1]..max[1] {
+            for x in min[0]..max[0] {
+                let at = (y as usize * usize::from(width) + x as usize) * 4;
+                let [inside, drawn] = [&clipped_pixels, &whole_pixels].map(|pixels| &pixels[at..at + 4]);
+                let differs = inside
+                    .iter()
+                    .zip(drawn)
+                    .any(|(inside, drawn)| inside.abs_diff(*drawn) > 2);
+                assert!(
+                    !differs,
+                    "{clipped:?} at {x}, {y}: {inside:?} where the whole box draws {drawn:?}"
+                );
+            }
+        }
+    }
 }
 
 // Catches a staging buffer that never grows past its first slot, which leaves a picture of more than 1 MiB undrawn, a

@@ -20,8 +20,8 @@ use nak_abi::frame::{
     FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
 };
 use nak_abi::nak_file::{
-    NakHeader, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN,
-    TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
+    MIN_FRAME_ARENA_BYTES, NakHeader, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, TLV_TAG_DESCRIPTION,
+    TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
 };
 use nak_abi::queue::{OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY, Sqe};
 use nak_pack::{PublisherKeyFile, build_rotated_key_file, parse_publisher_key_file};
@@ -253,6 +253,59 @@ pub(crate) fn build_field_steps_image(rows: [[u64; 3]; 2]) -> Vec<u8> {
 /// them on one empty buffer at the start of `.data` and every other text the first `text_len` bytes of `title`.
 pub(crate) fn build_static_frame_image(elements: &[UiElement], title: &str) -> Vec<u8> {
     build_waking_frame_image(elements, title, 0)
+}
+
+/// Copies with a loop, since a frame this large does not fit the unrolled copy of `build_static_frame_image`.
+pub(crate) fn build_repeated_frame_image(root: UiElement, repeated: UiElement, count: usize, text: &str) -> Vec<u8> {
+    let element_words = (size_of::<UiElement>() / 4) as i32;
+    let element_bytes = size_of::<UiElement>() as i32;
+    let copy_element = |code: &mut Vec<u32>| {
+        for word in 0..element_words {
+            code.extend([i(LW, T2, T0, 4 * word), s(SW, T1, T2, 4 * word)]);
+        }
+    };
+    let assemble = |data_offset: u32| {
+        let mut code = li(T0, data_offset).to_vec();
+        code.push(i(ADDI, T1, A0, FRAME_ELEMENTS_OFFSET as i32));
+        copy_element(&mut code);
+        code.extend([i(ADDI, T0, T0, element_bytes), i(ADDI, T1, T1, element_bytes)]);
+        code.extend(li(T4, ((count - 1) * size_of::<UiElement>()) as u32));
+        code.push(r(ADD, T3, T1, T4));
+        let loop_start = code.len();
+        copy_element(&mut code);
+        if repeated.id != 0 {
+            code.push(s(SW, T1, T1, offset_of!(UiElement, id) as i32));
+        }
+        code.push(i(ADDI, T1, T1, element_bytes));
+        code.push(b(BLTU, T1, T3, -4 * (code.len() - loop_start) as i32));
+        code.extend(li(T2, count as u32));
+        code.extend([s(SW, A0, T2, offset_of!(FrameContext, element_count) as i32), ret()]);
+        code
+    };
+    let code_size = (assemble(0).len() * 4) as u32;
+    let elements_bytes = 2 * size_of::<UiElement>();
+    let header = NakHeader {
+        frame_arena_size: (FRAME_ELEMENTS_OFFSET as usize + count * size_of::<UiElement>())
+            .next_power_of_two()
+            .max(MIN_FRAME_ARENA_BYTES as usize) as u32,
+        ..test_header(code_size, 0, (elements_bytes + text.len()) as u32)
+    };
+    let layout = SectionLayout::from_header(&header).unwrap();
+    let text_at = layout.data_offset + elements_bytes as u32;
+    let elements = [root, repeated].map(|element| match element.text_len {
+        0 => element,
+        _ => UiElement {
+            text_offset: text_at,
+            ..element
+        },
+    });
+    let code: Vec<u8> = (assemble(layout.data_offset).iter())
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    signed_image(
+        header,
+        &[&code[..], bytemuck::cast_slice(&elements), text.as_bytes()].concat(),
+    )
 }
 
 /// A guest that writes `elements` in every frame, with each pixels leaf whose `text_offset` is `DATA_PICTURE` pointed at

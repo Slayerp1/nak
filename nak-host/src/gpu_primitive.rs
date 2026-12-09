@@ -84,6 +84,24 @@ impl GpuPrimitive {
         let dest_high = (dest[0] >> 16 & 0xF) | (dest[1] >> 16 & 0xF) << 4;
         (opacity as u32) << 12 | (is_nearest as u32) << 20 | dest_high << 24
     }
+
+    // @INVARIANT Matches the quad of `vs_main`, so the pixel budget of a solve counts what the GPU shades
+    pub fn calculate_drawn_area(&self) -> u64 {
+        let kind = self.kind_and_offset >> 24;
+        let blur = f32::from_bits(self.shadow_blur);
+        let pad = if (kind == PRIM_KIND_BOX && blur > 0.0) || kind == PRIM_KIND_SHADOW {
+            blur.max(0.5)
+        } else {
+            0.0
+        };
+        let [w, h] = [0, 1].map(|axis| {
+            let clip_min = f32::from((self.clip_min_xy >> (16 * axis)) as u16);
+            let clip_max = f32::from((self.clip_max_xy >> (16 * axis)) as u16);
+            let quad_min = (self.pos[axis] - pad).max(clip_min);
+            (self.pos[axis] + self.size[axis] + pad).min(clip_max).max(quad_min) - quad_min
+        });
+        (f64::from(w) * f64::from(h)) as u64
+    }
 }
 
 const _: () = {

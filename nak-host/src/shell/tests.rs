@@ -25,7 +25,9 @@ use crate::layout::tests::{
     SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors, collect_subtree, collect_thumbs,
     find_anchor, has_cut_line,
 };
-use crate::layout::{LayoutSolver, MASK_CHAR, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width};
+use crate::layout::{
+    LayoutSolver, MASK_CHAR, MAX_DRAWN_VIEW_AREAS, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width,
+};
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client, connect_client, create_folder};
 use crate::net::{CallResult, Fetched, FetchedApp, LoadError, LoadTimings, PublisherChain, RemoteLoad, Transports};
@@ -41,10 +43,10 @@ use crate::sandbox::test_support::{
     DATA_PICTURE, NOP, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
     build_field_steps_image, build_filled_field_image, build_flagged_requesting_frame_image,
     build_focusing_frame_image, build_holding_frame_image, build_hovering_frame_image, build_listed_image,
-    build_navigating_input_image, build_panic_image, build_redrawing_picture_frame_image, build_request,
-    build_requesting_frame_image, build_rotated_key, build_slow_timed_redraw_image, build_static_frame_image,
-    build_timed_redraw_image, build_waking_frame_image, counted_loop_image, counted_output_loop_image, rotate_image,
-    sign_code, signed_image, test_header,
+    build_navigating_input_image, build_panic_image, build_redrawing_picture_frame_image, build_repeated_frame_image,
+    build_request, build_requesting_frame_image, build_rotated_key, build_slow_timed_redraw_image,
+    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
+    counted_output_loop_image, rotate_image, sign_code, signed_image, test_header,
 };
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
 use crate::screenshot::solve_and_decode_pictures;
@@ -63,14 +65,14 @@ use crate::view::tests::{
     find_pin_failure_button, open_catalog_view, open_path_picture_view, open_path_picture_view_at, open_picture_view,
     open_rodata_picture_view, parse_public_remote, parse_public_remote_with_key,
 };
-use crate::view::{GuestAddress, SLOW_REDRAW_JOBS, US_PER_SECOND, calculate_hot_frame_instructions};
+use crate::view::{GuestAddress, PIXEL_BUDGET_LINE, SLOW_REDRAW_JOBS, US_PER_SECOND, calculate_hot_frame_instructions};
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, CONTAINER_COL, CONTAINER_ROW,
     EXT_LINK, EXT_MORE, FONT_ELLIPSIS, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER,
-    ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TOOLTIP, UiElement, WATCH_SHIFT,
-    WATCH_SIZE_AND_VISIBILITY,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TOOLTIP, UiElement,
+    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
     ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
@@ -159,6 +161,26 @@ const HELD_FIELD: u64 = id("held_field");
 const STATIC_FIELD: u64 = id("static_field");
 const FIVE_LINE_TITLE: &str = "iiii\u{E000} SPOOF_WIDE_BAR\nL2\nL3\nL4\nL5";
 const CUT_TEXT_PANE_BUTTON: u64 = 42;
+const STACKED: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
+const STACKED_ELEMENTS: usize = 71_000;
+const STACKED_BUTTON: u64 = id("stacked_button");
+const SCROLLED_HALF_PAGES: usize = 64;
+const WORKSPACE_GUESTS: [&str; 14] = [
+    "hello",
+    "counter",
+    "form",
+    "animation",
+    "clock",
+    "responsive",
+    "fluid",
+    "plain_rust_inline",
+    "plain_rust_helpers",
+    "dashboard",
+    "keys",
+    "showcase",
+    "stress",
+    "pictures_by_bytes",
+];
 const SMOOTH_SCROLL: ScrollPreferences = ScrollPreferences {
     is_smooth: true,
     wheel_step: WheelStep::Lines(DEFAULT_WHEEL_LINES),
@@ -10800,6 +10822,144 @@ fn a_cut_tooltip_bakes_its_glyphs_under_the_budget_of_the_views() {
     assert!(shell.fonts.glyphs.has_missing_glyphs());
 }
 
+// Catches a View that draws every box of the frame of the red team, 71,000 blurred boxes of the size of the View stacked on
+// one spot, a box or a focus ring drawn past the pixel budget, a line in the Console on every frame, and a budget that
+// drops the chrome
+#[test]
+fn stacked_blurred_boxes_stop_at_the_pixel_budget_and_write_one_console_line() {
+    let blurred = UiElement {
+        parent_index: u32::MAX,
+        layout_flags: LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+        bg_color: 0x1020_30FF,
+        border_color: 0x4050_60FF,
+        corner_radius: 16,
+        border_width: 255,
+        shadow_blur: 255,
+        ..UiElement::default()
+    };
+    let button = UiElement {
+        id: STACKED_BUTTON,
+        role: ROLE_BUTTON,
+        a11y_flags: A11Y_TAKES_POINTER,
+        ..blurred
+    };
+    let stacked = UiElement {
+        parent_index: 0,
+        layout_flags: STACKED | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+        ..blurred
+    };
+    let files = GuestFiles::write("pixel_budget_boxes", 1);
+    let mut shell = open_repeated_frame(&files, button, stacked, STACKED_ELEMENTS, "");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    read_pixel_charge(&shell, &buffers).assert_stops_at_the_budget(STACKED_ELEMENTS);
+    shell.view_mut(0).show_keyboard_focus(STACKED_BUTTON);
+    buffers.draw(&mut shell);
+    read_pixel_charge(&shell, &buffers).assert_stops_at_the_budget(STACKED_ELEMENTS + 1);
+    let drawn = &buffers.primitives[..shell.devtools.timings.primitives];
+    assert!(
+        !drawn
+            .iter()
+            .any(|primitive| primitive.border_color == Theme::MOCHA.primary)
+    );
+    let lines = shell.view(0).console().lines();
+    let budget_lines = lines.iter().filter(|line| line.text == PIXEL_BUDGET_LINE);
+    assert_eq!(budget_lines.map(|line| line.count).sum::<u32>(), 1);
+}
+
+// Catches glyphs left out of the pixel budget, across lines and inside one line. Glyphs of Inter at 1023 px stack on one
+// spot, one in each of 2,000 texts, then 2,000 accents of zero advance after one letter in one text. A glyph charges the
+// square of its font size, so both frames draw the glyphs that fit the budget at that charge
+#[test]
+fn stacked_glyphs_stop_at_the_pixel_budget() {
+    let root = UiElement {
+        parent_index: u32::MAX,
+        layout_flags: LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+        ..UiElement::default()
+    };
+    // The text spans the View, since an accent of zero advance draws right of its letter and the box of a text holds only
+    // its advances
+    let text = UiElement {
+        parent_index: 0,
+        layout_flags: STACKED | LAYOUT_EXPAND_W,
+        font_size: 1023,
+        text_color: 0xFFFF_FFFF,
+        ..UiElement::default()
+    };
+    let accents = format!("a{}", "\u{0301}".repeat(2_000));
+    for (count, text_of_each) in [(2_001, "W"), (2, accents.as_str())] {
+        let files = GuestFiles::write(&format!("pixel_budget_glyphs_{count}"), 1);
+        let repeated = UiElement {
+            text_len: text_of_each.len() as u32,
+            ..text
+        };
+        let mut shell = open_repeated_frame(&files, root, repeated, count, text_of_each);
+        let mut buffers = FrameBuffers::new();
+        buffers.draw(&mut shell);
+        let charge = read_pixel_charge(&shell, &buffers);
+        let budget = MAX_DRAWN_VIEW_AREAS * charge.view_area;
+        assert_eq!(charge.drawn as u64, budget.div_ceil(1023 * 1023));
+        assert!(charge.charged <= budget + charge.largest);
+        assert_eq!(charge.drawn + charge.dropped, 2_000 + usize::from(count == 2));
+    }
+}
+
+// Catches the borders of scroll containers left out of the pixel budget, written at the close of each container
+#[test]
+fn stacked_scroll_containers_stop_at_the_pixel_budget() {
+    let root = UiElement {
+        parent_index: u32::MAX,
+        layout_flags: LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+        ..UiElement::default()
+    };
+    let scroller = UiElement {
+        id: 1,
+        parent_index: 0,
+        layout_flags: STACKED | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H | LAYOUT_SCROLL_Y,
+        border_color: 0x4050_60FF,
+        border_width: 4,
+        ..UiElement::default()
+    };
+    let files = GuestFiles::write("pixel_budget_scrollers", 1);
+    let mut shell = open_repeated_frame(&files, root, scroller, STACKED_ELEMENTS, "");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    read_pixel_charge(&shell, &buffers).assert_stops_at_the_budget(STACKED_ELEMENTS - 1);
+}
+
+// Catches a pixel budget too small for the guests of the workspace, each scrolled by half pages at three sizes. The first
+// `SCROLLED_HALF_PAGES` hold every section of the showcase, and the dashboard repeats its rows of cards past them
+#[test]
+fn the_guests_of_the_workspace_draw_inside_the_pixel_budget() {
+    for name in WORKSPACE_GUESTS {
+        for [width, height, scale] in [[1280, 800, 1000], [1920, 1080, 1000], [1280, 720, 2000]] {
+            let files = GuestFiles::write(&format!("pixel_budget_{name}_{width}_{scale}"), 1);
+            let mut shell = open_workspace_guest(&files, name);
+            shell.set_scale(scale);
+            let mut buffers = FrameBuffers::new();
+            for _ in 0..SCROLLED_HALF_PAGES {
+                buffers.draw_at(&mut shell, width.into(), height.into());
+                let view = shell.view(0);
+                let offset = view.read_root_scroll();
+                let lines = view.console().lines();
+                assert!(
+                    !lines.iter().any(|line| line.text == PIXEL_BUDGET_LINE),
+                    "{name} at {width}x{height} and {scale} scrolled {offset}"
+                );
+                let Some(bar) = view.find_root_bar(VERTICAL) else {
+                    break;
+                };
+                let max = view.input.scrolls.find_max(bar);
+                if offset >= max {
+                    break;
+                }
+                let page = i32::from(shell.calculate_view_rects()[0].height());
+                shell.view_mut(0).scroll_root_to((offset + page / 2).min(max));
+            }
+        }
+    }
+}
+
 struct GuestFiles {
     directory: PathBuf,
     paths: Vec<PathBuf>,
@@ -10827,6 +10987,27 @@ impl GuestFiles {
 impl Drop for GuestFiles {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[rustfmt::skip]
+struct PixelCharge {
+    charged   : u64,
+    largest   : u64,
+    view_area : u64,
+    drawn     : usize,
+    dropped   : usize,
+}
+
+impl PixelCharge {
+    fn assert_stops_at_the_budget(&self, primitives: usize) {
+        let budget = MAX_DRAWN_VIEW_AREAS * self.view_area;
+        assert!(
+            self.charged >= budget && self.charged <= budget + self.largest,
+            "{} of {budget}",
+            self.charged
+        );
+        assert_eq!(self.drawn + self.dropped, primitives);
     }
 }
 
@@ -11532,6 +11713,27 @@ fn find_cut_tooltip_panel(shell: &Shell, text: &str) -> Option<(NodeRect, ClipRe
     (0..solver.count_solved_nodes())
         .find(|&index| solver.element_text(index) == text && !solver.node_clip(index).is_empty())
         .map(|index| (solver.node_rect(index), solver.node_clip(index)))
+}
+
+fn open_repeated_frame(files: &GuestFiles, root: UiElement, repeated: UiElement, count: usize, text: &str) -> Shell {
+    fs::write(&files.paths[0], build_repeated_frame_image(root, repeated, count, text)).unwrap();
+    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
+    shell.fonts = HostFonts::with_empty_system();
+    shell.render_opening_frame(1280, 800);
+    shell
+}
+
+fn read_pixel_charge(shell: &Shell, buffers: &FrameBuffers) -> PixelCharge {
+    let view_rect = shell.calculate_view_rects()[0];
+    let drawn = &buffers.primitives[..shell.devtools.timings.primitives];
+    let charges = drawn.iter().map(GpuPrimitive::calculate_drawn_area);
+    PixelCharge {
+        charged: charges.clone().sum(),
+        largest: charges.max().unwrap_or(0),
+        view_area: u64::from(view_rect.width()) * u64::from(view_rect.height()),
+        drawn: drawn.len(),
+        dropped: shell.devtools.timings.dropped_primitives,
+    }
 }
 
 fn open_licenses_panes(added_views: usize) -> Shell {

@@ -78,6 +78,8 @@ pub(crate) const NO_POINTER: i16 = -1;
 pub(crate) const US_PER_SECOND: u64 = 1_000_000;
 const MIN_HOLD_US: u64 = 100_000;
 const HOLD_MARGIN_US: u64 = 40_000;
+pub(crate) const PIXEL_BUDGET_LINE: &str =
+    "The frame covers more than 64 times the area of the View, and the primitives past that are dropped";
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 static NEXT_VIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -233,56 +235,57 @@ pub struct LoadBanner {
 pub struct View {
     pub input      : InputState,
     pub bar_reveal : BarReveal,
-    source                : ViewSource,
-    solver                : LayoutSolver,
-    state                 : ViewState,
-    has_unsolved_frame    : bool,
-    slow_jobs             : u8,
-    avg_job_us            : f64,
-    solved_hot_index      : Option<u32>,
-    solve_cache           : SolveCache,
-    input_bytes           : Vec<u8>,
-    sqes                  : SqeList,
-    focus_ring_index      : Option<usize>,
-    watches               : Vec<WatchEntry>,
-    sent_watches          : Vec<WatchEntry>,
-    has_unsent_watch      : bool,
-    sent_viewport         : [u16; 2],
-    sent_scale            : u16,
-    wake_at_us            : u64,
-    has_due_wake          : bool,
-    redraw_at_us          : u64,
-    output_flags          : u32,
-    is_hidden             : bool,
+    source                  : ViewSource,
+    solver                  : LayoutSolver,
+    state                   : ViewState,
+    has_unsolved_frame      : bool,
+    slow_jobs               : u8,
+    avg_job_us              : f64,
+    solved_hot_index        : Option<u32>,
+    solve_cache             : SolveCache,
+    input_bytes             : Vec<u8>,
+    sqes                    : SqeList,
+    focus_ring_index        : Option<usize>,
+    watches                 : Vec<WatchEntry>,
+    sent_watches            : Vec<WatchEntry>,
+    has_unsent_watch        : bool,
+    sent_viewport           : [u16; 2],
+    sent_scale              : u16,
+    wake_at_us              : u64,
+    has_due_wake            : bool,
+    redraw_at_us            : u64,
+    output_flags            : u32,
+    is_hidden               : bool,
     /// When the View hid last, so the copies of the pictures of the View hidden longest leave first.
-    hidden_at             : Option<Instant>,
+    hidden_at               : Option<Instant>,
     /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
-    guest_sees_hidden     : bool,
-    last_hidden_run_at_us : u64,
+    guest_sees_hidden       : bool,
+    last_hidden_run_at_us   : u64,
     /// The zoom the user gave this pane in percent, or `None` while it follows the default zoom of the settings.
-    zoom_pct              : Option<u16>,
+    zoom_pct                : Option<u16>,
     /// Whether a press, a key or another input of the user came since the last job, so the job that answers it draws at
     /// once when it comes back past the deadline.
-    has_immediate_input   : bool,
-    serial                : u64,
-    frame_serial          : u64,
-    image_decodes         : ImageDecodes,
-    history               : History,
-    pending_load          : Option<PendingLoad>,
-    load_banner           : Option<LoadBanner>,
-    route_changes         : u32,
-    told_route_changes    : u32,
-    console               : ConsoleLog,
-    pending_scroll        : Option<PendingScroll>,
-    held_scroll           : Option<ScrollTarget>,
-    held_focus            : Option<HeldFocus>,
+    has_immediate_input     : bool,
+    serial                  : u64,
+    frame_serial            : u64,
+    image_decodes           : ImageDecodes,
+    history                 : History,
+    pending_load            : Option<PendingLoad>,
+    load_banner             : Option<LoadBanner>,
+    route_changes           : u32,
+    told_route_changes      : u32,
+    console                 : ConsoleLog,
+    pending_scroll          : Option<PendingScroll>,
+    held_scroll             : Option<ScrollTarget>,
+    held_focus              : Option<HeldFocus>,
     /// The frames on screen that may start a hold, two from a frame with an input of the person and one after a navigation
     /// of the guest.
-    hold_trigger_frames   : u8,
+    hold_trigger_frames     : u8,
     /// True for app2 behind app1 in the pending load of a View, until its commit.
-    is_staged             : bool,
+    is_staged               : bool,
     /// Whether the last adopted frame told of the route of the guest dropped the reply of that route without a claim.
-    has_left_route_reply  : bool,
+    has_left_route_reply    : bool,
+    has_passed_pixel_budget : bool,
 }
 
 impl View {
@@ -2720,6 +2723,7 @@ impl View {
             hold_trigger_frames: 0,
             is_staged: false,
             has_left_route_reply: false,
+            has_passed_pixel_budget: false,
             source,
         }
     }
@@ -3440,13 +3444,17 @@ impl View {
         // and their state as they were before the focus of the keyboard
         let ring = (self.focus_ring_index).and_then(|index| self.solver.build_focus_ring(index, key.view_rect));
         if let Some(ring) = ring.filter(|_| !out_primitives.is_empty()) {
-            match out_primitives.get_mut(solved.emitted_primitives) {
+            match (out_primitives.get_mut(solved.emitted_primitives)).filter(|_| !solved.is_past_pixel_budget) {
                 Some(slot) => {
                     *slot = ring;
                     solved.emitted_primitives += 1;
                 }
                 None => solved.dropped_primitives += 1,
             }
+        }
+        if solved.is_past_pixel_budget && !self.has_passed_pixel_budget {
+            self.has_passed_pixel_budget = true;
+            self.console.push_host(PIXEL_BUDGET_LINE);
         }
         // @PERF The View reads the watched boxes after the solve like the ring, so a frame with no `WATCH` pays two tests
         if self.solver.has_watches() || !self.watches.is_empty() {

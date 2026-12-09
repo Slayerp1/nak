@@ -637,12 +637,21 @@ impl LayoutSolver {
         out_primitives: &mut [GpuPrimitive],
         written: &mut usize,
         dropped: &mut usize,
+        remaining_pixels: &mut u64,
     ) -> u32 {
         while let Some(&open) = self.open_scrolls.last()
             && (parent == CLOSES_ALL || parent < open.index)
         {
             self.open_scrolls.pop();
-            self.write_scroll_closing(open, view_rect, scrolls, out_primitives, written, dropped);
+            self.write_scroll_closing(
+                open,
+                view_rect,
+                scrolls,
+                out_primitives,
+                written,
+                dropped,
+                remaining_pixels,
+            );
         }
         self.open_scrolls.last().map_or(0, |open| open.index)
     }
@@ -658,14 +667,16 @@ impl LayoutSolver {
         out_primitives: &mut [GpuPrimitive],
         written: &mut usize,
         dropped: &mut usize,
+        remaining_pixels: &mut u64,
     ) {
         let index = open.index as usize;
         let node = self.scratch[index];
         let element = &self.frame.elements()[index];
         let mut write = |primitive: GpuPrimitive| {
-            if *written == out_primitives.len() {
+            if *written == out_primitives.len() || *remaining_pixels == 0 {
                 *dropped += 1;
             } else {
+                *remaining_pixels = remaining_pixels.saturating_sub(primitive.calculate_drawn_area());
                 out_primitives[*written] = primitive;
                 *written += 1;
             }

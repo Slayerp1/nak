@@ -136,8 +136,13 @@ pub(super) fn create_device(
         .queue_family_index(queue_family)
         .queue_priorities(&priorities)];
     let extensions = [khr::swapchain::NAME.as_ptr()];
-    let mut features = vk::PhysicalDeviceFeatures2::default()
-        .features(vk::PhysicalDeviceFeatures::default().shader_sampled_image_array_dynamic_indexing(true));
+    let core_features = vk::PhysicalDeviceFeatures::default().shader_sampled_image_array_dynamic_indexing(true);
+    // A test counts the fragments of a draw with a pipeline statistics query on a device that has the feature
+    #[cfg(test)]
+    let core_features = core_features.pipeline_statistics_query(
+        unsafe { instance.get_physical_device_features(physical_device) }.pipeline_statistics_query == vk::TRUE,
+    );
+    let mut features = vk::PhysicalDeviceFeatures2::default().features(core_features);
     let mut vulkan_11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
     let mut vulkan_12 = vk::PhysicalDeviceVulkan12Features::default()
         .buffer_device_address(true)

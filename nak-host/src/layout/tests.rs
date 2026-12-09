@@ -3827,10 +3827,113 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
             is_hot_pressable: false,
             emitted_primitives: 5,
             dropped_primitives: 9,
+            is_past_pixel_budget: false,
         }
     );
     assert_eq!(solver.calculate_root_content_h(), 800_000);
     assert_eq!(capped[..], prims[..5]);
+}
+
+// Catches pictures left out of the pixel budget, here 200 pictures with a shadow of the size of the View on one spot. A
+// picture writes its shadow and its box, so the one that crosses the budget draws two primitives past it
+#[test]
+fn stacked_pictures_stop_at_the_pixel_budget() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().expand_w().expand_h(), |ui| {
+        for _ in 0..200 {
+            ui.pixels(Style::new().overlay().expand_w().expand_h().shadow(8), &[], 640, 480);
+        }
+    });
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 640, 480),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut primitives,
+    );
+    let charges = primitives[..solved.emitted_primitives]
+        .iter()
+        .map(GpuPrimitive::calculate_drawn_area);
+    let largest = charges.clone().max().unwrap();
+    let charged: u64 = charges.sum();
+    let budget = MAX_DRAWN_VIEW_AREAS * 640 * 480;
+    assert!(
+        charged >= budget && charged <= budget + 2 * largest,
+        "{charged} of {budget}"
+    );
+    assert!(solved.is_past_pixel_budget && solved.emitted_primitives < 400);
+}
+
+// Catches boxes without a blur left out of the pixel budget, here 200 boxes of the size of the View on one spot
+#[test]
+fn stacked_boxes_without_a_blur_stop_at_the_pixel_budget() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().expand_w().expand_h(), |ui| {
+        for _ in 0..200 {
+            ui.container(Style::new().overlay().expand_w().expand_h().bg(0x1020_30FF), |_| {});
+        }
+    });
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 640, 480),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut primitives,
+    );
+    let charged: u64 = primitives[..solved.emitted_primitives]
+        .iter()
+        .map(GpuPrimitive::calculate_drawn_area)
+        .sum();
+    assert_eq!(charged, MAX_DRAWN_VIEW_AREAS * 640 * 480);
+    assert!(solved.is_past_pixel_budget);
+}
+
+// Catches lines under and through a text left out of the pixel budget. Each of 10,000 texts on one spot draws a letter
+// after 63 spaces at 16 px, so its two lines cover more pixels than the square of its font size that every primitive of a
+// text charges
+#[test]
+fn stacked_lines_under_and_through_text_stop_at_the_pixel_budget() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let text = Style::new().overlay().font_size(16).text_color(HOST_TEXT_COLOR);
+    let spaced = format!("{}a", " ".repeat(63));
+    ui.container(Style::new().expand_w().expand_h(), |ui| {
+        for _ in 0..10_000 {
+            ui.text(text.underline().strikethrough(), &spaced);
+        }
+    });
+    let mut primitives = vec![GpuPrimitive::default(); 30_000];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 640, 480),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut primitives,
+    );
+    let charges = primitives[..solved.emitted_primitives]
+        .iter()
+        .map(GpuPrimitive::calculate_drawn_area);
+    let largest = charges.clone().max().unwrap();
+    let charged: u64 = charges.sum();
+    let budget = MAX_DRAWN_VIEW_AREAS * 640 * 480;
+    assert!(charged <= budget + largest, "{charged} of {budget}");
+    assert!(solved.is_past_pixel_budget);
 }
 
 // Catches an index hit test that skips id 0 elements or finds an element of a solve that was forgotten, swapped out

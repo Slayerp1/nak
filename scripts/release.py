@@ -16,6 +16,7 @@ PACKAGES = ("nak-host", "nakd", "nak-pack")
 BINARIES = ("nak", "nakd", "nak-pack")
 RELEASE_TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
 ARCHIVE_DOCS = ("README.md", "CHANGELOG.md")
+TEST_SEAM_PREFIX = b"NAK_E2E_"
 CONTEXT_BYTES = 120
 ZLIB_LEVEL = 9
 EXECUTABLE_MODE = 0o755
@@ -35,6 +36,9 @@ def main():
     check = commands.add_parser("check-paths", help="fail when a file holds a path of this machine")
     check.add_argument("--target", help="add nak, nakd and nak-pack of this target")
     check.add_argument("files", nargs="*", type=Path)
+    seams = commands.add_parser("check-test-seams", help="fail when a file holds the test seams of update-e2e-test")
+    seams.add_argument("--target", help="add nak, nakd and nak-pack of this target")
+    seams.add_argument("files", nargs="*", type=Path)
     package = commands.add_parser("package", help="write the archive and the .zlib of one target")
     package.add_argument("--target", required=True)
     package.add_argument("--label", required=True)
@@ -51,6 +55,8 @@ def main():
             build_binaries(args.target, args.tagged)
         elif args.command == "check-paths":
             return check_paths(args.files + list_target_binaries(args.target))
+        elif args.command == "check-test-seams":
+            return check_test_seams(args.files + list_target_binaries(args.target))
         elif args.command == "package":
             write_package(args.target, args.label, args.out)
         elif args.command == "guests":
@@ -133,6 +139,24 @@ def check_paths(files):
         for name, text in hits:
             print(f"{file}: {name} in {text}")
         print(f"{file}: {len(hits)} local path(s)")
+        failures += len(hits)
+    return 1 if failures else 0
+
+
+def check_test_seams(files):
+    if not files:
+        raise ReleaseError("check-test-seams needs a file or --target")
+    failures = 0
+    for file in files:
+        data = file.read_bytes()
+        hits = []
+        start = data.find(TEST_SEAM_PREFIX)
+        while start != -1:
+            hits.append(read_context(data, start))
+            start = data.find(TEST_SEAM_PREFIX, start + len(TEST_SEAM_PREFIX))
+        for text in hits:
+            print(f"{file}: update-e2e-test seam {text}")
+        print(f"{file}: {len(hits)} string(s) of the update-e2e-test feature")
         failures += len(hits)
     return 1 if failures else 0
 

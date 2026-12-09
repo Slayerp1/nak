@@ -65,12 +65,61 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - uses: subamanis/mezura-badge@595933ed6b457fc815555935387d4bb3283089b4
+      - id: draw
+        uses: subamanis/mezura-badge@d9b4be9ad35bc2bd13c9e2c7f79923860c1102ff
         with:
           args: --badge --exclude "guests/**" --exclude "guests-fullstack/**"
+          push: false
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: badge
+          path: ${{ steps.draw.outputs.path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  badge-push:
+    needs: badge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: badge
+          path: ${{ runner.temp }}/badge-artifact
+
+      - name: Push badge.svg to the mezura-badge branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          svg="$RUNNER_TEMP/badge-artifact/badge.svg"
+          if [ ! -f "$svg" ] || [ -L "$svg" ]; then
+            echo "::error::the badge artifact does not hold a regular badge.svg"
+            exit 1
+          fi
+          if [ "$(stat -c %s "$svg")" -gt 65536 ]; then
+            echo "::error::badge.svg is larger than 64 KiB"
+            exit 1
+          fi
+          url="https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          branch="$RUNNER_TEMP/badge-branch"
+          git init -q "$branch"
+          cp "$svg" "$branch/badge.svg"
+          cd "$branch"
+          if git -c core.hooksPath=/dev/null fetch -q --depth 1 "$url" refs/heads/mezura-badge 2> /dev/null \
+            && [ "$(git rev-parse FETCH_HEAD:badge.svg 2> /dev/null)" = "$(git hash-object badge.svg)" ]; then
+            echo "badge.svg is unchanged"
+            exit 0
+          fi
+          git add -- badge.svg
+          git -c core.hooksPath=/dev/null -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "mezura badge"
+          git -c core.hooksPath=/dev/null push -qf "$url" HEAD:refs/heads/mezura-badge

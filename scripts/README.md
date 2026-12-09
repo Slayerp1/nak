@@ -2,21 +2,32 @@
 
 ## Release builds
 
-`release.py` runs each step of `release.yml` and `nightly.yml`, so a step runs the same way on a runner and on a local machine. `check-paths` fails when a binary holds a path of the machine that built it.
+`release.py` runs each step of `release.yml` and `nightly.yml` so local builds match CI runners. `check-paths` fails if a binary contains paths from the build machine, and `check-test-seams` fails if a binary contains strings from the `update-e2e-test` feature of `nak-host`.
 
 ```bash
 python scripts/release.py build --target x86_64-unknown-linux-gnu --tagged
 python scripts/release.py check-paths --target x86_64-unknown-linux-gnu
+python scripts/release.py check-test-seams --target x86_64-unknown-linux-gnu
 ```
 
-A release holds `nak-<tag>-x86_64-pc-windows-msvc.zip`, `nak-<tag>-x86_64-unknown-linux-gnu.tar.gz`, `nak-x86_64-pc-windows-msvc.zlib`, `nak-x86_64-unknown-linux-gnu.zlib`, `nak-guests-<tag>.zip` and `update-v1`.
+A release contains `nak-<tag>-x86_64-pc-windows-msvc.zip`, `nak-<tag>-x86_64-unknown-linux-gnu.tar.gz`, `nak-x86_64-pc-windows-msvc.zlib`, `nak-x86_64-unknown-linux-gnu.zlib`, `nak-guests-<tag>.zip` and `update-v1`.
 
-`sign-release.py` checks the attestation of each file of a draft release, signs `update-v1` and publishes the draft as the latest release. `--no-publish` stops before the upload of `update-v1`, `--first-release` signs while the repository has no latest release, and `--dry` runs the checks and the signing on a folder of local files.
+`sign-release.py` verifies the build attestations of a draft release, signs `update-v1`, and publishes the draft as the latest release. Pass `--no-publish` to stop before uploading `update-v1`, `--first-release` when the repository has no latest release yet, or `--dry <folder>` to run the checks and signing against a local folder.
 
 ```bash
 python scripts/sign-release.py v0.1.0 --key <file> --no-publish
 python scripts/sign-release.py v0.1.0 --key <file>
 ```
+
+Start the script with the key media unplugged. It builds `nak-pack` first, then prompts for the media and waits for the `--key` file to appear.
+
+The checkout's `origin` remote must match `--repo`.
+
+The signer must be trusted by the key lists in `nak-host/src/update.rs` at every earlier release tag on `main`. After a key rotation, pass `--endorsement` so clients on older releases accept the update.
+
+If publishing fails, re-run the script with the same arguments to finish the release.
+
+In `--dry` mode, place `<file>.attestation.json` beside each `.zlib` file and the guests zip in the JSON format produced by `gh attestation verify --format json`.
 
 ## Measurements
 

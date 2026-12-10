@@ -13,6 +13,12 @@ guests-fullstack=./guests-fullstack
 
 ===> tests
 riscv-tests
+fuzz.rs
+e2e.rs
+test_support.rs
+compile_fail
+host_sim.rs
+loadtest.rs
 
 ===> tests-breakdown
 split

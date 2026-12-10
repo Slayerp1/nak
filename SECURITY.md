@@ -12,7 +12,7 @@ Include as much of the following as you can:
 
 ## Supported Versions
 
-Only the latest `v0.1.x` release receives security fixes.
+Only the latest release receives security fixes.
 
 ## Threat Model (`v0.1`)
 

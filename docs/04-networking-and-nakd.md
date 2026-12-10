@@ -63,6 +63,16 @@ For server-side backends and production setup, see [`nakd/README.md`](../nakd/RE
 - [Reverse-proxy backends (`--upstream`, `--static`, and `nakd::run_backend`)](../nakd/README.md#2-upstream-backend-protocol---upstream-and---static)
 - [Running and deploying `nakd` on a VPS](../nakd/README.md#6-running-and-deploying-nakd) (including the Windows Firewall `--bind` note)
 
+## Sharing `nak://` Links on the Web
+
+Most web platforms (GitHub, Reddit, Hacker News, X, Discord, messaging apps) do not make custom URI schemes like `nak://` clickable, and readers without `nak` installed cannot open them directly. Anyone hosting a `nak://` server can share clickable HTTPS links using the stateless launcher at `open.nak-labs.org`:
+
+```text
+https://open.nak-labs.org/<your-host>/<app>
+```
+
+The page runs entirely in the browser, does not proxy or host your app, hands `nak://<your-host>/<app>` over to the local `nak` client, and shows a download link if `nak` is not installed yet.
+
 ---
 
 **Companion examples:** [`guests-fullstack/studio`](../guests-fullstack/studio/README.md), [`guests-fullstack/gallery`](../guests-fullstack/gallery/README.md) · **Next:** [5. C and Other Languages](05-c-and-other-languages.md)

@@ -53,6 +53,12 @@ refs = [3069, 3070, 2943]
 text = "Congestion window bound on `ACK_FREQUENCY` and default reordering threshold of 3, letting `nakd` enable `AckFrequencyConfig` on QUIC servers."
 
 [[entry]]
+crate = "quinn-proto"
+repo = "quinn-rs/quinn"
+refs = [2543, 3058]
+text = "Congestion window growth and faster pacing in slow start, bringing QUIC replies over the internet closer to TCP times."
+
+[[entry]]
 crate = "quinn-udp"
 repo = "quinn-rs/quinn"
 refs = [2399, 2724, 2748]

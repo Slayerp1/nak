@@ -3304,7 +3304,7 @@ impl Shell {
         self.wheel_latch = None;
         if self.tab().views.len() > 1 {
             self.end_drag();
-            self.close_address_edit();
+            self.blur_address_edit();
             self.devtools.inspected_element = None;
             self.tab().views[index].cancel_loads(&self.net);
             self.tab_mut().remove_view(index);
@@ -3739,15 +3739,14 @@ impl Shell {
         let closed_edit = ![DISMISS_OPEN_ERROR, NEW_TAB, OPEN_SEARCH_SETTINGS].contains(&shell_clicked_id)
             && !self.is_active_address(shell_clicked_id)
             && self.find_tab_by_id(shell_clicked_id).is_none()
-            && self.close_address_edit();
+            && self.blur_address_edit();
         closed_popover || closed_edit
     }
 
     fn activate_view(&mut self, index: usize) {
-        let tab = self.tab_mut();
-        if index != tab.active_view {
-            let previous = mem::replace(&mut tab.active_view, index);
-            self.close_address_edit();
+        if index != self.tab().active_view {
+            self.blur_address_edit();
+            let previous = mem::replace(&mut self.tab_mut().active_view, index);
             self.blur_view(previous);
             self.release_held_keys();
         }
@@ -4436,7 +4435,8 @@ impl Shell {
                 Mode::EditingAddress { edit, .. } => Some(edit),
                 _ => None,
             };
-            let drafts = (self.tabs.iter_mut()).filter_map(|tab| tab.address_draft.as_mut());
+            let views = self.tabs.iter_mut().flat_map(|tab| &mut tab.views);
+            let drafts = views.filter_map(|view| view.address_draft.as_mut());
             for edit in drafts.chain(address) {
                 edit.rescale(from, to);
             }
@@ -4549,12 +4549,18 @@ impl Shell {
             view.input.tooltips.clear();
         }
         if let Mode::EditingAddress { edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
-            self.tab_mut().address_draft = Some(edit);
+            let tab = self.tab_mut();
+            tab.has_address_focus = true;
+            let index = tab.active_view;
+            tab.views[index].address_draft = Some(edit);
         }
     }
 
     fn enter_active_tab(&mut self) {
-        if let Some(edit) = self.tab_mut().address_draft.take() {
+        let index = self.tab().active_view;
+        if mem::take(&mut self.tab_mut().has_address_focus)
+            && let Some(edit) = self.view_mut(index).address_draft.take()
+        {
             self.mode = Mode::EditingAddress {
                 edit,
                 is_dragging: false,
@@ -4625,7 +4631,15 @@ impl Shell {
             edit.select_all();
             return;
         }
-        let edit = TextEdit::new(&self.active_view().format_address(), usize::MAX, false, false);
+        let index = self.tab().active_view;
+        let draft = self.view_mut(index).address_draft.take();
+        let mut edit = match &draft {
+            Some(draft) => TextEdit::new(draft.text(), usize::MAX, false, false),
+            None => TextEdit::new(&self.active_view().format_address(), usize::MAX, false, false),
+        };
+        if let Some(draft) = draft {
+            edit.take_history(draft);
+        }
         self.mode = Mode::EditingAddress {
             edit,
             is_dragging: false,
@@ -4639,6 +4653,24 @@ impl Shell {
         }
         self.input.pending_shell_change |= is_editing;
         is_editing
+    }
+
+    fn blur_address_edit(&mut self) -> bool {
+        let mut edit = match mem::replace(&mut self.mode, Mode::Idle) {
+            Mode::EditingAddress { edit, .. } => edit,
+            mode => {
+                self.mode = mode;
+                return false;
+            }
+        };
+        edit.apply_ime(&Ime::Disabled);
+        let index = self.tab().active_view;
+        let view = self.view_mut(index);
+        if edit.text() != view.format_address() {
+            view.address_draft = Some(edit);
+        }
+        self.input.pending_shell_change = true;
+        true
     }
 
     // A pane that loses activation, the address bar or a selection of the shell leaves no text field and no control with

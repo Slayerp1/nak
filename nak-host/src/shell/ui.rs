@@ -11,6 +11,7 @@ use crate::net::RemoteAddress;
 use crate::pages::{pick_key_colors, write_key, write_key_dots};
 use crate::pins::{KeyStatus, PublisherKey, SameKey};
 use crate::scale::{to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size};
+use crate::text_edit::TextEdit;
 use crate::view::{BarReveal, View};
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK};
 use nak_abi::icon;
@@ -661,7 +662,8 @@ fn write_view_bar(
         } else {
             field
         };
-        ui.text_field_copy(field, edited.unwrap_or(&address));
+        let draft = view.address_draft.as_ref().map(TextEdit::text);
+        ui.text_field_copy(field, edited.or(draft).unwrap_or(&address));
         if view.has_pending_load() && !view.is_status_page() {
             ui.badge(LOADING_MARK, Tone::Neutral);
         }

@@ -67,21 +67,22 @@ pub(crate) mod image_decodes;
 pub(crate) mod path_images;
 
 pub const SLOW_REDRAW_JOBS: u8 = 32;
+pub const ROOT_ROUTE: &str = "/";
+pub(crate) const NO_POINTER: i16 = -1;
+pub(crate) const US_PER_SECOND: u64 = 1_000_000;
+pub(crate) const PIXEL_BUDGET_LINE: &str =
+    "The frame covers more than 64 times the area of the View, and the primitives past that are dropped";
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
 const PAGE_STEP_EIGHTHS: i32 = 7;
 const KEPT_SOLVE_IDLE_FRAMES: u32 = 2;
 const COPY_IDLE_FRAMES: u32 = 3;
 const BACK_UNDER_DEADLINE_RATIO: f64 = 0.75;
 const AVERAGED_JOBS: f64 = 8.0;
-pub const ROOT_ROUTE: &str = "/";
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
-pub(crate) const NO_POINTER: i16 = -1;
-pub(crate) const US_PER_SECOND: u64 = 1_000_000;
+const MAX_LEFT_EDITS: usize = 32;
 const MIN_HOLD_US: u64 = 100_000;
 const HOLD_MARGIN_US: u64 = 40_000;
-pub(crate) const PIXEL_BUDGET_LINE: &str =
-    "The frame covers more than 64 times the area of the View, and the primitives past that are dropped";
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 static NEXT_VIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -174,11 +175,27 @@ pub struct InputState {
     /// The edits and the Enters of the fields the focus left before a `render()` carried them, oldest first, each sent
     /// ahead of the field with focus.
     pub departed_edits      : VecDeque<FieldEdit>,
+    /// The edits of the fields the focus left after the guest took them, newest last, so a field the focus comes back to
+    /// keeps its undo while its text is the one the edit left.
+    pub left_edits          : VecDeque<FieldEdit>,
 
     pub scrolls             : ScrollStates,
     /// The innermost scroll container of the element the last press in the page or the last Tab reached, which the
     /// scroll keys move first.
     pub key_scroll_id       : Option<u64>,
+}
+
+impl InputState {
+    fn keep_left_edit(&mut self, field: FieldEdit) {
+        self.left_edits.retain(|left| left.id != field.id);
+        if !field.edit.has_history() {
+            return;
+        }
+        self.left_edits.push_back(field);
+        if self.left_edits.len() > MAX_LEFT_EDITS {
+            self.left_edits.pop_front();
+        }
+    }
 }
 
 pub struct FieldEdit {
@@ -253,8 +270,11 @@ impl LoadBanner {
 
 #[rustfmt::skip]
 pub struct View {
-    pub input      : InputState,
-    pub bar_reveal : BarReveal,
+    pub input         : InputState,
+    pub bar_reveal    : BarReveal,
+    /// The text typed into the bar of this View while its bar does not have the focus, which the bar shows until the View
+    /// starts a load or moves to another address.
+    pub address_draft : Option<TextEdit>,
 
     source                  : ViewSource,
     serial                  : u64,
@@ -1120,27 +1140,27 @@ impl View {
         let is_running = self.is_running();
         let solver = &self.solver;
         let departed = &mut self.input.departed_edits;
+        let left = &mut self.input.left_edits;
         let input = solver.find_text_input(id).filter(|_| is_running);
         // @INVARIANT A field the focus comes back to takes its departed edit back, so an id is in one place at most and the
         // parts of a long edit that are left go on from the text the guest holds
         let new_field = input.map(|input| {
             let position = departed.iter().position(|field| field.id == id);
-            match position.and_then(|position| departed.remove(position)) {
-                Some(mut field) => {
-                    field.edit.select_all();
-                    field
-                }
-                None => FieldEdit {
-                    id,
-                    edit: TextEdit::new(
-                        solver.field_text(&input),
-                        input.capacity as usize,
-                        input.is_multiline,
-                        input.is_masked,
-                    ),
-                    pending_flags: 0,
-                    expected_text: None,
-                },
+            if let Some(mut field) = position.and_then(|position| departed.remove(position)) {
+                field.edit.select_all();
+                return field;
+            }
+            let text = solver.field_text(&input);
+            let mut edit = TextEdit::new(text, input.capacity as usize, input.is_multiline, input.is_masked);
+            let position = left.iter().position(|field| field.id == id);
+            if let Some(field) = position.and_then(|position| left.remove(position)) {
+                edit.take_history(field.edit);
+            }
+            FieldEdit {
+                id,
+                edit,
+                pending_flags: 0,
+                expected_text: None,
             }
         });
         if new_field.is_some() {
@@ -1150,8 +1170,12 @@ impl View {
         self.focus_ring_index = None;
         self.keep_focus_anchor(input.map(|input| input.index), link_focus);
         let old_field = mem::replace(&mut self.input.field_edit, new_field);
-        if let Some(field) = old_field.filter(|field| field.pending_flags != 0 && field.id != id && is_running) {
-            self.input.departed_edits.push_back(field);
+        if let Some(field) = old_field.filter(|field| field.id != id && is_running) {
+            if field.pending_flags != 0 {
+                self.input.departed_edits.push_back(field);
+            } else {
+                self.input.keep_left_edit(field);
+            }
         }
     }
 
@@ -1428,8 +1452,9 @@ impl View {
         self.sent_watches.clone_from(&self.watches);
         self.has_unsent_watch = false;
         if (input.departed_edits.front()).is_some_and(|field| field.expected_text.is_none() && field.pending_flags == 0)
+            && let Some(field) = input.departed_edits.pop_front()
         {
-            input.departed_edits.pop_front();
+            input.keep_left_edit(field);
         }
         input.sent_focused_id = job.context.focused_id;
         Some(job)
@@ -2154,6 +2179,7 @@ impl View {
     }
 
     pub fn reload(&mut self, net: &NetClient, pins: &mut PinStore) -> bool {
+        self.address_draft = None;
         let (address, typed_host) = match &self.source {
             ViewSource::Page(_) => return false,
             ViewSource::Catalog(catalog) => (GuestAddress::Remote(catalog.remote.clone()), None),
@@ -2181,6 +2207,7 @@ impl View {
     /// the address at once replaces the View with its failure page and writes the refused entry, so `Leave` returns to
     /// the page before it.
     pub fn start_load(&mut self, request: LoadRequest, net: &NetClient, pins: &mut PinStore) -> bool {
+        self.address_draft = None;
         self.cancel_load_tickets(net);
         self.pending_load = None;
         self.load_banner = None;
@@ -2729,6 +2756,7 @@ impl View {
         Self {
             input: InputState::default(),
             bar_reveal: BarReveal::None,
+            address_draft: None,
             source,
             serial: NEXT_VIEW_SERIAL.fetch_add(1, Ordering::Relaxed),
             frame_serial: 0,
@@ -3347,6 +3375,7 @@ impl View {
         let route = address.format_guest_route(guest.slug());
         let old_route = mem::replace(&mut guest.route, route);
         guest.address = address;
+        self.address_draft = None;
         let parts = split_route(&guest.route);
         let has_new_path = split_route(&old_route).path != parts.path;
         let fragment_target = parts.fragment.map(ScrollTarget::from_fragment);
@@ -3526,6 +3555,7 @@ impl View {
         if !is_running {
             input.field_edit = None;
             input.departed_edits.clear();
+            input.left_edits.clear();
             return false;
         }
         let solver = &self.solver;

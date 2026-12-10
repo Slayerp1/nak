@@ -3316,8 +3316,8 @@ fn the_top_of_a_loaded_view_reveals_its_bar_on_entering_the_zone() {
     assert!(find_shell_rect(&shell, address).is_none());
 }
 
-// Catches a press on the address of another pane that edits the active pane, keeps the text typed there, or
-// leaves the active pane where it was.
+// Catches a press on the address of another pane that edits the active pane, carries the text typed there into it,
+// leaves the active pane where it was, or drops the text typed in the pane it leaves.
 #[test]
 fn a_press_on_the_address_of_another_pane_makes_it_active_and_edits_its_address() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
@@ -3334,6 +3334,62 @@ fn a_press_on_the_address_of_another_pane_makes_it_active_and_edits_its_address(
     assert_eq!(shell.tab().active_view, 0);
     let edit = shell.address_edit().unwrap();
     assert_eq!(edit.text(), HostPage::Home.address());
+    let draft = shell.view(1).address_draft.as_ref().map(TextEdit::text);
+    assert_eq!(draft, Some("typed"));
+}
+
+// Catches a press in the page that drops the text typed in the bar or leaves the focus in the bar, a bar that shows the
+// address over the kept text, a focus that comes back without the undo of the typing, an Esc that keeps the typed text,
+// and a reload that keeps it.
+#[test]
+fn a_press_outside_the_bar_keeps_the_typed_text_until_esc_or_a_reload() {
+    let mut shell = Shell::new(View::from_page(HostPage::Home));
+    let mut buffers = FrameBuffers::new();
+    shell.render_opening_frame(1280, 800);
+    let address = item_id(ADDRESS_ID_NAME, 0);
+    let home = HostPage::Home.address();
+    let read_bar = |shell: &Shell| {
+        let index = find_shell_index(shell, address).unwrap();
+        shell.shell_solver.element_text(index).to_owned()
+    };
+    let press_page = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        let margin = find_view_margin(shell);
+        click_at(shell, buffers, margin.x as i32, margin.y as i32);
+        buffers.draw(shell);
+    };
+
+    shell.apply_shell_action(address, 1280, 800);
+    shell.apply_ime(&Ime::Commit("./missing".to_owned()));
+    shell.open_address(1280, 800);
+    assert!(shell.tab().open_error.is_some());
+    press_page(&mut shell, &mut buffers);
+    assert!(shell.address_edit().is_none());
+    assert_eq!(read_bar(&shell), "./missing");
+    assert_eq!(shell.view(0).format_address(), home);
+
+    shell.apply_shell_action(address, 1280, 800);
+    assert_eq!(shell.address_edit().map(TextEdit::text), Some("./missing"));
+    assert!(shell.edit_focused_text(TextEdit::undo));
+    assert_eq!(shell.address_edit().map(TextEdit::text), Some(home));
+    assert!(shell.edit_focused_text(TextEdit::redo));
+    assert!(shell.apply_escape());
+    buffers.draw(&mut shell);
+    assert!(shell.address_edit().is_none() && shell.view(0).address_draft.is_none());
+    assert_eq!(read_bar(&shell), home);
+
+    shell.apply_shell_action(address, 1280, 800);
+    shell.apply_ime(&Ime::Commit("typed".to_owned()));
+    press_page(&mut shell, &mut buffers);
+    assert_eq!(read_bar(&shell), "typed");
+    let reload = find_shell_rect(&shell, item_id(BAR_RELOAD_ID_NAME, 0)).unwrap();
+    click_at(
+        &mut shell,
+        &mut buffers,
+        reload.x + reload.w / 2,
+        reload.y + reload.h / 2,
+    );
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar(&shell), home);
 }
 
 // Catches a press that waits for the next frame to decide what it hit, so a move before that frame collapses
@@ -4217,7 +4273,7 @@ fn a_scale_change_keeps_every_scroll_in_place_ends_the_glides_and_reaches_the_vi
     assert!(!shell.has_active_glide());
     assert_eq!(shell.view(0).read_root_scroll(), 2 * destination);
     assert_eq!(read_scroll(shell.address_edit().unwrap()), [400, 0]);
-    let draft = shell.tabs[0].address_draft.as_ref().unwrap();
+    let draft = shell.tabs[0].views[0].address_draft.as_ref().unwrap();
     assert_eq!(read_scroll(draft), [600, 0]);
     buffers.draw_at(&mut shell, 2560, 1600);
     assert_eq!(shell.view(0).read_root_scroll(), 2 * destination);
@@ -4454,6 +4510,40 @@ fn a_showcase_field_undoes_and_redoes_into_the_guest_buffer_until_the_guest_writ
         ["ab", ""]
     );
     assert!(!shell.edit_focused_text(TextEdit::undo));
+}
+
+// Catches a field that loses its undo when a press moves the focus to another field, in the field the press leaves and in
+// the field it comes back to, and a field left without an edit that takes a place of the kept edits.
+#[test]
+fn a_showcase_field_keeps_its_undo_when_the_focus_leaves_and_comes_back() {
+    let files = GuestFiles::write("undo_left", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let first = item_id(FIELD_ID_NAME, 0);
+    click_view_element(&mut shell, &mut buffers, NOTES);
+    shell.apply_ime(&Ime::Commit("cd".to_owned()));
+    click_view_element(&mut shell, &mut buffers, first);
+    shell.apply_ime(&Ime::Commit("ab".to_owned()));
+    click_view_element(&mut shell, &mut buffers, NOTES);
+    buffers.draw(&mut shell);
+    assert_eq!(
+        [read_view_text(&shell, first), read_view_text(&shell, NOTES)],
+        ["ab", "cd"]
+    );
+
+    assert!(shell.edit_focused_text(TextEdit::undo));
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, NOTES), "");
+    click_view_element(&mut shell, &mut buffers, first);
+    assert!(shell.edit_focused_text(TextEdit::undo));
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, first), "");
+
+    let second = item_id(FIELD_ID_NAME, 1);
+    click_view_element(&mut shell, &mut buffers, second);
+    click_view_element(&mut shell, &mut buffers, first);
+    assert!(shell.view(0).input.left_edits.iter().all(|field| field.id != second));
 }
 
 // Catches line breaks that miss the guest buffer of a text area, an Enter that submits in place of a new line,
@@ -5025,7 +5115,7 @@ fn the_view_keys_leave_the_guest_running_and_ctrl_w_closes_views_then_tabs_then_
     apply(&mut shell, OPEN_IN_NEW_TAB);
     assert_eq!(collect_addresses(&shell), [typed]);
     assert_eq!(shell.tabs[0].views[1].format_address(), home);
-    assert!(shell.tabs[0].address_draft.is_none());
+    assert!(shell.tabs[0].views[1].address_draft.is_none());
     apply(&mut shell, item_id(ADDRESS_ID_NAME, 0));
     shell.address_edit_mut().unwrap().insert(guest);
     apply(&mut shell, OPEN_IN_NEW_VIEW);

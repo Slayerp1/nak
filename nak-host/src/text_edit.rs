@@ -260,6 +260,21 @@ impl TextEdit {
         true
     }
 
+    /// Takes the undo and redo steps of `left`, the edit the field held before the focus left it, when its text, capacity
+    /// and line mode are the ones of this edit, so an undo does not put back a text the buffer cannot hold.
+    pub fn take_history(&mut self, left: TextEdit) {
+        let is_same_field =
+            left.text == self.text && left.max_bytes == self.max_bytes && left.is_multiline == self.is_multiline;
+        if is_same_field {
+            self.history = left.history;
+            self.history.open_kind = None;
+        }
+    }
+
+    pub fn has_history(&self) -> bool {
+        !self.history.undo.is_empty() || !self.history.redo.is_empty()
+    }
+
     /// The time of the key or the IME event applied next. An edit that comes `TYPING_PAUSE` or more after the edit before it
     /// starts a new undo edit.
     pub fn note_input_time(&mut self, now: Instant) {
@@ -869,7 +884,7 @@ mod tests {
 
     // Catches a history that grows past its cap after a new edit or an edit that grew, a count of bytes that keeps the
     // redo edits an edit dropped, an edit past the cap left to undo, and a text of the guest, a new capacity or a new
-    // line mode that leaves edits an undo would put back.
+    // line mode that leaves edits an undo would put back, also through the history a field takes back with the focus.
     #[test]
     fn the_history_stays_under_its_cap_and_goes_when_the_guest_writes_the_text_or_the_field_changes() {
         let counted = |edit: &TextEdit| {
@@ -907,6 +922,17 @@ mod tests {
         field.insert("e");
         field.sync("Cde", 4, true, false, true);
         assert!(!field.undo());
+
+        let build_left = || {
+            let mut left = TextEdit::new("", 8, true, false);
+            left.insert("a\nb");
+            left
+        };
+        for (max_bytes, is_multiline, keeps) in [(8, true, true), (4, true, false), (8, false, false)] {
+            let mut back = TextEdit::new("a\nb", max_bytes, is_multiline, false);
+            back.take_history(build_left());
+            assert_eq!(back.undo(), keeps, "{max_bytes} {is_multiline}");
+        }
     }
 
     // Catches a word jump across a URL that skips over `#`, `?`, `=`, `&` or `:` and selects past the key or fragment.

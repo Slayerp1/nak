@@ -356,6 +356,19 @@ impl App {
             self.shell.bake_opening_glyphs(size.width, size.height);
             self.timer.mark("opening_glyphs");
             self.shell.set_render_deadlines(Some(MIN_RENDER_DEADLINE));
+
+            self.window = Some(Arc::clone(window));
+            // @PERF DWM transitions stay off for the first show so the window appears without the 9 to 10 ms open fade,
+            // and come back after TRANSITION_FRAMES so minimize and restore animate again
+            self.set_transitions_disabled(true);
+            // @INVARIANT On Windows the window shows cloaked and uncloaks at its first present that lands, since the DWM
+            // shows a window that has not presented while visible in white for a frame, and a present made while hidden
+            // does not count
+            // @PERF The window shows before the join, so the show runs while the worker still starts Vulkan
+            if desktop::CLOAKS_FIRST_SHOW {
+                self.set_cloaked(true);
+                window.set_visible(true);
+            }
         }
         let startup = worker.join();
         let window = window?;
@@ -366,30 +379,16 @@ impl App {
         let base = startup.base.map_err(|error| error.to_string())?;
         self.shell.record_gpu(base.name_of_gpu(), base.driver_info());
         let summary_of_gpu = base.format_summary_of_gpu();
-        let renderer = Renderer::attach_window(base, Arc::clone(&window), self.present_mode, &mut self.timer).map_err(
-            |error| {
-                RendererError::OnGpu {
-                    summary_of_gpu,
-                    error: Box::new(error),
-                }
-                .to_string()
-            },
-        )?;
+        let renderer = Renderer::attach_window(base, window, self.present_mode, &mut self.timer).map_err(|error| {
+            RendererError::OnGpu {
+                summary_of_gpu,
+                error: Box::new(error),
+            }
+            .to_string()
+        })?;
         self.timer.mark("swapchain_created");
-        self.window = Some(window);
         self.renderer = Some(renderer);
 
-        // @PERF DWM transitions stay off for the first show so the window appears without the 9 to 10 ms open fade,
-        // and come back after TRANSITION_FRAMES so minimize and restore animate again
-        self.set_transitions_disabled(true);
-        // @INVARIANT On Windows the window shows cloaked and uncloaks at its first present that lands, since the DWM shows a
-        // window that has not presented while visible in white for a frame, and a present made while hidden does not count
-        if desktop::CLOAKS_FIRST_SHOW {
-            self.set_cloaked(true);
-            if let Some(window) = &self.window {
-                window.set_visible(true);
-            }
-        }
         self.draw(event_loop, FrameKind::Opening);
         if event_loop.exiting() {
             return Ok(());

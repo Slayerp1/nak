@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2560 1440" width="2560" height="1440">
+  <defs>
+    <radialGradient id="ambient" gradientUnits="userSpaceOnUse" cx="904.6999999999999" cy="720.0" r="900">
+      <stop offset="0%" stop-color="#1c2333" stop-opacity="0.72"/>
+      <stop offset="48%" stop-color="#12151d" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#0b0d12" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vignette" cx="50%" cy="50%" r="72%">
+      <stop offset="55%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#050608" stop-opacity="0.65"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0 H0 V32" fill="none" stroke="#dce6ff" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="title" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="60%" stop-color="#d5dae2"/>
+      <stop offset="100%" stop-color="#9aa1ae"/>
+    </linearGradient>
+    <linearGradient id="icon-bg" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#2c3038"/>
+      <stop offset="45%" stop-color="#17191e"/>
+      <stop offset="100%" stop-color="#0b0c0f"/>
+    </linearGradient>
+    <linearGradient id="icon-rim" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#eef1f6"/>
+      <stop offset="30%" stop-color="#767d8a"/>
+      <stop offset="72%" stop-color="#262930"/>
+      <stop offset="100%" stop-color="#3c404a"/>
+    </linearGradient>
+    <linearGradient id="icon-metal" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="50%" stop-color="#d5dae2"/>
+      <stop offset="100%" stop-color="#7b8290"/>
+    </linearGradient>
+    <filter id="icon-shadow" x="-18%" y="-18%" width="136%" height="140%">
+      <feDropShadow dx="1" dy="5" stdDeviation="4" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+    <mask id="icon-cut">
+      <rect x="0" y="0" width="256" height="256" fill="white"/>
+      <polygon points="64.6,128 94.1,125.0 100.6,122.5 155.4,122.5 161.9,125.0 191.4,128 161.9,131.0 155.4,133.5 100.6,133.5 94.1,131.0" fill="black" transform="rotate(-45 128 128)"/>
+    </mask>
+    <linearGradient id="proto-bg" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#2c3038"/>
+      <stop offset="48%" stop-color="#17191e"/>
+      <stop offset="100%" stop-color="#0b0c0f"/>
+    </linearGradient>
+    <linearGradient id="proto-rim" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#eef1f6"/>
+      <stop offset="32%" stop-color="#767d8a"/>
+      <stop offset="72%" stop-color="#262930"/>
+      <stop offset="100%" stop-color="#3c404a"/>
+    </linearGradient>
+    <linearGradient id="proto-metal" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#d5dae2"/>
+      <stop offset="100%" stop-color="#8b92a0"/>
+    </linearGradient>
+    <linearGradient id="dot-red" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ff5a7d"/>
+      <stop offset="55%" stop-color="#e6194b"/>
+      <stop offset="100%" stop-color="#a8102f"/>
+    </linearGradient>
+    <linearGradient id="dot-green" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#6fd77c"/>
+      <stop offset="55%" stop-color="#3cb44b"/>
+      <stop offset="100%" stop-color="#257a30"/>
+    </linearGradient>
+    <linearGradient id="dot-blue" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#8fa6ff"/>
+      <stop offset="55%" stop-color="#5b7bf0"/>
+      <stop offset="100%" stop-color="#3653bf"/>
+    </linearGradient>
+    <clipPath id="proto-clip">
+      <rect x="3.5" y="3.5" width="201" height="73" rx="13"/>
+    </clipPath>
+    <filter id="proto-shadow" x="-15%" y="-25%" width="130%" height="160%">
+      <feDropShadow dx="0.5" dy="2.5" stdDeviation="2.5" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+    <filter id="proto-glow" x="-120%" y="-120%" width="340%" height="340%">
+      <feGaussianBlur stdDeviation="3.5"/>
+    </filter>
+  </defs>
+  <rect width="2560" height="1440" fill="#0d0f14"/>
+  <rect width="2560" height="1440" fill="url(#ambient)"/>
+  <rect width="2560" height="1440" fill="url(#grid)" opacity="0.0517"/>
+  <rect width="2560" height="1440" fill="url(#vignette)"/>
+  <g transform="translate(589.3399999999999 374.94) scale(1.08)">
+  <svg x="142" y="170" width="300" height="300" viewBox="0 0 256 256">
+    <g transform="translate(128 128) scale(1.08) translate(-128 -128)">
+      <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#icon-bg)" stroke="url(#icon-rim)" stroke-width="2.8"/>
+      <rect x="14.5" y="14.5" width="227" height="227" rx="49.5" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1"/>
+      <g filter="url(#icon-shadow)" mask="url(#icon-cut)">
+        <polygon points="64,60 104,60 152,159 152,60 192,60 192,196 152,196 104,97 104,196 64,196" fill="url(#icon-metal)"/>
+      </g>
+    </g>
+  </svg>
+  <text x="512" y="262" fill="url(#title)" font-family="Segoe UI" font-size="128" font-weight="800" letter-spacing="4">NAK</text>
+  <text x="516" y="320" fill="#e2e6ee" font-family="Segoe UI" font-size="38" font-weight="600">A Networked Application Platform</text>
+  <text x="516" y="372" fill="#bcc3cf" font-family="Segoe UI" font-size="30" font-weight="500">Tiny signed apps over nak:// at native speed</text>
+  <svg x="514" y="400" width="182" height="70" viewBox="0 0 208 80">
+    <rect x="2.5" y="2.5" width="203" height="75" rx="14" fill="url(#proto-bg)" stroke="url(#proto-rim)" stroke-width="2.6"/>
+    <g clip-path="url(#proto-clip)">
+      <circle cx="38" cy="32.49" r="9.10" fill="#e6194b" opacity="0.32" filter="url(#proto-glow)"/>
+      <circle cx="29.3333" cy="47.51" r="9.10" fill="#3cb44b" opacity="0.32" filter="url(#proto-glow)"/>
+      <circle cx="46.6667" cy="47.51" r="9.10" fill="#5b7bf0" opacity="0.32" filter="url(#proto-glow)"/>
+    </g>
+    <rect x="4.5" y="4.5" width="199" height="71" rx="11.5" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1"/>
+    <g filter="url(#proto-shadow)">
+      <circle cx="38.00" cy="32.49" r="6.50" fill="url(#dot-red)"/>
+      <circle cx="29.33" cy="47.51" r="6.50" fill="url(#dot-green)"/>
+      <circle cx="46.67" cy="47.51" r="6.50" fill="url(#dot-blue)"/>
+      <text x="64" y="53" fill="url(#proto-metal)" font-family="Consolas" font-size="37" font-weight="700" letter-spacing="0.5">NAK://</text>
+    </g>
+  </svg>
+  <svg x="709" y="397" width="76" height="76" viewBox="0 0 256 256">
+    <path d="M52,18 H158 L208,68 V226 A14,14 0 0 1 194,240 H52 A14,14 0 0 1 38,226 V32 A14,14 0 0 1 52,18 Z" fill="url(#icon-bg)" stroke="url(#icon-rim)" stroke-width="3"/>
+    <path d="M158,18 V54 A14,14 0 0 0 172,68 H208 Z" fill="#2b303a" stroke="#707784" stroke-width="2" stroke-linejoin="round"/>
+    <g filter="url(#icon-shadow)" mask="url(#icon-cut)" transform="translate(123,116) scale(0.70) translate(-128,-128)">
+      <polygon points="64,60 104,60 152,159 152,60 192,60 192,196 152,196 104,97 104,196 64,196" fill="url(#icon-metal)"/>
+    </g>
+    <rect x="75" y="188" width="96" height="25" rx="6" fill="#23262e" stroke="#525866" stroke-width="1.4"/>
+    <text x="123" y="205" text-anchor="middle" fill="#e2e6ee" font-family="Consolas" font-size="14" font-weight="700" letter-spacing="1.4">.NAK</text>
+  </svg>
+  </g>
+</svg>

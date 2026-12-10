@@ -196,6 +196,32 @@ fn an_extended_webp_with_a_frame_past_its_canvas_is_a_broken_image() {
     }
 }
 
+// Catches the panic of image-webp 0.2.5 on a VP8 behind an ALPH that differs from its frame (image-rs/image-webp#182)
+#[test]
+fn a_vp8_behind_the_alpha_of_a_frame_of_another_size_is_a_broken_image() {
+    let build_file = |[width, height]: [u8; 2]| {
+        let vp8x = build_riff_chunk(*b"VP8X", &[ANIMATION_FLAG | 0x10, 0, 0, 0, 3, 0, 0, 3, 0, 0]);
+        let anim = build_riff_chunk(*b"ANIM", &[0; 6]);
+        let frame_header = [&[0_u8; 6][..], &[1, 0, 0, 1, 0, 0], &[0; 4]].concat();
+        let alph = build_riff_chunk(*b"ALPH", &[0; 5]);
+        let vp8 = build_riff_chunk(*b"VP8 ", &[0x10, 0, 0, 0x9D, 0x01, 0x2A, width, 0, height, 0]);
+        let anmf = build_riff_chunk(*b"ANMF", &[frame_header, alph, vp8].concat());
+        build_webp(&[vp8x, anim, anmf].concat())
+    };
+    for size in [[2, 0], [0, 2], [4, 4], [1, 1]] {
+        let file = build_file(size);
+        assert!(
+            matches!(parse_header(&file), Err(BrokenImage::BadHeader(_))),
+            "{size:?}"
+        );
+        assert!(
+            matches!(parse_prefix_size(&file), PrefixSize::Refused(BrokenImage::BadHeader(_))),
+            "{size:?}"
+        );
+    }
+    assert!(parse_header(&build_file([2, 2])).is_ok());
+}
+
 // Catches a header parse or a decode that inflates the ICC profile or reads the text chunks of a PNG, which the png
 // crate holds up to its limit of 64 MiB. The crate drops the error of a profile past the limit, so the size of a profile
 // does not show the skip and the test reads the decoder.

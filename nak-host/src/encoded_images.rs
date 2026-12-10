@@ -44,6 +44,8 @@ const IFD_ENTRY_BYTES: usize = 12;
 const RIFF_HEADER_BYTES: usize = 12;
 const CHUNK_HEADER_BYTES: usize = 8;
 const ANMF_HEADER_BYTES: usize = 16;
+const ANMF_SIZE_OFFSET: usize = 6;
+const VP8_HEADER_BYTES: usize = 10;
 const VP8_START_CODE: &[u8] = &[0x9D, 0x01, 0x2A];
 const VP8L_SIGNATURE: u8 = 0x2F;
 const WEBP_SIDE_BITS: u32 = 0x3FFF;
@@ -1153,7 +1155,7 @@ fn walk_webp_chunks(bytes: &[u8]) -> Result<(), BrokenImage> {
             if frames > MAX_WEBP_FRAMES {
                 return Err(BrokenImage::BadHeader(format!("more than {MAX_WEBP_FRAMES} frames")));
             }
-            parse_anmf_frame_size(bytes, at)
+            parse_anmf_frame_size(bytes, at)?
         } else {
             others += 1;
             if others > MAX_WEBP_CHUNKS {
@@ -1189,14 +1191,32 @@ fn parse_riff_chunk(bytes: &[u8], at: usize) -> Option<RiffChunk<'_>> {
     })
 }
 
-// `read_frame` of image-webp 0.2.4 reads the sub-chunks of a frame from the file past the header of its `ANMF`, each
-// cut by its own length, decodes the first one, and after an `ALPH` the next one as VP8 whatever its name
-fn parse_anmf_frame_size(bytes: &[u8], anmf: usize) -> Option<[u32; 2]> {
-    let first = parse_riff_chunk(bytes, anmf.checked_add(CHUNK_HEADER_BYTES + ANMF_HEADER_BYTES)?)?;
+// `read_frame` of image-webp 0.2.5 reads the sub-chunks of a frame from the file past the header of its `ANMF`, each
+// cut by its own length, decodes the first one, and after an `ALPH` the next one as VP8 whatever its name. A VP8 of
+// another size than its `ANMF` panics there (image-rs/image-webp#182)
+fn parse_anmf_frame_size(bytes: &[u8], anmf: usize) -> Result<Option<[u32; 2]>, BrokenImage> {
+    let header = anmf.saturating_add(CHUNK_HEADER_BYTES);
+    let Some(first) = parse_riff_chunk(bytes, header.saturating_add(ANMF_HEADER_BYTES)) else {
+        return Ok(None);
+    };
     if &first.kind != b"ALPH" {
-        return parse_frame_size(first.kind, first.payload);
+        return Ok(parse_frame_size(first.kind, first.payload));
     }
-    parse_vp8_size(parse_riff_chunk(bytes, first.end)?.payload)
+    let (Some(&[w0, w1, w2, h0, h1, h2]), Some(vp8)) = (
+        bytes.get(header + ANMF_SIZE_OFFSET..header + ANMF_SIZE_OFFSET + 6),
+        parse_riff_chunk(bytes, first.end),
+    ) else {
+        return Ok(None);
+    };
+    let frame = [[w0, w1, w2], [h0, h1, h2]].map(|[low, mid, high]| u32::from_le_bytes([low, mid, high, 0]) + 1);
+    let size = parse_vp8_size(vp8.payload);
+    if &vp8.kind == b"VP8 " && (size == Some(frame) || size.is_none() && vp8.payload.len() < VP8_HEADER_BYTES) {
+        return Ok(size);
+    }
+    let [width, height] = frame;
+    Err(BrokenImage::BadHeader(format!(
+        "the VP8 behind the alpha of a frame of {width} x {height} has another size"
+    )))
 }
 
 fn parse_frame_size(kind: [u8; 4], payload: &[u8]) -> Option<[u32; 2]> {
@@ -1307,7 +1327,7 @@ fn build_size_word([width, height]: [u16; 2]) -> u32 {
 }
 
 fn parse_vp8_size(payload: &[u8]) -> Option<[u32; 2]> {
-    let &[_, _, _, s0, s1, s2, w0, w1, h0, h1] = payload.get(..10)? else {
+    let &[_, _, _, s0, s1, s2, w0, w1, h0, h1] = payload.get(..VP8_HEADER_BYTES)? else {
         return None;
     };
     ([s0, s1, s2] == VP8_START_CODE)

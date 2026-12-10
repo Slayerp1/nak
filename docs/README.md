@@ -19,7 +19,7 @@ Exact method signatures, flags, and ABI structs live in the Rust API documentati
 
 - [`nak://` URI Scheme Specification](uri-scheme.md): syntax, normalization, `?nak-key=`, and security rules.
 - [`nakd` Server & Upstream Protocol](../nakd/README.md): embedded `Router`, `--upstream` / `--static`, and wire byte tables.
-- [Runnable Examples](../guests/README.md): example index and build cheatsheet for `guests/`.
+- [Runnable Examples](../guests/README.md): visual gallery, `.nak` sizes, and build cheatsheet for `guests/`.
 
 ## API Stability
 

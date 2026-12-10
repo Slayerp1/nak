@@ -228,8 +228,13 @@ def write_guests(label, out):
     nak_pack = read_target_dir() / "release" / f"nak-pack{suffix}"
     metadata = read_metadata(guests)
     elf_dir = Path(metadata["target_directory"]) / "riscv32im-unknown-none-elf" / "release"
+    fixtures_dir = (guests / "fixtures").resolve()
     names = sorted(
-        target["name"] for package in metadata["packages"] for target in package["targets"] if "bin" in target["kind"]
+        target["name"]
+        for package in metadata["packages"]
+        if not Path(package["manifest_path"]).resolve().is_relative_to(fixtures_dir)
+        for target in package["targets"]
+        if "bin" in target["kind"]
     )
     archive = out / format_guests_name(label)
     with tempfile.TemporaryDirectory() as temp:

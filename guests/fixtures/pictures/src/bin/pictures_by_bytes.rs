@@ -4,7 +4,7 @@
 use nak_sdk::{Frame, Style, Ui, nak_main};
 
 const PICTURES: u32 = 500;
-const MARK: &[u8] = include_bytes!("../../../showcase/assets/nak-mark-96.png");
+const MARK: &[u8] = include_bytes!("../../../../showcase/assets/nak-mark-96.png");
 
 fn render(_frame: &Frame, ui: &mut Ui) {
     let thumbnail = ui.bake(Style::new().w(96).h(96).radius(8).fit_cover());

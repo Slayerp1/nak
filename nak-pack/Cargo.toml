@@ -4,12 +4,12 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Packager and Ed25519 signer converting rv32im ELFs into .nak binaries."
+description = "CLI and library for building, packing, Ed25519-signing, and verifying .nak (rv32im) applications."
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords = ["elf", "riscv", "ed25519", "code-signing", "bundler"]
+keywords = ["nak", "riscv", "ed25519", "code-signing", "elf"]
 categories = ["command-line-utilities", "development-tools::build-utils", "cryptography"]
 
 [dependencies]

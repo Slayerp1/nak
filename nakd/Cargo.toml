@@ -10,7 +10,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
-keywords = ["server", "daemon", "protocol", "network", "ed25519"]
+keywords = ["nak", "server", "quic", "protocol", "ed25519"]
 categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]

@@ -4,12 +4,12 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Shared #![no_std] ABI types and constants for NAK (nak://): A Networked Application Kernel, Protocol, and Binary Format."
+description = "Shared #![no_std] ABI types, binary format, and wire constants for NAK (nak://)."
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords = ["abi", "protocol", "binary-format", "sandbox", "riscv"]
+keywords = ["nak", "abi", "protocol", "binary-format", "riscv"]
 categories = ["no-std", "data-structures", "network-programming", "gui"]
 
 [dependencies]

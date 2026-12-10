@@ -10,7 +10,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords = ["quic", "tls", "protocol", "network", "ed25519"]
+keywords = ["nak", "quic", "tls", "protocol", "ed25519"]
 categories = ["network-programming", "cryptography"]
 
 [dependencies]

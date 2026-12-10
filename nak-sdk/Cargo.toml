@@ -4,13 +4,13 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Immediate-mode #![no_std] guest UI builder for .nak applications."
+description = "Rust #![no_std] guest SDK for .nak applications (UI, state, routing, and nak:// networking)."
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords = ["gui", "ui", "immediate-mode", "declarative", "riscv"]
-categories = ["gui", "no-std", "rendering"]
+keywords = ["nak", "gui", "immediate-mode", "no-std", "riscv"]
+categories = ["gui", "no-std"]
 
 [dependencies]
 nak-abi.workspace = true

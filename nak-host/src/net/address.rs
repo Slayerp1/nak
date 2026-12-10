@@ -281,8 +281,10 @@ pub fn parse_authority(authority: &str, text: &str) -> Result<(Host, Option<u16>
     let host = parse_host(host, text)?;
     let port = port
         .map(|port| {
-            port.parse()
-                .ok()
+            port.bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| port.parse().ok())
+                .flatten()
                 .filter(|&port| port != 0)
                 .ok_or_else(|| format!("invalid port '{port}' in {text}"))
         })

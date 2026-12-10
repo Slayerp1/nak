@@ -12,6 +12,11 @@
   A <strong>Networked Application Kernel</strong>: native desktop client, binary protocol (<code>nak://</code>), and tiny signed apps (<code>.nak</code>).
 </p>
 
+<p align="center">
+  <a href="https://discord.gg/dwy5E5ar9N"><img src="https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
+  <a href="https://github.com/subamanis/mezura"><img src="https://raw.githubusercontent.com/nak-labs/nak/mezura-badge/badge.svg" alt="Lines of code" /></a>
+</p>
+
 A NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, lays out, and renders straight on your GPU, replacing megabytes of browser HTML, CSS, and JavaScript. You get zero-install delivery, responsive layout, and interactive UI at native speed.
 
 <!-- TODO(15-3): embed GitHub user-attachments .mp4 hero + "What am I seeing?" caption here -->

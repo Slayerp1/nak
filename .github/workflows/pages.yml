@@ -74,7 +74,7 @@ jobs:
       - id: draw
         uses: subamanis/mezura-badge@d9b4be9ad35bc2bd13c9e2c7f79923860c1102ff
         with:
-          args: --badge --exclude "guests/**" --exclude "guests-fullstack/**"
+          args: --badge code comments tests --targets nak-abi=./nak-abi nak-transport=./nak-transport nak-pack=./nak-pack nakd=./nakd nak-host=./nak-host nak-ui=./nak-ui nak-sdk=./nak-sdk
           push: false
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

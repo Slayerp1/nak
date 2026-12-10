@@ -10,6 +10,8 @@ Thank you for your interest in contributing to NAK.
 
 See [ROADMAP.md](ROADMAP.md) and the existing issues for areas open for contributions right now, including standalone `#![no_std]` guest crates and non-Rust SDKs.
 
+PRs are squash-merged into `main`, so name your PR `<crate or area>: <short imperative summary>` (for example, `nak-host: ...`, `nakd: ...`, `docs: ...`). For cross-crate changes, use the primary crate, list two (`nak-abi, nak-sdk: ...`), or omit the prefix for workspace-wide changes. Do not worry about squashing WIP commits on your branch before review.
+
 ## Before You Write Code
 
 NAK keeps a small, strict core. Changes to the workspace must preserve these invariants:

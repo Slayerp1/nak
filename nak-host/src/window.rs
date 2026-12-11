@@ -337,7 +337,14 @@ impl ApplicationHandler for App {
             .chain(pacer_wake)
             .chain(resource_wake)
             .min();
-        event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        // @WORKAROUND winit 0.30.13 on Windows waits for the next message after this handler even when the handler asked to
+        // exit, so a window that ends its run here stays open until the pointer moves. Remove once that wait checks for
+        // the exit first
+        event_loop.set_control_flow(if event_loop.exiting() {
+            ControlFlow::Poll
+        } else {
+            deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+        });
     }
 }
 

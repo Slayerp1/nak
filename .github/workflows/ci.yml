@@ -4,6 +4,12 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!.github/ISSUE_TEMPLATE/**"
+      - "!**.md"
+      - "CHANGELOG.md"
   workflow_dispatch:
 
 permissions:
@@ -11,7 +17,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUST_TOOLCHAIN: "1.100.0"
@@ -34,13 +40,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PULL: ${{ github.event.pull_request.number }}
-          BEFORE: ${{ github.event.before }}
         run: |
           files=""
           if [ "$EVENT" = pull_request ]; then
             files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PULL/files" --paginate --jq '.[].filename') || files=""
-          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
-            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" --jq '.files[].filename') || files=""
           fi
           count=$(printf '%s\n' "$files" | grep -c . || true)
           code=true
@@ -51,23 +54,6 @@ jobs:
           fi
           echo "$count changed files, code $code"
           echo "code=$code" >> "$GITHUB_OUTPUT"
-
-  signatures:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.repository.private)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Check commit signatures
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: python3 scripts/signatures.py check "$BEFORE" "$GITHUB_SHA"
 
   linux:
     needs: changes

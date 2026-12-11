@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::indexing_slicing)]
 
+use std::env;
 use std::ffi::OsStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -194,6 +195,7 @@ fn is_port(text: &str) -> bool {
 fn find_local_path(text: &str) -> Result<Option<PathBuf>, String> {
     let path = match strip_prefix_ignore_case(text, FILE_SCHEME) {
         Some(rest) => decode_file_path(rest, text)?,
+        None if text.starts_with('~') && is_path_form(text) => expand_home_path(text, env::home_dir().as_deref())?,
         None if is_path_form(text) || is_shared_or_device_path(text) => text.to_owned(),
         None => return Ok(None),
     };
@@ -205,6 +207,16 @@ fn find_local_path(text: &str) -> Result<Option<PathBuf>, String> {
         ));
     }
     Ok(Some(PathBuf::from(path)))
+}
+
+// @SECURITY The path after `~` is added as text, since a join drops the home folder before a tail that starts a share
+fn expand_home_path(text: &str, home: Option<&Path>) -> Result<String, String> {
+    let home = home
+        .filter(|home| home.is_absolute())
+        .and_then(Path::to_str)
+        .ok_or_else(|| format!("{text} starts at the home folder, which is not set"))?;
+    let tail = text.strip_prefix('~').unwrap_or(text);
+    Ok(format!("{}{tail}", home.trim_end_matches(std::path::is_separator)))
 }
 
 fn decode_file_path(rest: &str, text: &str) -> Result<String, String> {
@@ -287,9 +299,9 @@ fn is_path_form(text: &str) -> bool {
     let starts_with_any = |prefixes: &[&str]| prefixes.iter().any(|prefix| text.starts_with(prefix));
     let is_windows_form = match text.as_bytes() {
         [drive, b':', separator, ..] => drive.is_ascii_alphabetic() && is_separator(*separator),
-        _ => starts_with_any(&["\\", ".\\", "..\\"]),
+        _ => starts_with_any(&["\\", ".\\", "..\\", "~\\"]),
     };
-    starts_with_any(&["/", "./", "../"]) || (cfg!(windows) && is_windows_form)
+    starts_with_any(&["/", "./", "../", "~/"]) || (cfg!(windows) && is_windows_form)
 }
 
 // The `\??\` prefix of a device starts with one separator

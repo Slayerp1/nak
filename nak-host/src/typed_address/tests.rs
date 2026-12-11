@@ -2,7 +2,7 @@ use super::fuzz::check_bar_text;
 use super::*;
 
 const KEY_HEX: &str = "abababababababababababababababababababababababababababababababab";
-const TEXT_PIECES: [&str; 30] = [
+const TEXT_PIECES: [&str; 31] = [
     "",
     " ",
     "?",
@@ -33,6 +33,7 @@ const TEXT_PIECES: [&str; 30] = [
     "9000",
     "\u{e9}",
     "..",
+    "~",
 ];
 
 #[derive(Debug, PartialEq)]
@@ -268,6 +269,44 @@ fn the_bar_reads_the_paths_and_the_drives_of_windows() {
             format!("write {in_folder} for a file in this folder, or {drive}{at_root} for the root of the drive");
         assert_eq!(read_hint(text), expected, "{text}");
     }
+}
+
+// Catches a home path that goes to a search or keeps its quotes, a tail or a home folder that turns it into the path of a
+// share, and a home path that opens without a home folder.
+#[test]
+fn a_home_path_opens_under_the_home_folder_and_is_refused_without_one() {
+    let home = std::env::home_dir().unwrap();
+    for (text, tail) in [
+        ("~/app.nak", "/app.nak"),
+        ("~/my apps", "/my apps"),
+        ("\"~/my apps\"", "/my apps"),
+    ] {
+        let expected = format!(
+            "{}{tail}",
+            home.to_str().unwrap().trim_end_matches(std::path::is_separator)
+        );
+        assert_eq!(read_bar_text(text), path(&expected), "{text:?}");
+    }
+    if cfg!(windows) {
+        assert_eq!(read_bar_text("~\\my apps"), read_bar_text("~/my apps"));
+    }
+    let root = if cfg!(windows) { "C:\\" } else { "/" };
+    let bare_root = root.trim_end_matches(std::path::is_separator);
+    let ada = format!("{root}ada");
+    for (home, text, expected) in [
+        (ada.as_str(), "~/app.nak", format!("{ada}/app.nak")),
+        (ada.as_str(), "~//server/app.nak", format!("{ada}//server/app.nak")),
+        (ada.as_str(), "~/C:\\app.nak", format!("{ada}/C:\\app.nak")),
+        (root, "~/app.nak", format!("{bare_root}/app.nak")),
+    ] {
+        assert_eq!(
+            expand_home_path(text, Some(Path::new(home))),
+            Ok(expected),
+            "{home} {text}"
+        );
+    }
+    assert!(expand_home_path("~/app.nak", None).is_err());
+    assert!(expand_home_path("~/app.nak", Some(Path::new("ada"))).is_err());
 }
 
 // Catches a panic of the bar or a text that breaks a rule of `check_bar_text`

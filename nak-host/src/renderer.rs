@@ -629,11 +629,7 @@ impl Renderer {
         let surface_loader = khr::surface::Instance::new(&base.entry, &base.instance);
         let swapchain_loader = khr::swapchain::Device::new(&base.instance, &base.device);
         let raw_window = window.window_handle().map_err(RendererError::WindowHandle)?.as_raw();
-        let picture_window = PictureWindow::create(
-            raw_window,
-            calculate_picture_size(&window, vk::Extent2D::default()),
-            CLEAR_RGBA,
-        );
+        let picture_window = PictureWindow::create(raw_window, calculate_picture_size(&window), CLEAR_RGBA);
         let surface = timer.time_call("surface", || {
             create_surface(&base.entry, &base.instance, &window, picture_window.as_ref())
         })?;
@@ -927,7 +923,13 @@ impl Renderer {
                 };
             }
             Some(picture_window) => {
-                picture_window.resize(calculate_picture_size(&self.window, self.image_extent));
+                let monitor = find_largest_monitor_size(&self.window);
+                let largest = picture_window.find_largest_window_size();
+                let image = self.image_extent;
+                picture_window.resize(PhysicalSize::new(
+                    calculate_grown_side(size.width, image.width, monitor.width, largest.width),
+                    calculate_grown_side(size.height, image.height, monitor.height, largest.height),
+                ));
                 self.swapchain_is_stale = true;
             }
             None => self.swapchain_is_stale = true,
@@ -1194,13 +1196,31 @@ fn ring_slot_mut(ring: &mut MappedBuffer, slot: usize) -> &mut [GpuPrimitive] {
     }
 }
 
-fn calculate_picture_size(window: &Window, image_extent: vk::Extent2D) -> PhysicalSize<u32> {
+fn calculate_picture_size(window: &Window) -> PhysicalSize<u32> {
     let size = window.inner_size();
     let monitor_size = window.current_monitor().map_or(size, |monitor| monitor.size());
-    PhysicalSize::new(
-        size.width.max(monitor_size.width).max(image_extent.width),
-        size.height.max(monitor_size.height).max(image_extent.height),
-    )
+    PhysicalSize::new(size.width.max(monitor_size.width), size.height.max(monitor_size.height))
+}
+
+fn find_largest_monitor_size(window: &Window) -> PhysicalSize<u32> {
+    window
+        .available_monitors()
+        .fold(PhysicalSize::default(), |largest, monitor| {
+            let size = monitor.size();
+            PhysicalSize::new(largest.width.max(size.width), largest.height.max(size.height))
+        })
+}
+
+// @PERF A side longer than every monitor grows once to the longest a window takes, since every swapchain of a drag over
+// two monitors stalls the window, up to 107 ms on a GPU of Intel
+fn calculate_grown_side(side: u32, image_side: u32, monitor_side: u32, largest_side: u32) -> u32 {
+    if side <= image_side {
+        image_side
+    } else if side <= monitor_side {
+        monitor_side
+    } else {
+        side.max(largest_side)
+    }
 }
 
 #[cfg(windows)]
@@ -1287,6 +1307,16 @@ fn describe_vulkan_result(result: vk::Result) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches a drag over two monitors that builds a swapchain for every size, a side that shrinks, and a window inside
+    // one monitor that takes the room of all of them.
+    #[test]
+    fn a_side_past_every_monitor_grows_the_picture_once() {
+        let grow = |side, image_side| calculate_grown_side(side, image_side, 1800, 3620);
+        assert_eq!(grow(1801, 1800), 3620);
+        assert_eq!(grow(1700, 2160), 2160);
+        assert_eq!(grow(1700, 1080), 1800);
+    }
 
     // Catches a paced MAILBOX label that looks identical to unpaced MAILBOX, or a non-MAILBOX mode that shows as paced.
     #[test]

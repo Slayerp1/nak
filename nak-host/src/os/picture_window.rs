@@ -16,8 +16,9 @@ mod os {
     use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-        SetWindowPos, WNDCLASSW, WS_CHILD, WS_DISABLED, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW, SM_CXMAXTRACK, SM_CYMAXTRACK,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WNDCLASSW, WS_CHILD, WS_DISABLED, WS_EX_NOPARENTNOTIFY,
+        WS_VISIBLE,
     };
     use windows_sys::core::{PCWSTR, w};
     use winit::dpi::PhysicalSize;
@@ -60,6 +61,14 @@ mod os {
 
         pub fn hwnd(&self) -> isize {
             self.hwnd as isize
+        }
+
+        /// The largest size a drag gives a window, all the screens together.
+        pub fn find_largest_window_size(&self) -> PhysicalSize<u32> {
+            // @SAFETY GetSystemMetrics takes no pointers and only reads one system value
+            let [width, height] =
+                [SM_CXMAXTRACK, SM_CYMAXTRACK].map(|metric| unsafe { GetSystemMetrics(metric) } as u32);
+            PhysicalSize::new(width, height)
         }
 
         pub fn resize(&self, size: PhysicalSize<u32>) {
@@ -115,6 +124,10 @@ mod os {
     impl PictureWindow {
         pub fn create(_window: RawWindowHandle, _size: PhysicalSize<u32>, _background: [u8; 4]) -> Option<Self> {
             None
+        }
+
+        pub fn find_largest_window_size(&self) -> PhysicalSize<u32> {
+            match *self {}
         }
 
         pub fn resize(&self, _size: PhysicalSize<u32>) {

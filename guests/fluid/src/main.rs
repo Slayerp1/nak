@@ -300,7 +300,7 @@ fn write_mode_bar(ui: &mut Ui, app: &App) {
 }
 
 fn write_two_ways(ui: &mut Ui, app: &App) {
-    ui.row(Style::new().expand_w(), |ui| {
+    ui.row(Style::new().expand_w().expand_h(), |ui| {
         write_sidebar(ui, app);
         ui.resize_edge_x(SIDEBAR_GRIP);
         write_main_column(ui, app);

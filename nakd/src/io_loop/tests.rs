@@ -1269,14 +1269,15 @@ impl RealClient {
     }
 }
 
+#[rustfmt::skip]
 struct RealQuicClient {
-    socket: std::net::UdpSocket,
-    endpoint: Endpoint,
-    handle: ConnectionHandle,
-    connection: Connection,
-    stream: Option<StreamId>,
-    reply: Vec<u8>,
-    is_done: bool,
+    socket     : std::net::UdpSocket,
+    endpoint   : Endpoint,
+    handle     : ConnectionHandle,
+    connection : Connection,
+    stream     : Option<StreamId>,
+    reply      : Vec<u8>,
+    is_done    : bool,
 }
 
 impl RealQuicClient {

@@ -362,13 +362,14 @@ impl Builds {
     }
 }
 
+#[rustfmt::skip]
 struct Place {
-    install: PathBuf,
-    data: PathBuf,
-    exe: PathBuf,
+    install        : PathBuf,
+    data           : PathBuf,
+    exe            : PathBuf,
     /// The folder that takes the shortcut, and on Linux the registration, of every run of the place.
-    system_entries: PathBuf,
-    port: u16,
+    system_entries : PathBuf,
+    port           : u16,
 }
 
 impl Place {
@@ -577,12 +578,13 @@ impl WireBuilds {
     }
 }
 
+#[rustfmt::skip]
 struct WireRow {
-    name: &'static str,
-    variable: &'static str,
-    value: &'static str,
-    text: String,
-    offers_updates: bool,
+    name           : &'static str,
+    variable       : &'static str,
+    value          : &'static str,
+    text           : String,
+    offers_updates : bool,
 }
 
 #[rustfmt::skip]

@@ -178,7 +178,8 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         float coverage = float(read_atlas_byte(byte_idx)) * (1.0 / 255.0);
         float4 color = unpack_premul(p.bg_color);
         float luma = dot(unpack_raw(p.bg_color).rgb, float3(0.2126, 0.7152, 0.0722));
-        float dark = 1.0 - pow(1.0 - coverage, TEXT_INVERSE_GAMMA);
+        // A driver that fuses this subtraction with the division by 255 lands a full pixel below 0, where pow is NaN
+        float dark = 1.0 - pow(saturate(1.0 - coverage), TEXT_INVERSE_GAMMA);
         float light = pow(coverage, TEXT_INVERSE_GAMMA);
         return color * lerp(dark, light, luma);
     }

@@ -529,6 +529,19 @@ pub(crate) fn open_test_gpu() -> Option<VulkanBase> {
     }
 }
 
+fn open_every_test_gpu() -> Vec<VulkanBase> {
+    let Some(first) = open_test_gpu() else {
+        return Vec::new();
+    };
+    let names_of_others = match env::var_os(GPU_VARIABLE) {
+        Some(_) => Vec::new(),
+        None => first.find_names_of_other_gpus(),
+    };
+    let others = (names_of_others.iter())
+        .map(|name| VulkanBase::create(true, Some(name), &mut StartupTimer::start()).expect("the GPU opens"));
+    [first].into_iter().chain(others).collect()
+}
+
 fn create_guest_instance(name: &str) -> NakInstance {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).expect("pack the guest ELF");
@@ -3708,11 +3721,14 @@ fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_ever
 // misses its GPU image or its upload, a kept image drawn wrong from the next frame, an offscreen submit that leaves the
 // timeline behind, which keeps a picture no frame draws, and a shadow primitive that darkens the inside of its box.
 #[test]
-fn pipeline_c_the_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_puts_it() {
+fn pipeline_c_every_gpu_draws_the_hello_frame_offscreen_where_the_software_raster_puts_it() {
+    for base in open_every_test_gpu() {
+        check_hello_frame(base);
+    }
+}
+
+fn check_hello_frame(mut base: VulkanBase) {
     let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
-    let Some(mut base) = open_test_gpu() else {
-        return;
-    };
     eprintln!("gpu\t{}, {}", base.name_of_gpu(), base.driver_info());
     let mut instance = create_guest_instance("hello");
     let mut solver = LayoutSolver::new();

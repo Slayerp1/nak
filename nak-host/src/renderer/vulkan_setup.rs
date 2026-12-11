@@ -349,7 +349,7 @@ struct MappedMemory {
     mapped: NonNull<u8>,
 }
 
-fn find_missing_requirement(
+pub(super) fn find_missing_requirement(
     instance: &Instance,
     device: vk::PhysicalDevice,
     properties: &vk::PhysicalDeviceProperties,
@@ -403,6 +403,10 @@ fn find_missing_requirement(
     .map(|feature| feature.name)
 }
 
+pub(super) fn convert_to_string(text: Result<&CStr, FromBytesUntilNulError>) -> String {
+    text.unwrap_or_default().to_string_lossy().into_owned()
+}
+
 fn read_driver_info(instance: &Instance, device: vk::PhysicalDevice, api_version: u32) -> String {
     if api_version < vk::API_VERSION_1_2 {
         return String::new();
@@ -411,10 +415,6 @@ fn read_driver_info(instance: &Instance, device: vk::PhysicalDevice, api_version
     let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut vulkan_12);
     unsafe { instance.get_physical_device_properties2(device, &mut properties) };
     convert_to_string(vulkan_12.driver_info_as_c_str())
-}
-
-fn convert_to_string(text: Result<&CStr, FromBytesUntilNulError>) -> String {
-    text.unwrap_or_default().to_string_lossy().into_owned()
 }
 
 fn rank_device_type(device_type: vk::PhysicalDeviceType) -> u8 {

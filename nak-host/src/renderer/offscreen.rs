@@ -232,7 +232,9 @@ pub(crate) mod test_support {
     use ash::vk;
 
     use crate::gpu_primitive::GpuPrimitive;
-    use crate::renderer::vulkan_setup::{VALIDATION_MESSAGES, create_mapped_buffer, fail_in};
+    use crate::renderer::vulkan_setup::{
+        VALIDATION_MESSAGES, convert_to_string, create_mapped_buffer, fail_in, find_missing_requirement,
+    };
     use crate::renderer::{FrameSlot, RendererError, VulkanBase, ring_slot_mut};
 
     pub(crate) fn read_validation_message_count() -> u32 {
@@ -242,6 +244,17 @@ pub(crate) mod test_support {
     impl VulkanBase {
         pub(crate) fn has_validation(&self) -> bool {
             self.debug.is_some()
+        }
+
+        pub(crate) fn find_names_of_other_gpus(&self) -> Vec<String> {
+            unsafe { self.instance.enumerate_physical_devices() }
+                .expect("the GPUs of the machine")
+                .into_iter()
+                .filter(|&gpu| gpu != self.physical_device)
+                .map(|gpu| (gpu, unsafe { self.instance.get_physical_device_properties(gpu) }))
+                .filter(|(gpu, properties)| find_missing_requirement(&self.instance, *gpu, properties).is_none())
+                .map(|(_, properties)| convert_to_string(properties.device_name_as_c_str()))
+                .collect()
         }
 
         pub(crate) fn count_images(&self) -> usize {

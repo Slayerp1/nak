@@ -67,7 +67,7 @@ zeno = "0.3.3"
 # Image codecs
 png = "0.18.1"
 zune-jpeg = { version = "=0.5.16-rc3", default-features = false, features = ["std"] }
-image-webp = "0.2.4"
+image-webp = "0.2.5"
 crc32fast = "1.5.5"
 memchr = "2.8.3"
 

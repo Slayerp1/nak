@@ -542,16 +542,18 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
         parse_prefix_size(&WEBP[..lossless_sides_end]),
         PrefixSize::Size(lossless_word)
     );
-    let mut widest = WEBP.to_vec();
-    let sides = &mut widest[lossless_sides_end - 4..lossless_sides_end];
-    let fields = u32::from_le_bytes(sides.try_into().unwrap()) | WEBP_SIDE_BITS;
-    sides.copy_from_slice(&fields.to_le_bytes());
-    assert!(parse_header(&widest).is_err());
-    let read = parse_prefix_size(&widest);
-    assert!(
-        matches!(read, PrefixSize::Refused(BrokenImage::InvalidSize { .. })),
-        "{read:?}"
-    );
+    for (field, size) in [
+        (WEBP_SIDE_BITS, [16_384, PATTERN_SIZE[1]]),
+        (WEBP_SIDE_BITS << 14, [PATTERN_SIZE[0], 16_384]),
+    ] {
+        let mut largest = WEBP.to_vec();
+        let sides = &mut largest[lossless_sides_end - 4..lossless_sides_end];
+        let fields = u32::from_le_bytes(sides.try_into().unwrap()) | field;
+        sides.copy_from_slice(&fields.to_le_bytes());
+        let header = parse_header(&largest).unwrap();
+        assert_eq!(header.size, size);
+        assert_eq!(parse_prefix_size(&largest), PrefixSize::Size(header.to_size_word()));
+    }
     let turned = [
         insert_jpeg_exif(&build_tiff(6, false)),
         insert_png_chunk(*b"eXIf", &build_tiff(6, true)),

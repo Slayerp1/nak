@@ -882,7 +882,7 @@ fn parse_webp_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
     let (width, height) = decoder.dimensions();
     let has_alpha = decoder.has_alpha();
     let pixels = u64::from(width) * u64::from(height);
-    // @WORKAROUND The memory limit of image-webp 0.2.4 covers the metadata only, and the crate holds these bytes per
+    // @WORKAROUND The memory limit of image-webp 0.2.5 covers the metadata only, and the crate holds these bytes per
     // pixel beside the buffer it writes, measured with a peak allocator at 2,048 by 2,048.
     // Remove once that limit covers the planes (image-rs/image-webp#211).
     // Breaks at a version that holds more, so a new version needs the measurement again
@@ -1136,7 +1136,7 @@ fn parse_quant_table_len(body: &[u8]) -> Option<usize> {
     (head & !JPEG_TABLE_HEAD_BITS == 0 && len <= body.len()).then_some(len)
 }
 
-// @WORKAROUND image-webp 0.2.4 allocates the planes of a lossy frame from the size in its bitstream before it compares
+// @WORKAROUND image-webp 0.2.5 allocates the planes of a lossy frame from the size in its bitstream before it compares
 // that size with the canvas, so a canvas of 1 by 1 around a frame of 16,383 by 16,383 passes every limit of the header.
 // Remove the check of the frames once the crate compares first (image-rs/image-webp#186 or #205) or bounds the planes by
 // a limit of memory (#211).
@@ -1203,7 +1203,7 @@ fn parse_riff_chunk(bytes: &[u8], at: usize) -> Option<RiffChunk<'_>> {
     })
 }
 
-// @WORKAROUND `read_frame` of image-webp 0.2.4 and 0.2.5 reads the sub-chunks of a frame from the file past the header
+// @WORKAROUND `read_frame` of image-webp 0.2.5 reads the sub-chunks of a frame from the file past the header
 // of its `ANMF`, each cut by the length in its header, decodes the first one, and after an `ALPH` the next one as VP8
 // whatever its name. A VP8 of another size than its `ANMF` panics there (image-rs/image-webp#182).
 // Remove once image-rs/image-webp#186 or #205 ships
@@ -1240,7 +1240,7 @@ fn parse_frame_size(kind: [u8; 4], payload: &[u8]) -> Option<[u32; 2]> {
     }
 }
 
-// The canvas of an extended WebP, the sides in its `VP8X` chunk, which image-webp 0.2.4 gives as its dimensions
+// The canvas of an extended WebP, the sides in its `VP8X` chunk, which image-webp 0.2.5 gives as its dimensions
 fn parse_vp8x_canvas(payload: &[u8]) -> Option<[u32; 2]> {
     let &[w0, w1, w2, h0, h1, h2] = payload.get(4..10)? else {
         return None;
@@ -1294,10 +1294,6 @@ fn parse_webp_prefix_size(bytes: &[u8]) -> PrefixSize {
     let first = parse_riff_chunk(bytes, RIFF_HEADER_BYTES);
     let size = first.and_then(|chunk| match &chunk.kind {
         b"VP8X" => parse_vp8x_canvas(chunk.payload),
-        // @WORKAROUND image-webp 0.2.4 reads the sides of a simple VP8L as `(1 + field) & 0x3FFF`, so a field of 0x3FFF
-        // gives a side of 0, which its header refuses. Remove with image-webp 0.2.5, which reads that side as 16,384.
-        // Breaks there if it stays, since nak then refuses such a picture
-        b"VP8L" => parse_vp8l_size(chunk.payload).map(|sides| sides.map(|side| side & WEBP_SIDE_BITS)),
         _ => parse_frame_size(chunk.kind, chunk.payload),
     });
     match size {

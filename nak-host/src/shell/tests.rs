@@ -3624,8 +3624,6 @@ fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_dev
     let resized = shell.calculate_view_rects()[0];
     assert_ne!(resized, rect);
     assert!(read_size_text(&shell, resized));
-    assert!(shell.has_redraw_request());
-    buffers.draw_at(&mut shell, 1000, 700);
     assert!(read_canvas(&shell));
     assert!(!shell.has_redraw_request());
 
@@ -3693,11 +3691,57 @@ fn a_file_name_reaches_the_window_title_the_tab_its_tooltip_and_devtools_without
     assert_eq!(title, "NAK");
 }
 
-// Catches a guest that watches its root and renders in the frame of a resize before the solve gives its root a box, twice
-// for one resize, or again while the size holds.
+// Catches a resize that presents before a guest with time left gets the box it watches, which asks for a second present, a
+// guest without time left that holds that present back, and one that runs again while the size holds.
 #[test]
-fn a_guest_that_watches_its_root_renders_once_in_the_frame_after_a_resize() {
+fn a_guest_that_watches_its_root_renders_in_the_frame_of_a_resize_or_in_the_next_one_without_time_left() {
     let files = GuestFiles::write("root_watch", 1);
+    let mut shell = open_root_watch_guest(&files);
+    let mut buffers = FrameBuffers::new();
+    for _ in 0..3 {
+        buffers.draw(&mut shell);
+    }
+    assert!(!shell.has_redraw_request());
+    let mut renders_at = |shell: &mut Shell, width: u32| {
+        shell.devtools.timings.guest_fuel.instructions = 0;
+        buffers.draw_at(shell, width, 700);
+        shell.devtools.timings.guest_fuel.instructions > 0
+    };
+
+    assert!(renders_at(&mut shell, 1000));
+    assert!(!shell.has_redraw_request());
+    assert!(!renders_at(&mut shell, 1000));
+
+    shell.render_deadlines = Some(RenderDeadlines {
+        frame: Duration::MAX,
+        refresh: Duration::ZERO,
+    });
+    assert!(!renders_at(&mut shell, 900));
+    assert!(shell.has_redraw_request());
+    assert!(renders_at(&mut shell, 900));
+    assert!(!shell.has_redraw_request());
+}
+
+// Catches a guest past the deadline that gets the box of a resize only in the next frame, which presents the old box again.
+#[test]
+fn a_watch_of_a_guest_past_the_deadline_leaves_in_the_frame_of_the_resize_with_no_wait() {
+    let files = GuestFiles::write("slow_watch", 1);
+    let mut shell = open_root_watch_guest(&files);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    shell.view_mut(0).input.pending_click = Some(0);
+    shell.set_render_deadlines(Some(Duration::ZERO));
+    buffers.draw_past_deadline(&mut shell);
+    assert!(wait_for_arrivals(&mut shell));
+    buffers.draw(&mut shell);
+    assert!(shell.view(0).renders_past_deadline() && !shell.view(0).is_in_flight());
+
+    buffers.draw_at(&mut shell, 1000, 700);
+    assert!(shell.view(0).is_in_flight());
+    assert!(!shell.has_redraw_request());
+}
+
+fn open_root_watch_guest(files: &GuestFiles) -> Shell {
     let root = UiElement {
         id: 7,
         parent_index: u32::MAX,
@@ -3708,22 +3752,7 @@ fn a_guest_that_watches_its_root_renders_once_in_the_frame_after_a_resize() {
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE).unwrap());
     shell.fonts = HostFonts::with_empty_system();
     shell.render_opening_frame(1280, 800);
-    let mut buffers = FrameBuffers::new();
-    for _ in 0..3 {
-        buffers.draw(&mut shell);
-    }
-    assert!(!shell.has_redraw_request());
-
-    shell.devtools.timings.guest_fuel.instructions = 0;
-    buffers.draw_at(&mut shell, 1000, 700);
-    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
-    assert!(shell.has_redraw_request());
-    buffers.draw_at(&mut shell, 1000, 700);
-    assert!(shell.devtools.timings.guest_fuel.instructions > 0);
-    assert!(!shell.has_redraw_request());
-    shell.devtools.timings.guest_fuel.instructions = 0;
-    buffers.draw_at(&mut shell, 1000, 700);
-    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+    shell
 }
 
 // Catches a bar of the showcase that keeps one row where its sections no longer fit, loses them below the cut of two rows,
@@ -5218,8 +5247,6 @@ fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_as
     let files = GuestFiles::write("animate", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut shell);
-    assert!(shell.view(0).has_unsent_watch());
     buffers.draw(&mut shell);
     assert!(!shell.has_redraw_request());
 

@@ -269,6 +269,7 @@ pub struct Shell {
     render_deadlines       : Option<RenderDeadlines>,
     awaits_opening_frames  : bool,
     has_adopted_job        : bool,
+    frame_started          : Instant,
     deadline_wait_us       : f64,
     advanced_at_us         : u64,
     has_drawn_frame        : bool,
@@ -353,6 +354,7 @@ impl Shell {
             render_deadlines: None,
             awaits_opening_frames: false,
             has_adopted_job: false,
+            frame_started: Instant::now(),
             deadline_wait_us: 0.0,
             advanced_at_us: 0,
             has_drawn_frame: false,
@@ -823,7 +825,8 @@ impl Shell {
             self.settle_search_draft();
         }
         self.refresh_utc_offset();
-        let clock_us = self.calculate_clock_us(Instant::now());
+        self.frame_started = Instant::now();
+        let clock_us = self.calculate_clock_us(self.frame_started);
         if self.input.has_left_window && !matches!(self.mode, Mode::Dragging(_)) {
             self.input.has_left_window = false;
             self.record_pointer_left();
@@ -926,7 +929,11 @@ impl Shell {
             self.view_mut(index).start_picture_fetches(now, may_start);
         }
         for (index, &view_rect) in rects.iter().enumerate().take(view_count) {
-            if defers_render[index] {
+            // @PERF A guest past the deadline leaves with the box that this solve moved, so the frame after it does not
+            // present the old one again
+            let view = self.view(index);
+            let has_late_watch = view.renders_past_deadline() && view.has_unsent_watch();
+            if defers_render[index] || has_late_watch {
                 let has_pointer = pointer_view == Some(index);
                 self.dispatch_view_render(index, view_rect, has_pointer, clock_us, false);
             }
@@ -2487,8 +2494,11 @@ impl Shell {
         let mut solve_us = calculate_elapsed_us(solve_started);
         let is_on_bar = self.view(index).input.scrolls.active_bar.is_some();
         let hovers_page = (has_pointer || self.can_hover_bar(index)) && !is_on_bar;
-        if !defers_render && let Some(hover_ids) = self.find_unsent_view_hover(index, hovers_page) {
-            self.view_mut(index).input.hover_ids = hover_ids;
+        let hover_ids = self.find_unsent_view_hover(index, hovers_page);
+        if !defers_render && (hover_ids.is_some() || self.has_time_for_watch(index, solve_us)) {
+            if let Some(hover_ids) = hover_ids {
+                self.view_mut(index).input.hover_ids = hover_ids;
+            }
             let context = self.build_frame_context(index, view_rect, has_pointer, 0);
             if self.send_awaited_view_render(index, context) {
                 self.wait_for_view_jobs(array::from_fn(|other| other == index), true);
@@ -2512,6 +2522,21 @@ impl Shell {
             devtools.timings.primitives = solved.emitted_primitives;
         }
         solved
+    }
+
+    // @PERF A watched box that the solve moved reaches its guest before the present, because a second present of the same
+    // refresh waits for the next one on a FIFO swapchain, which halves the rate of a resize. A guest that does not fit in
+    // the rest of the refresh gets the box in the next frame
+    fn has_time_for_watch(&self, index: usize, solve_us: f64) -> bool {
+        let view = self.view(index);
+        let has_watch = view.has_unsent_watch()
+            && !view.is_in_flight()
+            && !view.is_hidden()
+            && !view.renders_past_deadline()
+            && self.find_view_capture(index).is_none();
+        let needed_us = || calculate_elapsed_us(self.frame_started) + view.avg_job_us() + solve_us;
+        let fits = |deadlines: RenderDeadlines| needed_us() <= deadlines.refresh.as_secs_f64() * 1e6;
+        has_watch && self.render_deadlines.is_none_or(fits)
     }
 
     fn has_unsent_input(&self, index: usize) -> bool {

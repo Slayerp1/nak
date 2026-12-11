@@ -732,11 +732,12 @@ struct JpegMarkers {
 }
 
 impl JpegMarkers {
-    // zune-jpeg 0.5.16-rc3 keeps one `Vec<i16>` of coefficients per component for the whole picture of a multi-scan
-    // file, grown by `resize`, which ends the process when memory runs out. An `i16` per coefficient makes the count
-    // 2 * Nf bytes per pixel for Nf components, over whole MCUs of 32 pixels in width and of 32 or 24 in height, for
-    // factors of 4 and 3. etemesi254/zune-image#506 turns the coefficients into `i32`, so the factor is read again at the
-    // version that carries it. The count leaves once the crate holds those bytes under a limit the Host sets
+    // @WORKAROUND zune-jpeg 0.5.16-rc3 keeps one `Vec<i16>` of coefficients per component for the whole picture of a
+    // multi-scan file, grown by `resize`, which ends the process when memory runs out. An `i16` per coefficient makes
+    // the count 2 * Nf bytes per pixel for Nf components, over whole MCUs of 32 pixels in width and of 32 or 24 in
+    // height, for factors of 4 and 3.
+    // Remove once the crate holds those bytes under a limit the Host sets.
+    // Breaks with etemesi254/zune-image#506, which turns the coefficients into `i32` and doubles the bytes
     fn calculate_decoder_bytes(&self, [width, height]: [u32; 2]) -> u64 {
         if !self.is_multi_scan {
             return 0;
@@ -755,6 +756,11 @@ impl JpegMarkers {
 // Extended XMP carries the depth map and the original of a phone portrait in a few MB and tens of MB at most, in
 // segments of up to 65,458 B, of which 32 MiB take 513. An Ultra HDR file writes one gain map record in its primary
 // image and one in its gain map image
+//
+// @WORKAROUND zune-jpeg 0.5.16-rc3 keeps that metadata without a limit.
+// Remove the caps of the bytes once `jpeg_set_max_metadata_size` ships (etemesi254/zune-image#560), and the cap of the
+// gain maps once #561 ships.
+// Breaks if a version keeps another kind of segment, which the caps do not count
 #[rustfmt::skip]
 #[derive(Clone, Copy, Default)]
 struct JpegMetadata {
@@ -876,9 +882,10 @@ fn parse_webp_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
     let (width, height) = decoder.dimensions();
     let has_alpha = decoder.has_alpha();
     let pixels = u64::from(width) * u64::from(height);
-    // image-webp 0.2.4 holds these bytes per pixel beside the buffer it writes, measured with a peak allocator at 2,048
-    // by 2,048. A new version of the crate needs the measurement again, and image-rs/image-webp#211 would put one limit
-    // of memory in their place
+    // @WORKAROUND The memory limit of image-webp 0.2.4 covers the metadata only, and the crate holds these bytes per
+    // pixel beside the buffer it writes, measured with a peak allocator at 2,048 by 2,048.
+    // Remove once that limit covers the planes (image-rs/image-webp#211).
+    // Breaks at a version that holds more, so a new version needs the measurement again
     let decoder_bytes = if decoder.is_animated() {
         8 * pixels
     } else if decoder.is_lossy() {
@@ -912,6 +919,9 @@ fn create_png_decoder(bytes: &[u8]) -> png::Decoder<Cursor<&[u8]>> {
 // after buffering them, so the cap counts the bytes of all of them, and it resets its inflater on each `fcTL`, so a
 // second one fails the header. A wrong CRC of `IHDR` or `PLTE` fails the header as png fails it, and a wrong CRC of
 // `eXIf` leaves the orientation at 1 as png skips the chunk
+//
+// @WORKAROUND png 0.18.1 cannot skip an `eXIf`. Measure the cap of its bytes again once `set_ignore_exif_chunk` ships
+// (image-rs/image-png#744). Breaks if a version buffers another chunk ahead of `IDAT`
 fn walk_png_chunks(bytes: &[u8]) -> Result<PngChunks, BrokenImage> {
     let mut found = PngChunks {
         reaches_image_data: false,
@@ -993,12 +1003,12 @@ fn has_png_crc(bytes: &[u8], at: usize, len: usize) -> Option<bool> {
     Some(crc32fast::hash(summed).to_be_bytes() == crc)
 }
 
-// zune-jpeg 0.5.16-rc3 keeps the components of a scan private and does not tell which path a file takes, so a walk of
-// the markers up to the first scan finds a multi-scan file, and a walk that does not reach a scan counts the file as
-// multi-scan. The walk finds the markers as `decode_headers` does, which skips every FF and 00 after an FF, takes a
-// marker only when the byte before it is FF, and reads a length after every marker ahead of the scan. The multi-scan
-// mark leaves once the crate tells which path a file takes, as etemesi254/zune-image#549 asks and the
-// `buffers_all_coefficients` of the pull request #550 adds, both open since 2026-11-26
+// @WORKAROUND zune-jpeg 0.5.16-rc3 keeps the components of a scan private and does not tell which path a file takes, so a
+// walk of the markers up to the first scan finds a multi-scan file, and a walk that does not reach a scan counts the file
+// as multi-scan. The walk finds the markers as `decode_headers` does, which skips every FF and 00 after an FF, takes a
+// marker only when the byte before it is FF, and reads a length after every marker ahead of the scan.
+// Remove the multi-scan mark once `buffers_all_coefficients` ships (etemesi254/zune-image#550).
+// Breaks if `decode_headers` finds the markers another way, which lets a file past the count of its memory
 //
 // @SECURITY `decode_headers` took 1.42 s on 931,840 DHT tables, 79 ms on 4.2 M minimal APPn and 69 ms on 16 MiB of fill
 // bytes it reads one at a time. An honest file defines up to 8 Huffman tables and 4 quantization tables and carries
@@ -1126,9 +1136,11 @@ fn parse_quant_table_len(body: &[u8]) -> Option<usize> {
     (head & !JPEG_TABLE_HEAD_BITS == 0 && len <= body.len()).then_some(len)
 }
 
-// image-webp 0.2.4 allocates the planes of a lossy frame from the size in its bitstream before it compares that size
-// with the canvas, so a canvas of 1 by 1 around a frame of 16,383 by 16,383 passes every limit of the header. The check
-// of the frames leaves once the crate compares first or bounds the planes by a limit of memory (image-rs/image-webp#211)
+// @WORKAROUND image-webp 0.2.4 allocates the planes of a lossy frame from the size in its bitstream before it compares
+// that size with the canvas, so a canvas of 1 by 1 around a frame of 16,383 by 16,383 passes every limit of the header.
+// Remove the check of the frames once the crate compares first (image-rs/image-webp#186 or #205) or bounds the planes by
+// a limit of memory (#211).
+// Breaks if a version finds its frames another way, which lets such a frame past the check
 //
 // @SECURITY `WebPDecoder::new` enters every chunk in a map, which took 42.6 ms on 2.1 M empty EXIF chunks and 12 ms on
 // 524 K frames. An honest animation holds frames by the thousand and few other chunks, so the two count apart. The
@@ -1191,9 +1203,10 @@ fn parse_riff_chunk(bytes: &[u8], at: usize) -> Option<RiffChunk<'_>> {
     })
 }
 
-// `read_frame` of image-webp 0.2.5 reads the sub-chunks of a frame from the file past the header of its `ANMF`, each
-// cut by its own length, decodes the first one, and after an `ALPH` the next one as VP8 whatever its name. A VP8 of
-// another size than its `ANMF` panics there (image-rs/image-webp#182)
+// @WORKAROUND `read_frame` of image-webp 0.2.4 and 0.2.5 reads the sub-chunks of a frame from the file past the header
+// of its `ANMF`, each cut by the length in its header, decodes the first one, and after an `ALPH` the next one as VP8
+// whatever its name. A VP8 of another size than its `ANMF` panics there (image-rs/image-webp#182).
+// Remove once image-rs/image-webp#186 or #205 ships
 fn parse_anmf_frame_size(bytes: &[u8], anmf: usize) -> Result<Option<[u32; 2]>, BrokenImage> {
     let header = anmf.saturating_add(CHUNK_HEADER_BYTES);
     let Some(first) = parse_riff_chunk(bytes, header.saturating_add(ANMF_HEADER_BYTES)) else {
@@ -1281,8 +1294,9 @@ fn parse_webp_prefix_size(bytes: &[u8]) -> PrefixSize {
     let first = parse_riff_chunk(bytes, RIFF_HEADER_BYTES);
     let size = first.and_then(|chunk| match &chunk.kind {
         b"VP8X" => parse_vp8x_canvas(chunk.payload),
-        // image-webp 0.2.4 reads the sides of a simple VP8L as `(1 + field) & 0x3FFF`, so a field of 0x3FFF gives a side
-        // of 0, which its header refuses
+        // @WORKAROUND image-webp 0.2.4 reads the sides of a simple VP8L as `(1 + field) & 0x3FFF`, so a field of 0x3FFF
+        // gives a side of 0, which its header refuses. Remove with image-webp 0.2.5, which reads that side as 16,384.
+        // Breaks there if it stays, since nak then refuses such a picture
         b"VP8L" => parse_vp8l_size(chunk.payload).map(|sides| sides.map(|side| side & WEBP_SIDE_BITS)),
         _ => parse_frame_size(chunk.kind, chunk.payload),
     });
@@ -1480,6 +1494,9 @@ fn decode_jpeg(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
 // DHT the crate reads past the first scan starts at an FF C4 there, so the tables it would parse behind every such FF C4
 // bound what it parses, on top of the tables ahead of the scan. A segment that runs past the file is one the crate fails
 // to read
+//
+// @WORKAROUND zune-jpeg 0.5.16-rc3 builds each of those tables. Remove once a release carries etemesi254/zune-image#559,
+// which keeps one per slot
 fn validate_jpeg_tables(bytes: &[u8], markers: &JpegMarkers) -> Result<(), BrokenImage> {
     let Some(scan_start) = markers.scan_start else {
         return Ok(());

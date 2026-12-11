@@ -42,8 +42,8 @@ getrandom = { version = "0.3.4", default-features = false }
 rustc-demangle = "0.1.28"
 
 # Networking and transport
-# quinn-proto 0.11.19 with quinn-rs/quinn#3040, the backport of #3032 that adds RecvStream::set_window. The git source
-# goes once a 0.11 release carries it.
+# @WORKAROUND quinn-proto 0.11.19 lacks RecvStream::set_window, so the git source is quinn-rs/quinn#3040, the backport of
+# #3032. Remove once a 0.11 release carries it. Until then crates.io refuses nak-transport, nakd and nak-host.
 quinn-proto = { git = "https://github.com/quinn-rs/quinn", rev = "6cbe088396c45e7e443295966b463814d467f90a", default-features = false, features = ["rustls-ring", "bloom"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
@@ -77,8 +77,8 @@ libc = { version = "0.2.191", default-features = false }
 x11rb = { version = "0.13.2", default-features = false }
 
 [patch.crates-io]
-# winit 0.30.13 with rust-windowing/winit#4783, which puts the input serial on xdg-activation tokens so GNOME raises the
-# browser. The patch goes once a 0.30 release carries it.
+# @WORKAROUND winit 0.30.13 leaves the input serial out of xdg-activation tokens, so GNOME does not raise the browser of a
+# link. The patch is rust-windowing/winit#4783. Remove once a 0.30 release carries it.
 winit = { git = "https://github.com/rust-windowing/winit", rev = "e43311ecc717f5f74c2d0a958e6e4e16171ec075" }
 
 [workspace.lints.rust]

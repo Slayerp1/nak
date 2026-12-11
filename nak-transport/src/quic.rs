@@ -111,8 +111,10 @@ fn wrap_client_tls(tls: Arc<rustls::ClientConfig>) -> ClientConfig {
     config
 }
 
-// @PERF `quinn-proto 0.11.19` fills each period filter as a set and rebuilds it as a Bloom filter under its lock, so one
-// shared log of a large server stalls every worker for seconds, and shards of a fixed size keep that switch short
+// @WORKAROUND `quinn-proto 0.11.19` fills each period filter as a set and rebuilds it as a Bloom filter under its lock,
+// so one shared log of a large server stalls every worker for seconds, and shards of a fixed size keep that switch short.
+// Remove once `BloomTokenLog` starts as a filter.
+// Breaks if `quinn-proto` keeps the high 64 bits of the nonce, which pick the shard, since its entries then collide
 struct ShardedTokenLog {
     shards: Box<[BloomTokenLog]>,
 }

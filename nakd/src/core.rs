@@ -2521,6 +2521,11 @@ struct Backends {
     upstreams: Arc<Upstreams>,
 }
 
+// @WORKAROUND `quinn-proto 0.11.19` does not tell how many bytes of a stream wait for an acknowledgement, so each chunk
+// counts itself until `quinn-proto` drops it. Remove `unacked_bytes` once it does.
+// Breaks if `quinn-proto` copies the chunks it is given, which ends the counts early, so a peer that withholds its
+// acknowledgements passes the memory limit and the send deadline.
+// Could try `send_buffered` of quinn-rs/quinn#3036 for the memory, which counts the slices of the catalog too
 struct TrackedBytes {
     bytes: Bytes,
     memory: Option<Arc<AtomicUsize>>,

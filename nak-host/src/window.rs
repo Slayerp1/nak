@@ -289,8 +289,11 @@ impl ApplicationHandler for App {
         }
     }
 
-    // The tick of the vblank clock arrives here too, and winit sends no about_to_wait while Windows runs the modal loop of
-    // a move or a resize of the window, so the redraw that waits for the tick goes from here
+    // The tick of the vblank clock arrives here too.
+    // @WORKAROUND winit 0.30.13 does not send about_to_wait while Windows runs the modal loop of a move or a resize of
+    // the window, so the redraw that waits for the tick goes from here.
+    // Remove once winit sends it there.
+    // Breaks if winit holds user events back in that loop too, which stops every animation during a move or a resize
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         let Some(size) = self.window_size() else {
             return;
@@ -528,7 +531,9 @@ impl App {
         if frame.cycle_present_mode
             && let Some(window) = &self.window
         {
-            // A Wayland surface seldom has IMMEDIATE, so the MAILBOX after FIFO is unlocked and the next press paces it again
+            // @WORKAROUND GNOME 48 does not offer wp_tearing_control_v1, so its surfaces lack IMMEDIATE. The MAILBOX
+            // after FIFO is unlocked, and the next press paces it again. Remove once the oldest GNOME that nak supports
+            // offers it
             if is_wayland && !self.present_mode_is_automatic && renderer.is_mailbox_mode() {
                 self.present_mode_is_automatic = true;
             } else {
@@ -888,7 +893,8 @@ impl App {
         if now < draw_at {
             return Some(draw_at);
         }
-        // A redraw that winit is free to deliver arrives before the next call, so the second call finds only a held one
+        // @WORKAROUND winit 0.30.13 delivers a redraw it does not hold ahead of the next about_to_wait, so the second
+        // call finds only a held one. Remove with HeldRedraw. Breaks if the redraw comes later, which can draw one twice
         if !mem::replace(&mut self.held_redraw.is_held, true) {
             return Some(now);
         }
@@ -912,7 +918,10 @@ impl App {
         !PACES_REDRAW && !self.is_x11
     }
 
-    // The present of NVIDIA in FIFO blocks the main thread while the window is hidden and an earlier frame waits for its answer
+    // @WORKAROUND The FIFO present of NVIDIA 550 blocks the main thread while the window is hidden and an earlier frame
+    // waits for its answer, so FIFO keeps one frame per answer. A fixed driver does not remove it, since old drivers stay
+    // in use. Breaks if a driver blocks MAILBOX the same way, which freezes a minimized window.
+    // Could try FIFO without the frame callback on a driver that uses wp_fifo_v1, which GNOME 48 offers
     fn can_start_ahead(&self) -> bool {
         self.is_wayland() && (self.renderer.as_ref()).is_some_and(|renderer| !renderer.uses_fifo())
     }
@@ -921,7 +930,8 @@ impl App {
         self.can_start_ahead() && !self.present_mode_is_automatic
     }
 
-    // The window class of winit redraws on a new size, so Windows sends a paint after the frame of a resize presented it
+    // @WORKAROUND The window class of winit 0.30.13 redraws on a new size (CS_HREDRAW), so Windows sends a paint after the
+    // frame of a resize presented it. Remove once the class drops that style
     fn take_paint(&mut self, size: Option<PhysicalSize<u32>>) -> bool {
         (self.resize_frame_size.take()).is_none_or(|drawn| Some(drawn) != size)
     }
@@ -955,7 +965,9 @@ impl App {
         is_minimized
     }
 
-    // A minimized X11 window sends no event when it shows again, so the state is read again until it does
+    // @WORKAROUND winit 0.30.13 reads the state of an X11 window on a call and does not send an event when it changes, so
+    // a minimized window reads it again until it shows. Remove once winit sends one.
+    // Could try PropertyNotify over a separate x11rb connection, which drops the timer
     fn poll_minimized_property(&mut self, now: Instant) -> Option<Instant> {
         let poll_at = self.minimized_poll_at?;
         if now >= poll_at {
@@ -1058,10 +1070,14 @@ enum FrameKind {
     Ahead,
 }
 
-// @PERF winit holds the RedrawRequested of a Wayland window back until the compositor answers the last present with a
-// frame callback. The frame of nak and that answer can take longer than a refresh together, so one frame starts ahead of
-// the answer and the two overlap. From the first such frame on, the frames start one refresh apart until an answer comes
-// in time. The answers keep light frames in step with the compositor, so those wait for them
+// @WORKAROUND winit 0.30.13 holds the RedrawRequested of a Wayland window back until the compositor answers the last
+// present with a frame callback. The frame of nak and that answer can take longer than a refresh together, so one frame
+// starts ahead of the answer and the two overlap. From the first such frame on, the frames start one refresh apart until
+// an answer comes in time. The answers keep light frames in step with the compositor, so those wait for them.
+// Remove once winit lets a window draw ahead of its callback at the rate of the screen.
+// Breaks if winit sends a RedrawRequested ahead of the callback, since each one counts as an answer. The window then
+// draws faster than the screen, and a hidden one goes on drawing.
+// Could try the times of wp_presentation, which tell the phase of the screen and need a Wayland binding beside winit
 #[rustfmt::skip]
 #[derive(Default)]
 struct HeldRedraw {

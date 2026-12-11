@@ -150,9 +150,10 @@ mod os {
 
     pub(super) fn start_os_watchers(_wake: WakeProxy) {}
 
-    // Windows sends a change of the settings, a set clock, a resume and the start and end of the size loop to the window
-    // procedure with SendMessage, so the messages do not reach the msg hook of winit, which sees posted messages only. A
-    // sent message wakes the wait of the loop of winit, and the AboutToWait after it takes the change
+    // @WORKAROUND The msg hook of winit 0.30.13 sees posted messages only, and Windows sends a change of the settings, a
+    // set clock, a resume and the start and end of the size loop to the window procedure with SendMessage, so the window
+    // takes a subclass. A sent message wakes the wait of the loop of winit, and the AboutToWait after it takes the change.
+    // Remove once winit hands those messages over
     pub(super) fn watch_window_messages(window: RawWindowHandle) {
         let RawWindowHandle::Win32(handle) = window else {
             return;
@@ -350,15 +351,19 @@ mod os {
         Some([pointer.win_x.into(), pointer.win_y.into()])
     }
 
-    // On X11 winit 0.30.13 grants the request and announces a startup on the root window, which a browser that already runs
-    // does not end, so the launch cursor of the desktop would spin for about 15 seconds. Only a Wayland window asks
+    // @WORKAROUND On X11 winit 0.30.13 grants the request and announces a startup on the root window, which a browser
+    // that already runs does not end, so the launch cursor of the desktop would spin for about 15 seconds. Only a
+    // Wayland window asks. Remove once winit gives a token without that announcement
     pub(super) fn request_activation_token(window: &Window) -> bool {
         let is_wayland =
             (window.window_handle()).is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)));
         is_wayland && window.request_activation_token().is_ok()
     }
 
-    // winit 0.30.13 picks Wayland when WAYLAND_DISPLAY or WAYLAND_SOCKET is set and not empty, and X11 when DISPLAY is
+    // @WORKAROUND winit 0.30.13 panics at the start without libxkbcommon, and on X11 without libxkbcommon-x11, so nak looks
+    // for them first. winit picks Wayland when WAYLAND_DISPLAY or WAYLAND_SOCKET holds a value, and X11 when DISPLAY does.
+    // Remove once winit returns an error for a missing library.
+    // Breaks if winit opens another library or picks by another rule, which brings the panic back
     pub(super) fn check_display_libraries() -> Result<(), String> {
         let is_set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
         let is_x11 = !is_set("WAYLAND_DISPLAY") && !is_set("WAYLAND_SOCKET") && is_set("DISPLAY");

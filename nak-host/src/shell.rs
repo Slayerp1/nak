@@ -599,8 +599,8 @@ impl Shell {
             applied = true;
         }
         self.update_visibility();
-        // winit does not call about_to_wait while Windows runs the modal loop of a move or a resize of the window, so the
-        // hidden frame that an answer makes due goes from here
+        // @WORKAROUND winit 0.30.13 does not send about_to_wait in the modal loop of Windows (App::user_event), so the
+        // hidden frame that an answer makes due goes from here. Remove once winit sends it there
         if has_hidden_answer && self.dispatch_hidden_renders() {
             applied |= !self.is_window_hidden;
         }

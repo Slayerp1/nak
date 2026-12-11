@@ -2,10 +2,12 @@
 
 pub use os::{PACES_REDRAW, Pacer};
 
-// Windows leaves one way to pace redraws on MAILBOX. A FIFO swapchain puts an NVIDIA window on the DXGI path, where the
-// picture freezes after resizes. DwmFlush after a 4 ms frame makes the compositor late, and one frame in twenty never
-// reaches a 144 Hz screen. The vertical blank wait has no timeout, so a thread takes it and wakes the event loop on its
-// tick, and the main thread never sleeps after a present
+// @WORKAROUND Windows leaves one way to pace redraws on MAILBOX. A FIFO swapchain puts an NVIDIA window (drivers 610.88
+// and 621.14) on the DXGI path, where the picture freezes after resizes. DwmFlush after a 4 ms frame makes the compositor
+// late, and one frame in twenty does not reach a 144 Hz screen. The vertical blank wait does not take a timeout, so a
+// thread takes it and wakes the event loop on its tick, and the main thread does not sleep after a present.
+// A fixed driver does not remove it, since old drivers stay in use.
+// Breaks if D3DKMTWaitForVerticalBlankEvent fails, and the redraws then follow a timer off the vertical blank
 #[cfg(windows)]
 mod os {
     use std::mem;

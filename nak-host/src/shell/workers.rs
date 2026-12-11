@@ -227,8 +227,8 @@ fn take_next_job(queue: &Mutex<JobQueue>, job_ready: &Condvar) -> Option<RenderJ
     ignore_poison(job_ready.wait_while(queue, |queue| !queue.has_ready_job() && !queue.is_closed)).pop_front()
 }
 
-// @PERF The expiry is a thread that sleeps, because a timed receive on Windows rounds a wait of 1.5 ms up to
-// the 15.6 ms system tick
+// @WORKAROUND The timed receive of std on Windows rounds a wait of 1.5 ms up to the 15.6 ms system tick, so the expiry is
+// a thread that sleeps. Remove once recv_timeout waits as precisely as thread::sleep
 fn spawn_deadline_thread(replies: &Sender<WorkerReply>) -> Sender<DeadlineRequest> {
     let (requests, received) = mpsc::channel::<DeadlineRequest>();
     let replies = replies.clone();

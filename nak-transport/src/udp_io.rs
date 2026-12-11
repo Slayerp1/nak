@@ -142,8 +142,9 @@ impl UdpPort {
                 false
             }
             Err(error) => {
-                // @INVARIANT `quinn-udp 0.6.3` on Windows enables USO at bind time without resetting `max_gso_segments`
-                // when an adapter rejects segmented sends, so fall back to single datagrams on GSO errors
+                // @WORKAROUND `quinn-udp 0.6.3` returns the error of a batch that the adapter rejects and leaves the resend
+                // to the caller, and on Windows it keeps `max_gso_segments` at 512, so fall back to single datagrams.
+                // Remove the Linux half once quinn-rs/quinn#2724 ships, and the Windows half stays
                 if self.is_gso_error(&error)
                     && let Some(seg) = transmit.segment_size.filter(|&seg| seg > 0 && seg < bytes.len())
                 {

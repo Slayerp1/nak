@@ -32,7 +32,9 @@ const MATCH_RULES: [&str; 2] = [
 ];
 const FIRST_MATCH_SERIAL: u32 = 2;
 const FIRST_READ_SERIAL: u32 = FIRST_MATCH_SERIAL + MATCH_RULES.len() as u32;
-// GNOME 48 ships the portal 1.20, which has no reduced-motion, so the animation switch of GNOME stands in for it
+// @WORKAROUND The portal 1.20 of GNOME 48 lacks reduced-motion, so the animation switch of GNOME stands in for it.
+// Remove once the oldest GNOME that nak supports has it.
+// Breaks if GNOME renames enable-animations, which brings animations to a person who turned them off
 #[rustfmt::skip]
 const WATCHED: [(&str, &str); 4] = [
     (APPEARANCE,      "color-scheme"),

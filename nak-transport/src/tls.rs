@@ -154,8 +154,10 @@ impl fmt::Debug for ServerSessionStore {
 }
 
 impl StoresServerSessions for ServerSessionStore {
-    // Rejects new tickets once the delegation expires and caps every ticket at `delegation_not_after`,
-    // since resumed sessions reuse the leaf from the ticket.
+    // @WORKAROUND rustls 0.23.46 gives every stateful TLS 1.3 ticket 24 hours, and a resumed session reuses the leaf from
+    // its ticket, so the store rejects new tickets once the delegation expires and caps every ticket at
+    // `delegation_not_after`.
+    // Remove the cap once `quinn-proto` takes the rustls that sets the lifetime of a session (rustls/rustls#3457, #3459)
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
         let Some(now) = self.clock.unix_secs() else {
             return false;

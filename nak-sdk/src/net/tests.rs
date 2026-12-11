@@ -1952,6 +1952,7 @@ fn start_guest() -> Guest {
     crate::log::reset_statics();
     // @SAFETY the lock is held
     unsafe {
+        (&raw mut SQE_BUF).write([Sqe::default(); MAX_SQES as usize]);
         (&raw mut SQE_LEN).write(0);
         (&raw mut START_FRAME).write(None);
         (&raw mut FINISH_FRAME).write(None);

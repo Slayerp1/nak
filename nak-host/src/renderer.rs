@@ -692,8 +692,8 @@ impl Renderer {
         self.present_mode == vk::PresentModeKHR::MAILBOX
     }
 
-    pub fn has_fifo_swapchain(&self) -> bool {
-        self.swapchain_present_mode == vk::PresentModeKHR::FIFO
+    pub fn uses_fifo(&self) -> bool {
+        [self.present_mode, self.swapchain_present_mode].contains(&vk::PresentModeKHR::FIFO)
     }
 
     /// When the image store has something to free without a frame.
@@ -871,11 +871,17 @@ impl Renderer {
                 .filter(|mode| present_modes.contains(mode))
                 .collect();
             if !present_modes.contains(&self.present_mode) {
+                let is_immediate = self.present_mode == vk::PresentModeKHR::IMMEDIATE;
+                let fallback = if is_immediate && present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+                    vk::PresentModeKHR::MAILBOX
+                } else {
+                    vk::PresentModeKHR::FIFO
+                };
                 eprintln!(
-                    "nak: the surface has no {:?} present mode, FIFO is used",
+                    "nak: the surface has no {:?} present mode, {fallback:?} is used",
                     self.present_mode
                 );
-                self.present_mode = vk::PresentModeKHR::FIFO;
+                self.present_mode = fallback;
             }
         }
         Ok(())

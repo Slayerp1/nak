@@ -47,6 +47,10 @@ const RESIZE_AWAIT_WAKE: Duration = Duration::from_millis(100);
 const TITLE_INTERVAL: Duration = Duration::from_millis(250);
 const STALL_TIME: Duration = GPU_WAIT_TIMEOUT;
 const MINIMIZED_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const AHEAD_GPU_WAIT: Duration = Duration::from_millis(16);
+const UNLOCKED_ANSWER_LIMIT: Duration = Duration::from_millis(100);
+const MAX_UNANSWERED_FRAMES: u32 = 2;
+const QUARTER_DIVISOR: u32 = 4;
 
 pub struct VulkanStartup {
     pub base: Result<VulkanBase, RendererError>,
@@ -72,6 +76,7 @@ pub struct App {
     is_stalled                : bool,
     is_gpu_stalled            : bool,
     pending_redraw_since      : Option<Instant>,
+    held_redraw               : HeldRedraw,
     failure                   : Option<String>,
 
     title                     : String,
@@ -123,6 +128,7 @@ impl App {
             is_stalled: false,
             is_gpu_stalled: false,
             pending_redraw_since: None,
+            held_redraw: HeldRedraw::default(),
             failure: None,
             title,
             next_title: String::new(),
@@ -183,10 +189,16 @@ impl ApplicationHandler for App {
                 self.apply_resize(event_loop);
             }
             WindowEvent::RedrawRequested => {
-                self.pending_redraw_since = None;
-                let size = self.window_size();
-                if !self.update_minimized_property(Instant::now(), false) && self.take_paint(size) {
-                    self.draw(event_loop, FrameKind::Redraw);
+                let now = Instant::now();
+                let is_early = self.held_redraw.record_answer(now);
+                if is_early && self.can_start_ahead() && !self.is_unlocked() {
+                    self.pending_redraw_since.get_or_insert(now);
+                } else {
+                    self.pending_redraw_since = None;
+                    let size = self.window_size();
+                    if !self.update_minimized_property(now, false) && self.take_paint(size) {
+                        self.draw(event_loop, FrameKind::Redraw);
+                    }
                 }
             }
             WindowEvent::ThemeChanged(theme) => self.apply_environment(theme == Theme::Dark),
@@ -303,6 +315,7 @@ impl ApplicationHandler for App {
             self.request_arrival_redraw();
         }
         self.release_paced_redraw(now);
+        let held_wake = self.draw_held_redraw(event_loop, now);
         let pacer_wake = self.pacer.find_wake_time();
         let resize_wake = self.advance_resize_run(event_loop, now);
         let title_wake = self.update_title(now);
@@ -317,6 +330,7 @@ impl ApplicationHandler for App {
             .chain(title_wake)
             .chain(stall_wake)
             .chain(minimized_wake)
+            .chain(held_wake)
             .chain(pacer_wake)
             .chain(resource_wake)
             .min();
@@ -462,9 +476,12 @@ impl App {
         // free and leave the window with no frame and no request
         let wait_ns = if self.is_gpu_stalled {
             0
+        } else if kind == FrameKind::Ahead {
+            AHEAD_GPU_WAIT.as_nanos() as u64
         } else {
             GPU_WAIT_TIMEOUT.as_nanos() as u64
         };
+        let is_wayland = self.is_wayland();
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
@@ -472,8 +489,7 @@ impl App {
             FrameStart::Open(slot) => slot,
             FrameStart::NoSwapchain => return Ok(()),
             FrameStart::TimedOut => {
-                self.is_gpu_stalled = true;
-                self.set_window_state(self.is_minimized, true);
+                self.record_gpu_timeout(kind);
                 return Ok(());
             }
         };
@@ -501,8 +517,7 @@ impl App {
             .finish_frame(frame.primitive_count, wait_ns)
             .map_err(|error| error.to_string())?;
         if matches!(outcome, FrameOutcome::TimedOut) {
-            self.is_gpu_stalled = true;
-            self.set_window_state(self.is_minimized, true);
+            self.record_gpu_timeout(kind);
             return Ok(());
         }
         let has_frame_request = renderer.take_frame_request();
@@ -513,8 +528,13 @@ impl App {
         if frame.cycle_present_mode
             && let Some(window) = &self.window
         {
-            renderer.cycle_present_mode();
-            self.present_mode_is_automatic = PACES_REDRAW && renderer.is_mailbox_mode();
+            // A Wayland surface seldom has IMMEDIATE, so the MAILBOX after FIFO is unlocked and the next press paces it again
+            if is_wayland && !self.present_mode_is_automatic && renderer.is_mailbox_mode() {
+                self.present_mode_is_automatic = true;
+            } else {
+                renderer.cycle_present_mode();
+                self.present_mode_is_automatic = PACES_REDRAW && renderer.is_mailbox_mode();
+            }
             window.request_redraw();
         }
         if self.present_mode_is_automatic
@@ -528,7 +548,8 @@ impl App {
             renderer.set_present_mode(vk::PresentModeKHR::FIFO);
             self.present_mode_is_automatic = false;
         }
-        let present_mode = renderer.format_present_mode_name(PACES_REDRAW && self.present_mode_is_automatic);
+        let present_mode =
+            renderer.format_present_mode_name((PACES_REDRAW || is_wayland) && self.present_mode_is_automatic);
         let frame_us = calculate_elapsed_us(frame_started) - wait_us;
         match outcome {
             FrameOutcome::Presented => {
@@ -537,6 +558,9 @@ impl App {
                 let monitor = (self.window.as_ref()).and_then(|window| window.current_monitor());
                 let refresh_period = read_refresh_period(monitor.as_ref());
                 self.shell.update_render_deadlines(frame_us, gpu_us, refresh_period);
+                let [cpu_time, gpu_time] = [frame_us, gpu_us].map(|us| Duration::from_secs_f64(us.max(0.0) / 1e6));
+                let is_ahead = kind == FrameKind::Ahead;
+                (self.held_redraw).record_present(frame_started, cpu_time, gpu_time, refresh_period, is_ahead);
                 self.record_present(kind, frame_size, monitor.as_ref(), refresh_period);
                 self.finish_presented_frame(event_loop, frame_size);
             }
@@ -567,6 +591,14 @@ impl App {
             self.request_redraw();
         }
         Ok(())
+    }
+
+    // A hidden window can lack a free image for a frame ahead of the answer, and its RedrawRequested still waits in winit
+    fn record_gpu_timeout(&mut self, kind: FrameKind) {
+        if kind != FrameKind::Ahead {
+            self.is_gpu_stalled = true;
+            self.set_window_state(self.is_minimized, true);
+        }
     }
 
     // The opening frame does not count as a present of the pacer, so the second frame of startup draws at once
@@ -831,7 +863,7 @@ impl App {
     fn is_pacing(&self) -> bool {
         PACES_REDRAW
             && self.present_mode_is_automatic
-            && (self.renderer.as_ref()).is_some_and(|renderer| !renderer.has_fifo_swapchain())
+            && (self.renderer.as_ref()).is_some_and(|renderer| !renderer.uses_fifo())
     }
 
     // @INVARIANT A redraw asked for and not drawn within STALL_TIME stalls the window, and only a request while the window
@@ -844,6 +876,49 @@ impl App {
                 self.pending_redraw_since.get_or_insert_with(Instant::now);
             }
         }
+    }
+
+    // Returns the moment to look again at a redraw that winit holds back
+    fn draw_held_redraw(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Option<Instant> {
+        let Some(since) = self.pending_redraw_since.filter(|_| self.can_start_ahead()) else {
+            self.held_redraw.is_held = false;
+            return None;
+        };
+        let draw_at = self.held_redraw.find_draw_time(self.is_unlocked(), now)?;
+        if now < draw_at {
+            return Some(draw_at);
+        }
+        // A redraw that winit is free to deliver arrives before the next call, so the second call finds only a held one
+        if !mem::replace(&mut self.held_redraw.is_held, true) {
+            return Some(now);
+        }
+        self.held_redraw.is_held = false;
+        let presented_before = self.frames_presented;
+        self.pending_redraw_since = None;
+        self.draw(event_loop, FrameKind::Ahead);
+        if self.frames_presented == presented_before {
+            self.pending_redraw_since = Some(since);
+            self.held_redraw.unanswered_frames = MAX_UNANSWERED_FRAMES;
+            self.held_redraw.answered_at = None;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        self.pending_redraw_since?;
+        self.held_redraw.find_draw_time(self.is_unlocked(), now)
+    }
+
+    fn is_wayland(&self) -> bool {
+        !PACES_REDRAW && !self.is_x11
+    }
+
+    // The present of NVIDIA in FIFO blocks the main thread while the window is hidden and an earlier frame waits for its answer
+    fn can_start_ahead(&self) -> bool {
+        self.is_wayland() && (self.renderer.as_ref()).is_some_and(|renderer| !renderer.uses_fifo())
+    }
+
+    fn is_unlocked(&self) -> bool {
+        self.can_start_ahead() && !self.present_mode_is_automatic
     }
 
     // The window class of winit redraws on a new size, so Windows sends a paint after the frame of a resize presented it
@@ -980,6 +1055,70 @@ enum FrameKind {
     Opening,
     Resize,
     Redraw,
+    Ahead,
+}
+
+// @PERF winit holds the RedrawRequested of a Wayland window back until the compositor answers the last present with a
+// frame callback. The frame of nak and that answer can take longer than a refresh together, so one frame starts ahead of
+// the answer and the two overlap. From the first such frame on, the frames start one refresh apart until an answer comes
+// in time. The answers keep light frames in step with the compositor, so those wait for them
+#[rustfmt::skip]
+#[derive(Default)]
+struct HeldRedraw {
+    next_frame_at     : Option<Instant>,
+    refresh_period    : Duration,
+    answered_at       : Option<Instant>,
+    unanswered_frames : u32,
+    can_overlap       : bool,
+    is_late           : bool,
+    is_held           : bool,
+}
+
+impl HeldRedraw {
+    // Returns whether the redraw waits until the next frame is due. An input or a reply of a worker brings a redraw too,
+    // and only the early answer of a lone frame ends the frames ahead
+    fn record_answer(&mut self, now: Instant) -> bool {
+        let answered_frames = mem::take(&mut self.unanswered_frames);
+        let is_early = self.next_frame_at.is_some_and(|due| now < due);
+        self.answered_at = Some(now);
+        self.is_held = false;
+        self.is_late &= answered_frames != 1 || !is_early;
+        is_early && self.is_late
+    }
+
+    fn record_present(
+        &mut self,
+        started: Instant,
+        cpu_time: Duration,
+        gpu_time: Duration,
+        refresh_period: Duration,
+        is_ahead: bool,
+    ) {
+        let quarter = refresh_period / QUARTER_DIVISOR;
+        // A frame that starts a little after its due time keeps the next one due a whole refresh after that time
+        let due = (self.next_frame_at).filter(|&due| is_ahead && started.saturating_duration_since(due) < quarter);
+        self.next_frame_at = Some(due.unwrap_or(started) + refresh_period);
+        self.refresh_period = refresh_period;
+        self.unanswered_frames = self.unanswered_frames.saturating_add(1);
+        // A GPU that needs a whole refresh for a frame limits the rate, and a frame ahead adds its wait to the delay
+        self.can_overlap = cpu_time + gpu_time >= quarter && gpu_time < refresh_period;
+        self.is_late = self.can_overlap && (self.is_late || is_ahead);
+    }
+
+    // An unlocked window draws without a pause while the compositor answers, and the answers stop once it is hidden
+    fn find_draw_time(&self, is_unlocked: bool, now: Instant) -> Option<Instant> {
+        if is_unlocked {
+            let answered_at = self.answered_at?;
+            return (now.saturating_duration_since(answered_at) < UNLOCKED_ANSWER_LIMIT).then_some(now);
+        }
+        let can_start = self.can_overlap && self.unanswered_frames < MAX_UNANSWERED_FRAMES;
+        let due = self.next_frame_at.filter(|_| can_start)?;
+        Some(if self.is_late {
+            due
+        } else {
+            due + self.refresh_period / QUARTER_DIVISOR
+        })
+    }
 }
 
 #[rustfmt::skip]
@@ -1085,7 +1224,7 @@ fn calculate_resize_size(step: u32, scale_permille: u16) -> PhysicalSize<u32> {
 }
 
 // X11 has no Wayland frame callbacks, so animations, drags and pointer capture switch to FIFO there, while the frame
-// callbacks of Wayland pace every frame and keep it on MAILBOX
+// callbacks of Wayland pace its frames and keep it on MAILBOX
 fn should_pace_with_fifo(is_x11: bool, paces_redraw: bool, is_dragging: bool, has_capture: bool) -> bool {
     !PACES_REDRAW && is_x11 && (paces_redraw || is_dragging || has_capture)
 }
@@ -1258,6 +1397,75 @@ mod tests {
         run.record_resized(rounded);
         run.record_presented(rounded);
         assert_eq!(run.awaited_size, None);
+    }
+
+    // Catches a heavy animation on Wayland that waits for each answer of the compositor and misses refreshes, a second frame
+    // ahead of one answer, which draws on in a hidden window, a frame less than a refresh after one that went ahead, an
+    // input that ends the frames ahead, a light animation that goes ahead of answers that come in time, and a frame that
+    // waits behind another one on a GPU without time for both.
+    #[test]
+    fn one_frame_goes_ahead_of_a_late_answer_and_the_next_waits_for_its_refresh() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let period = Duration::from_millis(8);
+        let [heavy, light] = [4, 1].map(Duration::from_millis);
+        let mut held = HeldRedraw::default();
+        assert_eq!(held.find_draw_time(false, start), None);
+
+        held.record_present(start, heavy, Duration::ZERO, period, false);
+        assert_eq!(held.find_draw_time(false, start), Some(at(10)));
+        held.record_present(at(10), heavy, Duration::ZERO, period, true);
+        assert_eq!(held.find_draw_time(false, at(10)), None);
+
+        assert!(held.record_answer(at(12)));
+        assert_eq!(held.find_draw_time(false, at(12)), Some(at(18)));
+        held.record_present(at(19), heavy, Duration::ZERO, period, true);
+        assert_eq!(held.find_draw_time(false, at(19)), Some(at(26)));
+        held.record_present(at(26), heavy, Duration::ZERO, period, true);
+        assert_eq!(held.find_draw_time(false, at(26)), None);
+
+        assert!(held.record_answer(at(27)));
+        assert!(held.record_answer(at(28)));
+        assert_eq!(held.find_draw_time(false, at(28)), Some(at(34)));
+        held.record_present(at(34), heavy, Duration::ZERO, period, true);
+        assert!(!held.record_answer(at(40)));
+        held.record_present(at(40), heavy, Duration::ZERO, period, false);
+        assert_eq!(held.find_draw_time(false, at(40)), Some(at(50)));
+        assert!(!held.record_answer(at(90)));
+
+        held.record_present(at(90), heavy, Duration::ZERO, period, false);
+        held.record_present(at(100), light, Duration::ZERO, period, true);
+        assert!(!held.record_answer(at(101)));
+        held.record_present(at(101), light, Duration::ZERO, period, false);
+        assert_eq!(held.find_draw_time(false, at(101)), None);
+
+        assert!(!held.record_answer(at(110)));
+        held.record_present(at(110), light, heavy, period, false);
+        assert_eq!(held.find_draw_time(false, at(110)), Some(at(120)));
+        assert!(!held.record_answer(at(120)));
+        held.record_present(at(120), light, period, period, false);
+        assert_eq!(held.find_draw_time(false, at(120)), None);
+    }
+
+    // Catches an unlocked window that waits for the compositor, and a hidden one that draws on without an answer.
+    #[test]
+    fn an_unlocked_window_draws_at_once_while_the_compositor_answers() {
+        let start = Instant::now();
+        let mut held = HeldRedraw::default();
+        assert_eq!(held.find_draw_time(true, start), None);
+        held.record_answer(start);
+        for _ in 0..5 {
+            held.record_present(
+                start,
+                Duration::from_millis(1),
+                Duration::ZERO,
+                Duration::from_millis(8),
+                true,
+            );
+        }
+        let shown = start + UNLOCKED_ANSWER_LIMIT / 2;
+        assert_eq!(held.find_draw_time(true, shown), Some(shown));
+        assert_eq!(held.find_draw_time(true, start + UNLOCKED_ANSWER_LIMIT), None);
     }
 
     // Catches an X11 animation, drag or pointer capture left unpaced in MAILBOX, and a Wayland window that switches to

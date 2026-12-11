@@ -4,7 +4,7 @@ Thank you for your interest in contributing to NAK.
 
 ## PR vs Issue vs Discussion
 
-- **Open a PR directly** for bug fixes (Windows, Linux, Wayland, X11, GPU drivers), host UI/UX polish, tests, docs, and example `.nak` apps.
+- **Open a PR directly** for bug fixes (Windows, Linux, Wayland, X11, GPU drivers), host UI/UX polish, tests, docs.
 - **Open an Issue** for reproducible bugs you are not fixing yourself, scoped tasks, and concrete small proposals.
 - **Open a Discussion** for open-ended ideas, architecture questions, and larger feature proposals before writing code.
 

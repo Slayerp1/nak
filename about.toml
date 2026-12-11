@@ -27,3 +27,13 @@ checksum = "005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d"
 path = "LICENSE-other-bits"
 license = "ISC"
 checksum = "f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f"
+
+# @WORKAROUND quinn-proto 0.11.19 comes from git, where its LICENSE-MIT is a symlink, and a checkout on Windows turns the
+# symlink into a text file. Remove once Cargo.toml takes quinn-proto from crates.io.
+[quinn-proto.clarify]
+license = "MIT"
+
+[[quinn-proto.clarify.files]]
+path = "../LICENSE-MIT"
+license = "MIT"
+checksum = "4b2d0aca6789fa39e03d6738e869ea0988cceba210ca34ebb59c15c463e93a04"

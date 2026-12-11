@@ -105,6 +105,8 @@ polling 3.11.0
 portable-atomic 1.15.0
 quick-error 2.0.1
     Copyright (c) 2015 The quick-error Developers
+quinn-proto 0.11.19
+    Copyright (c) 2018 The quinn Developers
 quinn-udp 0.6.3
     Copyright (c) 2018 The quinn Developers
 rand 0.10.4
@@ -430,7 +432,6 @@ winit 0.30.13
 MIT License (MIT)
 
 libm 0.2.16
-quinn-proto 0.11.19
 windows-link 0.2.1
 windows-sys 0.52.0
 windows-sys 0.61.2

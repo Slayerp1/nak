@@ -11,6 +11,7 @@ pub mod files;
 pub mod fonts;
 pub mod install;
 pub mod pacer;
+pub mod picture_window;
 #[cfg(target_os = "linux")]
 mod portal;
 #[cfg(windows)]

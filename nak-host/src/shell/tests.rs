@@ -39,7 +39,7 @@ use crate::pages::pick_key_colors;
 use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record};
 use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
 use crate::pipeline::{build_guests, filter_primitives, find_sticky_bar, read_guest_elf};
-use crate::renderer::{ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
+use crate::renderer::{CLEAR_RGBA, ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
 use crate::sandbox::test_support::{
     DATA_PICTURE, NOP, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
@@ -366,6 +366,7 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
             staging: &mut staging,
             viewport_width: 1280,
             viewport_height: 800,
+            image_extent: [1280, 800],
             frame,
         };
         shell.render_frame(&mut slot)
@@ -392,6 +393,75 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
     let mut shell_scratch = vec![GpuPrimitive::default(); SHELL_PRIMITIVES];
     let shell_primitives = shell.solve_shell(1280, 800, &mut shell_scratch).emitted_primitives;
     assert_eq!(frame.primitive_count, view_primitives + shell_primitives);
+}
+
+// Catches a part of the image past the window that does not follow the View beside it, which flashes in another color at the
+// right or the bottom while the window resizes, and a page without an opaque background that leaves its own there.
+#[test]
+fn past_the_window_the_image_continues_the_background_of_the_view_at_that_edge() {
+    const COLORS: [u32; MAX_VIEWS] = [0xF973_16FF, 0x0D94_88FF, 0x7E22_CE80, 0xFDE6_8AFF];
+    let clear = u32::from_be_bytes(CLEAR_RGBA);
+    let files = GuestFiles::write("edges", MAX_VIEWS);
+    for (path, bg_color) in files.paths.iter().zip(COLORS) {
+        let root = UiElement {
+            parent_index: u32::MAX,
+            bg_color,
+            ..UiElement::default()
+        };
+        fs::write(path, build_static_frame_image(&[root], "")).unwrap();
+    }
+    let open = |index: usize| View::open_file(&files.paths[index], ROOT_ROUTE).unwrap();
+    let layouts = [(1, 1), (2, 2), (3, 5), (4, 1)];
+    let layouts = layouts
+        .iter()
+        .flat_map(|&(views, splits)| (0..splits).map(move |split| (views, split)));
+    for ((view_count, split), shows_bars) in layouts.flat_map(|layout| [(layout, false), (layout, true)]) {
+        let case = format!("{view_count} views, split {split}, bars {shows_bars}");
+        let mut shell = Shell::new(open(0));
+        shell.settings.values.always_shows_address_bar = shows_bars;
+        (shell.tab_mut().views).extend((1..view_count).map(open));
+        for _ in 0..split {
+            shell.tab_mut().cycle_split(false);
+        }
+        for index in 0..view_count {
+            shell.tab_mut().active_view = index;
+            shell.render_opening_frame(1280, 800);
+        }
+        let mut buffers = FrameBuffers::new();
+        buffers.image_extent = Some([2560, 1440]);
+        let frame = buffers.draw(&mut shell);
+        let drawn = &buffers.primitives[..frame.primitive_count];
+        let find_color = |x: i32, y: i32| {
+            let holds = |primitive: &&GpuPrimitive| {
+                let [min, max] = [primitive.clip_min_xy, primitive.clip_max_xy].map(|xy| [xy & 0xFFFF, xy >> 16]);
+                let is_inside = |axis: usize, at: i32| (min[axis] as i32..max[axis] as i32).contains(&at);
+                is_inside(0, x) && is_inside(1, y)
+            };
+            drawn
+                .iter()
+                .rev()
+                .find(holds)
+                .map_or(clear, |primitive| primitive.bg_color)
+        };
+        let rects = shell.calculate_view_rects();
+        let rects = &rects[..view_count];
+        let find_expected = |x: i32, y: i32| {
+            let index = rects.iter().position(|rect| rect.contains(x, y)).unwrap();
+            let is_opaque = COLORS[index] & 0xFF == 0xFF;
+            if is_opaque { COLORS[index] } else { clear }
+        };
+        for y in [100, 700, 799] {
+            assert_eq!(find_color(2000, y), find_expected(1279, y), "right at {y}, {case}");
+        }
+        for x in [100, 600, 1200, 1279] {
+            assert_eq!(find_color(x, 1400), find_expected(x, 799), "below at {x}, {case}");
+        }
+        assert_eq!(find_color(2500, 1400), find_expected(1279, 799), "the corner, {case}");
+        assert_eq!(find_color(2000, 5), clear, "right of the window bar, {case}");
+        for rect in rects.iter().filter(|rect| shows_bars && rect.max_x == 1280) {
+            assert_eq!(find_color(2000, rect.min_y - 5), clear, "right of a view bar, {case}");
+        }
+    }
 }
 
 // Catches a full staging slot that fails the pane whose picture no longer fits, a picture primitive drawn with no image
@@ -741,6 +811,7 @@ fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
         staging: &mut staging,
         viewport_width: 1280,
         viewport_height: 800,
+        image_extent: [1280, 800],
         frame: 1,
     };
     shell.render_frame(&mut slot);
@@ -2407,6 +2478,7 @@ fn a_drag_selects_page_text_or_a_devtools_row_and_each_press_clears_the_other() 
         staging: &mut staging,
         viewport_width: 1280,
         viewport_height: 800,
+        image_extent: [1280, 800],
         frame: 1,
     };
     shell.render_frame(&mut slot);
@@ -11852,12 +11924,13 @@ fn a_change_of_a_setting_leaves_an_open_catalog_solved() {
 
 #[rustfmt::skip]
 struct FrameBuffers {
-    primitives  : Vec<GpuPrimitive>,
-    glyph_pages : Vec<u8>,
-    images      : ImageTable,
-    staging     : Vec<u8>,
-    frame       : u64,
-    started     : Instant,
+    primitives   : Vec<GpuPrimitive>,
+    glyph_pages  : Vec<u8>,
+    images       : ImageTable,
+    staging      : Vec<u8>,
+    image_extent : Option<[u32; 2]>,
+    frame        : u64,
+    started      : Instant,
 }
 
 impl FrameBuffers {
@@ -11868,6 +11941,7 @@ impl FrameBuffers {
             glyph_pages: vec![0u8; GLYPH_PAGE_PAIR_BYTES],
             images: build_image_table(),
             staging: vec![0u8; STAGING_BYTES],
+            image_extent: None,
             frame: 0,
             started: Instant::now(),
         }
@@ -11890,6 +11964,7 @@ impl FrameBuffers {
             staging: &mut self.staging,
             viewport_width,
             viewport_height,
+            image_extent: self.image_extent.unwrap_or([viewport_width, viewport_height]),
             frame: self.frame,
         };
         let frame = shell.render_frame(&mut slot);

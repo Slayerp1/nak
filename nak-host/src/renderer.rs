@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ash::{Device, Entry, Instance, ext, khr, vk};
 use bytemuck::{Pod, Zeroable};
+use winit::dpi::PhysicalSize;
 use winit::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 #[cfg(unix)]
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
@@ -19,6 +20,7 @@ use winit::window::Window;
 
 use crate::glyphs::GLYPH_PAGE_PAIR_BYTES;
 use crate::gpu_primitive::GpuPrimitive;
+use crate::os::picture_window::PictureWindow;
 use crate::os::startup::StartupTimer;
 use crate::sandbox;
 use crate::view::{calculate_elapsed_us, calculate_us_between};
@@ -159,6 +161,7 @@ pub struct FrameSlot<'a> {
     pub staging         : &'a mut [u8],
     pub viewport_width  : u32,
     pub viewport_height : u32,
+    pub image_extent    : [u32; 2],
     pub frame           : u64,
 }
 
@@ -406,7 +409,7 @@ impl VulkanBase {
         Ok(())
     }
 
-    fn build_frame_slot(&mut self, slot: usize, extent: vk::Extent2D) -> FrameSlot<'_> {
+    fn build_frame_slot(&mut self, slot: usize, extent: vk::Extent2D, image_extent: vk::Extent2D) -> FrameSlot<'_> {
         // @PERF The primitives are written straight into the mapped ring slot. Five points keep it fast.
         // (1) The slot is write-combining memory, behind PCIe when it sits in the BAR. One read from the BAR
         //     costs 1 to 2 µs at Gen1, so the solver never reads the slot back. It only writes and keeps the
@@ -438,6 +441,7 @@ impl VulkanBase {
             staging: staging_slot_mut(staging, slot),
             viewport_width: extent.width,
             viewport_height: extent.height,
+            image_extent: [image_extent.width, image_extent.height],
             frame,
         }
     }
@@ -586,6 +590,7 @@ impl Drop for VulkanBase {
 #[rustfmt::skip]
 pub struct Renderer {
     base                    : VulkanBase,
+    picture_window          : Option<PictureWindow>,
     window                  : Arc<Window>,
 
     surface_loader          : khr::surface::Instance,
@@ -597,7 +602,10 @@ pub struct Renderer {
     render_finished         : Vec<vk::Semaphore>,
     format                  : vk::SurfaceFormatKHR,
     extent                  : vk::Extent2D,
+    image_extent            : vk::Extent2D,
     swapchain_is_stale      : bool,
+    has_resized             : bool,
+    swapchain_count         : u64,
 
     present_mode            : vk::PresentModeKHR,
     swapchain_present_mode  : vk::PresentModeKHR,
@@ -620,9 +628,18 @@ impl Renderer {
     ) -> Result<Self, RendererError> {
         let surface_loader = khr::surface::Instance::new(&base.entry, &base.instance);
         let swapchain_loader = khr::swapchain::Device::new(&base.instance, &base.device);
-        let surface = timer.time_call("surface", || create_surface(&base.entry, &base.instance, &window))?;
+        let raw_window = window.window_handle().map_err(RendererError::WindowHandle)?.as_raw();
+        let picture_window = PictureWindow::create(
+            raw_window,
+            calculate_picture_size(&window, vk::Extent2D::default()),
+            CLEAR_RGBA,
+        );
+        let surface = timer.time_call("surface", || {
+            create_surface(&base.entry, &base.instance, &window, picture_window.as_ref())
+        })?;
         let mut renderer = Self {
             base,
+            picture_window,
             window,
             surface_loader,
             surface,
@@ -633,7 +650,10 @@ impl Renderer {
             render_finished: Vec::new(),
             format: vk::SurfaceFormatKHR::default(),
             extent: vk::Extent2D::default(),
+            image_extent: vk::Extent2D::default(),
             swapchain_is_stale: true,
+            has_resized: false,
+            swapchain_count: 0,
             present_mode,
             swapchain_present_mode: present_mode,
             supported_present_modes: Vec::new(),
@@ -650,8 +670,12 @@ impl Renderer {
         Ok(renderer)
     }
 
-    pub fn mark_swapchain_stale(&mut self) {
-        self.swapchain_is_stale = true;
+    pub fn mark_resized(&mut self) {
+        self.has_resized = true;
+    }
+
+    pub fn swapchain_count(&self) -> u64 {
+        self.swapchain_count
     }
 
     pub fn set_present_mode(&mut self, mode: vk::PresentModeKHR) {
@@ -726,6 +750,9 @@ impl Renderer {
     // @INVARIANT Every wait for the GPU of a frame ends after `wait_ns`, so a GPU that waits for an image the compositor
     // never releases stalls the window and leaves the event loop running
     pub fn start_frame(&mut self, wait_ns: u64) -> Result<FrameStart<'_>, RendererError> {
+        if self.has_resized && !self.fit_window() {
+            return Ok(FrameStart::NoSwapchain);
+        }
         if self.swapchain_is_stale {
             if !self.recreate_swapchain(wait_ns)? {
                 return Ok(FrameStart::TimedOut);
@@ -750,7 +777,7 @@ impl Renderer {
             let last_submit = base.next_submit - 1;
             (base.images).resize_staging(&base.device, slot_bytes, last_submit, now)?;
         }
-        let frame_slot = self.base.build_frame_slot(slot, self.extent);
+        let frame_slot = self.base.build_frame_slot(slot, self.extent, self.image_extent);
         self.slot_is_open = true;
         Ok(FrameStart::Open(frame_slot))
     }
@@ -887,6 +914,28 @@ impl Renderer {
         Ok(())
     }
 
+    fn fit_window(&mut self) -> bool {
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return false;
+        }
+        match &self.picture_window {
+            Some(_) if size.width <= self.image_extent.width && size.height <= self.image_extent.height => {
+                self.extent = vk::Extent2D {
+                    width: size.width,
+                    height: size.height,
+                };
+            }
+            Some(picture_window) => {
+                picture_window.resize(calculate_picture_size(&self.window, self.image_extent));
+                self.swapchain_is_stale = true;
+            }
+            None => self.swapchain_is_stale = true,
+        }
+        self.has_resized = false;
+        true
+    }
+
     // Returns false when the GPU still ran the last frames after `wait_ns`, and leaves the swapchain stale then
     fn recreate_swapchain(&mut self, wait_ns: u64) -> Result<bool, RendererError> {
         // @SAFETY The last frame finished before the per image objects and the old swapchain are destroyed
@@ -895,7 +944,15 @@ impl Renderer {
                 .surface_loader
                 .get_physical_device_surface_capabilities(self.base.physical_device, self.surface)
                 .map_err(fail_in("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))?;
-            let extent = choose_extent(&capabilities, self.window.inner_size());
+            let window_size = self.window.inner_size();
+            let image_extent = choose_extent(&capabilities, window_size);
+            let extent = match self.picture_window {
+                Some(_) => vk::Extent2D {
+                    width: window_size.width.min(image_extent.width),
+                    height: window_size.height.min(image_extent.height),
+                },
+                None => image_extent,
+            };
             if extent.width == 0 || extent.height == 0 {
                 return Ok(true);
             }
@@ -926,7 +983,7 @@ impl Renderer {
                 .min_image_count((capabilities.min_image_count + 1).min(max_images))
                 .image_format(self.format.format)
                 .image_color_space(self.format.color_space)
-                .image_extent(extent)
+                .image_extent(image_extent)
                 .image_array_layers(1)
                 .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
                 .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -953,6 +1010,8 @@ impl Renderer {
                 self.render_finished.push(semaphore);
             }
             self.extent = extent;
+            self.image_extent = image_extent;
+            self.swapchain_count += 1;
         }
         self.swapchain_is_stale = false;
         Ok(true)
@@ -1060,7 +1119,7 @@ impl Renderer {
             self.base.record_draw(
                 command_buffer,
                 self.image_views[image_index],
-                self.extent,
+                self.image_extent,
                 slot,
                 instance_count,
             );
@@ -1135,8 +1194,22 @@ fn ring_slot_mut(ring: &mut MappedBuffer, slot: usize) -> &mut [GpuPrimitive] {
     }
 }
 
+fn calculate_picture_size(window: &Window, image_extent: vk::Extent2D) -> PhysicalSize<u32> {
+    let size = window.inner_size();
+    let monitor_size = window.current_monitor().map_or(size, |monitor| monitor.size());
+    PhysicalSize::new(
+        size.width.max(monitor_size.width).max(image_extent.width),
+        size.height.max(monitor_size.height).max(image_extent.height),
+    )
+}
+
 #[cfg(windows)]
-fn create_surface(entry: &Entry, instance: &Instance, window: &Window) -> Result<vk::SurfaceKHR, RendererError> {
+fn create_surface(
+    entry: &Entry,
+    instance: &Instance,
+    window: &Window,
+    picture_window: Option<&PictureWindow>,
+) -> Result<vk::SurfaceKHR, RendererError> {
     let RawWindowHandle::Win32(handle) = window.window_handle().map_err(RendererError::WindowHandle)?.as_raw() else {
         return Err(RendererError::UnsupportedWindowSystem);
     };
@@ -1145,14 +1218,19 @@ fn create_surface(entry: &Entry, instance: &Instance, window: &Window) -> Result
     };
     let info = vk::Win32SurfaceCreateInfoKHR::default()
         .hinstance(hinstance.get())
-        .hwnd(handle.hwnd.get());
+        .hwnd(picture_window.map_or(handle.hwnd.get(), PictureWindow::hwnd));
     let loader = khr::win32_surface::Instance::new(entry, instance);
     // @SAFETY The HWND belongs to a window that the renderer keeps alive until the surface is destroyed
     unsafe { loader.create_win32_surface(&info, None) }.map_err(fail_in("vkCreateWin32SurfaceKHR"))
 }
 
 #[cfg(unix)]
-fn create_surface(entry: &Entry, instance: &Instance, window: &Window) -> Result<vk::SurfaceKHR, RendererError> {
+fn create_surface(
+    entry: &Entry,
+    instance: &Instance,
+    window: &Window,
+    _picture_window: Option<&PictureWindow>,
+) -> Result<vk::SurfaceKHR, RendererError> {
     let display = window.display_handle().map_err(RendererError::WindowHandle)?.as_raw();
     let handle = window.window_handle().map_err(RendererError::WindowHandle)?.as_raw();
     // @SAFETY The display and the window belong to a window that the renderer keeps alive until the surface is destroyed

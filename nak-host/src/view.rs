@@ -875,6 +875,11 @@ impl View {
         self.solver.elements().len()
     }
 
+    pub fn background_color(&self) -> Option<u32> {
+        let root = self.solver.elements().first()?;
+        (root.bg_color & 0xFF == 0xFF).then_some(root.bg_color)
+    }
+
     pub fn find_hot_id(&self, pointer_x: i32, pointer_y: i32) -> u64 {
         self.solver.find_hot_id(pointer_x, pointer_y)
     }

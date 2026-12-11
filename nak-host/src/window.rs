@@ -353,6 +353,12 @@ impl Drop for App {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        // @INVARIANT The window leaves the screen before its swapchain, which would show the background of its picture
+        // window for a frame
+        if self.window.is_some() {
+            self.set_cloaked(true);
+            desktop::wait_for_composition();
+        }
     }
 }
 
@@ -461,7 +467,7 @@ impl App {
     fn apply_resize(&mut self, event_loop: &ActiveEventLoop) {
         self.resizes += 1;
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.mark_swapchain_stale();
+            renderer.mark_resized();
         }
         if desktop::DRAWS_IN_RESIZE {
             self.draw(event_loop, FrameKind::Resize);
@@ -667,7 +673,8 @@ impl App {
         let scale_permille = self.shell.scale_permille();
         let run = self.resize_run.as_mut().filter(|_| !event_loop.exiting())?;
         if now >= run.ends_at {
-            run.print(self.resizes);
+            let swapchains = self.renderer.as_ref().map_or(0, Renderer::swapchain_count);
+            run.print(self.resizes, swapchains);
             event_loop.exit();
             return None;
         }
@@ -1224,12 +1231,13 @@ impl ResizeRun {
         }
     }
 
-    fn print(&self, resizes: u64) {
+    fn print(&self, resizes: u64, swapchains: u64) {
         let sizes_requested = self.requested_sizes.saturating_sub(1);
         let resizes_drawn = self.resizes_before.map_or(0, |before| resizes - before);
         print_to_parent_console(|_| {
             eprintln!("sizes_requested\t{sizes_requested}");
             eprintln!("resizes_drawn\t{resizes_drawn}");
+            eprintln!("swapchains_built\t{swapchains}");
         });
     }
 }

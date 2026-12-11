@@ -62,6 +62,7 @@ use devtools::{
     DEVTOOLS_CORNER, DEVTOOLS_EDGES, DEVTOOLS_LEFT_EDGE, DEVTOOLS_TABS, DEVTOOLS_TOP_EDGE, DevTools, DevToolsDrag,
     DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, format_hex, write_devtools, write_inspector_boxes,
 };
+use edges::write_edge_boxes;
 use guest_input::{Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode};
 use nak_abi::element::{
     CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE,
@@ -94,6 +95,7 @@ use workers::RenderWorkers;
 
 mod decode_threads;
 mod devtools;
+mod edges;
 mod guest_input;
 mod shortcuts;
 mod tab;
@@ -968,8 +970,13 @@ impl Shell {
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
             view.clear_immediate_input();
         }
+        let [window, image] = [[window_w, window_h], slot.image_extent]
+            .map(|[width, height]| ClipRect::from_viewport(0, 0, clamp_to_i32(width), clamp_to_i32(height)));
+        let views = (rects.into_iter().zip(&self.tab().views))
+            .filter_map(|(rect, view)| view.background_color().map(|color| (rect, color)));
+        let edge_boxes = write_edge_boxes(&mut slot.primitives[total_primitives..], window, image, views);
         ShellFrame {
-            primitive_count: total_primitives,
+            primitive_count: total_primitives + edge_boxes,
             exit_requested: false,
             cursor: self.shown_cursor,
             cycle_present_mode: mem::take(&mut self.devtools.present_mode_requested),

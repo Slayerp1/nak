@@ -118,7 +118,7 @@ impl VulkanBase {
             let last_submit = self.next_submit - 1;
             (self.images).resize_staging(&self.device, slot_bytes, last_submit, now)?;
         }
-        let primitive_count = fill(self.build_frame_slot(slot, extent));
+        let primitive_count = fill(self.build_frame_slot(slot, extent, extent));
         self.create_frame_images(slot, primitive_count)?;
         Ok(primitive_count)
     }

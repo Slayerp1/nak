@@ -14,6 +14,7 @@
 
 <p align="center">
   <a href="https://discord.gg/dwy5E5ar9N"><img src="https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
+  <a href="https://github.com/nak-labs/nak/actions/workflows/ci.yml"><img src="https://github.com/nak-labs/nak/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/subamanis/mezura"><img src="https://raw.githubusercontent.com/nak-labs/nak/mezura-badge/badge.svg" alt="Lines of code" /></a>
 </p>
 

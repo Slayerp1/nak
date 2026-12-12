@@ -8,7 +8,7 @@ This roadmap tracks the main areas of work planned after `v0.1`. Self-contained 
 - **Recovery and CI signing keys:** add offline recovery keys in the pin store and short-lived CI signing keys under an offline root.
 - **Permissions and storage:** add per-origin permissions (background execution, OS file picker access scoped to user-selected files, permission-gated HTTPS API calls, and external SSO callbacks), sandboxed per-origin storage, and session restore.
 - **Signed origin assets and offline cache:** pack and serve verified static assets alongside `.nak` binaries, with local folder loading (`nak ./dist`), a configurable disk cache, and offline pinning.
-- **Language SDKs and ecosystem:** expand `guests/hello-c/nak.h` into a full C99 guest SDK, add a Zig SDK (`nak.zig`), and support standalone `#![no_std]` guest crates outside the core repository.
+- **Language SDKs and ecosystem:** expand `guests/hello-c/nak.h` into a full C99 guest SDK, add a Zig SDK (`nak.zig`), and support standalone `#![no_std]` guest crates outside the core repository, maybe starting with a 2D canvas crate (`nak-canvas`) on a separate repo.
 
 ## Further Out
 

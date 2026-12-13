@@ -16,9 +16,12 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
+use quinn_proto::TimeSource;
+use rustls::time_provider::TimeProvider;
+use rustls_pki_types::UnixTime;
 use sha2::{Digest, Sha256};
 
 use nak_abi::ABI_VERSION;
@@ -79,6 +82,23 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The clock of the TLS configs of a test whose delegation is dated from `NOW`, which reads the same Unix second on
+/// every call so the delegation stays valid whatever the date of the run.
+#[derive(Debug)]
+pub(crate) struct FixedClock(pub(crate) u64);
+
+impl TimeProvider for FixedClock {
+    fn current_time(&self) -> Option<UnixTime> {
+        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
+    }
+}
+
+impl TimeSource for FixedClock {
+    fn now(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(self.0)
     }
 }
 

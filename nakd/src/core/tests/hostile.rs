@@ -22,7 +22,7 @@ use crate::router::Reply as RouteReply;
 use crate::startup::{SECS_PER_DAY, first_expiry_warning_secs};
 use crate::static_files::{STATIC_CHUNK_BYTES, StaticOpenError};
 use crate::stream::StreamWriter;
-use crate::test_support::{NOW, SERVER_KEY, build_limits_for_cap, build_test_sizing, mark_early};
+use crate::test_support::{FixedClock, NOW, SERVER_KEY, build_limits_for_cap, build_test_sizing, mark_early};
 
 const RAW_TLS_PART: usize = 16 << 10;
 const TEST_STATIC_CAP: u32 = 64 << 10;
@@ -747,10 +747,18 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
     // 10s TCP Slowloris timeout on partial Exchange header, partial MuxFrameHeader, and raw TLS 0x17 record
     let mut slow_tcp_exchange = slow_harness.connect_tcp_at(ipv4_client(33, 56_011)).unwrap();
     let tcp_start = slow_harness.now;
-    let (slow_frame_id, mut slow_frame_tls) =
-        connect_raw_tls(&mut slow_harness.core, ipv4_client(34, 56_012), tcp_start);
-    let (slow_record_id, _slow_record_tls) =
-        connect_raw_tls(&mut slow_harness.core, ipv4_client(35, 56_013), tcp_start);
+    let (slow_frame_id, mut slow_frame_tls) = connect_raw_tls(
+        &mut slow_harness.core,
+        ipv4_client(34, 56_012),
+        Arc::new(SystemClock),
+        tcp_start,
+    );
+    let (slow_record_id, _slow_record_tls) = connect_raw_tls(
+        &mut slow_harness.core,
+        ipv4_client(35, 56_013),
+        Arc::new(SystemClock),
+        tcp_start,
+    );
 
     // Drip 1 byte of RequestHeader in the opening Headers event, then 1 byte per Data event at +4s and +8s
     let mux_stream = slow_tcp_exchange
@@ -809,9 +817,18 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
 
     // Complete TLS 1.3 KeyUpdate record keeps partial_record_since clear, whereas coalescing a trailing partial record arms it
     let ku_start = slow_harness.now + HEADER_TIMEOUT;
-    let (ku_ok_id, mut ku_ok_tls) = connect_raw_tls(&mut slow_harness.core, ipv4_client(36, 56_014), ku_start);
-    let (ku_coalesced_id, mut ku_coalesced_tls) =
-        connect_raw_tls(&mut slow_harness.core, ipv4_client(37, 56_015), ku_start);
+    let (ku_ok_id, mut ku_ok_tls) = connect_raw_tls(
+        &mut slow_harness.core,
+        ipv4_client(36, 56_014),
+        Arc::new(SystemClock),
+        ku_start,
+    );
+    let (ku_coalesced_id, mut ku_coalesced_tls) = connect_raw_tls(
+        &mut slow_harness.core,
+        ipv4_client(37, 56_015),
+        Arc::new(SystemClock),
+        ku_start,
+    );
     ku_ok_tls.refresh_traffic_keys().unwrap();
     let mut ku_ok_bytes = Vec::new();
     while ku_ok_tls.wants_write() {
@@ -867,7 +884,7 @@ fn the_first_summary_prints_at_once_a_rollup_after_60s_and_the_first_one_after_a
     let site = Site::prepare(&options, NOW).unwrap();
     assert!(site.notices().is_empty());
     let sizing = build_test_sizing(&site.limits);
-    let configs = ServerConfigs::build(&site, &sizing, Arc::new(SystemClock), Arc::default()).unwrap();
+    let configs = ServerConfigs::build(&site, &sizing, Arc::new(FixedClock(NOW)), Arc::default()).unwrap();
     let mut core = ServerCore::new(site.catalog.clone(), &configs, 0, true);
     let t0 = Instant::now();
 
@@ -879,7 +896,7 @@ fn the_first_summary_prints_at_once_a_rollup_after_60s_and_the_first_one_after_a
     );
 
     // Admit 1 TCP connection, reject a 2nd on max_connections, then send an invalid stream_id = 0 DATA mux frame
-    let (id, mut raw_tls) = connect_raw_tls(&mut core, CLIENT, t0);
+    let (id, mut raw_tls) = connect_raw_tls(&mut core, CLIENT, Arc::new(FixedClock(NOW)), t0);
     assert!(core.accept_link(Some(ipv4_client(40, 57_000)), t0).is_none());
 
     let mut invalid_mux = MuxFrameHeader::new(0, MUX_KIND_DATA, 1).unwrap().to_le_bytes().to_vec();
@@ -2619,7 +2636,7 @@ fn an_upload_admitted_at_once_whose_head_and_first_bytes_fill_its_stream_window_
     let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let now = harness.now;
-    let (id, mut tls) = connect_raw_tls(&mut harness.core, CLIENT, now);
+    let (id, mut tls) = connect_raw_tls(&mut harness.core, CLIENT, Arc::new(SystemClock), now);
     let peer = harness.core.mux_peer_mut(id);
     peer.link.mux_mut().set_credit_paused(true);
     let upload = build_upload(WIRE_OP_ACTION, b"/up", &vec![3u8; 1 << 20]);
@@ -3071,7 +3088,7 @@ fn a_resumed_tcp_credit_does_not_grant_a_raised_upload_or_a_small_one_past_their
         let router = Router::new().action("/up", |_| Ok(RouteReply::text("up")));
         let mut harness = Harness::with_router(ServerLimits::default(), router);
         let now = harness.now;
-        let (id, mut tls) = connect_raw_tls(&mut harness.core, CLIENT, now);
+        let (id, mut tls) = connect_raw_tls(&mut harness.core, CLIENT, Arc::new(SystemClock), now);
         let upload = build_upload(WIRE_OP_ACTION, b"/up", &vec![3u8; body_len]);
         let sent = upload.len() - held_back;
         let mut frames = [
@@ -3376,12 +3393,17 @@ fn send_in_one_batch(harness: &mut Harness, client: &mut TcpClient, request: &[u
     (stream, is_open)
 }
 
-fn connect_raw_tls(core: &mut ServerCore, addr: SocketAddr, now: Instant) -> (LinkId, ClientConnection) {
+fn connect_raw_tls(
+    core: &mut ServerCore,
+    addr: SocketAddr,
+    clock: Arc<dyn Clock>,
+    now: Instant,
+) -> (LinkId, ClientConnection) {
     let id = core
         .accept_link(Some(addr), now)
         .expect("raw TLS test client admitted")
         .id;
-    let config = build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
+    let config = build_client_tls_config(None, clock, Arc::default()).unwrap();
     let name = ServerName::try_from(SERVER_NAME).unwrap();
     let mut tls = ClientConnection::new(config, name).unwrap();
     loop {

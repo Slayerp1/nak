@@ -2,8 +2,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -23,7 +23,7 @@ use crate::renderer::ImageTable;
 use crate::sandbox::test_support::TEST_KEY;
 use crate::view::path_images::CopyHeader;
 use crate::view::tests::build_image_table;
-use crate::view::{FrameTimings, PICTURE_ROW_OP, ROOT_ROUTE, View};
+use crate::view::{FrameTimings, INDEX_ROW_OP, PICTURE_ROW_OP, ROOT_ROUTE, View};
 use nak_abi::element::LEAF_KIND_MASK;
 use nak_abi::frame::FrameContext;
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_QUERY, OP_STREAM_OPEN};
@@ -61,14 +61,49 @@ impl PackedApp {
         self.dir.path.join("app.nak")
     }
 
-    // A folder that holds the one file as the app of `APP_SLUG`, and a file at the path of its note in the folder of
-    // that slug, which a server of the folder serves for the slug when the one file does not answer
-    fn write_folder_with_app(&self) -> PathBuf {
-        let folder = self.dir.path.join("apps");
+    // A folder `apps` under `root` that holds `one_file` as the app of `APP_SLUG`, and a file at the path of its note in
+    // the folder of that slug, which a server of the folder serves for the slug when the one file does not answer
+    fn write_folder_with_app(&self, root: &Path, one_file: &Path) -> PathBuf {
+        let folder = root.join("apps");
         fs::create_dir_all(folder.join(APP_SLUG)).unwrap();
-        fs::copy(self.one_file(), folder.join(format!("{APP_SLUG}.nak"))).unwrap();
+        fs::copy(one_file, folder.join(format!("{APP_SLUG}.nak"))).unwrap();
         fs::write(folder.join(APP_SLUG).join(NOTE_PATH), DECOY_NOTE).unwrap();
         folder
+    }
+
+    fn write_origins(&self, label: &str, data: &[u8]) -> [(PathBuf, String); 3] {
+        let root = self.dir.path.join(label);
+        let folder = root.join("folder");
+        copy_folder(&self.dir.path.join("dist"), &folder);
+        fs::write(folder.join(DATA_PATH), data).unwrap();
+        fs::copy(self.bare(), folder.join("index.nak")).unwrap();
+        fs::copy(self.dir.path.join("app.nakidx"), folder.join("index.nakidx")).unwrap();
+        let mut one = fs::read(self.one_file()).unwrap();
+        let index_bytes = fs::read(self.dir.path.join("app.nakidx")).unwrap();
+        let index = AssetIndex::parse(&index_bytes).unwrap();
+        let mut offset = one.len() - index.assets_total_bytes() as usize;
+        for entry in index.entries() {
+            let end = offset + entry.len as usize;
+            if entry.path.strip_prefix('/') == Some(DATA_PATH) {
+                one[offset..end].copy_from_slice(data);
+            }
+            offset = end;
+        }
+        let one_file = root.join("site.nak");
+        fs::write(&one_file, one).unwrap();
+        let apps = self.write_folder_with_app(&root, &one_file);
+        [
+            (folder, ROOT_ROUTE.to_owned()),
+            (one_file, ROOT_ROUTE.to_owned()),
+            (apps, format!("/{APP_SLUG}")),
+        ]
+    }
+
+    fn change_data(&self) -> Vec<u8> {
+        let mut changed = self.data.clone();
+        let middle = changed.len() / 2;
+        changed[middle] ^= 1;
+        changed
     }
 
     fn format_served_texts(&self) -> [String; 5] {
@@ -84,9 +119,7 @@ impl PackedApp {
     // The long stream hands out every byte of the changed file before its last result fails, and the stream that fits
     // its first chunk fails with that chunk
     fn format_refused_texts(&self) -> [String; 5] {
-        let mut changed = self.data.clone();
-        let middle = changed.len() / 2;
-        changed[middle] ^= 1;
+        let changed = self.change_data();
         [
             format!("note error {INTEGRITY_TEXT}"),
             format!("data {} {}", changed.len(), sum(&changed)),
@@ -95,6 +128,37 @@ impl PackedApp {
             format!("small error {INTEGRITY_TEXT}"),
         ]
     }
+
+    fn format_changed_data_texts(&self, changed: &[u8]) -> [String; 5] {
+        [
+            format!("note {} {}", NOTE.len(), sum(NOTE)),
+            format!("data {} {}", changed.len(), sum(changed)),
+            format!("data error {INTEGRITY_TEXT}"),
+            format!("small {} {}", NOTE.len(), sum(NOTE)),
+            "small end 1".to_owned(),
+        ]
+    }
+}
+
+#[rustfmt::skip]
+struct Reading {
+    image       : Vec<u8>,
+    first_sizes : Vec<[i32; 2]>,
+    sizes       : Vec<[i32; 2]>,
+    picture     : Vec<u8>,
+    /// The rows of the Network log other than the row of the index, sorted.
+    rows        : Vec<Row>,
+    index_rows  : Vec<(u8, u64)>,
+}
+
+#[rustfmt::skip]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Row {
+    op      : u16,
+    path    : String,
+    outcome : u8,
+    code    : u32,
+    bytes   : u64,
 }
 
 /// The image table and the buffers that a frame of the window lends to the placement of the pictures of a View.
@@ -152,7 +216,7 @@ fn a_one_file_opens_with_its_picture_sizes_and_serves_each_asset_checked_against
     let app = pack_one_file("one-file-host");
     let bare = fs::read(app.bare()).unwrap();
     let one = fs::read(app.one_file()).unwrap();
-    let folder = app.write_folder_with_app();
+    let folder = app.write_folder_with_app(&app.dir.path, &app.one_file());
     let (net, loads) = build_local_client();
     let mut pins = build_memory_pins();
     let first = View::open_file(&app.one_file(), ROOT_ROUTE, &net).expect("the one file opens");
@@ -305,44 +369,51 @@ fn a_one_file_and_its_folder_answer_a_path_only_under_the_case_of_its_names() {
     }
 }
 
-// Catches a server of a one file that answers an asset with bytes of another asset, of the index or past its end, a
-// stream of it that loses or repeats a chunk, a picture it does not find, an image it sends with its assets, and a one
-// file app of a served folder whose assets come from the folder of its slug
+// Catches an origin of one site that gives the guest other bytes, another picture size or other rows in the Network log
+// than the other origins give, before and after one file changes on the disk and in the one file. The origins are the
+// folder and the one file, each opened from the disk and served by a real `nakd` over QUIC and TCP, and the one file as
+// an app of a folder of apps, which reads its assets from the file and leaves the folder of its slug out
 #[test]
-fn nakd_serves_the_assets_of_a_one_file_with_the_bytes_it_serves_from_the_folder() {
-    let app = pack_one_file("one-file-nakd");
-    let folder = app.dir.path.join("folder");
-    copy_folder(&app.dir.path.join("dist"), &folder);
-    fs::copy(app.bare(), folder.join("index.nak")).unwrap();
-    fs::copy(app.dir.path.join("app.nakidx"), folder.join("index.nakidx")).unwrap();
-    let bare = fs::read(app.bare()).unwrap();
-    let one_file = app.one_file();
-    let apps = app.write_folder_with_app();
-    let app_route = format!("/{APP_SLUG}");
-    let mut served = Vec::new();
-    for (target, route) in [(&folder, ROOT_ROUTE), (&one_file, ROOT_ROUTE), (&apps, &app_route)] {
-        let server = LocalServer::start(target, &TEST_KEY);
-        for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
-            let (net, loads) = connect_client(transports);
-            let mut pins = build_memory_pins();
-            let mut view = View::open_remote(server.parse_link(route), &net, &mut pins);
-            let (_, kind) = wait_for_event(&loads);
-            let NetEventKind::Load(outcome) = kind else {
-                panic!("the network thread reports an image");
-            };
-            assert!(view.complete_load(outcome, &mut pins, false));
-            let image = view.guest().expect("a guest runs").image();
-            assert_eq!(image, &bare[..], "{transports:?} {}", target.display());
-            view.render(build_context(), &mut FrameTimings::default());
-            let mut placement = Placement::new();
-            let texts = app.format_served_texts();
-            let picture = run_until_answered(&mut view, &mut placement, &texts, &loads);
-            served.push((target.clone(), transports, picture));
+fn one_site_reads_the_same_from_its_folder_and_its_one_file_on_the_disk_and_through_nakd() {
+    let app = pack_one_file("one-file-origins");
+    let image = Sha256::digest(fs::read(app.bare()).unwrap()).to_vec();
+    let index_len = fs::read(app.dir.path.join("app.nakidx")).unwrap().len() as u64;
+    let changed_data = app.change_data();
+    let rounds = [
+        (app.write_origins("served", &app.data), app.format_served_texts()),
+        (
+            app.write_origins("changed", &changed_data),
+            app.format_changed_data_texts(&changed_data),
+        ),
+    ];
+    let mut round_rows = Vec::new();
+    for (origins, texts) in rounds {
+        let mut readings = Vec::new();
+        for (target, route) in &origins {
+            let reading = read_from_disk(target, route, &texts);
+            assert_eq!(reading.first_sizes, [PICTURE_SIZE], "{}", target.display());
+            assert_eq!(reading.index_rows, [], "{}", target.display());
+            readings.push((format!("disk {}", target.display()), reading));
+            let server = LocalServer::start(target, &TEST_KEY);
+            for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+                let reading = read_through_nakd(&server, route, transports, &texts);
+                let label = format!("nakd {transports:?} {}", target.display());
+                assert_eq!(reading.index_rows, [(CQE_OUTCOME_OK, index_len)], "{label}");
+                readings.push((label, reading));
+            }
         }
+        for (label, reading) in &readings {
+            let found = (&reading.image, &reading.sizes, &reading.picture, &reading.rows);
+            let expected = (&image, &vec![PICTURE_SIZE], &app.picture, &readings[0].1.rows);
+            assert_eq!(found, expected, "{label} against {}", readings[0].0);
+        }
+        round_rows.push(readings.swap_remove(0).1.rows);
     }
-    for (target, transports, picture) in served {
-        assert_eq!(picture, app.picture, "{transports:?} {}", target.display());
-    }
+    let refused: Vec<(u16, &str)> = (round_rows.iter().flatten())
+        .filter(|row| (row.outcome, row.code) == (CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_INTEGRITY))
+        .map(|row| (row.op, row.path.as_str()))
+        .collect();
+    assert_eq!(refused, [(OP_STREAM_OPEN, "/data/world.bin")]);
 }
 
 // Packs the `one_file` guest with a folder of a picture, a note and a file past three stream chunks through the real
@@ -350,7 +421,7 @@ fn nakd_serves_the_assets_of_a_one_file_with_the_bytes_it_serves_from_the_folder
 fn pack_one_file(name: &str) -> PackedApp {
     build_guests();
     let dir = TempDir::create(name);
-    let nak_pack = build_nak_pack(&dir.path.join("pack-target"));
+    let nak_pack = find_nak_pack();
     fs::write(dir.path.join("one_file.elf"), read_guest_elf("one_file")).unwrap();
     fs::write(dir.path.join("dev.key"), TEST_KEY).unwrap();
     let dist = dir.path.join("dist");
@@ -371,9 +442,9 @@ fn pack_one_file(name: &str) -> PackedApp {
         "--assets",
         "dist",
     ];
-    run_nak_pack(&nak_pack, &dir.path, &pack);
+    run_nak_pack(nak_pack, &dir.path, &pack);
     run_nak_pack(
-        &nak_pack,
+        nak_pack,
         &dir.path,
         &["bundle", "app.nak", "--assets", "dist", "--out", "site.nak"],
     );
@@ -419,6 +490,56 @@ fn run_until_answered(
             NetEventKind::Load(_) | NetEventKind::Symbols(_) => panic!("a running guest gets calls"),
         }
         view.render(build_context(), &mut FrameTimings::default());
+    }
+}
+
+fn read_from_disk(target: &Path, route: &str, texts: &[String]) -> Reading {
+    let (net, loads) = build_local_client();
+    let opened = match target.is_file() {
+        true => View::open_file(target, route, &net),
+        false => View::open_folder(target, route, &net),
+    };
+    let view = opened.expect("the origin opens");
+    read_guest(view, texts, &loads)
+}
+
+fn read_through_nakd(server: &LocalServer, route: &str, transports: Transports, texts: &[String]) -> Reading {
+    let (net, loads) = connect_client(transports);
+    let mut pins = build_memory_pins();
+    let mut view = View::open_remote(server.parse_link(route), &net, &mut pins);
+    let (_, kind) = wait_for_event(&loads);
+    let NetEventKind::Load(outcome) = kind else {
+        panic!("the network thread reports an image");
+    };
+    assert!(view.complete_load(outcome, &mut pins, false));
+    read_guest(view, texts, &loads)
+}
+
+fn read_guest(mut view: View, texts: &[String], loads: &Receiver<NetEvent>) -> Reading {
+    view.render(build_context(), &mut FrameTimings::default());
+    let mut placement = Placement::new();
+    let first_sizes = placement.draw(&mut view);
+    let picture = run_until_answered(&mut view, &mut placement, texts, loads);
+    let sizes = placement.draw(&mut view);
+    let guest = view.guest().expect("a guest runs");
+    let (index_rows, rows): (Vec<_>, Vec<_>) = (guest.requests().rows().iter()).partition(|row| row.op == INDEX_ROW_OP);
+    let mut rows: Vec<Row> = (rows.into_iter())
+        .map(|row| Row {
+            op: row.op,
+            path: row.path.clone(),
+            outcome: row.outcome,
+            code: row.code,
+            bytes: row.bytes,
+        })
+        .collect();
+    rows.sort();
+    Reading {
+        image: Sha256::digest(guest.image()).to_vec(),
+        first_sizes,
+        sizes,
+        picture,
+        rows,
+        index_rows: index_rows.iter().map(|row| (row.outcome, row.bytes)).collect(),
     }
 }
 
@@ -474,19 +595,25 @@ fn run_nak_pack(nak_pack: &Path, folder: &Path, args: &[&str]) {
     );
 }
 
-// The binary builds into `target` inside the folder of the test, since the target folder of the tests stays locked while
-// they run, and leaves with that folder
-fn build_nak_pack(target: &Path) -> PathBuf {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-    let status = Command::new(env!("CARGO"))
-        .current_dir(&workspace)
-        .args(["build", "--offline", "-p", "nak-pack", "--bin", "nak-pack"])
-        .env("CARGO_TARGET_DIR", target)
-        .env("CARGO_PROFILE_DEV_DEBUG", "0")
-        .status()
-        .unwrap();
-    assert!(status.success(), "the build of nak-pack failed");
-    target
-        .join("debug")
-        .join(format!("nak-pack{}", env::consts::EXE_SUFFIX))
+// The binary builds once per run into `nak-pack-tests` of the target folder, since the folder of the test binary stays
+// locked while the tests run, and the next run builds only what changed
+fn find_nak_pack() -> &'static Path {
+    static NAK_PACK: OnceLock<PathBuf> = OnceLock::new();
+    NAK_PACK.get_or_init(|| {
+        let test_binary = env::current_exe().unwrap();
+        let target = (test_binary.ancestors().nth(3)).expect("the test binary sits in deps of a profile folder");
+        let target = target.join("nak-pack-tests");
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let status = Command::new(env!("CARGO"))
+            .current_dir(workspace)
+            .args(["build", "--offline", "-p", "nak-pack", "--bin", "nak-pack"])
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the build of nak-pack failed");
+        target
+            .join("debug")
+            .join(format!("nak-pack{}", env::consts::EXE_SUFFIX))
+    })
 }

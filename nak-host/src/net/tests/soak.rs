@@ -48,7 +48,12 @@ fn a_soak_over_loopback_ends_every_request_once_and_runs_every_action_at_most_on
     )
     .expect("a Router served as a backend");
     let backend_address = SocketAddr::from((Ipv4Addr::LOCALHOST, backend.port()));
-    let gateway = LocalServer::start_with_upstream(&folder.path, &TEST_KEY, ServerLimits::default(), backend_address);
+    let gateway = LocalServer::start_with_upstream(
+        &folder.path,
+        &TEST_KEY,
+        ServerLimits::default(),
+        &backend_address.to_string(),
+    );
     let mut seed = SEED;
     let mut next_ticket = 1;
     for server in [&embedded, &gateway] {

@@ -332,6 +332,20 @@ pub(crate) fn build_image_with_assets(key: &[u8; 32], title: Option<&str>, index
     build_image_of_code(key, app_id, title, false, None, Some(index), None, &NOP)
 }
 
+/// An image with the record that asks for the reply of its route and the `TLV_TAG_ASSET_INDEX` record of `index`.
+pub(crate) fn build_prefetch_image_with_assets(key: &[u8; 32], title: &str, index: &[u8]) -> Vec<u8> {
+    build_image_of_code(
+        key,
+        create_app_id(title),
+        Some(title),
+        true,
+        None,
+        Some(index),
+        None,
+        &NOP,
+    )
+}
+
 pub(crate) fn build_large_image(key: &[u8; 32], code_len: usize) -> Vec<u8> {
     let code = NOP.repeat(code_len / NOP.len());
     build_image_of_code(key, create_app_id("large"), None, false, None, None, None, &code)

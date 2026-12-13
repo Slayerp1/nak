@@ -2547,6 +2547,11 @@ impl Harness {
         forwarded
     }
 
+    pub(super) fn find_upstream_address(&self, id: UpstreamId) -> Option<String> {
+        let conn = self.core.jobs.upstreams.conns.get(&id)?;
+        Some(self.core.backends.upstreams.address(conn.upstream).to_string())
+    }
+
     fn next_ready_upstream(&mut self) -> UpstreamId {
         self.poll_ready_id().expect("an upstream socket waits for the loop")
     }
@@ -2590,11 +2595,6 @@ impl Harness {
         );
         self.core.handle_upstream_connected(id, true, self.now);
         id
-    }
-
-    fn find_upstream_address(&self, id: UpstreamId) -> Option<String> {
-        let conn = self.core.jobs.upstreams.conns.get(&id)?;
-        Some(self.core.backends.upstreams.address(conn.upstream).to_string())
     }
 
     fn take_summary(&mut self) -> Vec<String> {

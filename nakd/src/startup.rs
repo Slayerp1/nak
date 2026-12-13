@@ -371,12 +371,17 @@ impl Site {
         let one_files = (catalog.apps().iter())
             .filter_map(|app| Some((app.slug.as_str().into(), Arc::clone(app.assets.as_ref()?))))
             .collect();
+        let folder_indexes = (catalog.apps().iter())
+            .filter(|app| app.assets.is_none())
+            .filter_map(|app| Some((app.slug.as_str().into(), Arc::clone(app.asset_index.as_ref()?))))
+            .collect();
         let static_files = Arc::new(StaticFiles::new(
             abs_files_folder,
             abs_secret_key,
             hidden_folders,
             static_folders,
             one_files,
+            folder_indexes,
         ));
         Ok(Self {
             catalog: Arc::new(catalog),

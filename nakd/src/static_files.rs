@@ -15,9 +15,11 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
+use nak_pack::asset_index::VerifiedAssetIndex;
 use nak_pack::one_file::OneFileAssets;
 use nak_pack::site::{SiteFile, is_static_path, open_regular_file, resolve_site_file};
 
+use crate::catalog::is_indexed_route;
 use crate::core::{BodyOutcome, Completion, ExchangeId, RequestHead};
 use crate::limits::OpenFileGuard;
 use crate::upstream::{format_app_suffix, is_under_prefix};
@@ -123,7 +125,13 @@ pub(crate) struct StaticFolder {
     pub(crate) slug: Box<str>,
     pub(crate) prefix: Box<str>,
     pub(crate) folder: PathBuf,
-    pub(crate) hidden_app_folder: Option<PathBuf>,
+}
+
+/// A folder that the upstream of the app `slug` takes over, closed to the static reader.
+#[derive(Clone)]
+pub(crate) struct HiddenFolder {
+    pub(crate) slug: Box<str>,
+    pub(crate) folder: PathBuf,
 }
 
 #[rustfmt::skip]
@@ -131,10 +139,12 @@ pub(crate) struct StaticFiles {
     pub(crate) max_file_len : u32,
     files_folder      : PathBuf,
     excluded_key      : PathBuf,
-    hidden_folders    : Vec<PathBuf>,
+    hidden_folders    : Vec<HiddenFolder>,
     static_folders    : Vec<StaticFolder>,
     /// The apps served from a one file by their slug, whose static answers come from the file and from no folder.
     one_files         : HashMap<Box<str>, Arc<OneFileAssets>>,
+    /// The asset indexes of the apps served from the folder by their slug.
+    folder_indexes    : HashMap<Box<str>, Arc<VerifiedAssetIndex>>,
     startup_canon_key : Option<PathBuf>,
     #[cfg(unix)]
     startup_key_inode : Option<(u64, u64)>,
@@ -144,9 +154,10 @@ impl StaticFiles {
     pub(crate) fn new(
         files_folder: PathBuf,
         excluded_key: PathBuf,
-        hidden_folders: Vec<PathBuf>,
+        hidden_folders: Vec<HiddenFolder>,
         static_folders: Vec<StaticFolder>,
         one_files: HashMap<Box<str>, Arc<OneFileAssets>>,
+        folder_indexes: HashMap<Box<str>, Arc<VerifiedAssetIndex>>,
     ) -> Self {
         let startup_canon_key = fs::canonicalize(&excluded_key).ok();
         #[cfg(unix)]
@@ -158,6 +169,7 @@ impl StaticFiles {
             hidden_folders,
             static_folders,
             one_files,
+            folder_indexes,
             startup_canon_key,
             #[cfg(unix)]
             startup_key_inode,
@@ -192,8 +204,11 @@ impl StaticFiles {
         {
             return Err(StaticOpenError::NotFound);
         }
-        let passed_folder = static_folder.and_then(|folder| folder.hidden_app_folder.as_deref());
-        if self.is_hidden(&canon_file, &canon_base, passed_folder) {
+        // A path under a `--static` prefix of the app or in its signed index opens in the folders that its own upstream
+        // takes over, and the folders that the upstreams of other apps take over stay closed to it
+        let opens_own_folders = static_folder.is_some()
+            || (self.folder_indexes.get(slug)).is_some_and(|index| is_indexed_route(index, raw_path));
+        if self.is_hidden(&canon_file, &canon_base, slug, opens_own_folders) {
             return Err(StaticOpenError::NotFound);
         }
 
@@ -280,17 +295,17 @@ impl StaticFiles {
                 .is_some_and(|meta| (meta.dev(), meta.ino()) == file_id)
     }
 
-    // @SECURITY Every open checks every hidden folder, since the root app has `<dir>` as its root and an app folder that
-    // is a link reaches a hidden folder under another name. `realpath` keeps the case that a request wrote on a casefold
-    // mount (`ext4 +F`, APFS), so the folder and the ancestors of the file compare by inode. A folder that does not
-    // exist hides zero files.
+    // @SECURITY Every open checks every hidden folder of the other apps, since the root app has `<dir>` as its root and an
+    // app folder that is a link reaches a hidden folder under another name. `realpath` keeps the case that a request
+    // wrote on a casefold mount (`ext4 +F`, APFS), so the folder and the ancestors of the file compare by inode. A folder
+    // that does not exist hides zero files.
     #[cfg(unix)]
-    fn is_hidden(&self, canon_file: &Path, canon_base: &Path, passed: Option<&Path>) -> bool {
+    fn is_hidden(&self, canon_file: &Path, canon_base: &Path, slug: &str, opens_own_folders: bool) -> bool {
         let hidden: Vec<(u64, u64)> = self
             .hidden_folders
             .iter()
-            .filter(|folder| Some(folder.as_path()) != passed)
-            .filter_map(|folder| fs::metadata(folder).ok())
+            .filter(|hidden| !(opens_own_folders && *hidden.slug == *slug))
+            .filter_map(|hidden| fs::metadata(&hidden.folder).ok())
             .map(|meta| (meta.dev(), meta.ino()))
             .collect();
         !hidden.is_empty()
@@ -303,11 +318,13 @@ impl StaticFiles {
     }
 
     #[cfg(not(unix))]
-    fn is_hidden(&self, canon_file: &Path, _canon_base: &Path, passed: Option<&Path>) -> bool {
+    fn is_hidden(&self, canon_file: &Path, _canon_base: &Path, slug: &str, opens_own_folders: bool) -> bool {
         self.hidden_folders
             .iter()
-            .filter(|folder| Some(folder.as_path()) != passed)
-            .any(|folder| fs::canonicalize(folder).is_ok_and(|canon_hidden| canon_file.starts_with(canon_hidden)))
+            .filter(|hidden| !(opens_own_folders && *hidden.slug == *slug))
+            .any(|hidden| {
+                fs::canonicalize(&hidden.folder).is_ok_and(|canon_hidden| canon_file.starts_with(canon_hidden))
+            })
     }
 }
 
@@ -381,6 +398,7 @@ impl StaticFiles {
             hidden_folders: self.hidden_folders.clone(),
             static_folders: self.static_folders.clone(),
             one_files: self.one_files.clone(),
+            folder_indexes: self.folder_indexes.clone(),
             startup_canon_key: self.startup_canon_key.clone(),
             #[cfg(unix)]
             startup_key_inode: self.startup_key_inode,

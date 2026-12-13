@@ -17,7 +17,7 @@ use nak_abi::nak_file::{
 };
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::MAX_CATALOG_BYTES;
-use nak_pack::asset_index::read_asset_index_file;
+use nak_pack::asset_index::{VerifiedAssetIndex, read_asset_index_file};
 use nak_pack::one_file::{NakFile, OneFileAssets, read_nak_file};
 use nak_pack::site::{SiteRoute, find_app_slug, find_site_route, is_windows_device_name};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
@@ -32,9 +32,22 @@ pub(crate) struct App {
     pub(crate) prefetches_route : bool,
     /// The asset index that the `TLV_TAG_ASSET_INDEX` record of the image signs, from the `.nakidx` beside a bare image
     /// or from inside a one file.
-    pub(crate) asset_index      : Option<Bytes>,
+    pub(crate) asset_index      : Option<Arc<VerifiedAssetIndex>>,
     /// The index and the assets of a one file, which the static answers of the app read.
     pub(crate) assets           : Option<Arc<OneFileAssets>>,
+}
+
+impl App {
+    /// The bytes of the asset index that a `QUERY` of `/.nakidx` answers, shared with the index the server reads.
+    pub(crate) fn asset_index_bytes(&self) -> Option<Bytes> {
+        let index = self.asset_index.as_ref()?;
+        Some(Bytes::from_owner(IndexBytes(Arc::clone(index))))
+    }
+
+    /// Whether the asset index of the app lists the path of `route`, its `?query` cut, by binary search.
+    pub(crate) fn is_indexed(&self, route: &str) -> bool {
+        (self.asset_index.as_ref()).is_some_and(|index| is_indexed_route(index, route))
+    }
 }
 
 pub(crate) enum Route<'a> {
@@ -207,6 +220,20 @@ pub(crate) fn read_single_file_stem(path: &Path) -> Result<&str, String> {
     Ok(stem)
 }
 
+/// Whether `index` lists the path of `route`, its `?query` cut, by binary search over its verified entries.
+pub(crate) fn is_indexed_route(index: &VerifiedAssetIndex, route: &str) -> bool {
+    let path = route.split_once('?').map_or(route, |(path, _)| path);
+    index.index().find(path).is_some()
+}
+
+struct IndexBytes(Arc<VerifiedAssetIndex>);
+
+impl AsRef<[u8]> for IndexBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
 #[rustfmt::skip]
 struct LoadedApp {
     app          : App,
@@ -243,10 +270,10 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
     let assets = assets.map(Arc::new);
     let asset_index = match (&assets, envelope.asset_index) {
         // The index inside a one file is the one `read_nak_file` checked against the record of the image
-        (Some(assets), _) => Some(Bytes::copy_from_slice(assets.index_bytes())),
+        (Some(assets), _) => Some(Arc::new(assets.verified_index().clone())),
         // @SECURITY An image that signs an asset index loads only with that index, since a client of the image fails its
         // View on an index that does not match, and the assets the index lists are checked against it
-        (None, Some(record)) => Some(read_asset_index_file(path, &record)?.into_bytes().into()),
+        (None, Some(record)) => Some(Arc::new(read_asset_index_file(path, &record)?)),
         (None, None) => None,
     };
     let sym_path = path.with_file_name(format!("{stem}{SYM_FILE_SUFFIX}"));

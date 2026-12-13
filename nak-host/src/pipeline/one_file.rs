@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
@@ -27,9 +28,12 @@ use crate::view::{FrameTimings, INDEX_ROW_OP, PICTURE_ROW_OP, ROOT_ROUTE, View};
 use nak_abi::element::LEAF_KIND_MASK;
 use nak_abi::frame::FrameContext;
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_QUERY, OP_STREAM_OPEN};
-use nak_abi::wire::{TRANSPORT_ERR_INTEGRITY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, WIRE_OP_QUERY};
+use nak_abi::wire::{
+    TRANSPORT_ERR_INTEGRITY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, WIRE_OP_ACTION, WIRE_OP_QUERY,
+};
 use nak_pack::asset_index::AssetIndex;
 use nak_pack::one_file::read_nak_file;
+use nakd::{BackendOptions, Reply, Router, Server, ServerLimits};
 
 const PICTURE_PATH: &str = "photos/pattern.png";
 const PICTURE_SIZE: [i32; 2] = [6, 4];
@@ -71,13 +75,22 @@ impl PackedApp {
         folder
     }
 
-    fn write_origins(&self, label: &str, data: &[u8]) -> [(PathBuf, String); 3] {
+    fn write_origins(&self, label: &str, data: &[u8]) -> [(PathBuf, String); 4] {
         let root = self.dir.path.join(label);
         let folder = root.join("folder");
         copy_folder(&self.dir.path.join("dist"), &folder);
         fs::write(folder.join(DATA_PATH), data).unwrap();
         fs::copy(self.bare(), folder.join("index.nak")).unwrap();
         fs::copy(self.dir.path.join("app.nakidx"), folder.join("index.nakidx")).unwrap();
+        let bare_apps = root.join("bare-apps");
+        copy_folder(&self.dir.path.join("dist"), &bare_apps.join(APP_SLUG));
+        fs::write(bare_apps.join(APP_SLUG).join(DATA_PATH), data).unwrap();
+        fs::copy(self.bare(), bare_apps.join(format!("{APP_SLUG}.nak"))).unwrap();
+        fs::copy(
+            self.dir.path.join("app.nakidx"),
+            bare_apps.join(format!("{APP_SLUG}.nakidx")),
+        )
+        .unwrap();
         let mut one = fs::read(self.one_file()).unwrap();
         let index_bytes = fs::read(self.dir.path.join("app.nakidx")).unwrap();
         let index = AssetIndex::parse(&index_bytes).unwrap();
@@ -96,6 +109,7 @@ impl PackedApp {
             (folder, ROOT_ROUTE.to_owned()),
             (one_file, ROOT_ROUTE.to_owned()),
             (apps, format!("/{APP_SLUG}")),
+            (bare_apps, format!("/{APP_SLUG}")),
         ]
     }
 
@@ -371,14 +385,24 @@ fn a_one_file_and_its_folder_answer_a_path_only_under_the_case_of_its_names() {
 
 // Catches an origin of one site that gives the guest other bytes, another picture size or other rows in the Network log
 // than the other origins give, before and after one file changes on the disk and in the one file. The origins are the
-// folder and the one file, each opened from the disk and served by a real `nakd` over QUIC and TCP, and the one file as
-// an app of a folder of apps, which reads its assets from the file and leaves the folder of its slug out
+// folder and the one file, the one file as an app of a folder of apps, which reads its assets from the file and leaves the
+// folder of its slug out, and the bare app with its index in such a folder. Each opens from the disk and through a real
+// `nakd` over QUIC and TCP, without an upstream and behind an upstream of its app without a prefix, which takes an
+// unindexed path and an `Action` of the app and leaves its indexed paths to the files
 #[test]
 fn one_site_reads_the_same_from_its_folder_and_its_one_file_on_the_disk_and_through_nakd() {
     let app = pack_one_file("one-file-origins");
     let image = Sha256::digest(fs::read(app.bare()).unwrap()).to_vec();
     let index_len = fs::read(app.dir.path.join("app.nakidx")).unwrap().len() as u64;
     let changed_data = app.change_data();
+    let backend_router = Router::new()
+        .query("/*rest", |request| Ok(Reply::text(format!("query {}", request.path()))))
+        .action("/*rest", |request| {
+            Ok(Reply::text(format!("action {}", request.path())))
+        });
+    let backend =
+        Server::start_backend(&BackendOptions::new("127.0.0.1:0"), backend_router).expect("a Router as a backend");
+    let backend_address = SocketAddr::from((Ipv4Addr::LOCALHOST, backend.port()));
     let rounds = [
         (app.write_origins("served", &app.data), app.format_served_texts()),
         (
@@ -394,12 +418,31 @@ fn one_site_reads_the_same_from_its_folder_and_its_one_file_on_the_disk_and_thro
             assert_eq!(reading.first_sizes, [PICTURE_SIZE], "{}", target.display());
             assert_eq!(reading.index_rows, [], "{}", target.display());
             readings.push((format!("disk {}", target.display()), reading));
-            let server = LocalServer::start(target, &TEST_KEY);
+            let slug = route.trim_start_matches('/');
+            let upstream = match slug {
+                "" => backend_address.to_string(),
+                slug => format!("{slug}={backend_address}"),
+            };
+            let limits = ServerLimits::default();
+            let servers = [
+                ("nakd", LocalServer::start(target, &TEST_KEY)),
+                (
+                    "nakd --upstream",
+                    LocalServer::start_with_upstream(target, &TEST_KEY, limits, &upstream),
+                ),
+            ];
+            for (name, server) in &servers {
+                for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+                    let reading = read_through_nakd(server, route, transports, &texts);
+                    let label = format!("{name} {transports:?} {}", target.display());
+                    assert_eq!(reading.index_rows, [(CQE_OUTCOME_OK, index_len)], "{label}");
+                    readings.push((label, reading));
+                }
+            }
             for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
-                let reading = read_through_nakd(&server, route, transports, &texts);
-                let label = format!("nakd {transports:?} {}", target.display());
-                assert_eq!(reading.index_rows, [(CQE_OUTCOME_OK, index_len)], "{label}");
-                readings.push((label, reading));
+                let answers = read_backend_answers(&servers[1].1, route, transports);
+                let expected = ["query /feed", "action /notes.txt"];
+                assert_eq!(answers, expected, "{transports:?} {}", target.display());
             }
         }
         for (label, reading) in &readings {
@@ -520,6 +563,36 @@ fn read_through_nakd(server: &LocalServer, route: &str, transports: Transports, 
     };
     assert!(view.complete_load(outcome, &mut pins, false));
     read_guest(view, texts, &loads)
+}
+
+// Sends a `Query` of a path outside the index and an `Action` of an indexed path to the app of `route`, and gives the
+// texts of their answers
+fn read_backend_answers(server: &LocalServer, route: &str, transports: Transports) -> Vec<String> {
+    let (net, loads) = connect_client(transports);
+    let remote = server.parse_link(route);
+    let calls = [
+        (WIRE_OP_QUERY, "/feed".to_owned()),
+        (WIRE_OP_ACTION, format!("/{NOTE_PATH}")),
+    ];
+    (1..)
+        .zip(calls)
+        .map(|(ticket, (wire_op, path))| {
+            let request = CallRequest {
+                wire_op,
+                slug: route.trim_start_matches('/').to_owned(),
+                timeout: LOAD_WAIT,
+                deadline: Instant::now() + LOAD_WAIT,
+                ..build_query(&path)
+            };
+            net.call(&remote, None, request, ticket);
+            let (_, kind) = wait_for_event(&loads);
+            let NetEventKind::Call(result) = kind else {
+                panic!("a call ends with the result of a call");
+            };
+            assert_eq!(result.outcome, CQE_OUTCOME_OK, "{path}");
+            String::from_utf8_lossy(&result.body).into_owned()
+        })
+        .collect()
 }
 
 fn read_guest(mut view: View, texts: &[String], loads: &Receiver<NetEvent>) -> Reading {

@@ -147,13 +147,9 @@ impl LocalServer {
         Self::start_with_publisher(target, key, limits, router, Vec::new())
     }
 
-    pub(crate) fn start_with_upstream(
-        target: &Path,
-        key: &[u8; 32],
-        limits: ServerLimits,
-        upstream: SocketAddr,
-    ) -> Self {
-        Self::start_with_publisher(target, key, limits, nakd::Router::new(), vec![upstream.to_string()])
+    /// A server of `nakd --upstream <upstream>`, where `upstream` is the text of the flag.
+    pub(crate) fn start_with_upstream(target: &Path, key: &[u8; 32], limits: ServerLimits, upstream: &str) -> Self {
+        Self::start_with_publisher(target, key, limits, nakd::Router::new(), vec![upstream.to_owned()])
     }
 
     /// A server of `nakd --key` with a rotated key file, whose links name the genesis key.

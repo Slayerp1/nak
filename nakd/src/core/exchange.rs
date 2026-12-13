@@ -1474,7 +1474,7 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
         Op::Call(call) if call.op == CallOp::Query && is_asset_index_route(call.path) => {
             match catalog
                 .find_app(call.slug.as_bytes())
-                .and_then(|app| app.asset_index.clone())
+                .and_then(|app| app.asset_index_bytes())
             {
                 Some(index) => Answer::Immediate(WireResponse::unary(CONTENT_BYTES, index)),
                 None => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
@@ -1527,10 +1527,14 @@ fn find_route_destination(
     find_destination(&call, backends, peer_ip)
 }
 
-/// The dynamic backend of a call, its upstream or else the route of the router that matches it.
+/// The dynamic backend of a call, its upstream or else the route of the router that matches it. A `QUERY` or a `STREAM`
+/// of a path that the asset index of the app lists has no backend, since the signed index fixes its bytes.
 fn find_destination(call: &Call<'_>, backends: &Backends, peer_ip: IpAddr) -> Option<Destination> {
     // A slug has one dynamic backend, so its upstream answers before the routes and the files
     if let Some(upstream) = backends.upstreams.find(call.slug, call.path) {
+        if is_indexed_read(call, backends) {
+            return None;
+        }
         let head = encode_request(&ForwardedHead {
             wire_op: call.wire_op,
             content_type: call.content_type,
@@ -1548,7 +1552,16 @@ fn find_destination(call: &Call<'_>, backends: &Backends, peer_ip: IpAddr) -> Op
         }));
     }
     let route = backends.router.find_route(call.op, call.slug, call.path)?;
+    if is_indexed_read(call, backends) {
+        return None;
+    }
     Some(Destination::Router(build_request_head(call, call.meta, peer_ip), route))
+}
+
+// Runs only for a call that a backend matched, so a read of a file of an app without a backend skips the lookup
+fn is_indexed_read(call: &Call<'_>, backends: &Backends) -> bool {
+    matches!(call.op, CallOp::Query | CallOp::Stream)
+        && (backends.catalog.find_app(call.slug.as_bytes())).is_some_and(|app| app.is_indexed(call.path))
 }
 
 fn is_asset_index_route(path: &str) -> bool {

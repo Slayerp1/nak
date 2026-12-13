@@ -469,7 +469,12 @@ fn measure_net_router_queries_embedded_and_behind_an_upstream() {
     options.max_memory_per_ip_bytes = Some(options.max_memory_bytes);
     let backend = Server::start_backend(&options, build_router()).expect("a Router served as a backend");
     let backend_address = SocketAddr::from((Ipv4Addr::LOCALHOST, backend.port()));
-    let gateway = LocalServer::start_with_upstream(&folder.path, &TEST_KEY, build_loopback_limits(), backend_address);
+    let gateway = LocalServer::start_with_upstream(
+        &folder.path,
+        &TEST_KEY,
+        build_loopback_limits(),
+        &backend_address.to_string(),
+    );
     for (place, server) in [("embedded", &embedded), ("behind nakd --upstream", &gateway)] {
         let remote = server.parse_link("/");
         for (transport, transports) in TRANSPORTS {

@@ -162,7 +162,10 @@ fn an_app_whose_signed_asset_index_is_missing_or_of_another_build_does_not_load(
     let mut notices = Vec::new();
     let publisher = PublisherIdentity::unrotated(derive_pubkey(&PUBLISHER_KEY));
     let catalog = Catalog::load_folder(dir.path(), &publisher, &mut notices).unwrap();
-    assert_eq!(catalog.find_app(b"").unwrap().asset_index.as_deref(), Some(&index[..]));
+    assert_eq!(
+        catalog.find_app(b"").unwrap().asset_index_bytes().as_deref(),
+        Some(&index[..])
+    );
     assert!(catalog.find_app(b"missing").is_none());
     assert!(catalog.find_app(b"stale").is_none());
     for skipped in [

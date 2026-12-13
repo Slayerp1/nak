@@ -668,7 +668,8 @@ fn a_static_prefix_needs_an_unprefixed_upstream_of_its_app_and_refuses_an_overla
     assert_eq!(prepare(&both, &["/photos", "hello:/photos", "hello:/photosx"]), None);
 }
 
-// Catches a `--static` prefix of a one file app, whose files the folder would serve beside the assets of the file
+// Catches a `--static` prefix of a one file app, whose indexed assets answer from the file already and whose other paths
+// under the prefix the flag would take from the upstream
 #[test]
 fn a_static_prefix_of_an_app_served_from_a_one_file_stops_the_startup() {
     let fixture = Fixture::new("one-file-static");
@@ -688,7 +689,7 @@ fn a_static_prefix_of_an_app_served_from_a_one_file_stops_the_startup() {
     };
     let error = prepare(&["gallery:/photos"]).expect("the one file app refuses its prefix");
     assert!(
-        error.contains("--static 'gallery:/photos' serves files of the app 'gallery' from the folder"),
+        error.contains("--static 'gallery:/photos' names a prefix of the app 'gallery', a one file"),
         "{error}"
     );
     assert_eq!(prepare(&["hello:/photos"]), None);

@@ -6,7 +6,9 @@
 use std::fmt;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::str;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -20,7 +22,7 @@ use nak_pack::site::{ROOT_STEM, is_safe_segment};
 
 use crate::catalog::Catalog;
 use crate::router::Router;
-use crate::static_files::StaticFolder;
+use crate::static_files::{HiddenFolder, StaticFolder};
 
 pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response body";
 const SKIPPED_PREFIX: &str = "Skipped ";
@@ -104,7 +106,7 @@ impl Upstreams {
                 .is_some_and(|app| app.assets.is_some())
             {
                 return Err(format!(
-                    "--static '{text}' serves files of {} from the folder, and the app is a one file that serves its assets from the file",
+                    "--static '{text}' names a prefix of {}, a one file whose assets answer from the file ahead of its upstream, and the prefix would not add a file and would keep the other paths under it from the upstream",
                     format_app(slug)
                 ));
             }
@@ -135,7 +137,7 @@ impl Upstreams {
 
     /// Builds the folders hidden by configured upstreams, `<dir>/<slug>/<prefix>` for prefixed entries and
     /// `<dir>/<slug>` for unprefixed entries on slugs other than the root app.
-    pub(crate) fn collect_hidden_folders(&self, files_folder: &Path) -> Vec<PathBuf> {
+    pub(crate) fn collect_hidden_folders(&self, files_folder: &Path) -> Vec<HiddenFolder> {
         self.entries
             .iter()
             .filter_map(|upstream| {
@@ -157,7 +159,10 @@ impl Upstreams {
                     None if upstream.slug.is_empty() => return None,
                     None => {}
                 }
-                Some(path)
+                Some(HiddenFolder {
+                    slug: upstream.slug.clone(),
+                    folder: path,
+                })
             })
             .collect()
     }
@@ -176,7 +181,6 @@ impl Upstreams {
                     slug: upstream.slug.clone(),
                     prefix: prefix.clone(),
                     folder,
-                    hidden_app_folder: (!upstream.slug.is_empty()).then(|| app_folder.clone()),
                 });
             }
         }

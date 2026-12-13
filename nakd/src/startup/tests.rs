@@ -10,8 +10,8 @@ use nak_pack::{build_delegation, derive_pubkey, format_pubkey_hex};
 use super::*;
 use crate::limits::{IpKey, SharedLimits};
 use crate::test_support::{
-    NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_limits_for_cap, build_rotated_image,
-    build_rotated_key, build_test_sizing,
+    NOW, OTHER_KEY, PUBLISHER_KEY, SERVER_KEY, TempDir, build_image, build_limits_for_cap, build_one_file,
+    build_rotated_image, build_rotated_key, build_test_sizing,
 };
 
 const NOT_AFTER: u64 = NOW + 30 * SECS_PER_DAY;
@@ -396,7 +396,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         max_upstream_sockets: Some(count),
         ..limits
     };
-    let floors = ServerSizing::calculate(&small, 1, 1, 1, None, 0, 0).unwrap();
+    let floors = ServerSizing::calculate(&small, 1, 1, 1, None, 0, 0, 0).unwrap();
     let rows = [
         (tiny, 1, 1, None, 0, 0),
         (small, 1, 1, None, 2, 0),
@@ -427,6 +427,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
                 open_file_limit,
                 router_workers,
                 upstreams,
+                0,
             )
         };
         let sizing = calculate(open_file_limit).unwrap_or_else(|error| panic!("{row} {error}"));
@@ -458,7 +459,8 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
                     workers,
                     open_file_limit,
                     router_workers,
-                    upstreams
+                    upstreams,
+                    0
                 )
                 .unwrap(),
                 sizing,
@@ -482,7 +484,8 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         } else {
             assert_eq!(
                 calculate(open_file_limit).unwrap(),
-                ServerSizing::calculate(&limits, binds, workers, workers, open_file_limit, router_workers, 0).unwrap(),
+                ServerSizing::calculate(&limits, binds, workers, workers, open_file_limit, router_workers, 0, 0)
+                    .unwrap(),
                 "{row}"
             );
         }
@@ -533,8 +536,8 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         assert_eq!(in_full.format_notices().len(), 1, "{row}");
     }
 
-    let small_sizing = ServerSizing::calculate(&small, 1, 64, 64, None, 0, 0).unwrap();
-    let large_sizing = ServerSizing::calculate(&large, 1, 64, 64, None, 0, 0).unwrap();
+    let small_sizing = ServerSizing::calculate(&small, 1, 64, 64, None, 0, 0, 0).unwrap();
+    let large_sizing = ServerSizing::calculate(&large, 1, 64, 64, None, 0, 0, 0).unwrap();
     assert!(large_sizing.max_open_files > small_sizing.max_open_files);
     assert!(large_sizing.ticket_capacity > small_sizing.ticket_capacity);
     assert!(large_sizing.expected_token_uses > small_sizing.expected_token_uses);
@@ -543,13 +546,13 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
         (MIN_DISK_WORKERS, MAX_DISK_WORKERS)
     );
 
-    let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100), 0, 0).unwrap_err();
-    let in_full = ServerSizing::calculate(&small, 1, 8, 8, None, 0, 0).unwrap();
+    let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100), 0, 0, 0).unwrap_err();
+    let in_full = ServerSizing::calculate(&small, 1, 8, 8, None, 0, 0, 0).unwrap();
     assert!(error.contains(&in_full.wanted_fds.to_string()), "{error}");
     assert!(error.contains(NOFILE_HINT), "{error}");
     assert!(!error.contains("upstream"), "{error}");
-    let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100), 0, 1).unwrap_err();
-    let in_full = ServerSizing::calculate(&small, 1, 8, 8, None, 0, 1).unwrap();
+    let error = ServerSizing::calculate(&small, 1, 8, 8, Some(100), 0, 1, 0).unwrap_err();
+    let in_full = ServerSizing::calculate(&small, 1, 8, 8, None, 0, 1, 0).unwrap();
     assert!(error.contains(&in_full.wanted_fds.to_string()), "{error}");
     assert!(error.contains("16 upstream sockets"), "{error}");
 }
@@ -558,7 +561,7 @@ fn the_sizing_fits_the_open_file_limit_and_grows_with_the_flags() {
 fn the_router_slots_are_the_router_threads_and_half_as_many_more_with_one_at_least() {
     let limits = ServerLimits::default();
     for (router_workers, slots) in [(0, 0), (1, 2), (2, 3), (3, 4), (4, 6), (12, 18), (16, 24)] {
-        let sizing = ServerSizing::calculate(&limits, 1, 2, 2, None, router_workers, 0).unwrap();
+        let sizing = ServerSizing::calculate(&limits, 1, 2, 2, None, router_workers, 0, 0).unwrap();
         assert_eq!(sizing.max_router_jobs, slots, "{router_workers} router threads");
         let backend = BackendLimits {
             server: limits,
@@ -665,6 +668,55 @@ fn a_static_prefix_needs_an_unprefixed_upstream_of_its_app_and_refuses_an_overla
     assert_eq!(prepare(&both, &["/photos", "hello:/photos", "hello:/photosx"]), None);
 }
 
+// Catches a `--static` prefix of a one file app, whose files the folder would serve beside the assets of the file
+#[test]
+fn a_static_prefix_of_an_app_served_from_a_one_file_stops_the_startup() {
+    let fixture = Fixture::new("one-file-static");
+    let gallery = build_one_file(&PUBLISHER_KEY, "gallery", &[("/photos/a.txt", b"in the file")]);
+    fixture.site.write("gallery.nak", &gallery);
+    let prepare = |statics: &[&str]| {
+        let options = ServeOptions {
+            target: fixture.site.path().to_owned(),
+            binds: vec![IpAddr::from([127, 0, 0, 1])],
+            port: None,
+            keys: fixture.publisher_key(),
+            limits: ServerLimits::default(),
+            upstreams: vec!["gallery=127.0.0.1:9001".to_owned(), "hello=127.0.0.1:9002".to_owned()],
+            statics: statics.iter().map(|text| (*text).to_owned()).collect(),
+        };
+        Site::prepare(&options, NOW).err()
+    };
+    let error = prepare(&["gallery:/photos"]).expect("the one file app refuses its prefix");
+    assert!(
+        error.contains("--static 'gallery:/photos' serves files of the app 'gallery' from the folder"),
+        "{error}"
+    );
+    assert_eq!(prepare(&["hello:/photos"]), None);
+}
+
+// Catches a server that leaves the open file of each one file app out of the files it needs at once
+#[test]
+fn the_open_file_of_each_one_file_app_counts_among_the_files_a_server_holds() {
+    let fixture = Fixture::new("one-file-sizing");
+    fixture.site.write(
+        "gallery.nak",
+        &build_one_file(&PUBLISHER_KEY, "gallery", &[("/a.txt", b"a")]),
+    );
+    fixture.site.write(
+        "notes.nak",
+        &build_one_file(&PUBLISHER_KEY, "notes", &[("/b.txt", b"b")]),
+    );
+    let site = fixture.prepare(&["127.0.0.1"], fixture.publisher_key(), NOW).unwrap();
+    assert_eq!(site.count_one_files(), 2);
+    let limits = ServerLimits::default();
+    let without = ServerSizing::calculate(&limits, 1, 2, 2, None, 0, 0, 0).unwrap();
+    let with = ServerSizing::calculate(&limits, 1, 2, 2, None, 0, 0, site.count_one_files()).unwrap();
+    assert_eq!(with.wanted_fds, without.wanted_fds + 2);
+    let limit = Some(without.wanted_fds as u64);
+    let fitted = ServerSizing::calculate(&limits, 1, 2, 2, limit, 0, 0, 2).unwrap();
+    assert!(fitted.max_open_files < without.max_open_files || fitted.max_links < without.max_links);
+}
+
 #[test]
 fn the_upstream_socket_count_sets_the_stream_share_and_the_share_of_an_ip() {
     let build_shared = |count: Option<usize>| {
@@ -672,7 +724,7 @@ fn the_upstream_socket_count_sets_the_stream_share_and_the_share_of_an_ip() {
             max_upstream_sockets: count,
             ..ServerLimits::default()
         };
-        let sizing = ServerSizing::calculate(&limits, 1, 2, 2, None, 0, 1).unwrap();
+        let sizing = ServerSizing::calculate(&limits, 1, 2, 2, None, 0, 1, 0).unwrap();
         SharedLimits::new(limits, &sizing, NOW + 3600, NOW)
     };
     let named = build_shared(Some(8192));

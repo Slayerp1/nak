@@ -7,28 +7,34 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::{
-    MAX_IMAGE_BYTES, MAX_SYM_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, SYM_HASH_BYTES, parse_nak_envelope,
+    MAX_SYM_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, SYM_HASH_BYTES, parse_nak_envelope,
 };
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::MAX_CATALOG_BYTES;
 use nak_pack::asset_index::read_asset_index_file;
+use nak_pack::one_file::{NakFile, OneFileAssets, read_nak_file};
 use nak_pack::site::{SiteRoute, find_app_slug, find_site_route, is_windows_device_name};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
 #[rustfmt::skip]
 pub(crate) struct App {
     pub(crate) slug             : String,
+    /// The image that `OPEN_APP` sends, without the index and the assets of a one file.
     pub(crate) image            : Bytes,
     pub(crate) sha256           : [u8; 32],
     pub(crate) symbols          : Option<Bytes>,
     pub(crate) prefetches_route : bool,
-    /// The `.nakidx` beside the image, which matches the `TLV_TAG_ASSET_INDEX` record of the image.
+    /// The asset index that the `TLV_TAG_ASSET_INDEX` record of the image signs, from the `.nakidx` beside a bare image
+    /// or from inside a one file.
     pub(crate) asset_index      : Option<Bytes>,
+    /// The index and the assets of a one file, which the static answers of the app read.
+    pub(crate) assets           : Option<Arc<OneFileAssets>>,
 }
 
 pub(crate) enum Route<'a> {
@@ -212,13 +218,7 @@ struct LoadedApp {
 }
 
 fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<LoadedApp, String> {
-    let size = fs::metadata(path).map_err(|error| error.to_string())?.len();
-    if size > MAX_IMAGE_BYTES {
-        return Err(format!(
-            "file is {size} B, exceeding the {MAX_IMAGE_BYTES} B image limit"
-        ));
-    }
-    let image = fs::read(path).map_err(|error| error.to_string())?;
+    let NakFile { image, assets } = read_nak_file(path).map_err(|error| error.to_string())?;
     let sha256: [u8; 32] = Sha256::digest(&image).into();
     let envelope = parse_nak_envelope(&image).map_err(|error| error.to_string())?;
     let payload_hash: [u8; 32] = Sha256::digest(envelope.payload).into();
@@ -240,11 +240,14 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let stem = file_name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(&file_name);
-    let asset_index = match envelope.asset_index {
+    let assets = assets.map(Arc::new);
+    let asset_index = match (&assets, envelope.asset_index) {
+        // The index inside a one file is the one `read_nak_file` checked against the record of the image
+        (Some(assets), _) => Some(Bytes::copy_from_slice(assets.index_bytes())),
         // @SECURITY An image that signs an asset index loads only with that index, since a client of the image fails its
         // View on an index that does not match, and the assets the index lists are checked against it
-        Some(record) => Some(read_asset_index_file(path, &record)?.into_bytes().into()),
-        None => None,
+        (None, Some(record)) => Some(read_asset_index_file(path, &record)?.into_bytes().into()),
+        (None, None) => None,
     };
     let sym_path = path.with_file_name(format!("{stem}{SYM_FILE_SUFFIX}"));
     let symbols = match sym_path.is_file() {
@@ -265,6 +268,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
             symbols,
             prefetches_route,
             asset_index,
+            assets,
         },
         file_name,
         header,

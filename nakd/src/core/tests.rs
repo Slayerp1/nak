@@ -36,8 +36,8 @@ use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::static_files::{STATIC_CHUNK_BYTES, StaticFiles};
 use crate::test_support::{
     PUBLISHER_KEY, SYMBOL_TABLE, TEST_IO_WORKERS, TempDir, build_image, build_image_with_assets,
-    build_image_with_symbols, build_large_image, build_open, build_request, build_test_sizing, build_test_sizing_for,
-    mark_early,
+    build_image_with_symbols, build_large_image, build_one_file, build_open, build_request, build_test_sizing,
+    build_test_sizing_for, mark_early,
 };
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
@@ -183,6 +183,66 @@ fn a_static_file_answers_only_under_the_case_of_its_names() {
                 Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
                 "{transport:?}"
             );
+        }
+    }
+}
+
+// Catches a one file app whose asset index answers from a `.nakidx` that is absent beside it, and an asset of a one file
+// found under another case than the file of a folder under the same path
+#[test]
+fn a_one_file_answers_its_index_and_its_assets_under_the_case_of_their_names_as_a_folder_does() {
+    let index = encode_asset_index(&[AssetEntry {
+        path: "/data/note.txt",
+        len: 4,
+        sha256: Sha256::digest(b"note").into(),
+        size: [0; 2],
+    }])
+    .unwrap();
+    let dir = TempDir::create("one-file-case");
+    dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    dir.write("data/note.txt", b"note");
+    dir.write(
+        "gallery.nak",
+        &build_one_file(&PUBLISHER_KEY, "gallery", &[("/data/note.txt", b"note")]),
+    );
+    let keys = TempDir::create("one-file-case-keys");
+    let options = ServeOptions {
+        target: dir.path().to_owned(),
+        binds: vec![SERVER.ip()],
+        port: Some(SERVER.port()),
+        keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
+        limits: ServerLimits::default(),
+        upstreams: Vec::new(),
+        statics: Vec::new(),
+    };
+    let mut harness = Harness::from_options(dir, keys, &options, Vec::new(), Router::new());
+    let not_found = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND));
+    for transport in [Transport::Quic, Transport::Tcp] {
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_QUERY, b"gallery", b"/.nakidx", b"", 0)
+            ),
+            Reply::Bytes(build_unary_ok(&index)),
+            "{transport:?}"
+        );
+        for slug in [&b""[..], b"gallery"] {
+            assert_eq!(
+                harness.ask(
+                    transport,
+                    &build_request(WIRE_OP_QUERY, slug, b"/data/note.txt", b"", 0)
+                ),
+                Reply::Bytes(build_unary_ok(b"note")),
+                "{transport:?} {slug:?}"
+            );
+            for path in [&b"/DATA/NOTE.TXT"[..], b"/data/Note.txt", b"/Data/note.txt"] {
+                assert_eq!(
+                    harness.ask(transport, &build_request(WIRE_OP_QUERY, slug, path, b"", 0)),
+                    not_found,
+                    "{transport:?} {slug:?} {path:?}"
+                );
+            }
         }
     }
 }

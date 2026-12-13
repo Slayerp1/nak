@@ -666,7 +666,7 @@ fn a_router_job_cancelled_before_a_router_thread_takes_it_leaves_no_job_out_and_
 fn a_second_job_of_16_mib_waits_on_the_memory_of_its_ip() {
     let limits = build_limits_for_cap(128 << 20);
     let router = Router::new().query("/q", |_| Ok(RouteReply::text("q")));
-    let sizing = ServerSizing::calculate(&limits, 1, 2, 64, None, router.calculate_workers(64), 0).unwrap();
+    let sizing = ServerSizing::calculate(&limits, 1, 2, 64, None, router.calculate_workers(64), 0, 0).unwrap();
     let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
     let peer = shared.admit_tcp(IpKey::V4(7), Instant::now()).unwrap();
     let bound = MAX_SQE_RECV_BYTES as usize;
@@ -948,7 +948,7 @@ fn a_stream_route_frees_its_reservation_when_its_closure_returns_and_an_app_erro
 fn large_routes_reserve_half_of_the_cap_at_most_and_leave_the_other_half_to_transfers() {
     let bound = MAX_SQE_RECV_BYTES as usize;
     let limits = build_limits_for_cap(256 << 20);
-    let sizing = ServerSizing::calculate(&limits, 1, 2, 16, None, 16, 0).unwrap();
+    let sizing = ServerSizing::calculate(&limits, 1, 2, 16, None, 16, 0, 0).unwrap();
     assert!(sizing.max_router_jobs * bound >= limits.max_memory_bytes);
     let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
     let now = Instant::now();
@@ -1072,7 +1072,7 @@ fn small_handlers_run_on_every_router_thread_at_once_beside_a_file_and_an_upload
     let workers = router.calculate_workers(16);
     for memory_mib in [256, DEFAULT_MAX_MEMORY_MIB] {
         let limits = build_limits_for_cap(memory_mib << 20);
-        let sizing = ServerSizing::calculate(&limits, 1, 2, 16, None, workers, 0).unwrap();
+        let sizing = ServerSizing::calculate(&limits, 1, 2, 16, None, workers, 0, 0).unwrap();
         let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
         let now = Instant::now();
         let peers: Vec<_> = (0..workers as u32)

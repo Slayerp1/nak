@@ -34,7 +34,7 @@ use nak_abi::wire::{
     Flight1RequestHeader, MUX_INITIAL_REQ_STREAM_CREDIT, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader,
     WIRE_OP_OPEN_APP,
 };
-use nak_pack::asset_index::AssetIndex;
+use nak_pack::asset_index::{AssetEntry, AssetIndex, encode_asset_index};
 use nak_pack::{PublisherKeyFile, build_rotated_key_file, parse_publisher_key_file};
 
 use crate::core::{AcceptedLink, BackendSetup, LinkId, LinkState, ServerConfigs, ServerCore};
@@ -256,7 +256,7 @@ pub(crate) fn build_test_sizing(limits: &ServerLimits) -> ServerSizing {
 
 pub(crate) fn build_test_sizing_for(limits: &ServerLimits, io_workers: usize) -> ServerSizing {
     ensure_test_file_limit();
-    ServerSizing::calculate(limits, 1, io_workers, 2, None, TEST_ROUTER_WORKERS, 1).unwrap()
+    ServerSizing::calculate(limits, 1, io_workers, 2, None, TEST_ROUTER_WORKERS, 1, 0).unwrap()
 }
 
 /// Builds a `Router` served as a backend on one I/O thread and two router threads, sized as the product sizes it.
@@ -300,6 +300,25 @@ pub(crate) fn build_rotated_key() -> PublisherKeyFile {
     let genesis = parse_publisher_key_file(&PUBLISHER_KEY).expect("a seed of 32 bytes reads");
     let file = build_rotated_key_file(&genesis, &ROTATED_KEY).expect("the test key rotates");
     parse_publisher_key_file(&file).expect("a rotated key file reads back")
+}
+
+/// The one file of an image titled `title` with the asset index of `assets` and the assets after it.
+pub(crate) fn build_one_file(key: &[u8; 32], title: &str, assets: &[(&str, &[u8])]) -> Vec<u8> {
+    let entries: Vec<AssetEntry<'_>> = (assets.iter())
+        .map(|(path, bytes)| AssetEntry {
+            path,
+            len: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+            size: [0; 2],
+        })
+        .collect();
+    let index = encode_asset_index(&entries).unwrap();
+    let mut file = [build_image_with_assets(key, Some(title), &index), index.clone()].concat();
+    for entry in AssetIndex::parse(&index).unwrap().entries() {
+        let (_, bytes) = assets.iter().find(|(path, _)| *path == entry.path).unwrap();
+        file.extend_from_slice(bytes);
+    }
+    file
 }
 
 pub(crate) fn build_image_with_symbols(key: &[u8; 32], title: Option<&str>, table: &str) -> Vec<u8> {

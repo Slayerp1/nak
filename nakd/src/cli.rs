@@ -514,6 +514,10 @@ fn format_help(binary: &str, has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
+        "                                  An app served from a one-file .nak takes its assets from the file and refuses it"
+    );
+    let _ = writeln!(
+        help,
         "  {}, {}                      Print help",
         flag("-h"),
         flag("--help")

@@ -99,6 +99,15 @@ impl Upstreams {
                     format_app(slug)
                 ));
             };
+            if catalog
+                .find_app(slug.as_bytes())
+                .is_some_and(|app| app.assets.is_some())
+            {
+                return Err(format!(
+                    "--static '{text}' serves files of {} from the folder, and the app is a one file that serves its assets from the file",
+                    format_app(slug)
+                ));
+            }
             let overlap = upstream
                 .statics
                 .iter()

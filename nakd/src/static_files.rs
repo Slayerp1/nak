@@ -1,7 +1,9 @@
 //! Static asset resolver and chunked file reader for the `QUERY` and `STREAM` jobs of `StaticFiles` on local storage.
-//! Enforces canonical containment inside each app's asset root and reads regular files off `mio` threads.
+//! Enforces canonical containment inside each app's asset root and reads regular files off `mio` threads, and serves
+//! the assets of an app packed as one file from that file.
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 #[cfg(unix)]
@@ -13,7 +15,8 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
-use nak_pack::site::{SiteFile, open_regular_file, resolve_site_file};
+use nak_pack::one_file::OneFileAssets;
+use nak_pack::site::{SiteFile, is_static_path, open_regular_file, resolve_site_file};
 
 use crate::core::{BodyOutcome, Completion, ExchangeId, RequestHead};
 use crate::limits::OpenFileGuard;
@@ -43,7 +46,7 @@ pub(crate) struct OpenedStatic {
 }
 
 pub(crate) struct StaticReader {
-    file: File,
+    source: ChunkSource,
     remaining: usize,
     _guard: OpenFileGuard,
 }
@@ -51,7 +54,7 @@ pub(crate) struct StaticReader {
 impl StaticReader {
     fn read_next_chunk(mut self) -> BodyOutcome {
         let target = self.remaining.min(STATIC_CHUNK_BYTES);
-        let Ok(chunk) = read_full_chunk(&mut self.file, target) else {
+        let Ok(chunk) = self.source.read_chunk(target) else {
             return BodyOutcome::Aborted;
         };
         if chunk.len() < target {
@@ -130,6 +133,8 @@ pub(crate) struct StaticFiles {
     excluded_key      : PathBuf,
     hidden_folders    : Vec<PathBuf>,
     static_folders    : Vec<StaticFolder>,
+    /// The apps served from a one file by their slug, whose static answers come from the file and from no folder.
+    one_files         : HashMap<Box<str>, Arc<OneFileAssets>>,
     startup_canon_key : Option<PathBuf>,
     #[cfg(unix)]
     startup_key_inode : Option<(u64, u64)>,
@@ -141,6 +146,7 @@ impl StaticFiles {
         excluded_key: PathBuf,
         hidden_folders: Vec<PathBuf>,
         static_folders: Vec<StaticFolder>,
+        one_files: HashMap<Box<str>, Arc<OneFileAssets>>,
     ) -> Self {
         let startup_canon_key = fs::canonicalize(&excluded_key).ok();
         #[cfg(unix)]
@@ -151,6 +157,7 @@ impl StaticFiles {
             excluded_key,
             hidden_folders,
             static_folders,
+            one_files,
             startup_canon_key,
             #[cfg(unix)]
             startup_key_inode,
@@ -164,6 +171,9 @@ impl StaticFiles {
         guard: OpenFileGuard,
     ) -> Result<OpenedStatic, StaticOpenError> {
         let raw_path = route.split_once('?').map_or(route, |(path, _)| path);
+        if let Some(assets) = self.one_files.get(slug) {
+            return self.open_one_file_asset(assets, raw_path, guard);
+        }
         let SiteFile {
             canon_folder: canon_base,
             canon_file,
@@ -215,7 +225,43 @@ impl StaticFiles {
         }
         let remaining = total_usize - first_chunk.len();
         let reader = (remaining > 0).then_some(StaticReader {
-            file,
+            source: ChunkSource::File(file),
+            remaining,
+            _guard: guard,
+        });
+        Ok(OpenedStatic {
+            total_len: total_len as u32,
+            first_chunk,
+            reader,
+        })
+    }
+
+    // The client checks the bytes against the index the image signs, so the server reads them as they lie in the file
+    fn open_one_file_asset(
+        &self,
+        assets: &Arc<OneFileAssets>,
+        path: &str,
+        guard: OpenFileGuard,
+    ) -> Result<OpenedStatic, StaticOpenError> {
+        let asset = (assets.find(path))
+            .filter(|_| is_static_path(path))
+            .ok_or(StaticOpenError::NotFound)?;
+        if asset.len > u64::from(self.max_file_len) {
+            return Err(StaticOpenError::Oversized {
+                len: asset.len,
+                limit: self.max_file_len,
+            });
+        }
+        let mut source = ChunkSource::OneFile {
+            assets: Arc::clone(assets),
+            offset: asset.offset,
+        };
+        let total_len = asset.len as usize;
+        let first_chunk =
+            (source.read_chunk(total_len.min(STATIC_CHUNK_BYTES))).map_err(|_| StaticOpenError::NotFound)?;
+        let remaining = total_len - first_chunk.len();
+        let reader = (remaining > 0).then_some(StaticReader {
+            source,
             remaining,
             _guard: guard,
         });
@@ -262,6 +308,27 @@ impl StaticFiles {
             .iter()
             .filter(|folder| Some(folder.as_path()) != passed)
             .any(|folder| fs::canonicalize(folder).is_ok_and(|canon_hidden| canon_file.starts_with(canon_hidden)))
+    }
+}
+
+// A one file stays open for the run of the server and each chunk reads at its offset, so the reads of several requests do
+// not share a cursor
+enum ChunkSource {
+    File(File),
+    OneFile { assets: Arc<OneFileAssets>, offset: u64 },
+}
+
+impl ChunkSource {
+    fn read_chunk(&mut self, target: usize) -> io::Result<Bytes> {
+        match self {
+            Self::File(file) => read_full_chunk(file, target),
+            Self::OneFile { assets, offset } => {
+                let mut chunk = vec![0; target];
+                assets.read_exact_at(*offset, &mut chunk)?;
+                *offset += target as u64;
+                Ok(Bytes::from(chunk))
+            }
+        }
     }
 }
 
@@ -313,6 +380,7 @@ impl StaticFiles {
             excluded_key: self.excluded_key.clone(),
             hidden_folders: self.hidden_folders.clone(),
             static_folders: self.static_folders.clone(),
+            one_files: self.one_files.clone(),
             startup_canon_key: self.startup_canon_key.clone(),
             #[cfg(unix)]
             startup_key_inode: self.startup_key_inode,

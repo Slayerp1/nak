@@ -80,7 +80,7 @@ Under a `--static` prefix:
 * Requests of other apps still find `<dir>/<slug>` hidden, the folder of the prefix included.
 * A route under a `--static` prefix gets no prefetched reply behind the app image even when the app declares `prefetch_route = true`.
 
-Startup fails on a `--static` whose app has no `--upstream` without a prefix. It also fails on two prefixes of one app where one contains the other.
+Startup fails on a `--static` whose app has no `--upstream` without a prefix. It also fails on two prefixes of one app where one contains the other, and on a `--static` of an app served from a one-file `.nak`, whose assets come from the file.
 
 `<addr>` is an IP literal with a non-zero port (`127.0.0.1:9001` or `[::1]:9001`) or `unix:/absolute/path` on Unix. `nakd` does not resolve host names and refuses unspecified (`0.0.0.0`, `::`), multicast, and broadcast addresses.
 

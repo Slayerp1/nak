@@ -368,11 +368,15 @@ impl Site {
         }
         let hidden_folders = upstreams.collect_hidden_folders(&abs_files_folder);
         let static_folders = upstreams.collect_static_folders(&abs_files_folder);
+        let one_files = (catalog.apps().iter())
+            .filter_map(|app| Some((app.slug.as_str().into(), Arc::clone(app.assets.as_ref()?))))
+            .collect();
         let static_files = Arc::new(StaticFiles::new(
             abs_files_folder,
             abs_secret_key,
             hidden_folders,
             static_folders,
+            one_files,
         ));
         Ok(Self {
             catalog: Arc::new(catalog),
@@ -391,6 +395,11 @@ impl Site {
             publisher,
             notices,
         })
+    }
+
+    /// The apps served from a one file, each of which holds its file open while the server runs.
+    pub(crate) fn count_one_files(&self) -> usize {
+        (self.catalog.apps().iter()).filter(|app| app.assets.is_some()).count()
     }
 
     /// Startup warnings from validation and catalog loading (such as expiring delegations, skipped `.nak` files, or a
@@ -475,6 +484,7 @@ impl ServerSizing {
         open_file_limit: Option<u64>,
         router_workers: usize,
         upstream_addresses: usize,
+        one_files: usize,
     ) -> Result<Self, String> {
         let wanted_files = (limits.max_connections / CONNECTIONS_PER_OPEN_FILE).max(BASE_OPEN_FILES);
         // @SECURITY An address holds the share of the server that its connections hold (1/8 at defaults, up to 1/1 for
@@ -495,6 +505,7 @@ impl ServerSizing {
             open_file_limit,
             router_workers,
             upstream_addresses,
+            one_files,
             wanted_files,
             address_share,
         )
@@ -523,6 +534,7 @@ impl ServerSizing {
             0,
             open_file_limit,
             router_workers,
+            0,
             0,
             0,
             address_share,
@@ -616,6 +628,7 @@ impl ServerSizing {
         open_file_limit: Option<u64>,
         router_workers: usize,
         upstream_addresses: usize,
+        one_files: usize,
         wanted_files: usize,
         address_share: AddressShare,
     ) -> Result<Self, String> {
@@ -630,7 +643,8 @@ impl ServerSizing {
             .saturating_mul(idle_upstream_sockets);
         let fixed_fds = SPARE_FDS
             .saturating_add(io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count))
-            .saturating_add(idle_fds);
+            .saturating_add(idle_fds)
+            .saturating_add(one_files);
         let wanted_sockets = if upstream_addresses > 0 {
             limits
                 .max_upstream_sockets

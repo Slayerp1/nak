@@ -118,6 +118,7 @@ impl Server {
             raise_open_file_limit(),
             router.calculate_workers(parallelism),
             site.upstreams.count_addresses(),
+            site.count_one_files(),
         )?;
         if sizing.router_workers > 0 {
             install_panic_hook();

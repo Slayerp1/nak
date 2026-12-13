@@ -2270,7 +2270,7 @@ fn endpoint_reply_queue_caps_at_512_and_alternates_fairly_with_ready_connections
 #[test]
 fn tcp_stops_at_the_cap_of_the_open_file_limit_while_quic_still_admits() {
     let limits = ServerLimits::default();
-    let sizing = ServerSizing::calculate(&limits, 1, 2, 2, Some(2048), 0, 0).unwrap();
+    let sizing = ServerSizing::calculate(&limits, 1, 2, 2, Some(2048), 0, 0, 0).unwrap();
     assert!(sizing.max_links < limits.max_connections);
     let shared = SharedLimits::new(limits, &sizing, NOW + 3600, NOW);
     let now = Instant::now();

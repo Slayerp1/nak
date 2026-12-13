@@ -13,16 +13,17 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec;
 
 use ed25519_dalek::VerifyingKey;
+use sha2::{Digest, Sha256};
 
 use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name};
 use nak_abi::nak_file::{
-    BUILD_ID_BYTES, MAX_ASSET_INDEX_BYTES, MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES,
-    MetadataTextError, NakEnvelope, SYM_FILE_SUFFIX, find_symbols, validate_metadata_str,
+    BUILD_ID_BYTES, MAX_ASSET_INDEX_BYTES, MAX_DESCRIPTION_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES, MetadataTextError,
+    NAK_FILE_SUFFIX, NakEnvelope, SYM_FILE_SUFFIX, find_symbols, validate_metadata_str,
 };
 use nak_abi::rotation::has_chain_key;
 use nak_abi::update::{
@@ -30,6 +31,8 @@ use nak_abi::update::{
     UpdateEndorsement, UpdateError,
 };
 use nak_pack::asset_index::{ASSET_INDEX_FILE_SUFFIX, AssetIndex, build_folder_index, verify_asset_index};
+use nak_pack::one_file::{NakFile, NakFileError, read_nak_file};
+use nak_pack::site::{open_regular_file, resolve_site_file};
 use nak_pack::{
     PackOptions, Packed, PublisherKeyFile, UpdateBuildError, UpdateFile, VerifiedImage, VerifyError,
     build_delegation_with_chain, build_endorsement, build_rotated_key_file, build_unsigned_update, derive_pubkey,
@@ -55,6 +58,8 @@ const NAME_STYLE: &str = "32";
 const ERROR_STYLE: &str = "1;91";
 const ANSI_TERMINAL_VARIABLES: [&str; 5] = ["TERM", "WT_SESSION", "COLORTERM", "TERM_PROGRAM", "TERMINAL_EMULATOR"];
 const PACK_FLAGS: [&str; 5] = ["--key", "--out", "--title", "--description", "--assets"];
+const BUNDLE_FLAGS: [&str; 2] = ["--assets", "--out"];
+const COPY_CHUNK_BYTES: usize = 1 << 20;
 const BUILD_FLAGS: [&str; 8] = [
     "--key",
     "--out",
@@ -97,6 +102,7 @@ fn main() -> ExitCode {
             };
             write_pack(&elf, &key, &out, options, assets.as_deref())
         }
+        Ok(Action::WriteBundle { nak, assets, out }) => write_bundle(&nak, &assets, &out),
         Ok(Action::Build(build)) => build::write_naks(&build),
         Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
         Ok(Action::WriteRotate { key, out }) => write_rotate(&key, &out),
@@ -172,7 +178,7 @@ fn write_pack(
     check_out_path(out_path)?;
     let elf = read_file(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
     let key = read_publisher_key(key_path)?;
-    let index = assets.map(read_asset_folder).transpose()?;
+    let index = assets.map(|folder| read_asset_folder(folder, key_path)).transpose()?;
     let options = PackOptions {
         key_chain: key.key_chain(),
         binary_name: elf_path.file_stem().and_then(OsStr::to_str),
@@ -183,8 +189,23 @@ fn write_pack(
     write_packed(&packed, out_path)
 }
 
-fn read_asset_folder(folder: &Path) -> Result<Vec<u8>, String> {
-    build_folder_index(folder).map_err(|e| format!("--assets {}: {e}", folder.display()))
+// @SECURITY A file of the folder with the bytes of the key, a link to it or a copy under a name without `.key`, would
+// be indexed, bundled and served with the app
+fn read_asset_folder(folder: &Path, key_path: &Path) -> Result<Vec<u8>, String> {
+    let index = build_folder_index(folder).map_err(|e| format!("--assets {}: {e}", folder.display()))?;
+    let key = read_file(key_path).map_err(|e| format!("cannot read {}: {e}", key_path.display()))?;
+    let key_sha256: [u8; 32] = Sha256::digest(&key).into();
+    let parsed = AssetIndex::parse(&index).map_err(|e| format!("--assets {}: {e}", folder.display()))?;
+    let found = (parsed.entries()).find(|entry| entry.len == key.len() as u64 && entry.sha256 == key_sha256);
+    if let Some(entry) = found {
+        return Err(format!(
+            "--assets {}: {} holds the bytes of the publisher key {}, which the app would serve",
+            folder.display(),
+            entry.path,
+            key_path.display()
+        ));
+    }
+    Ok(index)
 }
 
 fn check_out_path(out_path: &Path) -> Result<(), String> {
@@ -264,8 +285,113 @@ fn write_asset_index(index: Option<&[u8]>, out_path: &Path) -> Result<Option<Str
     )))
 }
 
+// The one file is written beside `out_path` under a dotted name that a folder server skips, and renamed over it once
+// whole, so a failed run leaves an earlier `out_path` as it was and a server that holds it open keeps its bytes
+fn write_bundle(nak_path: &Path, folder: &Path, out_path: &Path) -> Result<String, String> {
+    let has_nak_suffix = (out_path.extension())
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(NAK_FILE_SUFFIX.trim_start_matches('.')));
+    if !has_nak_suffix {
+        return Err(format!(
+            "--out {} does not end in {NAK_FILE_SUFFIX}, the suffix of the one file",
+            out_path.display()
+        ));
+    }
+    if out_path.is_dir() {
+        return Err(format!("--out {} is a folder", out_path.display()));
+    }
+    if fs::canonicalize(out_path).is_ok_and(|out| fs::canonicalize(nak_path).is_ok_and(|nak| nak == out)) {
+        return Err(format!(
+            "--out {} names <nak> itself, which bundle reads",
+            out_path.display()
+        ));
+    }
+    let NakFile { image, assets } = read_nak(nak_path)?;
+    if assets.is_some() {
+        return Err(format!("{}: holds its assets already", nak_path.display()));
+    }
+    let envelope = verify_image(&image)
+        .map_err(|e| format_verify_error(nak_path, e))?
+        .envelope;
+    let Some(record) = envelope.asset_index else {
+        return Err(format!(
+            "{}: does not bind an asset index, pack it with --assets",
+            nak_path.display()
+        ));
+    };
+    let index_path = build_index_path(nak_path);
+    let index = read_bounded(&index_path, MAX_ASSET_INDEX_BYTES as u64)
+        .map_err(|e| format!("cannot read {}: {e}", index_path.display()))?;
+    let parsed = verify_asset_index(&record, &index).map_err(|e| format!("{}: {e}", index_path.display()))?;
+    let partial_path = build_partial_path(out_path);
+    let written = write_one_file(&image, &index, parsed, folder, &partial_path).and_then(|()| {
+        fs::rename(&partial_path, out_path).map_err(|e| format!("cannot write {}: {e}", out_path.display()))
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&partial_path);
+    }
+    written?;
+    Ok(format!(
+        "wrote {} ({} bytes of image, {} assets of {} bytes)",
+        out_path.display(),
+        image.len(),
+        parsed.len(),
+        parsed.assets_total_bytes()
+    ))
+}
+
+// Each file opens by the rules `nakd` serves the folder with, goes in the order of the index and is checked against its
+// entry while it is copied, so a file changed after the pack, a link out of the folder or a FIFO does not reach the one
+// file
+fn write_one_file(
+    image: &[u8],
+    index: &[u8],
+    parsed: AssetIndex<'_>,
+    folder: &Path,
+    out_path: &Path,
+) -> Result<(), String> {
+    let cannot_write = |e: io::Error| format!("cannot write {}: {e}", out_path.display());
+    let created = OpenOptions::new().write(true).create_new(true).open(out_path);
+    let mut out = io::BufWriter::new(created.map_err(cannot_write)?);
+    out.write_all(image).map_err(cannot_write)?;
+    out.write_all(index).map_err(cannot_write)?;
+    let mut chunk = vec![0; COPY_CHUNK_BYTES];
+    for entry in parsed.entries() {
+        let file_path = (entry.path.split('/').skip(1)).fold(folder.to_path_buf(), |path, segment| path.join(segment));
+        let cannot_read = |e: io::Error| format!("cannot read {}: {e}", file_path.display());
+        let Some(site_file) = resolve_site_file(folder, "", entry.path) else {
+            return Err(format!(
+                "{} is not a file of the folder by the rules nakd serves it with",
+                file_path.display()
+            ));
+        };
+        let (file, _) = open_regular_file(&site_file.canon_file).map_err(cannot_read)?;
+        let mut file = file.take(entry.len + 1);
+        let mut hasher = Sha256::new();
+        let mut len = 0;
+        loop {
+            let read = match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(cannot_read(e)),
+            };
+            let bytes = chunk.get(..read).unwrap_or_default();
+            hasher.update(bytes);
+            out.write_all(bytes).map_err(cannot_write)?;
+            len += read as u64;
+        }
+        if len != entry.len || hasher.finalize()[..] != entry.sha256[..] {
+            return Err(format!(
+                "{} changed after the pack of the .nakidx, pack the app again",
+                file_path.display()
+            ));
+        }
+    }
+    out.flush().map_err(cannot_write)
+}
+
 fn verify_nak(nak_path: &Path, sym_path: Option<&Path>) -> Result<String, String> {
-    let image = read_nak(nak_path)?;
+    let NakFile { image, assets } = read_nak(nak_path)?;
     let VerifiedImage { envelope, identity } = verify_image(&image).map_err(|e| format_verify_error(nak_path, e))?;
     let mut report = format!(
         "{}: signed by {}",
@@ -301,7 +427,26 @@ fn verify_nak(nak_path: &Path, sym_path: Option<&Path>) -> Result<String, String
     };
     report.push('\n');
     report.push_str(&line);
-    if let Some(record) = envelope.asset_index {
+    if let Some(assets) = assets {
+        for (path, asset) in assets.assets() {
+            let sha256 =
+                (assets.calculate_sha256(&asset)).map_err(|e| format!("cannot read {}: {e}", nak_path.display()))?;
+            if sha256 != asset.sha256 {
+                return Err(format!(
+                    "{}: the bytes of {path} differ from its entry in the index the image signs",
+                    nak_path.display()
+                ));
+            }
+        }
+        let index = assets.index();
+        let _ = write!(
+            report,
+            "\n{}: one file, {} assets of {} bytes after the image match its index",
+            nak_path.display(),
+            index.len(),
+            index.assets_total_bytes()
+        );
+    } else if let Some(record) = envelope.asset_index {
         let index_path = build_index_path(nak_path);
         let index = read_bounded(&index_path, MAX_ASSET_INDEX_BYTES as u64)
             .map_err(|e| format!("cannot read {}: {e}", index_path.display()))?;
@@ -318,7 +463,7 @@ fn verify_nak(nak_path: &Path, sym_path: Option<&Path>) -> Result<String, String
 }
 
 fn symbolize(nak_path: &Path, pcs: &[u32], build: Option<&str>, sym_path: Option<&Path>) -> Result<String, String> {
-    let image = read_nak(nak_path)?;
+    let image = read_nak(nak_path)?.image;
     let envelope = verify_image(&image)
         .map_err(|e| format_verify_error(nak_path, e))?
         .envelope;
@@ -376,15 +521,17 @@ fn build_index_path(nak_path: &Path) -> PathBuf {
     nak_path.with_extension(ASSET_INDEX_FILE_SUFFIX.trim_start_matches('.'))
 }
 
-fn read_nak(path: &Path) -> Result<Vec<u8>, String> {
-    let image = read_bounded(path, MAX_IMAGE_BYTES).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if image.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(format!(
-            "{}: exceeds the {MAX_IMAGE_BYTES} B image limit",
-            path.display()
-        ));
-    }
-    Ok(image)
+fn build_partial_path(out_path: &Path) -> PathBuf {
+    let name = out_path.file_name().unwrap_or_default().to_string_lossy();
+    out_path.with_file_name(format!(".{name}.{}.partial", process::id()))
+}
+
+fn read_nak(path: &Path) -> Result<NakFile, String> {
+    refuse_folder(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    read_nak_file(path).map_err(|error| match error {
+        NakFileError::Read(e) => format!("cannot read {}: {e}", path.display()),
+        error => format!("{}: {error}", path.display()),
+    })
 }
 
 fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -653,6 +800,11 @@ enum Action {
         description: Option<String>,
         assets: Option<PathBuf>,
     },
+    WriteBundle {
+        nak: PathBuf,
+        assets: PathBuf,
+        out: PathBuf,
+    },
     Build(Build),
     WriteDelegate(Delegate),
     WriteRotate {
@@ -821,12 +973,13 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
     }
     let mut words = words.into_iter();
     let command = words.next().ok_or(
-        "missing command (expected keygen, pubkey, rotate, pack, build, delegate, sign-update, endorse, verify, or symbolize)",
+        "missing command (expected keygen, pubkey, rotate, pack, bundle, build, delegate, sign-update, endorse, verify, or symbolize)",
     )?;
     let allowed: &[&str] = match command.to_str() {
         Some("keygen" | "pubkey") => &[],
         Some("rotate") => &ROTATE_FLAGS,
         Some("pack") => &PACK_FLAGS,
+        Some("bundle") => &BUNDLE_FLAGS,
         Some("build") => &BUILD_FLAGS,
         Some("delegate") => &DELEGATE_FLAGS,
         Some("sign-update") => &SIGN_UPDATE_FLAGS,
@@ -863,6 +1016,11 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
                 assets: options.assets,
             }
         }
+        Some("bundle") => Action::WriteBundle {
+            nak: words.next().ok_or("bundle requires a .nak path")?,
+            assets: options.assets.ok_or("bundle requires --assets <folder>")?,
+            out: options.out.ok_or("bundle requires --out <nak>")?,
+        },
         Some("build") => {
             validate_metadata_flag("--title", options.title.as_deref(), MAX_TITLE_BYTES)?;
             validate_metadata_flag("--description", options.description.as_deref(), MAX_DESCRIPTION_BYTES)?;
@@ -1112,6 +1270,11 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
+        "  {}                 Write <nak>, its .nakidx and the files of --assets into one .nak file at --out",
+        name("bundle")
+    );
+    let _ = writeln!(
+        help,
         "  {}                  Run cargo build for the guest target and pack each binary into a .nak beside its Cargo.toml",
         name("build")
     );
@@ -1158,7 +1321,7 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {} <folder>      Asset folder indexed into <nak>.nakidx and bound to the signed image",
+        "  {} <folder>      Asset folder indexed into <nak>.nakidx and bound to the signed image, and copied by bundle",
         name("--assets")
     );
     let _ = writeln!(
@@ -1244,12 +1407,13 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{assets} <folder>]\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{assets} <folder>] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{assets} <folder>]\n  nak-pack {bundle} <nak> {assets} <folder> {out} <nak>\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{assets} <folder>] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
         rotate = name("rotate"),
         pack = name("pack"),
+        bundle = name("bundle"),
         build_command = name("build"),
         delegate = name("delegate"),
         sign_update = name("sign-update"),
@@ -1317,9 +1481,10 @@ mod tests {
     use nak_abi::ABI_VERSION;
     use nak_abi::delegation::{DelegationSan, NO_EXPIRATION_SECS, parse_delegation_cert};
     use nak_abi::nak_file::{
-        ARENA_CODE_OFFSET, ASSET_INDEX_RECORD_BYTES, AssetIndexRecord, MANIFEST_PREFETCH_ROUTE, MAX_IMAGE_BYTES,
-        MAX_SYM_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIGNED_PREFIX_BYTES, SYM_HASH_BYTES,
-        TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_KEY_CHAIN, TLV_TAG_SYM_HASH, write_signed_message,
+        ARENA_CODE_OFFSET, ASSET_INDEX_RECORD_BYTES, AssetIndexRecord, MANIFEST_PREFETCH_ROUTE, MAX_SYM_BYTES,
+        MAX_TRAILING_TLV_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIGNED_PREFIX_BYTES,
+        SYM_HASH_BYTES, TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_KEY_CHAIN, TLV_TAG_SYM_HASH, parse_nak_envelope,
+        write_signed_message,
     };
     use nak_abi::update::{MAX_CHANGELOG_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion, UpdateEndorsement, UpdateError};
     use nak_pack::{
@@ -1633,11 +1798,13 @@ mod tests {
                 sym.0.display()
             ))
         );
-        fs::write(&nak.0, vec![0; MAX_IMAGE_BYTES as usize + 1]).unwrap();
+        let image = build_image(Some(SYMBOL_TABLE));
+        let records = parse_nak_envelope(&image).unwrap().trailing_tlv.len() + MAX_TRAILING_TLV_BYTES + 1;
+        fs::write(&nak.0, [&image[..], &[0; MAX_TRAILING_TLV_BYTES + 1]].concat()).unwrap();
         assert_eq!(
             verify_nak(&nak.0, None),
             Err(format!(
-                "{}: exceeds the {MAX_IMAGE_BYTES} B image limit",
+                "{}: its records after the code take {records} bytes, above {MAX_TRAILING_TLV_BYTES}",
                 nak.0.display()
             ))
         );

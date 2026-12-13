@@ -35,7 +35,9 @@ pub(crate) fn write_naks(build: &Build) -> Result<String, String> {
     let mut artifacts = run_cargo(build, manifest_path.as_deref())?;
     artifacts.sort_by(|first, second| first.name.cmp(&second.name));
     check_artifact_count(build, &artifacts)?;
-    let index = build.assets.as_deref().map(read_asset_folder).transpose()?;
+    let index = (build.assets.as_deref())
+        .map(|folder| read_asset_folder(folder, &build.key))
+        .transpose()?;
     let mut packs = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
         let elf = read_file(&artifact.executable)

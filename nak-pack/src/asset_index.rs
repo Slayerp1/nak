@@ -124,6 +124,11 @@ impl<'a> AssetIndex<'a> {
 
     /// The entry of the route path `path`, by binary search over the sorted paths.
     pub fn find(&self, path: &str) -> Option<AssetEntry<'a>> {
+        self.find_with_position(path).map(|(_, entry)| entry)
+    }
+
+    /// The entry of the route path `path` and its position among the entries, the order of the assets of a one file.
+    pub fn find_with_position(&self, path: &str) -> Option<(usize, AssetEntry<'a>)> {
         let (mut low, mut high) = (0, self.len());
         while low < high {
             let middle = low + (high - low) / 2;
@@ -131,15 +136,16 @@ impl<'a> AssetIndex<'a> {
             match entry.path.cmp(path) {
                 Ordering::Less => low = middle + 1,
                 Ordering::Greater => high = middle,
-                Ordering::Equal => return Some(entry),
+                Ordering::Equal => return Some((middle, entry)),
             }
         }
         None
     }
 
     /// The entries in the order of their paths.
-    pub fn entries(&self) -> impl Iterator<Item = AssetEntry<'a>> + '_ {
-        (0..self.len()).filter_map(|at| self.entry_at(at))
+    pub fn entries(&self) -> impl Iterator<Item = AssetEntry<'a>> + use<'a> {
+        let index = *self;
+        (0..self.len()).filter_map(move |at| index.entry_at(at))
     }
 
     fn entry_at(&self, at: usize) -> Option<AssetEntry<'a>> {
@@ -180,7 +186,7 @@ impl<'a> AssetIndex<'a> {
 }
 
 /// Owned asset index verified against an image's `AssetIndexRecord`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct VerifiedAssetIndex {
     bytes: Vec<u8>,
     entries_end: usize,
@@ -219,6 +225,11 @@ impl VerifiedAssetIndex {
             paths: self.bytes.get(self.entries_end..).unwrap_or_default(),
             assets_total_bytes: self.assets_total_bytes,
         }
+    }
+
+    /// The bytes of the index, as a server sends them.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// The bytes of the index, as a server sends them.

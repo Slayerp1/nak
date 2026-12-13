@@ -2,6 +2,7 @@
 
 use std::array;
 use std::cmp::Ordering;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use miniz_oxide::inflate::decompress_to_vec_zlib;
@@ -11,7 +12,7 @@ use crate::data_dir::{DataDirSignals, DownloadPlace};
 use crate::format_app_version;
 use crate::glyphs::{DISCORD_ICON_TEXT, UPDATE_ICON_TEXT};
 use crate::layout::{ClipRect, FontMetrics, LayoutSolver, measure_text_width};
-use crate::net::{CatalogApp, KeySource, LoadError, RemoteAddress};
+use crate::net::{AppAddressEnds, CatalogApp, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::files::FolderOwner;
 use crate::os::install::{Installation, read_exe_path};
@@ -23,10 +24,11 @@ use crate::settings::{
     SettingsState,
 };
 use crate::update::{InstallActivity, UpdateCard, UpdateStatus, read_history};
+use crate::view::GuestAddress;
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_MONO};
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
-use nak_abi::route::decode_percent;
+use nak_abi::route::{decode_percent, split_route};
 use nak_abi::update::{ChangelogLine, ReleaseVersion, parse_changelog_line};
 use nak_abi::{encode_pubkey_hex, icon};
 use nak_ui::{
@@ -393,11 +395,11 @@ pub struct CopyBanner {
     pub offers_replace: bool,
 }
 
-/// A build writes only the rows near the view.
+/// The apps of a server without a root app, or of a folder opened from the disk without `index.nak`. A build writes only
+/// the rows near the view.
 #[rustfmt::skip]
 pub struct CatalogPage {
-    pub remote  : RemoteAddress,
-    pub key     : PublisherKey,
+    pub origin  : CatalogOrigin,
     apps        : Vec<CatalogApp>,
     hidden_apps : u32,
     filter      : String,
@@ -406,11 +408,19 @@ pub struct CatalogPage {
     rows        : VirtualRows,
 }
 
+/// The place whose apps a `CatalogPage` lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogOrigin {
+    /// A server and the key of its publisher.
+    Remote { remote: RemoteAddress, key: PublisherKey },
+    /// A folder opened from the disk and the path in it, with its query and fragment.
+    Folder { folder: PathBuf, route: String },
+}
+
 impl CatalogPage {
-    pub fn new(remote: RemoteAddress, apps: Vec<CatalogApp>, hidden_apps: u32, key: PublisherKey) -> Self {
+    pub fn new(origin: CatalogOrigin, apps: Vec<CatalogApp>, hidden_apps: u32) -> Self {
         let mut page = Self {
-            remote,
-            key,
+            origin,
             matches: (0..apps.len() as u32).collect(),
             apps,
             hidden_apps,
@@ -420,6 +430,38 @@ impl CatalogPage {
         page.restart_rows();
         page.seed_rows_at_fragment();
         page
+    }
+
+    pub fn remote(&self) -> Option<&RemoteAddress> {
+        match &self.origin {
+            CatalogOrigin::Remote { remote, .. } => Some(remote),
+            CatalogOrigin::Folder { .. } => None,
+        }
+    }
+
+    pub fn key(&self) -> Option<&PublisherKey> {
+        match &self.origin {
+            CatalogOrigin::Remote { key, .. } => Some(key),
+            CatalogOrigin::Folder { .. } => None,
+        }
+    }
+
+    pub fn fragment(&self) -> Option<&str> {
+        match &self.origin {
+            CatalogOrigin::Remote { remote, .. } => remote.fragment(),
+            CatalogOrigin::Folder { route, .. } => split_route(route).fragment,
+        }
+    }
+
+    /// The address of the page, which the history keeps and Reload opens.
+    pub fn to_address(&self) -> GuestAddress {
+        match &self.origin {
+            CatalogOrigin::Remote { remote, .. } => GuestAddress::Remote(remote.clone()),
+            CatalogOrigin::Folder { folder, route } => GuestAddress::Folder {
+                folder: folder.clone(),
+                route: route.clone(),
+            },
+        }
     }
 
     pub fn set_filter(&mut self, text: &str) {
@@ -450,22 +492,25 @@ impl CatalogPage {
             ui.container(column, |ui| {
                 ui.container(Style::new().gap(HEADER_GAP), |ui| {
                     let title = Style::new().wrap().font_size(TITLE_FONT_PX);
-                    ui.text(title, self.remote.format_host_with_port().as_str());
+                    let (heading, place) = match &self.origin {
+                        CatalogOrigin::Remote { remote, .. } => (remote.format_host_with_port(), "on this server"),
+                        CatalogOrigin::Folder { folder, .. } => {
+                            (folder.to_string_lossy().into_owned(), "in this folder")
+                        }
+                    };
+                    ui.text(title, heading.as_str());
                     let count = self.apps.len();
                     let hidden = self.hidden_apps;
                     if count == 0 && hidden > 0 {
-                        let noun = if hidden == 1 {
-                            "app on this server requires"
-                        } else {
-                            "apps on this server require"
-                        };
+                        let verb = if hidden == 1 { "requires" } else { "require" };
+                        let noun = if hidden == 1 { "app" } else { "apps" };
                         ui.text(
                             Style::new().wrap(),
-                            format_args!("{hidden} {noun} a newer version of nak"),
+                            format_args!("{hidden} {noun} {place} {verb} a newer version of nak"),
                         );
                     } else {
                         let noun = if count == 1 { "app" } else { "apps" };
-                        ui.text(Style::new(), format_args!("{count} {noun} on this server"));
+                        ui.text(Style::new(), format_args!("{count} {noun} {place}"));
                         if hidden > 0 {
                             let noun = if hidden == 1 { "app requires" } else { "apps require" };
                             let text = format_args!("{hidden} more {noun} a newer version of nak");
@@ -476,8 +521,13 @@ impl CatalogPage {
                 let field = ui.style_text_field(CATALOG_FILTER);
                 ui.host_text_field(field, &self.filter, CATALOG_FILTER_CAPACITY, FILTER_PLACEHOLDER);
                 if self.apps.is_empty() {
-                    if self.hidden_apps == 0 {
+                    if self.hidden_apps == 0 && self.remote().is_some() {
                         ui.text(Style::new().wrap(), "This server does not list any apps");
+                    } else if self.hidden_apps == 0 {
+                        ui.text(
+                            Style::new().wrap(),
+                            "This folder does not contain index.nak or any .nak apps",
+                        );
                     }
                 } else if self.matches.is_empty() {
                     ui.text(
@@ -513,7 +563,14 @@ impl CatalogPage {
         let title = (Style::new().font_size(LABEL_FONT_PX).ellipsis()).text_color(theme.primary);
         let chevron = Style::new().font_size(LABEL_FONT_PX).text_color(theme.text_muted);
         let description = Style::new().expand_w().tooltip_when_cut();
-        let ends = self.remote.format_app_address_ends();
+        // An app of a folder is a path from the root of the folder, which the link resolves against the address
+        let ends = match &self.origin {
+            CatalogOrigin::Remote { remote, .. } => remote.format_app_address_ends(),
+            CatalogOrigin::Folder { .. } => AppAddressEnds {
+                origin: String::from("nak:/"),
+                key_query: String::new(),
+            },
+        };
         let mut target = String::new();
         let list = Style::new()
             .expand_w()
@@ -554,7 +611,7 @@ impl CatalogPage {
 
     // The filter is empty at open, so the row of an app is its index
     fn seed_rows_at_fragment(&mut self) {
-        let Some(fragment) = self.remote.fragment() else {
+        let Some(fragment) = self.fragment() else {
             return;
         };
         let mut decoded = vec![0; fragment.len()];

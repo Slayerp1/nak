@@ -5,6 +5,7 @@ mod data_dir;
 #[cfg(feature = "e2e-test")]
 mod e2e;
 mod encoded_images;
+mod folder;
 mod frame_log;
 mod glyphs;
 mod gpu_primitive;

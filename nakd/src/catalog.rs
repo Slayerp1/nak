@@ -15,11 +15,9 @@ use nak_abi::nak_file::{
     MAX_IMAGE_BYTES, MAX_SYM_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, SYM_HASH_BYTES, parse_nak_envelope,
 };
 use nak_abi::rotation::PublisherIdentity;
-use nak_abi::wire::{MAX_CATALOG_BYTES, is_valid_slug};
-pub(crate) use nak_pack::static_path::is_windows_device_name;
+use nak_abi::wire::MAX_CATALOG_BYTES;
+use nak_pack::site::{SiteRoute, find_app_slug, find_site_route, is_windows_device_name};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
-
-pub(crate) const ROOT_STEM: &str = "index";
 
 #[rustfmt::skip]
 pub(crate) struct App {
@@ -69,19 +67,13 @@ impl Catalog {
         files.sort();
         let mut loaded = Vec::new();
         for (stem, path) in files {
-            let slug = if stem == ROOT_STEM { "" } else { stem.as_str() };
-            if stem != ROOT_STEM && (slug.is_empty() || !is_valid_slug(slug.as_bytes())) {
-                notices.push(format!(
-                    "Skipped {stem}{NAK_FILE_SUFFIX} (invalid slug, expected 1..=64 ASCII lowercase letters, digits, '-', or '_')"
-                ));
-                continue;
-            }
-            if stem != ROOT_STEM && is_windows_device_name(slug) {
-                notices.push(format!(
-                    "Skipped {stem}{NAK_FILE_SUFFIX} (Windows reserved device name)"
-                ));
-                continue;
-            }
+            let slug = match find_app_slug(&stem) {
+                Ok(slug) => slug,
+                Err(error) => {
+                    notices.push(format!("Skipped {stem}{NAK_FILE_SUFFIX} ({error})"));
+                    continue;
+                }
+            };
             match read_app(&path, slug, notices) {
                 Ok(app) => loaded.push(app),
                 Err(reason) => notices.push(format!("Skipped {stem}{NAK_FILE_SUFFIX} ({reason})")),
@@ -115,19 +107,10 @@ impl Catalog {
 
     pub(crate) fn classify_path(&self, path: &str) -> Route<'_> {
         let path = path.split_once('?').map_or(path, |(path, _)| path);
-        let segment = path
-            .strip_prefix('/')
-            .and_then(|rest| rest.split('/').next())
-            .unwrap_or_default();
-        if !segment.is_empty()
-            && let Some(app) = self.find_app(segment.as_bytes())
-        {
-            return Route::App(app);
-        }
-        match self.find_app(b"") {
-            Some(root) => Route::App(root),
-            None if path == "/" => Route::Catalog,
-            None => Route::NotFound,
+        match find_site_route(path, |slug| self.find_app(slug.as_bytes()).is_some()) {
+            SiteRoute::App(slug) => self.find_app(slug.as_bytes()).map_or(Route::NotFound, Route::App),
+            SiteRoute::Catalog => Route::Catalog,
+            SiteRoute::NotFound => Route::NotFound,
         }
     }
 

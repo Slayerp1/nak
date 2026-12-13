@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,13 +39,67 @@ const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PICTURE_ROW_OP: u16 = u16::MAX;
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
-/// Origin endpoint, verified guest genesis key, app slug, and `NetClient` handle for a remote guest's calls.
+/// The place that answers the calls of a guest, its app slug, and the `NetClient` handle that sends them there.
 #[derive(Clone)]
 pub struct CallOrigin {
-    pub net: NetClient,
-    pub remote: RemoteAddress,
-    pub pin: Option<PinExpectation>,
-    pub slug: String,
+    net: NetClient,
+    endpoint: Endpoint,
+    slug: String,
+}
+
+impl CallOrigin {
+    /// A server, bound to the verified genesis key and key position of the guest by `pin`.
+    pub fn remote(net: NetClient, remote: RemoteAddress, pin: Option<PinExpectation>, slug: String) -> Self {
+        Self {
+            net,
+            endpoint: Endpoint::Remote { remote, pin },
+            slug,
+        }
+    }
+
+    /// A folder opened from the disk, whose files answer the calls without a socket.
+    pub fn folder(net: NetClient, folder: Arc<Path>, slug: String) -> Self {
+        Self {
+            net,
+            endpoint: Endpoint::Folder(folder),
+            slug,
+        }
+    }
+
+    fn call(&self, request: CallRequest, ticket: u64) {
+        match &self.endpoint {
+            Endpoint::Remote { remote, pin } => self.net.call(remote, *pin, request, ticket),
+            Endpoint::Folder(folder) => self.net.folder().call(folder, request, ticket),
+        }
+    }
+
+    fn fetch_picture(&self, request: CallRequest, ticket: u64) {
+        match &self.endpoint {
+            Endpoint::Remote { remote, pin } => self.net.fetch_picture(remote, *pin, request, ticket),
+            Endpoint::Folder(folder) => self.net.folder().fetch_picture(folder, request, ticket),
+        }
+    }
+
+    fn read_stream(&self, ticket: u64, max_len: u32) {
+        match &self.endpoint {
+            Endpoint::Remote { .. } => self.net.read_stream(ticket, max_len),
+            Endpoint::Folder(_) => self.net.folder().read_stream(ticket, max_len),
+        }
+    }
+
+    fn cancel(&self, ticket: u64) {
+        match &self.endpoint {
+            Endpoint::Remote { .. } => self.net.cancel(ticket),
+            Endpoint::Folder(_) => self.net.folder().cancel(ticket),
+        }
+    }
+
+    fn cancel_instance(&self, instance: u64) {
+        match &self.endpoint {
+            Endpoint::Remote { .. } => self.net.cancel_instance(instance),
+            Endpoint::Folder(_) => self.net.folder().cancel_instance(instance),
+        }
+    }
 }
 
 /// Main-thread request table, open streams, byte-budget FIFO, and unread `Cqe` queue for one `Guest` instance. Created
@@ -141,14 +197,18 @@ impl GuestNet {
     /// Gives the calls of this guest the key position that the store moved to or took, when it is of the publisher of
     /// the guest.
     pub(crate) fn move_position(&mut self, position: PublisherIdentity) {
-        let Some(origin) = &mut self.origin else {
+        let Some(CallOrigin {
+            endpoint: Endpoint::Remote { pin, .. },
+            ..
+        }) = &mut self.origin
+        else {
             return;
         };
-        let Some(PinExpectation { host, .. }) = origin.pin else {
+        let Some(PinExpectation { host, .. }) = *pin else {
             return;
         };
         if host.is_some_and(|host| host.genesis == position.genesis) {
-            origin.pin = PinExpectation::new(host, Some(position));
+            *pin = PinExpectation::new(host, Some(position));
         }
     }
 
@@ -173,7 +233,7 @@ impl GuestNet {
             timeout: PICTURE_TIMEOUT,
             deadline: now + PICTURE_TIMEOUT,
         };
-        (origin.net).fetch_picture(&origin.remote, origin.pin, request, ticket);
+        origin.fetch_picture(request, ticket);
         self.has_sent_request = true;
         Some(ticket)
     }
@@ -329,7 +389,7 @@ impl GuestNet {
                 }
             },
             None if sqe.op == OP_STREAM_OPEN => {
-                (origin.net).call(&origin.remote, origin.pin, *request, ticket);
+                origin.call(*request, ticket);
                 self.has_sent_request = true;
                 self.ops.push(op);
             }
@@ -360,7 +420,7 @@ impl GuestNet {
             };
             held += recv_len;
             self.has_sent_request = true;
-            (origin.net).call(&origin.remote, origin.pin, *request, op.ticket);
+            origin.call(*request, op.ticket);
         }
     }
 
@@ -557,7 +617,7 @@ impl GuestNet {
             self.complete_read(at, log);
         } else if let Some(origin) = &self.origin {
             let max_len = sqe.recv_len.min(MAX_STREAM_CHUNK_BYTES);
-            origin.net.read_stream(stream.ticket, max_len);
+            origin.read_stream(stream.ticket, max_len);
         }
         Ok(())
     }
@@ -588,7 +648,7 @@ impl GuestNet {
             };
             let ticket = stream.ticket;
             if let Some(origin) = &self.origin {
-                origin.net.read_stream(ticket, 0);
+                origin.read_stream(ticket, 0);
             }
             self.push_completion(answer, build_cancelled(CQE_MORE), log);
             return;
@@ -704,7 +764,7 @@ impl GuestNet {
         if ticket != 0
             && let Some(origin) = &self.origin
         {
-            origin.net.cancel(ticket);
+            origin.cancel(ticket);
         }
     }
 
@@ -818,7 +878,7 @@ impl Drop for GuestNet {
         if self.has_sent_request
             && let Some(origin) = &self.origin
         {
-            origin.net.cancel_instance(self.instance);
+            origin.cancel_instance(self.instance);
         }
     }
 }
@@ -1003,6 +1063,15 @@ impl fmt::Display for RequestError {
     }
 }
 
+#[derive(Clone)]
+enum Endpoint {
+    Remote {
+        remote: RemoteAddress,
+        pin: Option<PinExpectation>,
+    },
+    Folder(Arc<Path>),
+}
+
 #[rustfmt::skip]
 struct OpenOp {
     user_data   : u64,
@@ -1183,6 +1252,13 @@ impl RequestLog {
             ..Cqe::default()
         };
         self.update(id, &chunk);
+    }
+}
+
+#[cfg(test)]
+impl CallOrigin {
+    pub fn net(&self) -> &NetClient {
+        &self.net
     }
 }
 

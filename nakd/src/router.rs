@@ -22,8 +22,9 @@ use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, MAX_SQE_RECV_BYTES, MetaPairs, OUTCOME_APP_ERROR, OUTCOME_OK, OUTCOME_RETRY_1RTT,
     TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_UPSTREAM_UNAVAILABLE,
 };
+use nak_pack::site::ROOT_STEM;
 
-use crate::catalog::{Catalog, ROOT_STEM};
+use crate::catalog::Catalog;
 use crate::core::{BodyOutcome, CallOp, Completion, CompletionSender, ExchangeId, RequestHead};
 use crate::limits::{MemoryGuard, RouterJobSlot};
 use crate::static_files::STATIC_CHUNK_BYTES;

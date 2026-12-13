@@ -8,7 +8,7 @@
 pub mod asset_index;
 #[doc(hidden)]
 pub mod header_walk;
-pub mod static_path;
+pub mod site;
 
 use std::ffi::CStr;
 use std::fmt;

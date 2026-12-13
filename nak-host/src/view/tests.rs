@@ -497,12 +497,12 @@ impl View {
         let ViewSource::Guest(guest) = &mut self.source else {
             panic!("the View holds a guest");
         };
-        guest.net = Some(GuestNet::new(Some(CallOrigin {
+        guest.net = Some(GuestNet::new(Some(CallOrigin::remote(
             net,
             remote,
-            pin: None,
-            slug: String::new(),
-        })));
+            None,
+            String::new(),
+        ))));
     }
 
     pub(crate) fn find_showcase_section(&self, label: &str) -> u64 {
@@ -3321,40 +3321,52 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
 }
 
 // Catches a dotted name read as a name with an extension, a View that keeps the typed path so its `.sym` and Reload look
-// beside another file, and a folder read as a file
+// beside another file, and a named folder that opens the `.nak` beside it
 #[test]
-fn a_file_opens_as_typed_with_its_suffix_tried_once_and_a_folder_refused() {
+fn a_file_opens_as_typed_with_its_suffix_tried_once_and_a_named_folder_opens_as_its_folder() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
     let dir = env::temp_dir().join(format!("nak-open-as-typed-{}", process::id()));
-    fs::create_dir_all(dir.join("folder")).unwrap();
     fs::create_dir_all(dir.join("source")).unwrap();
     fs::write(dir.join("app-v1.2.nak"), &packed.image).unwrap();
     fs::write(dir.join("source.nak"), &packed.image).unwrap();
-    let beside = View::open_file(&dir.join("source"), ROOT_ROUTE).expect("the file beside the folder opens");
+    let net = build_idle_client();
+    let folder = View::open_local(&dir.join("source"), ROOT_ROUTE, &net).expect("the folder opens");
+    let catalog = folder.catalog().expect("a folder without index.nak lists its apps");
+    assert_eq!(catalog.to_address(), GuestAddress::folder(dir.join("source")));
+    assert!(catalog.matches().is_empty());
+    let beside = View::open_local(&dir.join("source.nak"), ROOT_ROUTE, &net).expect("the file opens");
     let address = beside.guest().expect("a guest View").address();
     assert_eq!(address, &GuestAddress::file(dir.join("source.nak")));
-    let opened = View::open_file(&dir.join("app-v1.2"), ROOT_ROUTE).expect("the suffix is tried");
+    let opened = View::open_local(&dir.join("app-v1.2"), ROOT_ROUTE, &net).expect("the suffix is tried");
     let address = opened.guest().expect("a guest View").address();
     assert_eq!(address, &GuestAddress::file(dir.join("app-v1.2.nak")));
-    assert_eq!(
-        View::load_file(&dir.join("folder"), ROOT_ROUTE).err(),
-        Some(LoadError::Folder)
-    );
-    let missing = View::open_file(&dir.join("missing"), ROOT_ROUTE).err().unwrap();
+    let missing = View::open_local(&dir.join("missing"), ROOT_ROUTE, &net).err().unwrap();
     assert!(
         missing.starts_with(&format!("{}: failed to read file", dir.join("missing").display())),
         "{missing}"
     );
     assert!(!missing.contains("missing.nak"), "{missing}");
-    let failed = View::open_file_or_failure(&dir.join("folder"), ROOT_ROUTE);
-    let banner = failed.build_banner().expect("a failed load shows a banner").text;
-    let expected = format!(
-        "{} did not load, a folder, and nak opens .nak files",
-        dir.join("folder").display()
-    );
-    assert_eq!(banner, expected);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+// Catches a View that drops the Console lines of the View that replaces it, such as the line of an app file of a folder
+// that its load skipped
+#[test]
+fn a_replaced_view_keeps_the_console_lines_of_the_view_that_replaces_it() {
+    build_guests();
+    let dir = TempDir::create("view-replace-console");
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
+    fs::write(dir.path.join("index.nak"), &packed.image).unwrap();
+    fs::write(dir.path.join("blog.nak"), b"not a nak").unwrap();
+    let mut view = View::open_file(&dir.path.join("index.nak"), ROOT_ROUTE).unwrap();
+    view.console_mut().push_host("a line of the first app");
+    let opened = View::open_folder(&dir.path, "/blog", &build_idle_client()).expect("the folder opens");
+    view.replace(opened, HistoryWrite::Push);
+    let texts: Vec<&str> = view.console().lines().iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert_eq!(texts[0], "a line of the first app");
+    assert!(texts[1].starts_with("Skipped blog.nak ("), "{texts:?}");
 }
 
 // Catches a field that keeps the focus after a resize hides it in a compaction, so typing and Enter would reach a text the

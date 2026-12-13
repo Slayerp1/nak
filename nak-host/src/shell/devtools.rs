@@ -749,8 +749,8 @@ fn write_frame_gauge(ui: &mut Ui<&mut LayoutSolver>, element_bytes: u64, tail_by
 }
 
 fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, extra_rows: usize) {
-    if let Some(catalog) = view.catalog() {
-        write_row(ui, "address", &catalog.remote.format_without_key());
+    if view.catalog().is_some() {
+        write_row(ui, "address", &view.format_address_without_key());
         write_key_row(ui, view);
         return;
     }
@@ -1329,6 +1329,7 @@ mod tests {
             let image = counted_loop_image(1);
             let key_status = match &address {
                 GuestAddress::File { .. } => KeyStatus::File,
+                GuestAddress::Folder { .. } => KeyStatus::Folder,
                 GuestAddress::Remote(_) => KeyStatus::Unsaved,
             };
             let created = create_test_instance(&image, None, 12.3);

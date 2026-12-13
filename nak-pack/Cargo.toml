@@ -23,6 +23,9 @@ getrandom.workspace = true
 memchr.workspace = true
 rustc-demangle.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 nak-ui.workspace = true
 

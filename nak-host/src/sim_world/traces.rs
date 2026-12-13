@@ -242,7 +242,7 @@ fn a_route_claim_counts_its_send_bytes_against_the_held_budget() {
     let net = BoundaryNet::new();
     let mut guest = RawGuest::new(Some(net.origin()));
     let route = b"/items/11";
-    let payload = RoutePayload::new(999, net.origin().net, false, false);
+    let payload = RoutePayload::new(999, net.origin().net().clone(), false, false);
     guest.net.keep_route_payload(payload, str::from_utf8(route).unwrap());
     let now = Instant::now();
     let half = 24 * 1024 * 1024u32;

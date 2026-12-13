@@ -122,6 +122,10 @@ impl VerifiedNak<'_> {
         self.envelope.title
     }
 
+    pub fn description(&self) -> Option<&str> {
+        self.envelope.description
+    }
+
     pub fn identity(&self) -> PublisherIdentity {
         self.identity
     }

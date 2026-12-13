@@ -41,7 +41,7 @@ impl AddressParts {
                 let text = remote.to_string();
                 Self::from_web_address(NAK_SCHEME, &text[NAK_SCHEME.len()..])
             }
-            ResolvedTarget::Nak(GuestAddress::File { path, route }) => {
+            ResolvedTarget::Nak(GuestAddress::File { path, route } | GuestAddress::Folder { folder: path, route }) => {
                 let route = if route == "/" { "" } else { route };
                 let parts = split_route(route);
                 Self {

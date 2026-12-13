@@ -29,7 +29,7 @@ use crate::layout::{
 };
 use crate::link::{ResolvedTarget, resolve_target};
 use crate::net::test_support::{LOAD_WAIT, LocalServer, build_recording_client, connect_client, wait_for_event};
-use crate::net::{Fetched, LoadError, NetEvent, NetEventKind, RemoteAddress, Transports};
+use crate::net::{Fetched, LoadError, NetClient, NetEvent, NetEventKind, RemoteAddress, Transports, WakeProxy};
 use crate::os::startup::StartupTimer;
 use crate::pins::tests::build_memory_pins;
 use crate::pins::{KeyStatus, PinStore};
@@ -47,7 +47,7 @@ use crate::screenshot::{PageSize, wait_for_load, write_screenshot};
 use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
 use crate::shell::HiddenBudget;
-use crate::view::history::HistoryWrite;
+use crate::view::history::{HistoryWrite, ViewAddress};
 use crate::view::image_decodes::ImageDecodes;
 use crate::view::path_images::CopyHeader;
 use crate::view::tests::{build_picture_file, create_test_instance, open_path_picture_view};
@@ -55,6 +55,7 @@ use crate::view::{
     FrameTimings, GuestAddress, LoadRequest, ROOT_ROUTE, View, ViewError, calculate_hot_frame_instructions,
     create_instance,
 };
+use crate::view::{PICTURE_ROW_OP, RequestRow};
 use nak_abi::element::{
     A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TOGGLED, ALIGN_CENTER, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM,
     BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
@@ -80,9 +81,12 @@ use nak_abi::nak_file::{
     NakHeader, NakManifestSection, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, TLV_HEADER_BYTES, TLV_TAG_DESCRIPTION,
     TLV_TAG_SYM_HASH, TLV_TAG_TITLE, parse_nak_envelope,
 };
-use nak_abi::queue::{CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_QUERY, OP_STREAM_OPEN};
+use nak_abi::queue::{
+    CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_ACTION, OP_QUERY, OP_STREAM_OPEN,
+};
 use nak_abi::wire::{
-    CONTENT_UTF8, Flight1RequestHeader, Flight1ResponseHeader, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
+    CONTENT_UTF8, Flight1RequestHeader, Flight1ResponseHeader, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND,
 };
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 use nak_ui::{TextSpliceInput, U32_DIGITS};
@@ -96,6 +100,12 @@ const BIG_ANSWER_BYTES: usize = 40_000;
 const STATIC_STREAM_BYTES: usize = (3 << 19) + 123;
 const FNV_OFFSET: u32 = 0x811c_9dc5;
 const FNV_PRIME: u32 = 0x0100_0193;
+const FOLDER_HELLO: &str = "hello from the folder";
+const FOLDER_DAY: &str = "a day in the notes";
+const FOLDER_APP_HELLO: &str = "hello from the folder of the app";
+const FOLDER_FEED_BYTES: usize = 200_000;
+const FOLDER_PICTURE_RGBA: [u8; 4] = [23, 201, 119, 255];
+const FOLDER_PICTURE_SIDE: u16 = 96;
 const HIDDEN_STREAM_VIEWS: usize = 3;
 const HIDDEN_STREAM_SECONDS: u32 = 8;
 const HIDDEN_STREAM_MESSAGES: u32 = 500;
@@ -3077,6 +3087,278 @@ fn a_folder_without_index_served_by_nakd_lists_its_apps_and_a_row_loads_its_app(
     drop(server);
 }
 
+// Catches a folder that answers a request of its guest otherwise than `nakd` serving the same folder, a path through `..`,
+// a key, an image or a dot name that reaches its file, a stream of a file that loses or repeats a chunk, and a picture by
+// path that does not get the size of its file
+#[test]
+fn a_folder_opened_from_the_disk_answers_its_guest_as_nakd_serving_that_folder() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("folder_requests"), &TEST_KEY).expect("pack folder_requests");
+    let dir = TempDir::create("pipeline-folder-origin");
+    write_folder_site(&dir.path, &packed.image);
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let mut served = View::open_remote(server.parse_link("/"), &net, &mut pins);
+    wait_for_load(&mut served, &loads, &mut pins);
+    let fed = format!("fed {FOLDER_FEED_BYTES}");
+    drive_folder_guest(&mut served, &loads, |view| has_element_text(view, &fed));
+    drop(server);
+    let mut opened = View::open_local(&dir.path, ROOT_ROUTE, &net).expect("the folder opens");
+    drive_folder_guest(&mut opened, &loads, |view| has_element_text(view, &fed));
+    let not_found = |op, path: &str| {
+        (
+            op,
+            path.to_owned(),
+            CQE_OUTCOME_TRANSPORT_ERROR,
+            TRANSPORT_ERR_NOT_FOUND,
+            0,
+        )
+    };
+    let mut expected = vec![
+        (
+            OP_QUERY,
+            "/hello.txt".to_owned(),
+            CQE_OUTCOME_OK,
+            0,
+            FOLDER_HELLO.len() as u64,
+        ),
+        (
+            OP_QUERY,
+            "/notes/day.txt".to_owned(),
+            CQE_OUTCOME_OK,
+            0,
+            FOLDER_DAY.len() as u64,
+        ),
+        not_found(OP_QUERY, "/missing.txt"),
+        (
+            OP_QUERY,
+            "/notes/../hello.txt".to_owned(),
+            CQE_OUTCOME_TRANSPORT_ERROR,
+            TRANSPORT_ERR_INVALID_ARG,
+            0,
+        ),
+        not_found(OP_QUERY, "/secret.key"),
+        not_found(OP_QUERY, "/index.nak"),
+        not_found(OP_QUERY, "/.env"),
+        not_found(OP_ACTION, "/save"),
+        (
+            OP_STREAM_OPEN,
+            "/feed.bin".to_owned(),
+            CQE_OUTCOME_OK,
+            0,
+            FOLDER_FEED_BYTES as u64,
+        ),
+    ];
+    expected.sort();
+    assert_eq!(collect_request_rows(&served, |_| true), expected);
+    assert_eq!(collect_request_rows(&opened, |_| true), expected);
+    let header = parse_header(PNG).unwrap().to_size_word();
+    for view in [&mut served, &mut opened] {
+        solve_folder_view(view);
+        assert_eq!(view.collect_picture_sizes(), [header]);
+    }
+}
+
+// Catches a `.nak` opened as a file that reads the files beside it, and a refused request that leaves its guest waiting
+// or sends a request after it
+#[test]
+fn a_bare_nak_beside_the_files_of_its_folder_gets_the_no_network_origin_error_for_every_request() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("folder_requests"), &TEST_KEY).expect("pack folder_requests");
+    let dir = TempDir::create("pipeline-bare-nak");
+    write_folder_site(&dir.path, &packed.image);
+    let (results, loads) = mpsc::channel();
+    let net = NetClient::new(results, WakeProxy::default());
+    let mut view = View::open_local(&dir.path.join("index.nak"), ROOT_ROUTE, &net).expect("the file opens");
+    let viewport = build_folder_viewport();
+    for _ in 0..3 {
+        view.render(viewport, &mut FrameTimings::default());
+        solve_folder_view(&mut view);
+        view.start_picture_fetches(Instant::now(), true);
+    }
+    let refused = |op, path: &str| {
+        (
+            op,
+            path.to_owned(),
+            CQE_OUTCOME_TRANSPORT_ERROR,
+            TRANSPORT_ERR_NO_NETWORK_ORIGIN,
+            0,
+        )
+    };
+    let mut expected = vec![
+        refused(OP_QUERY, "/hello.txt"),
+        refused(OP_QUERY, "/notes/day.txt"),
+        refused(OP_QUERY, "/missing.txt"),
+        (
+            OP_QUERY,
+            "/notes/../hello.txt".to_owned(),
+            CQE_OUTCOME_TRANSPORT_ERROR,
+            TRANSPORT_ERR_INVALID_ARG,
+            0,
+        ),
+        refused(OP_QUERY, "/secret.key"),
+        refused(OP_QUERY, "/index.nak"),
+        refused(OP_QUERY, "/.env"),
+        refused(OP_ACTION, "/save"),
+        refused(OP_STREAM_OPEN, "/feed.bin"),
+        refused(PICTURE_ROW_OP, "/mark.png"),
+    ];
+    expected.sort();
+    assert_eq!(collect_request_rows(&view, |_| true), expected);
+    assert!(has_element_text(&view, "loading") && has_element_text(&view, "fed 0"));
+    assert_eq!(view.collect_picture_sizes(), [0]);
+    assert!(!view.waits_for_network());
+    assert!(
+        loads.try_recv().is_err(),
+        "a View without an origin does not send a request"
+    );
+}
+
+// Catches a folder without `index.nak` that does not list its apps or lists a file that does not verify without a line
+// in the Console, a row that does not open its app, and an app of a slug that reads the files of the root of the folder where the folder of its slug holds them
+#[test]
+fn a_folder_without_index_lists_its_apps_and_a_row_opens_its_app_over_the_folder_of_its_slug() {
+    build_guests();
+    let dir = TempDir::create("pipeline-folder-catalog");
+    for (name, stem) in [("hello", "hello"), ("folder_requests", "requests")] {
+        let packed = nak_pack::pack(&read_guest_elf(name), &TEST_KEY).expect("pack the guest");
+        fs::write(dir.path.join(format!("{stem}.nak")), &packed.image).expect("write the app");
+    }
+    fs::write(dir.path.join("broken.nak"), b"not a nak").unwrap();
+    fs::write(dir.path.join("hello.txt"), FOLDER_HELLO).unwrap();
+    fs::create_dir_all(dir.path.join("requests")).unwrap();
+    fs::write(dir.path.join("requests").join("hello.txt"), FOLDER_APP_HELLO).unwrap();
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let typed = ViewAddress::Guest(GuestAddress::file(dir.path.clone())).into();
+    let mut view = View::open_address(&typed, &net, &mut pins).expect("the folder opens");
+    let catalog = view.catalog().expect("a folder without index.nak lists its apps");
+    assert_eq!(catalog.to_address(), GuestAddress::folder(dir.path.clone()));
+    view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+    let solver = view.solver();
+    let targets: Vec<String> = (0..solver.elements().len())
+        .filter_map(|index| solver.find_link(index)?.ok().map(str::to_owned))
+        .collect();
+    assert_eq!(targets, ["nak:/hello", "nak:/requests"]);
+    let lines = view.console().lines();
+    assert!(
+        lines.iter().any(|line| line.text.starts_with("Skipped broken.nak (")),
+        "{lines:?}"
+    );
+    let base = view.find_link_base();
+    let base = base.as_ref().map(|(address, slug)| (&**address, *slug));
+    let Ok(ResolvedTarget::Nak(address)) = resolve_target(base, &targets[1]) else {
+        panic!("a row names an app of the folder");
+    };
+    let mut opened = View::open_address(&ViewAddress::Guest(address).into(), &net, &mut pins).expect("the app opens");
+    assert_eq!(opened.guest().map(|guest| guest.slug()), Some("requests"));
+    drive_folder_guest(&mut opened, &loads, |view| has_element_text(view, FOLDER_APP_HELLO));
+    assert!(!has_element_text(&opened, FOLDER_HELLO));
+}
+
+// Catches a folder whose app file that does not verify opens its error page, where `nakd` serving the folder skips that
+// file and serves the path from the root app, and a skip that does not write a line in the Console
+#[test]
+fn a_path_of_an_app_file_that_does_not_verify_opens_the_root_app_as_nakd_serves_it() {
+    build_guests();
+    let dir = TempDir::create("pipeline-folder-skipped");
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack hello");
+    fs::write(dir.path.join("index.nak"), &packed.image).unwrap();
+    fs::write(dir.path.join("blog.nak"), b"not a nak").unwrap();
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let mut served = View::open_remote(server.parse_link("/blog"), &net, &mut pins);
+    wait_for_load(&mut served, &loads, &mut pins);
+    drop(server);
+    let opened = View::open_folder_or_failure(&dir.path, "/blog", &net);
+    for view in [&served, &opened] {
+        assert_eq!(
+            view.guest().map(|guest| (guest.slug(), guest.read_header())),
+            Some(("", packed.header().unwrap()))
+        );
+    }
+    let lines = opened.console().lines();
+    assert!(
+        lines.iter().any(|line| line.text.starts_with("Skipped blog.nak (")),
+        "{lines:?}"
+    );
+}
+
+// Catches a list of the apps of a folder that keeps a file `nakd` serving the folder skips, writes other lines than
+// `nakd` writes or in another order than the stems of the files, and leaves a root app of a newer nak out of its count
+#[test]
+fn a_folder_list_skips_the_files_nakd_skips_with_its_lines_and_counts_a_newer_root_app() {
+    build_guests();
+    let dir = TempDir::create("pipeline-folder-skips");
+    let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack hello");
+    let mut newer = packed.image.clone();
+    let abi_at = offset_of!(NakHeader, abi_version);
+    newer[abi_at..abi_at + 2].copy_from_slice(&(ABI_VERSION + 1).to_le_bytes());
+    fs::write(dir.path.join("index.nak"), &newer).unwrap();
+    for name in ["hello.nak", "Bad_Name.nak", ".nak"] {
+        fs::write(dir.path.join(name), &packed.image).unwrap();
+    }
+    let zeta = nak_pack::pack(&read_guest_elf("folder_requests"), &TEST_KEY).expect("pack folder_requests");
+    fs::write(dir.path.join("zeta.nak"), &zeta.image).unwrap();
+    let mut opened = View::open_local(&dir.path, ROOT_ROUTE, &build_recording_client().0).expect("the folder opens");
+    let skipped: Vec<&str> = (opened.console().lines().iter())
+        .filter_map(|line| line.text.strip_prefix("Skipped "))
+        .map(|text| text.split(' ').next().unwrap_or_default())
+        .collect();
+    assert_eq!(skipped, ["index.nak", ".nak", "Bad_Name.nak"]);
+    let invalid_slug = (opened.console().lines().iter()).any(|line| {
+        line.text == "Skipped Bad_Name.nak (invalid slug, expected 1..=64 ASCII lowercase letters, digits, '-', or '_')"
+    });
+    assert!(invalid_slug);
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let mut served = View::open_remote(server.parse_link("/"), &net, &mut pins);
+    wait_for_load(&mut served, &loads, &mut pins);
+    drop(server);
+    let mut lists = Vec::new();
+    for view in [&mut served, &mut opened] {
+        view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+        let solver = view.solver();
+        let targets: Vec<String> = (0..solver.elements().len())
+            .filter_map(|index| solver.find_link(index)?.ok())
+            .filter_map(|target| target.split('?').next()?.rsplit('/').next().map(str::to_owned))
+            .collect();
+        lists.push(targets);
+    }
+    assert_eq!(lists, [["hello", "zeta"], ["hello", "zeta"]]);
+    assert!(has_element_text(&opened, "1 more app requires a newer version of nak"));
+}
+
+// Catches a file named `.nak` that a folder opens as its root app ahead of `index.nak` or lists as an app, where `nakd`
+// serving the folder skips it
+#[test]
+fn a_file_named_dot_nak_is_skipped_as_nakd_skips_it_with_or_without_index() {
+    build_guests();
+    let hello = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack hello");
+    let requests = nak_pack::pack(&read_guest_elf("folder_requests"), &TEST_KEY).expect("pack folder_requests");
+    let (net, _) = build_recording_client();
+    let with_index = TempDir::create("pipeline-dot-nak-index");
+    fs::write(with_index.path.join(".nak"), &requests.image).unwrap();
+    fs::write(with_index.path.join("index.nak"), &hello.image).unwrap();
+    let opened = View::open_local(&with_index.path, ROOT_ROUTE, &net).expect("the folder opens");
+    let guest = opened.guest().expect("the folder opens its index.nak");
+    assert_eq!((guest.slug(), guest.read_header()), ("", hello.header().unwrap()));
+    let without_index = TempDir::create("pipeline-dot-nak-list");
+    fs::write(without_index.path.join(".nak"), &requests.image).unwrap();
+    fs::write(without_index.path.join("hello.nak"), &hello.image).unwrap();
+    let mut listed = View::open_local(&without_index.path, ROOT_ROUTE, &net).expect("the folder opens");
+    assert!(listed.catalog().is_some(), "a folder without index.nak lists its apps");
+    listed.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+    let solver = listed.solver();
+    let targets: Vec<&str> = (0..solver.elements().len())
+        .filter_map(|index| solver.find_link(index)?.ok())
+        .collect();
+    assert_eq!(targets, ["nak:/hello"]);
+}
+
 // Catches a crash banner that does not name the faulting function or its build, a table of another build or with a
 // renamed function over unchanged code that reaches the banner, a table read beside an image without the hash of a
 // table, and a result of the View a Reload replaced that the new View takes.
@@ -4919,6 +5201,69 @@ fn pipeline_c_a_screenshot_waits_for_the_pictures_by_path_of_its_page() {
     assert!(!view.waits_for_network());
 }
 
+// Catches a screenshot of a folder that draws its page before the picture by path of its folder arrives, and a picture
+// that does not draw the pixels of its file
+#[test]
+fn pipeline_c_a_screenshot_of_a_folder_draws_the_picture_files_of_the_folder() {
+    let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    build_guests();
+    let dir = TempDir::create("pipeline-folder-screenshot");
+    let packed = nak_pack::pack(&read_guest_elf("pictures_by_path"), &TEST_KEY).expect("pack pictures_by_path");
+    fs::write(dir.path.join("index.nak"), &packed.image).unwrap();
+    let side = usize::from(FOLDER_PICTURE_SIDE);
+    let rgba = FOLDER_PICTURE_RGBA.repeat(side * side);
+    let picture = encode_png([FOLDER_PICTURE_SIDE; 2], &rgba);
+    fs::write(dir.path.join("nak-mark-96.png"), picture).unwrap();
+    let (results, loads) = mpsc::channel();
+    let net = NetClient::new(results, WakeProxy::default());
+    let mut view = View::open_local(&dir.path, ROOT_ROUTE, &net).expect("the folder opens");
+    let png_path = dir.path.join("folder.png");
+    let page = PageSize {
+        width: 640,
+        height: 480,
+    };
+    write_screenshot(
+        &mut view,
+        &mut base,
+        &SettingsState::default(),
+        &loads,
+        page,
+        DEFAULT_SCALE_PERMILLE,
+        &png_path,
+    )
+    .expect("the screenshot of the folder is written");
+    let validated = base.has_validation();
+    drop(base);
+    let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
+    let mut reader = decoder.read_info().expect("the PNG header reads");
+    let mut rgb = vec![0; reader.output_buffer_size().expect("the image fits in memory")];
+    reader.next_frame(&mut rgb).expect("the PNG decodes");
+    if validated {
+        assert_eq!(read_validation_message_count(), 0);
+    } else {
+        assert!(!requires_gpu, "the validation layer is missing");
+        eprintln!("validation skipped");
+    }
+    let expected = composite_over(FOLDER_PICTURE_RGBA, 0);
+    let is_picture_pixel = |pixel: &[u8; 3]| {
+        (0..3).all(|channel| (f64::from(pixel[channel]) - expected[channel]).abs() <= BLEND_TOLERANCE)
+    };
+    let drawn = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|pixel| is_picture_pixel(pixel))
+        .count();
+    assert!(
+        drawn >= side * side,
+        "the screenshot holds {drawn} pixels of the picture"
+    );
+    assert!(!view.waits_for_network());
+}
+
 // Catches a scaled screenshot drawn at the logical size of its page, a guest that reads the device size as its viewport, and a
 // page past 65535 device pixels on a side that reaches the GPU
 #[test]
@@ -5159,4 +5504,72 @@ fn composite_over(texel: [u8; 4], bg_color: u32) -> [f64; 3] {
     let background = bg_color.to_be_bytes();
     let behind = 1.0 - f64::from(texel[3]) / 255.0;
     [0, 1, 2].map(|channel| f64::from(texel[channel]) + f64::from(background[channel]) * behind)
+}
+
+fn write_folder_site(dir: &Path, index: &[u8]) {
+    fs::write(dir.join("index.nak"), index).unwrap();
+    fs::write(dir.join("hello.txt"), FOLDER_HELLO).unwrap();
+    fs::create_dir_all(dir.join("notes")).unwrap();
+    fs::write(dir.join("notes").join("day.txt"), FOLDER_DAY).unwrap();
+    fs::write(dir.join("secret.key"), [7; 32]).unwrap();
+    fs::write(dir.join(".env"), "TOKEN=1").unwrap();
+    let feed: Vec<u8> = (0..FOLDER_FEED_BYTES).map(|at| at as u8).collect();
+    fs::write(dir.join("feed.bin"), feed).unwrap();
+    fs::write(dir.join("mark.png"), PNG).unwrap();
+}
+
+fn build_folder_viewport() -> FrameContext {
+    FrameContext {
+        viewport_width: VIEW_W,
+        viewport_height: VIEW_H,
+        ..FrameContext::default()
+    }
+}
+
+/// Renders the guest of `view` with the answers of `loads` and the headers of its pictures until `is_done` holds and
+/// its requests and pictures have all ended.
+fn drive_folder_guest(view: &mut View, loads: &mpsc::Receiver<NetEvent>, is_done: impl Fn(&View) -> bool) {
+    let viewport = build_folder_viewport();
+    view.render(viewport, &mut FrameTimings::default());
+    loop {
+        solve_folder_view(view);
+        view.start_picture_fetches(Instant::now(), true);
+        if is_done(view) && !view.waits_for_network() {
+            return;
+        }
+        let event = loads.recv_timeout(LOAD_WAIT).expect("the folder or the server answers");
+        match event.kind {
+            NetEventKind::Call(call) => {
+                view.complete_call(event.ticket, call);
+            }
+            NetEventKind::PicturePrefix(prefix) => {
+                view.complete_picture_prefix(event.ticket, &prefix);
+            }
+            NetEventKind::Load(_) | NetEventKind::Symbols(_) => {}
+        }
+        for job in view.take_path_headers(usize::MAX) {
+            view.accept_path_header(job.id, CopyHeader::read(job.copy_serial, &job.bytes));
+        }
+        view.render(viewport, &mut FrameTimings::default());
+    }
+}
+
+fn solve_folder_view(view: &mut View) {
+    let view_rect = ClipRect::from_viewport(0, 0, i32::from(VIEW_W), i32::from(VIEW_H));
+    let mut primitives = [GpuPrimitive::default(); 64];
+    view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut primitives);
+}
+
+fn has_element_text(view: &View, text: &str) -> bool {
+    let solver = view.solver();
+    (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
+}
+
+fn collect_request_rows(view: &View, keeps: impl Fn(&&RequestRow) -> bool) -> Vec<(u16, String, u8, u32, u64)> {
+    let rows = view.guest().expect("a guest runs").requests().rows();
+    let mut kept: Vec<_> = (rows.iter().filter(keeps))
+        .map(|row| (row.op, row.path.clone(), row.outcome, row.code, row.bytes))
+        .collect();
+    kept.sort();
+    kept
 }

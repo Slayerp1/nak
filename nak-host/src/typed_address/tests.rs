@@ -56,7 +56,9 @@ fn read_bar_text(text: &str) -> Read {
                 shown: remote.to_string(),
                 typed_host,
             },
-            ViewAddress::Guest(GuestAddress::File { path, .. }) => Read::Path(path),
+            ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. }) => {
+                Read::Path(path)
+            }
         },
         Err(_) => Read::Refused,
     }
@@ -250,8 +252,8 @@ fn the_bar_reads_the_paths_and_the_drives_of_windows() {
     for (text, expected) in rows {
         assert_eq!(read_bar_text(text), expected, "{text:?}");
     }
-    assert_eq!(read_hint("C:foo"), "write C:\\foo for a file");
-    assert_eq!(read_hint("c:9000"), "write c:\\9000 for a file");
+    assert_eq!(read_hint("C:foo"), "write C:\\foo for a file or folder");
+    assert_eq!(read_hint("c:9000"), "write c:\\9000 for a file or folder");
     let folder = std::env::current_dir().unwrap();
     let drive = folder
         .components()
@@ -265,8 +267,9 @@ fn the_bar_reads_the_paths_and_the_drives_of_windows() {
         ("\\name", ".\\name", "\\name"),
         ("/x/app.nak", "./x/app.nak", "\\x\\app.nak"),
     ] {
-        let expected =
-            format!("write {in_folder} for a file in this folder, or {drive}{at_root} for the root of the drive");
+        let expected = format!(
+            "write {in_folder} for a file or folder in this folder, or {drive}{at_root} for the root of the drive"
+        );
         assert_eq!(read_hint(text), expected, "{text}");
     }
 }

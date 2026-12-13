@@ -1,6 +1,6 @@
 //! Resolver of the target of a guest link against the address of its View.
-//! A target becomes a checked nak address, a local file at a checked route, or a rebuilt address of the web or of mail,
-//! and every other target is refused with a line for the Console.
+//! A target becomes a checked nak address, a local file or folder at a checked route, or a rebuilt address of the web or
+//! of mail, and every other target is refused with a line for the Console.
 #![forbid(unsafe_code)]
 #![warn(clippy::indexing_slicing)]
 
@@ -34,6 +34,10 @@ pub fn resolve_target(base: Option<(&GuestAddress, &str)>, target: &str) -> Resu
         (LinkKind::App(_), Some((GuestAddress::File { .. }, _))) => {
             Err(refused("names a path of a server, and a local file does not have one"))
         }
+        (LinkKind::App(parts), Some((folder @ GuestAddress::Folder { .. }, _))) => folder
+            .with_folder_route("", &parts.to_string())
+            .map(ResolvedTarget::Nak)
+            .ok_or_else(|| refused("is not a valid route")),
         (LinkKind::App(parts), Some((GuestAddress::Remote(remote), _))) => {
             let address = remote
                 .with_guest_route("", &parts.to_string())
@@ -65,6 +69,10 @@ pub fn resolve_route((address, slug): (&GuestAddress, &str), parts: RouteParts<'
                 path: path.clone(),
                 route: joined,
             })
+        }
+        GuestAddress::Folder { .. } => {
+            let joined = join_route(&address.format_guest_route(slug), parts);
+            address.with_folder_route(slug, &joined)
         }
     }
 }

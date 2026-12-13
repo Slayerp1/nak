@@ -14,6 +14,7 @@ use mio::Waker;
 use winit::event_loop::EventLoopProxy;
 
 use crate::crash_report::ignore_poison;
+use crate::folder::FolderClient;
 use crate::pins::{HostPin, PinExpectation, PinStoreError};
 use crate::sandbox::NakVerifyError;
 use image_cache::ImageCache;
@@ -35,8 +36,8 @@ use net_loop::NetLoop;
 #[cfg(any(test, fuzzing))]
 pub(crate) use address::fuzz as address_fuzz;
 pub use address::{
-    Host, RemoteAddress, format_host_with_port, is_globally_reachable, is_nak_address, is_public_server_name,
-    parse_authority,
+    AppAddressEnds, Host, RemoteAddress, format_host_with_port, is_globally_reachable, is_nak_address,
+    is_public_server_name, parse_authority,
 };
 #[cfg(test)]
 pub(crate) use connection::MemorySocket;
@@ -249,7 +250,8 @@ pub enum Fetched {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
     File(String),
-    Folder,
+    /// A folder opened from the disk that cannot be listed, named with the error of the system.
+    Folder(String),
     TooLarge(u64),
     Resolve(String),
     Connect(String),
@@ -328,7 +330,7 @@ impl LoadError {
             Self::NotFound => TRANSPORT_ERR_NOT_FOUND,
             Self::Protocol(_) | Self::WireVersion { .. } => TRANSPORT_ERR_PROTOCOL_ERROR,
             Self::File(_)
-            | Self::Folder
+            | Self::Folder(_)
             | Self::TooLarge(_)
             | Self::Resolve(_)
             | Self::Connect(_)
@@ -353,7 +355,7 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::File(error) => write!(f, "failed to read file: {error}"),
-            Self::Folder => f.write_str("a folder, and nak opens .nak files"),
+            Self::Folder(error) => write!(f, "failed to read folder {error}"),
             Self::TooLarge(size) => write!(
                 f,
                 "app image is {size} bytes, exceeding the {MAX_IMAGE_BYTES}-byte limit"
@@ -451,6 +453,7 @@ pub struct NetClient {
     transports : Transports,
     worker     : Arc<OnceLock<Option<Worker>>>,
     images     : Arc<Mutex<ImageCache>>,
+    folder     : FolderClient,
 }
 
 impl NetClient {
@@ -460,6 +463,11 @@ impl NetClient {
         #[cfg(not(feature = "e2e-test"))]
         let transports = Transports::BOTH;
         Self::with_transports(results, wake, transports)
+    }
+
+    /// The requests of the apps of folders opened from the disk, answered on a thread apart from the network thread.
+    pub fn folder(&self) -> &FolderClient {
+        &self.folder
     }
 
     pub fn load(&self, remote: &RemoteAddress, pin: Option<PinExpectation>, ticket: u64) {
@@ -583,6 +591,7 @@ impl NetClient {
 
     pub fn with_transports(results: Sender<NetEvent>, wake: WakeProxy, transports: Transports) -> Self {
         Self {
+            folder: FolderClient::new(results.clone(), Arc::clone(&wake)),
             results,
             wake,
             transports,
@@ -608,9 +617,11 @@ impl NetClient {
             waker: net_loop.clone_waker(),
             thread: None,
         };
+        let wake = WakeProxy::default();
         let client = Self {
+            folder: FolderClient::new(results.clone(), Arc::clone(&wake)),
             results,
-            wake: WakeProxy::default(),
+            wake,
             transports,
             worker: Arc::new(OnceLock::from(Some(worker))),
             images: Arc::default(),
@@ -633,6 +644,13 @@ impl NetClient {
     #[cfg(test)]
     pub fn map_host(&self, name: &str, ip: std::net::IpAddr) {
         self.send(Command::MapHost(name.to_owned(), ip));
+    }
+}
+
+pub(crate) fn notify(results: &Sender<NetEvent>, wake: &WakeProxy, result: NetEvent) {
+    let _ = results.send(result);
+    if let Some(proxy) = &*ignore_poison(wake.lock()) {
+        let _ = proxy.send_event(());
     }
 }
 
@@ -676,13 +694,6 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-fn notify(results: &Sender<NetEvent>, wake: &WakeProxy, result: NetEvent) {
-    let _ = results.send(result);
-    if let Some(proxy) = &*ignore_poison(wake.lock()) {
-        let _ = proxy.send_event(());
     }
 }
 

@@ -1,5 +1,5 @@
-//! The text a person types into the address bar or hands to the command line, read as a page, a `.nak` file, a nak
-//! address or a search, before any access to the disk or the network. The bar refuses shares and devices on that text.
+//! The text a person types into the address bar or hands to the command line, read as a page, a `.nak` file or a
+//! folder, a nak address or a search, before any access to the disk or the network. The bar refuses shares and devices on that text.
 #![forbid(unsafe_code)]
 #![warn(clippy::indexing_slicing)]
 
@@ -29,7 +29,7 @@ const LOCALHOST: &str = "localhost";
 const ESCAPED_SEPARATORS: [&str; 2] = ["%2f", "%5c"];
 const DEVICE_NAMESPACE: &str = "\\\\.\\";
 const NAK_LINK_HINT: &str = "nak:/ works in links only, write nak://host/chat";
-const SCHEME_HINT: &str = "nak opens nak:// addresses and .nak files";
+const SCHEME_HINT: &str = "nak opens nak:// addresses, .nak files and folders";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedAddress {
@@ -262,7 +262,7 @@ fn find_drive_root_hint(text: &str) -> Option<String> {
     if !cfg!(windows) || rest.is_empty() || is_shared_or_device_path(text) {
         return None;
     }
-    let in_folder = format!("write .{text} for a file in this folder");
+    let in_folder = format!("write .{text} for a file or folder in this folder");
     Some(match std::path::absolute(text) {
         Ok(root) => format!("{in_folder}, or {} for the root of the drive", root.display()),
         Err(_) => in_folder,
@@ -283,7 +283,7 @@ fn find_drive_or_scheme_hint(text: &str) -> Option<String> {
         && letter.is_ascii_alphabetic()
     {
         let hint = if cfg!(windows) {
-            format!("write {}:\\{} for a file", char::from(*letter), &text[2..])
+            format!("write {}:\\{} for a file or folder", char::from(*letter), &text[2..])
         } else {
             SCHEME_HINT.to_owned()
         };

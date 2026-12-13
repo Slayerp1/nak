@@ -41,8 +41,8 @@ use crate::view::{GuestAddress, ROOT_ROUTE, View};
 use crate::window::{App, VulkanStartup};
 
 const USAGE_EXIT_CODE: u8 = 2;
-const DESCRIPTION: &str = "Runs .nak apps from a file or a nak:// address.";
-const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | nak://host[:port]/path[?nak-key=<key>]]";
+const DESCRIPTION: &str = "Runs .nak apps from a file, a folder or a nak:// address.";
+const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | <folder> | nak://host[:port]/path[?nak-key=<key>]]";
 const ERROR_LABEL: &str = "error:";
 const EXPERIMENTAL_LABEL: &str = "[Experimental]";
 const HEADING_STYLE: &str = "1";
@@ -163,13 +163,13 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
     let mut shell = match address {
         None => Shell::new(View::from_page(HostPage::Home)),
         Some(ViewAddress::Page(page)) => Shell::new(View::from_page(page)),
-        Some(ViewAddress::Guest(GuestAddress::File { path, .. }))
+        Some(ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. }))
             if options.measure_startup || options.measure_resize =>
         {
-            Shell::new(open_guest(&path, &mut timer)?)
+            Shell::open_local(|net| open_guest(&path, net, &mut timer))?
         }
-        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => {
-            Shell::new(View::open_file_or_failure(&path, ROOT_ROUTE))
+        Some(ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. })) => {
+            Shell::open_local(|net| Ok(View::open_local_or_failure(&path, ROOT_ROUTE, net)))?
         }
         Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => {
             let window_dir = resolve_window_data_dir(options.data_dir.as_deref());
@@ -275,7 +275,9 @@ fn run_screenshot(
     let mut view = match address {
         None => View::from_page(HostPage::Home),
         Some(ViewAddress::Page(page)) => View::from_page(page),
-        Some(ViewAddress::Guest(GuestAddress::File { path, .. })) => open_guest(&path, &mut timer)?,
+        Some(ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. })) => {
+            open_guest(&path, &net, &mut timer)?
+        }
         Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => View::open_remote(remote, &net, &mut pins),
     };
     let validation = cfg!(debug_assertions);
@@ -365,10 +367,10 @@ fn read_settings(data_dir: Option<DataDir>) -> SettingsState {
     SettingsState::read(os_defaults, data_dir)
 }
 
-fn open_guest(path: &Path, timer: &mut StartupTimer) -> Result<View, String> {
+fn open_guest(path: &Path, net: &NetClient, timer: &mut StartupTimer) -> Result<View, String> {
     // @PERF The 4 GB reservation runs before the Vulkan worker exists, so on Linux the loader's page faults
     // never wait on mmap_lock behind it
-    let view = View::open_file(path, ROOT_ROUTE)?;
+    let view = View::open_local(path, ROOT_ROUTE, net)?;
     timer.mark("verified");
     Ok(view)
 }

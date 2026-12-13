@@ -98,6 +98,8 @@ impl PinExpectation {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KeyStatus {
     File,
+    /// An app of a folder opened from the disk, whose key is not saved.
+    Folder,
     Unsaved,
     FirstVisit,
     Pinned,
@@ -128,7 +130,7 @@ impl PublisherKey {
 
     pub fn format_status(&self) -> Option<Cow<'static, str>> {
         match self.status {
-            KeyStatus::File => None,
+            KeyStatus::File | KeyStatus::Folder => None,
             KeyStatus::Verified => Some(Cow::Borrowed(VERIFIED_STATUS)),
             KeyStatus::Pinned => Some(Cow::Borrowed(PINNED_STATUS)),
             KeyStatus::Unsaved | KeyStatus::FirstVisit => {

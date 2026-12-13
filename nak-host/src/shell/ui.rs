@@ -748,6 +748,10 @@ fn format_key_sentence(key: &PublisherKey, remote: Option<&RemoteAddress>) -> St
         KeyStatus::Unsaved => "Keys of local addresses are not saved.".to_owned(),
         KeyStatus::File if key.rotations > 0 => "This file is signed by a later key of this publisher.".to_owned(),
         KeyStatus::File => "This file is signed with this key.".to_owned(),
+        KeyStatus::Folder if key.rotations > 0 => {
+            "This app of the folder is signed by a later key of this publisher.".to_owned()
+        }
+        KeyStatus::Folder => "This app of the folder is signed with this key.".to_owned(),
     }
 }
 

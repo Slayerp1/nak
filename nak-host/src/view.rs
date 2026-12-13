@@ -4,16 +4,18 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::console::{ConsoleLog, LineKind};
 use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels};
+use crate::folder::{FolderCatalog, build_app_image_path, has_folder_app, read_folder_catalog, read_image_file};
 use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region};
@@ -27,7 +29,7 @@ use crate::net::{
     CallResult, Fetched, FetchedApp, FetchedCatalog, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad,
 };
 use crate::os::thread_time::read_thread_cpu_us;
-use crate::pages::{CatalogPage, HostPage, build_pin_failure_page, build_status_page};
+use crate::pages::{CatalogOrigin, CatalogPage, HostPage, build_pin_failure_page, build_status_page};
 use crate::pins::{HostPin, KeyStatus, PinExpectation, PinStore, PublisherKey, parse_app_identity};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
 use crate::sandbox::{FaultCallers, GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
@@ -49,12 +51,11 @@ use nak_abi::frame::{
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
     FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
 };
-use nak_abi::nak_file::{
-    MAX_IMAGE_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char,
-};
+use nak_abi::nak_file::{NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char};
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
-use nak_abi::route::split_route;
+use nak_abi::route::{RouteParts, split_route, strip_slug, write_app_route};
+use nak_pack::site::{SiteRoute, find_site_route};
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 use path_images::{CopyHeader, CopyTier, HeaderJob, PathImages, is_path_id};
 
@@ -359,9 +360,10 @@ impl View {
             rotations: identity.chain_len,
             status: key_status,
         };
+        let slug = (remote_load.as_ref()).map_or_else(String::new, |load| load.slug.clone());
         let route = match &address {
             GuestAddress::File { route, .. } => route.clone(),
-            GuestAddress::Remote(_) => ROOT_ROUTE.to_owned(),
+            GuestAddress::Folder { .. } | GuestAddress::Remote(_) => ROOT_ROUTE.to_owned(),
         };
         let uses_jit = instance.uses_jit();
         let has_native_code = instance.has_native_code();
@@ -374,6 +376,7 @@ impl View {
             image,
             address,
             key,
+            slug,
             route,
             remote_load,
             verify_us,
@@ -408,12 +411,29 @@ impl View {
     pub fn open_address(typed: &TypedAddress, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
         match &typed.address {
             ViewAddress::Page(page) => Ok(Self::from_page(*page)),
-            ViewAddress::Guest(GuestAddress::File { path, route }) => Self::open_file(path, route),
+            ViewAddress::Guest(GuestAddress::File { path, route }) => Self::open_local(path, route, net),
+            ViewAddress::Guest(GuestAddress::Folder { folder, route }) => Self::open_folder(folder, route, net),
             ViewAddress::Guest(GuestAddress::Remote(remote)) => {
                 let typed_host = typed.typed_host.clone();
                 Ok(Self::open_typed_remote(remote.clone(), typed_host, net, pins))
             }
         }
+    }
+
+    /// The folder at `path` as the origin of its files, and any other path as a `.nak` file without an origin.
+    pub fn open_local(path: &Path, route: &str, net: &NetClient) -> Result<Self, String> {
+        if path.is_dir() {
+            return Self::open_folder(path, route, net);
+        }
+        Self::open_file(path, route)
+    }
+
+    /// `open_local` that gives a failure page of the address for a load that fails.
+    pub fn open_local_or_failure(path: &Path, route: &str, net: &NetClient) -> Self {
+        if path.is_dir() {
+            return Self::open_folder_or_failure(path, route, net);
+        }
+        Self::open_file_or_failure(path, route)
     }
 
     pub fn open_file(path: &Path, route: &str) -> Result<Self, String> {
@@ -433,6 +453,29 @@ impl View {
         })
     }
 
+    /// The app or the list of apps that `route` opens in `folder`, whose requests read the files of the folder.
+    pub fn open_folder(folder: &Path, route: &str, net: &NetClient) -> Result<Self, String> {
+        let mut console = ConsoleLog::new(&format_file_title(folder));
+        let mut view = Self::load_folder(folder, route, net, &mut console)
+            .map_err(|error| format!("{}: {error}", folder.display()))?;
+        view.console.merge(console);
+        Ok(view)
+    }
+
+    /// `open_folder` with a failure page of the address that Reload opens again for a folder that does not open.
+    pub fn open_folder_or_failure(folder: &Path, route: &str, net: &NetClient) -> Self {
+        let mut console = ConsoleLog::new(&format_file_title(folder));
+        let mut view = Self::load_folder(folder, route, net, &mut console).unwrap_or_else(|error| {
+            let address = GuestAddress::Folder {
+                folder: folder.to_path_buf(),
+                route: route.to_owned(),
+            };
+            Self::from_failed_load(address, error)
+        });
+        view.console.merge(console);
+        view
+    }
+
     pub fn open_remote(remote: RemoteAddress, net: &NetClient, pins: &mut PinStore) -> Self {
         Self::open_typed_remote(remote, None, net, pins)
     }
@@ -440,17 +483,16 @@ impl View {
     pub fn clone_fresh(&self, net: &NetClient, pins: &mut PinStore) -> Result<Self, String> {
         let (address, typed_host) = match &self.source {
             ViewSource::Page(page) => return Ok(Self::from_page(*page)),
-            ViewSource::Catalog(catalog) => {
-                return Ok(Self::open_remote(catalog.remote.clone(), net, pins));
-            }
+            ViewSource::Catalog(catalog) => (Cow::Owned(catalog.to_address()), None),
             ViewSource::Address {
                 address, typed_host, ..
-            } => (address, typed_host.clone()),
-            ViewSource::Guest(Guest { address, .. }) => (address, None),
+            } => (Cow::Borrowed(address), typed_host.clone()),
+            ViewSource::Guest(Guest { address, .. }) => (Cow::Borrowed(address), None),
         };
-        match address {
+        match &*address {
             GuestAddress::Remote(remote) => Ok(Self::open_typed_remote(remote.clone(), typed_host, net, pins)),
             GuestAddress::File { path, .. } => Self::open_file(path, ROOT_ROUTE),
+            GuestAddress::Folder { folder, route } => Self::open_folder(folder, route, net),
         }
     }
 
@@ -467,7 +509,7 @@ impl View {
             ViewSource::Guest(guest) => guest.address.format(),
             ViewSource::Address { address, .. } => address.format(),
             ViewSource::Page(page) => Cow::Borrowed(page.address()),
-            ViewSource::Catalog(catalog) => Cow::Owned(catalog.remote.to_string()),
+            ViewSource::Catalog(catalog) => Cow::Owned(catalog.to_address().format().into_owned()),
         }
     }
 
@@ -476,7 +518,7 @@ impl View {
             ViewSource::Guest(guest) => guest.address.format_without_key(),
             ViewSource::Address { address, .. } => address.format_without_key(),
             ViewSource::Page(page) => Cow::Borrowed(page.address()),
-            ViewSource::Catalog(catalog) => Cow::Owned(catalog.remote.format_without_key()),
+            ViewSource::Catalog(catalog) => Cow::Owned(catalog.to_address().format_without_key().into_owned()),
         }
     }
 
@@ -735,7 +777,7 @@ impl View {
     pub fn publisher_key(&self) -> Option<&PublisherKey> {
         match &self.source {
             ViewSource::Guest(guest) => Some(&guest.key),
-            ViewSource::Catalog(catalog) => Some(&catalog.key),
+            ViewSource::Catalog(catalog) => catalog.key(),
             ViewSource::Address { .. } | ViewSource::Page(_) => None,
         }
     }
@@ -743,15 +785,24 @@ impl View {
     pub fn remote(&self) -> Option<&RemoteAddress> {
         match &self.source {
             ViewSource::Guest(guest) => guest.remote(),
-            ViewSource::Catalog(catalog) => Some(&catalog.remote),
+            ViewSource::Catalog(catalog) => catalog.remote(),
             ViewSource::Address { .. } | ViewSource::Page(_) => None,
         }
     }
 
     /// The address and the slug that a relative link of the page and a link to another app of its server resolve against.
-    /// Only a guest has them.
-    pub fn find_link_base(&self) -> Option<(&GuestAddress, &str)> {
-        self.guest().map(|guest| (guest.address(), guest.slug()))
+    /// A guest has them, and the list of the apps of a folder, whose rows link to the paths of the apps.
+    pub fn find_link_base(&self) -> Option<(Cow<'_, GuestAddress>, &str)> {
+        match &self.source {
+            ViewSource::Guest(guest) => Some((Cow::Borrowed(guest.address()), guest.slug())),
+            ViewSource::Catalog(
+                catalog @ CatalogPage {
+                    origin: CatalogOrigin::Folder { .. },
+                    ..
+                },
+            ) => Some((Cow::Owned(catalog.to_address()), "")),
+            _ => None,
+        }
     }
 
     pub fn holds_host_page(&self) -> bool {
@@ -784,6 +835,11 @@ impl View {
             (ViewAddress::Guest(GuestAddress::File { path, .. }), _, GuestAddress::File { path: running, .. }) => {
                 path == running
             }
+            (
+                ViewAddress::Guest(GuestAddress::Folder { folder, .. }),
+                Some(slug),
+                GuestAddress::Folder { folder: running, .. },
+            ) => folder == running && *slug == guest.slug,
             _ => false,
         }
     }
@@ -2187,7 +2243,7 @@ impl View {
         self.address_draft = None;
         let (address, typed_host) = match &self.source {
             ViewSource::Page(_) => return false,
-            ViewSource::Catalog(catalog) => (GuestAddress::Remote(catalog.remote.clone()), None),
+            ViewSource::Catalog(catalog) => (catalog.to_address(), None),
             ViewSource::Address {
                 address, typed_host, ..
             } => (address.clone(), typed_host.clone()),
@@ -2204,6 +2260,12 @@ impl View {
                 self.start_load(request, net, pins)
             }
             GuestAddress::File { path, route } => self.reload_file(&path, &route),
+            GuestAddress::Folder { folder, route } => {
+                self.input = InputState::default();
+                self.focus_ring_index = None;
+                let loaded = Self::load_folder(&folder, &route, net, &mut self.console);
+                self.apply_reload(loaded)
+            }
         }
     }
 
@@ -2438,8 +2500,9 @@ impl View {
         let old = mem::replace(self, view);
         self.zoom_pct = old.zoom_pct;
         self.history = old.history;
-        self.console = old.console;
+        let incoming = mem::replace(&mut self.console, old.console);
         self.console.set_label(&self.source.format_console_label());
+        self.console.merge(incoming);
         let entry = self.to_entry();
         // A failure or loading View hands its offsets to the View its load answers with, so a Leave from a failure page
         // brings the app back where it was
@@ -2488,6 +2551,9 @@ impl View {
         let symbols = match (&guest.fault_symbol, &guest.address) {
             (FaultSymbol::Fetched(table), _) => find_fault_symbols(table, &lookup),
             (FaultSymbol::Unresolved, GuestAddress::File { path, .. }) => read_fault_symbols(path, &lookup),
+            (FaultSymbol::Unresolved, GuestAddress::Folder { folder, .. }) => {
+                read_fault_symbols(&build_app_image_path(folder, &guest.slug), &lookup)
+            }
             (FaultSymbol::Unresolved, GuestAddress::Remote(remote)) if lookup.sym_hash.is_some() => {
                 match start_symbol_fetch(remote, guest.slug(), net, pins) {
                     FaultSymbol::Missing => Vec::new(),
@@ -2821,6 +2887,62 @@ impl View {
         Ok(view)
     }
 
+    // An app file that does not read or verify leaves a line in `console` and the path falls to the next entry, as `nakd`
+    // serving the folder skips that file. The routing reads the names of the files, and the instance verifies the one
+    // image it opens
+    fn load_folder(folder: &Path, route: &str, net: &NetClient, console: &mut ConsoleLog) -> Result<Self, LoadError> {
+        let address = GuestAddress::Folder {
+            folder: folder.to_path_buf(),
+            route: route.to_owned(),
+        };
+        let path = split_route(route).path;
+        let mut skipped: Vec<&str> = Vec::new();
+        let mut hides_root = false;
+        let mut view = loop {
+            let has_app = |slug: &str| !skipped.contains(&slug) && has_folder_app(folder, slug);
+            let slug = match find_site_route(path, has_app) {
+                SiteRoute::App(slug) => slug,
+                SiteRoute::Catalog => {
+                    let FolderCatalog { apps, hidden_apps } = read_folder_catalog(folder, console)?;
+                    let origin = CatalogOrigin::Folder {
+                        folder: folder.to_path_buf(),
+                        route: route.to_owned(),
+                    };
+                    let hidden_apps = hidden_apps + u32::from(hides_root);
+                    break Self::from_source(ViewSource::Catalog(CatalogPage::new(origin, apps, hidden_apps)));
+                }
+                SiteRoute::NotFound => return Err(LoadError::NotFound),
+            };
+            let image_path = build_app_image_path(folder, slug);
+            let created = (read_image_file(&image_path))
+                .and_then(|image| create_instance(&image, None).map(|created| (image, created)));
+            match created {
+                Ok((image, created)) => {
+                    let mut view = Self::new(address, image, created, None, KeyStatus::Folder);
+                    if let ViewSource::Guest(guest) = &mut view.source {
+                        guest.route = guest.address.format_guest_route(slug);
+                        let origin = CallOrigin::folder(net.clone(), Arc::from(folder), slug.to_owned());
+                        guest.net = Some(GuestNet::new(Some(origin)));
+                        slug.clone_into(&mut guest.slug);
+                    }
+                    break view;
+                }
+                Err(error @ (LoadError::File(_) | LoadError::TooLarge(_) | LoadError::Verify(_))) => {
+                    hides_root |= slug.is_empty() && error.needs_newer_nak();
+                    let name = image_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_default();
+                    console.push_host(&format!("Skipped {name} ({error})"));
+                    skipped.push(slug);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        view.set_fragment_scroll();
+        Ok(view)
+    }
+
     fn open_typed_remote(
         remote: RemoteAddress,
         typed_host: Option<String>,
@@ -2888,11 +3010,9 @@ impl View {
                 pinned_at: 0,
             };
             let position = (publisher.chain_len > 0).then_some(publisher);
-            let origin = link.zip(guest.remote()).map(|(link, remote)| CallOrigin {
-                net: link.net.clone(),
-                remote: remote.clone(),
-                pin: PinExpectation::new(Some(host), position),
-                slug: guest.slug().to_owned(),
+            let origin = link.zip(guest.remote()).map(|(link, remote)| {
+                let pin = PinExpectation::new(Some(host), position);
+                CallOrigin::remote(link.net.clone(), remote.clone(), pin, guest.slug().to_owned())
             });
             let mut net = GuestNet::new(origin);
             match route_payload {
@@ -2935,11 +3055,11 @@ impl View {
             rotations: publisher.id.chain_len,
             status: pins.record_host(&remote, &publisher)?,
         };
+        let origin = CatalogOrigin::Remote { remote, key };
         Ok(Self::from_source(ViewSource::Catalog(CatalogPage::new(
-            remote,
+            origin,
             apps,
             hidden_apps,
-            key,
         ))))
     }
 
@@ -3082,7 +3202,7 @@ impl View {
     fn set_fragment_scroll(&mut self) {
         let fragment = match &self.source {
             ViewSource::Guest(guest) => split_route(&guest.route).fragment,
-            ViewSource::Catalog(catalog) => catalog.remote.fragment(),
+            ViewSource::Catalog(catalog) => catalog.fragment(),
             ViewSource::Address { .. } | ViewSource::Page(_) => return,
         };
         let target = fragment.map(ScrollTarget::from_fragment);
@@ -3460,7 +3580,11 @@ impl View {
     fn reload_file(&mut self, path: &Path, route: &str) -> bool {
         self.input = InputState::default();
         self.focus_ring_index = None;
-        match Self::load_file(path, route) {
+        self.apply_reload(Self::load_file(path, route))
+    }
+
+    fn apply_reload(&mut self, loaded: Result<Self, LoadError>) -> bool {
+        match loaded {
             Ok(view) => {
                 self.replace(view, HistoryWrite::Replace);
                 true
@@ -3754,9 +3878,12 @@ impl View {
     }
 }
 
+/// The address of a guest. The route of a file is the route of its guest, and the route of a folder is the path in the
+/// folder as a server of that folder receives it, with the query and the fragment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuestAddress {
     File { path: PathBuf, route: String },
+    Folder { folder: PathBuf, route: String },
     Remote(RemoteAddress),
 }
 
@@ -3768,24 +3895,51 @@ impl GuestAddress {
         }
     }
 
+    pub fn folder(folder: PathBuf) -> Self {
+        Self::Folder {
+            folder,
+            route: ROOT_ROUTE.to_owned(),
+        }
+    }
+
+    /// The folder address of the app `slug` at the guest route `route`, or `None` for an address that is not a
+    /// folder or a route that does not pass the checks of a route.
+    pub fn with_folder_route(&self, slug: &str, route: &str) -> Option<Self> {
+        let Self::Folder { folder, .. } = self else {
+            return None;
+        };
+        let mut joined = String::new();
+        write_app_route(&mut joined, slug, route).ok()?;
+        split_route(&joined).validate().ok()?;
+        Some(Self::Folder {
+            folder: folder.clone(),
+            route: joined,
+        })
+    }
+
+    pub(crate) fn format_guest_route(&self, slug: &str) -> String {
+        match self {
+            Self::File { route, .. } => route.clone(),
+            Self::Folder { route, .. } => {
+                let parts = split_route(route);
+                let path = strip_slug(parts.path, slug).unwrap_or(ROOT_ROUTE);
+                RouteParts { path, ..parts }.to_string()
+            }
+            Self::Remote(remote) => (remote.format_guest_route(slug)).unwrap_or_else(|| ROOT_ROUTE.to_owned()),
+        }
+    }
+
     fn format(&self) -> Cow<'_, str> {
         match self {
-            Self::File { path, .. } => path.to_string_lossy(),
+            Self::File { path, .. } | Self::Folder { folder: path, .. } => path.to_string_lossy(),
             Self::Remote(remote) => Cow::Owned(remote.to_string()),
         }
     }
 
     fn format_without_key(&self) -> Cow<'_, str> {
         match self {
-            Self::File { path, .. } => path.to_string_lossy(),
+            Self::File { path, .. } | Self::Folder { folder: path, .. } => path.to_string_lossy(),
             Self::Remote(remote) => Cow::Owned(remote.format_without_key()),
-        }
-    }
-
-    fn format_guest_route(&self, slug: &str) -> String {
-        match self {
-            Self::File { route, .. } => route.clone(),
-            Self::Remote(remote) => (remote.format_guest_route(slug)).unwrap_or_else(|| ROOT_ROUTE.to_owned()),
         }
     }
 }
@@ -3796,6 +3950,8 @@ pub struct Guest {
     image           : Vec<u8>,
     address         : GuestAddress,
     key             : PublisherKey,
+    /// The app of the guest on its server or in its folder, empty for the root app and for a file.
+    slug            : String,
     route           : String,
     remote_load     : Option<RemoteLoad>,
     verify_us       : f64,
@@ -3846,7 +4002,7 @@ impl Guest {
 
     pub fn remote(&self) -> Option<&RemoteAddress> {
         match &self.address {
-            GuestAddress::File { .. } => None,
+            GuestAddress::File { .. } | GuestAddress::Folder { .. } => None,
             GuestAddress::Remote(remote) => Some(remote),
         }
     }
@@ -3864,13 +4020,15 @@ impl Guest {
     }
 
     pub fn slug(&self) -> &str {
-        self.remote_load.as_ref().map_or("", |load| load.slug.as_str())
+        &self.slug
     }
 
     pub fn format_fallback_title(&self) -> Cow<'_, str> {
         match (&self.address, &self.remote_load) {
             (GuestAddress::File { path, .. }, _) => format_file_title(path),
-            (GuestAddress::Remote(_), Some(load)) if !load.slug.is_empty() => Cow::Borrowed(&load.slug),
+            (GuestAddress::Folder { .. }, _) if !self.slug.is_empty() => Cow::Borrowed(&self.slug),
+            (GuestAddress::Folder { folder, .. }, _) => format_file_title(folder),
+            (GuestAddress::Remote(_), Some(_)) if !self.slug.is_empty() => Cow::Borrowed(&self.slug),
             (GuestAddress::Remote(remote), Some(_)) => remote.format_host(),
             (GuestAddress::Remote(remote), None) => remote.format_title(),
         }
@@ -4281,15 +4439,15 @@ impl ViewSource {
     fn to_entry(&self) -> HistoryEntry {
         let (address, slug) = match self {
             Self::Page(page) => (ViewAddress::Page(*page), None),
-            Self::Catalog(catalog) => {
-                let address = GuestAddress::Remote(catalog.remote.clone());
-                (ViewAddress::Guest(address), None)
-            }
+            Self::Catalog(catalog) => (ViewAddress::Guest(catalog.to_address()), None),
             Self::Address { address, .. } => (ViewAddress::Guest(address.clone()), None),
-            Self::Guest(guest) => (
-                ViewAddress::Guest(guest.address.clone()),
-                (guest.remote_load.as_ref()).map(|load| load.slug.clone()),
-            ),
+            Self::Guest(guest) => {
+                let slug = match &guest.address {
+                    GuestAddress::File { .. } => None,
+                    GuestAddress::Folder { .. } | GuestAddress::Remote(_) => Some(guest.slug.clone()),
+                };
+                (ViewAddress::Guest(guest.address.clone()), slug)
+            }
         };
         HistoryEntry {
             address,
@@ -4312,11 +4470,14 @@ impl ViewSource {
                 ..
             } => remote.format_title(),
             Self::Address {
-                address: GuestAddress::File { path, .. },
+                address: GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. },
                 ..
             } => format_file_title(path),
             Self::Page(page) => Cow::Borrowed(page.address()),
-            Self::Catalog(catalog) => catalog.remote.format_host(),
+            Self::Catalog(catalog) => match &catalog.origin {
+                CatalogOrigin::Remote { remote, .. } => remote.format_host(),
+                CatalogOrigin::Folder { folder, .. } => format_file_title(folder),
+            },
         }
     }
 }
@@ -4371,40 +4532,21 @@ impl FaultFrame {
     }
 }
 
+// A folder opens through `View::open_local`, so the `.nak` beside it is tried only for a path that is not found
 fn find_image_file(path: &Path) -> Result<PathBuf, LoadError> {
-    let find_with_suffix = || {
-        let mut with_suffix = path.as_os_str().to_os_string();
-        with_suffix.push(NAK_FILE_SUFFIX);
-        let with_suffix = PathBuf::from(with_suffix);
-        let has_suffix = has_nak_suffix(path.as_os_str().as_encoded_bytes());
-        (!has_suffix && with_suffix.is_file()).then_some(with_suffix)
-    };
     match fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => find_with_suffix().ok_or(LoadError::Folder),
         Ok(_) => Ok(path.to_path_buf()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            find_with_suffix().ok_or_else(|| LoadError::File(error.to_string()))
+            let mut with_suffix = path.as_os_str().to_os_string();
+            with_suffix.push(NAK_FILE_SUFFIX);
+            let with_suffix = PathBuf::from(with_suffix);
+            let has_suffix = has_nak_suffix(path.as_os_str().as_encoded_bytes());
+            (!has_suffix && with_suffix.is_file())
+                .then_some(with_suffix)
+                .ok_or_else(|| LoadError::File(error.to_string()))
         }
         Err(error) => Err(LoadError::File(error.to_string())),
     }
-}
-
-fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
-    let cannot_read = |error: io::Error| LoadError::File(error.to_string());
-    let file = File::open(path).map_err(cannot_read)?;
-    let size = file.metadata().map_err(cannot_read)?.len();
-    if size > MAX_IMAGE_BYTES {
-        return Err(LoadError::TooLarge(size));
-    }
-    let mut image = Vec::new();
-    (&file)
-        .take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut image)
-        .map_err(cannot_read)?;
-    if image.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(LoadError::TooLarge(image.len() as u64));
-    }
-    Ok(image)
 }
 
 fn read_header(image: &[u8]) -> NakHeader {

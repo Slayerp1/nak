@@ -15,12 +15,8 @@ pub(super) struct BoundaryNet {
 impl BoundaryNet {
     pub(super) fn new() -> Self {
         let (net, sent) = build_recording_client();
-        let origin = CallOrigin {
-            net,
-            remote: RemoteAddress::parse("nak://127.0.0.1:9/").unwrap(),
-            pin: None,
-            slug: String::from("app"),
-        };
+        let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
+        let origin = CallOrigin::remote(net, remote, None, String::from("app"));
         Self { origin, sent }
     }
 

@@ -7,6 +7,8 @@
 use std::array;
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::fs;
+use std::io;
 use std::iter;
 use std::mem;
 use std::path::Path;
@@ -22,6 +24,7 @@ use winit::window::CursorIcon;
 
 use crate::crash_report::{self, ignore_poison};
 use crate::data_dir::{CRASHES_DIR_NAME, DataDir};
+use crate::folder::has_folder_app;
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
@@ -78,6 +81,8 @@ use nak_abi::frame::{
     FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
 };
 use nak_abi::nak_file::NAK_FILE_SUFFIX;
+use nak_abi::route::split_route;
+use nak_pack::site::{SiteRoute, find_site_route};
 use nak_ui::{Style, id, item_id, item_index};
 use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
@@ -371,6 +376,13 @@ impl Shell {
             updater: Updater::new(Arc::clone(&wake), TrustedKeys::of_this_build(), build_release_source()),
             pending_install: None,
         }
+    }
+
+    /// A Shell whose first View `open` makes with the client of the Shell, which the requests of a folder go through.
+    pub fn open_local(open: impl FnOnce(&NetClient) -> Result<View, String>) -> Result<Self, String> {
+        let mut shell = Self::new(View::from_page(HostPage::Home));
+        shell.tabs[0].views[0] = open(&shell.net)?;
+        Ok(shell)
     }
 
     pub fn open_remote(remote: RemoteAddress, data_dir: Option<&DataDir>) -> Self {
@@ -1503,7 +1515,7 @@ impl Shell {
         let pointer_x = i32::from(self.input.pointer_x);
         let pointer_y = i32::from(self.input.pointer_y);
         if (0..body_rect.min_y).contains(&pointer_y) {
-            self.open_tab(View::open_file(path, ROOT_ROUTE), window_w, window_h);
+            self.open_tab(View::open_local(path, ROOT_ROUTE, &self.net), window_w, window_h);
             return;
         }
         if is_first_file {
@@ -1525,7 +1537,7 @@ impl Shell {
             };
             index
         };
-        let opened = View::open_file(path, ROOT_ROUTE);
+        let opened = View::open_local(path, ROOT_ROUTE, &self.net);
         self.load_into_view(index, opened, HistoryWrite::Push, window_w, window_h);
     }
 
@@ -3228,6 +3240,7 @@ impl Shell {
             Some((active, view.solver().find_link(view.focus_ring_index()?)?))
         })?;
         let base = self.view(index).find_link_base();
+        let base = base.as_ref().map(|(address, slug)| (&**address, *slug));
         let resolved = match target {
             Err(reason) => Err(reason.to_string()),
             Ok(text) => resolve_target(base, text)
@@ -3920,14 +3933,24 @@ impl Shell {
         }
     }
 
-    /// The text the bar opened with on a View of a local file opens that file at its root, so a path the command line
-    /// took and the rules of the bar refuse, a share or a name outside UTF-8, restarts its app.
+    /// The text the bar opened with on a View of a local file opens that file at its root, and on a View of a folder
+    /// opens the root of the app it runs, so a path the command line took and the rules of the bar refuse, a share or a
+    /// name outside UTF-8, restarts its app.
     fn resolve_bar_text(&mut self, text: &str) -> Result<Option<TypedAddress>, OpenError> {
         let view = self.active_view();
-        if let ViewAddress::Guest(GuestAddress::File { path, .. }) = view.to_entry().address
-            && text.trim() == view.format_address().trim()
-        {
-            return Ok(Some(ViewAddress::Guest(GuestAddress::file(path)).into()));
+        if text.trim() == view.format_address().trim() {
+            let entry = view.to_entry();
+            let restarted = match entry.address {
+                ViewAddress::Guest(GuestAddress::File { path, .. }) => Some(GuestAddress::file(path)),
+                ViewAddress::Guest(GuestAddress::Folder { folder, .. }) => {
+                    let slug = entry.slug.unwrap_or_default();
+                    GuestAddress::folder(folder).with_folder_route(&slug, ROOT_ROUTE)
+                }
+                _ => None,
+            };
+            if let Some(address) = restarted {
+                return Ok(Some(ViewAddress::Guest(address).into()));
+            }
         }
         Ok(match parse_bar_text(text)? {
             None => None,
@@ -4022,6 +4045,11 @@ impl Shell {
                 Some(HistoryWrite::Push)
             }
             (GuestAddress::File { path, .. }, GuestAddress::File { path: target, .. }) if path == target => {
+                Some(HistoryWrite::Push)
+            }
+            (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: target, route })
+                if folder == target && opens_same_app(target, route, guest.slug()) =>
+            {
                 Some(HistoryWrite::Push)
             }
             _ => None,
@@ -4122,6 +4150,7 @@ impl Shell {
     ) {
         self.input.pending_shell_change = true;
         let base = self.view(index).find_link_base();
+        let base = base.as_ref().map(|(address, slug)| (&**address, *slug));
         let resolved = match &target {
             Err(reason) => Err(format!("the link was not followed, {reason}")),
             Ok(text) => resolve_target(base, text),
@@ -4197,7 +4226,10 @@ impl Shell {
                 return self.start_view_load(index, request, window_w, window_h);
             }
             (ViewAddress::Guest(GuestAddress::File { path, route }), HistoryWrite::Step(_)) => {
-                Ok(View::open_file_or_failure(&path, &route))
+                Ok(View::open_local_or_failure(&path, &route, &self.net))
+            }
+            (ViewAddress::Guest(GuestAddress::Folder { folder, route }), HistoryWrite::Step(_)) => {
+                Ok(View::open_folder_or_failure(&folder, &route, &self.net))
             }
             (address, _) => View::open_address(&address.into(), &self.net, &mut self.pins),
         };
@@ -6308,20 +6340,36 @@ fn pick_frame_cause(
 }
 
 fn names_same_entry(typed: &ViewAddress, current: &ViewAddress) -> bool {
-    let (
-        ViewAddress::Guest(GuestAddress::File { path, route }),
-        ViewAddress::Guest(GuestAddress::File {
-            path: current_path,
-            route: current_route,
-        }),
-    ) = (typed, current)
-    else {
-        return typed == current;
-    };
-    let mut with_suffix = path.as_os_str().to_os_string();
-    with_suffix.push(NAK_FILE_SUFFIX);
-    let opens_with_suffix = Path::new(&with_suffix) == current_path && !path.is_file();
-    route == current_route && (path == current_path || opens_with_suffix)
+    match (typed, current) {
+        (
+            ViewAddress::Guest(GuestAddress::File { path, route }),
+            ViewAddress::Guest(GuestAddress::File {
+                path: current_path,
+                route: current_route,
+            }),
+        ) => {
+            let mut with_suffix = path.as_os_str().to_os_string();
+            with_suffix.push(NAK_FILE_SUFFIX);
+            let is_missing = fs::metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+            let opens_with_suffix = Path::new(&with_suffix) == current_path && is_missing;
+            route == current_route && (path == current_path || opens_with_suffix)
+        }
+        (
+            ViewAddress::Guest(GuestAddress::File { path, route }),
+            ViewAddress::Guest(GuestAddress::Folder {
+                folder,
+                route: current_route,
+            }),
+        ) => path == folder && route == current_route,
+        _ => typed == current,
+    }
+}
+
+/// Whether `route` in `folder` opens the app `slug` by the names of the files of the folder, whose instance then takes
+/// the route.
+fn opens_same_app(folder: &Path, route: &str, slug: &str) -> bool {
+    let path = split_route(route).path;
+    find_site_route(path, |app| has_folder_app(folder, app)) == SiteRoute::App(slug)
 }
 
 #[cfg(test)]

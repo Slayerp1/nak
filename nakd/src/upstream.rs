@@ -16,10 +16,11 @@ use nak_abi::wire::{
     MAX_ROUTE_BYTES, META_PAIR_PREFIX_BYTES, MetaPairs, NAK_KEY_PREFIX, NAK1_WIRE_VERSION, RequestHeader,
     ResponseHeader, WireError, is_valid_slug, validate_response_header,
 };
+use nak_pack::site::{ROOT_STEM, is_safe_segment};
 
-use crate::catalog::{Catalog, ROOT_STEM};
+use crate::catalog::Catalog;
 use crate::router::Router;
-use crate::static_files::{StaticFolder, is_safe_segment};
+use crate::static_files::StaticFolder;
 
 pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response body";
 const SKIPPED_PREFIX: &str = "Skipped ";

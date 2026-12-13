@@ -13827,7 +13827,7 @@ fn read_entry_route(shell: &Shell, delta: isize) -> Option<&str> {
 fn read_file_route(shell: &Shell) -> &str {
     match shell.view(0).guest().unwrap().address() {
         GuestAddress::File { route, .. } => route,
-        GuestAddress::Remote(_) => panic!("the guest is a local file"),
+        GuestAddress::Folder { .. } | GuestAddress::Remote(_) => panic!("the guest is a local file"),
     }
 }
 
@@ -13963,7 +13963,88 @@ fn a_short_path_names_the_open_nak_only_while_no_file_of_that_name_exists() {
     assert!(names_same_entry(&file("app.nak"), &file("app.nak")));
     fs::write(dir.join("app"), b"").unwrap();
     assert!(!names_same_entry(&file("app"), &file("app.nak")));
+    fs::create_dir_all(dir.join("site")).unwrap();
+    let folder = ViewAddress::Guest(GuestAddress::folder(dir.join("site")));
+    assert!(!names_same_entry(&file("site"), &file("site.nak")));
+    assert!(names_same_entry(&file("site"), &folder));
     fs::remove_dir_all(&dir).unwrap();
+}
+
+// Catches a link to a path of a folder that does not open and replaces the running app with a failure page, where the
+// open of a local path keeps the View and shows the error above it
+#[test]
+fn a_folder_path_that_does_not_open_keeps_the_running_app_and_shows_its_error() {
+    build_guests();
+    let dir = TempDir::create("shell-folder-missing");
+    let hello = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
+    fs::write(dir.path.join("hello.nak"), &hello.image).unwrap();
+    let mut shell = Shell::new(View::open_file(&dir.path.join("hello.nak"), ROOT_ROUTE).unwrap());
+    shell.render_opening_frame(1280, 800);
+    let serial = shell.view(0).serial();
+    let missing = GuestAddress::Folder {
+        folder: dir.path.clone(),
+        route: "/missing".to_owned(),
+    };
+    shell.navigate(0, Navigation::Follow(missing), 1280, 800);
+    assert_eq!(shell.view(0).serial(), serial);
+    assert!(shell.view(0).is_running());
+    let error = shell.tab().open_error.as_ref().map_or("", OpenError::text);
+    let expected = format!("{}: app was not found at this path", dir.path.display());
+    assert!(error.contains(&expected), "{error}");
+}
+
+// Catches Enter on the address of a folder View that opens the root of the folder, where the bar of a local file
+// restarts the app it runs
+#[test]
+fn enter_on_the_bar_of_a_folder_view_restarts_the_app_it_runs() {
+    build_guests();
+    let dir = TempDir::create("shell-folder-enter");
+    let hello = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
+    let requests = nak_pack::pack(&read_guest_elf("folder_requests"), &TEST_KEY).unwrap();
+    fs::write(dir.path.join("index.nak"), &hello.image).unwrap();
+    fs::write(dir.path.join("requests.nak"), &requests.image).unwrap();
+    let mut shell = Shell::open_local(|net| View::open_folder(&dir.path, "/requests/items/7", net)).unwrap();
+    shell.render_opening_frame(1280, 800);
+    let serial = shell.view(0).serial();
+    shell.focus_address();
+    assert_eq!(shell.view(0).format_address(), dir.path.to_string_lossy());
+    shell.open_address(1280, 800);
+    assert!(shell.tab().open_error.is_none());
+    assert_ne!(shell.view(0).serial(), serial);
+    let guest = shell.view(0).guest().expect("the app runs again");
+    assert_eq!(guest.slug(), "requests");
+    assert_eq!(
+        guest.address(),
+        &GuestAddress::folder(dir.path.clone())
+            .with_folder_route("requests", ROOT_ROUTE)
+            .unwrap()
+    );
+}
+
+// Catches a link inside a folder that verifies the app file of its path to decide whether the running app takes it,
+// where the names of the files decide and the load that follows skips a file that does not verify
+#[test]
+fn a_link_to_an_app_file_of_a_folder_loads_by_its_name_and_the_load_skips_a_file_that_does_not_verify() {
+    build_guests();
+    let dir = TempDir::create("shell-folder-link");
+    let hello = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
+    fs::write(dir.path.join("index.nak"), &hello.image).unwrap();
+    fs::write(dir.path.join("blog.nak"), b"not a nak").unwrap();
+    let mut shell = Shell::open_local(|net| View::open_folder(&dir.path, ROOT_ROUTE, net)).unwrap();
+    shell.render_opening_frame(1280, 800);
+    let serial = shell.view(0).serial();
+    let blog = GuestAddress::Folder {
+        folder: dir.path.clone(),
+        route: "/blog".to_owned(),
+    };
+    shell.navigate(0, Navigation::Follow(blog), 1280, 800);
+    assert_ne!(shell.view(0).serial(), serial, "a file of the name of the path loads");
+    assert_eq!(shell.view(0).guest().map(Guest::slug), Some(""));
+    let lines = shell.view(0).console().lines();
+    assert!(
+        lines.iter().any(|line| line.text.starts_with("Skipped blog.nak (")),
+        "{lines:?}"
+    );
 }
 
 mod publisher_lifecycle;

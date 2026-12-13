@@ -51,12 +51,7 @@ pub(super) fn run_world(seed: u64) -> Vec<String> {
         Transport::Tcp
     };
     let sim = SimNet::new(seed, transport);
-    let origin = CallOrigin {
-        net: sim.client().clone(),
-        remote: sim.remote().clone(),
-        pin: None,
-        slug: String::from("app"),
-    };
+    let origin = CallOrigin::remote(sim.client().clone(), sim.remote().clone(), None, String::from("app"));
     let mut world = World {
         guest: SdkGuest::new(Some(origin.clone())),
         raw: RawGuest::new(Some(origin)),

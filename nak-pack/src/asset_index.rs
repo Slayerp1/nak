@@ -14,7 +14,7 @@ use nak_abi::route::split_route;
 use nak_abi::wire::MAX_ROUTE_BYTES;
 
 use crate::header_walk::{PrefixSize, parse_prefix_size};
-use crate::static_path::{is_forbidden_file_name, is_safe_segment, is_static_path};
+use crate::site::{is_forbidden_file_name, is_safe_segment, is_static_path};
 
 /// Suffix of the asset index beside an image.
 pub const ASSET_INDEX_FILE_SUFFIX: &str = ".nakidx";

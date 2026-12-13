@@ -6,9 +6,7 @@
 
 use std::path::Component;
 
-use crate::catalog::is_windows_device_name;
-
-use super::{is_forbidden_file_name, validate_raw_relative_path};
+use nak_pack::site::{find_relative_path, is_forbidden_file_name, is_windows_device_name};
 
 const DEVICE_STEMS: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 const DEVICE_DIGITS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"];
@@ -16,7 +14,7 @@ const DEVICE_DIGITS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", 
 pub(crate) fn check_static_path(text: &str) {
     let raw = text.split_once('?').map_or(text, |(path, _)| path);
     let _ = is_windows_device_name(text);
-    let Ok(path) = validate_raw_relative_path(raw) else {
+    let Some(path) = find_relative_path(raw) else {
         return;
     };
     let mut count = 0;

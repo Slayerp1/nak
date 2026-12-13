@@ -2,18 +2,18 @@
 //! Enforces canonical containment inside each app's asset root and reads regular files off `mio` threads.
 #![forbid(unsafe_code)]
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
 
 use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
-pub(crate) use nak_pack::static_path::{is_forbidden_file_name, is_safe_segment};
+use nak_pack::site::{SiteFile, open_regular_file, resolve_site_file};
 
 use crate::core::{BodyOutcome, Completion, ExchangeId, RequestHead};
 use crate::limits::OpenFileGuard;
@@ -164,25 +164,10 @@ impl StaticFiles {
         guard: OpenFileGuard,
     ) -> Result<OpenedStatic, StaticOpenError> {
         let raw_path = route.split_once('?').map_or(route, |(path, _)| path);
-        let rel_sub = validate_raw_relative_path(raw_path)?;
-        let app_root = if slug.is_empty() {
-            self.files_folder.clone()
-        } else {
-            self.files_folder.join(slug)
-        };
-        let candidate = app_root.join(&rel_sub);
-
-        // Layer 2 resolves 8.3 short names, case, trailing Win32 characters, and symlinks
-        let canon_base = fs::canonicalize(&self.files_folder).map_err(|_| StaticOpenError::NotFound)?;
-        let canon_file = fs::canonicalize(&candidate).map_err(|_| StaticOpenError::NotFound)?;
-
-        // @SECURITY Layer 3 checks containment against `canon_base` first so `<dir>/<slug>` symlinks cannot escape
-        // `<dir>` or target hidden dotdirs inside `<dir>`
-        validate_canonical_relative(&canon_file, &canon_base)?;
-        if !slug.is_empty() {
-            let canon_slug = fs::canonicalize(&app_root).map_err(|_| StaticOpenError::NotFound)?;
-            validate_canonical_relative(&canon_file, &canon_slug)?;
-        }
+        let SiteFile {
+            canon_folder: canon_base,
+            canon_file,
+        } = resolve_site_file(&self.files_folder, slug, raw_path).ok_or(StaticOpenError::NotFound)?;
         let static_folder = self
             .static_folders
             .iter()
@@ -190,14 +175,6 @@ impl StaticFiles {
         if let Some(static_folder) = static_folder
             && !is_inside(&canon_file, &static_folder.folder, &canon_base)
         {
-            return Err(StaticOpenError::NotFound);
-        }
-
-        let file_name = canon_file
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(StaticOpenError::NotFound)?;
-        if is_forbidden_file_name(file_name) {
             return Err(StaticOpenError::NotFound);
         }
         if self.startup_canon_key.as_deref() == Some(canon_file.as_path())
@@ -210,20 +187,10 @@ impl StaticFiles {
             return Err(StaticOpenError::NotFound);
         }
 
-        // @SECURITY Layer 4 verifies a regular file via `symlink_metadata` before non-blocking open and re-checks the fd
-        let pre_meta = fs::symlink_metadata(&canon_file).map_err(|_| StaticOpenError::NotFound)?;
-        if !pre_meta.file_type().is_file() {
-            return Err(StaticOpenError::NotFound);
-        }
-        let mut file = open_nonblocking_regular(&canon_file).map_err(|_| StaticOpenError::NotFound)?;
-        let post_meta = file.metadata().map_err(|_| StaticOpenError::NotFound)?;
-        if !post_meta.file_type().is_file() {
-            return Err(StaticOpenError::NotFound);
-        }
+        let (mut file, post_meta) = open_regular_file(&canon_file).map_err(|_| StaticOpenError::NotFound)?;
         #[cfg(unix)]
         {
-            let file_id = (post_meta.dev(), post_meta.ino());
-            if (pre_meta.dev(), pre_meta.ino()) != file_id || self.is_excluded_inode(file_id) {
+            if self.is_excluded_inode((post_meta.dev(), post_meta.ino())) {
                 return Err(StaticOpenError::NotFound);
             }
         }
@@ -315,58 +282,6 @@ fn is_inside(canon_file: &Path, folder: &Path, canon_base: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_inside(canon_file: &Path, folder: &Path, _canon_base: &Path) -> bool {
     fs::canonicalize(folder).is_ok_and(|canon_folder| canon_file.starts_with(canon_folder))
-}
-
-/// Layer 1 raw segment check rejecting `..`, `\`, NUL, colon, `~`, empty segments, dotfiles, trailing `.`/`' '`, and devices.
-fn validate_raw_relative_path(raw_path: &str) -> Result<PathBuf, StaticOpenError> {
-    let rel = raw_path.strip_prefix('/').ok_or(StaticOpenError::NotFound)?;
-    let mut out = PathBuf::new();
-    let mut last_seg = "";
-    for seg in rel.split('/') {
-        if !is_safe_segment(seg) {
-            return Err(StaticOpenError::NotFound);
-        }
-        last_seg = seg;
-        out.push(seg);
-    }
-    if is_forbidden_file_name(last_seg) {
-        return Err(StaticOpenError::NotFound);
-    }
-    Ok(out)
-}
-
-fn validate_canonical_relative(canon_file: &Path, canon_root: &Path) -> Result<(), StaticOpenError> {
-    let rel = canon_file
-        .strip_prefix(canon_root)
-        .map_err(|_| StaticOpenError::NotFound)?;
-    let mut has_segment = false;
-    for component in rel.components() {
-        let Component::Normal(os_name) = component else {
-            return Err(StaticOpenError::NotFound);
-        };
-        let name = os_name.to_str().ok_or(StaticOpenError::NotFound)?;
-        if !is_safe_segment(name) {
-            return Err(StaticOpenError::NotFound);
-        }
-        has_segment = true;
-    }
-    if !has_segment {
-        return Err(StaticOpenError::NotFound);
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_nonblocking_regular(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_nonblocking_regular(path: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).open(path)
 }
 
 fn read_full_chunk(file: &mut File, target: usize) -> io::Result<Bytes> {

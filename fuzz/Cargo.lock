@@ -911,6 +911,7 @@ dependencies = [
  "crc32fast",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "libc",
  "memchr",
  "miniz_oxide 0.8.9",
  "nak-abi",

@@ -1130,12 +1130,8 @@ fn submit_route_query(
 
 fn build_net() -> (GuestNet, SentCommands) {
     let (client, sent) = build_recording_client();
-    let origin = CallOrigin {
-        net: client,
-        remote: RemoteAddress::parse("nak://127.0.0.1:9/").unwrap(),
-        pin: None,
-        slug: String::new(),
-    };
+    let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
+    let origin = CallOrigin::remote(client, remote, None, String::new());
     (GuestNet::new(Some(origin)), sent)
 }
 

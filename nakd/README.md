@@ -51,7 +51,7 @@ fn main() -> ExitCode {
 }
 ```
 
-* **Mounting and fallthrough:** Routes on the top `Router` serve `index.nak` (or a single `.nak` file target), while `.app("notes", sub)` mounts routes for `notes.nak` on the top `Router` only. Unmatched `QUERY` and `STREAM` calls fall through to static files inside the served folder. A `STREAM` of a file sends it in chunks as `Stream::next_chunk` reads them. Unmatched `ACTION` calls answer `NotFound`. `ui.image_path` sends a `QUERY` that a matching `.query` route can answer, capped at `16 MiB` by `Reply`. Static files and an upstream serve up to `512 MiB`, and the `nak` client accepts up to `128 MiB` for one picture.
+* **Mounting and fallthrough:** Top-level `Router` routes serve `index.nak` or a single `.nak` target. Calling `.app("notes", sub)` on the top `Router` mounts routes for `notes.nak`. Paths in an app's signed asset index (`--assets`) answer `QUERY` and `STREAM` from its files ahead of `Router`. Other unmatched `QUERY` and `STREAM` calls fall through to static files in the folder or one-file `.nak`. A `STREAM` of a file sends chunks as `Stream::next_chunk` reads them, while unmatched `ACTION` calls answer `NotFound`. A `.query` route can answer unindexed `ui.image_path` calls up to `16 MiB`. Static files and upstreams serve up to `512 MiB`, and `nak` accepts up to `128 MiB` per picture.
 * **Route patterns and `Request`:** Patterns support static segments, named `:param` segments, and a trailing `/*rest` segment. Matching ranks static segments over named ones over `*rest`, with ties going to the route added first. Handlers inspect `Request` via `path()`, `param(name)`, `query_param(name)`, `peer_ip()`, `find_meta(key)`, `body()`, `content_type()`, and `is_0rtt()`, and answer with `Reply::text`, `Reply::bytes`, `Reply::new`, `Reply::with_code`, or `Reply::retry_1rtt()`. Call `.router_workers(n)` on the top `Router` to override the default router thread count (`available_parallelism` clamped to `2..=16`).
 * **Streams:** `StreamWriter` is `Send + Sync`, so a shared hub can store writers and push from any thread with `try_send_message` (for `Stream::next_message`) or `try_send_chunk` (for `Stream::next_chunk`). Dropping a `StreamWriter` finishes the stream with `FIN` once queued bytes drain. `SendError::Full` means the per-stream `512 KiB` queue is full, `SendError::Busy` means server memory is at its cap, `SendError::Oversized` means the item exceeds `512 KiB` (including the 4-byte length prefix for messages), and `SendError::Closed` (or `writer.is_closed()`) means the client disconnected or cancelled the stream.
 
@@ -61,30 +61,30 @@ Run your binary with the flags of `nakd`, such as `--key dev.key <dir>` (or `--k
 
 With `--upstream`, `nakd` works as a reverse proxy of `nak/1`, terminating QUIC and TLS 1.3 and forwarding requests to app backends over loopback TCP or Unix stream sockets using little-endian `nak/1` framing. Upstream sockets run without TLS and omit the 8-byte TCP multiplexer header. Any language with sockets and binary struct packing can serve `Query`, `Action`, `Stream`, and `ui.image_path`.
 
-Pass `--upstream <spec>` to `nakd` (at most one upstream per app, separate from `Router` on that app):
+Pass `--upstream <spec>` to `nakd` (at most one upstream per app, separate from `Router` on that app). Paths in an app's signed asset index (`--assets`) answer `QUERY` and `STREAM` from its files ahead of `--upstream`.
 
-* `<addr>` forwards every request of the root app (`index.nak`).
-* `/prefix=<addr>` forwards root requests at `/prefix` or `/prefix/...`, and serves other `QUERY` paths from `<dir>`.
-* `<slug>=<addr>` forwards every request of `<slug>.nak` and hides `<dir>/<slug>` from the static file reader.
-* `<slug>:/prefix=<addr>` forwards `<slug>.nak` requests under `/prefix` and serves other `QUERY` paths from `<dir>/<slug>/`.
+* `<addr>` forwards unindexed requests and `ACTION` calls of the root app (`index.nak` or a single `.nak` file).
+* `/prefix=<addr>` forwards unindexed root requests and `ACTION` calls under `/prefix`, serving other `QUERY` and `STREAM` paths from `<dir>`.
+* `<slug>=<addr>` forwards unindexed requests and `ACTION` calls of `<slug>.nak`, closing `<dir>/<slug>` to unindexed reads and other apps.
+* `<slug>:/prefix=<addr>` forwards unindexed `<slug>.nak` requests and `ACTION` calls under `/prefix`, serving other `QUERY` and `STREAM` paths from `<dir>/<slug>/`.
 
-Pair `<addr>` or `<slug>=<addr>` with repeatable `--static [slug:]/prefix` to serve static subdirectories directly from `nakd`:
+For unindexed static folders behind `<addr>` or `<slug>=<addr>`, add repeatable `--static [slug:]/prefix` flags.
 
 * `--static /assets` alongside `--upstream <addr>` serves `/assets/...` on `index.nak` straight from `<dir>/assets/`.
 * `--static gallery:/photos` alongside `--upstream gallery=<addr>` serves `/photos/...` on `gallery.nak` from `<dir>/gallery/photos/`.
 
-Under a `--static` prefix:
+Each `--static` prefix applies four rules.
 
 * `QUERY` and `STREAM` calls read files inside the folder of the prefix, and `ACTION` calls answer `NotFound`.
 * A path that leaves that folder through `..` or a link answers `NotFound`.
-* Requests of other apps still find `<dir>/<slug>` hidden, the folder of the prefix included.
-* A route under a `--static` prefix gets no prefetched reply behind the app image even when the app declares `prefetch_route = true`.
+* Requests of other apps still find `<dir>/<slug>` closed, the folder of the prefix included.
+* Opening a route under `--static` skips `prefetch_route` behind the app image.
 
-Startup fails on a `--static` whose app has no `--upstream` without a prefix. It also fails on two prefixes of one app where one contains the other, and on a `--static` of an app served from a one-file `.nak`, whose assets come from the file.
+Startup fails when `--static` names an app without an unprefixed `--upstream`, or when two prefixes of one app overlap. Startup also refuses `--static` on a one-file `.nak`, whose indexed assets already answer ahead of `--upstream`. Adding `--static` there would block unindexed routes under that prefix from reaching the upstream.
 
 `<addr>` is an IP literal with a non-zero port (`127.0.0.1:9001` or `[::1]:9001`) or `unix:/absolute/path` on Unix. `nakd` does not resolve host names and refuses unspecified (`0.0.0.0`, `::`), multicast, and broadcast addresses.
 
-The client sends the slug apart from the route, so the upstream receives the route without `/<slug>`. Opening `nak://host/gallery/album?tag=cats` on `gallery.nak` sends `/album?tag=cats` to the upstream. Apps declaring `prefetch_route = true` trigger a parallel `QUERY` (with empty `meta` and `body_len = 0`, carrying `is_0rtt` / `nak-early-data` if the load used 0-RTT) whenever their route hits `--upstream` or a matching `Router` `.query` route.
+The client sends the slug apart from the route, so the upstream receives the route without `/<slug>`. Opening `nak://host/gallery/album?tag=cats` on `gallery.nak` sends `/album?tag=cats` to the upstream. With `prefetch_route = true`, `nakd` prefetches the opening route over `QUERY` from a matching `--upstream` or `Router` `.query`. That `QUERY` sends empty `meta` and `body_len = 0`, adding `nak-early-data` on a 0-RTT load. Opening routes listed in the app's signed asset index or under `--static` skip prefetching.
 
 ### Serving a Rust `Router` as a Backend (`nakd::run_backend`)
 
@@ -230,7 +230,7 @@ nakd --key dev.key ./site
 ### Deploying on a VPS
 
 1. Open **UDP 443** (QUIC) and **TCP 443** (TLS 1.3 fallback) on your VPS firewall and point your DNS `A`/`AAAA` records at the server IP.
-2. Upload your packed `.nak` (and optional `.sym`) files into `/srv/nak/site/`. An app packed with `--assets` needs its `.nakidx` beside it, and `nakd` skips an app whose signed asset index is missing or of another build. Place `cert.der` (signed offline via `nak-pack delegate`) and the server-only `server.key` (`chmod 600`) in `/etc/nak/` outside the served folder (`nakd` refuses to start if `--server-key` sits inside the served directory).
+2. Upload your packed `.nak` (and optional `.sym`) files into `/srv/nak/site/`. An app packed with `--assets` needs its `.nakidx` beside it, and `nakd` skips an app whose signed asset index is missing or of another build. Apps packed with `--one-file` carry their index and assets inside the `.nak` itself. Place `cert.der` (signed offline via `nak-pack delegate`) and the server-only `server.key` (`chmod 600`) in `/etc/nak/` outside the served folder (`nakd` refuses to start if `--server-key` sits inside the served directory).
 3. Start any `--upstream` backends on loopback (`127.0.0.1:<port>` or `unix:/run/nak/<app>.sock`), then run `nakd` on port 443 (grant `AmbientCapabilities=CAP_NET_BIND_SERVICE` in systemd so `nakd` runs as an unprivileged user):
 
 ```bash

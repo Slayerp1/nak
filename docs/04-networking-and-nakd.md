@@ -1,6 +1,6 @@
 # 4. Networking, Keys, and `nakd`
 
-A local `.nak` file opened from disk has no network origin, so network calls fail with `NetError::Transport(TransportError::NoNetworkOrigin)`. Serving `.nak` apps through `nakd` gives each app an authenticated `nak://` origin over QUIC with TLS 1.3 over TCP fallback.
+A bare local `.nak` file lacks an origin, so requests return `NetError::Transport(TransportError::NoNetworkOrigin)`. Opening a folder (`nak ./site`) or a one-file app (`nak ./site.nak`) serves static assets directly from disk. Serving apps through `nakd` provides an authenticated `nak://` origin over QUIC with TLS 1.3 over TCP fallback.
 
 ## `nak_sdk::net`: `Query`, `Action`, and `Stream`
 
@@ -19,8 +19,8 @@ Key behaviors:
 - **State vs event:** `Query` keeps its last `Ok` `Payload` readable via `data()` on every frame while the request stays unchanged under `fetch` (and across request changes under `fetch_swr`). `Action::take_completed()` and `Stream::next_message()` yield each completion or message once.
 - **Anti-flicker hold (`FRAME_OUTPUT_HOLD`):** While `Query::fetch` has no `Ok` data yet, it holds the previous view for up to `clamp(rtt + 40 ms, 100 ms, 250 ms)` so fast replies swap cleanly without flashing a loading spinner. Use `fetch_swr` for live search or filter boxes so previous results stay interactive while updated queries load.
 - **Opening-route prefetch:** Set `prefetch_route = true` in `nak_main!` so `nakd` runs a parallel `QUERY` for the app's opening route and streams the reply right behind the `.nak` image. Consume it by calling `query.fetch(ui, frame.route())` (or `fetch_swr`) on frame 0 without metadata or body.
-- **Origin pictures:** Call `ui.image_path(style, "/photos/1.webp")` to fetch PNG, JPEG, or WebP files over `QUERY`. For private pictures, have an authenticated `Query` return a signed path and pass that to `ui.image_path`.
-- **Data files:** Call `stream.open(ui, "/maps/world.bin")` to stream a static file from `nakd` chunk by chunk with `next_chunk`, up to 512 MiB, above the 16 MiB cap of a `Query`.
+- **Origin pictures:** Call `ui.image_path(style, "/photos/1.webp")` to fetch PNG, JPEG, or WebP images over `QUERY`. Packing with `--assets` gives static images their size upfront and checks their SHA-256 hash before decode. A modified file draws the broken image. For private pictures, return a signed path from an authenticated `Query` and pass it to `ui.image_path`.
+- **Data files:** Fetch static files up to 16 MiB with `Query`. Stream larger files up to 512 MiB chunk by chunk with `stream.open(ui, "/maps/world.bin")` and `next_chunk`. With `--assets`, a file that differs from its signed hash fails with `TransportError::Integrity`.
 - **Error formatting:** Call `error.as_str()` on `NetError` or `TransportError` for a static UI label without pulling `core::fmt::Debug` into `.nak`. Every handle also exposes `is_degraded()` when the connection fell back from QUIC to TCP.
 
 ## Links and Routes
@@ -50,15 +50,23 @@ nak-pack delegate --key publisher.key --server-pubkey <server-pubkey-hex> \
 
 ## Running and Extending `nakd`
 
-`nakd` serves `.nak` apps and static files from a folder (`index.nak` is the root app and `<slug>.nak` is served at `/<slug>`). For local development:
+`nakd` serves `.nak` apps and static files from a folder (`index.nak` at `/` and `<slug>.nak` at `/<slug>`). Pass `--assets <folder>` to `nak-pack pack` or `nak-pack build` to write `<name>.nakidx` and sign every asset hash. Add `--one-file` to pack the image, its index, and the asset folder into one self-contained `.nak` file.
 
 ```bash
+# Index static assets beside the .nak, or pack everything into one .nak file
+nak-pack build --key dev.key --assets ./site --out ./site/index.nak
+nak-pack build --key dev.key --assets ./site --one-file --out ./site.nak
+
+# Open a folder or one-file app from disk, or serve either over nak://
+nak ./site
+nak ./site.nak
 nakd --key dev.key ./site
+nakd --key dev.key ./site.nak
 ```
 
-`--key` signs an in-memory delegation for local or LAN testing and prints the `nak://127.0.0.1:9000/...` address with `?nak-key=`. Restart `nakd` after repacking an app, since it preloads `.nak` files at startup.
+`--key` signs an in-memory delegation for local or LAN testing and prints the `nak://127.0.0.1:9000/...` link with `?nak-key=`. `nakd` skips an app whose signed `.nakidx` is missing or comes from another build. Indexed paths answer `QUERY` and `STREAM` directly from the app's files ahead of `--upstream` and `Router`. For unindexed static folders behind an unprefixed `--upstream`, pass `--static [slug:]/prefix`. Restart `nakd` after repacking an app, because it preloads `.nak` files at startup.
 
-For server-side backends and production setup, see [`nakd/README.md`](../nakd/README.md):
+See [`nakd/README.md`](../nakd/README.md) for server-side backends and production deployment.
 
 - [Embedded Rust server (`nakd::Router`)](../nakd/README.md#1-embedded-rust-server-nakdrouter)
 - [Reverse-proxy backends (`--upstream`, `--static`, and `nakd::run_backend`)](../nakd/README.md#2-upstream-backend-protocol---upstream-and---static)

@@ -13,7 +13,7 @@ Each photo has reactions and comments that update live.
 
 ## Run it
 
-Run every command from the repository root. A signing key comes from `nak-pack keygen dev.key`.
+Run every command from the repository root. Generate a dev signing key once with `nak-pack keygen dev.key`.
 
 ```bash
 cd guests-fullstack/gallery/guest
@@ -22,7 +22,7 @@ cd ../../..
 
 mkdir -p guests-fullstack/gallery/site/gallery/photos
 cp guests/showcase/assets/photo-* guests-fullstack/gallery/site/gallery/photos/
-cargo run --release -p nak-pack -- pack guests-fullstack/gallery/guest/target/riscv32im-unknown-none-elf/release/gallery --key dev.key --out guests-fullstack/gallery/site/gallery.nak
+cargo run --release -p nak-pack -- pack guests-fullstack/gallery/guest/target/riscv32im-unknown-none-elf/release/gallery --key dev.key --assets guests-fullstack/gallery/site/gallery --out guests-fullstack/gallery/site/gallery.nak
 ```
 
 Start the backend in one terminal.
@@ -31,10 +31,10 @@ Start the backend in one terminal.
 python guests-fullstack/gallery/backend/backend.py --data guests-fullstack/gallery/data --port 9702
 ```
 
-Start `nakd` in a second terminal.
+Start `nakd` in a second terminal. Indexed `/photos/*` paths answer from disk ahead of `--upstream`, while unindexed paths go to `backend.py`.
 
 ```bash
-cargo run --release -p nakd -- --key dev.key --port 9701 --upstream gallery=127.0.0.1:9702 --static gallery:/photos guests-fullstack/gallery/site
+cargo run --release -p nakd -- --key dev.key --port 9701 --upstream gallery=127.0.0.1:9702 guests-fullstack/gallery/site
 ```
 
 Open the address that `nakd` prints.
@@ -43,13 +43,21 @@ Open the address that `nakd` prints.
 cargo run --release -p nak-host -- "nak://127.0.0.1:9701/gallery?nak-key=<pubkey>"
 ```
 
-`nakd` reads `gallery.nak` when it starts. Restart it after you pack the app again.
+Add `--one-file` to pack the app and its photos into one `.nak` file that `nakd` serves directly.
+
+```bash
+cargo run --release -p nak-pack -- pack guests-fullstack/gallery/guest/target/riscv32im-unknown-none-elf/release/gallery --key dev.key --assets guests-fullstack/gallery/site/gallery --one-file --out guests-fullstack/gallery/gallery.nak
+cargo run --release -p nakd -- --key dev.key --port 9701 --upstream 127.0.0.1:9702 guests-fullstack/gallery/gallery.nak
+```
+
+`nakd` reads `.nak` files when it starts. Restart it after you pack the app again.
 
 ## How it works
 
 - The route holds the filter and the open photo, as in `?tag=city&photo=photo-2`. A link to that route opens the same view.
 - `prefetch_route = true` makes `nakd` send the reply of the opening route with the app. The first frame shows the photos.
 - A new filter keeps the previous photos on screen until its reply arrives (`Query::fetch_swr`).
+- `--assets` writes a signed asset index (`gallery.nakidx`, or embedded with `--one-file`). `nak` knows each indexed photo's size upfront and checks every file against its signed SHA-256 hash. `nakd` serves those indexed paths from the folder or one-file `.nak` ahead of `--upstream`.
 - The backend sends each photo's dimensions, so the open photo lays out at its aspect ratio from the first frame (`ui.image_path_sized`).
 - An open photo follows `/live/<photo>`, a stream that sends its reactions and comments after each change.
 - The guest checks a comment before it sends it, and the backend checks it again with the same rules.

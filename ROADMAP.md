@@ -7,7 +7,7 @@ This roadmap tracks the main areas of work planned after `v0.1`. Self-contained 
 - **Process-per-origin isolation:** run each origin in a dedicated sandboxed OS process (with live per-pane RAM/fuel inspection and `about:tasks`) while keeping the single `vkCmdDraw` renderer. Once isolation lands, publish a sandbox escape CTF.
 - **Recovery and CI signing keys:** add offline recovery keys in the pin store and short-lived CI signing keys under an offline root.
 - **Permissions and storage:** add per-origin permissions (background execution, OS file picker access scoped to user-selected files, permission-gated HTTPS API calls, and external SSO callbacks), sandboxed per-origin storage, and session restore.
-- **Signed origin assets and offline cache:** pack and serve verified static assets alongside `.nak` binaries, with local folder loading (`nak ./dist`), a configurable disk cache, and offline pinning.
+- **Disk cache and offline pinning:** cache `.nak` apps, verified assets, and origin images with configurable size caps and per-app pinning.
 - **Language SDKs and ecosystem:** expand `guests/hello-c/nak.h` into a full C99 guest SDK, add a Zig SDK (`nak.zig`), and support standalone `#![no_std]` guest crates outside the core repository, maybe starting with a 2D canvas crate (`nak-canvas`) on a separate repo.
 
 ## Further Out

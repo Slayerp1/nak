@@ -42,6 +42,25 @@ fn a_path_out_of_the_folder_does_not_find_a_file_and_the_file_inside_stays_serve
     assert_eq!((result.outcome, result.body), (CQE_OUTCOME_OK, b"inside".to_vec()));
 }
 
+// Catches a file that a case-insensitive volume opens under another case, whose path then misses the asset index that
+// lists the file under its own names
+#[test]
+fn a_file_of_the_folder_answers_only_under_the_case_of_its_names() {
+    let dir = TempDir::create("folder-case");
+    fs::create_dir_all(dir.path.join("data")).unwrap();
+    fs::write(dir.path.join("data/note.txt"), b"note").unwrap();
+    let (client, events) = build_client();
+    let folder: Arc<Path> = Arc::from(dir.path.as_path());
+    client.call(&folder, build_request(WIRE_OP_QUERY, "/data/note.txt", 1024), 1);
+    let (_, result) = wait_for_call(&events);
+    assert_eq!((result.outcome, result.body), (CQE_OUTCOME_OK, b"note".to_vec()));
+    for (ticket, path) in (2..).zip(["/DATA/NOTE.TXT", "/data/Note.txt", "/Data/note.txt"]) {
+        client.call(&folder, build_request(WIRE_OP_QUERY, path, 1024), ticket);
+        let (_, result) = wait_for_call(&events);
+        assert_eq!(result, build_gateway_error(TRANSPORT_ERR_NOT_FOUND), "{path}");
+    }
+}
+
 // Catches a stream that sends a chunk the guest did not ask for, one past the end of its file, an end that does not
 // follow the last chunk, and a cancelled stream that goes on
 #[test]

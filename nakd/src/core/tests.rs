@@ -164,6 +164,29 @@ fn a_query_of_the_asset_index_answers_the_index_of_the_app_ahead_of_its_routes()
     }
 }
 
+// Catches a file that a case-insensitive volume opens under another case, whose path then misses the asset index that
+// lists the file under its own names
+#[test]
+fn a_static_file_answers_only_under_the_case_of_its_names() {
+    let mut harness = Harness::new();
+    std::fs::create_dir_all(harness.dir.path().join("data")).unwrap();
+    harness.dir.write("data/note.txt", b"note");
+    for transport in [Transport::Quic, Transport::Tcp] {
+        assert_eq!(
+            harness.ask(transport, &build_request(WIRE_OP_QUERY, b"", b"/data/note.txt", b"", 0)),
+            Reply::Bytes(build_unary_ok(b"note")),
+            "{transport:?}"
+        );
+        for path in [&b"/DATA/NOTE.TXT"[..], b"/data/Note.txt", b"/Data/note.txt"] {
+            assert_eq!(
+                harness.ask(transport, &build_request(WIRE_OP_QUERY, b"", path, b"", 0)),
+                Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+                "{transport:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_violation_of_the_framing_or_the_header_rules_closes_the_connection() {
     let list = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);

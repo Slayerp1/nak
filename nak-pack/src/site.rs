@@ -86,24 +86,20 @@ pub fn find_app_slug(stem: &str) -> Result<&str, AppStemError> {
 }
 
 /// Resolves `raw_path` (a request path with any `?query` already stripped) inside `folder` for `slug` (empty for the
-/// root app). Returns `None` on traversal, links escaping either folder, dotfiles, device names, or forbidden file
-/// names.
+/// root app). Returns `None` on traversal, links escaping either folder, dotfiles, device names, forbidden file
+/// names, or a segment that names an entry in another case, another normalization or by a short name.
 pub fn resolve_site_file(folder: &Path, slug: &str, raw_path: &str) -> Option<SiteFile> {
     let relative = find_relative_path(raw_path)?;
-    let app_root = if slug.is_empty() {
-        folder.to_path_buf()
-    } else {
-        folder.join(slug)
-    };
     // Layer 2 resolves 8.3 short names, case, trailing Win32 characters, and symlinks
     let canon_folder = fs::canonicalize(folder).ok()?;
-    let canon_file = fs::canonicalize(app_root.join(relative)).ok()?;
+    let canon_app_root = match slug.is_empty() {
+        true => canon_folder.clone(),
+        false => fs::canonicalize(folder.join(slug)).ok()?,
+    };
+    let canon_file = resolve_exact_names(&canon_folder, &canon_app_root, &relative)?;
     // @SECURITY Layer 3 checks containment against `canon_folder` first so `<dir>/<slug>` symlinks cannot escape
     // `<dir>` or target hidden dotdirs inside `<dir>`
-    if !is_inside_canonical(&canon_file, &canon_folder) {
-        return None;
-    }
-    if !slug.is_empty() && !is_inside_canonical(&canon_file, &fs::canonicalize(&app_root).ok()?) {
+    if !is_inside_canonical(&canon_file, &canon_folder) || !is_inside_canonical(&canon_file, &canon_app_root) {
         return None;
     }
     let file_name = canon_file.file_name()?.to_str()?;
@@ -251,3 +247,35 @@ fn open_nonblocking_regular(path: &Path) -> io::Result<File> {
 fn open_nonblocking_regular(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).open(path)
 }
+
+// @SECURITY A segment that is not a link opens only under the name its entry has on the disk, byte for byte. A
+// case-insensitive volume (NTFS, APFS) or a normalizing one (APFS) opens `/DATA/NOTE.TXT` as `/data/note.txt`, and
+// the path that reaches the guest then misses the check of the asset index that lists the file. A link is followed to
+// its canonical target, which stays inside `canon_folder` through safe segments, and the walk goes on from there. A
+// canonical path equal to the request names every entry as the disk does, so only another path pays for the walk
+fn resolve_exact_names(canon_folder: &Path, canon_app_root: &Path, relative: &Path) -> Option<PathBuf> {
+    let canon_file = fs::canonicalize(canon_app_root.join(relative)).ok()?;
+    if (canon_file.strip_prefix(canon_app_root)).is_ok_and(|rest| rest.components().eq(relative.components())) {
+        return Some(canon_file);
+    }
+    let mut current = canon_app_root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        let entry = current.join(name);
+        let is_link = fs::symlink_metadata(&entry).ok()?.file_type().is_symlink();
+        current = fs::canonicalize(&entry).ok()?;
+        let is_exact = match is_link {
+            true => is_inside_canonical(&current, canon_folder),
+            false => current.file_name() == Some(name),
+        };
+        if !is_exact {
+            return None;
+        }
+    }
+    Some(current)
+}
+
+#[cfg(test)]
+mod tests;

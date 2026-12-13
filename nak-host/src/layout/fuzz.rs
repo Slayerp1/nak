@@ -10,6 +10,10 @@ const MAX_ARENA_BYTES: usize = 4 << 20;
 const ARENA_ALIGN: usize = 64;
 const PRIMITIVE_CAPACITY: usize = 1024;
 const WRITE_HEADER_BYTES: usize = 6;
+const PENDING_PATH: EncodedId = EncodedId {
+    entry: [0; 2],
+    generation: 1 << 63 | 1,
+};
 
 pub(crate) fn play_pass0(data: &[u8]) -> bool {
     let Some((head, mut writes)) = data.split_first_chunk::<30>() else {
@@ -51,6 +55,7 @@ pub(crate) fn play_pass0(data: &[u8]) -> bool {
     let mut solver = LayoutSolver::new();
     solver.set_scale(scale_permille);
     solver.swap_frame(&mut frame);
+    solver.bind_path_pictures(|_| (PENDING_PATH, 0));
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let [view_w, view_h] = viewport.map(i32::from);
     solver.solve(

@@ -49,6 +49,7 @@ use crate::settings::SettingsState;
 use crate::shell::HiddenBudget;
 use crate::view::history::HistoryWrite;
 use crate::view::image_decodes::ImageDecodes;
+use crate::view::path_images::CopyHeader;
 use crate::view::tests::{build_picture_file, create_test_instance, open_path_picture_view};
 use crate::view::{
     FrameTimings, GuestAddress, LoadRequest, ROOT_ROUTE, View, ViewError, calculate_hot_frame_instructions,
@@ -1712,9 +1713,14 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             ExtRefusal::ImageSource(3),
         ),
         picture_ext(
-            "picture by path with a size word",
-            &build_image_record(1, 1, IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT),
-            ExtRefusal::ImagePathSize(1 | 1 << 16),
+            "picture by path with a width and no height",
+            &build_image_record(1, 0, IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT),
+            ExtRefusal::ImagePathSize(1),
+        ),
+        picture_ext(
+            "picture by path with a height and no width",
+            &build_image_record(0, 1, IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT),
+            ExtRefusal::ImagePathSize(1 << 16),
         ),
         HostileImage::new(
             "picture path outside the readable sections",
@@ -2516,6 +2522,81 @@ fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_th
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{transports:?}");
     }
+}
+
+// Catches a served picture by path with the size of the guest that lays out at another size while its file is on the way,
+// keeps the size of the guest once the header of its file arrives, or keeps it after its pixels fail to decode
+#[test]
+fn a_served_guest_lays_out_its_sized_pictures_by_path_at_the_guest_size_until_the_file_arrives() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("pictures_sized"), &TEST_KEY).expect("pack pictures_sized");
+    let dir = TempDir::create("pipeline-sized-paths");
+    fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+    let mut broken = PNG.to_vec();
+    let data_at = (broken.windows(4).position(|chunk| chunk == b"IDAT")).expect("the PNG holds IDAT") + 6;
+    broken[data_at] ^= 0xFF;
+    let header_size = parse_header(PNG).unwrap().to_size_word();
+    assert_eq!(parse_header(&broken).unwrap().to_size_word(), header_size);
+    let router = nakd::Router::new()
+        .query("/held.png", |_| Ok(nakd::Reply::bytes(PNG.to_vec())))
+        .query("/broken.png", {
+            let broken = broken.clone();
+            move |_| Ok(nakd::Reply::bytes(broken.clone()))
+        });
+    let limits = nakd::ServerLimits::default();
+    let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, limits, router);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+    let (_, kind) = wait_for_event(&loads);
+    let NetEventKind::Load(outcome) = kind else {
+        panic!("the network thread reports an image");
+    };
+    assert!(view.complete_load(outcome, &mut pins, false));
+    let viewport = FrameContext {
+        viewport_width: 640,
+        viewport_height: 480,
+        ..FrameContext::default()
+    };
+    view.render(viewport, &mut FrameTimings::default());
+    let solve = |view: &mut View| {
+        let view_rect = ClipRect::from_viewport(0, 0, 640, 480);
+        let mut primitives = [GpuPrimitive::default(); 32];
+        view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut primitives);
+        let solver = view.solver();
+        let pictures = (0..solver.elements().len())
+            .filter(|&index| solver.elements()[index].layout_flags & LEAF_KIND_MASK == PIXELS_LEAF);
+        let boxes = pictures.map(|index| solver.node_rect(index));
+        boxes.map(|rect| [rect.w, rect.h]).collect::<Vec<_>>()
+    };
+    let header = [header_size & 0xFFFF, header_size >> 16].map(|side| side as i32);
+    assert_eq!(solve(&mut view), [[120, 80], [60, 40]]);
+    view.start_picture_fetches(Instant::now(), true);
+    let mut arrived = Vec::new();
+    while arrived.len() < 2 {
+        let result = (loads.recv_timeout(LOAD_WAIT)).expect("the network thread answers a picture");
+        let NetEventKind::Call(call) = result.kind else {
+            panic!("a picture ends with the result of a call");
+        };
+        arrived.push((result.ticket, call));
+    }
+    assert_eq!(solve(&mut view), [[120, 80], [60, 40]]);
+    for (ticket, call) in arrived {
+        assert!(view.complete_call(ticket, call));
+    }
+    for job in view.take_path_headers(usize::MAX) {
+        view.accept_path_header(job.id, CopyHeader::read(job.copy_serial, &job.bytes));
+    }
+    assert_eq!(solve(&mut view), [header, header]);
+    let broken_id = (view.solver().encoded_pictures().iter())
+        .map(|picture| picture.id)
+        .nth(1)
+        .expect("the second picture holds a slot");
+    let decoded = decode_levels(&broken, parse_header(&broken).unwrap(), 0);
+    assert!(decoded.is_err());
+    assert!(view.accept_decode(broken_id, decoded));
+    assert_eq!(solve(&mut view), [header, [0, 0]]);
+    drop(server);
 }
 
 // Catches a second load of a served app that does not send the hash of the first, a `NakUpToDate` that reaches the View

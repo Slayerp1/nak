@@ -912,7 +912,7 @@ impl ExtRefusal {
             ),
             Self::ImagePathSize(size_word) => write!(
                 f,
-                "the EXT_IMAGE block of element {index} reads a path and has the size word {size_word:#010x}, and a path takes its size from its file"
+                "the EXT_IMAGE block of element {index} reads a path and has the size word {size_word:#010x}, with one side 0 and the other above 0"
             ),
             Self::ImageReservedWord { word, value } => write!(
                 f,
@@ -1852,17 +1852,21 @@ impl CapturedFrame {
     }
 
     fn read_image_size(&self, index: usize) -> ImageSize {
-        self.build_image_size(index, self.read_image_block(index)[0])
+        let [size_word, mode] = self.read_image_block(index);
+        self.build_image_size(index, size_word, mode)
     }
 
     // A picture of the host sink does not have a header, so its size word stays 0
-    fn build_image_size(&self, index: usize, size_word: u32) -> ImageSize {
-        let size_word = match size_word {
-            0 => {
-                let at = self.snap_text_offsets[index] as usize;
-                self.encoded_pictures.get(at).map_or(0, |picture| picture.size_word)
+    fn build_image_size(&self, index: usize, size_word: u32, mode: u32) -> ImageSize {
+        let size_word = if is_raw_pixels(size_word, mode) {
+            size_word
+        } else {
+            let at = self.snap_text_offsets[index] as usize;
+            match self.encoded_pictures.get(at) {
+                Some(picture) if picture.size_word != 0 => picture.size_word,
+                Some(picture) if picture.is_pending_path() => size_word,
+                _ => 0,
             }
-            size_word => size_word,
         };
         ImageSize::new(size_word, self.calculate_block_scale(index))
     }
@@ -2672,12 +2676,18 @@ impl LayoutSolver {
     }
 
     /// Gives the picture of `id` the size 0 by 0 after its pixels failed to decode, and returns whether the frame holds that
-    /// picture. The next solve then runs every pass again.
+    /// picture. A path slot takes the id 0 of a broken picture too, so the size of the guest does not come back before the
+    /// next bind. The next solve then runs every pass again.
     pub(crate) fn break_encoded_picture(&mut self, id: EncodedId) -> bool {
         let pictures = &mut self.frame.encoded_pictures;
         let broken = (pictures.iter_mut())
             .filter(|picture| picture.id == id)
-            .map(|picture| picture.size_word = 0)
+            .map(|picture| {
+                picture.size_word = 0;
+                if picture.is_path {
+                    picture.id = EncodedId::BROKEN;
+                }
+            })
             .count();
         if broken > 0 {
             self.clear_solve();
@@ -5917,8 +5927,9 @@ impl LayoutSolver {
         // @SECURITY A host frame does not copy pixels or read a header, so its picture finds neither bytes nor an
         // encoded picture here, does not get a GPU image and draws its box
         let has_pixels = (self.frame.rgba_scratch.get(pixels.clone())).is_some_and(|bytes| !bytes.is_empty());
+        let is_raw = is_raw_pixels(size_word, mode);
         let is_encoded =
-            size_word == 0 && (self.frame.encoded_pictures.get(start)).is_some_and(|picture| picture.size_word != 0);
+            !is_raw && (self.frame.encoded_pictures.get(start)).is_some_and(|picture| picture.size_word != 0);
         if is_encoded {
             let drawn = &mut self.encoded_draws[start];
             *drawn = [0, 1].map(|axis| drawn[axis].max(dest[axis]).max(1));
@@ -5926,7 +5937,7 @@ impl LayoutSolver {
                 primitive_index: *written,
                 source: PlacedPicture::Encoded { picture: start as u32 },
             });
-        } else if size_word != 0 && has_pixels {
+        } else if is_raw && has_pixels {
             self.image_placements.push(ImagePlacement {
                 primitive_index: *written,
                 source: PlacedPicture::Raw {
@@ -5935,7 +5946,7 @@ impl LayoutSolver {
                     buffer_size: [size_word as u16, (size_word >> 16) as u16],
                 },
             });
-        } else if size_word != 0 {
+        } else if is_raw {
             *dropped += 1;
         }
         *written += 1;
@@ -6022,15 +6033,16 @@ impl LayoutSolver {
             h - i32::from(element.padding[0]) - i32::from(element.padding[2]),
         ];
         let content = content.map(|side| i64::from(side.max(0)));
-        let size = self.frame.build_image_size(index, size_word);
+        let size = self.frame.build_image_size(index, size_word, mode);
         size.calculate_dest(mode & IMAGE_FIT_MASK, content)
     }
 
     // The clip of an ancestor of a picture the solve left out is the clip of its parent cut by its box and grown by one size
     // on each axis it scrolls, with the rectangle of the View above the root, and its stop clip the same grown by one size
     // and a half. An ancestor takes its clips once per solve, top down from the nearest one this solve already wrote, so a
-    // solve pays its left out pictures and their ancestors. A path slot whose file is not here has a size of 0, and its
-    // box without area meets a clip by its point, so a gallery whose pictures all start at 0 by 0 fetches what the View shows.
+    // solve pays its left out pictures and their ancestors. A path slot whose file is not here has the size of the guest or
+    // 0, and a box without area meets a clip by its point, so a gallery whose pictures all start at 0 by 0 fetches what the
+    // View shows.
     // An ancestor box without area counts one pixel on that axis, so a wrapper that fits a picture of 0 by 0 lets it fetch.
     // A top layer takes the View above it while it shows and an empty clip while it hides, as its draw does, and a picture
     // a compaction hid takes no slot
@@ -6085,7 +6097,7 @@ impl LayoutSolver {
                 }
                 continue;
             }
-            let is_pending_path = slot.is_path && slot.size_word == 0 && slot.id.generation != 0;
+            let is_pending_path = slot.is_pending_path();
             if slot.size_word == 0 && !is_pending_path {
                 continue;
             }
@@ -7551,7 +7563,7 @@ impl Pass0Visitor<'_> {
         if leaf_kind == PIXELS_LEAF {
             let block = find_layout_block(self.ext_words, ext_index as usize, EXT_IMAGE);
             let [size_word, mode] = block.map_or([0; 2], |block| [self.ext_words[block], self.ext_words[block + 1]]);
-            if size_word != 0 {
+            if is_raw_pixels(size_word, mode) {
                 self.copy_rgba_pixels(arena, index, size_word, offset, len)?;
             } else {
                 let picture = if (mode & IMAGE_SOURCE_MASK) != 0 {
@@ -8034,7 +8046,7 @@ fn check_layout_record(
     if (mask & EXT_IMAGE) != 0 {
         let block = count_ext_words_before(mask, EXT_IMAGE);
         let mode = record[block + 1];
-        // A path takes its size from the file the Host fetches, so a path with a size word fails, as do the reserved sources
+        // A path size with one side 0 gives no aspect for the other side to follow, and the reserved sources fail
         let source = (mode & IMAGE_SOURCE_MASK) >> IMAGE_SOURCE_SHIFT;
         if (mode & !(IMAGE_MODE_BITS | IMAGE_SOURCE_MASK)) != 0 {
             return Err(ExtRefusal::ImageModeBits(mode));
@@ -8045,7 +8057,8 @@ fn check_layout_record(
         if source > IMAGE_SOURCE_PATH {
             return Err(ExtRefusal::ImageSource(source));
         }
-        if source == IMAGE_SOURCE_PATH && record[block] != 0 {
+        let size_word = record[block];
+        if source == IMAGE_SOURCE_PATH && ((size_word & 0xFFFF) == 0) != ((size_word >> 16) == 0) {
             return Err(ExtRefusal::ImagePathSize(record[block]));
         }
         for word in [2, 3] {
@@ -8214,6 +8227,10 @@ fn drop_text_copy(text_bytes: &mut Vec<u8>, dropped_text_bytes: &mut usize, star
     text_bytes.truncate(start);
 }
 
+fn is_raw_pixels(size_word: u32, mode: u32) -> bool {
+    size_word != 0 && (mode & IMAGE_SOURCE_MASK) == 0
+}
+
 fn push_path_slot(
     pictures: &mut Vec<EncodedPicture>,
     paths: &mut Vec<PathPicture>,
@@ -8223,10 +8240,7 @@ fn push_path_slot(
     pictures.push(EncodedPicture {
         size_word: 0,
         is_path: true,
-        id: EncodedId {
-            entry: [0; 2],
-            generation: 0,
-        },
+        id: EncodedId::BROKEN,
     });
     paths.push(PathPicture { slot, target });
     slot

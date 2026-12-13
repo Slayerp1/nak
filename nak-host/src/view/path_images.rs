@@ -22,13 +22,7 @@ pub(crate) const MAX_PICTURE_FILE_BYTES: u32 = 128 << 20;
 const PATH_GENERATION: u64 = 1 << 63;
 const RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 const REFUSALS: usize = 3;
-const BROKEN_SLOT: (EncodedId, u32) = (
-    EncodedId {
-        entry: [0; 2],
-        generation: 0,
-    },
-    0,
-);
+const BROKEN_SLOT: (EncodedId, u32) = (EncodedId::BROKEN, 0);
 
 /// Keyed by the path without its `#fragment`. It lives on the `Guest` beside its `GuestNet`, so a reload, another app
 /// and a closed tab drop it and a route change keeps it.

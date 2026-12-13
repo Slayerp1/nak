@@ -837,7 +837,7 @@ fn measure_showcase_render() {
 #[test]
 #[ignore]
 fn measure_pictures_render_by_bytes_and_by_path() {
-    for name in ["pictures_by_bytes", "pictures_by_path"] {
+    for name in ["pictures_by_bytes", "pictures_by_path", "pictures_by_path_sized"] {
         let mut instance = load_guest(name);
         measure(&format!("{name} render()"), "instruction", || {
             u64::from(render_guest(&mut instance))

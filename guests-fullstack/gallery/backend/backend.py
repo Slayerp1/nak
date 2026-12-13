@@ -36,16 +36,16 @@ OP_NAMES = {WIRE_OP_QUERY: "QUERY", WIRE_OP_ACTION: "ACTION", WIRE_OP_STREAM: "S
 GENERATED_SIZE = (360, 240)
 RING_COLORS = ((40, 90, 200), (230, 120, 40), (240, 220, 210))
 PHOTOS = (
-    {"id": "photo-1", "path": "/photos/photo-1.jpg", "title": "Rust and colour", "tags": ("abstract", "texture")},
-    {"id": "photo-2", "path": "/photos/photo-2.jpg", "title": "Red house", "tags": ("city", "buildings")},
-    {"id": "photo-3", "path": "/photos/photo-3-exif-turn.jpg", "title": "Peaks in the clouds", "tags": ("nature", "mountains")},
-    {"id": "photo-4", "path": "/photos/photo-4.jpg", "title": "Resting horses", "tags": ("nature", "animals", "mountains")},
-    {"id": "photo-5", "path": "/photos/photo-5.jpg", "title": "Flower stand", "tags": ("city", "flowers")},
-    {"id": "photo-6", "path": "/photos/photo-6.webp", "title": "Aquarium", "tags": ("animals", "water")},
-    {"id": "photo-7", "path": "/photos/photo-7.jpg", "title": "Old arcade sign", "tags": ("city", "texture")},
-    {"id": "gen-rings", "path": "/gen/rings.png", "title": "Rings", "tags": ("generated", "abstract")},
-    {"id": "gen-sunset", "path": "/gen/sunset.png", "title": "Sunset", "tags": ("generated", "nature")},
-    {"id": "gen-checker", "path": "/gen/checker.png", "title": "Checker", "tags": ("generated", "texture")},
+    {"id": "photo-1", "path": "/photos/photo-1.jpg", "title": "Rust and colour", "tags": ("abstract", "texture"), "size": (1277, 1920)},
+    {"id": "photo-2", "path": "/photos/photo-2.jpg", "title": "Red house", "tags": ("city", "buildings"), "size": (1920, 1278)},
+    {"id": "photo-3", "path": "/photos/photo-3-exif-turn.jpg", "title": "Peaks in the clouds", "tags": ("nature", "mountains"), "size": (1372, 1920)},
+    {"id": "photo-4", "path": "/photos/photo-4.jpg", "title": "Resting horses", "tags": ("nature", "animals", "mountains"), "size": (1920, 1277)},
+    {"id": "photo-5", "path": "/photos/photo-5.jpg", "title": "Flower stand", "tags": ("city", "flowers"), "size": (1920, 1277)},
+    {"id": "photo-6", "path": "/photos/photo-6.webp", "title": "Aquarium", "tags": ("animals", "water"), "size": (1920, 1277)},
+    {"id": "photo-7", "path": "/photos/photo-7.jpg", "title": "Old arcade sign", "tags": ("city", "texture"), "size": (1920, 1277)},
+    {"id": "gen-rings", "path": "/gen/rings.png", "title": "Rings", "tags": ("generated", "abstract"), "size": GENERATED_SIZE},
+    {"id": "gen-sunset", "path": "/gen/sunset.png", "title": "Sunset", "tags": ("generated", "nature"), "size": GENERATED_SIZE},
+    {"id": "gen-checker", "path": "/gen/checker.png", "title": "Checker", "tags": ("generated", "texture"), "size": GENERATED_SIZE},
 )
 PHOTO_IDS = {photo["id"] for photo in PHOTOS}
 
@@ -395,7 +395,8 @@ def read_section(text, header):
 
 
 def format_photo(kind, photo, comments):
-    return f"{kind}\t{photo['id']}\t{photo['path']}\t{photo['title']}\t{', '.join(photo['tags'])}\t{comments}"
+    width, height = photo["size"]
+    return f"{kind}\t{photo['id']}\t{photo['path']}\t{photo['title']}\t{', '.join(photo['tags'])}\t{comments}\t{width}\t{height}"
 
 
 def read_comment(comment, saved_at):

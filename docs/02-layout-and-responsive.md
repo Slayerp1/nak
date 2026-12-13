@@ -59,7 +59,7 @@ Each comparison narrows the viewport interval for which the emitted frame stays 
 ## Images and Pixel Buffers
 
 - **Embedded PNG, JPEG, or WebP:** pass `include_bytes!` to `ui.image_bytes(style, bytes)`. The Host parses dimensions and EXIF orientation from the header on frame 0 so layout stays stable, then decodes pixels asynchronously on background threads.
-- **Origin images:** call `ui.image_path(style, ("/photos/", id, ".webp"))` to fetch an image from the app's `nak://` origin via `QUERY` (see [Chapter 4](04-networking-and-nakd.md)). Give the box an explicit size, because an unloaded image lays out at 0 by 0 until its header arrives.
+- **Origin images:** call `ui.image_path(style, ("/photos/", id, ".webp"))` to fetch an image from the app's `nak://` origin via `QUERY` (see [Chapter 4](04-networking-and-nakd.md)). An unloaded image lays out at 0 by 0 until its header arrives, so give the box an explicit size or pass known dimensions with `ui.image_path_sized(style, path, width, height)`.
 - **Raw RGBA pixel buffer:** allocate `pixels: &'static mut [[u8; 4]]` via `heap_alloc_slice` and emit `ui.pixels(style, pixels, w, h)` with `fit_fill().pixelated()` for 1:1 canvas or game output.
 
 ---

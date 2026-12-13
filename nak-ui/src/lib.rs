@@ -114,8 +114,8 @@ use nak_abi::element::{
     PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON,
     ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_OPTION,
     ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, ROLE_TOOLTIP,
-    UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_words_before,
-    count_first_mask_words, read_link_block,
+    UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words,
+    count_ext_words_before, count_first_mask_words, read_link_block,
 };
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::{FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry};
@@ -320,6 +320,7 @@ pub struct Ui<S> {
     disabled_cursor_ext  : u32,
     tooltip_ext          : u32,
     path_record          : PathRecord,
+    sized_path_record    : SizedPathRecord,
 
     viewport             : [u16; 2],
     valid_ranges         : [ValidRange; 2],
@@ -354,6 +355,11 @@ impl<S: ElementSink> Ui<S> {
             tooltip_ext: 0,
             path_record: PathRecord {
                 style_ext_index: u32::MAX,
+                ext_index: 0,
+            },
+            sized_path_record: SizedPathRecord {
+                path_ext_index: u32::MAX,
+                size_word: 0,
                 ext_index: 0,
             },
             viewport: [frame.viewport_width, frame.viewport_height],
@@ -499,9 +505,9 @@ impl<S: ElementSink> Ui<S> {
     /// is stripped.
     ///
     /// Until the file header arrives, the picture has a natural size of 0 by 0 and shows the style's `bg`, then takes
-    /// the size reported by the header. Setting `Style::w` and `Style::h` prevents layout shift while pictures load.
-    /// Fetches do not carry credentials, so private pictures should use a signed path issued by the server in an
-    /// authenticated `Query`.
+    /// the size reported by the header. Setting `Style::w` and `Style::h`, or passing known dimensions with
+    /// `image_path_sized`, prevents layout shift while pictures load. Fetches do not carry credentials, so private
+    /// pictures should use a signed path issued by the server in an authenticated `Query`.
     ///
     /// In a guest, borrowed strings are stored by address and read by Pass 0 after `render()` returns. String literals
     /// and `static`s work directly, while a `&str` pointing to the call stack or outside guest memory fails the frame
@@ -516,15 +522,25 @@ impl<S: ElementSink> Ui<S> {
     /// or decoded.
     pub fn image_path(&mut self, style: impl IntoStyle, path: impl TextSource) {
         let style = style.into_path_style(self);
-        let mut element = self.build_element(style);
-        element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
-        element.role = ROLE_IMAGE;
-        // A leaf whose record did not find room reads as an encoded file made of the bytes of its path, so it ends the frame
-        self.overflow |= element.ext_index == 0;
-        if !self.overflow && !path.write_into(&mut self.sink, &mut element) {
-            self.overflow = true;
-        }
-        self.emit(element);
+        self.emit_path_picture(style, path);
+    }
+
+    /// Emits a picture fetched from the View's origin at `path`, as `image_path` does, using `width` by `height` in
+    /// logical pixels as its initial natural size (for example, dimensions sent by a server alongside the path). While
+    /// the file is loading, the picture lays out at that size, then switches to the size reported by
+    /// the file header. If the path is invalid, the View has no origin, or the file cannot be fetched or decoded, it
+    /// draws the broken image with a natural size of 0 by 0. If either `width` or `height` is 0, the picture starts at
+    /// 0 by 0 as in `image_path`.
+    ///
+    /// Each size other than the last one writes a new extension record, as `pixels` does.
+    pub fn image_path_sized(&mut self, style: impl IntoStyle, path: impl TextSource, width: u16, height: u16) {
+        let style = style.into_path_style(self);
+        let style = if width != 0 && height != 0 {
+            self.find_sized_path_record(style, u32::from(width) | u32::from(height) << 16)
+        } else {
+            style
+        };
+        self.emit_path_picture(style, path);
     }
 
     /// Writes `style`'s extension record into the frame's ext table once and returns a plain `Style` referencing it.
@@ -1956,6 +1972,57 @@ impl<S: ElementSink> Ui<S> {
             ext_index,
         };
         ext_index
+    }
+
+    // @PERF The record of the path is copied whole and only its size word changes, and a size equal to the last one takes
+    // its record again. 500 pictures in 13 sizes ran 366,137 instructions a render with a bake for each and 216,372 with
+    // the copy, and 500 at one size ran 15,012 against 14,070 through `image_path`
+    fn find_sized_path_record(&mut self, style: Style, size_word: u32) -> Style {
+        let path_ext_index = style.element.ext_index;
+        let last = self.sized_path_record;
+        if last.path_ext_index == path_ext_index && last.size_word == size_word {
+            return style.ext(last.ext_index);
+        }
+        let mut words = [0; MAX_EXT_RECORD_WORDS];
+        let record = (path_ext_index as usize)
+            .checked_sub(1)
+            .and_then(|start| self.sink.ext_table().get(start..))
+            .and_then(|table| table.get(..count_ext_record_words(table)?));
+        let ext_index = match record {
+            Some(record @ &[mask, ..]) if !self.overflow && record.len() <= MAX_EXT_RECORD_WORDS => {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "the record holds at most MAX_EXT_RECORD_WORDS words"
+                )]
+                let words = &mut words[..record.len()];
+                words.copy_from_slice(record);
+                if let Some(size) = words.get_mut(count_ext_words_before(mask, EXT_IMAGE)) {
+                    *size = size_word;
+                }
+                self.sink.write_ext(words)
+            }
+            _ => 0,
+        };
+        self.overflow |= ext_index == 0;
+        self.sized_path_record = SizedPathRecord {
+            path_ext_index,
+            size_word,
+            ext_index,
+        };
+        style.ext(ext_index)
+    }
+
+    #[inline(always)]
+    fn emit_path_picture(&mut self, style: Style, path: impl TextSource) {
+        let mut element = self.build_element(style);
+        element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
+        element.role = ROLE_IMAGE;
+        // A leaf whose record did not find room reads as an encoded file made of the bytes of its path, so it ends the frame
+        self.overflow |= element.ext_index == 0;
+        if !self.overflow && !path.write_into(&mut self.sink, &mut element) {
+            self.overflow = true;
+        }
+        self.emit(element);
     }
 
     #[inline]
@@ -4424,6 +4491,14 @@ struct PathRecord {
     ext_index: u32,
 }
 
+/// The record of the last `image_path_sized`, the record of its path with its size word.
+#[derive(Copy, Clone)]
+struct SizedPathRecord {
+    path_ext_index: u32,
+    size_word: u32,
+    ext_index: u32,
+}
+
 /// The record a `Style<Ext>` names once merged with the record of its base, with a `len` of 0 when no component is left.
 struct MergedRecord {
     words: [u32; MAX_EXT_RECORD_WORDS],
@@ -5487,6 +5562,29 @@ mod tests {
         ui.image_path(Style::new().fit_cover(), "/c.png");
         assert_eq!(ui.sink.len, 2 * PATH_RECORD_WORDS);
         assert!(!ui.has_overflowed());
+    }
+
+    // Catches sized pictures that write a record each at one size, and a record that differs from the one a bake writes
+    #[test]
+    fn sized_pictures_by_path_write_one_record_per_size_in_a_row() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(TableSink::new(), &frame);
+        let style = ui.bake(Style::new().fit_cover());
+        ui.image_path_sized(style, "/a.png", 120, 80);
+        ui.image_path_sized(style, "/b.png", 120, 80);
+        assert_eq!(ui.sink.len, 3 * PATH_RECORD_WORDS);
+        ui.image_path_sized(style, "/c.png", 120, 81);
+        assert_eq!(ui.sink.len, 4 * PATH_RECORD_WORDS);
+        assert!(!ui.has_overflowed());
+        let mut baked = Ui::new(TableSink::new(), &frame);
+        let mut with_size = Style::new().fit_cover();
+        with_size.ext.image_size = 120 | 81 << 16;
+        baked.image_path(with_size, "/c.png");
+        let read_record = |sink: &TableSink| {
+            let start = sink.elements[sink.element_count - 1].ext_index as usize - 1;
+            sink.table[start..start + PATH_RECORD_WORDS].to_vec()
+        };
+        assert_eq!(read_record(&ui.sink), read_record(&baked.sink));
     }
 
     #[test]

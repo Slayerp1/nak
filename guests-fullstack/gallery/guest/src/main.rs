@@ -28,9 +28,10 @@ const ONE_COLUMN_MIN_W: u16 = 1281;
 const TWO_COLUMNS_MIN_W: u16 = 1560;
 const SIDE_GAP: u16 = 20;
 const CARD_RADIUS: u16 = 10;
-const VIEWER_VIEW_PERMILLE: u16 = 520;
 const VIEWER_MIN_H: u16 = 300;
-const VIEWER_MAX_H: u16 = 900;
+const VIEWER_MAX_H: u16 = 560;
+const TALL_VIEWER_MAX_H: u16 = 720;
+const TALL_WINDOW_MIN_H: u16 = 1050;
 const GRID_CARDS: CardSizes = CardSizes {
     columns: 0,
     column_permille: 0,
@@ -400,7 +401,7 @@ fn write_chip(ui: &mut Ui, id: u64, label: &str, target: &str, is_selected: bool
 }
 
 fn write_detail(ui: &mut Ui, selected: &str, detail: &str, route: &Route, parts: Parts) {
-    let [_, _, path, title, tags, _] = split_fields(selected);
+    let [_, _, path, title, tags, _, width, height] = split_fields(selected);
     let theme = ui.theme;
     let panel = Style::new()
         .id(HERO)
@@ -425,12 +426,15 @@ fn write_detail(ui: &mut Ui, selected: &str, detail: &str, route: &Route, parts:
             };
             ui.link_to(CLOSE, "Close", target.as_str());
         });
+        let max_h = if ui.viewport_height().at_least(TALL_WINDOW_MIN_H) {
+            TALL_VIEWER_MAX_H
+        } else {
+            VIEWER_MAX_H
+        };
         let viewer = Style::new().expand_w().radius(8).bg(theme.bg).fit_contain();
-        let viewer = viewer
-            .h_view_permille(VIEWER_VIEW_PERMILLE)
-            .min_h(VIEWER_MIN_H)
-            .max_h(VIEWER_MAX_H);
-        ui.image_path(viewer, path);
+        let viewer = viewer.min_h(VIEWER_MIN_H).max_h(max_h);
+        let [width, height] = [width, height].map(|side| parse_count(side).min(u32::from(u16::MAX)) as u16);
+        ui.image_path_sized(viewer, path, width, height);
         ui.row(Style::new().wrap().gap(8), |ui| {
             for (index, reaction) in (0..).zip(&REACTIONS) {
                 let count = read_lines(detail, "R")
@@ -538,7 +542,7 @@ fn write_card(
     styles: CardStyles,
 ) {
     let theme = ui.theme;
-    let [_, photo, path, title, tags, count] = split_fields(line);
+    let [_, photo, path, title, tags, count, ..] = split_fields(line);
     let comments = match live.filter(|text| is_snapshot_of(text, photo)) {
         Some(text) => read_lines(text, "C").count() as u32,
         None => parse_count(count),
@@ -596,9 +600,9 @@ fn read_lines<'a>(text: &'a str, kind: &'a str) -> impl Iterator<Item = &'a str>
     text.lines().filter(move |line| line.split('\t').next() == Some(kind))
 }
 
-fn split_fields(line: &str) -> [&str; 6] {
-    let mut fields = [""; 6];
-    for (field, part) in fields.iter_mut().zip(line.splitn(6, '\t')) {
+fn split_fields(line: &str) -> [&str; 8] {
+    let mut fields = [""; 8];
+    for (field, part) in fields.iter_mut().zip(line.splitn(8, '\t')) {
         *field = part;
     }
     fields

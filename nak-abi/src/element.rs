@@ -175,14 +175,15 @@ pub const LEAF_BOX: u32 = 0;
 /// becomes the length it kept. A text input takes the pointer by its leaf kind, with or without `A11Y_TAKES_POINTER`,
 /// and the Host draws the caret and the selection of the field with focus.
 pub const LEAF_TEXT_INPUT: u32 = 1;
-/// Marks a picture. With a non-zero width and height in word 0 of its `EXT_IMAGE` block, `text_offset` and `text_len`
-/// reference a buffer of premultiplied `[R, G, B, A]` pixels in guest memory, as `Ui::pixels` writes it. Without an
-/// `EXT_IMAGE` block, or with one whose word 0 and source are 0, they point at the bytes of a PNG, JPEG, or WebP file,
-/// as `Ui::image_bytes` writes it, and the Host reads the picture size from the file header. With a block whose source
-/// is `IMAGE_SOURCE_PATH` (and word 0 is 0), they point at the UTF-8 path of such a file on the View's origin, as
-/// `Ui::image_path` writes it, and the Host fetches the file. A file the Host cannot read or fetch draws the broken
-/// image (`bg_color` in the box with a natural size of 0 by 0). The `EXT_IMAGE` block also holds the fit mode, sampler,
-/// source, and opacity. The Host draws the picture over `bg_color` with SDF rounded corners and border.
+/// Marks a picture. With source 0 and a non-zero width and height in word 0 of its `EXT_IMAGE` block, `text_offset`
+/// and `text_len` reference a buffer of premultiplied `[R, G, B, A]` pixels in guest memory, as `Ui::pixels` writes
+/// it (a word 0 with only one side 0 fails Pass 0). Without an `EXT_IMAGE` block, or with source 0 and word 0 at 0,
+/// they point at the bytes of a PNG, JPEG, or WebP file, as `Ui::image_bytes` writes it, and the Host reads the
+/// picture size from the file header. With source `IMAGE_SOURCE_PATH`, they point at the UTF-8 path of such a file on
+/// the View's origin, as `Ui::image_path` and `Ui::image_path_sized` write it, and the Host fetches the file. A file
+/// the Host cannot read or fetch draws the broken image (`bg_color` in the box with a natural size of 0 by 0). The
+/// `EXT_IMAGE` block also holds the fit mode, sampler, source, and opacity. The Host draws the picture over `bg_color`
+/// with SDF rounded corners and border.
 pub const LEAF_PIXELS: u32 = 2;
 /// Wraps element text across multiple lines at its content width (and enables multiline editing in `LEAF_TEXT_INPUT`).
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
@@ -426,13 +427,14 @@ pub const EXT_CQ_TRACK: u32 = 1 << 17;
 pub const EXT_VIRTUAL_LIST: u32 = 1 << 18;
 /// Set in the mask word of the ext record of a `LEAF_PIXELS` element when an image block of 4 words follows the virtual
 /// block. Word 0 is `src_w | src_h << 16`, the width and the height of the pixels, which are the logical size of the
-/// picture, and 0 for the bytes of an encoded file and for a path. Word 1 holds an `IMAGE_FIT_*` value in bits 0 to 2,
-/// `IMAGE_PIXELATED`, the source in `IMAGE_SOURCE_MASK` and the transparency `255 - opacity` from
-/// `IMAGE_TRANSPARENCY_SHIFT`, with every other bit 0. A source of 0 reads the slice of the element as pixels or as the
-/// bytes of a file, and `IMAGE_SOURCE_PATH` reads it as a path. Words 2 and 3 are reserved for the `alt` text and 0. With
-/// one of `width` and `height` set and the other 0, the other follows the aspect of the picture. A fit past
-/// `IMAGE_FIT_NONE`, a source of 2 or 3, a path with a word 0 other than 0, another bit in word 1, a reserved word other
-/// than 0, and the block on an element that is not a `LEAF_PIXELS` fail Pass 0.
+/// picture, and 0 for the bytes of an encoded file. For a path, word 0 holds an optional initial logical size used
+/// while the file is loading, or 0 when omitted. Word 1 holds an `IMAGE_FIT_*` value in bits 0 to 2, `IMAGE_PIXELATED`,
+/// the source in `IMAGE_SOURCE_MASK` and the transparency `255 - opacity` from `IMAGE_TRANSPARENCY_SHIFT`, with every
+/// other bit 0. A source of 0 reads the slice of the element as pixels or as the bytes of a file, and
+/// `IMAGE_SOURCE_PATH` reads it as a path. Words 2 and 3 are reserved for the `alt` text and 0. With one of `width` and
+/// `height` set and the other 0, the other follows the aspect of the picture. A fit past `IMAGE_FIT_NONE`, a source of
+/// 2 or 3, a word 0 with one side 0 and the other non-zero, another bit in word 1, a reserved word other than 0, and
+/// the block on an element that is not a `LEAF_PIXELS` fail Pass 0.
 pub const EXT_IMAGE: u32 = 1 << 19;
 /// Scales the picture to the largest size of its aspect inside the content box, as the `contain` of CSS `object-fit`
 /// does. A word 1 of 0 draws it this way, linear and opaque.

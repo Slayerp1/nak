@@ -50,6 +50,7 @@ cargo run --release -p nak-host -- "nak://127.0.0.1:9701/gallery?nak-key=<pubkey
 - The route holds the filter and the open photo, as in `?tag=city&photo=photo-2`. A link to that route opens the same view.
 - `prefetch_route = true` makes `nakd` send the reply of the opening route with the app. The first frame shows the photos.
 - A new filter keeps the previous photos on screen until its reply arrives (`Query::fetch_swr`).
+- The backend sends each photo's dimensions, so the open photo lays out at its aspect ratio from the first frame (`ui.image_path_sized`).
 - An open photo follows `/live/<photo>`, a stream that sends its reactions and comments after each change.
 - The guest checks a comment before it sends it, and the backend checks it again with the same rules.
 - A refused comment shows the reason under the comment field.

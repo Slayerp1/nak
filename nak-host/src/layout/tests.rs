@@ -212,6 +212,10 @@ const MODAL_BUTTON: u64 = id("modal_button");
 const VISIBLE_BUTTON: u64 = id("visible_button");
 const STATUS_LABEL: u64 = id("status_label");
 const STATUS_ACTIONS: u64 = id("status_actions");
+const PENDING_PATH: EncodedId = EncodedId {
+    entry: [0; 2],
+    generation: 1 << 63 | 1,
+};
 pub(crate) const PATH_RECORD: [u32; 5] = build_image_record(
     0,
     0,
@@ -2105,8 +2109,8 @@ fn each_refusal_of_a_request_a_field_or_an_ext_record_names_its_one_cause() {
             "the EXT_IMAGE block of element 4 has the source 2, which this Host does not know",
         ),
         (
-            ext(ExtRefusal::ImagePathSize(0x1_0001)),
-            "the EXT_IMAGE block of element 4 reads a path and has the size word 0x00010001, and a path takes its size from its file",
+            ext(ExtRefusal::ImagePathSize(0x1_0000)),
+            "the EXT_IMAGE block of element 4 reads a path and has the size word 0x00010000, with one side 0 and the other above 0",
         ),
         (
             ext(ExtRefusal::ImageReservedWord { word: 2, value: 1 }),
@@ -6858,6 +6862,26 @@ fn image_path_writes_its_source_into_the_image_block_and_points_the_leaf_at_the_
     assert!(elements[1..].iter().all(is_picture));
 }
 
+// Catches `image_path_sized` writing its size without the path source, which reads the path as pixels, losing the fit of
+// a baked style, or writing a size with one side 0, which fails the frame on a row of a server without a height.
+#[test]
+fn image_path_sized_writes_its_size_and_the_path_source_into_the_image_block() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let covered = ui.bake(Style::new().fit_cover());
+    ui.container(Style::new(), |ui| {
+        ui.image_path_sized(Style::new(), "/a.png", 120, 80);
+        ui.image_path_sized(covered, "/b.png", 30, 20);
+        ui.image_path_sized(Style::new(), "/c.png", 120, 0);
+    });
+    let source = IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT;
+    let plain = [EXT_IMAGE, 120 | 80 << 16, source, 0, 0];
+    let cover = [EXT_IMAGE, 30 | 20 << 16, IMAGE_FIT_COVER | source, 0, 0];
+    let without_size = [EXT_IMAGE, 0, source, 0, 0];
+    let records = [1, 2, 3].map(|index| read_record(&solver, index));
+    assert_eq!(records, [&plain[..], &cover[..], &without_size[..]]);
+}
+
 // Catches the copies of .rodata pictures kept or counted against the bytes a View holds, which fails a page of photos far
 // below the screen as soon as one picture outside .rodata needs a copy, and copies outside .rodata that pass that limit.
 #[test]
@@ -6921,6 +6945,61 @@ fn the_new_rodata_entries_of_a_frame_copy_at_most_the_bytes_of_rodata() {
     assert_eq!(capture(&cut(4)), Err(LayoutError::EncodedImageOverflow));
 }
 
+// Catches a path picture with the size of the guest that fails Pass 0, takes the size of the guest on a refused or unbound
+// slot, lays out at 0 by 0 while its file is on the way, keeps the size of the guest once the header gives another, counts
+// as dropped pixels, or takes the size of the guest back after its file fails to decode.
+#[test]
+fn a_sized_path_picture_takes_the_guest_size_while_pending_then_the_header_size_and_0_by_0_once_broken() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, b"/a");
+    let table_bytes = arena.write_ext_table(&build_image_record(120, 80, PATH_RECORD[2]));
+    let elements = [build_column_root(), build_path_picture(rodata, b"/a")];
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, &elements, table_bytes).unwrap();
+    let solve = |solver: &mut LayoutSolver| {
+        let (solved, _) = solve_in_view_at(solver, &ScrollStates::default());
+        let node = solver.solved_nodes()[1];
+        ([node.w, node.h], solved.dropped_primitives)
+    };
+    assert_eq!(solve(&mut solver), ([0, 0], 0));
+    solver.bind_path_pictures(|_| (PENDING_PATH, 0));
+    assert_eq!(solve(&mut solver), ([120, 80], 0));
+    assert_eq!(solver.wanted_path_slots().len(), 1);
+    solver.bind_path_pictures(|_| (PENDING_PATH, 40 | 30 << 16));
+    assert_eq!(solve(&mut solver), ([40, 30], 0));
+    assert!(solver.break_encoded_picture(PENDING_PATH));
+    assert_eq!(solve(&mut solver), ([0, 0], 0));
+}
+
+// Catches the draw of a sized path picture that keeps the aspect the guest gave once the header gives another, which draws
+// the file squeezed into the box.
+#[test]
+fn a_sized_path_picture_draws_at_the_aspect_of_its_header_once_it_arrives() {
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, b"/a");
+    let contain = (PATH_RECORD[2] & !IMAGE_FIT_MASK) | IMAGE_FIT_CONTAIN;
+    let table_bytes = arena.write_ext_table(&build_image_record(120, 80, contain));
+    let picture = UiElement {
+        width: 120,
+        height: 120,
+        ..build_path_picture(rodata, b"/a")
+    };
+    let mut solver = LayoutSolver::new();
+    arena
+        .capture(&mut solver, &[build_column_root(), picture], table_bytes)
+        .unwrap();
+    let mut draw = |size_word| {
+        solver.bind_path_pictures(|_| (PENDING_PATH, size_word));
+        let (solved, primitives) = solve_in_view_at(&mut solver, &ScrollStates::default());
+        let images = filter_primitives(&primitives[..solved.emitted_primitives], PRIM_KIND_IMAGE);
+        read_image_dest(images[0])
+    };
+    assert_eq!(draw(0), [120, 80]);
+    assert_eq!(draw(30 | 60 << 16), [60, 120]);
+}
+
 // The margin pictures of a frame solved in a View of 400 by 300, each as its index and its distance
 fn solve_margin(arena: &mut TestArena, elements: &[UiElement], pictures: usize) -> Vec<[u32; 2]> {
     read_margin(&solve_in_view(arena, elements, pictures))
@@ -6937,10 +7016,10 @@ fn solve_in_view(arena: &mut TestArena, elements: &[UiElement], pictures: usize)
     solver
 }
 
-// Solves the last frame of `solver` again in a View of 400 by 300 at the offsets of `scrolls`
-fn solve_in_view_at(solver: &mut LayoutSolver, scrolls: &ScrollStates) {
+// Solves the last frame of `solver` again in a View of 400 by 300 at the offsets of `scrolls`, with its primitives
+fn solve_in_view_at(solver: &mut LayoutSolver, scrolls: &ScrollStates) -> (LayoutSolveResult, Vec<GpuPrimitive>) {
     let mut primitives = vec![GpuPrimitive::default(); 256];
-    solver.solve(
+    let solved = solver.solve(
         ClipRect::from_viewport(0, 0, 400, 300),
         scrolls,
         -1,
@@ -6951,6 +7030,7 @@ fn solve_in_view_at(solver: &mut LayoutSolver, scrolls: &ScrollStates) {
         &mut DeterministicFonts::default(),
         &mut primitives,
     );
+    (solved, primitives)
 }
 
 // The solver of a frame whose pictures all read `PATH_RECORD`, with every path bound to a slot whose file is not here

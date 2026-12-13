@@ -166,10 +166,7 @@ impl EncodedImages {
             pictures.push(EncodedPicture {
                 size_word: 0,
                 is_path: false,
-                id: EncodedId {
-                    entry: [0; 2],
-                    generation: 0,
-                },
+                id: EncodedId::BROKEN,
             });
             return Ok(pictures.len() as u32 - 1);
         }
@@ -425,6 +422,13 @@ pub struct EncodedId {
     pub generation: u64,
 }
 
+impl EncodedId {
+    pub(crate) const BROKEN: Self = Self {
+        entry: [0; 2],
+        generation: 0,
+    };
+}
+
 /// A picture of a frame Pass 0 read from encoded bytes, with the size its header gives and the bytes it shows. `is_path`
 /// marks the slot of a picture by path, which takes the size 0 and the id 0 of a broken picture until its file arrives and
 /// fits in the padding after `size_word`.
@@ -433,6 +437,12 @@ pub(crate) struct EncodedPicture {
     pub(crate) size_word: u32,
     pub(crate) is_path: bool,
     pub(crate) id: EncodedId,
+}
+
+impl EncodedPicture {
+    pub(crate) fn is_pending_path(&self) -> bool {
+        self.is_path && self.size_word == 0 && self.id.generation != 0
+    }
 }
 
 pub(crate) struct EncodedSource {

@@ -26,8 +26,8 @@ const MESSAGE_PREFIX_BYTES: u32 = size_of::<u32>() as u32;
 /// that displays the stream, and read incoming data with [`Stream::next_chunk`] for raw byte chunks or
 /// [`Stream::next_message`] for length-prefixed messages sent via `nakd`'s `StreamWriter::try_send_message`. At most
 /// one read stays in flight at a time and the next read is queued once buffered data is consumed, so a stream pauses on
-/// the server while the app stops reading it. A path without a `.stream` route streams the file that `nakd` serves
-/// there, up to 512 MiB, and refuses a path as a [`super::Query`] of that path does.
+/// the server while the app stops reading it. Unmatched paths fall through to static files served by `nakd` (up to
+/// 512 MiB) under the same path rules as [`super::Query`].
 ///
 /// Once a stream ends or fails, it opens again only when the request changes or after [`Stream::reconnect`] or
 /// [`Stream::close`] is called ahead of `open`. Each `Stream` allocates a 64 KiB heap buffer on first open (or the size

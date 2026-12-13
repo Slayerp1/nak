@@ -20,6 +20,7 @@ Key behaviors:
 - **Anti-flicker hold (`FRAME_OUTPUT_HOLD`):** While `Query::fetch` has no `Ok` data yet, it holds the previous view for up to `clamp(rtt + 40 ms, 100 ms, 250 ms)` so fast replies swap cleanly without flashing a loading spinner. Use `fetch_swr` for live search or filter boxes so previous results stay interactive while updated queries load.
 - **Opening-route prefetch:** Set `prefetch_route = true` in `nak_main!` so `nakd` runs a parallel `QUERY` for the app's opening route and streams the reply right behind the `.nak` image. Consume it by calling `query.fetch(ui, frame.route())` (or `fetch_swr`) on frame 0 without metadata or body.
 - **Origin pictures:** Call `ui.image_path(style, "/photos/1.webp")` to fetch PNG, JPEG, or WebP files over `QUERY`. For private pictures, have an authenticated `Query` return a signed path and pass that to `ui.image_path`.
+- **Data files:** `stream.open(ui, "/maps/world.bin")` reads a file of the folder `nakd` serves, one `next_chunk` at a time. It takes files up to 512 MiB, past the 16 MiB of a `Query`.
 - **Error formatting:** Call `error.as_str()` on `NetError` or `TransportError` for a static UI label without pulling `core::fmt::Debug` into `.nak`. Every handle also exposes `is_degraded()` when the connection fell back from QUIC to TCP.
 
 ## Links and Routes

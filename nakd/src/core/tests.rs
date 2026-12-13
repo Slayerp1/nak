@@ -20,7 +20,7 @@ use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES,
     MAX_ROUTE_BYTES, MAX_SQE_META_BYTES, MUX_FILE_INITIAL_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS,
     OUTCOME_GATEWAY_ERROR, REQ_FLAG_0RTT, RequestHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NOT_FOUND, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY,
+    TRANSPORT_ERR_NOT_FOUND, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
 use nak_transport::{
     IDLE_TIMEOUT, MAX_TRANSMIT_SEGMENTS, MuxEvent, SystemClock, build_client_quic_config, build_client_tls_config,
@@ -849,6 +849,14 @@ fn static_files_serve_multi_chunk_empty_early_data_and_single_file_assets_while_
             ),
             Reply::Bytes(build_unary_ok(&banner)),
             "{transport:?} root multi-chunk"
+        );
+        assert_eq!(
+            harness.ask(
+                transport,
+                &build_request(WIRE_OP_STREAM, b"", b"/media/banner.bin", b"", 0)
+            ),
+            Reply::Bytes(build_unary_ok(&banner)),
+            "{transport:?} root multi-chunk stream"
         );
 
         // App-scoped asset under <dir>/hello/ isolated from root-only <dir>/media/

@@ -23,13 +23,15 @@ const PUSHES: usize = 16;
 
 #[test]
 fn a_static_file_to_a_slow_reader_leaves_an_uncounted_part_flat_in_the_size_of_the_file() {
-    for transport in [Transport::Quic, Transport::Tcp] {
-        assert_flat(
-            &format!("static file {transport:?}"),
-            [1 << 20, 4 << 20],
-            1,
-            |size, stop| run_static_file(transport, size, stop),
-        );
+    for op in [WIRE_OP_QUERY, WIRE_OP_STREAM] {
+        for transport in [Transport::Quic, Transport::Tcp] {
+            assert_flat(
+                &format!("static file {op} {transport:?}"),
+                [1 << 20, 4 << 20],
+                1,
+                |size, stop| run_static_file(op, transport, size, stop),
+            );
+        }
     }
 }
 
@@ -355,10 +357,10 @@ fn assert_flat(name: &str, sizes: [usize; 2], points: usize, path: impl Fn(usize
     }
 }
 
-fn run_static_file(transport: Transport, size: usize, stop: Stop) -> Option<isize> {
+fn run_static_file(op: u8, transport: Transport, size: usize, stop: Stop) -> Option<isize> {
     let mut harness = Harness::new();
     harness.dir.write("big.bin", &vec![0x42u8; size]);
-    let request = build_request(WIRE_OP_QUERY, b"", b"/big.bin", b"", 0);
+    let request = build_request(op, b"", b"/big.bin", b"", 0);
     match transport {
         Transport::Quic => {
             let mut client = harness.connect_quic(build_quic_config());

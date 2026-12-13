@@ -1471,8 +1471,11 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
         },
         Op::Call(call) => match find_destination(call, backends, peer_ip) {
             Some(destination) => Answer::Call(destination),
-            // A static open reads the slug and the route, so it does not hold the metadata
-            None if call.op == CallOp::Query && catalog.find_app(call.slug.as_bytes()).is_some() => {
+            // A static open reads the slug and the route, so it does not hold the metadata. A `STREAM` of a file gets the
+            // bytes of its `QUERY`, read one chunk at a time as the client takes them
+            None if matches!(call.op, CallOp::Query | CallOp::Stream)
+                && catalog.find_app(call.slug.as_bytes()).is_some() =>
+            {
                 Answer::Static(build_request_head(call, &[], peer_ip))
             }
             None => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_NOT_FOUND)),

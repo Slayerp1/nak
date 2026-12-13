@@ -1076,62 +1076,51 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
         ipv4_client(50, 57_500),
     );
     let mut tcp_client = harness.connect_tcp_at(ipv4_client(51, 57_501)).unwrap();
-    for route in rejected_routes {
-        let req = build_request(WIRE_OP_QUERY, b"", route.as_bytes(), b"", 0);
-        // A route the check of the client refuses closes its connection, and the folder refuses it on its own
-        if split_route(route).validate().is_err() {
-            for transport in [Transport::Quic, Transport::Tcp] {
-                assert_eq!(harness.ask(transport, &req), Reply::Closed, "{transport:?} {route:?}");
-            }
-            let guard = harness.core.shared().try_acquire_file(None).unwrap();
-            let opened = harness.static_files.open_and_read_first("", route, guard);
-            assert!(opened.is_err(), "{route:?}");
-            continue;
-        }
-        assert_eq!(harness.ask_quic(&mut quic_client, &req), not_found, "Quic {route:?}");
-        let sid = tcp_client
-            .link
-            .mux_mut()
+    // A `STREAM` of a file reads it through the checks of a `QUERY`, on the connections the refusals leave open
+    let mut ask_both = |op: u8, route: &str| {
+        let req = build_request(op, b"", route.as_bytes(), b"", 0);
+        let quic = harness.ask_quic(&mut quic_client, &req);
+        let sid = (tcp_client.link.mux_mut())
             .open_stream(req, MUX_FILE_INITIAL_CREDIT, true)
             .unwrap();
-        assert_eq!(harness.read_tcp_reply(&mut tcp_client, sid), not_found, "Tcp {route:?}");
+        [quic, harness.read_tcp_reply(&mut tcp_client, sid)]
+    };
+    let over_err = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_OVERSIZED));
+    let public = Reply::Bytes(build_unary_ok(b"public-ok"));
+    for op in [WIRE_OP_QUERY, WIRE_OP_STREAM] {
+        let refused = (rejected_routes.into_iter())
+            .filter(|route| split_route(route).validate().is_ok())
+            .map(|route| (route, &not_found));
+        let rows = refused.chain([("/oversized.bin?q=x", &over_err), ("/public.txt", &public)]);
+        for (route, reply) in rows {
+            assert_eq!(ask_both(op, route), [reply.clone(), reply.clone()], "{op} {route:?}");
+        }
     }
-    let over_req = build_request(WIRE_OP_QUERY, b"", b"/oversized.bin?q=x", b"", 0);
-    assert_eq!(
-        harness.ask_quic(&mut quic_client, &over_req),
-        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_OVERSIZED))
-    );
-    let over_sid = tcp_client
-        .link
-        .mux_mut()
-        .open_stream(over_req, MUX_FILE_INITIAL_CREDIT, true)
-        .unwrap();
-    assert_eq!(
-        harness.read_tcp_reply(&mut tcp_client, over_sid),
-        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_OVERSIZED))
-    );
+    let closing = (rejected_routes.into_iter()).filter(|route| split_route(route).validate().is_err());
+    for route in closing {
+        // A route the check of the client refuses closes its connection, and the folder refuses it on its own
+        for op in [WIRE_OP_QUERY, WIRE_OP_STREAM] {
+            let req = build_request(op, b"", route.as_bytes(), b"", 0);
+            for transport in [Transport::Quic, Transport::Tcp] {
+                assert_eq!(
+                    harness.ask(transport, &req),
+                    Reply::Closed,
+                    "{op} {transport:?} {route:?}"
+                );
+            }
+        }
+        let guard = harness.core.shared().try_acquire_file(None).unwrap();
+        let opened = harness.static_files.open_and_read_first("", route, guard);
+        assert!(opened.is_err(), "{route:?}");
+    }
     let lines = harness.core.shared().run_housekeeping(
         harness.now + REJECTION_SUMMARY_INTERVAL,
         SystemClock.unix_secs().unwrap(),
     );
     let over_len = TEST_STATIC_CAP + 1;
     let failed =
-        format!("failed 2 replies, last: the static file /oversized.bin is {over_len} bytes, above {TEST_STATIC_CAP}");
+        format!("failed 4 replies, last: the static file /oversized.bin is {over_len} bytes, above {TEST_STATIC_CAP}");
     assert!(lines.contains(&failed), "{lines:?}");
-    let pub_req = build_request(WIRE_OP_QUERY, b"", b"/public.txt", b"", 0);
-    assert_eq!(
-        harness.ask_quic(&mut quic_client, &pub_req),
-        Reply::Bytes(build_unary_ok(b"public-ok"))
-    );
-    let pub_sid = tcp_client
-        .link
-        .mux_mut()
-        .open_stream(pub_req, MUX_FILE_INITIAL_CREDIT, true)
-        .unwrap();
-    assert_eq!(
-        harness.read_tcp_reply(&mut tcp_client, pub_sid),
-        Reply::Bytes(build_unary_ok(b"public-ok"))
-    );
 
     // Symlink escapes, symlink to dotfile or key, unlinked symlinked publisher key, and slug-root symlinks
     if try_symlink_file(

@@ -3,9 +3,9 @@
 //!
 //! Dynamic requests resolve across three backends in precedence order. An `--upstream` gateway forwards plain `nak/1`
 //! calls over TCP or Unix sockets for a matched app slug and optional path prefix. Programmatic `Router` handlers
-//! answer `.query`, `.action`, and `.stream` routes on dedicated router threads. Unmatched `QUERY` calls on a known
-//! app fall through to static files inside the served folder. A `--static` prefix of an app serves its files beside
-//! the upstream of that app. `nakd/README.md` in the repository holds the wire of an upstream backend.
+//! answer `.query`, `.action`, and `.stream` routes on dedicated router threads. Unmatched `QUERY` and `STREAM` calls
+//! on a known app fall through to static files inside the served folder. A `--static` prefix of an app serves its files
+//! beside the upstream of that app. `nakd/README.md` in the repository holds the wire of an upstream backend.
 //!
 //! Public entry points in reading order begin with `run` for the command line, followed by `ServeOptions`, `KeyFiles`,
 //! `ServerLimits`, `Site`, and `Server` for embedded startup, and `run_backend`, `BackendOptions`, and

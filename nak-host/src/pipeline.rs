@@ -80,8 +80,10 @@ use nak_abi::nak_file::{
     NakHeader, NakManifestSection, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, TLV_HEADER_BYTES, TLV_TAG_DESCRIPTION,
     TLV_TAG_SYM_HASH, TLV_TAG_TITLE, parse_nak_envelope,
 };
-use nak_abi::queue::{CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, OP_STREAM_OPEN};
-use nak_abi::wire::{CONTENT_UTF8, Flight1RequestHeader, Flight1ResponseHeader};
+use nak_abi::queue::{CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_QUERY, OP_STREAM_OPEN};
+use nak_abi::wire::{
+    CONTENT_UTF8, Flight1RequestHeader, Flight1ResponseHeader, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NOT_FOUND,
+};
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
@@ -91,6 +93,9 @@ const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
 const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
 const GUEST_ELF_DIR_VARIABLE: &str = "NAK_GUEST_ELF_DIR";
 const BIG_ANSWER_BYTES: usize = 40_000;
+const STATIC_STREAM_BYTES: usize = (3 << 19) + 123;
+const FNV_OFFSET: u32 = 0x811c_9dc5;
+const FNV_PRIME: u32 = 0x0100_0193;
 const HIDDEN_STREAM_VIEWS: usize = 3;
 const HIDDEN_STREAM_SECONDS: u32 = 8;
 const HIDDEN_STREAM_MESSAGES: u32 = 500;
@@ -2461,6 +2466,91 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
     let told = (view.console().lines().iter()).any(|line| line.text.contains("Query::set_buffer_bytes(40000)"));
     assert!(told);
     assert_eq!(*saved.lock().unwrap(), [bytes::Bytes::from_static(b"hello")]);
+    drop(server);
+}
+
+// Catches a `STREAM` of a file of the served folder that nakd answers `NotFound`, the bytes of a file past one chunk lost,
+// doubled or out of order, a stream of a file that does not end after its last byte, a missing file, a forbidden name or
+// a path through `..` that a stream reads or refuses otherwise than a `QUERY`, and a refusal that leaves the connection
+// unusable for the next stream
+#[test]
+fn a_served_guest_streams_a_file_of_the_folder_and_its_refused_paths_fail_as_a_query_does() {
+    build_guests();
+    let packed = nak_pack::pack(&read_guest_elf("static_stream"), &TEST_KEY).expect("pack static_stream");
+    let dir = TempDir::create("pipeline-static-stream");
+    fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+    fs::create_dir_all(dir.path.join("data")).expect("create the data folder");
+    let file: Vec<u8> = (0..STATIC_STREAM_BYTES).map(|at| (at * 7 + at / 251) as u8).collect();
+    let after = b"the stream after the refusals";
+    fs::write(dir.path.join("data/world.bin"), &file).expect("write world.bin");
+    fs::write(dir.path.join("data/world.key"), b"secret").expect("write world.key");
+    fs::write(dir.path.join("data/after.bin"), after).expect("write after.bin");
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
+    let sum =
+        |bytes: &[u8]| (bytes.iter()).fold(FNV_OFFSET, |sum, &byte| (sum ^ u32::from(byte)).wrapping_mul(FNV_PRIME));
+    let wanted = [
+        format!("file {} {}", file.len(), sum(&file)),
+        "file end 1".to_owned(),
+        format!("after {} {}", after.len(), sum(after)),
+        "after end 1".to_owned(),
+    ];
+    let refused = [
+        ("/data/absent.bin", TRANSPORT_ERR_NOT_FOUND),
+        ("/data/world.key", TRANSPORT_ERR_NOT_FOUND),
+        ("/index.nak", TRANSPORT_ERR_NOT_FOUND),
+        ("/data/../world.bin", TRANSPORT_ERR_INVALID_ARG),
+    ];
+    let viewport = FrameContext {
+        viewport_width: 640,
+        viewport_height: 480,
+        ..FrameContext::default()
+    };
+    for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+        let (net, loads) = connect_client(transports);
+        let mut pins = build_memory_pins();
+        let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+        let (_, kind) = wait_for_event(&loads);
+        let NetEventKind::Load(outcome) = kind else {
+            panic!("the network thread reports an image");
+        };
+        assert!(view.complete_load(outcome, &mut pins, false));
+        let has_text = |view: &View, text: &str| {
+            let solver = view.solver();
+            (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
+        };
+        view.render(viewport, &mut FrameTimings::default());
+        while !wanted.iter().all(|text| has_text(&view, text)) {
+            let result = (loads.recv_timeout(LOAD_WAIT)).expect("the network thread answers a call");
+            let NetEventKind::Call(call) = result.kind else {
+                panic!("a call ends with the result of a call");
+            };
+            view.complete_call(result.ticket, call);
+            view.render(viewport, &mut FrameTimings::default());
+        }
+        let rows = view.guest().expect("a guest runs").requests().rows();
+        let find_rows = |path: &str| {
+            (rows.iter().filter(|row| row.path == path))
+                .map(|row| (row.op, row.outcome, row.code))
+                .collect::<Vec<_>>()
+        };
+        for (path, code) in refused {
+            assert_eq!(
+                find_rows(path),
+                [
+                    (OP_STREAM_OPEN, CQE_OUTCOME_TRANSPORT_ERROR, code),
+                    (OP_QUERY, CQE_OUTCOME_TRANSPORT_ERROR, code)
+                ],
+                "{transports:?} {path}"
+            );
+        }
+        let file_row =
+            (rows.iter().find(|row| row.path == "/data/world.bin")).expect("the stream of the file is logged");
+        assert_eq!(
+            (file_row.op, file_row.outcome, file_row.bytes),
+            (OP_STREAM_OPEN, CQE_OUTCOME_OK, file.len() as u64),
+            "{transports:?}"
+        );
+    }
     drop(server);
 }
 

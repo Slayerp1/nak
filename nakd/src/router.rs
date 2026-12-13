@@ -45,7 +45,7 @@ const JOB_CANCELLED: u8 = 2;
 /// and ties go to the route added first. Invalid patterns, `.router_workers(0)`, `.app("", ..)`, duplicate mounts,
 /// missing apps, and conflicts with `--upstream` are reported when `Server::start` runs.
 ///
-/// A `QUERY` without a matching route reads a static file, while an `ACTION` or `STREAM` without one answers
+/// A `QUERY` or `STREAM` without a matching route reads a static file, while an `ACTION` without one answers
 /// `NotFound`. Apps declaring `prefetch_route = true` also run a matching `.query` route on load (with no metadata and
 /// no body, and `req.is_0rtt()` reflecting whether the load ran in 0-RTT). `Reply` and `AppError` bodies are capped at
 /// 16 MiB (`TRANSPORT_ERR_OVERSIZED` above that).

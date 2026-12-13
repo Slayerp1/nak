@@ -1,4 +1,4 @@
-//! Static asset resolver and chunked file reader for `StaticFiles` `QUERY` jobs on local storage.
+//! Static asset resolver and chunked file reader for the `QUERY` and `STREAM` jobs of `StaticFiles` on local storage.
 //! Enforces canonical containment inside each app's asset root and reads regular files off `mio` threads.
 #![forbid(unsafe_code)]
 

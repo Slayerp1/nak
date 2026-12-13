@@ -15,12 +15,17 @@ fn a_static_prefix_beside_an_upstream_serves_its_files_and_the_rest_of_the_app_g
         std::fs::create_dir_all(harness.dir.path().join("hello/photos")).unwrap();
         harness.dir.write("hello/photos/cat.bin", PHOTO);
         harness.dir.write("hello/secret.txt", b"secret");
-        for path in [&b"/photos/cat.bin"[..], b"/photos/cat.bin?size=2"] {
-            let request = build_request(WIRE_OP_QUERY, b"hello", path, b"", 0);
+        let served: [(u8, &[u8]); 3] = [
+            (WIRE_OP_QUERY, b"/photos/cat.bin"),
+            (WIRE_OP_QUERY, b"/photos/cat.bin?size=2"),
+            (WIRE_OP_STREAM, b"/photos/cat.bin"),
+        ];
+        for (op, path) in served {
+            let request = build_request(op, b"hello", path, b"", 0);
             assert_eq!(
                 harness.ask(transport, &request),
                 Reply::Bytes(build_unary_ok(PHOTO)),
-                "{transport:?} {}",
+                "{transport:?} {op} {}",
                 String::from_utf8_lossy(path)
             );
         }

@@ -51,7 +51,7 @@ fn main() -> ExitCode {
 }
 ```
 
-* **Mounting and fallthrough:** Routes on the top `Router` serve `index.nak` (or a single `.nak` file target), while `.app("notes", sub)` mounts routes for `notes.nak` on the top `Router` only. Unmatched `QUERY` calls fall through to static files inside the served folder, while unmatched `ACTION` and `STREAM` calls answer `NotFound`. `ui.image_path` sends a `QUERY` that a matching `.query` route can answer, capped at `16 MiB` by `Reply`. Static files and an upstream serve up to `512 MiB`, and the `nak` client accepts up to `128 MiB` for one picture.
+* **Mounting and fallthrough:** Routes on the top `Router` serve `index.nak` (or a single `.nak` file target), while `.app("notes", sub)` mounts routes for `notes.nak` on the top `Router` only. Unmatched `QUERY` and `STREAM` calls fall through to static files inside the served folder. A `STREAM` of a file sends it in chunks as `Stream::next_chunk` reads them. Unmatched `ACTION` calls answer `NotFound`. `ui.image_path` sends a `QUERY` that a matching `.query` route can answer, capped at `16 MiB` by `Reply`. Static files and an upstream serve up to `512 MiB`, and the `nak` client accepts up to `128 MiB` for one picture.
 * **Route patterns and `Request`:** Patterns support static segments, named `:param` segments, and a trailing `/*rest` segment. Matching ranks static segments over named ones over `*rest`, with ties going to the route added first. Handlers inspect `Request` via `path()`, `param(name)`, `query_param(name)`, `peer_ip()`, `find_meta(key)`, `body()`, `content_type()`, and `is_0rtt()`, and answer with `Reply::text`, `Reply::bytes`, `Reply::new`, `Reply::with_code`, or `Reply::retry_1rtt()`. Call `.router_workers(n)` on the top `Router` to override the default router thread count (`available_parallelism` clamped to `2..=16`).
 * **Streams:** `StreamWriter` is `Send + Sync`, so a shared hub can store writers and push from any thread with `try_send_message` (for `Stream::next_message`) or `try_send_chunk` (for `Stream::next_chunk`). Dropping a `StreamWriter` finishes the stream with `FIN` once queued bytes drain. `SendError::Full` means the per-stream `512 KiB` queue is full, `SendError::Busy` means server memory is at its cap, `SendError::Oversized` means the item exceeds `512 KiB` (including the 4-byte length prefix for messages), and `SendError::Closed` (or `writer.is_closed()`) means the client disconnected or cancelled the stream.
 
@@ -75,7 +75,7 @@ Pair `<addr>` or `<slug>=<addr>` with repeatable `--static [slug:]/prefix` to se
 
 Under a `--static` prefix:
 
-* `QUERY` calls read files inside the folder of the prefix, and `ACTION` and `STREAM` calls answer `NotFound`.
+* `QUERY` and `STREAM` calls read files inside the folder of the prefix, and `ACTION` calls answer `NotFound`.
 * A path that leaves that folder through `..` or a link answers `NotFound`.
 * Requests of other apps still find `<dir>/<slug>` hidden, the folder of the prefix included.
 * A route under a `--static` prefix gets no prefetched reply behind the app image even when the app declares `prefetch_route = true`.

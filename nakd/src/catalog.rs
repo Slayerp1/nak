@@ -1,6 +1,6 @@
 //! Preloaded `.nak` app catalog and serialized `LIST_APPS` payload for a served folder or single `.nak` file.
-//! Folder scans skip invalid `.nak` files with a notice, and two apps of one `app_id` or a single invalid `.nak` file
-//! fail startup.
+//! Folder scans skip invalid `.nak` files and `.nak` files whose signed asset index is missing or of another build with a
+//! notice, and two apps of one `app_id` or a single invalid `.nak` file fail startup.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -12,12 +12,17 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::{
-    MAX_IMAGE_BYTES, MAX_SYM_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, SYM_HASH_BYTES, parse_nak_envelope,
+    AssetIndexRecord, MAX_IMAGE_BYTES, MAX_SYM_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, SYM_HASH_BYTES,
+    parse_nak_envelope,
 };
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::MAX_CATALOG_BYTES;
+use nak_pack::asset_index::{ASSET_INDEX_FILE_SUFFIX, AssetIndexError, verify_asset_index};
 use nak_pack::site::{SiteRoute, find_app_slug, find_site_route, is_windows_device_name};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
+
+/// The route under the slug of an app at which `nakd` answers its asset index, ahead of the backends of the app.
+pub(crate) const ASSET_INDEX_ROUTE: &str = "/.nakidx";
 
 #[rustfmt::skip]
 pub(crate) struct App {
@@ -26,6 +31,8 @@ pub(crate) struct App {
     pub(crate) sha256           : [u8; 32],
     pub(crate) symbols          : Option<Bytes>,
     pub(crate) prefetches_route : bool,
+    /// The `.nakidx` beside the image, which matches the `TLV_TAG_ASSET_INDEX` record of the image.
+    pub(crate) asset_index      : Option<Bytes>,
 }
 
 pub(crate) enum Route<'a> {
@@ -237,6 +244,10 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let stem = file_name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(&file_name);
+    let asset_index = match envelope.asset_index {
+        Some(record) => Some(read_asset_index(path, stem, &record)?.into()),
+        None => None,
+    };
     let sym_path = path.with_file_name(format!("{stem}{SYM_FILE_SUFFIX}"));
     let symbols = match sym_path.is_file() {
         false => None,
@@ -255,6 +266,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
             sha256,
             symbols,
             prefetches_route,
+            asset_index,
         },
         file_name,
         header,
@@ -281,6 +293,25 @@ fn read_symbol_table(path: &Path, sym_hash: Option<&[u8; SYM_HASH_BYTES]>) -> Re
         return Err("from another build".to_owned());
     }
     Ok(table)
+}
+
+// @SECURITY An image that signs an asset index loads only with that index, since a client of the image fails its View on
+// an index that does not match, and the assets the index lists are checked against it
+fn read_asset_index(path: &Path, stem: &str, record: &AssetIndexRecord) -> Result<Vec<u8>, String> {
+    let name = format!("{stem}{ASSET_INDEX_FILE_SUFFIX}");
+    let index_path = path.with_file_name(&name);
+    if !index_path.is_file() {
+        return Err(format!("its .nak signs an asset index and {name} is missing beside it"));
+    }
+    let mut index = Vec::new();
+    File::open(&index_path)
+        .and_then(|file| file.take(u64::from(record.index_bytes) + 1).read_to_end(&mut index))
+        .map_err(|error| format!("cannot read {name}: {error}"))?;
+    match verify_asset_index(record, &index) {
+        Ok(_) => Ok(index),
+        Err(AssetIndexError::NotOfImage) => Err(format!("{name} {}", AssetIndexError::NotOfImage)),
+        Err(error) => Err(format!("{name} does not parse, {error}")),
+    }
 }
 
 #[cfg(test)]

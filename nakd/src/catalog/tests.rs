@@ -5,11 +5,13 @@ use sha2::{Digest, Sha256};
 use nak_abi::nak_file::NakHeader;
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{CatalogItem, parse_catalog};
+use nak_pack::asset_index::{AssetEntry, encode_asset_index};
 use nak_pack::derive_pubkey;
 
 use super::*;
 use crate::test_support::{
-    PUBLISHER_KEY, SYMBOL_TABLE, TempDir, build_image, build_image_with_symbols, build_large_image,
+    PUBLISHER_KEY, SYMBOL_TABLE, TempDir, build_image, build_image_with_assets, build_image_with_symbols,
+    build_large_image,
 };
 
 #[test]
@@ -131,6 +133,49 @@ fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
     ] {
         assert!(notices.iter().any(|notice| notice == skipped), "{notices:?}");
     }
+}
+
+// Catches an app served without the index its image signs, with the index of another build, or with the index read
+// into the catalog in other bytes, and a single file whose index is missing that starts a server anyway
+#[test]
+fn an_app_whose_signed_asset_index_is_missing_or_of_another_build_does_not_load() {
+    let entry = |sha: &[u8]| AssetEntry {
+        path: "/photos/a.png",
+        len: 3,
+        sha256: Sha256::digest(sha).into(),
+        size: [4, 2],
+    };
+    let index = encode_asset_index(&[entry(b"png")]).unwrap();
+    let other = encode_asset_index(&[entry(b"gif")]).unwrap();
+    let dir = TempDir::create("asset-index");
+    dir.write("index.nak", &build_image_with_assets(&PUBLISHER_KEY, None, &index));
+    dir.write("index.nakidx", &index);
+    let missing = dir.write(
+        "missing.nak",
+        &build_image_with_assets(&PUBLISHER_KEY, Some("missing"), &index),
+    );
+    dir.write(
+        "stale.nak",
+        &build_image_with_assets(&PUBLISHER_KEY, Some("stale"), &index),
+    );
+    dir.write("stale.nakidx", &other);
+    let mut notices = Vec::new();
+    let publisher = PublisherIdentity::unrotated(derive_pubkey(&PUBLISHER_KEY));
+    let catalog = Catalog::load_folder(dir.path(), &publisher, &mut notices).unwrap();
+    assert_eq!(catalog.find_app(b"").unwrap().asset_index.as_deref(), Some(&index[..]));
+    assert!(catalog.find_app(b"missing").is_none());
+    assert!(catalog.find_app(b"stale").is_none());
+    for skipped in [
+        "Skipped missing.nak (its .nak signs an asset index and missing.nakidx is missing beside it)",
+        "Skipped stale.nak (stale.nakidx does not match its .nak, it comes from another build or is damaged)",
+    ] {
+        assert!(notices.iter().any(|notice| notice == skipped), "{notices:?}");
+    }
+    let error = Catalog::load_file(&missing, &publisher, &mut Vec::new()).err().unwrap();
+    assert_eq!(
+        error,
+        "cannot serve missing.nak: its .nak signs an asset index and missing.nakidx is missing beside it"
+    );
 }
 
 #[test]

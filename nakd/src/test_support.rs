@@ -26,13 +26,15 @@ use sha2::{Digest, Sha256};
 
 use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::{
-    MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES, SYM_HASH_BYTES,
-    TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
+    ASSET_INDEX_RECORD_BYTES, AssetIndexRecord, MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIG_DOMAIN,
+    SIGNED_HEADER_BYTES, SYM_HASH_BYTES, TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_KEY_CHAIN,
+    TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
 };
 use nak_abi::wire::{
     Flight1RequestHeader, MUX_INITIAL_REQ_STREAM_CREDIT, NAK1_WIRE_VERSION, REQ_FLAG_0RTT, RequestHeader,
     WIRE_OP_OPEN_APP,
 };
+use nak_pack::asset_index::AssetIndex;
 use nak_pack::{PublisherKeyFile, build_rotated_key_file, parse_publisher_key_file};
 
 use crate::core::{AcceptedLink, BackendSetup, LinkId, LinkState, ServerConfigs, ServerCore};
@@ -280,18 +282,18 @@ pub(crate) fn flush_ready_links(core: &mut ServerCore, mut flush: impl FnMut(&mu
 
 pub(crate) fn build_image(key: &[u8; 32], title: Option<&str>) -> Vec<u8> {
     let app_id = create_app_id(title.unwrap_or_default());
-    build_image_of_code(key, app_id, title, false, None, None, &NOP)
+    build_image_of_code(key, app_id, title, false, None, None, None, &NOP)
 }
 
 /// An image with the record that asks for the reply of its route, of `code_len` bytes of code.
 pub(crate) fn build_prefetch_image(key: &[u8; 32], title: &str, code_len: usize) -> Vec<u8> {
     let code = NOP.repeat(code_len.div_ceil(NOP.len()));
-    build_image_of_code(key, create_app_id(title), Some(title), true, None, None, &code)
+    build_image_of_code(key, create_app_id(title), Some(title), true, None, None, None, &code)
 }
 
 pub(crate) fn build_rotated_image(key: &PublisherKeyFile, title: Option<&str>) -> Vec<u8> {
     let app_id = create_app_id(title.unwrap_or_default());
-    build_image_of_code(&key.seed, app_id, title, false, None, key.key_chain(), &NOP)
+    build_image_of_code(&key.seed, app_id, title, false, None, None, key.key_chain(), &NOP)
 }
 
 pub(crate) fn build_rotated_key() -> PublisherKeyFile {
@@ -302,12 +304,18 @@ pub(crate) fn build_rotated_key() -> PublisherKeyFile {
 
 pub(crate) fn build_image_with_symbols(key: &[u8; 32], title: Option<&str>, table: &str) -> Vec<u8> {
     let app_id = create_app_id(title.unwrap_or_default());
-    build_image_of_code(key, app_id, title, false, Some(table), None, &NOP)
+    build_image_of_code(key, app_id, title, false, Some(table), None, None, &NOP)
+}
+
+/// An image whose `TLV_TAG_ASSET_INDEX` record binds `index`.
+pub(crate) fn build_image_with_assets(key: &[u8; 32], title: Option<&str>, index: &[u8]) -> Vec<u8> {
+    let app_id = create_app_id(title.unwrap_or_default());
+    build_image_of_code(key, app_id, title, false, None, Some(index), None, &NOP)
 }
 
 pub(crate) fn build_large_image(key: &[u8; 32], code_len: usize) -> Vec<u8> {
     let code = NOP.repeat(code_len / NOP.len());
-    build_image_of_code(key, create_app_id("large"), None, false, None, None, &code)
+    build_image_of_code(key, create_app_id("large"), None, false, None, None, None, &code)
 }
 
 pub(crate) fn build_open(path: &[u8], flags: u16) -> Vec<u8> {
@@ -359,6 +367,7 @@ fn build_image_of_code(
     title: Option<&str>,
     prefetches_route: bool,
     sym_table: Option<&str>,
+    asset_index: Option<&[u8]>,
     key_chain: Option<&[u8]>,
     code: &[u8],
 ) -> Vec<u8> {
@@ -388,10 +397,28 @@ fn build_image_of_code(
         tlv.extend_from_slice(&(SYM_HASH_BYTES as u32).to_le_bytes());
         tlv.extend_from_slice(&Sha256::digest(table));
     }
+    let asset_record_at = tlv.len() + TLV_HEADER_BYTES;
+    if let Some(index) = asset_index {
+        let record = AssetIndexRecord {
+            tlv_total_bytes: 0,
+            index_bytes: index.len() as u32,
+            assets_total_bytes: AssetIndex::parse(index)
+                .expect("a test index parses")
+                .assets_total_bytes(),
+            index_sha256: Sha256::digest(index).into(),
+        };
+        tlv.extend_from_slice(&TLV_TAG_ASSET_INDEX.to_le_bytes());
+        tlv.extend_from_slice(&(ASSET_INDEX_RECORD_BYTES as u32).to_le_bytes());
+        tlv.extend_from_slice(bytemuck::bytes_of(&record));
+    }
     if let Some(chain) = key_chain {
         tlv.extend_from_slice(&TLV_TAG_KEY_CHAIN.to_le_bytes());
         tlv.extend_from_slice(&(chain.len() as u32).to_le_bytes());
         tlv.extend_from_slice(chain);
+    }
+    if asset_index.is_some() {
+        let tlv_total_bytes = (tlv.len() as u32).to_le_bytes();
+        tlv[asset_record_at..asset_record_at + tlv_total_bytes.len()].copy_from_slice(&tlv_total_bytes);
     }
     let message = [
         &SIG_DOMAIN[..],

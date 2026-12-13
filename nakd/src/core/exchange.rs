@@ -25,7 +25,7 @@ use nak_abi::wire::{
     validate_meta_bytes, validate_request_header, validate_upstream_request_header,
 };
 
-use crate::catalog::Route;
+use crate::catalog::{ASSET_INDEX_ROUTE, Route};
 use crate::limits::pace::{PaceMark, PaceVerdict, judge_pace};
 use crate::limits::{
     BODY_TIMEOUT, BusyReason, GatePass, HEADER_TIMEOUT, IpCounters, LineTicket, MemoryGuard, PeerGuard,
@@ -1469,6 +1469,16 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
             Some(table) => Answer::Immediate(WireResponse::unary(CONTENT_UTF8, table)),
             None => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
         },
+        // The index answers ahead of the backends, so a route or an upstream of the app does not stand in for it
+        Op::Call(call) if call.op == CallOp::Query && is_asset_index_route(call.path) => {
+            match catalog
+                .find_app(call.slug.as_bytes())
+                .and_then(|app| app.asset_index.clone())
+            {
+                Some(index) => Answer::Immediate(WireResponse::unary(CONTENT_BYTES, index)),
+                None => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            }
+        }
         Op::Call(call) => match find_destination(call, backends, peer_ip) {
             Some(destination) => Answer::Call(destination),
             // A static open reads the slug and the route, so it does not hold the metadata. A `STREAM` of a file gets the
@@ -1538,6 +1548,10 @@ fn find_destination(call: &Call<'_>, backends: &Backends, peer_ip: IpAddr) -> Op
     }
     let route = backends.router.find_route(call.op, call.slug, call.path)?;
     Some(Destination::Router(build_request_head(call, call.meta, peer_ip), route))
+}
+
+fn is_asset_index_route(path: &str) -> bool {
+    split_route(path).path == ASSET_INDEX_ROUTE
 }
 
 fn build_request_head(call: &Call<'_>, meta: &[u8], peer_ip: IpAddr) -> RequestHead {

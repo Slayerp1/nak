@@ -230,7 +230,7 @@ nakd --key dev.key ./site
 ### Deploying on a VPS
 
 1. Open **UDP 443** (QUIC) and **TCP 443** (TLS 1.3 fallback) on your VPS firewall and point your DNS `A`/`AAAA` records at the server IP.
-2. Upload your packed `.nak` (and optional `.sym`) files into `/srv/nak/site/`. Place `cert.der` (signed offline via `nak-pack delegate`) and the server-only `server.key` (`chmod 600`) in `/etc/nak/` outside the served folder (`nakd` refuses to start if `--server-key` sits inside the served directory).
+2. Upload your packed `.nak` (and optional `.sym`) files into `/srv/nak/site/`. An app packed with `--assets` needs its `.nakidx` beside it, and `nakd` skips an app whose signed asset index is missing or of another build. Place `cert.der` (signed offline via `nak-pack delegate`) and the server-only `server.key` (`chmod 600`) in `/etc/nak/` outside the served folder (`nakd` refuses to start if `--server-key` sits inside the served directory).
 3. Start any `--upstream` backends on loopback (`127.0.0.1:<port>` or `unix:/run/nak/<app>.sock`), then run `nakd` on port 443 (grant `AmbientCapabilities=CAP_NET_BIND_SERVICE` in systemd so `nakd` runs as an unprivileged user):
 
 ```bash

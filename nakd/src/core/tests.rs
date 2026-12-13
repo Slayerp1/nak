@@ -15,6 +15,7 @@ use quinn_proto::{
 };
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
+use sha2::{Digest, Sha256};
 
 use nak_abi::wire::{
     CONTENT_BYTES, CONTENT_UTF8, FLIGHT1_NAK_FOLLOWS, Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES,
@@ -22,6 +23,7 @@ use nak_abi::wire::{
     OUTCOME_GATEWAY_ERROR, REQ_FLAG_0RTT, RequestHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
     TRANSPORT_ERR_NOT_FOUND, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM, WIRE_OP_LIST_APPS, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
+use nak_pack::asset_index::{AssetEntry, encode_asset_index};
 use nak_transport::{
     IDLE_TIMEOUT, MAX_TRANSMIT_SEGMENTS, MuxEvent, SystemClock, build_client_quic_config, build_client_tls_config,
 };
@@ -33,8 +35,9 @@ use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::static_files::{STATIC_CHUNK_BYTES, StaticFiles};
 use crate::test_support::{
-    PUBLISHER_KEY, SYMBOL_TABLE, TEST_IO_WORKERS, TempDir, build_image, build_image_with_symbols, build_large_image,
-    build_open, build_request, build_test_sizing, build_test_sizing_for, mark_early,
+    PUBLISHER_KEY, SYMBOL_TABLE, TEST_IO_WORKERS, TempDir, build_image, build_image_with_assets,
+    build_image_with_symbols, build_large_image, build_open, build_request, build_test_sizing, build_test_sizing_for,
+    mark_early,
 };
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
@@ -111,6 +114,51 @@ fn a_folder_answers_its_apps_its_catalog_and_its_symbol_tables_on_both_transport
                 &build_request(WIRE_OP_QUERY, b"", b"/feed", &reserved_meta, 0)
             ),
             Reply::Bytes(build_gateway_error(TRANSPORT_ERR_INVALID_ARG)),
+            "{transport:?}"
+        );
+    }
+}
+
+// Catches an asset index that a route or a static file of the app answers in its place, the bytes of another index,
+// a query of the index cut at its `?query` that misses it, and an app without an index that answers anything but
+// `NotFound`
+#[test]
+fn a_query_of_the_asset_index_answers_the_index_of_the_app_ahead_of_its_routes() {
+    let index = encode_asset_index(&[AssetEntry {
+        path: "/photos/a.png",
+        len: 3,
+        sha256: Sha256::digest(b"png").into(),
+        size: [4, 2],
+    }])
+    .unwrap();
+    let dir = TempDir::create("asset-index");
+    dir.write("index.nak", &build_image_with_assets(&PUBLISHER_KEY, None, &index));
+    dir.write("index.nakidx", &index);
+    dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
+    let keys = TempDir::create("asset-index-keys");
+    let options = ServeOptions {
+        target: dir.path().to_owned(),
+        binds: vec![SERVER.ip()],
+        port: Some(SERVER.port()),
+        keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
+        limits: ServerLimits::default(),
+        upstreams: Vec::new(),
+        statics: Vec::new(),
+    };
+    let router = Router::new().query("/*rest", |_| Ok(crate::router::Reply::text("a route")));
+    let mut harness = Harness::from_options(dir, keys, &options, Vec::new(), router);
+    let not_found = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND));
+    for transport in [Transport::Quic, Transport::Tcp] {
+        for path in [&b"/.nakidx"[..], b"/.nakidx?v=2"] {
+            assert_eq!(
+                harness.ask(transport, &build_request(WIRE_OP_QUERY, b"", path, b"", 0)),
+                Reply::Bytes(build_unary_ok(&index)),
+                "{transport:?}"
+            );
+        }
+        assert_eq!(
+            harness.ask(transport, &build_request(WIRE_OP_QUERY, b"hello", b"/.nakidx", b"", 0)),
+            not_found,
             "{transport:?}"
         );
     }

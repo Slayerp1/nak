@@ -44,7 +44,7 @@ Requires [Rust](https://rustup.rs/) `1.100+` (stable):
 cargo run --release -p nak-host
 ```
 
-This builds `nak` and opens `about:home`.
+This builds `nak` and opens `about:home`. Active development happens on `main`, with branches on top of it for larger work-in-progress items. Build from `main` if you want to try the latest features, or use [Releases](https://github.com/nak-labs/nak/releases) for tested, stable builds.
 
 ## How It Works
 

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 
 use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::MAX_SYM_BYTES;
@@ -72,11 +73,17 @@ pub(super) struct PictureFetch {
 }
 
 impl PictureFetch {
+    /// A picture that takes a digest has its size from the asset index, so its prefixes are not sent.
     pub(super) fn new(call: CallRequest) -> Self {
+        let prefixes_sent = if call.takes_digest {
+            PICTURE_PREFIX_STEPS.len()
+        } else {
+            0
+        };
         Self {
             call,
             hint: None,
-            prefixes_sent: 0,
+            prefixes_sent,
         }
     }
 }
@@ -133,6 +140,8 @@ pub(super) struct Job {
     body        : Option<Body>,
     sent_at     : Option<Instant>,
     read_growth : ReadGrowth,
+    /// The hash of the body bytes read since the last send, for a call that takes a digest.
+    digest      : Option<Sha256>,
 }
 
 impl Job {
@@ -166,6 +175,7 @@ impl Job {
             body: None,
             sent_at: None,
             read_growth: ReadGrowth::new(),
+            digest: None,
         }
     }
 
@@ -302,6 +312,8 @@ impl Job {
             recv_len: MAX_SQE_RECV_BYTES,
             timeout: Duration::from_millis(u64::from(DEFAULT_CALL_TIMEOUT_MS)),
             deadline: now + Duration::from_millis(u64::from(DEFAULT_CALL_TIMEOUT_MS)),
+            takes_digest: false,
+            renews_deadline: false,
         };
         self.deadline = Some(request.deadline);
         self.kind = JobKind::Query(Box::new(request));
@@ -602,7 +614,9 @@ impl Job {
             return None;
         };
         if bytes.is_empty() && *has_fin {
-            return Some(build_answer(header, Vec::new()));
+            let mut result = build_answer(header, Vec::new());
+            result.sha256 = self.digest.take().map(|digest| digest.finalize().into());
+            return Some(result);
         }
         let mut len = bytes.len().min(*demand as usize);
         let is_text = header.content_type == CONTENT_UTF8;
@@ -620,7 +634,9 @@ impl Job {
         *demand = 0;
         *has_handed_head = true;
         let mut result = build_answer(header, chunk);
-        if !ends_at_head {
+        if ends_at_head {
+            result.sha256 = self.digest.take().map(|digest| digest.finalize().into());
+        } else {
             result.flags |= CQE_MORE;
         }
         Some(result)
@@ -636,6 +652,7 @@ impl Job {
         self.head.clear();
         self.body = None;
         self.read_growth = ReadGrowth::new();
+        self.digest = self.find_call().filter(|call| call.takes_digest).map(|_| Sha256::new());
     }
 
     pub(super) fn feed_bytes(&mut self, bytes: &[u8], now: Instant) -> JobProgress {
@@ -694,6 +711,10 @@ impl Job {
                 rest = &joined;
             }
         }
+        let renewed_timeout = self
+            .find_call()
+            .filter(|call| call.renews_deadline)
+            .map(|call| call.timeout);
         #[expect(
             clippy::expect_used,
             reason = "the branch above sets the body of a job that had none"
@@ -711,6 +732,9 @@ impl Job {
                 return self.build_failed_progress(LoadError::Protocol("stream sent past its window".to_owned()));
             }
             body.bytes.extend_from_slice(rest);
+            if let Some(digest) = &mut self.digest {
+                digest.update(rest);
+            }
             return JobProgress::Waiting;
         }
         if body.bytes.len() + rest.len() > body.len {
@@ -742,6 +766,12 @@ impl Job {
             }
         }
         body.bytes.extend_from_slice(rest);
+        if let Some(digest) = &mut self.digest {
+            digest.update(rest);
+        }
+        if let Some(timeout) = renewed_timeout {
+            self.deadline = Some(now + timeout);
+        }
         if body.ends_at_fin || body.bytes.len() < body.len {
             return JobProgress::Waiting;
         }
@@ -750,7 +780,7 @@ impl Job {
             reason = "the body that took these bytes is the body of the job"
         )]
         let body = self.body.take().expect("a body is read");
-        let mut progress = Self::finish_body(body);
+        let mut progress = self.attach_digest(Self::finish_body(body));
         if let JobProgress::Done(Reply::Image { route: Some(route), .. }) = &mut progress {
             route.extend_from_slice(past);
         }
@@ -767,7 +797,7 @@ impl Job {
             return JobProgress::Waiting;
         }
         if let Some(body) = self.body.take_if(|body| body.ends_at_fin) {
-            return Self::finish_body(body);
+            return self.attach_digest(Self::finish_body(body));
         }
         self.build_failed_progress(LoadError::Truncated)
     }
@@ -810,6 +840,21 @@ impl Job {
         RESPONSE_BYTES + call.recv_len as usize + 1
     }
 
+    fn find_call(&self) -> Option<&CallRequest> {
+        match &self.kind {
+            JobKind::Query(call) | JobKind::Action(call) | JobKind::Stream(call) => Some(call),
+            JobKind::Picture(picture) => Some(&picture.call),
+            JobKind::Load | JobKind::Symbols { .. } => None,
+        }
+    }
+
+    fn attach_digest(&mut self, mut progress: JobProgress) -> JobProgress {
+        if let JobProgress::Done(Reply::Call { result, .. }) = &mut progress {
+            result.sha256 = self.digest.take().map(|digest| digest.finalize().into());
+        }
+        progress
+    }
+
     fn finish_body(body: Body) -> JobProgress {
         let Body {
             mut bytes,
@@ -846,6 +891,7 @@ impl Job {
                     flags: 0,
                     body: bytes,
                     rtt_us: 0,
+                    sha256: None,
                 },
                 stop_code: ERR_CANCELLED,
             },
@@ -1222,6 +1268,7 @@ fn build_answer(header: &ResponseHeader, body: Vec<u8>) -> CallResult {
         flags,
         body,
         rtt_us: 0,
+        sha256: None,
     }
 }
 

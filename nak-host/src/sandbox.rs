@@ -20,7 +20,8 @@ use nak_abi::ABI_VERSION;
 use nak_abi::element::{MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement};
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR};
 use nak_abi::nak_file::{
-    EnvelopeError, HeaderError, NakEnvelope, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, parse_nak_envelope,
+    AssetIndexRecord, EnvelopeError, HeaderError, NakEnvelope, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout,
+    parse_nak_envelope,
 };
 use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_abi::rotation::{ChainError, PublisherIdentity};
@@ -137,6 +138,10 @@ impl VerifiedNak<'_> {
 
     pub fn sym_hash(&self) -> Option<[u8; SYM_HASH_BYTES]> {
         self.envelope.sym_hash.copied()
+    }
+
+    pub fn asset_index(&self) -> Option<AssetIndexRecord> {
+        self.envelope.asset_index
     }
 }
 

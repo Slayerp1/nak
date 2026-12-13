@@ -18,6 +18,8 @@ use crate::site::{is_forbidden_file_name, is_safe_segment, is_static_path};
 
 /// Suffix of the asset index beside an image.
 pub const ASSET_INDEX_FILE_SUFFIX: &str = ".nakidx";
+/// Route path (`"/.nakidx"`) under an app's slug where `nakd` serves that app's signed asset index over `QUERY`.
+pub const ASSET_INDEX_ROUTE: &str = "/.nakidx";
 /// The leading bytes of an asset index.
 pub const ASSET_INDEX_MAGIC: [u8; 4] = [0x15, b'I', b'D', b'X'];
 /// The bytes of one entry of an asset index.
@@ -177,6 +179,54 @@ impl<'a> AssetIndex<'a> {
     }
 }
 
+/// Owned asset index verified against an image's `AssetIndexRecord`.
+#[derive(Debug)]
+pub struct VerifiedAssetIndex {
+    bytes: Vec<u8>,
+    entries_end: usize,
+    assets_total_bytes: u64,
+}
+
+impl VerifiedAssetIndex {
+    /// Hashes `bytes` and checks them against `record` as `verify_asset_index` does.
+    pub fn verify(record: &AssetIndexRecord, bytes: Vec<u8>) -> Result<Self, AssetIndexError> {
+        let sha256 = Sha256::digest(&bytes).into();
+        Self::verify_hashed(record, bytes, sha256)
+    }
+
+    /// Checks `bytes` against `record` with `sha256`, their SHA-256 that the reader took as they arrived.
+    pub fn verify_hashed(record: &AssetIndexRecord, bytes: Vec<u8>, sha256: [u8; 32]) -> Result<Self, AssetIndexError> {
+        if bytes.len() != record.index_bytes as usize || sha256 != record.index_sha256 {
+            return Err(AssetIndexError::NotOfImage);
+        }
+        let index = AssetIndex::parse(&bytes)?;
+        if index.assets_total_bytes != record.assets_total_bytes {
+            return Err(AssetIndexError::NotOfImage);
+        }
+        let entries_end = INDEX_HEAD_BYTES + index.entries.len();
+        let assets_total_bytes = index.assets_total_bytes;
+        Ok(Self {
+            bytes,
+            entries_end,
+            assets_total_bytes,
+        })
+    }
+
+    /// The index over the bytes this value holds.
+    pub fn index(&self) -> AssetIndex<'_> {
+        AssetIndex {
+            entries: self.bytes.get(INDEX_HEAD_BYTES..self.entries_end).unwrap_or_default(),
+            paths: self.bytes.get(self.entries_end..).unwrap_or_default(),
+            assets_total_bytes: self.assets_total_bytes,
+        }
+    }
+
+    /// The bytes of the index, as a server sends them.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
 /// Why an asset index fails `AssetIndex::parse` or `encode_asset_index`. Variants carrying usize report the
 /// zero-based entry index, apart from `TooLarge`, `TooManyEntries` and `TrailingBytes`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -267,6 +317,28 @@ pub fn encode_asset_index(entries: &[AssetEntry<'_>]) -> Result<Vec<u8>, AssetIn
     }
     AssetIndex::parse(&index)?;
     Ok(index)
+}
+
+/// Reads the `.nakidx` beside the image at `image_path` and verifies it against `record`, as a server of a folder does.
+/// The error is the reason that server gives when it skips the image.
+pub fn read_asset_index_file(image_path: &Path, record: &AssetIndexRecord) -> Result<VerifiedAssetIndex, String> {
+    let index_path = image_path.with_extension(ASSET_INDEX_FILE_SUFFIX.trim_start_matches('.'));
+    let name = index_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !index_path.is_file() {
+        return Err(format!("its .nak signs an asset index and {name} is missing beside it"));
+    }
+    let mut index = Vec::new();
+    File::open(&index_path)
+        .and_then(|file| file.take(u64::from(record.index_bytes) + 1).read_to_end(&mut index))
+        .map_err(|error| format!("cannot read {name}: {error}"))?;
+    match VerifiedAssetIndex::verify(record, index) {
+        Ok(verified) => Ok(verified),
+        Err(AssetIndexError::NotOfImage) => Err(format!("{name} {}", AssetIndexError::NotOfImage)),
+        Err(error) => Err(format!("{name} does not parse, {error}")),
+    }
 }
 
 /// Checks that `index` is the one `record` binds to a signed image, then parses it.

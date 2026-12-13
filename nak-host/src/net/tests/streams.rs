@@ -157,5 +157,7 @@ fn build_open(path: &str, recv_len: u32) -> CallRequest {
         recv_len,
         timeout: OPEN_TIMEOUT,
         deadline: Instant::now() + OPEN_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     }
 }

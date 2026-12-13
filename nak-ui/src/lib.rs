@@ -504,10 +504,12 @@ impl<S: ElementSink> Ui<S> {
     /// `("/photos/", id, ".webp")`), and must start with `/`. A `?query` stays part of the path, while a `#fragment`
     /// is stripped.
     ///
-    /// Until the file header arrives, the picture has a natural size of 0 by 0 and shows the style's `bg`, then takes
-    /// the size reported by the header. Setting `Style::w` and `Style::h`, or passing known dimensions with
-    /// `image_path_sized`, prevents layout shift while pictures load. Fetches do not carry credentials, so private
-    /// pictures should use a signed path issued by the server in an authenticated `Query`.
+    /// When the app carries a signed asset index (`nak-pack --assets`) listing `path`, the picture takes its indexed size
+    /// as soon as the index is verified. Otherwise it has a natural size of 0 by 0 and shows the style's `bg` until the
+    /// file header arrives, then takes the size reported by the header. Setting `Style::w` and `Style::h`, packing with
+    /// `--assets`, or passing known dimensions with `image_path_sized` avoids layout shift while pictures load. Fetches
+    /// do not carry credentials, so private pictures should use a signed path issued by the server in an authenticated
+    /// `Query`.
     ///
     /// In a guest, borrowed strings are stored by address and read by Pass 0 after `render()` returns. String literals
     /// and `static`s work directly, while a `&str` pointing to the call stack or outside guest memory fails the frame
@@ -518,19 +520,19 @@ impl<S: ElementSink> Ui<S> {
     ///
     /// A path that is empty, exceeds `MAX_ROUTE_BYTES` (4096 bytes), is not valid UTF-8, or fails path syntax checks
     /// draws the broken image (the style's `bg` in the box, natural size 0 by 0) with a row in the Network tab of
-    /// DevTools, without failing the frame. The same applies when the View has no origin or the file cannot be fetched
-    /// or decoded.
+    /// DevTools, without failing the frame. The same applies when the View has no origin, the file cannot be fetched or
+    /// decoded, or its bytes differ from the length or SHA-256 in the app's signed asset index.
     pub fn image_path(&mut self, style: impl IntoStyle, path: impl TextSource) {
         let style = style.into_path_style(self);
         self.emit_path_picture(style, path);
     }
 
     /// Emits a picture fetched from the View's origin at `path`, as `image_path` does, using `width` by `height` in
-    /// logical pixels as its initial natural size (for example, dimensions sent by a server alongside the path). While
-    /// the file is loading, the picture lays out at that size, then switches to the size reported by
-    /// the file header. If the path is invalid, the View has no origin, or the file cannot be fetched or decoded, it
-    /// draws the broken image with a natural size of 0 by 0. If either `width` or `height` is 0, the picture starts at
-    /// 0 by 0 as in `image_path`.
+    /// logical pixels as its initial natural size (for example, dimensions sent by a server alongside a dynamic path).
+    /// While the file is pending, the picture lays out at that size until the app's signed asset index or the file
+    /// header provides the size the Host measured. If the path is invalid, the View has no origin, the file cannot be
+    /// fetched or decoded, or its bytes fail the signed asset index check, it draws the broken image with a natural size
+    /// of 0 by 0. If either `width` or `height` is 0, the picture starts at 0 by 0 as in `image_path`.
     ///
     /// Each size other than the last one writes a new extension record, as `pixels` does.
     pub fn image_path_sized(&mut self, style: impl IntoStyle, path: impl TextSource, width: u16, height: u16) {

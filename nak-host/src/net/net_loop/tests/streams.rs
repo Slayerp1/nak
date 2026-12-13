@@ -332,6 +332,8 @@ pub(super) fn build_stream_job(ticket: u64, recv_len: u32, now: Instant) -> Job 
         recv_len,
         timeout: OPEN_TIMEOUT,
         deadline: now + OPEN_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     };
     Job::new(ticket, JobKind::Stream(Box::new(request)), "/", now)
 }

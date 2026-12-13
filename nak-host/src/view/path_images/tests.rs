@@ -485,7 +485,7 @@ fn a_picture_the_frames_leave_out_for_a_minute_leaves_with_its_generation() {
 #[test]
 fn an_instance_that_fetched_only_pictures_drops_its_requests_with_it() {
     let (mut net, sent) = build_net();
-    assert!(net.send_picture_fetch("/a.png#top", Instant::now()).is_some());
+    assert!(net.send_picture_fetch("/a.png#top", None, Instant::now()).is_some());
     drop(net);
     let sent = sent.collect();
     assert_eq!(&sent.pictures[0].1.path[..], b"/a.png");

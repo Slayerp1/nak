@@ -931,6 +931,8 @@ fn build_picture_job(ticket: u64, now: Instant) -> Job {
         recv_len: MAX_RESPONSE_BYTES,
         timeout: LOAD_TIMEOUT,
         deadline: now + LOAD_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     };
     let kind = JobKind::Picture(Box::new(PictureFetch::new(request)));
     Job::new(ticket, kind, "/", now)

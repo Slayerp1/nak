@@ -24,8 +24,9 @@ use nak_abi::wire::{
     WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug, validate_flight1_request_header,
     validate_meta_bytes, validate_request_header, validate_upstream_request_header,
 };
+use nak_pack::asset_index::ASSET_INDEX_ROUTE;
 
-use crate::catalog::{ASSET_INDEX_ROUTE, Route};
+use crate::catalog::Route;
 use crate::limits::pace::{PaceMark, PaceVerdict, judge_pace};
 use crate::limits::{
     BODY_TIMEOUT, BusyReason, GatePass, HEADER_TIMEOUT, IpCounters, LineTicket, MemoryGuard, PeerGuard,

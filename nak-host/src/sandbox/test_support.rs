@@ -20,8 +20,9 @@ use nak_abi::frame::{
     FRAME_OUTPUT_REQUEST_REDRAW, FrameContext,
 };
 use nak_abi::nak_file::{
-    MIN_FRAME_ARENA_BYTES, NakHeader, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, TLV_TAG_DESCRIPTION,
-    TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
+    ASSET_INDEX_RECORD_BYTES, AssetIndexRecord, MIN_FRAME_ARENA_BYTES, NakHeader, OS_PAGE_BYTES, SYM_HASH_BYTES,
+    SectionLayout, TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN,
+    TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE,
 };
 use nak_abi::queue::{OP_CANCEL, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY, Sqe};
 use nak_pack::{PublisherKeyFile, build_rotated_key_file, parse_publisher_key_file};
@@ -107,6 +108,22 @@ pub(crate) fn read_doom_image() -> Option<Vec<u8>> {
 pub(crate) fn add_prefetch_record(image: &[u8]) -> Vec<u8> {
     let tag = TLV_TAG_PREFETCH_ROUTE.to_le_bytes();
     let mut image = [image, &tag[..], &0u32.to_le_bytes()[..]].concat();
+    resign(&mut image);
+    image
+}
+
+/// `image` with a `TLV_TAG_ASSET_INDEX` record that binds `index`, signed again. The image holds records of lower tags
+/// only.
+pub(crate) fn add_asset_index_record(image: &[u8], index: &[u8]) -> Vec<u8> {
+    let record = AssetIndexRecord {
+        tlv_total_bytes: (TLV_HEADER_BYTES + ASSET_INDEX_RECORD_BYTES) as u32,
+        index_bytes: index.len() as u32,
+        assets_total_bytes: 0,
+        index_sha256: Sha256::digest(index).into(),
+    };
+    let tag = TLV_TAG_ASSET_INDEX.to_le_bytes();
+    let len = (ASSET_INDEX_RECORD_BYTES as u32).to_le_bytes();
+    let mut image = [image, &tag[..], &len[..], bytemuck::bytes_of(&record)].concat();
     resign(&mut image);
     image
 }

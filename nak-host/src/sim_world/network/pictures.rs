@@ -301,6 +301,8 @@ fn build_picture_request(sim: &SimNet, path: &str) -> CallRequest {
         recv_len: MAX_RESPONSE_BYTES,
         timeout: PICTURE_TIMEOUT,
         deadline: sim.now() + PICTURE_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     }
 }
 

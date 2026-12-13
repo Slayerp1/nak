@@ -11,12 +11,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
+use sha2::{Digest, Sha256};
+
 use nak_abi::nak_file::{MAX_IMAGE_BYTES, NAK_FILE_SUFFIX};
 use nak_abi::queue::{CQE_MORE, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8};
 use nak_abi::wire::{
     CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_STREAM_CHUNK_BYTES, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
     TRANSPORT_ERR_RESET_OR_TRUNCATED, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
+use nak_pack::asset_index::read_asset_index_file;
 use nak_pack::site::{ROOT_STEM, find_app_slug, open_regular_file, resolve_site_file};
 
 use crate::console::ConsoleLog;
@@ -141,6 +144,12 @@ pub fn read_folder_catalog(folder: &Path, console: &mut ConsoleLog) -> Result<Fo
             }
         };
         match verify_nak(&image) {
+            Ok(verified)
+                if let Some(Err(reason)) =
+                    (verified.asset_index()).map(|record| read_asset_index_file(&path, &record)) =>
+            {
+                console.push_host(&format!("Skipped {stem}{NAK_FILE_SUFFIX} ({reason})"));
+            }
             Ok(verified) => apps.push(CatalogApp::new(
                 slug.to_owned(),
                 verified.title().unwrap_or(slug).to_owned(),
@@ -252,6 +261,8 @@ struct FileStream {
     file      : File,
     remaining : u64,
     total_len : u32,
+    /// The hash of the chunks read so far, for a request that takes a digest.
+    digest    : Option<Sha256>,
 }
 
 // The commands that wait behind the next one are taken before its file is read, so a stop returns at once and a cancel
@@ -329,16 +340,21 @@ fn answer_query(folder: &Path, request: &CallRequest, is_picture: bool) -> CallR
     let Some(body) = read_bytes(&mut file, u64::from(total_len)) else {
         return CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED);
     };
+    let sha256 = request.takes_digest.then(|| Sha256::digest(&body).into());
     if is_picture {
         return CallResult {
             outcome: CQE_OUTCOME_OK,
             content_type: CONTENT_BYTES,
             body_len_hint: total_len,
             body,
+            sha256,
             ..CallResult::default()
         };
     }
-    build_answer(total_len, body, 0)
+    CallResult {
+        sha256,
+        ..build_answer(total_len, body, 0)
+    }
 }
 
 /// The head of a stream of a static file with its first chunk, and the stream that goes on when the file holds more.
@@ -351,8 +367,19 @@ fn open_stream(folder: &Path, request: &CallRequest, ticket: u64) -> (CallResult
     let Some(chunk) = read_bytes(&mut file, u64::from(demand)) else {
         return (CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED), None);
     };
+    let mut digest = request.takes_digest.then(Sha256::new);
+    if let Some(digest) = &mut digest {
+        digest.update(&chunk);
+    }
     if demand == total_len {
-        return (build_answer(total_len, chunk, 0), None);
+        let sha256 = digest.map(|digest| digest.finalize().into());
+        return (
+            CallResult {
+                sha256,
+                ..build_answer(total_len, chunk, 0)
+            },
+            None,
+        );
     }
     let stream = FileStream {
         ticket,
@@ -360,6 +387,7 @@ fn open_stream(folder: &Path, request: &CallRequest, ticket: u64) -> (CallResult
         file,
         remaining: u64::from(total_len - demand),
         total_len,
+        digest,
     };
     (build_answer(total_len, chunk, CQE_MORE), Some(stream))
 }
@@ -372,11 +400,21 @@ fn read_next_chunk(stream: &mut FileStream, max_len: u32) -> Vec<CallResult> {
         return vec![CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED)];
     };
     stream.remaining -= len;
+    if let Some(digest) = &mut stream.digest {
+        digest.update(&chunk);
+    }
     let chunk = build_answer(stream.total_len, chunk, CQE_MORE);
     if stream.remaining > 0 {
         return vec![chunk];
     }
-    vec![chunk, build_answer(stream.total_len, Vec::new(), 0)]
+    let sha256 = stream.digest.take().map(|digest| digest.finalize().into());
+    vec![
+        chunk,
+        CallResult {
+            sha256,
+            ..build_answer(stream.total_len, Vec::new(), 0)
+        },
+    ]
 }
 
 /// The file the path of `request` names and its length, or the answer of `nakd` when it does not serve one.

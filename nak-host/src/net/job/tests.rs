@@ -1,4 +1,5 @@
 use quinn_proto::{Dir, Side, StreamId};
+use sha2::{Digest, Sha256};
 
 use nak_abi::ABI_VERSION;
 use nak_abi::nak_file::NakHeader;
@@ -373,6 +374,8 @@ fn an_answer_of_an_open_past_one_chunk_ends_oversized() {
         recv_len: 16 * 1024 * 1024,
         timeout: LOAD_TIMEOUT,
         deadline: Instant::now() + LOAD_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     };
     let mut job = Job::new(1, JobKind::Stream(Box::new(request)), "/", Instant::now());
     let stream = StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 0));
@@ -393,6 +396,78 @@ fn an_answer_of_an_open_past_one_chunk_ends_oversized() {
         panic!("a hint past one chunk ends the open");
     };
     assert_eq!(result.code, TRANSPORT_ERR_OVERSIZED);
+}
+
+// Catches a query that takes a digest whose answer comes without the SHA-256 of its body or with the hash of other bytes,
+// and a query that renews its deadline and still ends at the deadline of its send while its bytes keep coming
+#[test]
+fn a_query_that_takes_a_digest_hashes_its_body_and_renews_its_deadline_on_each_read() {
+    let body = [3u8; 40];
+    let start = Instant::now();
+    let mut job = start_call_job(WIRE_OP_QUERY, body.len() as u32);
+    let JobKind::Query(call) = &mut job.kind else {
+        panic!("a query job holds its call");
+    };
+    call.takes_digest = true;
+    call.renews_deadline = true;
+    let timeout = call.timeout;
+    job.mark_sent(
+        Sent {
+            stream: StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 4)),
+            is_early: false,
+        },
+        10,
+        start,
+    );
+    let header = ResponseHeader {
+        body_len_hint: body.len() as u32,
+        ..ResponseHeader::default()
+    };
+    let first_at = start + timeout / 2;
+    let head = [&header.to_le_bytes()[..], &body[..10]].concat();
+    assert!(matches!(job.feed_bytes(&head, first_at), JobProgress::Waiting));
+    assert_eq!(job.deadline, Some(first_at + timeout));
+    let second_at = first_at + timeout / 2;
+    assert!(matches!(job.feed_bytes(&body[10..30], second_at), JobProgress::Waiting));
+    assert_eq!(job.deadline, Some(second_at + timeout));
+    let JobProgress::Done(Reply::Call { result, .. }) = job.feed_bytes(&body[30..], second_at) else {
+        panic!("the whole body ends the query");
+    };
+    assert_eq!(result.sha256, Some(Sha256::digest(body).into()));
+}
+
+// Catches a picture of the asset index that hands its leading bytes up as prefixes, whose sizes would replace the size
+// that the index gives it, while a picture outside the index still sends them
+#[test]
+fn a_picture_that_takes_a_digest_sends_no_prefix() {
+    let body = vec![0u8; PICTURE_PREFIX_BYTES + 1];
+    for takes_digest in [false, true] {
+        let request = CallRequest {
+            takes_digest,
+            ..build_call_request(WIRE_OP_QUERY, MAX_SQE_RECV_BYTES)
+        };
+        let mut job = Job::new(
+            1,
+            JobKind::Picture(Box::new(PictureFetch::new(request))),
+            "/",
+            Instant::now(),
+        );
+        job.mark_sent(
+            Sent {
+                stream: StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 0)),
+                is_early: false,
+            },
+            10,
+            Instant::now(),
+        );
+        let header = ResponseHeader {
+            body_len_hint: u32::MAX,
+            ..ResponseHeader::default()
+        };
+        let bytes = [&header.to_le_bytes()[..], &body].concat();
+        assert!(matches!(job.feed_bytes(&bytes, Instant::now()), JobProgress::Waiting));
+        assert_eq!(job.take_picture_prefix().is_some(), !takes_digest);
+    }
 }
 
 // Catches a QUIC window of a call without the response header or the byte past `recv_len`, so an answer that ends at
@@ -514,19 +589,7 @@ fn start_job_at(route: &str) -> Job {
 }
 
 fn start_call_job(wire_op: u8, recv_len: u32) -> Job {
-    let request = CallRequest {
-        wire_op,
-        flags: 0,
-        instance: 1,
-        slug: String::new(),
-        path: Bytes::from_static(b"/items"),
-        meta: Vec::new(),
-        body: Bytes::new(),
-        content_type: 0,
-        recv_len,
-        timeout: LOAD_TIMEOUT,
-        deadline: Instant::now() + LOAD_TIMEOUT,
-    };
+    let request = build_call_request(wire_op, recv_len);
     let mut job = Job::new(1, JobKind::from_request(Box::new(request)), "/", Instant::now());
     let stream = StreamKey::Quic(StreamId::new(Side::Client, Dir::Bi, 0));
     job.mark_sent(
@@ -538,6 +601,24 @@ fn start_call_job(wire_op: u8, recv_len: u32) -> Job {
         Instant::now(),
     );
     job
+}
+
+fn build_call_request(wire_op: u8, recv_len: u32) -> CallRequest {
+    CallRequest {
+        wire_op,
+        flags: 0,
+        instance: 1,
+        slug: String::new(),
+        path: Bytes::from_static(b"/items"),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: 0,
+        recv_len,
+        timeout: LOAD_TIMEOUT,
+        deadline: Instant::now() + LOAD_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
+    }
 }
 
 fn build_head(status: u8, flags: u8, slug: &[u8], nak_len: u32) -> Vec<u8> {

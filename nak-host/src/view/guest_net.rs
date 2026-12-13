@@ -7,36 +7,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 
 use super::NEXT_TICKET;
+use super::asset_index::{
+    AssetCheck, AssetIndexState, HeldResult, INDEX_TIMEOUT, IndexArrival, PendingIndex, StreamCheck,
+};
 use super::path_images::MAX_PICTURE_FILE_BYTES;
 use crate::console::ConsoleLog;
 use crate::input_region::Completion;
 use crate::layout::SqeEntry;
 use crate::net::{
-    CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, MAX_UTF8_BYTES, NetClient, RemoteAddress, RouteClaim,
-    find_whole_len,
+    AssetIndexFailure, CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, MAX_UTF8_BYTES, NetClient, RemoteAddress,
+    RouteClaim, find_whole_len,
 };
 use crate::pins::PinExpectation;
+use nak_abi::nak_file::AssetIndexRecord;
 use nak_abi::queue::{
-    CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_TRANSPORT_ERROR,
-    CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS, MAX_OPEN_STREAMS, MAX_TIMEOUT_MS, MAX_WAITING_CQES, OP_ACTION, OP_CANCEL,
-    OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY, Sqe,
+    CQE_0RTT_USED, CQE_DEGRADED, CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK,
+    CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS, MAX_OPEN_STREAMS, MAX_TIMEOUT_MS, MAX_WAITING_CQES,
+    OP_ACTION, OP_CANCEL, OP_QUERY, OP_STREAM_OPEN, OP_STREAM_READ, SQE_DROP_ERROR_BODY, SQE_NO_0RTT, SQE_QUIC_ONLY,
+    Sqe,
 };
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::split_route;
 use nak_abi::wire::{
     CONTENT_UTF8, MAX_HELD_SEND_BYTES, MAX_SQE_META_PAIRS, MAX_SQE_RECV_BYTES, MAX_STREAM_CHUNK_BYTES,
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_OVERSIZED,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS, WIRE_OP_ACTION, WIRE_OP_QUERY,
-    WIRE_OP_STREAM, validate_meta_bytes,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INTEGRITY, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_TIMEOUT, TRANSPORT_ERR_TOO_MANY_OPS,
+    WIRE_OP_ACTION, WIRE_OP_QUERY, WIRE_OP_STREAM, validate_meta_bytes,
 };
+use nak_pack::asset_index::{ASSET_INDEX_ROUTE, VerifiedAssetIndex};
 
 const MAX_HELD_BYTES: u64 = 48 * 1024 * 1024;
 const LOGGED_REQUESTS: usize = 64;
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The op of a DevTools row of a picture the Host fetched by its path, outside the `OP_*` values of the ABI.
 pub const PICTURE_ROW_OP: u16 = u16::MAX;
+/// The op of a DevTools row of the query of the asset index that the image of the app signs.
+pub const INDEX_ROW_OP: u16 = u16::MAX - 1;
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// The place that answers the calls of a guest, its app slug, and the `NetClient` handle that sends them there.
@@ -125,6 +134,7 @@ pub struct GuestNet {
     route_payload       : Option<RoutePayload>,
     /// The route of an app without `TLV_TAG_PREFETCH_ROUTE`, whose first frame writes a Console line when it asks for it.
     hinted_route        : Option<String>,
+    asset_index         : AssetIndexState,
 }
 
 impl GuestNet {
@@ -141,13 +151,92 @@ impl GuestNet {
             has_told_oversized: false,
             route_payload: None,
             hinted_route: None,
+            asset_index: AssetIndexState::Absent,
+        }
+    }
+
+    /// Sends the `QUERY` of the asset index that the image signs, a job of the Host outside the ops of the guest. Until
+    /// the index is verified the results of `Query` and `Stream` and the route reply wait in the Host.
+    pub(crate) fn fetch_asset_index(&mut self, record: AssetIndexRecord, log: &mut RequestLog, now: Instant) {
+        if self.origin.is_some() {
+            self.asset_index = AssetIndexState::Pending(PendingIndex::new(record));
+            self.send_index_query(log, now);
+        }
+    }
+
+    /// Takes the asset index that the folder of the instance holds beside its image, which the folder origin read and
+    /// verified with the image.
+    pub(crate) fn keep_verified_asset_index(&mut self, index: VerifiedAssetIndex) {
+        self.asset_index = AssetIndexState::Verified(Box::new(index));
+    }
+
+    pub(crate) fn holds_asset_index_ticket(&self, ticket: u64) -> bool {
+        matches!(&self.asset_index, AssetIndexState::Pending(pending) if pending.ticket == ticket && ticket != 0)
+    }
+
+    pub(crate) fn waits_for_asset_index(&self) -> bool {
+        matches!(self.asset_index, AssetIndexState::Pending(_))
+    }
+
+    pub(crate) fn asset_index(&self) -> Option<&VerifiedAssetIndex> {
+        match &self.asset_index {
+            AssetIndexState::Verified(index) => Some(index),
+            AssetIndexState::Absent | AssetIndexState::Pending(_) => None,
+        }
+    }
+
+    /// Takes the answer of the query of the index. A verified index hands the results it held to the guest, checked.
+    pub(crate) fn accept_asset_index(
+        &mut self,
+        result: CallResult,
+        log: &mut RequestLog,
+        console: &mut ConsoleLog,
+        now: Instant,
+    ) -> IndexArrival {
+        let AssetIndexState::Pending(pending) = &mut self.asset_index else {
+            return IndexArrival::Retry;
+        };
+        let mut row = build_cqe(0, INDEX_ROW_OP, &result);
+        let judged = pending.judge(result, now);
+        if let Err(Some(AssetIndexFailure::Index(_))) = judged {
+            row.outcome = CQE_OUTCOME_TRANSPORT_ERROR;
+            row.code = TRANSPORT_ERR_INTEGRITY;
+        }
+        log.update(pending.request_id, &row);
+        match judged {
+            Ok(index) => {
+                let held = mem::take(&mut pending.held);
+                self.asset_index = AssetIndexState::Verified(Box::new(index));
+                for HeldResult { ticket, result } in held {
+                    self.complete(ticket, result, log, console);
+                }
+                IndexArrival::Verified
+            }
+            Err(Some(failure)) => IndexArrival::Failed(failure),
+            Err(None) => IndexArrival::Retry,
+        }
+    }
+
+    pub(crate) fn find_index_retry(&self) -> Option<Instant> {
+        match &self.asset_index {
+            AssetIndexState::Pending(pending) => pending.retry_at,
+            AssetIndexState::Absent | AssetIndexState::Verified(_) => None,
+        }
+    }
+
+    /// Sends the query of the index again once its wait after a network error ended.
+    pub(crate) fn wake_index_retry(&mut self, log: &mut RequestLog, now: Instant) {
+        if self.find_index_retry().is_some_and(|at| at <= now) {
+            self.send_index_query(log, now);
         }
     }
 
     /// Keeps the route reply of the load that started this instance for the first frame that asks for `route`.
     pub(crate) fn keep_route_payload(&mut self, mut payload: RoutePayload, route: &str) {
         cut_fragment(route).clone_into(&mut payload.route);
-        self.route_payload = Some(payload);
+        if let Some(replaced) = self.route_payload.replace(payload) {
+            self.drop_held(replaced.ticket);
+        }
     }
 
     /// Writes the Console line of the prefetch when the first frame told of `route` asks for it.
@@ -164,6 +253,7 @@ impl GuestNet {
     pub(crate) fn end_route_frame(&mut self, console: &mut ConsoleLog) {
         self.hinted_route = None;
         if let Some(payload) = self.route_payload.take() {
+            self.drop_held(payload.ticket);
             console.push_host(&format!(
                 "the server sent the reply of {} with the app, and the first frame did not ask for it with Query::fetch, so its handler ran for this load without use",
                 payload.route
@@ -217,7 +307,8 @@ impl GuestNet {
     }
 
     /// The fetch stays outside the requests of the guest and their budgets.
-    pub(crate) fn send_picture_fetch(&mut self, path: &str, now: Instant) -> Option<u64> {
+    /// A picture of the asset index asks for the length of its entry and for the SHA-256 of its bytes.
+    pub(crate) fn send_picture_fetch(&mut self, path: &str, check: Option<AssetCheck>, now: Instant) -> Option<u64> {
         let origin = self.origin.as_ref()?;
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         let request = CallRequest {
@@ -229,9 +320,13 @@ impl GuestNet {
             meta: Vec::new(),
             body: Bytes::new(),
             content_type: 0,
-            recv_len: MAX_PICTURE_FILE_BYTES,
+            recv_len: check.map_or(MAX_PICTURE_FILE_BYTES, |check| {
+                u32::try_from(check.len).map_or(MAX_PICTURE_FILE_BYTES, |len| len.min(MAX_PICTURE_FILE_BYTES))
+            }),
             timeout: PICTURE_TIMEOUT,
             deadline: now + PICTURE_TIMEOUT,
+            takes_digest: check.is_some(),
+            renews_deadline: false,
         };
         origin.fetch_picture(request, ticket);
         self.has_sent_request = true;
@@ -243,9 +338,9 @@ impl GuestNet {
     }
 
     pub fn holds_ticket(&self, ticket: u64) -> bool {
-        (self.route_payload.as_ref()).is_some_and(|payload| payload.ticket == ticket)
+        self.holds_checked_ticket(ticket)
             || self.ops.iter().any(|op| op.ticket == ticket)
-            || self.streams.iter().any(|stream| stream.ticket == ticket)
+            || self.holds_asset_index_ticket(ticket)
     }
 
     /// Validates and queues a network submission or executes `OP_CANCEL` for this instance. Accepted unary calls enter
@@ -323,7 +418,12 @@ impl GuestNet {
                     .sum();
                 let held = self.calculate_held_send() + self.calculate_held_recv() + waiting_recv;
                 let fits = held + held_send + u64::from(sqe.recv_len) <= MAX_HELD_BYTES;
-                (fits && payload.fits_flags(sqe.flags)).then_some(payload)
+                if fits && payload.fits_flags(sqe.flags) {
+                    Some(payload)
+                } else {
+                    self.drop_held(payload.ticket);
+                    None
+                }
             } else {
                 None
             };
@@ -354,6 +454,8 @@ impl GuestNet {
             recv_len: sqe.recv_len,
             timeout: Duration::from_millis(u64::from(timeout_ms)),
             deadline: now + Duration::from_millis(u64::from(timeout_ms)),
+            takes_digest: !matches!(self.asset_index, AssetIndexState::Absent),
+            renews_deadline: false,
         });
         let request_id = log.push(sqe.op, &path);
         let mut op = OpenOp {
@@ -462,6 +564,16 @@ impl GuestNet {
         log: &mut RequestLog,
         console: &mut ConsoleLog,
     ) -> bool {
+        // @SECURITY A server or a path between could answer a file of the app with other bytes ahead of the index, so
+        // the results that the index checks wait for it. An error carries no bytes of a file and reaches the guest at once
+        if result.outcome == CQE_OUTCOME_OK
+            && self.waits_for_asset_index()
+            && self.holds_checked_ticket(ticket)
+            && let AssetIndexState::Pending(pending) = &mut self.asset_index
+        {
+            pending.held.push(HeldResult { ticket, result });
+            return true;
+        }
         if let Some(payload) = &mut self.route_payload
             && payload.ticket == ticket
         {
@@ -469,8 +581,20 @@ impl GuestNet {
             return true;
         }
         if let Some(at) = self.streams.iter().position(|stream| stream.ticket == ticket) {
-            self.streams[at].waiting.push_back(result);
-            if self.streams[at].read.is_some() {
+            let stream = &mut self.streams[at];
+            let has_more = result.flags & CQE_MORE != 0;
+            let result = match &mut stream.check {
+                Some(check) => check.take(result),
+                None => result,
+            };
+            // A stream that failed its check stops on the network, and a result that comes after does not find it
+            if has_more && result.flags & CQE_MORE == 0 {
+                stream.ticket = 0;
+                self.cancel_ticket(ticket);
+            }
+            let stream = &mut self.streams[at];
+            stream.waiting.push_back(result);
+            if stream.read.is_some() {
                 self.complete_read(at, log);
             }
         } else if let Some(at) = self.ops.iter().position(|op| op.ticket == ticket) {
@@ -500,6 +624,11 @@ impl GuestNet {
         if result.body.len() > op.recv_len as usize {
             result = CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR);
         }
+        if op.op == OP_QUERY
+            && let Some(check) = self.find_check(&op.path)
+        {
+            result = check.check_answer(result);
+        }
         let hint = result.body_len_hint;
         let is_oversized = result.outcome == CQE_OUTCOME_TRANSPORT_ERROR && result.code == TRANSPORT_ERR_OVERSIZED;
         let fits_hint = hint > op.recv_len && hint <= MAX_SQE_RECV_BYTES;
@@ -523,6 +652,11 @@ impl GuestNet {
         console: &mut ConsoleLog,
     ) {
         match settle_route_result(result, request.flags, op.recv_len) {
+            // The reply of the route left with the image, before the instance could ask for its digest
+            Some(mut result) if result.sha256.is_none() && self.find_check(&op.path).is_some() => {
+                result.sha256 = Some(Sha256::digest(&result.body).into());
+                self.complete_call(op, result, log, console);
+            }
             Some(result) => self.complete_call(op, result, log, console),
             None => {
                 op.ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
@@ -543,6 +677,14 @@ impl GuestNet {
             result = CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR);
             is_more = false;
         }
+        let mut check = self.find_check(&op.path).map(StreamCheck::new);
+        if let Some(check) = &mut check {
+            result = check.take(result);
+            if is_more && result.flags & CQE_MORE == 0 {
+                self.cancel_ticket(op.ticket);
+                is_more = false;
+            }
+        }
         let mut answer = op.answer();
         if is_more {
             answer.handle = self.create_handle();
@@ -553,6 +695,7 @@ impl GuestNet {
                 request_id: op.request_id,
                 read: None,
                 waiting: VecDeque::new(),
+                check,
             });
         }
         self.push_completion(answer, result, log);
@@ -630,6 +773,7 @@ impl GuestNet {
             if op.waiting.is_none() {
                 self.cancel_ticket(op.ticket);
             }
+            self.drop_held(op.ticket);
             self.push_completion(op.answer(), build_cancelled(0), log);
             return;
         }
@@ -689,6 +833,7 @@ impl GuestNet {
                     request_id,
                     read: None,
                     waiting: VecDeque::from([restored]),
+                    check: None,
                 }),
             }
             return;
@@ -718,6 +863,7 @@ impl GuestNet {
         };
         let stream = self.streams.remove(at);
         self.cancel_ticket(stream.ticket);
+        self.drop_held(stream.ticket);
         let cancelled = build_cancelled(0);
         for completion in &mut self.completions {
             if completion.from_stream && completion.cqe.handle == handle {
@@ -757,6 +903,51 @@ impl GuestNet {
             from_stream: matches!(answer.op, OP_STREAM_OPEN | OP_STREAM_READ),
             stream_handle: answer.stream_handle,
         });
+    }
+
+    // An `Action` changes state on the server, so its answer reaches the guest without the index
+    fn holds_checked_ticket(&self, ticket: u64) -> bool {
+        (self.route_payload.as_ref()).is_some_and(|payload| payload.ticket == ticket)
+            || self.ops.iter().any(|op| op.ticket == ticket && op.op != OP_ACTION)
+            || self.streams.iter().any(|stream| stream.ticket == ticket)
+    }
+
+    fn drop_held(&mut self, ticket: u64) {
+        if let AssetIndexState::Pending(pending) = &mut self.asset_index {
+            pending.held.retain(|held| held.ticket != ticket);
+        }
+    }
+
+    fn find_check(&self, path: &[u8]) -> Option<AssetCheck> {
+        let index = self.asset_index()?;
+        AssetCheck::find(index, str::from_utf8(path).ok()?)
+    }
+
+    fn send_index_query(&mut self, log: &mut RequestLog, now: Instant) {
+        let (Some(origin), AssetIndexState::Pending(pending)) = (&self.origin, &mut self.asset_index) else {
+            return;
+        };
+        let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+        let request = CallRequest {
+            wire_op: WIRE_OP_QUERY,
+            flags: SQE_DROP_ERROR_BODY,
+            instance: self.instance,
+            slug: origin.slug.clone(),
+            path: Bytes::from_static(ASSET_INDEX_ROUTE.as_bytes()),
+            meta: Vec::new(),
+            body: Bytes::new(),
+            content_type: 0,
+            recv_len: pending.record.index_bytes,
+            timeout: INDEX_TIMEOUT,
+            deadline: now + INDEX_TIMEOUT,
+            takes_digest: true,
+            renews_deadline: true,
+        };
+        origin.call(request, ticket);
+        pending.ticket = ticket;
+        pending.retry_at = None;
+        pending.request_id = log.push(INDEX_ROW_OP, ASSET_INDEX_ROUTE);
+        self.has_sent_request = true;
     }
 
     // A stream put back by a cancelled read after its last result carries ticket 0, which the network thread does not hold
@@ -1114,6 +1305,8 @@ struct OpenStream {
     read       : Option<StreamRead>,
     /// Results buffered while a read is absent, ordered oldest first for subsequent reads.
     waiting    : VecDeque<CallResult>,
+    /// The hash of a stream of a file of the asset index.
+    check      : Option<StreamCheck>,
 }
 
 struct StreamRead {
@@ -1282,6 +1475,13 @@ impl GuestNet {
             .map(|result| result.body.len() as u64)
             .sum();
         completions + streams
+    }
+
+    pub fn count_held_results(&self) -> usize {
+        match &self.asset_index {
+            AssetIndexState::Pending(pending) => pending.held.len(),
+            AssetIndexState::Absent | AssetIndexState::Verified(_) => 0,
+        }
     }
 
     pub fn count_stream_records(&self) -> usize {

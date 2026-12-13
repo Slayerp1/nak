@@ -293,6 +293,11 @@ impl View {
         )
     }
 
+    /// Whether a picture by path of the guest has a fetch on the network thread or one that waits for its retry.
+    pub(crate) fn has_picture_fetches(&self) -> bool {
+        matches!(&self.source, ViewSource::Guest(guest) if guest.paths.has_fetches())
+    }
+
     /// Scrolls the root to `offset` inside the range of its last solve, as a drag of its thumb would.
     pub(crate) fn scroll_root_to(&mut self, offset: i32) {
         let bar = self.find_root_bar(VERTICAL).expect("the root scrolls");

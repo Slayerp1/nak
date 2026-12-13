@@ -23,9 +23,11 @@ use nak_abi::nak_file::MAX_IMAGE_BYTES;
 use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
 use nak_abi::rotation::{PublisherIdentity, read_chain_key, validate_chain_signer};
 use nak_abi::wire::{
-    NAK1_WIRE_VERSION, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND,
-    TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT, wire_version_from_reset,
+    NAK1_WIRE_VERSION, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INTEGRITY,
+    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+    wire_version_from_reset,
 };
+use nak_pack::asset_index::AssetIndexError;
 #[cfg(test)]
 use nak_transport::Clock;
 use nak_transport::ValidityRefusal;
@@ -69,6 +71,8 @@ pub(crate) mod test_support;
 mod tests;
 mod utf8;
 
+/// The queries of the asset index of an app in a row that end with a transient transport error before its View fails.
+pub const MAX_INDEX_ATTEMPTS: usize = 5;
 /// The timeout of a call whose `Sqe` gives none, and of the query of a route before a guest claims it.
 pub const DEFAULT_CALL_TIMEOUT_MS: u32 = 15_000;
 
@@ -98,22 +102,27 @@ pub struct RemoteLoad {
 #[rustfmt::skip]
 #[derive(Clone, Debug)]
 pub struct CallRequest {
-    pub wire_op      : u8,
+    pub wire_op         : u8,
     /// Validated `SQE_*` bitmask.
-    pub flags        : u16,
+    pub flags           : u16,
     /// Monotonic guest instance id matched by `NetClient::cancel_instance`.
-    pub instance     : u64,
-    pub slug         : String,
+    pub instance        : u64,
+    pub slug            : String,
     /// Request path and query with any `#fragment` stripped.
-    pub path         : Bytes,
-    pub meta         : Vec<u8>,
-    pub body         : Bytes,
-    pub content_type : u16,
-    pub recv_len     : u32,
+    pub path            : Bytes,
+    pub meta            : Vec<u8>,
+    pub body            : Bytes,
+    pub content_type    : u16,
+    pub recv_len        : u32,
     /// Request timeout from `Sqe::timeout_ms`, which enables connection keep-alive pings above 30 s.
-    pub timeout      : Duration,
+    pub timeout         : Duration,
     /// Submission deadline, including time spent waiting in the per-View byte-budget FIFO.
-    pub deadline     : Instant,
+    pub deadline        : Instant,
+    /// Whether the reader hashes the bytes of the answer into `CallResult::sha256` as they arrive, for an app whose image
+    /// signs an asset index. A stream gives the hash of all its bytes with its last result.
+    pub takes_digest    : bool,
+    /// Whether each byte of the answer moves the deadline `timeout` past it, so a large answer on a slow link arrives.
+    pub renews_deadline : bool,
 }
 
 /// The limits of the guest op that claims the reply of a route, given to the query of that route on the network thread.
@@ -141,6 +150,8 @@ pub struct CallResult {
     pub body          : Vec<u8>,
     /// Connection round-trip time in microseconds, or `0` without a connection.
     pub rtt_us        : u64,
+    /// The SHA-256 of the body, or of every chunk of a stream on its last result, when the request takes a digest.
+    pub sha256        : Option<[u8; 32]>,
 }
 
 impl CallResult {
@@ -292,6 +303,39 @@ pub enum LoadError {
         shown: PublisherIdentity,
         is_downgrade: bool,
     },
+    /// The server does not serve the asset index that the image signs, which the View of the app fails on.
+    AssetIndex(AssetIndexFailure),
+    /// The `.nakidx` beside an image in a folder is missing or of another build, with the reason a server of the folder
+    /// gives when it skips the image.
+    AssetIndexFile(String),
+}
+
+/// Why the asset index that the server answered for an image is not the one the image signs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AssetIndexFailure {
+    AppError(u32),
+    Index(AssetIndexError),
+    /// A transport error that a query sent again does not end, with its `TRANSPORT_ERR_*` code.
+    Transport(u32),
+    /// The query ended with a transient transport error `MAX_INDEX_ATTEMPTS` times in a row.
+    Unreachable,
+}
+
+impl fmt::Display for AssetIndexFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AppError(code) => write!(f, "the server answered the asset index query with error {code}"),
+            Self::Index(error) => write!(f, "the server sent a malformed asset index ({error})"),
+            Self::Transport(TRANSPORT_ERR_NOT_FOUND) => {
+                f.write_str("the server does not serve the asset index that the app signs")
+            }
+            Self::Transport(code) => write!(f, "the asset index query ended with transport error {code}"),
+            Self::Unreachable => write!(
+                f,
+                "the server did not answer the asset index query in {MAX_INDEX_ATTEMPTS} attempts"
+            ),
+        }
+    }
 }
 
 impl LoadError {
@@ -329,6 +373,7 @@ impl LoadError {
             Self::Busy => TRANSPORT_ERR_BUSY,
             Self::NotFound => TRANSPORT_ERR_NOT_FOUND,
             Self::Protocol(_) | Self::WireVersion { .. } => TRANSPORT_ERR_PROTOCOL_ERROR,
+            Self::AssetIndex(_) | Self::AssetIndexFile(_) => TRANSPORT_ERR_INTEGRITY,
             Self::File(_)
             | Self::Folder(_)
             | Self::TooLarge(_)
@@ -406,6 +451,8 @@ impl fmt::Display for LoadError {
             Self::KeyPositionConflict {
                 is_downgrade: false, ..
             } => f.write_str("the server showed a signing key that conflicts with the saved one"),
+            Self::AssetIndex(failure) => failure.fmt(f),
+            Self::AssetIndexFile(reason) => f.write_str(reason),
         }
     }
 }

@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ash::vk;
+use sha2::{Digest, Sha256};
 
 use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::{FILES, PNG, build_dnl_jpeg, encode_png};
@@ -29,7 +30,10 @@ use crate::layout::{
 };
 use crate::link::{ResolvedTarget, resolve_target};
 use crate::net::test_support::{LOAD_WAIT, LocalServer, build_recording_client, connect_client, wait_for_event};
-use crate::net::{Fetched, LoadError, NetClient, NetEvent, NetEventKind, RemoteAddress, Transports, WakeProxy};
+use crate::net::{
+    CallResult, Fetched, LoadError, MAX_INDEX_ATTEMPTS, NetClient, NetEvent, NetEventKind, RemoteAddress, Transports,
+    WakeProxy,
+};
 use crate::os::startup::StartupTimer;
 use crate::pins::tests::build_memory_pins;
 use crate::pins::{KeyStatus, PinStore};
@@ -47,15 +51,15 @@ use crate::screenshot::{PageSize, wait_for_load, write_screenshot};
 use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
 use crate::shell::HiddenBudget;
+use crate::view::RequestRow;
 use crate::view::history::{HistoryWrite, ViewAddress};
 use crate::view::image_decodes::ImageDecodes;
 use crate::view::path_images::CopyHeader;
-use crate::view::tests::{build_picture_file, create_test_instance, open_path_picture_view};
+use crate::view::tests::{build_image_table, build_picture_file, create_test_instance, open_path_picture_view};
 use crate::view::{
-    FrameTimings, GuestAddress, LoadRequest, ROOT_ROUTE, View, ViewError, calculate_hot_frame_instructions,
-    create_instance,
+    FrameTimings, GuestAddress, INDEX_ROW_OP, LoadRequest, PICTURE_ROW_OP, ROOT_ROUTE, View, ViewError,
+    calculate_hot_frame_instructions, create_instance,
 };
-use crate::view::{PICTURE_ROW_OP, RequestRow};
 use nak_abi::element::{
     A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TOGGLED, ALIGN_CENTER, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM,
     BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
@@ -85,10 +89,13 @@ use nak_abi::queue::{
     CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_ACTION, OP_QUERY, OP_STREAM_OPEN,
 };
 use nak_abi::wire::{
-    CONTENT_UTF8, Flight1RequestHeader, Flight1ResponseHeader, TRANSPORT_ERR_INVALID_ARG,
-    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND,
+    CONTENT_UTF8, Flight1RequestHeader, Flight1ResponseHeader, MAX_SQE_RECV_BYTES, TRANSPORT_ERR_INTEGRITY,
+    TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_PROTOCOL_ERROR,
+    TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
 };
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
+use nak_pack::PackOptions;
+use nak_pack::asset_index::{AssetEntry, AssetIndex, build_folder_index, encode_asset_index};
 use nak_ui::{TextSpliceInput, U32_DIGITS};
 
 pub(crate) const GPU_VARIABLE: &str = "NAK_GPU";
@@ -98,6 +105,14 @@ const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
 const GUEST_ELF_DIR_VARIABLE: &str = "NAK_GUEST_ELF_DIR";
 const BIG_ANSWER_BYTES: usize = 40_000;
 const STATIC_STREAM_BYTES: usize = (3 << 19) + 123;
+const INDEXED_NOTE: &str = "the note that the index lists";
+// The note, the changed note and the heads of the two streams that the first frame of `indexed_assets` asks for
+const INDEXED_FIRST_ANSWERS: usize = 4;
+// The `len` field of the first entry of an index, behind the head and the end, the width and the height of its path
+const INDEXED_FLIPPED_BYTE: usize = 16;
+const INDEXED_VIEW: [u16; 2] = [640, 480];
+// Entries of 64 bytes past the 16 MiB of a guest `Query`
+const INDEXED_LARGE_FILLERS: usize = 270_000;
 const FNV_OFFSET: u32 = 0x811c_9dc5;
 const FNV_PRIME: u32 = 0x0100_0193;
 const FOLDER_HELLO: &str = "hello from the folder";
@@ -2696,6 +2711,282 @@ fn a_served_guest_lays_out_its_sized_pictures_by_path_at_the_guest_size_until_th
     assert!(decoded.is_err());
     assert!(view.accept_decode(broken_id, decoded));
     assert_eq!(solve(&mut view), [header, [0, 0]]);
+    drop(server);
+}
+
+// Catches an indexed picture that waits for its bytes to get its size, a picture fetch that leaves before the index, a
+// `Query` or a `Stream` answered to the guest ahead of the index that checks it, a lookup that misses a path with a
+// `?query`, and a file changed on disk after the pack that reaches the guest or draws, or that stops the View
+#[test]
+fn a_served_guest_with_an_asset_index_sizes_its_pictures_from_the_index_and_refuses_files_changed_after_the_pack() {
+    build_guests();
+    let site = IndexedSite::create("pipeline-asset-index", 0);
+    let server = LocalServer::start(&site.dir.path, &TEST_KEY);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+    let (_, kind) = wait_for_event(&loads);
+    let NetEventKind::Load(outcome) = kind else {
+        panic!("the network thread reports an image");
+    };
+    assert!(view.complete_load(outcome, &mut pins, false));
+    view.render(build_indexed_viewport(), &mut FrameTimings::default());
+    assert_eq!(solve_and_place_pictures(&mut view), [[0, 0], [0, 0]]);
+    view.start_picture_fetches(Instant::now(), true);
+    assert!(!view.has_picture_fetches());
+    let (index_ticket, index_answer, answers) = site.collect_index_and_answers(&view, &loads, INDEXED_FIRST_ANSWERS);
+    for (ticket, answer) in answers {
+        assert!(view.complete_call(ticket, answer));
+    }
+    view.render(build_indexed_viewport(), &mut FrameTimings::default());
+    assert!(has_element_text(&view, "note pending"));
+    assert!(has_element_text(&view, "stale note pending"));
+    assert!(view.complete_call(index_ticket, index_answer));
+    assert!(!view.has_picture_fetches());
+    let rows = view.guest().expect("a guest runs").requests().rows();
+    let index_rows: Vec<_> = (rows.iter().filter(|row| row.op == INDEX_ROW_OP))
+        .map(|row| (row.path.as_str(), row.outcome, row.bytes))
+        .collect();
+    assert_eq!(index_rows, [("/.nakidx", CQE_OUTCOME_OK, site.index.len() as u64)]);
+    let size = site.picture_size;
+    assert_eq!(solve_and_place_pictures(&mut view), [size, size]);
+    view.render(build_indexed_viewport(), &mut FrameTimings::default());
+    assert!(has_element_text(&view, INDEXED_NOTE));
+    assert!(has_element_text(&view, "stale note file differs from its signed hash"));
+    check_changed_files(&mut view, &loads, &site);
+    drop(server);
+}
+
+// Catches a reply of the route that came with the app and reaches the guest ahead of the asset index that checks it
+#[test]
+fn a_served_guest_with_an_asset_index_takes_the_reply_of_its_route_after_the_index() {
+    build_guests();
+    let dir = TempDir::create("pipeline-asset-index-route");
+    fs::create_dir_all(dir.path.join("data")).expect("create the data folder");
+    fs::write(dir.path.join("data/note.txt"), INDEXED_NOTE).expect("write note.txt");
+    let index = build_folder_index(&dir.path).expect("index the folder");
+    let options = PackOptions {
+        asset_index: Some(&index),
+        ..PackOptions::default()
+    };
+    let packed = nak_pack::pack_with_options(&read_guest_elf("requests"), &TEST_KEY, options).expect("pack requests");
+    fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+    fs::write(dir.path.join("index.nakidx"), &index).expect("write index.nakidx");
+    let router = nakd::Router::new().query("/items/7", |_| Ok(nakd::Reply::text("page 7")));
+    let limits = nakd::ServerLimits::default();
+    let server = LocalServer::start_with_router(&dir.path, &TEST_KEY, limits, router);
+    for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+        let (net, loads) = connect_client(transports);
+        let mut pins = build_memory_pins();
+        let mut view = View::open_remote(server.parse_link("/items/7"), &net, &mut pins);
+        let (load_ticket, kind) = wait_for_event(&loads);
+        let NetEventKind::Load(Ok(Fetched::App(fetched))) = kind else {
+            panic!("{transports:?} the network thread reports an image");
+        };
+        assert!(fetched.has_route_payload, "{transports:?}");
+        assert!(view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false));
+        view.render(build_indexed_viewport(), &mut FrameTimings::default());
+        let mut index_answer = None;
+        let mut has_route_reply = false;
+        while index_answer.is_none() || !has_route_reply {
+            let result = (loads.recv_timeout(LOAD_WAIT)).expect("the network thread answers a call");
+            let NetEventKind::Call(call) = result.kind else {
+                panic!("{transports:?} a call ends with the result of a call");
+            };
+            if call.body == index {
+                index_answer = Some((result.ticket, call));
+                continue;
+            }
+            has_route_reply |= result.ticket == load_ticket;
+            assert!(view.complete_call(result.ticket, call), "{transports:?}");
+            view.render(build_indexed_viewport(), &mut FrameTimings::default());
+        }
+        assert!(has_element_text(&view, "loading"), "{transports:?}");
+        assert!(!has_element_text(&view, "page 7"), "{transports:?}");
+        let (ticket, answer) = index_answer.expect("the index arrived");
+        assert!(view.complete_call(ticket, answer));
+        view.render(build_indexed_viewport(), &mut FrameTimings::default());
+        assert!(has_element_text(&view, "page 7"), "{transports:?}");
+    }
+    drop(server);
+}
+
+// Catches a folder app whose index waits for a fetch, or whose pictures wait for their bytes to get their size, a file of
+// the folder changed after the pack that reaches the guest or draws, and an app whose index is missing or of another
+// build that opens or that the list of the folder shows, where nakd serving the folder skips it
+#[test]
+fn a_folder_with_an_asset_index_sizes_its_pictures_at_once_and_refuses_files_changed_after_the_pack() {
+    build_guests();
+    let site = IndexedSite::create("pipeline-asset-index-folder", 0);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut view = View::open_local(&site.dir.path, ROOT_ROUTE, &net).expect("the folder opens");
+    assert!(view.guest().is_some());
+    view.render(build_indexed_viewport(), &mut FrameTimings::default());
+    check_changed_files(&mut view, &loads, &site);
+    let index_path = site.dir.path.join("index.nakidx");
+    fs::copy(site.dir.path.join("index.nak"), site.dir.path.join("shop.nak")).expect("copy the app");
+    fs::write(&index_path, encode_asset_index(&[]).expect("encode an empty index")).expect("write another index");
+    let reasons = [
+        "index.nakidx does not match its .nak, it comes from another build or is damaged",
+        "its .nak signs an asset index and index.nakidx is missing beside it",
+    ];
+    for (at, reason) in reasons.into_iter().enumerate() {
+        if at == 1 {
+            fs::remove_file(&index_path).expect("remove the index");
+        }
+        let opened = View::open_local(&site.dir.path, ROOT_ROUTE, &net).expect("the folder opens its list");
+        assert!(opened.catalog().is_some(), "{reason}");
+        let lines: Vec<&str> = opened.console().lines().iter().map(|line| line.text.as_str()).collect();
+        let skipped = [
+            format!("Skipped index.nak ({reason})"),
+            "Skipped shop.nak (its .nak signs an asset index and shop.nakidx is missing beside it)".to_owned(),
+        ];
+        for line in &skipped {
+            assert!(lines.contains(&line.as_str()), "{lines:?}");
+        }
+    }
+}
+
+// Catches an index past the 16 MiB of a guest `Query` that the query of the Host, the network thread or nakd cuts at
+// that limit, which would fail the View of a large site
+#[test]
+fn a_served_guest_takes_an_asset_index_past_the_limit_of_a_query() {
+    build_guests();
+    let site = IndexedSite::create("pipeline-asset-index-large", INDEXED_LARGE_FILLERS);
+    assert!(site.index.len() > MAX_SQE_RECV_BYTES as usize);
+    let server = LocalServer::start(&site.dir.path, &TEST_KEY);
+    for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+        let (net, loads) = connect_client(transports);
+        let mut pins = build_memory_pins();
+        let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+        let (_, kind) = wait_for_event(&loads);
+        let NetEventKind::Load(outcome) = kind else {
+            panic!("the network thread reports an image");
+        };
+        assert!(view.complete_load(outcome, &mut pins, false));
+        view.render(build_indexed_viewport(), &mut FrameTimings::default());
+        let (ticket, index, answers) = site.collect_index_and_answers(&view, &loads, INDEXED_FIRST_ANSWERS);
+        for (ticket, answer) in answers {
+            assert!(view.complete_call(ticket, answer));
+        }
+        assert!(view.complete_call(ticket, index), "{transports:?}");
+        assert!(view.is_running(), "{transports:?}");
+        assert_eq!(
+            solve_and_place_pictures(&mut view),
+            [site.picture_size; 2],
+            "{transports:?}"
+        );
+        view.render(build_indexed_viewport(), &mut FrameTimings::default());
+        assert!(has_element_text(&view, INDEXED_NOTE), "{transports:?}");
+    }
+    drop(server);
+}
+
+// Catches an index that a server or a path between answers with other bytes, or does not serve, which leaves the View
+// running with the answers it held, a Reload that does not run the app again, a network error that fails the View or
+// does not send the query again, and a server that stays away that keeps the View waiting
+#[test]
+fn a_served_guest_whose_asset_index_arrives_wrong_fails_with_the_reason_and_a_network_error_asks_again() {
+    build_guests();
+    let site = IndexedSite::create("pipeline-asset-index-wrong", 0);
+    let server = LocalServer::start(&site.dir.path, &TEST_KEY);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    // The answers of the instance a failure stopped that were on the way when it stopped come ahead of the next image
+    let take_load = |view: &mut View, pins: &mut PinStore| {
+        let outcome = loop {
+            if let (_, NetEventKind::Load(outcome)) = wait_for_event(&loads) {
+                break outcome;
+            }
+        };
+        view.complete_load(outcome, pins, false);
+        view.render(build_indexed_viewport(), &mut FrameTimings::default());
+        let (ticket, index, answers) = site.collect_index_and_answers(view, &loads, INDEXED_FIRST_ANSWERS);
+        for (ticket, answer) in answers {
+            assert!(view.complete_call(ticket, answer));
+        }
+        (ticket, index)
+    };
+    let mut pins = build_memory_pins();
+    let mut flipped = site.index.clone();
+    flipped[INDEXED_FLIPPED_BYTE] ^= 1;
+    let truncated = site.index[..site.index.len() - 1].to_vec();
+    let not_of_image =
+        "the server sent a malformed asset index (does not match its .nak, it comes from another build or is damaged)";
+    let wrong_answers = [
+        (build_hashed_answer(flipped), not_of_image),
+        (build_hashed_answer(truncated), not_of_image),
+        (
+            CallResult::fail(TRANSPORT_ERR_NOT_FOUND),
+            "the server does not serve the asset index that the app signs",
+        ),
+        (
+            CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR),
+            "the asset index query ended with transport error 12",
+        ),
+    ];
+    for (answer, reason) in wrong_answers {
+        let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+        let (ticket, _) = take_load(&mut view, &mut pins);
+        let code = if answer.outcome == CQE_OUTCOME_OK {
+            TRANSPORT_ERR_INTEGRITY
+        } else {
+            answer.code
+        };
+        assert!(view.complete_call(ticket, answer));
+        assert!(view.is_stopped());
+        let rows = view.guest().expect("the guest of the View stays").requests().rows();
+        let index_row = (rows.iter().find(|row| row.op == INDEX_ROW_OP)).expect("the query of the index is logged");
+        assert_eq!(
+            (index_row.outcome, index_row.code),
+            (CQE_OUTCOME_TRANSPORT_ERROR, code),
+            "{reason}"
+        );
+        let banner = view.build_banner().expect("the View stopped").text;
+        assert!(banner.ends_with(reason), "{banner}");
+        view.render(build_indexed_viewport(), &mut FrameTimings::default());
+        assert!(!has_element_text(&view, INDEXED_NOTE));
+        view.reload(&net, &mut pins);
+        let (ticket, index) = take_load(&mut view, &mut pins);
+        assert!(view.complete_call(ticket, index));
+        view.render(build_indexed_viewport(), &mut FrameTimings::default());
+        assert!(view.is_running(), "{reason}");
+        assert!(has_element_text(&view, INDEXED_NOTE), "{reason}");
+    }
+    let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+    let (mut ticket, index) = take_load(&mut view, &mut pins);
+    let failed_at = Instant::now();
+    assert!(view.complete_call(ticket, CallResult::fail(TRANSPORT_ERR_TIMEOUT)));
+    assert!(view.is_running());
+    let retry_at = (view.find_picture_retry()).expect("the query of the index waits for its retry");
+    assert!(retry_at > failed_at);
+    view.wake_picture_retries(retry_at);
+    assert_eq!(view.find_picture_retry(), None);
+    let result = (loads.recv_timeout(LOAD_WAIT)).expect("the query of the index leaves again");
+    let NetEventKind::Call(answer) = result.kind else {
+        panic!("the index ends with the result of a call");
+    };
+    assert_eq!(answer.body, index.body);
+    assert!(view.complete_call(result.ticket, answer));
+    view.render(build_indexed_viewport(), &mut FrameTimings::default());
+    assert!(view.is_running());
+    assert!(has_element_text(&view, INDEXED_NOTE));
+    let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+    (ticket, _) = take_load(&mut view, &mut pins);
+    for attempt in 1..=MAX_INDEX_ATTEMPTS {
+        assert!(view.complete_call(ticket, CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED)));
+        if attempt == MAX_INDEX_ATTEMPTS {
+            break;
+        }
+        assert!(view.is_running(), "{attempt}");
+        let retry_at = (view.find_picture_retry()).expect("the query of the index waits for its retry");
+        view.wake_picture_retries(retry_at);
+        let result = (loads.recv_timeout(LOAD_WAIT)).expect("the query of the index leaves again");
+        ticket = result.ticket;
+    }
+    assert!(view.is_stopped());
+    let banner = view.build_banner().expect("the View stopped").text;
+    let unreachable = format!("the server did not answer the asset index query in {MAX_INDEX_ATTEMPTS} attempts");
+    assert!(banner.ends_with(&unreachable), "{banner}");
     drop(server);
 }
 
@@ -5526,6 +5817,113 @@ fn build_folder_viewport() -> FrameContext {
     }
 }
 
+// A folder served with `indexed_assets` packed over its files, then three of them changed on disk with their lengths kept
+struct IndexedSite {
+    dir: TempDir,
+    index: Vec<u8>,
+    picture_size: [i32; 2],
+    world_len: usize,
+}
+
+impl IndexedSite {
+    /// `fillers` entries of paths the folder does not hold go into the index beside its files.
+    fn create(label: &str, fillers: usize) -> Self {
+        let dir = TempDir::create(label);
+        let world: Vec<u8> = (0..STATIC_STREAM_BYTES).map(|at| (at * 7 + at / 251) as u8).collect();
+        fs::create_dir_all(dir.path.join("photos")).expect("create the photos folder");
+        fs::create_dir_all(dir.path.join("data")).expect("create the data folder");
+        let files: [(&str, &[u8]); 6] = [
+            ("photos/a.png", PNG),
+            ("photos/b.png", PNG),
+            ("data/note.txt", INDEXED_NOTE.as_bytes()),
+            ("data/stale.txt", b"stale one"),
+            ("data/world.bin", &world),
+            ("data/stale.bin", &world),
+        ];
+        for (path, bytes) in files {
+            fs::write(dir.path.join(path), bytes).expect("write a file of the folder");
+        }
+        let index = build_folder_index(&dir.path).expect("index the folder");
+        let filler_paths: Vec<String> = (0..fillers).map(|at| format!("/fill/{at:07}.bin")).collect();
+        let fillers = filler_paths.iter().map(|path| AssetEntry {
+            path,
+            len: 1,
+            sha256: [0; 32],
+            size: [0; 2],
+        });
+        let entries: Vec<AssetEntry<'_>> = AssetIndex::parse(&index)
+            .expect("the index parses")
+            .entries()
+            .chain(fillers)
+            .collect();
+        let index = encode_asset_index(&entries).expect("encode the index with its fillers");
+        let options = PackOptions {
+            asset_index: Some(&index),
+            ..PackOptions::default()
+        };
+        let packed = nak_pack::pack_with_options(&read_guest_elf("indexed_assets"), &TEST_KEY, options)
+            .expect("pack indexed_assets");
+        fs::write(dir.path.join("index.nak"), &packed.image).expect("write index.nak");
+        fs::write(dir.path.join("index.nakidx"), &index).expect("write index.nakidx");
+        let mut changed_png = PNG.to_vec();
+        let data_at = (changed_png.windows(4).position(|chunk| chunk == b"IDAT")).expect("the PNG holds IDAT") + 6;
+        changed_png[data_at] ^= 0xFF;
+        let mut changed_world = world.clone();
+        *changed_world.last_mut().expect("the file holds bytes") ^= 1;
+        let changed: [(&str, &[u8]); 3] = [
+            ("photos/b.png", &changed_png),
+            ("data/stale.txt", b"stale two"),
+            ("data/stale.bin", &changed_world),
+        ];
+        for (path, bytes) in changed {
+            fs::write(dir.path.join(path), bytes).expect("change a file of the folder");
+        }
+        let size_word = parse_header(PNG).expect("the PNG reads").to_size_word();
+        Self {
+            dir,
+            index,
+            picture_size: [size_word & 0xFFFF, size_word >> 16].map(|side| side as i32),
+            world_len: world.len(),
+        }
+    }
+
+    /// The answer of the index and the first `count` other answers of `view`, in the order they arrive. An answer of an
+    /// instance that a failure stopped is left out.
+    fn collect_index_and_answers(
+        &self,
+        view: &View,
+        loads: &mpsc::Receiver<NetEvent>,
+        count: usize,
+    ) -> (u64, CallResult, Vec<(u64, CallResult)>) {
+        let mut index = None;
+        let mut answers = Vec::new();
+        while index.is_none() || answers.len() < count {
+            let result = (loads.recv_timeout(LOAD_WAIT)).expect("the network thread answers a call");
+            let NetEventKind::Call(call) = result.kind else {
+                panic!("a call ends with the result of a call");
+            };
+            if !view.holds_load_ticket(result.ticket) {
+                continue;
+            }
+            if call.body == self.index {
+                index = Some((result.ticket, call));
+            } else {
+                answers.push((result.ticket, call));
+            }
+        }
+        let (ticket, answer) = index.expect("the index arrived");
+        (ticket, answer, answers)
+    }
+}
+
+fn build_indexed_viewport() -> FrameContext {
+    FrameContext {
+        viewport_width: INDEXED_VIEW[0],
+        viewport_height: INDEXED_VIEW[1],
+        ..FrameContext::default()
+    }
+}
+
 /// Renders the guest of `view` with the answers of `loads` and the headers of its pictures until `is_done` holds and
 /// its requests and pictures have all ended.
 fn drive_folder_guest(view: &mut View, loads: &mpsc::Receiver<NetEvent>, is_done: impl Fn(&View) -> bool) {
@@ -5560,6 +5958,60 @@ fn solve_folder_view(view: &mut View) {
     view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut primitives);
 }
 
+/// Runs the guest of `site` until its streams ended and its pictures arrived from the size of the index. The files changed
+/// after the pack reach the guest as integrity errors and draw as the broken image, and the View keeps running.
+fn check_changed_files(view: &mut View, loads: &mpsc::Receiver<NetEvent>, site: &IndexedSite) {
+    let size = site.picture_size;
+    assert_eq!(solve_and_place_pictures(view), [size, size]);
+    view.start_picture_fetches(Instant::now(), true);
+    assert!(view.has_picture_fetches());
+    let world_text = format!("world {} ended", site.world_len);
+    let is_settled = |view: &View| {
+        has_element_text(view, INDEXED_NOTE)
+            && has_element_text(view, "stale note file differs from its signed hash")
+            && has_element_text(view, &world_text)
+            && (0..view.solver().elements().len()).any(|index| {
+                let text = view.solver().element_text(index);
+                text.starts_with("stale world ") && text.ends_with(" file differs from its signed hash")
+            })
+            && !view.has_picture_fetches()
+    };
+    while !is_settled(view) {
+        let result = (loads.recv_timeout(LOAD_WAIT)).expect("the origin answers a call");
+        match result.kind {
+            NetEventKind::Call(call) => {
+                view.complete_call(result.ticket, call);
+            }
+            NetEventKind::PicturePrefix(prefix) => {
+                view.complete_picture_prefix(result.ticket, &prefix);
+            }
+            NetEventKind::Load(_) | NetEventKind::Symbols(_) => panic!("a call ends with the result of a call"),
+        }
+        for job in view.take_path_headers(usize::MAX) {
+            view.accept_path_header(job.id, CopyHeader::read(job.copy_serial, &job.bytes));
+        }
+        view.render(build_indexed_viewport(), &mut FrameTimings::default());
+    }
+    assert_eq!(solve_and_place_pictures(view), [size, [0, 0]]);
+    let rows = view.guest().expect("a guest runs").requests().rows();
+    let changed = (rows.iter().find(|row| row.path == "/photos/b.png?v=2")).expect("the changed picture is logged");
+    assert_eq!(
+        (changed.op, changed.outcome, changed.code),
+        (PICTURE_ROW_OP, CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_INTEGRITY)
+    );
+    view.render(build_indexed_viewport(), &mut FrameTimings::default());
+    assert!(view.is_running());
+    assert!(has_element_text(view, INDEXED_NOTE));
+}
+
+/// An answer of the index that the network thread hashed, with other bytes than the image signs.
+fn build_hashed_answer(body: Vec<u8>) -> CallResult {
+    CallResult {
+        sha256: Some(Sha256::digest(&body).into()),
+        ..build_picture_file(body)
+    }
+}
+
 fn has_element_text(view: &View, text: &str) -> bool {
     let solver = view.solver();
     (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
@@ -5572,4 +6024,18 @@ fn collect_request_rows(view: &View, keeps: impl Fn(&&RequestRow) -> bool) -> Ve
         .collect();
     kept.sort();
     kept
+}
+
+// The placement asks for the decodes of the pictures it draws, whose files `View::start_picture_fetches` then fetches
+fn solve_and_place_pictures(view: &mut View) -> Vec<[i32; 2]> {
+    let view_rect = ClipRect::from_viewport(0, 0, i32::from(INDEXED_VIEW[0]), i32::from(INDEXED_VIEW[1]));
+    let mut primitives = [GpuPrimitive::default(); 32];
+    view.solve(view_rect, -1, -1, &mut HostFonts::new(), &mut primitives);
+    view.place_images(&mut build_image_table(), &mut [], &mut primitives);
+    let solver = view.solver();
+    (0..solver.elements().len())
+        .filter(|&index| solver.elements()[index].layout_flags & LEAF_KIND_MASK == PIXELS_LEAF)
+        .map(|index| solver.node_rect(index))
+        .map(|rect| [rect.w, rect.h])
+        .collect()
 }

@@ -99,6 +99,9 @@ pub const TRANSPORT_ERR_OUT_OF_MEMORY: u32 = 13;
 pub const TRANSPORT_ERR_QUIC_UNAVAILABLE: u32 = 14;
 /// Gateway error (`15`) when the body of a request is larger than the memory the server can give one request.
 pub const TRANSPORT_ERR_REQUEST_TOO_LARGE: u32 = 15;
+/// Client-local error (`16`) when a fetched asset differs in byte length or SHA-256 from the app's signed asset index.
+/// Servers do not send this code.
+pub const TRANSPORT_ERR_INTEGRITY: u32 = 16;
 
 /// Stream reset or stop code (`1`) when the client cancels an in-flight request.
 pub const ERR_CANCELLED: u32 = 1;

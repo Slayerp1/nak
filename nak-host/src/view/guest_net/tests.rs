@@ -10,10 +10,12 @@ use nak_abi::wire::{
 use super::*;
 use crate::net::RemoteAddress;
 use crate::net::test_support::{SentCommands, SentRead, build_recording_client};
+use nak_pack::asset_index::{AssetEntry, encode_asset_index};
 
 const MB: u32 = 1024 * 1024;
 const PATH: &[u8] = b"/a";
 const LOAD_TICKET: u64 = 77;
+const INDEXED_BYTES: [u8; 10] = [7; 10];
 
 // Catches a path the network thread would send with whitespace, a dot segment, an empty segment or bytes that are not
 // UTF-8, a path checked only before its fragment, a meta pair the server would refuse or a `nak-` key that passes,
@@ -1128,6 +1130,42 @@ fn submit_route_query(
     net.submit(entry, &mut RequestLog::default(), console, may_claim, Instant::now())
 }
 
+/// A View whose image signs an index of the file `/a` of `INDEXED_BYTES`, verified or with its query out.
+fn build_indexed_net(is_verified: bool) -> (GuestNet, SentCommands) {
+    let (mut net, sent) = build_net();
+    match is_verified {
+        true => net.keep_verified_asset_index(build_verified_index()),
+        false => {
+            let (_, record) = build_index_record();
+            net.fetch_asset_index(record, &mut RequestLog::default(), Instant::now());
+            sent.collect();
+        }
+    }
+    (net, sent)
+}
+
+fn build_verified_index() -> VerifiedAssetIndex {
+    let (index, record) = build_index_record();
+    VerifiedAssetIndex::verify(&record, index).unwrap()
+}
+
+fn build_index_record() -> (Vec<u8>, AssetIndexRecord) {
+    let entry = AssetEntry {
+        path: "/a",
+        len: INDEXED_BYTES.len() as u64,
+        sha256: Sha256::digest(INDEXED_BYTES).into(),
+        size: [0; 2],
+    };
+    let index = encode_asset_index(&[entry]).unwrap();
+    let record = AssetIndexRecord {
+        tlv_total_bytes: 0,
+        index_bytes: index.len() as u32,
+        assets_total_bytes: entry.len,
+        index_sha256: Sha256::digest(&index).into(),
+    };
+    (index, record)
+}
+
 fn build_net() -> (GuestNet, SentCommands) {
     let (client, sent) = build_recording_client();
     let remote = RemoteAddress::parse("nak://127.0.0.1:9/").unwrap();
@@ -1154,6 +1192,87 @@ fn build_answer(len: usize) -> CallResult {
         body_len_hint: len as u32,
         ..CallResult::default()
     }
+}
+
+// Catches a stream of an indexed file that hands the guest bytes past the length of the entry, that goes on after its
+// failing chunk, and a head that announces another length and opens a stream
+#[test]
+fn a_stream_of_an_indexed_file_ends_with_integrity_at_the_first_byte_past_its_length() {
+    let (mut net, sent) = build_indexed_net(true);
+    let ticket = open_stream(&mut net, &sent, 1);
+    submit(&mut net, build_read(2, 1, 200, 64), b"", b"", Vec::new()).unwrap();
+    sent.collect();
+    let log = &mut RequestLog::default();
+    let console = &mut ConsoleLog::default();
+    let past_len = build_chunk(INDEXED_BYTES.len() + 1, true);
+    assert!(net.complete(ticket, past_len, log, console));
+    assert_eq!(sent.collect_cancels(), [ticket]);
+    let end = net.completions().back().unwrap().cqe;
+    assert_eq!(
+        (end.outcome, end.code, end.handle, end.flags & CQE_MORE),
+        (CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_INTEGRITY, 0, 0)
+    );
+    assert_eq!(net.count_stream_records(), 0);
+    assert!(!net.complete(ticket, build_chunk(1, true), log, console));
+
+    let (mut net, sent) = build_indexed_net(true);
+    submit(&mut net, build_open(1, 100, 64), PATH, b"", Vec::new()).unwrap();
+    let ticket = sent.collect().calls[0].0;
+    let other_len = CallResult {
+        body_len_hint: INDEXED_BYTES.len() as u32 + 1,
+        ..build_chunk(2, true)
+    };
+    assert!(net.complete(ticket, other_len, log, console));
+    assert_eq!(sent.collect_cancels(), [ticket]);
+    let head = net.completions()[0].cqe;
+    assert_eq!((head.code, head.handle), (TRANSPORT_ERR_INTEGRITY, 0));
+    assert_eq!(net.count_stream_records(), 0);
+}
+
+// Catches an error of a call held behind the index, which carries no bytes of a file to check, and the result of a call
+// the guest cancelled or of a route reply that the first frame left, which stay held until the index arrives
+#[test]
+fn only_answers_with_bytes_wait_for_the_index_and_a_dropped_call_leaves_none_behind() {
+    let log = &mut RequestLog::default();
+    let console = &mut ConsoleLog::default();
+    let (mut net, sent) = build_indexed_net(false);
+    submit(&mut net, build_call(OP_QUERY, 1, 64), PATH, b"", Vec::new()).unwrap();
+    let second = Sqe {
+        recv_offset: 2000,
+        ..build_call(OP_QUERY, 2, 64)
+    };
+    submit(&mut net, second, PATH, b"", Vec::new()).unwrap();
+    net.start_waiting();
+    let tickets: Vec<u64> = sent.collect().calls.iter().map(|(ticket, _)| *ticket).collect();
+    assert!(net.complete(tickets[0], CallResult::fail(TRANSPORT_ERR_NOT_FOUND), log, console));
+    assert_eq!(collect_outcomes(&net), [CQE_OUTCOME_TRANSPORT_ERROR]);
+    assert!(net.complete(tickets[1], build_answer(INDEXED_BYTES.len()), log, console));
+    assert_eq!((net.completions().len(), net.count_held_results()), (1, 1));
+    submit(&mut net, build_cancel(2, 0), b"", b"", Vec::new()).unwrap();
+    assert_eq!(net.count_held_results(), 0);
+
+    let (mut net, _sent) = build_indexed_net(false);
+    let client = net.origin.as_ref().unwrap().net.clone();
+    net.keep_route_payload(RoutePayload::new(LOAD_TICKET, client, false, false), "/items");
+    assert!(net.complete(LOAD_TICKET, build_answer(4), log, console));
+    assert_eq!(net.count_held_results(), 1);
+    net.end_route_frame(console);
+    assert_eq!(net.count_held_results(), 0);
+}
+
+// Catches a picture of the index that asks for more bytes than its entry lists, or that the network thread does not hash
+#[test]
+fn a_picture_of_the_index_asks_for_the_length_of_its_entry_and_a_digest() {
+    let (mut net, sent) = build_indexed_net(true);
+    let index = build_verified_index();
+    let check = AssetCheck::find(&index, "/a");
+    assert!(net.send_picture_fetch("/a?v=2#top", check, Instant::now()).is_some());
+    let pictures = sent.collect().pictures;
+    let request = &pictures[0].1;
+    assert_eq!(
+        (request.recv_len, request.takes_digest),
+        (INDEXED_BYTES.len() as u32, true)
+    );
 }
 
 #[test]

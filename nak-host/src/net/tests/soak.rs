@@ -150,6 +150,8 @@ impl Soak {
             },
             timeout: CALL_TIMEOUT,
             deadline: Instant::now() + CALL_TIMEOUT,
+            takes_digest: false,
+            renews_deadline: false,
         };
         self.net.call(&self.remote, None, request, ticket);
         let ticket_state = Ticket {
@@ -279,6 +281,8 @@ fn stop_with_orphans(net: NetClient, remote: &RemoteAddress, tickets: Range<u64>
             recv_len: 0,
             timeout: CALL_TIMEOUT,
             deadline: Instant::now() + CALL_TIMEOUT,
+            takes_digest: false,
+            renews_deadline: false,
         };
         net.call(remote, None, request, ticket);
     }

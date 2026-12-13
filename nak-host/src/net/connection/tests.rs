@@ -567,6 +567,8 @@ fn build_call(wire_op: u8, recv_len: u32) -> CallRequest {
         recv_len,
         timeout: LOAD_TIMEOUT,
         deadline: Instant::now() + LOAD_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     }
 }
 

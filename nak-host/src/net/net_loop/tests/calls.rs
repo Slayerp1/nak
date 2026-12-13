@@ -636,6 +636,8 @@ pub(super) fn build_call_job(ticket: u64, wire_op: u8, instance: u64, now: Insta
         recv_len: 64,
         timeout: CALL_TIMEOUT,
         deadline: now + CALL_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     };
     Job::new(ticket, JobKind::from_request(Box::new(request)), "/", now)
 }

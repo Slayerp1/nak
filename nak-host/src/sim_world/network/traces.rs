@@ -403,6 +403,8 @@ pub(super) fn build_call(sim: &SimNet, wire_op: u8, path: &str, timeout: Duratio
         recv_len,
         timeout,
         deadline: sim.now() + timeout,
+        takes_digest: false,
+        renews_deadline: false,
     }
 }
 

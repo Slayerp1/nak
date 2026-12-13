@@ -187,6 +187,8 @@ fn measure_net_busy_retries_of_a_page_of_16_actions() {
                         recv_len: 64,
                         timeout: Duration::from_secs(15),
                         deadline: Instant::now() + Duration::from_secs(15),
+                        takes_digest: false,
+                        renews_deadline: false,
                     };
                     net.call(&remote, None, request, ticket);
                 }
@@ -257,6 +259,8 @@ fn measure_net_an_action_of_16_mib_at_a_round_trip_of_120_ms() {
                 recv_len: 64,
                 timeout: UPLOAD_TIMEOUT,
                 deadline: Instant::now() + UPLOAD_TIMEOUT,
+                takes_digest: false,
+                renews_deadline: false,
             };
             net.call(&path.link, None, request, ticket);
             let result = loads.recv_timeout(UPLOAD_WAIT).expect("the action ends");
@@ -542,6 +546,8 @@ fn send_route_query(net: &NetClient, remote: &RemoteAddress, call_ticket: u64) {
         recv_len: ROUTE_REPLY_BYTES as u32,
         timeout: ROUTE_TIMEOUT,
         deadline: Instant::now() + ROUTE_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     };
     net.call(remote, None, request, call_ticket);
 }
@@ -632,6 +638,8 @@ fn build_picture_query(path: &str) -> CallRequest {
         recv_len: MAX_SQE_RECV_BYTES,
         timeout: PICTURE_TIMEOUT,
         deadline: Instant::now() + PICTURE_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     }
 }
 

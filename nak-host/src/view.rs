@@ -43,6 +43,7 @@ use crate::symbols::{FaultLookup, FrameSymbol, find_fault_symbols, read_fault_sy
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TooltipState;
 use crate::typed_address::{TypedAddress, has_nak_suffix};
+use asset_index::IndexArrival;
 use guest_net::RequestError;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
@@ -51,19 +52,23 @@ use nak_abi::frame::{
     FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
     FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
 };
-use nak_abi::nak_file::{NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char};
+use nak_abi::nak_file::{
+    AssetIndexRecord, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char,
+};
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::{RouteParts, split_route, strip_slug, write_app_route};
+use nak_pack::asset_index::read_asset_index_file;
 use nak_pack::site::{SiteRoute, find_site_route};
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 use path_images::{CopyHeader, CopyTier, HeaderJob, PathImages, is_path_id};
 
+mod asset_index;
 mod guest_net;
 pub mod history;
 
 pub(crate) use guest_net::{CallOrigin, GuestNet, RoutePayload};
-pub use guest_net::{PICTURE_ROW_OP, RequestLog, RequestRow};
+pub use guest_net::{INDEX_ROW_OP, PICTURE_ROW_OP, RequestLog, RequestRow};
 pub(crate) mod image_decodes;
 pub(crate) mod path_images;
 
@@ -350,6 +355,7 @@ impl View {
             sym_hash,
             verify_us,
             prefetches_route: _,
+            asset_index: _,
         } = created;
         let identity = parse_app_identity(&image).map_or_else(
             || PublisherIdentity::unrotated(read_header(&image).pubkey),
@@ -2354,12 +2360,7 @@ impl View {
                 return false;
             }
             (Ok(view), _) => self.replace(view, HistoryWrite::Replace),
-            (Err(error), _) => {
-                self.input = InputState::default();
-                self.solver.clear();
-                self.solve_cache.forget();
-                self.state = ViewState::Failed(ViewError::Load(error));
-            }
+            (Err(error), _) => self.fail_load(error),
         }
         true
     }
@@ -2575,7 +2576,13 @@ impl View {
         if let Some(staged) = self.staged_mut()
             && staged.holds_load_ticket(ticket)
         {
-            return staged.complete_call(ticket, result);
+            let is_answered = staged.complete_call(ticket, result);
+            // An app2 whose asset index failed commits at once, so its banner takes the place of the page before it
+            let has_failed = staged.is_stopped();
+            if has_failed && let Some(pending) = &mut self.pending_load {
+                pending.is_commit_due = true;
+            }
+            return is_answered;
         }
         let ViewSource::Guest(guest) = &mut self.source else {
             return false;
@@ -2592,6 +2599,20 @@ impl View {
         let Some(net) = &mut guest.net else {
             return false;
         };
+        if net.holds_asset_index_ticket(ticket) {
+            let now = Instant::now();
+            match net.accept_asset_index(result, &mut guest.requests, &mut self.console, now) {
+                IndexArrival::Verified => {
+                    if let Some(index) = net.asset_index() {
+                        guest.paths.apply_asset_index(index);
+                    }
+                    self.bind_path_pictures(now);
+                }
+                IndexArrival::Retry => {}
+                IndexArrival::Failed(failure) => self.fail_load(LoadError::AssetIndex(failure)),
+            }
+            return true;
+        }
         net.complete(ticket, result, &mut guest.requests, &mut self.console)
     }
 
@@ -2681,7 +2702,8 @@ impl View {
         let Some(guest) = self.guest() else {
             return false;
         };
-        let has_open_calls = guest.net.as_ref().is_some_and(GuestNet::has_open_calls);
+        let has_open_calls =
+            (guest.net.as_ref()).is_some_and(|net| net.has_open_calls() || net.waits_for_asset_index());
         has_open_calls || guest.paths.has_fetches() || self.has_unsent_completions()
     }
 
@@ -2700,19 +2722,34 @@ impl View {
         }
     }
 
-    /// Returns whether a shown View has a retry whose wait ended, which its next frame starts after its solve.
+    /// Returns whether a shown View has a retry whose wait ended, which its next frame starts after its solve. A query
+    /// of the asset index whose wait ended leaves at once.
     pub fn wake_picture_retries(&mut self, now: Instant) -> bool {
+        if let Some(staged) = self.staged_mut() {
+            staged.wake_picture_retries(now);
+        }
         match &mut self.source {
-            ViewSource::Guest(guest) => guest.paths.wake_due_retries(now) && !self.is_hidden,
+            ViewSource::Guest(guest) => {
+                if let Some(net) = &mut guest.net {
+                    net.wake_index_retry(&mut guest.requests, now);
+                }
+                guest.paths.wake_due_retries(now) && !self.is_hidden
+            }
             _ => false,
         }
     }
 
+    /// The earliest retry of a picture of this View or of a query of the asset index of this View and of app2 behind it.
     pub fn find_picture_retry(&self) -> Option<Instant> {
-        match &self.source {
-            ViewSource::Guest(guest) => guest.paths.find_next_retry(),
+        let staged = self.staged().and_then(View::find_picture_retry);
+        let own = match &self.source {
+            ViewSource::Guest(guest) => {
+                let index_retry = guest.net.as_ref().and_then(GuestNet::find_index_retry);
+                guest.paths.find_next_retry().into_iter().chain(index_retry).min()
+            }
             _ => None,
-        }
+        };
+        own.into_iter().chain(staged).min()
     }
 
     /// Completes expired FIFO calls on this View's guest with `Timeout` and returns `true` when at least one expired.
@@ -2915,19 +2952,34 @@ impl View {
             };
             let image_path = build_app_image_path(folder, slug);
             let created = (read_image_file(&image_path))
-                .and_then(|image| create_instance(&image, None).map(|created| (image, created)));
+                .and_then(|image| create_instance(&image, None).map(|created| (image, created)))
+                .and_then(|(image, created)| {
+                    let index = (created.asset_index.as_ref())
+                        .map(|record| read_asset_index_file(&image_path, record).map_err(LoadError::AssetIndexFile))
+                        .transpose()?;
+                    Ok((image, created, index))
+                });
             match created {
-                Ok((image, created)) => {
+                Ok((image, created, index)) => {
                     let mut view = Self::new(address, image, created, None, KeyStatus::Folder);
                     if let ViewSource::Guest(guest) = &mut view.source {
                         guest.route = guest.address.format_guest_route(slug);
                         let origin = CallOrigin::folder(net.clone(), Arc::from(folder), slug.to_owned());
-                        guest.net = Some(GuestNet::new(Some(origin)));
+                        let mut guest_net = GuestNet::new(Some(origin));
+                        if let Some(index) = index {
+                            guest_net.keep_verified_asset_index(index);
+                        }
+                        guest.net = Some(guest_net);
                         slug.clone_into(&mut guest.slug);
                     }
                     break view;
                 }
-                Err(error @ (LoadError::File(_) | LoadError::TooLarge(_) | LoadError::Verify(_))) => {
+                Err(
+                    error @ (LoadError::File(_)
+                    | LoadError::TooLarge(_)
+                    | LoadError::Verify(_)
+                    | LoadError::AssetIndexFile(_)),
+                ) => {
                     hides_root |= slug.is_empty() && error.needs_newer_nak();
                     let name = image_path
                         .file_name()
@@ -2989,6 +3041,7 @@ impl View {
         })?;
         let created = create_instance(&fetched.body, Some(&fetched.publisher))?;
         let prefetches_route = created.prefetches_route;
+        let asset_index = created.asset_index;
         let key_status = pins.record_load(&remote, &fetched.body)?;
         if let Some(link) = link
             && !fetched.load.is_cached
@@ -3015,6 +3068,9 @@ impl View {
                 CallOrigin::remote(link.net.clone(), remote.clone(), pin, guest.slug().to_owned())
             });
             let mut net = GuestNet::new(origin);
+            if let Some(record) = asset_index {
+                net.fetch_asset_index(record, &mut guest.requests, Instant::now());
+            }
             match route_payload {
                 Some(payload) => net.keep_route_payload(payload, &guest.route),
                 None if !prefetches_route && net.has_origin() => net.hint_route(&guest.route),
@@ -3432,6 +3488,19 @@ impl View {
         }
     }
 
+    // @INVARIANT A failure after the instance started drops it, so a job of it that comes back finds no View and is
+    // dropped as after a close. The pane stays empty behind the banner
+    fn fail_load(&mut self, error: LoadError) {
+        if let ViewSource::Guest(guest) = &mut self.source {
+            guest.instance = InstanceState::Dropped;
+        }
+        self.input = InputState::default();
+        self.solver.clear();
+        self.solve_cache.forget();
+        self.state = ViewState::Failed(ViewError::Load(error));
+        self.end_failed_requests();
+    }
+
     // Runs after a frame enters the solver and after a fetch or a header changed a picture, also while a job is out
     fn bind_path_pictures(&mut self, now: Instant) -> bool {
         let ViewSource::Guest(guest) = &mut self.source else {
@@ -3591,7 +3660,7 @@ impl View {
             }
             Err(error) => {
                 // @INVARIANT A failed reload drops the instance of the old guest, so a job of it that comes back
-                // finds no View and is dropped as after a close
+                // finds no View and is dropped as after a close. Its last frame stays still under the banner
                 if let ViewSource::Guest(guest) = &mut self.source {
                     guest.instance = InstanceState::Dropped;
                 }
@@ -4226,6 +4295,7 @@ pub(crate) struct CreatedInstance {
     sym_hash         : Option<[u8; SYM_HASH_BYTES]>,
     verify_us        : f64,
     prefetches_route : bool,
+    asset_index      : Option<AssetIndexRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4254,6 +4324,7 @@ pub(crate) fn create_instance(
         sym_hash: verified.sym_hash(),
         verify_us,
         prefetches_route: verified.prefetches_route(),
+        asset_index: verified.asset_index(),
     })
 }
 

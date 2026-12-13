@@ -42,13 +42,14 @@ use crate::pipeline::{build_guests, filter_primitives, find_sticky_bar, read_gue
 use crate::renderer::{CLEAR_RGBA, ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
 use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
 use crate::sandbox::test_support::{
-    DATA_PICTURE, NOP, TEST_KEY, TITLE_ADDRESS, build_banded_frame_image, build_extended_frame_image,
-    build_field_steps_image, build_filled_field_image, build_flagged_requesting_frame_image,
-    build_focusing_frame_image, build_holding_frame_image, build_hovering_frame_image, build_listed_image,
-    build_navigating_input_image, build_panic_image, build_redrawing_picture_frame_image, build_repeated_frame_image,
-    build_request, build_requesting_frame_image, build_rotated_key, build_slow_timed_redraw_image,
-    build_static_frame_image, build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, rotate_image, sign_code, signed_image, test_header,
+    DATA_PICTURE, NOP, TEST_KEY, TITLE_ADDRESS, add_asset_index_record, build_banded_frame_image,
+    build_extended_frame_image, build_field_steps_image, build_filled_field_image,
+    build_flagged_requesting_frame_image, build_focusing_frame_image, build_holding_frame_image,
+    build_hovering_frame_image, build_listed_image, build_navigating_input_image, build_panic_image,
+    build_redrawing_picture_frame_image, build_repeated_frame_image, build_request, build_requesting_frame_image,
+    build_rotated_key, build_slow_timed_redraw_image, build_static_frame_image, build_timed_redraw_image,
+    build_waking_frame_image, counted_loop_image, counted_output_loop_image, rotate_image, sign_code, signed_image,
+    test_header,
 };
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_size};
 use crate::screenshot::solve_and_decode_pictures;
@@ -67,7 +68,9 @@ use crate::view::tests::{
     find_pin_failure_button, open_catalog_view, open_path_picture_view, open_path_picture_view_at, open_picture_view,
     open_rodata_picture_view, parse_public_remote, parse_public_remote_with_key,
 };
-use crate::view::{GuestAddress, PIXEL_BUDGET_LINE, SLOW_REDRAW_JOBS, US_PER_SECOND, calculate_hot_frame_instructions};
+use crate::view::{
+    GuestAddress, INDEX_ROW_OP, PIXEL_BUDGET_LINE, SLOW_REDRAW_JOBS, US_PER_SECOND, calculate_hot_frame_instructions,
+};
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, CONTAINER_COL, CONTAINER_ROW,
@@ -87,7 +90,11 @@ use nak_abi::frame::{
 use nak_abi::key;
 use nak_abi::queue::{CQE_OUTCOME_TRANSPORT_ERROR, OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
 use nak_abi::rotation::PublisherIdentity;
-use nak_abi::wire::{TRANSPORT_ERR_BUSY, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_TIMEOUT};
+use nak_abi::wire::{
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
+    TRANSPORT_ERR_TIMEOUT,
+};
+use nak_pack::asset_index::encode_asset_index;
 use nak_transport::Transport;
 use nak_ui::{
     CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width, child_id,
@@ -1257,6 +1264,55 @@ fn back_to_an_entry_of_the_running_app_changes_its_route_and_back_to_a_page_load
     follow(&mut shell, "nak://example.org/other");
     buffers.draw(&mut shell);
     assert!(shell.view(0).has_pending_load() && has_bar(&shell));
+}
+
+// Catches an app behind the page whose asset index fails and that waits for a frame it will not draw, so the page stays
+// on screen over it, and a retry of its index that the window does not wake
+#[test]
+fn an_app_behind_the_page_whose_asset_index_fails_takes_the_screen_with_its_banner() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    FrameBuffers::new().draw(&mut shell);
+    open_through_bar(&mut shell, "nak://example.org/app");
+    let ticket = loads.left.try_recv().expect("a load left").ticket;
+    let index = encode_asset_index(&[]).unwrap();
+    let image = add_asset_index_record(&counted_loop_image(1), &index);
+    let publisher = PublisherIdentity::unrotated(nak_pack::derive_pubkey(&TEST_KEY));
+    let app = Fetched::App(build_fetched_image(image, publisher, "app"));
+    let kind = NetEventKind::Load(Ok(app));
+    loads.answers.send(NetEvent { ticket, kind }).unwrap();
+    shell.apply_loads(1280, 800);
+    assert!(shell.view(0).staged().is_some());
+    let unreachable = loads
+        .left
+        .try_recv()
+        .expect("the idle client fails the query of the index");
+    loads.answers.send(unreachable).unwrap();
+    shell.apply_loads(1280, 800);
+    assert!(shell.view(0).staged().is_some_and(View::is_running));
+    let retry_at = (shell.view(0).find_picture_retry()).expect("the query of the index of the app waits for its retry");
+    shell.view_mut(0).wake_picture_retries(retry_at);
+    let ticket = loads
+        .left
+        .try_recv()
+        .expect("the query of the index leaves again")
+        .ticket;
+    let kind = NetEventKind::Call(CallResult::fail(TRANSPORT_ERR_NOT_FOUND));
+    loads.answers.send(NetEvent { ticket, kind }).unwrap();
+    shell.apply_loads(1280, 800);
+    shell.receive_worker_replies();
+    let view = shell.view(0);
+    assert!(view.staged().is_none() && view.is_stopped());
+    let banner = view.build_banner().expect("the app stopped").text;
+    assert!(
+        banner.ends_with("the server does not serve the asset index that the app signs"),
+        "{banner}"
+    );
+    let rows = view.guest().expect("the app is on screen").requests().rows();
+    let index_codes: Vec<u32> = (rows.iter().filter(|row| row.op == INDEX_ROW_OP))
+        .map(|row| row.code)
+        .collect();
+    assert_eq!(index_codes, [TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND]);
 }
 
 // Catches a second Back while a Back loads that starts the same load again, and Back and Forward buttons that count from

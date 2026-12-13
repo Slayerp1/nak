@@ -145,6 +145,8 @@ fn build_fuzz_request(wire_op: u8, flags: u16, recv_len: u32) -> CallRequest {
         recv_len,
         timeout: LOAD_TIMEOUT,
         deadline: Instant::now() + LOAD_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     }
 }
 

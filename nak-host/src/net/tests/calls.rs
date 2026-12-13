@@ -195,5 +195,7 @@ fn build_call(wire_op: u8, path: &str, recv_len: u32) -> CallRequest {
         recv_len,
         timeout: CALL_TIMEOUT,
         deadline: Instant::now() + CALL_TIMEOUT,
+        takes_digest: false,
+        renews_deadline: false,
     }
 }

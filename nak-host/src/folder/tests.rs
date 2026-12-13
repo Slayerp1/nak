@@ -166,6 +166,8 @@ fn build_request_of(wire_op: u8, path: &str, recv_len: u32, instance: u64) -> Ca
         recv_len,
         timeout: Duration::from_secs(1),
         deadline: Instant::now(),
+        takes_digest: false,
+        renews_deadline: false,
     }
 }
 

@@ -4,6 +4,7 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::asset_index::AssetCheck;
 use super::guest_net::{GuestNet, RequestLog, is_valid_request_path};
 use crate::encoded_images::{
     BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES, build_size_word, parse_header,
@@ -12,9 +13,10 @@ use crate::layout::{LayoutSolver, TargetError};
 use crate::net::CallResult;
 use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR};
 use nak_abi::wire::{
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
-    TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INTEGRITY, TRANSPORT_ERR_INVALID_ARG,
+    TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
 };
+use nak_pack::asset_index::VerifiedAssetIndex;
 use nak_pack::header_walk::{PrefixSize, parse_prefix_size};
 
 pub(crate) const MAX_PICTURE_FETCHES: usize = 16;
@@ -23,6 +25,7 @@ const PATH_GENERATION: u64 = 1 << 63;
 const RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 const REFUSALS: usize = 3;
 const BROKEN_SLOT: (EncodedId, u32) = (EncodedId::BROKEN, 0);
+const INTEGRITY_REASON: &str = "its bytes differ from the SHA-256 that the signed asset index lists";
 
 /// Keyed by the path without its `#fragment`. It lives on the `Guest` beside its `GuestNet`, so a reload, another app
 /// and a closed tab drop it and a route change keeps it.
@@ -102,6 +105,7 @@ impl PathImages {
     ) -> bool {
         self.bind += 1;
         let has_origin = net.is_some_and(GuestNet::has_origin);
+        let index = net.and_then(GuestNet::asset_index);
         let mut seen = 0;
         let has_changed = solver.bind_path_pictures(|target| match target {
             Err(refusal) => {
@@ -109,7 +113,7 @@ impl PathImages {
                 BROKEN_SLOT
             }
             Ok(path) => {
-                let (slot, is_new) = self.find_slot(path, has_origin, log);
+                let (slot, is_new) = self.find_slot(path, has_origin, index, log);
                 seen += usize::from(is_new);
                 slot
             }
@@ -129,6 +133,9 @@ impl PathImages {
         net: &mut GuestNet,
         now: Instant,
     ) {
+        if net.waits_for_asset_index() {
+            return;
+        }
         let pictures = solver.encoded_pictures();
         if !self.tickets.is_empty() {
             let kept: HashSet<u64> = (solver.kept_path_slots().iter())
@@ -172,6 +179,14 @@ impl PathImages {
         };
         if result.outcome == CQE_OUTCOME_OK {
             entry.failures = 0;
+            // The network thread or the folder thread took the SHA-256 of the file as its bytes came
+            let is_broken = (entry.check)
+                .is_some_and(|check| check.len != result.body.len() as u64 || result.sha256 != Some(check.sha256));
+            if is_broken {
+                let len = result.body.len();
+                self.break_generation(generation, INTEGRITY_REASON, log, None, len, TRANSPORT_ERR_INTEGRITY);
+                return true;
+            }
             entry.copy_serial += 1;
             let bytes = Arc::new(result.body);
             let old_len = entry.bytes.replace(Arc::clone(&bytes)).map_or(0, |old| old.len());
@@ -185,7 +200,8 @@ impl PathImages {
                         rebinds = true;
                     }
                     PrefixSize::Refused(broken) => {
-                        self.break_generation(generation, &BrokenImage::from(broken).to_string(), log, None, 0);
+                        let reason = BrokenImage::from(broken).to_string();
+                        self.break_generation(generation, &reason, log, None, 0, 0);
                         return true;
                     }
                     PrefixSize::MoreBytes => {}
@@ -211,7 +227,14 @@ impl PathImages {
             entry.fetch = Fetch::Retry { at: now + wait };
             return false;
         }
-        log.push_picture_failure(&entry.path, result.outcome, result.code, 0);
+        // An indexed picture asks for the length of its entry, so a longer file ends as an oversized answer
+        let is_overrun = entry.check.is_some() && result.code == TRANSPORT_ERR_OVERSIZED;
+        let code = if is_overrun {
+            TRANSPORT_ERR_INTEGRITY
+        } else {
+            result.code
+        };
+        log.push_picture_failure(&entry.path, result.outcome, code, 0);
         entry.size_word = 0;
         entry.fetch = Fetch::Broken;
         true
@@ -233,7 +256,7 @@ impl PathImages {
                 net.cancel_picture_fetch(ticket);
                 self.end_fetch(ticket);
                 let reason = BrokenImage::from(broken).to_string();
-                self.break_generation(generation, &reason, log, None, prefix.len());
+                self.break_generation(generation, &reason, log, None, prefix.len(), 0);
                 true
             }
             PrefixSize::MoreBytes => false,
@@ -259,7 +282,7 @@ impl PathImages {
         let header = match copy.header {
             Ok(header) => header,
             Err(broken) => {
-                self.break_generation(id.generation, &broken.to_string(), log, net, 0);
+                self.break_generation(id.generation, &broken.to_string(), log, net, 0, 0);
                 return true;
             }
         };
@@ -286,7 +309,20 @@ impl PathImages {
         net: Option<&GuestNet>,
     ) {
         if self.entries.contains_key(&id.generation) {
-            self.break_generation(id.generation, &broken.to_string(), log, net, 0);
+            self.break_generation(id.generation, &broken.to_string(), log, net, 0, 0);
+        }
+    }
+
+    /// Gives the pictures bound before the asset index arrived the size and the check of their entries. The size of the
+    /// index wins over the size of the guest while the file is on the way.
+    pub(crate) fn apply_asset_index(&mut self, index: &VerifiedAssetIndex) {
+        for entry in self.entries.values_mut().filter(|entry| entry.fetch != Fetch::Broken) {
+            entry.check = AssetCheck::find(index, &entry.path);
+            if let Some(check) = entry.check
+                && entry.size_word == 0
+            {
+                entry.size_word = build_size_word(check.size);
+            }
         }
     }
 
@@ -429,7 +465,13 @@ impl PathImages {
         mem::take(&mut self.broken_lines)
     }
 
-    fn find_slot(&mut self, path: &str, has_origin: bool, log: &mut RequestLog) -> ((EncodedId, u32), bool) {
+    fn find_slot(
+        &mut self,
+        path: &str,
+        has_origin: bool,
+        index: Option<&VerifiedAssetIndex>,
+        log: &mut RequestLog,
+    ) -> ((EncodedId, u32), bool) {
         let bind = self.bind;
         // A path whose fragment fails the check takes a separate entry under its whole text, so it breaks neither the
         // file of its path nor lets its fragment through
@@ -439,7 +481,7 @@ impl PathImages {
         };
         let generation = match self.generations.get(key) {
             Some(&generation) => generation,
-            None => self.insert_entry(key, has_origin, log),
+            None => self.insert_entry(key, has_origin, index, log),
         };
         #[expect(clippy::expect_used, reason = "the generation of a path is the key of its entry")]
         let entry = self.entries.get_mut(&generation).expect("a path names its entry");
@@ -453,7 +495,13 @@ impl PathImages {
         (slot, is_new)
     }
 
-    fn insert_entry(&mut self, key: &str, has_origin: bool, log: &mut RequestLog) -> u64 {
+    fn insert_entry(
+        &mut self,
+        key: &str,
+        has_origin: bool,
+        index: Option<&VerifiedAssetIndex>,
+        log: &mut RequestLog,
+    ) -> u64 {
         self.last_generation += 1;
         let generation = PATH_GENERATION | self.last_generation;
         let refusal = if !is_valid_request_path(key) {
@@ -466,12 +514,17 @@ impl PathImages {
         if let Some(code) = refusal {
             log.push_picture_failure(key, CQE_OUTCOME_TRANSPORT_ERROR, code, 0);
         }
+        let check = index
+            .filter(|_| refusal.is_none())
+            .and_then(|index| AssetCheck::find(index, key));
+        let size_word = check.map_or(0, |check| build_size_word(check.size));
         self.generations.insert(key.to_owned(), generation);
         self.entries.insert(
             generation,
             PathEntry {
                 path: key.to_owned(),
-                size_word: 0,
+                size_word,
+                check,
                 header: None,
                 bytes_hash: None,
                 is_header_current: false,
@@ -507,7 +560,7 @@ impl PathImages {
         if !is_due {
             return;
         }
-        if let Some(ticket) = net.send_picture_fetch(&entry.path, now) {
+        if let Some(ticket) = net.send_picture_fetch(&entry.path, entry.check, now) {
             entry.fetch = Fetch::InFlight { ticket };
             self.tickets.insert(ticket, generation);
         }
@@ -523,6 +576,7 @@ impl PathImages {
         Some(generation)
     }
 
+    // A `code` of 0 logs the fetch as done, since its bytes arrived and the Host cannot read them
     fn break_generation(
         &mut self,
         generation: u64,
@@ -530,6 +584,7 @@ impl PathImages {
         log: &mut RequestLog,
         net: Option<&GuestNet>,
         read_len: usize,
+        code: u32,
     ) {
         let Some(entry) = self.entries.get_mut(&generation) else {
             return;
@@ -537,7 +592,12 @@ impl PathImages {
         (self.broken_lines).push(format!("the picture of {} is broken, {reason}", entry.path));
         let bytes = entry.bytes.take().map_or(0, |bytes| bytes.len());
         self.copied_bytes -= bytes;
-        log.push_picture_failure(&entry.path, CQE_OUTCOME_OK, 0, bytes.max(read_len) as u64);
+        let outcome = if code == 0 {
+            CQE_OUTCOME_OK
+        } else {
+            CQE_OUTCOME_TRANSPORT_ERROR
+        };
+        log.push_picture_failure(&entry.path, outcome, code, bytes.max(read_len) as u64);
         if let Fetch::InFlight { ticket } = entry.fetch {
             self.tickets.remove(&ticket);
             if let Some(net) = net {
@@ -610,6 +670,8 @@ impl PathImages {
 struct PathEntry {
     path              : String,
     size_word         : u32,
+    /// The length and the SHA-256 of the file from the asset index, which every copy of the file passes.
+    check             : Option<AssetCheck>,
     header            : Option<ImageHeader>,
     bytes_hash        : Option<u64>,
     is_header_current : bool,

@@ -1,4 +1,4 @@
-//! Reader for bare `.nak` images and one-file `.nak` bundles (`[image][index][assets]`). Delimits the image from byte 0
+//! Reader for bare `.nak` images and one-file `.nak` files (`[image][index][assets]`). Delimits the image from byte 0
 //! through its signed [`AssetIndexRecord`] and checks every byte range against the signed lengths before exposing the
 //! image or any asset.
 

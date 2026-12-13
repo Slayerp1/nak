@@ -1,6 +1,6 @@
 //! Packages an `rv32im` ELF32 binary into an Ed25519 signed `.nak` image with its title and description as signed
 //! TLV records, the `.sym` symbol table of its functions and the `.nakidx` index of its assets, whose SHA-256 the signed
-//! image holds, and reads the one-file `.nak` bundle of an image with its index and its assets ([`one_file`]).
+//! image holds, and reads the one-file `.nak` of an image with its index and its assets ([`one_file`]).
 //! Rejects an ELF flagged for compressed instructions or a hardware float ABI and checks every allocatable section VMA
 //! against `SectionLayout`.
 #![warn(clippy::indexing_slicing)]

@@ -57,15 +57,15 @@ const HEADING_STYLE: &str = "1";
 const NAME_STYLE: &str = "32";
 const ERROR_STYLE: &str = "1;91";
 const ANSI_TERMINAL_VARIABLES: [&str; 5] = ["TERM", "WT_SESSION", "COLORTERM", "TERM_PROGRAM", "TERMINAL_EMULATOR"];
-const PACK_FLAGS: [&str; 5] = ["--key", "--out", "--title", "--description", "--assets"];
-const BUNDLE_FLAGS: [&str; 2] = ["--assets", "--out"];
+const PACK_FLAGS: [&str; 6] = ["--key", "--out", "--title", "--description", "--assets", "--one-file"];
 const COPY_CHUNK_BYTES: usize = 1 << 20;
-const BUILD_FLAGS: [&str; 8] = [
+const BUILD_FLAGS: [&str; 9] = [
     "--key",
     "--out",
     "--title",
     "--description",
     "--assets",
+    "--one-file",
     "--manifest-path",
     "--package",
     "--bin",
@@ -94,15 +94,15 @@ fn main() -> ExitCode {
             title,
             description,
             assets,
+            is_one_file,
         }) => {
             let options = PackOptions {
                 title: title.as_deref(),
                 description: description.as_deref(),
                 ..PackOptions::default()
             };
-            write_pack(&elf, &key, &out, options, assets.as_deref())
+            write_pack(&elf, &key, &out, options, assets.as_deref(), is_one_file)
         }
-        Ok(Action::WriteBundle { nak, assets, out }) => write_bundle(&nak, &assets, &out),
         Ok(Action::Build(build)) => build::write_naks(&build),
         Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
         Ok(Action::WriteRotate { key, out }) => write_rotate(&key, &out),
@@ -174,8 +174,10 @@ fn write_pack(
     out_path: &Path,
     options: PackOptions<'_>,
     assets: Option<&Path>,
+    is_one_file: bool,
 ) -> Result<String, String> {
-    check_out_path(out_path)?;
+    let one_file_assets = assets.filter(|_| is_one_file);
+    check_out_path(out_path, one_file_assets.is_some())?;
     let elf = read_file(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
     let key = read_publisher_key(key_path)?;
     let index = assets.map(|folder| read_asset_folder(folder, key_path)).transpose()?;
@@ -186,11 +188,11 @@ fn write_pack(
         ..options
     };
     let packed = pack_with_options(&elf, &key.seed, options).map_err(|e| format!("{}: {e}", elf_path.display()))?;
-    write_packed(&packed, out_path)
+    write_packed(&packed, out_path, one_file_assets)
 }
 
 // @SECURITY A file of the folder with the bytes of the key, a link to it or a copy under a name without `.key`, would
-// be indexed, bundled and served with the app
+// be indexed, copied into the one file and served with the app
 fn read_asset_folder(folder: &Path, key_path: &Path) -> Result<Vec<u8>, String> {
     let index = build_folder_index(folder).map_err(|e| format!("--assets {}: {e}", folder.display()))?;
     let key = read_file(key_path).map_err(|e| format!("cannot read {}: {e}", key_path.display()))?;
@@ -208,28 +210,52 @@ fn read_asset_folder(folder: &Path, key_path: &Path) -> Result<Vec<u8>, String> 
     Ok(index)
 }
 
-fn check_out_path(out_path: &Path) -> Result<(), String> {
+fn check_out_path(out_path: &Path, is_one_file: bool) -> Result<(), String> {
     let beside = [
         (SYM_FILE_SUFFIX, "the symbol table"),
         (ASSET_INDEX_FILE_SUFFIX, "the asset index"),
     ];
     let extension = out_path.extension().unwrap_or_default();
-    match beside
+    if let Some((suffix, file)) = beside
         .into_iter()
         .find(|(suffix, _)| extension.eq_ignore_ascii_case(suffix.trim_start_matches('.')))
     {
-        Some((suffix, file)) => Err(format!(
+        return Err(format!(
             "--out {} cannot end in {suffix}, since pack writes {file} there",
             out_path.display()
-        )),
-        None => Ok(()),
+        ));
     }
+    if !is_one_file {
+        return Ok(());
+    }
+    if !extension.eq_ignore_ascii_case(NAK_FILE_SUFFIX.trim_start_matches('.')) {
+        return Err(format!(
+            "--out {} does not end in {NAK_FILE_SUFFIX}, the suffix of the one file",
+            out_path.display()
+        ));
+    }
+    if out_path.is_dir() {
+        return Err(format!("--out {} is a folder", out_path.display()));
+    }
+    Ok(())
 }
 
-fn write_packed(packed: &Packed, out_path: &Path) -> Result<String, String> {
-    fs::write(out_path, &packed.image).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+// The one file goes first, so a failed copy of the assets leaves the `.sym` and the `.nakidx` of an earlier pack
+// beside the earlier one file they belong to
+fn write_packed(packed: &Packed, out_path: &Path, one_file_assets: Option<&Path>) -> Result<String, String> {
+    let one_file_line = match one_file_assets {
+        Some(folder) => Some(write_one_file(packed, folder, out_path)?),
+        None => {
+            fs::write(out_path, &packed.image).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+            None
+        }
+    };
     let mut report = write_symbol_table(packed, out_path)?;
-    if let Some(line) = write_asset_index(packed.asset_index.as_deref(), out_path)? {
+    let index_beside = packed.asset_index.as_deref().filter(|_| one_file_assets.is_none());
+    for line in one_file_line
+        .into_iter()
+        .chain(write_asset_index(index_beside, out_path)?)
+    {
         report.push('\n');
         report.push_str(&line);
     }
@@ -287,43 +313,16 @@ fn write_asset_index(index: Option<&[u8]>, out_path: &Path) -> Result<Option<Str
 
 // The one file is written beside `out_path` under a dotted name that a folder server skips, and renamed over it once
 // whole, so a failed run leaves an earlier `out_path` as it was and a server that holds it open keeps its bytes
-fn write_bundle(nak_path: &Path, folder: &Path, out_path: &Path) -> Result<String, String> {
-    let has_nak_suffix = (out_path.extension())
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(NAK_FILE_SUFFIX.trim_start_matches('.')));
-    if !has_nak_suffix {
+fn write_one_file(packed: &Packed, folder: &Path, out_path: &Path) -> Result<String, String> {
+    let Some(index) = packed.asset_index.as_deref() else {
         return Err(format!(
-            "--out {} does not end in {NAK_FILE_SUFFIX}, the suffix of the one file",
+            "{}: the image does not bind an asset index",
             out_path.display()
-        ));
-    }
-    if out_path.is_dir() {
-        return Err(format!("--out {} is a folder", out_path.display()));
-    }
-    if fs::canonicalize(out_path).is_ok_and(|out| fs::canonicalize(nak_path).is_ok_and(|nak| nak == out)) {
-        return Err(format!(
-            "--out {} names <nak> itself, which bundle reads",
-            out_path.display()
-        ));
-    }
-    let NakFile { image, assets } = read_nak(nak_path)?;
-    if assets.is_some() {
-        return Err(format!("{}: holds its assets already", nak_path.display()));
-    }
-    let envelope = verify_image(&image)
-        .map_err(|e| format_verify_error(nak_path, e))?
-        .envelope;
-    let Some(record) = envelope.asset_index else {
-        return Err(format!(
-            "{}: does not bind an asset index, pack it with --assets",
-            nak_path.display()
         ));
     };
-    let index_path = build_index_path(nak_path);
-    let index = read_bounded(&index_path, MAX_ASSET_INDEX_BYTES as u64)
-        .map_err(|e| format!("cannot read {}: {e}", index_path.display()))?;
-    let parsed = verify_asset_index(&record, &index).map_err(|e| format!("{}: {e}", index_path.display()))?;
+    let parsed = AssetIndex::parse(index).map_err(|e| format!("--assets {}: {e}", folder.display()))?;
     let partial_path = build_partial_path(out_path);
-    let written = write_one_file(&image, &index, parsed, folder, &partial_path).and_then(|()| {
+    let written = create_one_file(&packed.image, index, parsed, folder, &partial_path).and_then(|()| {
         fs::rename(&partial_path, out_path).map_err(|e| format!("cannot write {}: {e}", out_path.display()))
     });
     if written.is_err() {
@@ -331,18 +330,17 @@ fn write_bundle(nak_path: &Path, folder: &Path, out_path: &Path) -> Result<Strin
     }
     written?;
     Ok(format!(
-        "wrote {} ({} bytes of image, {} assets of {} bytes)",
+        "{}: one file, the index and {} assets of {} bytes after the image",
         out_path.display(),
-        image.len(),
         parsed.len(),
         parsed.assets_total_bytes()
     ))
 }
 
 // Each file opens by the rules `nakd` serves the folder with, goes in the order of the index and is checked against its
-// entry while it is copied, so a file changed after the pack, a link out of the folder or a FIFO does not reach the one
-// file
-fn write_one_file(
+// entry while it is copied, so a file changed after the walk of the folder, a link out of the folder or a FIFO does not
+// reach the one file
+fn create_one_file(
     image: &[u8],
     index: &[u8],
     parsed: AssetIndex<'_>,
@@ -382,7 +380,7 @@ fn write_one_file(
         }
         if len != entry.len || hasher.finalize()[..] != entry.sha256[..] {
             return Err(format!(
-                "{} changed after the pack of the .nakidx, pack the app again",
+                "{} changed while nak-pack read the folder, pack the app again",
                 file_path.display()
             ));
         }
@@ -799,11 +797,7 @@ enum Action {
         title: Option<String>,
         description: Option<String>,
         assets: Option<PathBuf>,
-    },
-    WriteBundle {
-        nak: PathBuf,
-        assets: PathBuf,
-        out: PathBuf,
+        is_one_file: bool,
     },
     Build(Build),
     WriteDelegate(Delegate),
@@ -866,6 +860,7 @@ struct Options {
     title         : Option<String>,
     description   : Option<String>,
     assets        : Option<PathBuf>,
+    is_one_file   : bool,
 
     manifest_path : Option<PathBuf>,
     packages      : Vec<String>,
@@ -893,6 +888,7 @@ impl Options {
             ("--title", self.title.is_some()),
             ("--description", self.description.is_some()),
             ("--assets", self.assets.is_some()),
+            ("--one-file", self.is_one_file),
             ("--server-key", self.server_key.is_some()),
             ("--server-pubkey", self.server_pubkey.is_some()),
             ("--san", !self.sans.is_empty()),
@@ -942,6 +938,11 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
             Some(flag @ "--title") => parse_text(flag, &mut args, &mut options.title),
             Some(flag @ "--description") => parse_text(flag, &mut args, &mut options.description),
             Some(flag @ "--assets") => parse_path(flag, &mut args, &mut options.assets),
+            Some(flag @ "--one-file") if options.is_one_file => Err(format!("cannot pass {flag} more than once")),
+            Some("--one-file") => {
+                options.is_one_file = true;
+                Ok(())
+            }
             Some(flag @ "--server-key") => parse_path(flag, &mut args, &mut options.server_key),
             Some(flag @ "--server-pubkey") => parse_text(flag, &mut args, &mut options.server_pubkey),
             Some(flag @ "--days") => parse_text(flag, &mut args, &mut options.days),
@@ -973,13 +974,12 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
     }
     let mut words = words.into_iter();
     let command = words.next().ok_or(
-        "missing command (expected keygen, pubkey, rotate, pack, bundle, build, delegate, sign-update, endorse, verify, or symbolize)",
+        "missing command (expected keygen, pubkey, rotate, pack, build, delegate, sign-update, endorse, verify, or symbolize)",
     )?;
     let allowed: &[&str] = match command.to_str() {
         Some("keygen" | "pubkey") => &[],
         Some("rotate") => &ROTATE_FLAGS,
         Some("pack") => &PACK_FLAGS,
-        Some("bundle") => &BUNDLE_FLAGS,
         Some("build") => &BUILD_FLAGS,
         Some("delegate") => &DELEGATE_FLAGS,
         Some("sign-update") => &SIGN_UPDATE_FLAGS,
@@ -996,6 +996,9 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
             "{} does not take arguments after {CARGO_ARGS_SEPARATOR}",
             command.display()
         ));
+    }
+    if options.is_one_file && options.assets.is_none() {
+        return Err("--one-file requires --assets <folder>".to_owned());
     }
     let action = match command.to_str() {
         Some("keygen") => Action::WriteKey(words.next().ok_or("keygen requires an output key file path")?),
@@ -1014,13 +1017,9 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
                 title: options.title,
                 description: options.description,
                 assets: options.assets,
+                is_one_file: options.is_one_file,
             }
         }
-        Some("bundle") => Action::WriteBundle {
-            nak: words.next().ok_or("bundle requires a .nak path")?,
-            assets: options.assets.ok_or("bundle requires --assets <folder>")?,
-            out: options.out.ok_or("bundle requires --out <nak>")?,
-        },
         Some("build") => {
             validate_metadata_flag("--title", options.title.as_deref(), MAX_TITLE_BYTES)?;
             validate_metadata_flag("--description", options.description.as_deref(), MAX_DESCRIPTION_BYTES)?;
@@ -1051,6 +1050,7 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
                 title: options.title,
                 description: options.description,
                 assets: options.assets,
+                is_one_file: options.is_one_file,
                 cargo_args,
             })
         }
@@ -1270,11 +1270,6 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {}                 Write <nak>, its .nakidx and the files of --assets into one .nak file at --out",
-        name("bundle")
-    );
-    let _ = writeln!(
-        help,
         "  {}                  Run cargo build for the guest target and pack each binary into a .nak beside its Cargo.toml",
         name("build")
     );
@@ -1321,8 +1316,13 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {} <folder>      Asset folder indexed into <nak>.nakidx and bound to the signed image, and copied by bundle",
+        "  {} <folder>      Asset folder whose index the signed image binds, written to <nak>.nakidx or into <nak> with --one-file",
         name("--assets")
+    );
+    let _ = writeln!(
+        help,
+        "  {}             Write <nak> as one file of the image, its index and the files of --assets",
+        name("--one-file")
     );
     let _ = writeln!(
         help,
@@ -1407,13 +1407,12 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{assets} <folder>]\n  nak-pack {bundle} <nak> {assets} <folder> {out} <nak>\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{assets} <folder>] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]]\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
         rotate = name("rotate"),
         pack = name("pack"),
-        bundle = name("bundle"),
         build_command = name("build"),
         delegate = name("delegate"),
         sign_update = name("sign-update"),
@@ -1425,6 +1424,7 @@ fn format_usage(has_colors: bool) -> String {
         title = name("--title"),
         description = name("--description"),
         assets = name("--assets"),
+        one_file = name("--one-file"),
         server_key = name("--server-key"),
         server_pubkey = name("--server-pubkey"),
         san = name("--san"),
@@ -1487,6 +1487,7 @@ mod tests {
         write_signed_message,
     };
     use nak_abi::update::{MAX_CHANGELOG_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion, UpdateEndorsement, UpdateError};
+    use nak_pack::asset_index::build_folder_index;
     use nak_pack::{
         PackError, PackOptions, Packed, PublisherKeyFile, UpdateBuildError, UpdateFile, build_endorsement,
         build_rotated_key_file, build_unsigned_update, derive_pubkey, format_build_id, format_pubkey_hex,
@@ -1581,11 +1582,32 @@ mod tests {
         [bytemuck::bytes_of(&header), &code, tlv].concat()
     }
 
+    fn link_folder(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        let output = process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        #[cfg(windows)]
+        assert!(output.status.success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    fn unlink_folder(link: &Path) {
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+    }
+
     #[test]
     fn the_key_and_the_out_go_in_any_order_and_only_once() {
         assert!(matches!(
             parse(&["pack", "a.elf", "--out", "a.nak", "--key", "dev.key"]),
-            Ok(Action::WritePack { elf, key, out, title: None, description: None, assets: None })
+            Ok(Action::WritePack { elf, key, out, title: None, description: None, assets: None, is_one_file: false })
                 if elf.as_os_str() == "a.elf" && key.as_os_str() == "dev.key" && out.as_os_str() == "a.nak"
         ));
         assert!(matches!(
@@ -1819,7 +1841,7 @@ mod tests {
             symbol_table: Some(SYMBOL_TABLE.to_owned()),
             asset_index: None,
         };
-        let line = write_packed(&with_symbols, &nak.0).unwrap();
+        let line = write_packed(&with_symbols, &nak.0, None).unwrap();
         assert!(
             line.ends_with(&format!("and {} (1 symbols)", sym.0.display())),
             "{line}"
@@ -1836,7 +1858,7 @@ mod tests {
             nak.0.display(),
             sym.0.display()
         );
-        assert_eq!(write_packed(&without_symbols, &nak.0), Ok(removed));
+        assert_eq!(write_packed(&without_symbols, &nak.0, None), Ok(removed));
         assert!(!sym.0.exists());
         assert!(verify_nak(&nak.0, None).is_ok());
         let without = format!(
@@ -1844,7 +1866,68 @@ mod tests {
             nak.0.display(),
             sym.0.display()
         );
-        assert_eq!(write_packed(&without_symbols, &nak.0), Ok(without));
+        assert_eq!(write_packed(&without_symbols, &nak.0, None), Ok(without));
+    }
+
+    // Catches a copy into the one file that takes a file changed, swapped for a link out of the folder or for a FIFO
+    // after the walk of the folder, and a failed copy that leaves a partial file, a new `.sym` or a changed earlier one file
+    #[test]
+    fn a_one_file_refuses_a_file_swapped_after_the_walk_and_keeps_the_earlier_one_file() {
+        let root = TempFolder::new("one-file-swapped");
+        let dist = root.0.join("dist");
+        fs::create_dir_all(dist.join("photos")).unwrap();
+        fs::write(dist.join("notes.txt"), b"plain text").unwrap();
+        fs::write(dist.join("photos").join("a.txt"), b"a photo").unwrap();
+        let packed = Packed {
+            image: build_image(Some(SYMBOL_TABLE)),
+            symbol_table: Some(SYMBOL_TABLE.to_owned()),
+            asset_index: Some(build_folder_index(&dist).unwrap()),
+        };
+        let out = root.0.join("site.nak");
+        let sym = root.0.join("site.sym");
+        fs::write(&out, b"an earlier one file").unwrap();
+        let assert_refused = |reason: &str| {
+            let refused = write_packed(&packed, &out, Some(&dist)).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+            assert_eq!(fs::read(&out).unwrap(), b"an earlier one file");
+            assert!(!sym.exists());
+            let names: Vec<_> = (fs::read_dir(&root.0).unwrap().flatten())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(names.iter().all(|name| !name.ends_with(".partial")), "{names:?}");
+        };
+
+        fs::write(dist.join("notes.txt"), b"plain text, changed").unwrap();
+        assert_refused("notes.txt changed while nak-pack read the folder");
+        fs::write(dist.join("notes.txt"), b"plain text").unwrap();
+
+        let outside = root.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("a.txt"), b"a photo").unwrap();
+        fs::rename(dist.join("photos"), root.0.join("photos-moved")).unwrap();
+        link_folder(&outside, &dist.join("photos"));
+        assert_refused("is not a file of the folder by the rules nakd serves it with");
+        unlink_folder(&dist.join("photos"));
+        fs::rename(root.0.join("photos-moved"), dist.join("photos")).unwrap();
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(dist.join("notes.txt")).unwrap();
+            let status = process::Command::new("mkfifo")
+                .arg(dist.join("notes.txt"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_refused("not a regular file");
+            fs::remove_file(dist.join("notes.txt")).unwrap();
+            fs::write(dist.join("notes.txt"), b"plain text").unwrap();
+        }
+
+        let line = write_packed(&packed, &out, Some(&dist)).unwrap();
+        assert!(line.contains("one file, the index and 2 assets"), "{line}");
+        assert_eq!(fs::read_to_string(&sym).unwrap(), SYMBOL_TABLE);
+        let one = fs::read(&out).unwrap();
+        assert!(one.ends_with(b"plain texta photo"));
     }
 
     // Catches a reader that takes an index length a Host would refuse to fetch, below the head of an index or past its
@@ -1879,7 +1962,14 @@ mod tests {
         fs::write(&key.0, PUBLISHER_KEY).unwrap();
         for name in ["out-sym.sym", "out-sym.SyM"] {
             let out = TempFile::new(name);
-            let refused = write_pack(Path::new("absent.elf"), &key.0, &out.0, PackOptions::default(), None);
+            let refused = write_pack(
+                Path::new("absent.elf"),
+                &key.0,
+                &out.0,
+                PackOptions::default(),
+                None,
+                false,
+            );
             let expected = format!(
                 "--out {} cannot end in .sym, since pack writes the symbol table there",
                 out.0.display()
@@ -2270,7 +2360,7 @@ mod tests {
             ("rotate", write_rotate(&cut.0, &out.0).err()),
             (
                 "pack",
-                write_pack(&elf.0, &cut.0, &out.0, PackOptions::default(), None).err(),
+                write_pack(&elf.0, &cut.0, &out.0, PackOptions::default(), None, false).err(),
             ),
             (
                 "delegate",

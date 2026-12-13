@@ -23,12 +23,14 @@ pub(crate) struct Build {
     pub(crate) title         : Option<String>,
     pub(crate) description   : Option<String>,
     pub(crate) assets        : Option<PathBuf>,
+    pub(crate) is_one_file   : bool,
     pub(crate) cargo_args    : Vec<OsString>,
 }
 
 pub(crate) fn write_naks(build: &Build) -> Result<String, String> {
+    let one_file_assets = build.assets.as_deref().filter(|_| build.is_one_file);
     if let Some(out) = &build.out {
-        check_out_path(out)?;
+        check_out_path(out, one_file_assets.is_some())?;
     }
     let key = read_publisher_key(&build.key)?;
     let manifest_path = build.manifest_path.as_deref().map(resolve_manifest_path).transpose()?;
@@ -60,7 +62,7 @@ pub(crate) fn write_naks(build: &Build) -> Result<String, String> {
     }
     let mut lines = Vec::with_capacity(packs.len());
     for pack in &packs {
-        match write_packed(&pack.packed, &pack.out) {
+        match write_packed(&pack.packed, &pack.out, one_file_assets) {
             Ok(line) => lines.push(line),
             Err(error) if lines.is_empty() => return Err(error),
             Err(error) => return Err(format!("{error}\n{}", lines.join("\n"))),

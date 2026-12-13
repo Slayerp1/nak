@@ -1,5 +1,5 @@
 //! The end-to-end tests of `nak-pack build`, of the `app_id` that `nak-pack pack` writes for an ELF without one, and of
-//! the asset index of `pack --assets` and of the one file of `bundle`. The real binary runs cargo on temporary crates in
+//! the asset index of `pack --assets` and of the one file of `--one-file`. The real binary runs cargo on temporary crates in
 //! the form of the Rust template and on the guests workspace, and signs what cargo builds.
 #![allow(
     clippy::expect_used,
@@ -428,11 +428,12 @@ fn pack_with_assets_writes_the_index_of_the_folder_beside_the_image_and_verify_c
 }
 
 // Catches a one file whose image is not the bare `.nak` byte for byte, assets out of the order of the index or with a gap,
-// a verify that reads the index and the assets as records of the image, a cut file, bytes after the assets, a changed
-// signed length or a changed asset that verify accepts, and a bundle of a folder that changed after the pack
+// a `.nakidx` left beside it, a build that writes another one file than pack, a verify that reads the index and the assets
+// as records of the image, a cut file, bytes after the assets, a changed signed length or a changed asset that verify
+// accepts, a refused run that changes an earlier one file, and a link out of the folder that reaches the one file
 #[test]
-fn bundle_writes_the_image_its_index_and_its_assets_into_one_file_that_verify_checks() {
-    let root = TempFolder::new("bundle");
+fn pack_and_build_with_one_file_write_the_image_its_index_and_its_assets_into_one_file_that_verify_checks() {
+    let root = TempFolder::new("one-file");
     write_key(&root.0.join("my.key"));
     let dist = root.0.join("dist");
     let images = find_workspace().join("nak-host").join("test-images");
@@ -441,28 +442,6 @@ fn bundle_writes_the_image_its_index_and_its_assets_into_one_file_that_verify_ch
     }
     write_file(&dist, "notes.txt", b"plain text");
     build_hello_elf(&root.0);
-    write_file(&dist, "publisher.bin", &fs::read(root.0.join("my.key")).unwrap());
-    let with_key = run_nak_pack(
-        &root.0,
-        &[
-            "pack",
-            "hello.elf",
-            "--key",
-            "my.key",
-            "--out",
-            "app.nak",
-            "--assets",
-            "dist",
-        ],
-    );
-    assert_eq!(with_key.status.code(), Some(1));
-    let refusal = stderr_of(&with_key);
-    assert!(
-        refusal.contains("/publisher.bin holds the bytes of the publisher key"),
-        "{refusal}"
-    );
-    assert!(!root.0.join("app.nak").exists());
-    fs::remove_file(dist.join("publisher.bin")).unwrap();
     let pack = [
         "pack",
         "hello.elf",
@@ -474,10 +453,22 @@ fn bundle_writes_the_image_its_index_and_its_assets_into_one_file_that_verify_ch
         "dist",
     ];
     assert_success(&run_nak_pack(&root.0, &pack));
-    let bundle = ["bundle", "app.nak", "--assets", "dist", "--out", "site.nak"];
-    let bundled = run_nak_pack(&root.0, &bundle);
-    assert_success(&bundled);
-    assert!(stdout_of(&bundled).contains("4 assets"), "{}", stdout_of(&bundled));
+    let one_file = [
+        "pack",
+        "hello.elf",
+        "--key",
+        "my.key",
+        "--out",
+        "site.nak",
+        "--assets",
+        "dist",
+        "--one-file",
+    ];
+    fs::write(root.0.join("site.nakidx"), b"the index of an earlier pack").unwrap();
+    let packed = run_nak_pack(&root.0, &one_file);
+    assert_success(&packed);
+    assert!(stdout_of(&packed).contains("4 assets"), "{}", stdout_of(&packed));
+    assert!(!root.0.join("site.nakidx").exists());
 
     let image = fs::read(root.0.join("app.nak")).unwrap();
     let index_bytes = fs::read(root.0.join("app.nakidx")).unwrap();
@@ -496,6 +487,9 @@ fn bundle_writes_the_image_its_index_and_its_assets_into_one_file_that_verify_ch
         assets = after;
     }
     assert!(assets.is_empty());
+    assert_success(&run_hello_build(&root.0, "built.nak", true));
+    assert!(!root.0.join("built.nakidx").exists());
+    assert_eq!(fs::read(root.0.join("built.nak")).unwrap(), one);
     let verified = run_nak_pack(&root.0, &["verify", "site.nak"]);
     assert_success(&verified);
     assert!(
@@ -531,91 +525,97 @@ fn bundle_writes_the_image_its_index_and_its_assets_into_one_file_that_verify_ch
     }
 
     fs::write(root.0.join("site.nak"), b"an earlier one file").unwrap();
-    assert_success(&run_nak_pack(&root.0, &bundle));
+    assert_success(&run_nak_pack(&root.0, &one_file));
     assert_eq!(fs::read(root.0.join("site.nak")).unwrap(), one);
-    let again = run_nak_pack(
-        &root.0,
-        &["bundle", "site.nak", "--assets", "dist", "--out", "again.nak"],
-    );
-    assert_eq!(again.status.code(), Some(1));
-    assert!(
-        stderr_of(&again).contains("holds its assets already"),
-        "{}",
-        stderr_of(&again)
-    );
+    let usage_errors = [
+        (
+            &[
+                "pack",
+                "hello.elf",
+                "--key",
+                "my.key",
+                "--out",
+                "site.nak",
+                "--one-file",
+            ][..],
+            "--one-file requires --assets <folder>",
+        ),
+        (
+            &["verify", "site.nak", "--one-file"][..],
+            "verify does not take --one-file",
+        ),
+    ];
+    for (args, reason) in usage_errors {
+        let refused = run_nak_pack(&root.0, args);
+        assert_eq!(refused.status.code(), Some(2), "{reason}");
+        assert!(stderr_of(&refused).contains(reason), "{}", stderr_of(&refused));
+    }
     fs::create_dir(root.0.join("folder.nak")).unwrap();
     let out_refusals = [("site.bin", "does not end in .nak"), ("folder.nak", "is a folder")];
     for (out, reason) in out_refusals {
-        let refused = run_nak_pack(&root.0, &["bundle", "app.nak", "--assets", "dist", "--out", out]);
+        let mut args = one_file;
+        args[5] = out;
+        let refused = run_nak_pack(&root.0, &args);
         assert_eq!(refused.status.code(), Some(1), "{out}");
         assert!(stderr_of(&refused).contains(reason), "{}", stderr_of(&refused));
     }
     assert!(!root.0.join("site.bin").exists());
     assert!(root.0.join("folder.nak").is_dir());
 
+    write_file(&dist, "publisher.bin", &fs::read(root.0.join("my.key")).unwrap());
+    for args in [&pack[..], &one_file[..]] {
+        let with_key = run_nak_pack(&root.0, args);
+        assert_eq!(with_key.status.code(), Some(1));
+        let refusal = stderr_of(&with_key);
+        assert!(
+            refusal.contains("/publisher.bin holds the bytes of the publisher key"),
+            "{refusal}"
+        );
+    }
+    assert_eq!(fs::read(root.0.join("app.nak")).unwrap(), image);
+    assert_eq!(fs::read(root.0.join("site.nak")).unwrap(), one);
+    fs::remove_file(dist.join("publisher.bin")).unwrap();
+
     let outside = root.0.join("outside");
     copy_folder(&dist.join("photos"), &outside);
     fs::rename(dist.join("photos"), root.0.join("photos-moved")).unwrap();
     link_folder(&outside, &dist.join("photos"));
-    let linked = run_nak_pack(&root.0, &bundle);
-    assert_eq!(linked.status.code(), Some(1));
-    assert!(
-        stderr_of(&linked).contains("is not a file of the folder by the rules nakd serves it with"),
-        "{}",
-        stderr_of(&linked)
-    );
-    assert_eq!(fs::read(root.0.join("site.nak")).unwrap(), one);
+    let linked = run_nak_pack(&root.0, &one_file);
+    assert_success(&linked);
+    assert!(stdout_of(&linked).contains("2 assets"), "{}", stdout_of(&linked));
+    assert_success(&run_nak_pack(&root.0, &["verify", "site.nak"]));
     unlink_folder(&dist.join("photos"));
     fs::rename(root.0.join("photos-moved"), dist.join("photos")).unwrap();
-
-    write_file(&dist, "notes.txt", b"plain text, changed");
-    fs::write(root.0.join("changed.nak"), b"an earlier one file").unwrap();
-    let changed = run_nak_pack(
-        &root.0,
-        &["bundle", "app.nak", "--assets", "dist", "--out", "changed.nak"],
-    );
-    assert_eq!(changed.status.code(), Some(1));
-    assert!(
-        stderr_of(&changed).contains("changed after the pack"),
-        "{}",
-        stderr_of(&changed)
-    );
-    assert_eq!(fs::read(root.0.join("changed.nak")).unwrap(), b"an earlier one file");
     let partials = (fs::read_dir(&root.0).unwrap().flatten())
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".partial"))
         .count();
     assert_eq!(partials, 0);
 }
 
-// Catches a reader of `.nak` files and a copy of an asset that open a FIFO and wait on it for a writer
+// Catches a walk of the asset folder and a reader of `.nak` files that open a FIFO and wait on it for a writer
 #[cfg(unix)]
 #[test]
-fn verify_and_bundle_refuse_a_fifo_without_waiting_on_it() {
-    let root = TempFolder::new("bundle-fifo");
+fn pack_with_one_file_leaves_a_fifo_out_and_verify_refuses_one_without_waiting_on_it() {
+    let root = TempFolder::new("one-file-fifo");
     write_key(&root.0.join("my.key"));
     let dist = root.0.join("dist");
     write_file(&dist, "notes.txt", b"plain text");
     build_hello_elf(&root.0);
-    let pack = [
+    make_fifo(&dist.join("pipe.txt"));
+    let one_file = [
         "pack",
         "hello.elf",
         "--key",
         "my.key",
         "--out",
-        "app.nak",
+        "site.nak",
         "--assets",
         "dist",
+        "--one-file",
     ];
-    assert_success(&run_nak_pack(&root.0, &pack));
-    fs::remove_file(dist.join("notes.txt")).unwrap();
-    make_fifo(&dist.join("notes.txt"));
-    let bundled = run_nak_pack(&root.0, &["bundle", "app.nak", "--assets", "dist", "--out", "site.nak"]);
-    assert_eq!(bundled.status.code(), Some(1));
-    assert!(
-        stderr_of(&bundled).contains("not a regular file"),
-        "{}",
-        stderr_of(&bundled)
-    );
+    let packed = run_nak_pack(&root.0, &one_file);
+    assert_success(&packed);
+    assert!(stdout_of(&packed).contains("1 assets"), "{}", stdout_of(&packed));
     make_fifo(&root.0.join("pipe.nak"));
     let verified = run_nak_pack(&root.0, &["verify", "pipe.nak"]);
     assert_eq!(verified.status.code(), Some(1));
@@ -723,28 +723,32 @@ fn read_hello_source() -> String {
 // Builds the hello guest of the guests workspace into `built.nak` with the assets of `dist`, and copies its ELF into
 // `folder` as `hello.elf`
 fn build_hello_elf(folder: &Path) {
+    assert_success(&run_hello_build(folder, "built.nak", false));
     let guests = find_workspace().join("guests");
-    let manifest = guests.join("Cargo.toml");
-    let output = run_nak_pack(
-        folder,
-        &[
-            "build",
-            "--manifest-path",
-            manifest.to_str().unwrap(),
-            "-p",
-            "hello",
-            "--key",
-            "my.key",
-            "--out",
-            "built.nak",
-            "--assets",
-            "dist",
-            "--",
-            "--offline",
-        ],
-    );
-    assert_success(&output);
     fs::copy(guests.join(GUEST_ELF_FOLDER).join("hello"), folder.join("hello.elf")).unwrap();
+}
+
+// Runs `build` of the hello guest of the guests workspace into `out` with the assets of `dist`
+fn run_hello_build(folder: &Path, out: &str, is_one_file: bool) -> Output {
+    let manifest = find_workspace().join("guests").join("Cargo.toml");
+    let mut args = vec![
+        "build",
+        "--manifest-path",
+        manifest.to_str().unwrap(),
+        "-p",
+        "hello",
+        "--key",
+        "my.key",
+        "--out",
+        out,
+        "--assets",
+        "dist",
+    ];
+    if is_one_file {
+        args.push("--one-file");
+    }
+    args.extend(["--", "--offline"]);
+    run_nak_pack(folder, &args)
 }
 
 // Writes `bytes` to `path` under `folder` and gives their SHA-256

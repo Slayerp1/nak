@@ -417,7 +417,7 @@ fn one_site_reads_the_same_from_its_folder_and_its_one_file_on_the_disk_and_thro
 }
 
 // Packs the `one_file` guest with a folder of a picture, a note and a file past three stream chunks through the real
-// `nak-pack`, then writes its one file with `bundle`
+// `nak-pack`, once with `app.nakidx` beside `app.nak` and once into the one file `site.nak`
 fn pack_one_file(name: &str) -> PackedApp {
     build_guests();
     let dir = TempDir::create(name);
@@ -443,11 +443,18 @@ fn pack_one_file(name: &str) -> PackedApp {
         "dist",
     ];
     run_nak_pack(nak_pack, &dir.path, &pack);
-    run_nak_pack(
-        nak_pack,
-        &dir.path,
-        &["bundle", "app.nak", "--assets", "dist", "--out", "site.nak"],
-    );
+    let one_file = [
+        "pack",
+        "one_file.elf",
+        "--key",
+        "dev.key",
+        "--out",
+        "site.nak",
+        "--assets",
+        "dist",
+        "--one-file",
+    ];
+    run_nak_pack(nak_pack, &dir.path, &one_file);
     PackedApp { dir, picture, data }
 }
 

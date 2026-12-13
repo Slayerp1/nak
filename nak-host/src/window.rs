@@ -92,6 +92,7 @@ pub struct App {
     fixed_scale_permille      : Option<u16>,
     resize_run                : Option<ResizeRun>,
     resize_frame_size         : Option<PhysicalSize<u32>>,
+    size_move_hold            : SizeMoveHold,
     resizes                   : u64,
 
     measure_startup           : bool,
@@ -141,6 +142,7 @@ impl App {
             fixed_scale_permille,
             resize_run: None,
             resize_frame_size: None,
+            size_move_hold: SizeMoveHold::default(),
             resizes: 0,
             measure_startup,
             measure_resize,
@@ -305,7 +307,9 @@ impl ApplicationHandler for App {
             AppliedLoads::CallAnswers => self.request_redraw(),
             AppliedLoads::Unchanged => {}
         }
-        self.release_paced_redraw(Instant::now());
+        let now = Instant::now();
+        self.release_paced_redraw(now);
+        self.release_size_move_redraw(now);
     }
 
     // Windows repeats only the key pressed last, so a held Esc is timed by the event loop
@@ -318,6 +322,7 @@ impl ApplicationHandler for App {
             self.request_arrival_redraw();
         }
         self.release_paced_redraw(now);
+        self.release_size_move_redraw(now);
         let held_wake = self.draw_held_redraw(event_loop, now);
         let pacer_wake = self.pacer.find_wake_time();
         let resize_wake = self.advance_resize_run(event_loop, now);
@@ -474,6 +479,7 @@ impl App {
             // The size loop moves the border once this handler returns, so a wait after the present moves it once per refresh
             if desktop::is_in_size_move() && self.is_pacing() {
                 self.pacer.wait_for_tick(Instant::now());
+                self.size_move_hold.restart(Instant::now());
             }
         } else {
             self.request_redraw();
@@ -482,6 +488,7 @@ impl App {
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop, kind: FrameKind) -> Result<(), String> {
         let frame_started = Instant::now();
+        self.clear_size_move_hold();
         let is_on_tick = self.pacer.take_frame_on_tick();
         self.resize_frame_size = None;
         self.shell.advance_autoscroll(frame_started);
@@ -631,6 +638,9 @@ impl App {
             self.pacer.mark_presented(monitor, refresh_period, Instant::now());
         }
         self.resize_frame_size = (kind == FrameKind::Resize).then_some(frame_size);
+        if kind == FrameKind::Resize && desktop::is_in_size_move() {
+            self.size_move_hold.start(Instant::now(), refresh_period);
+        }
     }
 
     fn finish_presented_frame(&mut self, event_loop: &ActiveEventLoop, frame_size: PhysicalSize<u32>) {
@@ -848,7 +858,14 @@ impl App {
     // A redraw of a pointer move, a wheel step, a timer or an animation waits for the vertical blank while the last present
     // is younger than one period, so a stream of them presents once per refresh
     fn request_redraw(&mut self) {
-        if !self.is_pacing() || self.pacer.request_paced(Instant::now()) {
+        let now = Instant::now();
+        if let Some(delay) = self.size_move_hold.find_hold_time(now, desktop::is_in_size_move())
+            && self.arm_size_move_timer(delay)
+        {
+            self.size_move_hold.has_redraw = true;
+            return;
+        }
+        if !self.is_pacing() || self.pacer.request_paced(now) {
             self.enqueue_window_redraw();
         }
     }
@@ -876,6 +893,40 @@ impl App {
     fn release_paced_redraw(&mut self, now: Instant) {
         if self.pacer.release_redraw(now) {
             self.enqueue_window_redraw();
+        }
+    }
+
+    // A timer that fires early arms again, and a timer that Windows refuses lets the redraw go at once
+    fn release_size_move_redraw(&mut self, now: Instant) {
+        let is_in_size_move = desktop::is_in_size_move();
+        if self.size_move_hold.take_due_redraw(now, is_in_size_move) {
+            self.cancel_size_move_timer();
+            self.request_redraw();
+        } else if self.size_move_hold.has_redraw
+            && let Some(delay) = self.size_move_hold.find_hold_time(now, is_in_size_move)
+            && !self.arm_size_move_timer(delay)
+        {
+            self.size_move_hold.clear();
+            self.request_redraw();
+        }
+    }
+
+    fn clear_size_move_hold(&mut self) {
+        self.size_move_hold.clear();
+        self.cancel_size_move_timer();
+    }
+
+    fn arm_size_move_timer(&self, delay: Duration) -> bool {
+        (self.window.as_ref())
+            .and_then(|window| window.window_handle().ok())
+            .is_some_and(|handle| desktop::arm_size_move_timer(handle.as_raw(), delay))
+    }
+
+    fn cancel_size_move_timer(&self) {
+        if let Some(window) = &self.window
+            && let Ok(handle) = window.window_handle()
+        {
+            desktop::cancel_size_move_timer(handle.as_raw());
         }
     }
 
@@ -1148,6 +1199,50 @@ impl HeldRedraw {
         } else {
             due + self.refresh_period / QUARTER_DIVISOR
         })
+    }
+}
+
+// The size loop of Windows moves the border to the next size once the frame of the last one returns, and a present
+// between the two holds that size back for a refresh on FIFO, which halves the rate of a resize. A redraw that a size did
+// not ask for waits for the frame of the next size, or for one refresh after the last one when the hand rests
+#[derive(Default)]
+struct SizeMoveHold {
+    until: Option<Instant>,
+    refresh_period: Duration,
+    has_redraw: bool,
+}
+
+impl SizeMoveHold {
+    fn start(&mut self, now: Instant, refresh_period: Duration) {
+        self.until = Some(now + refresh_period);
+        self.refresh_period = refresh_period;
+    }
+
+    // MAILBOX waits for its tick after the present, so its refresh counts from the end of that wait
+    fn restart(&mut self, now: Instant) {
+        if self.until.is_some() {
+            self.until = Some(now + self.refresh_period);
+        }
+    }
+
+    // Returns how long a redraw asked at `now` waits, and none for a redraw that goes at once
+    fn find_hold_time(&self, now: Instant, is_in_size_move: bool) -> Option<Duration> {
+        let until = self.until.filter(|_| is_in_size_move)?;
+        (now < until).then(|| until - now)
+    }
+
+    // A due redraw ends the hold, so the frames after it go at the rate of the screen until the next size
+    fn take_due_redraw(&mut self, now: Instant, is_in_size_move: bool) -> bool {
+        let is_due = self.has_redraw && self.find_hold_time(now, is_in_size_move).is_none();
+        if is_due {
+            self.clear();
+        }
+        is_due
+    }
+
+    fn clear(&mut self) {
+        self.until = None;
+        self.has_redraw = false;
     }
 }
 
@@ -1497,6 +1592,42 @@ mod tests {
         let shown = start + UNLOCKED_ANSWER_LIMIT / 2;
         assert_eq!(held.find_draw_time(true, shown), Some(shown));
         assert_eq!(held.find_draw_time(true, start + UNLOCKED_ANSWER_LIMIT), None);
+    }
+
+    // Catches a redraw that draws between two sizes of a drag, one held past a refresh while the hand rests or past the end
+    // of the size loop, a move of the window by its title bar that holds a redraw, frames after a rest that wait for a
+    // size, and a refresh of MAILBOX counted from the present that ends before its tick.
+    #[test]
+    fn a_redraw_in_the_size_loop_waits_for_the_next_size_or_one_refresh() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let period = Duration::from_millis(8);
+        let mut hold = SizeMoveHold::default();
+        assert_eq!(hold.find_hold_time(start, true), None);
+
+        hold.start(start, period);
+        assert_eq!(hold.find_hold_time(at(1), true), Some(Duration::from_millis(7)));
+        assert_eq!(hold.find_hold_time(at(1), false), None);
+        hold.has_redraw = true;
+        hold.clear();
+        assert!(!hold.take_due_redraw(at(9), true));
+
+        hold.start(at(10), period);
+        hold.has_redraw = true;
+        assert!(!hold.take_due_redraw(at(17), true));
+        assert!(hold.take_due_redraw(at(18), true));
+        assert_eq!(hold.find_hold_time(at(19), true), None);
+
+        hold.start(at(20), period);
+        hold.has_redraw = true;
+        assert!(hold.take_due_redraw(at(21), false));
+
+        hold.start(at(30), period);
+        hold.restart(at(36));
+        assert_eq!(hold.find_hold_time(at(40), true), Some(Duration::from_millis(4)));
+        hold.clear();
+        hold.restart(at(50));
+        assert_eq!(hold.find_hold_time(at(50), true), None);
     }
 
     // Catches an X11 animation, drag or pointer capture left unpaced in MAILBOX, and a Wayland window that switches to

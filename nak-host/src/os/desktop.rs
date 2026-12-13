@@ -2,8 +2,10 @@
 //! and the notices of the OS that the settings or the clock changed.
 //! Reads the wheel and animation settings once at startup, wraps the window transitions and the cursor position, and
 //! records a change of the settings, a set clock, a resume from sleep and the size loop of the window for the event loop.
+//! On Windows it also times the redraw that the event loop holds back in the size loop.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Duration;
 
 use winit::dpi::PhysicalPosition;
 use winit::raw_window_handle::RawWindowHandle;
@@ -49,6 +51,21 @@ pub fn is_in_size_move() -> bool {
     IS_IN_SIZE_MOVE.load(Ordering::Relaxed)
 }
 
+/// Arms the timer that wakes the event loop after `delay` in the size loop of Windows, and returns false when no timer
+/// runs. A timer that is armed already stays as it is.
+pub fn arm_size_move_timer(window: RawWindowHandle, delay: Duration) -> bool {
+    match window {
+        RawWindowHandle::Win32(handle) => os::arm_size_move_timer(handle.hwnd.get(), delay),
+        _ => false,
+    }
+}
+
+pub fn cancel_size_move_timer(window: RawWindowHandle) {
+    if let RawWindowHandle::Win32(handle) = window {
+        os::cancel_size_move_timer(handle.hwnd.get());
+    }
+}
+
 pub fn set_transitions_disabled(window: RawWindowHandle, disabled: bool) {
     if let RawWindowHandle::Win32(handle) = window {
         os::set_transitions_disabled(handle.hwnd.get(), disabled);
@@ -82,7 +99,9 @@ pub fn check_display_libraries() -> Result<(), String> {
 
 #[cfg(windows)]
 mod os {
-    use std::sync::atomic::Ordering;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
@@ -91,9 +110,9 @@ mod os {
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON,
-        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-        WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE,
+        GetCursorPos, GetSystemMetrics, KillTimer, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON,
+        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SetTimer, SystemParametersInfoW, WM_ENTERSIZEMOVE,
+        WM_EXITSIZEMOVE, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
     };
     use windows_sys::core::BOOL;
     use winit::dpi::PhysicalSize;
@@ -102,6 +121,7 @@ mod os {
     use winit::window::{Icon, Window, WindowAttributes};
 
     use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, IS_IN_SIZE_MOVE, OS_CHANGES};
+    use crate::crash_report::ignore_poison;
     use crate::net::WakeProxy;
     use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences, WheelStep};
 
@@ -111,6 +131,9 @@ mod os {
     pub const CLOAKS_FIRST_SHOW: bool = true;
     const WHEEL_PAGESCROLL: u32 = u32::MAX;
     const APP_ICON_GROUP: u16 = 1;
+    const SIZE_MOVE_TIMER_ID: usize = 1;
+    static IS_SIZE_MOVE_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
+    static SIZE_MOVE_WAKE: OnceLock<WakeProxy> = OnceLock::new();
     const MESSAGES_SUBCLASS_ID: usize = 1;
 
     // Animation effects turned off in the settings of Windows turn the glide off, and a setting of 0 lines
@@ -148,7 +171,10 @@ mod os {
         Ok(attributes.with_window_icon(Some(small)).with_taskbar_icon(Some(big)))
     }
 
-    pub(super) fn start_os_watchers(_wake: WakeProxy) {}
+    // The timer of the size loop wakes the event loop through the same proxy as the workers
+    pub(super) fn start_os_watchers(wake: WakeProxy) {
+        let _ = SIZE_MOVE_WAKE.set(wake);
+    }
 
     // @WORKAROUND The msg hook of winit 0.30.13 sees posted messages only, and Windows sends a change of the settings, a
     // set clock, a resume and the start and end of the size loop to the window procedure with SendMessage, so the window
@@ -166,6 +192,31 @@ mod os {
                 MESSAGES_SUBCLASS_ID,
                 0,
             );
+        }
+    }
+
+    // @WORKAROUND winit 0.30.13 gives no timed wake while Windows runs the modal loop of a resize, so a window timer ends a
+    // redraw held there. Windows rounds the delay up to 10 ms and to the tick of its timers.
+    // Remove once winit honors WaitUntil in that loop
+    pub(super) fn arm_size_move_timer(hwnd: isize, delay: Duration) -> bool {
+        if IS_SIZE_MOVE_TIMER_ARMED.load(Ordering::Relaxed) {
+            return true;
+        }
+        let delay_ms = u32::try_from(delay.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        // @SAFETY The HWND belongs to a live window of this thread, and a timer without a callback posts WM_TIMER to it
+        let is_armed = unsafe { SetTimer(hwnd as HWND, SIZE_MOVE_TIMER_ID, delay_ms, None) } != 0;
+        IS_SIZE_MOVE_TIMER_ARMED.store(is_armed, Ordering::Relaxed);
+        is_armed
+    }
+
+    pub(super) fn cancel_size_move_timer(hwnd: isize) {
+        if IS_SIZE_MOVE_TIMER_ARMED.swap(false, Ordering::Relaxed) {
+            // @SAFETY The HWND belongs to a live window of this thread, and KillTimer of a timer that already ran is harmless
+            unsafe {
+                KillTimer(hwnd as HWND, SIZE_MOVE_TIMER_ID);
+            }
         }
     }
 
@@ -241,6 +292,16 @@ mod os {
         }
         if matches!(message, WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE) {
             IS_IN_SIZE_MOVE.store(message == WM_ENTERSIZEMOVE, Ordering::Relaxed);
+        }
+        let is_size_move_timer = message == WM_TIMER && wparam == SIZE_MOVE_TIMER_ID;
+        if is_size_move_timer || matches!(message, WM_EXITSIZEMOVE | WM_NCDESTROY) {
+            cancel_size_move_timer(hwnd as isize);
+        }
+        if is_size_move_timer
+            && let Some(wake) = SIZE_MOVE_WAKE.get()
+            && let Some(proxy) = &*ignore_poison(wake.lock())
+        {
+            let _ = proxy.send_event(());
         }
         // @SAFETY Windows calls the subclass with a live HWND and the message it passes on unchanged
         unsafe {
@@ -333,6 +394,12 @@ mod os {
     }
 
     pub(super) fn watch_window_messages(_window: RawWindowHandle) {}
+
+    pub(super) fn arm_size_move_timer(_hwnd: isize, _delay: std::time::Duration) -> bool {
+        false
+    }
+
+    pub(super) fn cancel_size_move_timer(_hwnd: isize) {}
 
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
 

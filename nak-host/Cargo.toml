@@ -65,6 +65,9 @@ miniz_oxide.workspace = true
 windows-sys.workspace = true
 socket2.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

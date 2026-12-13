@@ -1,6 +1,6 @@
-//! The end-to-end tests of `nak-pack build`, and of the `app_id` that `nak-pack pack` writes for an ELF without one. The
-//! real binary runs cargo on temporary crates in the form of the Rust template and on the guests workspace, and signs
-//! what cargo builds.
+//! The end-to-end tests of `nak-pack build`, of the `app_id` that `nak-pack pack` writes for an ELF without one, and of
+//! the asset index of `pack --assets`. The real binary runs cargo on temporary crates in the form of the Rust template
+//! and on the guests workspace, and signs what cargo builds.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output};
 use std::{env, fs};
 
-use nak_abi::nak_file::{NakHeader, calculate_app_id};
+use sha2::{Digest, Sha256};
+
+use nak_abi::nak_file::{NakHeader, calculate_app_id, parse_nak_envelope};
+use nak_pack::asset_index::{AssetEntry, AssetIndex};
 
 const NAK_PACK: &str = env!("CARGO_BIN_EXE_nak-pack");
 const GUEST_ELF_FOLDER: &str = "target/riscv32im-unknown-none-elf/release";
@@ -22,6 +25,23 @@ const INLINE_FLAGS: &str =
 const CONFIG_HEAD: &str =
     "[build]\ntarget = \"riscv32im-unknown-none-elf\"\n\n[target.riscv32im-unknown-none-elf]\nrustflags = [\n";
 const CONFIG_TAIL: &str = "\n]\n";
+const PICTURES: [(&str, &str, [u16; 2]); 3] = [
+    ("pattern.png", "pattern.png", [6, 4]),
+    ("pattern.jpg", "photos/pattern.jpg", [6, 4]),
+    ("pattern.webp", "photos/deep/pattern.webp", [6, 4]),
+];
+const SKIPPED: [&str; 7] = [
+    ".env",
+    ".git/config",
+    "secret.key",
+    "index.sym",
+    "old.nakidx",
+    "HIDDEN~1",
+    "with space.png",
+];
+const EXIF_ORIENTATION_6: [u8; 26] = [
+    b'I', b'I', 0x2A, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+];
 const PROFILE: &str = "[profile.release]\nopt-level = 3\nlto = \"fat\"\ncodegen-units = 1\npanic = \"abort\"\ndebug = \"line-tables-only\"\n";
 
 struct TempFolder(PathBuf);
@@ -291,6 +311,122 @@ fn pack_gives_a_manifest_without_an_app_id_the_id_of_the_elf_name_and_keeps_any_
     assert_success(&run_nak_pack(&root.0, &["verify", "renamed.nak"]));
 }
 
+// Catches an index that leaves out a file the folder serves or takes one it does not, a size before the EXIF turn, a
+// hash of other bytes, an image that does not sign the index, and a verify that passes a changed index or record.
+// Catches too a `build --assets` that writes another index than `pack --assets`, and a pack line without the count.
+#[test]
+fn pack_with_assets_writes_the_index_of_the_folder_beside_the_image_and_verify_checks_both() {
+    let root = TempFolder::new("assets");
+    write_key(&root.0.join("my.key"));
+    let dist = root.0.join("dist");
+    let images = find_workspace().join("nak-host").join("test-images");
+    let mut expected = Vec::new();
+    for (source, path, size) in PICTURES {
+        expected.push((
+            format!("/{path}"),
+            write_file(&dist, path, &fs::read(images.join(source)).unwrap()),
+            size,
+        ));
+    }
+    let jpeg = fs::read(images.join("pattern.jpg")).unwrap();
+    let exif = [&b"Exif\0\0"[..], &EXIF_ORIENTATION_6].concat();
+    let app1 = [&[0xFF, 0xE1][..], &(exif.len() as u16 + 2).to_be_bytes(), &exif].concat();
+    let turned = [&jpeg[..2], &app1, &jpeg[2..]].concat();
+    expected.push((
+        "/photos/turned.jpg".to_owned(),
+        write_file(&dist, "photos/turned.jpg", &turned),
+        [4, 6],
+    ));
+    expected.push((
+        "/notes.txt".to_owned(),
+        write_file(&dist, "notes.txt", b"plain text"),
+        [0, 0],
+    ));
+    for path in SKIPPED {
+        write_file(&dist, path, b"skipped");
+    }
+    expected.sort();
+    build_hello_elf(&root.0);
+    let pack = [
+        "pack",
+        "hello.elf",
+        "--key",
+        "my.key",
+        "--out",
+        "app.nak",
+        "--assets",
+        "dist",
+    ];
+    let packed = run_nak_pack(&root.0, &pack);
+    assert_success(&packed);
+
+    let index_bytes = fs::read(root.0.join("app.nakidx")).unwrap();
+    let index = AssetIndex::parse(&index_bytes).unwrap();
+    let line = format!("app.nakidx (5 assets of {} bytes)", index.assets_total_bytes());
+    assert!(stdout_of(&packed).contains(&line), "{}", stdout_of(&packed));
+    assert_eq!(fs::read(root.0.join("built.nakidx")).unwrap(), index_bytes);
+    assert_success(&run_nak_pack(&root.0, &["verify", "built.nak"]));
+    let found: Vec<(String, Vec<u8>, [u16; 2])> = (index.entries())
+        .map(|entry: AssetEntry<'_>| {
+            assert_eq!(entry.len, fs::read(dist.join(&entry.path[1..])).unwrap().len() as u64);
+            (entry.path.to_owned(), entry.sha256.to_vec(), entry.size)
+        })
+        .collect();
+    assert_eq!(found, expected);
+    let image = fs::read(root.0.join("app.nak")).unwrap();
+    let envelope = parse_nak_envelope(&image).unwrap();
+    let record = envelope.asset_index.unwrap();
+    assert_eq!(record.index_bytes as usize, index_bytes.len());
+    assert_eq!(record.index_sha256[..], Sha256::digest(&index_bytes)[..]);
+    assert_eq!(record.assets_total_bytes, index.assets_total_bytes());
+    assert_eq!(record.tlv_total_bytes as usize, envelope.trailing_tlv.len());
+
+    let verified = run_nak_pack(&root.0, &["verify", "app.nak"]);
+    assert_success(&verified);
+    assert!(
+        stdout_of(&verified).contains("from this build, 5 assets"),
+        "{}",
+        stdout_of(&verified)
+    );
+    let mut changed_index = index_bytes.clone();
+    *changed_index.last_mut().unwrap() ^= 1;
+    fs::write(root.0.join("app.nakidx"), &changed_index).unwrap();
+    let refused = run_nak_pack(&root.0, &["verify", "app.nak"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr_of(&refused).contains("does not match its .nak"),
+        "{}",
+        stderr_of(&refused)
+    );
+    fs::write(root.0.join("app.nakidx"), &index_bytes).unwrap();
+    let hash_at = image.len() - envelope.trailing_tlv.len()
+        + (envelope.trailing_tlv.windows(32))
+            .position(|window| window == record.index_sha256)
+            .unwrap();
+    let mut changed_image = image.clone();
+    changed_image[hash_at] ^= 1;
+    fs::write(root.0.join("app.nak"), &changed_image).unwrap();
+    let refused = run_nak_pack(&root.0, &["verify", "app.nak"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr_of(&refused).contains("its signature does not verify"),
+        "{}",
+        stderr_of(&refused)
+    );
+
+    assert_success(&run_nak_pack(&root.0, &pack));
+    assert_eq!(fs::read(root.0.join("app.nak")).unwrap(), image);
+    assert_eq!(fs::read(root.0.join("app.nakidx")).unwrap(), index_bytes);
+    let plain = ["pack", "hello.elf", "--key", "my.key", "--out", "app.nak"];
+    let repacked = run_nak_pack(&root.0, &plain);
+    assert_success(&repacked);
+    assert!(stdout_of(&repacked).contains("removed the"), "{}", stdout_of(&repacked));
+    assert!(!root.0.join("app.nakidx").exists());
+    let plain_image = fs::read(root.0.join("app.nak")).unwrap();
+    assert_eq!(parse_nak_envelope(&plain_image).unwrap().asset_index, None);
+    assert_success(&run_nak_pack(&root.0, &["verify", "app.nak"]));
+}
+
 fn write_app(app: &Path, sources: &[(&str, String)], has_link_script: bool) {
     let sdk = find_workspace().join("nak-sdk");
     let manifest = format!(
@@ -344,6 +480,41 @@ fn read_hello_source() -> String {
     .unwrap()
 }
 
+// Builds the hello guest of the guests workspace into `built.nak` with the assets of `dist`, and copies its ELF into
+// `folder` as `hello.elf`
+fn build_hello_elf(folder: &Path) {
+    let guests = find_workspace().join("guests");
+    let manifest = guests.join("Cargo.toml");
+    let output = run_nak_pack(
+        folder,
+        &[
+            "build",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "-p",
+            "hello",
+            "--key",
+            "my.key",
+            "--out",
+            "built.nak",
+            "--assets",
+            "dist",
+            "--",
+            "--offline",
+        ],
+    );
+    assert_success(&output);
+    fs::copy(guests.join(GUEST_ELF_FOLDER).join("hello"), folder.join("hello.elf")).unwrap();
+}
+
+// Writes `bytes` to `path` under `folder` and gives their SHA-256
+fn write_file(folder: &Path, path: &str, bytes: &[u8]) -> Vec<u8> {
+    let path = folder.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+    Sha256::digest(bytes).to_vec()
+}
+
 fn read_app_id(nak: &Path) -> [u8; 16] {
     let image = fs::read(nak).unwrap();
     let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
@@ -369,6 +540,10 @@ fn run_nak_pack(folder: &Path, args: &[&str]) -> Output {
 
 fn assert_success(output: &Output) {
     assert!(output.status.success(), "{}", stderr_of(output));
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn stderr_of(output: &Output) -> String {

@@ -10,6 +10,15 @@ use crate::crash_report::tests::{prepare_crashing_child, run_crashing_child};
 use crate::layout::tests::{TestArena, build_column_root, build_encoded_picture};
 use crate::layout::{LayoutError, LayoutSolver};
 use nak_abi::element::UiElement;
+use nak_pack::header_walk::{
+    ANMF_HEADER_BYTES, CHUNK_HEADER_BYTES, EXIF_HEAD, GAIN_MAP_HEAD, GAIN_MAP_VERSION_BYTES, ICC_CHUNK_FIELDS_BYTES,
+    ICC_HEAD, JPEG_APP1, JPEG_APP2, JPEG_DHT, JPEG_DQT, JPEG_SOS, MAX_JPEG_EXTENDED_XMP_BYTES,
+    MAX_JPEG_EXTENDED_XMP_SEGMENTS, MAX_JPEG_FILE_HUFFMAN_TABLES, MAX_JPEG_GAIN_MAPS, MAX_JPEG_HUFFMAN_TABLES,
+    MAX_JPEG_ICC_BYTES, MAX_JPEG_ICC_CHUNKS, MAX_JPEG_QUANT_TABLES, MAX_JPEG_SEGMENTS, MAX_JPEG_STRAY_BYTES,
+    MAX_PNG_CHUNKS, MAX_PNG_EXIF_BYTES, MAX_WEBP_CHUNKS, MAX_WEBP_FRAMES, ORIENTATION_TAG, PNG_CHUNK_FRAME_BYTES,
+    PrefixSize, RIFF_HEADER_BYTES, SHORT_TYPE, WEBP_SIDE_BITS, XMP_EXTENSION_FIELDS_BYTES, XMP_EXTENSION_HEAD,
+    parse_prefix_size,
+};
 
 pub(crate) const PNG: &[u8] = include_bytes!("../../test-images/pattern.png");
 const JPEG: &[u8] = include_bytes!("../../test-images/pattern.jpg");
@@ -121,11 +130,9 @@ fn each_exif_orientation_turns_a_jpeg_and_a_png_and_5_to_8_swap_their_sides() {
             assert_eq!(header.oriented_size(), shown);
         }
     }
-    let tiff = build_tiff(6, true);
-    let mut long_type = tiff.clone();
+    let mut long_type = build_tiff(6, true);
     long_type[12..14].copy_from_slice(&4u16.to_le_bytes());
-    assert_eq!(parse_exif_orientation(&tiff), 6);
-    assert_eq!(parse_exif_orientation(&long_type), 1);
+    assert_eq!(parse_header(&insert_jpeg_exif(&long_type)).unwrap().orientation, 1);
 }
 
 // Catches a level counted from the bytes of its own level alone or past the bytes it may take, and bytes too few for 1 by
@@ -215,7 +222,10 @@ fn a_vp8_behind_the_alpha_of_a_frame_of_another_size_is_a_broken_image() {
             "{size:?}"
         );
         assert!(
-            matches!(parse_prefix_size(&file), PrefixSize::Refused(BrokenImage::BadHeader(_))),
+            matches!(
+                parse_prefix_size(&file),
+                PrefixSize::Refused(BrokenHeader::BadHeader(_))
+            ),
             "{size:?}"
         );
     }
@@ -488,7 +498,7 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
     huge[sof.start + 5..sof.start + 9].fill(0xFF);
     let refused = parse_prefix_size(&huge[..sof.end]);
     assert!(
-        matches!(refused, PrefixSize::Refused(BrokenImage::InvalidSize { .. })),
+        matches!(refused, PrefixSize::Refused(BrokenHeader::InvalidSize { .. })),
         "{refused:?}"
     );
     assert!(parse_header(&huge).is_err());
@@ -496,8 +506,8 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
     let mut large = JPEG.to_vec();
     large[sof.start + 5..sof.start + 9].copy_from_slice(&[side, side].concat());
     assert_eq!(parse_prefix_size(&large[..sof.end]), PrefixSize::MoreBytes);
-    let large_word = parse_header(&large).unwrap().to_size_word();
-    assert_eq!(parse_prefix_size(&large), PrefixSize::Size(large_word));
+    let large_size = parse_header(&large).unwrap().oriented_size();
+    assert_eq!(parse_prefix_size(&large), PrefixSize::Size(large_size));
     let multi_scan = with_jpeg_side(PROGRESSIVE_JPEG, 11_585);
     let multi_scan_frame = find_jpeg_segment(&multi_scan, JPEG_SOF2);
     let multi_scan_scan = find_jpeg_segment(&multi_scan, JPEG_SOS);
@@ -507,7 +517,7 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
     );
     assert_eq!(
         parse_prefix_size(&multi_scan[..multi_scan_scan.end]),
-        PrefixSize::Refused(BrokenImage::InvalidSize {
+        PrefixSize::Refused(BrokenHeader::InvalidSize {
             width: 11_585,
             height: 11_585
         })
@@ -520,7 +530,7 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
     let png_bomb = with_png_size(20_000, 20_000);
     assert_eq!(
         parse_prefix_size(&png_bomb[..IHDR_END]),
-        PrefixSize::Refused(BrokenImage::InvalidSize {
+        PrefixSize::Refused(BrokenHeader::InvalidSize {
             width: 20_000,
             height: 20_000
         })
@@ -533,14 +543,14 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
     assert!(matches!(read, PrefixSize::Refused(_)), "{read:?}");
     assert_eq!(
         parse_prefix_size(b"GIF89a\0\0\0\0\0\0"),
-        PrefixSize::Refused(BrokenImage::UnknownFormat)
+        PrefixSize::Refused(BrokenHeader::UnknownFormat)
     );
     assert_eq!(parse_prefix_size(b"GIF89a"), PrefixSize::MoreBytes);
-    let lossless_word = parse_header(WEBP).unwrap().to_size_word();
+    let lossless_size = parse_header(WEBP).unwrap().oriented_size();
     let lossless_sides_end = RIFF_HEADER_BYTES + CHUNK_HEADER_BYTES + 5;
     assert_eq!(
         parse_prefix_size(&WEBP[..lossless_sides_end]),
-        PrefixSize::Size(lossless_word)
+        PrefixSize::Size(lossless_size)
     );
     for (field, size) in [
         (WEBP_SIDE_BITS, [16_384, PATTERN_SIZE[1]]),
@@ -552,7 +562,7 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
         sides.copy_from_slice(&fields.to_le_bytes());
         let header = parse_header(&largest).unwrap();
         assert_eq!(header.size, size);
-        assert_eq!(parse_prefix_size(&largest), PrefixSize::Size(header.to_size_word()));
+        assert_eq!(parse_prefix_size(&largest), PrefixSize::Size(header.oriented_size()));
     }
     let turned = [
         insert_jpeg_exif(&build_tiff(6, false)),
@@ -563,12 +573,12 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
         .chain(turned)
         .collect();
     for file in &files {
-        let word = parse_header(file).unwrap().to_size_word();
-        assert_eq!(parse_prefix_size(file), PrefixSize::Size(word));
+        let size = parse_header(file).unwrap().oriented_size();
+        assert_eq!(parse_prefix_size(file), PrefixSize::Size(size));
         for len in 0..file.len() {
             let read = parse_prefix_size(&file[..len]);
             assert!(
-                read == PrefixSize::MoreBytes || read == PrefixSize::Size(word),
+                read == PrefixSize::MoreBytes || read == PrefixSize::Size(size),
                 "{read:?} at {len} B"
             );
         }
@@ -578,7 +588,7 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
                 changed[at] ^= flip;
                 match (parse_prefix_size(&changed), parse_header(&changed)) {
                     (PrefixSize::Size(read), Ok(header)) => {
-                        assert_eq!(read, header.to_size_word(), "byte {at} ^ {flip:#04x}");
+                        assert_eq!(read, header.oriented_size(), "byte {at} ^ {flip:#04x}");
                     }
                     (PrefixSize::Refused(_), parsed) => {
                         assert!(parsed.is_err(), "byte {at} ^ {flip:#04x}");
@@ -1464,7 +1474,7 @@ fn assert_cap(build: impl Fn(usize) -> Vec<u8>, cap: usize) {
     );
     let read = parse_prefix_size(&past_cap);
     assert!(
-        matches!(read, PrefixSize::Refused(BrokenImage::BadHeader(_))),
+        matches!(read, PrefixSize::Refused(BrokenHeader::BadHeader(_))),
         "{read:?} past {cap}"
     );
 }

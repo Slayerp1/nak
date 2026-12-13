@@ -21,14 +21,15 @@ use ed25519_dalek::VerifyingKey;
 
 use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name};
 use nak_abi::nak_file::{
-    BUILD_ID_BYTES, MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES, MetadataTextError,
-    NakEnvelope, SYM_FILE_SUFFIX, find_symbols, validate_metadata_str,
+    BUILD_ID_BYTES, MAX_ASSET_INDEX_BYTES, MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES,
+    MetadataTextError, NakEnvelope, SYM_FILE_SUFFIX, find_symbols, validate_metadata_str,
 };
 use nak_abi::rotation::has_chain_key;
 use nak_abi::update::{
     ENDORSEMENT_BYTES, MAX_CHANGELOG_BYTES, MAX_UPDATE_FILE_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion,
     UpdateEndorsement, UpdateError,
 };
+use nak_pack::asset_index::{ASSET_INDEX_FILE_SUFFIX, AssetIndex, build_folder_index, verify_asset_index};
 use nak_pack::{
     PackOptions, Packed, PublisherKeyFile, UpdateBuildError, UpdateFile, VerifiedImage, VerifyError,
     build_delegation_with_chain, build_endorsement, build_rotated_key_file, build_unsigned_update, derive_pubkey,
@@ -53,12 +54,13 @@ const HEADING_STYLE: &str = "1";
 const NAME_STYLE: &str = "32";
 const ERROR_STYLE: &str = "1;91";
 const ANSI_TERMINAL_VARIABLES: [&str; 5] = ["TERM", "WT_SESSION", "COLORTERM", "TERM_PROGRAM", "TERMINAL_EMULATOR"];
-const PACK_FLAGS: [&str; 4] = ["--key", "--out", "--title", "--description"];
-const BUILD_FLAGS: [&str; 7] = [
+const PACK_FLAGS: [&str; 5] = ["--key", "--out", "--title", "--description", "--assets"];
+const BUILD_FLAGS: [&str; 8] = [
     "--key",
     "--out",
     "--title",
     "--description",
+    "--assets",
     "--manifest-path",
     "--package",
     "--bin",
@@ -86,13 +88,14 @@ fn main() -> ExitCode {
             out,
             title,
             description,
+            assets,
         }) => {
             let options = PackOptions {
                 title: title.as_deref(),
                 description: description.as_deref(),
                 ..PackOptions::default()
             };
-            write_pack(&elf, &key, &out, options)
+            write_pack(&elf, &key, &out, options, assets.as_deref())
         }
         Ok(Action::Build(build)) => build::write_naks(&build),
         Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
@@ -159,35 +162,60 @@ fn read_pubkey_line(path: &Path) -> Result<String, String> {
     Ok(format_pubkey_hex(&read_publisher_key(path)?.identity.genesis))
 }
 
-fn write_pack(elf_path: &Path, key_path: &Path, out_path: &Path, options: PackOptions<'_>) -> Result<String, String> {
+fn write_pack(
+    elf_path: &Path,
+    key_path: &Path,
+    out_path: &Path,
+    options: PackOptions<'_>,
+    assets: Option<&Path>,
+) -> Result<String, String> {
     check_out_path(out_path)?;
     let elf = read_file(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
     let key = read_publisher_key(key_path)?;
+    let index = assets.map(read_asset_folder).transpose()?;
     let options = PackOptions {
         key_chain: key.key_chain(),
         binary_name: elf_path.file_stem().and_then(OsStr::to_str),
+        asset_index: index.as_deref(),
         ..options
     };
     let packed = pack_with_options(&elf, &key.seed, options).map_err(|e| format!("{}: {e}", elf_path.display()))?;
     write_packed(&packed, out_path)
 }
 
+fn read_asset_folder(folder: &Path) -> Result<Vec<u8>, String> {
+    build_folder_index(folder).map_err(|e| format!("--assets {}: {e}", folder.display()))
+}
+
 fn check_out_path(out_path: &Path) -> Result<(), String> {
-    let sym_extension = SYM_FILE_SUFFIX.trim_start_matches('.');
-    if out_path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(sym_extension))
+    let beside = [
+        (SYM_FILE_SUFFIX, "the symbol table"),
+        (ASSET_INDEX_FILE_SUFFIX, "the asset index"),
+    ];
+    let extension = out_path.extension().unwrap_or_default();
+    match beside
+        .into_iter()
+        .find(|(suffix, _)| extension.eq_ignore_ascii_case(suffix.trim_start_matches('.')))
     {
-        return Err(format!(
-            "--out {} cannot end in {SYM_FILE_SUFFIX}, since pack writes the symbol table there",
+        Some((suffix, file)) => Err(format!(
+            "--out {} cannot end in {suffix}, since pack writes {file} there",
             out_path.display()
-        ));
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn write_packed(packed: &Packed, out_path: &Path) -> Result<String, String> {
     fs::write(out_path, &packed.image).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    let mut report = write_symbol_table(packed, out_path)?;
+    if let Some(line) = write_asset_index(packed.asset_index.as_deref(), out_path)? {
+        report.push('\n');
+        report.push_str(&line);
+    }
+    Ok(report)
+}
+
+fn write_symbol_table(packed: &Packed, out_path: &Path) -> Result<String, String> {
     let sym_path = build_sym_path(out_path);
     let Some(table) = &packed.symbol_table else {
         let sym_line = match fs::remove_file(&sym_path) {
@@ -214,6 +242,26 @@ fn write_packed(packed: &Packed, out_path: &Path) -> Result<String, String> {
         sym_path.display(),
         table.lines().count()
     ))
+}
+
+// Writes the index beside the image, or removes the index of an earlier pack when the image does not bind one
+fn write_asset_index(index: Option<&[u8]>, out_path: &Path) -> Result<Option<String>, String> {
+    let index_path = build_index_path(out_path);
+    let Some(index) = index else {
+        return match fs::remove_file(&index_path) {
+            Ok(()) => Ok(Some(format!("removed the {} of an earlier pack", index_path.display()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("cannot remove {}: {e}", index_path.display())),
+        };
+    };
+    fs::write(&index_path, index).map_err(|e| format!("cannot write {}: {e}", index_path.display()))?;
+    let parsed = AssetIndex::parse(index).map_err(|e| format!("{}: {e}", index_path.display()))?;
+    Ok(Some(format!(
+        "wrote {} ({} assets of {} bytes)",
+        index_path.display(),
+        parsed.len(),
+        parsed.assets_total_bytes()
+    )))
 }
 
 fn verify_nak(nak_path: &Path, sym_path: Option<&Path>) -> Result<String, String> {
@@ -253,6 +301,19 @@ fn verify_nak(nak_path: &Path, sym_path: Option<&Path>) -> Result<String, String
     };
     report.push('\n');
     report.push_str(&line);
+    if let Some(record) = envelope.asset_index {
+        let index_path = build_index_path(nak_path);
+        let index = read_bounded(&index_path, MAX_ASSET_INDEX_BYTES as u64)
+            .map_err(|e| format!("cannot read {}: {e}", index_path.display()))?;
+        let parsed = verify_asset_index(&record, &index).map_err(|e| format!("{}: {e}", index_path.display()))?;
+        let _ = write!(
+            report,
+            "\n{}: from this build, {} assets of {} bytes",
+            index_path.display(),
+            parsed.len(),
+            parsed.assets_total_bytes()
+        );
+    }
     Ok(report)
 }
 
@@ -309,6 +370,10 @@ fn check_symbol_table(envelope: &NakEnvelope<'_>, table: &[u8], sym_path: &Path)
 
 fn build_sym_path(nak_path: &Path) -> PathBuf {
     nak_path.with_extension(SYM_FILE_SUFFIX.trim_start_matches('.'))
+}
+
+fn build_index_path(nak_path: &Path) -> PathBuf {
+    nak_path.with_extension(ASSET_INDEX_FILE_SUFFIX.trim_start_matches('.'))
 }
 
 fn read_nak(path: &Path) -> Result<Vec<u8>, String> {
@@ -586,6 +651,7 @@ enum Action {
         out: PathBuf,
         title: Option<String>,
         description: Option<String>,
+        assets: Option<PathBuf>,
     },
     Build(Build),
     WriteDelegate(Delegate),
@@ -647,6 +713,7 @@ struct Options {
     out           : Option<PathBuf>,
     title         : Option<String>,
     description   : Option<String>,
+    assets        : Option<PathBuf>,
 
     manifest_path : Option<PathBuf>,
     packages      : Vec<String>,
@@ -673,6 +740,7 @@ impl Options {
             ("--out", self.out.is_some()),
             ("--title", self.title.is_some()),
             ("--description", self.description.is_some()),
+            ("--assets", self.assets.is_some()),
             ("--server-key", self.server_key.is_some()),
             ("--server-pubkey", self.server_pubkey.is_some()),
             ("--san", !self.sans.is_empty()),
@@ -721,6 +789,7 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
             Some(flag @ "--out") => parse_path(flag, &mut args, &mut options.out),
             Some(flag @ "--title") => parse_text(flag, &mut args, &mut options.title),
             Some(flag @ "--description") => parse_text(flag, &mut args, &mut options.description),
+            Some(flag @ "--assets") => parse_path(flag, &mut args, &mut options.assets),
             Some(flag @ "--server-key") => parse_path(flag, &mut args, &mut options.server_key),
             Some(flag @ "--server-pubkey") => parse_text(flag, &mut args, &mut options.server_pubkey),
             Some(flag @ "--days") => parse_text(flag, &mut args, &mut options.days),
@@ -791,6 +860,7 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
                 out: options.out.ok_or("pack requires --out <nak>")?,
                 title: options.title,
                 description: options.description,
+                assets: options.assets,
             }
         }
         Some("build") => {
@@ -822,6 +892,7 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
                 out: options.out,
                 title: options.title,
                 description: options.description,
+                assets: options.assets,
                 cargo_args,
             })
         }
@@ -1061,7 +1132,7 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {}                 Check the signature of <nak> and that its .sym is of the same build",
+        "  {}                 Check the signature of <nak> and that its .sym and .nakidx are of the same build",
         name("verify")
     );
     let _ = writeln!(
@@ -1084,6 +1155,11 @@ fn format_help(has_colors: bool) -> String {
         help,
         "  {} <text>   Override the app description from the ELF manifest",
         name("--description")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <folder>      Asset folder indexed into <nak>.nakidx and bound to the signed image",
+        name("--assets")
     );
     let _ = writeln!(
         help,
@@ -1168,7 +1244,7 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>]\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{assets} <folder>]\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{assets} <folder>] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
@@ -1184,6 +1260,7 @@ fn format_usage(has_colors: bool) -> String {
         out = name("--out"),
         title = name("--title"),
         description = name("--description"),
+        assets = name("--assets"),
         server_key = name("--server-key"),
         server_pubkey = name("--server-pubkey"),
         san = name("--san"),
@@ -1240,9 +1317,9 @@ mod tests {
     use nak_abi::ABI_VERSION;
     use nak_abi::delegation::{DelegationSan, NO_EXPIRATION_SECS, parse_delegation_cert};
     use nak_abi::nak_file::{
-        ARENA_CODE_OFFSET, MANIFEST_PREFETCH_ROUTE, MAX_IMAGE_BYTES, MAX_SYM_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC,
-        NakHeader, OS_PAGE_BYTES, SIGNED_PREFIX_BYTES, SYM_HASH_BYTES, TLV_TAG_KEY_CHAIN, TLV_TAG_SYM_HASH,
-        write_signed_message,
+        ARENA_CODE_OFFSET, ASSET_INDEX_RECORD_BYTES, AssetIndexRecord, MANIFEST_PREFETCH_ROUTE, MAX_IMAGE_BYTES,
+        MAX_SYM_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIGNED_PREFIX_BYTES, SYM_HASH_BYTES,
+        TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_KEY_CHAIN, TLV_TAG_SYM_HASH, write_signed_message,
     };
     use nak_abi::update::{MAX_CHANGELOG_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion, UpdateEndorsement, UpdateError};
     use nak_pack::{
@@ -1307,17 +1384,6 @@ mod tests {
     }
 
     fn build_image_signed_by(key: &PublisherKeyFile, sym_table: Option<&str>) -> Vec<u8> {
-        let signing_key = SigningKey::from_bytes(&key.seed);
-        let code = [0x13, 0, 0, 0];
-        let mut header = NakHeader {
-            magic: NAK_MAGIC,
-            abi_version: ABI_VERSION,
-            code_size: code.len() as u32,
-            stack_size: OS_PAGE_BYTES,
-            frame_arena_size: MIN_FRAME_ARENA_BYTES,
-            pubkey: signing_key.verifying_key().to_bytes(),
-            ..bytemuck::Zeroable::zeroed()
-        };
         let mut tlv = Vec::new();
         if let Some(table) = sym_table {
             tlv.extend_from_slice(&TLV_TAG_SYM_HASH.to_le_bytes());
@@ -1329,17 +1395,32 @@ mod tests {
             tlv.extend_from_slice(&(chain.len() as u32).to_le_bytes());
             tlv.extend_from_slice(chain);
         }
+        sign_records(key, &tlv)
+    }
+
+    fn sign_records(key: &PublisherKeyFile, tlv: &[u8]) -> Vec<u8> {
+        let signing_key = SigningKey::from_bytes(&key.seed);
+        let code = [0x13, 0, 0, 0];
+        let mut header = NakHeader {
+            magic: NAK_MAGIC,
+            abi_version: ABI_VERSION,
+            code_size: code.len() as u32,
+            stack_size: OS_PAGE_BYTES,
+            frame_arena_size: MIN_FRAME_ARENA_BYTES,
+            pubkey: signing_key.verifying_key().to_bytes(),
+            ..bytemuck::Zeroable::zeroed()
+        };
         let mut message = vec![0; SIGNED_PREFIX_BYTES + tlv.len()];
-        write_signed_message(&header, &Sha256::digest(code).into(), &tlv, &mut message);
+        write_signed_message(&header, &Sha256::digest(code).into(), tlv, &mut message);
         header.signature = signing_key.sign(&message).to_bytes();
-        [bytemuck::bytes_of(&header), &code, &tlv].concat()
+        [bytemuck::bytes_of(&header), &code, tlv].concat()
     }
 
     #[test]
     fn the_key_and_the_out_go_in_any_order_and_only_once() {
         assert!(matches!(
             parse(&["pack", "a.elf", "--out", "a.nak", "--key", "dev.key"]),
-            Ok(Action::WritePack { elf, key, out, title: None, description: None })
+            Ok(Action::WritePack { elf, key, out, title: None, description: None, assets: None })
                 if elf.as_os_str() == "a.elf" && key.as_os_str() == "dev.key" && out.as_os_str() == "a.nak"
         ));
         assert!(matches!(
@@ -1569,6 +1650,7 @@ mod tests {
         let with_symbols = Packed {
             image: build_image(Some(SYMBOL_TABLE)),
             symbol_table: Some(SYMBOL_TABLE.to_owned()),
+            asset_index: None,
         };
         let line = write_packed(&with_symbols, &nak.0).unwrap();
         assert!(
@@ -1579,6 +1661,7 @@ mod tests {
         let without_symbols = Packed {
             image: build_image(None),
             symbol_table: None,
+            asset_index: None,
         };
         let size = without_symbols.image.len();
         let removed = format!(
@@ -1597,13 +1680,39 @@ mod tests {
         assert_eq!(write_packed(&without_symbols, &nak.0), Ok(without));
     }
 
+    // Catches a reader that takes an index length a Host would refuse to fetch, below the head of an index or past its
+    // cap, from a record the publisher signed
+    #[test]
+    fn verify_refuses_a_signed_asset_index_record_whose_index_length_is_out_of_range() {
+        let key = parse_publisher_key_file(&PUBLISHER_KEY).unwrap();
+        let nak = TempFile::new("index-range.nak");
+        let tlv_total_bytes = (TLV_HEADER_BYTES + ASSET_INDEX_RECORD_BYTES) as u32;
+        for index_bytes in [3, u32::MAX] {
+            let record = AssetIndexRecord {
+                tlv_total_bytes,
+                index_bytes,
+                assets_total_bytes: 0,
+                index_sha256: [0; 32],
+            };
+            let mut tlv = TLV_TAG_ASSET_INDEX.to_le_bytes().to_vec();
+            tlv.extend_from_slice(&(ASSET_INDEX_RECORD_BYTES as u32).to_le_bytes());
+            tlv.extend_from_slice(bytemuck::bytes_of(&record));
+            fs::write(&nak.0, sign_records(&key, &tlv)).unwrap();
+            let refused = verify_nak(&nak.0, None).unwrap_err();
+            assert!(
+                refused.contains(&format!("names an index of {index_bytes} bytes")),
+                "{refused}"
+            );
+        }
+    }
+
     #[test]
     fn a_pack_whose_out_ends_in_sym_is_refused_before_it_writes() {
         let key = TempFile::new("out-sym.key");
         fs::write(&key.0, PUBLISHER_KEY).unwrap();
         for name in ["out-sym.sym", "out-sym.SyM"] {
             let out = TempFile::new(name);
-            let refused = write_pack(Path::new("absent.elf"), &key.0, &out.0, PackOptions::default());
+            let refused = write_pack(Path::new("absent.elf"), &key.0, &out.0, PackOptions::default(), None);
             let expected = format!(
                 "--out {} cannot end in .sym, since pack writes the symbol table there",
                 out.0.display()
@@ -1992,7 +2101,10 @@ mod tests {
         let refusals = [
             ("pubkey", read_pubkey_line(&cut.0).err()),
             ("rotate", write_rotate(&cut.0, &out.0).err()),
-            ("pack", write_pack(&elf.0, &cut.0, &out.0, PackOptions::default()).err()),
+            (
+                "pack",
+                write_pack(&elf.0, &cut.0, &out.0, PackOptions::default(), None).err(),
+            ),
             (
                 "delegate",
                 build_delegate(

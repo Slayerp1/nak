@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::guest_net::{GuestNet, RequestLog, is_valid_request_path};
 use crate::encoded_images::{
-    BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES, PrefixSize, parse_header,
-    parse_prefix_size,
+    BrokenImage, EncodedId, EncodedSource, IMAGE_CLOCK, ImageHeader, MAX_UNSEEN_ENTRIES, build_size_word, parse_header,
 };
 use crate::layout::{LayoutSolver, TargetError};
 use crate::net::CallResult;
@@ -16,6 +15,7 @@ use nak_abi::wire::{
     TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_NO_NETWORK_ORIGIN,
     TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
 };
+use nak_pack::header_walk::{PrefixSize, parse_prefix_size};
 
 pub(crate) const MAX_PICTURE_FETCHES: usize = 16;
 pub(crate) const MAX_PICTURE_FILE_BYTES: u32 = 128 << 20;
@@ -180,12 +180,12 @@ impl PathImages {
             let mut rebinds = false;
             if entry.size_word == 0 {
                 match parse_prefix_size(&bytes) {
-                    PrefixSize::Size(size_word) => {
-                        entry.size_word = size_word;
+                    PrefixSize::Size(size) => {
+                        entry.size_word = build_size_word(size);
                         rebinds = true;
                     }
                     PrefixSize::Refused(broken) => {
-                        self.break_generation(generation, &broken.to_string(), log, None, 0);
+                        self.break_generation(generation, &BrokenImage::from(broken).to_string(), log, None, 0);
                         return true;
                     }
                     PrefixSize::MoreBytes => {}
@@ -224,12 +224,15 @@ impl PathImages {
             return false;
         };
         match parse_prefix_size(prefix) {
-            PrefixSize::Size(size_word) => (self.entries.get_mut(&generation))
-                .is_some_and(|entry| mem::replace(&mut entry.size_word, size_word) != size_word),
+            PrefixSize::Size(size) => {
+                let size_word = build_size_word(size);
+                (self.entries.get_mut(&generation))
+                    .is_some_and(|entry| mem::replace(&mut entry.size_word, size_word) != size_word)
+            }
             PrefixSize::Refused(broken) => {
                 net.cancel_picture_fetch(ticket);
                 self.end_fetch(ticket);
-                let reason = broken.to_string();
+                let reason = BrokenImage::from(broken).to_string();
                 self.break_generation(generation, &reason, log, None, prefix.len());
                 true
             }

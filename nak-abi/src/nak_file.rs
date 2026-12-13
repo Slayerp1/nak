@@ -47,6 +47,9 @@ pub const TLV_TAG_PREFETCH_ROUTE: u16 = 0x0005;
 /// The tag of the TLV record that holds the SHA-256 of the `.sym` symbol table written with the image.
 /// A Host without the tag skips it, and an image without the record does not take a symbol table.
 pub const TLV_TAG_SYM_HASH: u16 = 0x0006;
+/// The tag of the TLV record that binds the asset index of the app, an `AssetIndexRecord`.
+/// A Host without the tag skips it, and an image without the record does not take an asset index.
+pub const TLV_TAG_ASSET_INDEX: u16 = 0x0007;
 /// The tag of the TLV record that holds the key chain from the genesis key of the publisher to `NakHeader::pubkey`.
 // @SECURITY The tag is critical, since a reader that skips the chain takes the signing key for the identity
 pub const TLV_TAG_KEY_CHAIN: u16 = 0x8003;
@@ -61,6 +64,8 @@ pub const NAK_FILE_SUFFIX: &str = ".nak";
 pub const SYM_FILE_SUFFIX: &str = ".sym";
 /// The bytes of the SHA-256 of a symbol table in the `TLV_TAG_SYM_HASH` record.
 pub const SYM_HASH_BYTES: usize = 32;
+/// The bytes of an `AssetIndexRecord`, the value of a `TLV_TAG_ASSET_INDEX` record.
+pub const ASSET_INDEX_RECORD_BYTES: usize = 48;
 /// The leading bytes of `NakHeader::signature` that name a build in lowercase hex, in the crash banner and in
 /// `nak-pack symbolize --build`.
 pub const BUILD_ID_BYTES: usize = 4;
@@ -116,6 +121,10 @@ pub const MAX_IMAGE_BYTES: u64 = core::mem::size_of::<NakHeader>() as u64
     + MAX_TRAILING_TLV_BYTES as u64;
 /// Maximum valid `.sym` symbol table file size in bytes (matching `MAX_CODE_RODATA_BYTES`).
 pub const MAX_SYM_BYTES: u64 = MAX_CODE_RODATA_BYTES as u64;
+/// Minimum byte length of an encoded asset index, its magic and its entry count.
+pub const MIN_ASSET_INDEX_BYTES: u32 = 8;
+/// Maximum byte length of an encoded asset index.
+pub const MAX_ASSET_INDEX_BYTES: u32 = 128 << 20;
 const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -221,6 +230,21 @@ impl NakManifestSection {
         write_padded_metadata(&mut self.description, description);
         self
     }
+}
+
+/// The value of a `TLV_TAG_ASSET_INDEX` record in little-endian bytes, which binds the asset index of an app and the
+/// assets it lists to the signature of the image.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct AssetIndexRecord {
+    /// The bytes of every trailing TLV record of the image, this one included, so a reader finds where the image ends.
+    pub tlv_total_bytes: u32,
+    /// The bytes of the asset index, `MIN_ASSET_INDEX_BYTES..=MAX_ASSET_INDEX_BYTES`.
+    pub index_bytes: u32,
+    /// Total byte size across all assets in the index.
+    pub assets_total_bytes: u64,
+    /// The SHA-256 of the asset index.
+    pub index_sha256: [u8; 32],
 }
 
 /// The `app_id` of the binary `name`, its FNV-1a 128 hash in little-endian bytes. `nak_main!` writes it for the name of
@@ -416,6 +440,18 @@ pub enum EnvelopeError {
     PrefetchRouteValue,
     /// The value of a `TLV_TAG_SYM_HASH` record was not `SYM_HASH_BYTES` long (carries its byte length).
     InvalidSymHashSize(usize),
+    /// The value of a `TLV_TAG_ASSET_INDEX` record was not `ASSET_INDEX_RECORD_BYTES` long (carries its byte length).
+    InvalidAssetIndexSize(usize),
+    /// A `TLV_TAG_ASSET_INDEX` record named an index outside `MIN_ASSET_INDEX_BYTES..=MAX_ASSET_INDEX_BYTES` (carries
+    /// its `index_bytes`).
+    InvalidAssetIndexBytes(u32),
+    /// The `tlv_total_bytes` of a `TLV_TAG_ASSET_INDEX` record differed from the bytes of the trailing TLV records.
+    AssetIndexTlvBytes {
+        /// `AssetIndexRecord::tlv_total_bytes`.
+        declared: u32,
+        /// The bytes of the trailing TLV records.
+        actual: usize,
+    },
 }
 
 impl fmt::Display for EnvelopeError {
@@ -454,6 +490,20 @@ impl fmt::Display for EnvelopeError {
                     "its symbol hash is {len} bytes long, and a symbol hash is {SYM_HASH_BYTES} bytes"
                 )
             }
+            Self::InvalidAssetIndexSize(len) => {
+                write!(
+                    f,
+                    "its asset index record is {len} bytes long, and the record is {ASSET_INDEX_RECORD_BYTES} bytes"
+                )
+            }
+            Self::InvalidAssetIndexBytes(len) => write!(
+                f,
+                "its asset index record names an index of {len} bytes, outside {MIN_ASSET_INDEX_BYTES} to {MAX_ASSET_INDEX_BYTES}"
+            ),
+            Self::AssetIndexTlvBytes { declared, actual } => write!(
+                f,
+                "its asset index record declares {declared} bytes of trailing TLV records, and the image has {actual}"
+            ),
         }
     }
 }
@@ -487,6 +537,8 @@ pub struct NakEnvelope<'a> {
     pub prefetches_route : bool,
     /// Optional SHA-256 of the `.sym` symbol table of this build from `TLV_TAG_SYM_HASH`.
     pub sym_hash         : Option<&'a [u8; SYM_HASH_BYTES]>,
+    /// Optional asset index of the app from `TLV_TAG_ASSET_INDEX`.
+    pub asset_index      : Option<AssetIndexRecord>,
 }
 
 /// Validated optional app metadata extracted from trailing TLV records by `parse_trailing_tlv`.
@@ -504,6 +556,8 @@ pub struct TlvMetadata<'a> {
     pub prefetches_route : bool,
     /// SHA-256 of the `.sym` symbol table from `TLV_TAG_SYM_HASH`, if present.
     pub sym_hash         : Option<&'a [u8; SYM_HASH_BYTES]>,
+    /// Asset index of the app from `TLV_TAG_ASSET_INDEX`, if present.
+    pub asset_index      : Option<AssetIndexRecord>,
 }
 
 /// The function of a `.sym` symbol table that `find_symbols` found for an address.
@@ -757,6 +811,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         key_chain: metadata.key_chain,
         prefetches_route: metadata.prefetches_route,
         sym_hash: metadata.sym_hash,
+        asset_index: metadata.asset_index,
     })
 }
 
@@ -772,6 +827,7 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
         key_chain: None,
         prefetches_route: false,
         sym_hash: None,
+        asset_index: None,
     };
     let mut previous_tag = 0;
     let mut records = trailing_tlv;
@@ -810,6 +866,9 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
             TLV_TAG_SYM_HASH => {
                 let hash = value.try_into();
                 metadata.sym_hash = Some(hash.map_err(|_| EnvelopeError::InvalidSymHashSize(value.len()))?);
+            }
+            TLV_TAG_ASSET_INDEX => {
+                metadata.asset_index = Some(parse_asset_index_record(value, trailing_tlv.len())?);
             }
             TLV_TAG_KEY_CHAIN => {
                 validate_chain_shape(value).map_err(EnvelopeError::InvalidKeyChain)?;
@@ -890,6 +949,23 @@ pub fn find_symbols<'a>(table: &'a [u8], pcs: &[u32], found: &mut [Option<FoundS
             }
         }
     }
+}
+
+fn parse_asset_index_record(value: &[u8], tlv_bytes: usize) -> Result<AssetIndexRecord, EnvelopeError> {
+    if value.len() != ASSET_INDEX_RECORD_BYTES {
+        return Err(EnvelopeError::InvalidAssetIndexSize(value.len()));
+    }
+    let record: AssetIndexRecord = bytemuck::pod_read_unaligned(value);
+    if !(MIN_ASSET_INDEX_BYTES..=MAX_ASSET_INDEX_BYTES).contains(&record.index_bytes) {
+        return Err(EnvelopeError::InvalidAssetIndexBytes(record.index_bytes));
+    }
+    if record.tlv_total_bytes as usize != tlv_bytes {
+        return Err(EnvelopeError::AssetIndexTlvBytes {
+            declared: record.tlv_total_bytes,
+            actual: tlv_bytes,
+        });
+    }
+    Ok(record)
 }
 
 const fn align_up(x: u32, alignment: u32) -> u32 {
@@ -1008,6 +1084,15 @@ const _: () = {
     assert!(offset_of!(NakManifestSection, title) == 44);
     assert!(offset_of!(NakManifestSection, description) == 172);
     assert!(SIGNED_PREFIX_BYTES == 135);
+
+    // AssetIndexRecord is the 48 byte value of TLV_TAG_ASSET_INDEX, whose tag stays below the critical bit so a Host
+    // of an earlier version skips it
+    assert!(size_of::<AssetIndexRecord>() == ASSET_INDEX_RECORD_BYTES);
+    assert!(offset_of!(AssetIndexRecord, tlv_total_bytes) == 0);
+    assert!(offset_of!(AssetIndexRecord, index_bytes) == 4);
+    assert!(offset_of!(AssetIndexRecord, assets_total_bytes) == 8);
+    assert!(offset_of!(AssetIndexRecord, index_sha256) == 16);
+    assert!(TLV_TAG_ASSET_INDEX & TLV_CRITICAL_BIT == 0);
 
     assert!(ARENA_CODE_OFFSET == SHARED_SECTION_ALIGN);
     assert!(SHARED_SECTION_ALIGN.is_multiple_of(OS_PAGE_BYTES));

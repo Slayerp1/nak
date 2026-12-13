@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use nak_pack::{PackError, PackOptions, Packed, pack_with_options};
 
 use crate::json::{JsonValue, parse_json};
-use crate::{check_out_path, read_file, read_publisher_key, write_packed};
+use crate::{check_out_path, read_asset_folder, read_file, read_publisher_key, write_packed};
 
 const GUEST_TARGET: &str = "riscv32im-unknown-none-elf";
 const MANIFEST_FILE: &str = "Cargo.toml";
@@ -22,6 +22,7 @@ pub(crate) struct Build {
     pub(crate) out           : Option<PathBuf>,
     pub(crate) title         : Option<String>,
     pub(crate) description   : Option<String>,
+    pub(crate) assets        : Option<PathBuf>,
     pub(crate) cargo_args    : Vec<OsString>,
 }
 
@@ -34,6 +35,7 @@ pub(crate) fn write_naks(build: &Build) -> Result<String, String> {
     let mut artifacts = run_cargo(build, manifest_path.as_deref())?;
     artifacts.sort_by(|first, second| first.name.cmp(&second.name));
     check_artifact_count(build, &artifacts)?;
+    let index = build.assets.as_deref().map(read_asset_folder).transpose()?;
     let mut packs = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
         let elf = read_file(&artifact.executable)
@@ -43,6 +45,7 @@ pub(crate) fn write_naks(build: &Build) -> Result<String, String> {
             description: build.description.as_deref(),
             key_chain: key.key_chain(),
             binary_name: Some(&artifact.name),
+            asset_index: index.as_deref(),
         };
         let packed =
             pack_with_options(&elf, &key.seed, options).map_err(|e| format_pack_error(&artifact.executable, &e))?;
@@ -195,6 +198,7 @@ fn check_artifact_count(build: &Build, artifacts: &[Artifact]) -> Result<(), Str
         ("--out", build.out.is_some()),
         ("--title", build.title.is_some()),
         ("--description", build.description.is_some()),
+        ("--assets", build.assets.is_some()),
     ];
     match single_flags.into_iter().find(|(_, is_given)| *is_given) {
         Some((flag, _)) => {

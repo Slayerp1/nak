@@ -11,8 +11,8 @@ use std::string::{String, ToString};
 use std::vec;
 
 use crate::nak_file::{
-    MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_TITLE_BYTES, NakHeader, SectionLayout, find_symbols,
-    is_forbidden_metadata_char, is_symbol_name, parse_nak_envelope, parse_trailing_tlv,
+    MAX_ASSET_INDEX_BYTES, MAX_DESCRIPTION_BYTES, MAX_IMAGE_BYTES, MAX_TITLE_BYTES, MIN_ASSET_INDEX_BYTES, NakHeader,
+    SectionLayout, find_symbols, is_forbidden_metadata_char, is_symbol_name, parse_nak_envelope, parse_trailing_tlv,
 };
 use crate::rotation::{MAX_KEY_CHAIN_BYTES, MIN_KEY_CHAIN_BYTES};
 use crate::route::{RouteError, RouteParts, decode_percent, split_query_params, split_route, write_percent_encoded};
@@ -197,6 +197,10 @@ pub fn check_envelope(data: &[u8]) {
             assert!(rest.len() as u64 <= MAX_IMAGE_BYTES);
             assert_eq!(envelope.code.len(), envelope.header.code_size as usize);
             assert!(SectionLayout::from_header(&envelope.header).is_ok());
+            if let Some(record) = envelope.asset_index {
+                assert!((MIN_ASSET_INDEX_BYTES..=MAX_ASSET_INDEX_BYTES).contains(&record.index_bytes));
+                assert_eq!(record.tlv_total_bytes as usize, envelope.trailing_tlv.len());
+            }
         }
         1 => {
             if let Ok(metadata) = parse_trailing_tlv(rest) {

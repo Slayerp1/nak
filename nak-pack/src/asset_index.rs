@@ -1,0 +1,451 @@
+//! The asset index of an app, the length, the SHA-256 and the picture size of every file of its asset folder by route
+//! path, and the walk of that folder by the rules of a folder of static files.
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use nak_abi::nak_file::{AssetIndexRecord, MAX_ASSET_INDEX_BYTES, MIN_ASSET_INDEX_BYTES};
+use nak_abi::route::split_route;
+use nak_abi::wire::MAX_ROUTE_BYTES;
+
+use crate::header_walk::{PrefixSize, parse_prefix_size};
+use crate::static_path::{is_forbidden_file_name, is_safe_segment, is_static_path};
+
+/// Suffix of the asset index beside an image.
+pub const ASSET_INDEX_FILE_SUFFIX: &str = ".nakidx";
+/// The leading bytes of an asset index.
+pub const ASSET_INDEX_MAGIC: [u8; 4] = [0x15, b'I', b'D', b'X'];
+/// The bytes of one entry of an asset index.
+pub const ASSET_ENTRY_BYTES: usize = 48;
+/// Maximum entry count in an asset index.
+pub const MAX_ASSET_ENTRIES: usize = 1 << 20;
+const INDEX_HEAD_BYTES: usize = MIN_ASSET_INDEX_BYTES as usize;
+const MAX_INDEX_BYTES: usize = MAX_ASSET_INDEX_BYTES as usize;
+const READ_CHUNK_BYTES: usize = 1 << 20;
+// The walk of a JPEG reads its metadata up to its first scan, which an honest file keeps under a few MB
+const MAX_SIZED_PREFIX_BYTES: usize = 64 << 20;
+
+/// One file of an asset index.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AssetEntry<'a> {
+    /// The route path of the file, `/photos/1.webp` for `photos/1.webp` in the asset folder.
+    pub path: &'a str,
+    pub len: u64,
+    pub sha256: [u8; 32],
+    /// The width and the height the picture shows at after its EXIF orientation, 0 by 0 when the header walk does not
+    /// size the file.
+    pub size: [u16; 2],
+}
+
+/// An asset index whose every entry `AssetIndex::parse` checked, borrowed from its bytes.
+///
+/// The index holds `ASSET_INDEX_MAGIC`, the count of entries as a little-endian `u32`, one entry of `ASSET_ENTRY_BYTES`
+/// per file in the order of their paths, then the UTF-8 paths back to back. An entry holds the end of its path in the
+/// paths as a `u32`, the width and the height of the picture as `u16`, the length of the file as a `u64` and its
+/// SHA-256, all little-endian. The fixed entries let a reader find a path by binary search.
+#[derive(Copy, Clone, Debug)]
+pub struct AssetIndex<'a> {
+    entries: &'a [u8],
+    paths: &'a [u8],
+    assets_total_bytes: u64,
+}
+
+impl<'a> AssetIndex<'a> {
+    /// Checks every length, path and size of an untrusted index, the order of its paths and the sum of its lengths.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, AssetIndexError> {
+        if bytes.len() > MAX_INDEX_BYTES {
+            return Err(AssetIndexError::TooLarge(bytes.len()));
+        }
+        let Some((head, rest)) = bytes.split_first_chunk::<INDEX_HEAD_BYTES>() else {
+            return Err(AssetIndexError::Truncated);
+        };
+        let [m0, m1, m2, m3, c0, c1, c2, c3] = *head;
+        if [m0, m1, m2, m3] != ASSET_INDEX_MAGIC {
+            return Err(AssetIndexError::BadMagic);
+        }
+        let count = u32::from_le_bytes([c0, c1, c2, c3]) as usize;
+        if count > MAX_ASSET_ENTRIES {
+            return Err(AssetIndexError::TooManyEntries(count));
+        }
+        let (entries, paths) = rest
+            .split_at_checked(count * ASSET_ENTRY_BYTES)
+            .ok_or(AssetIndexError::Truncated)?;
+        let mut index = Self {
+            entries,
+            paths,
+            assets_total_bytes: 0,
+        };
+        let mut path_start = 0;
+        let mut previous: Option<&str> = None;
+        for at in 0..count {
+            let (path_end, entry) = index
+                .read_entry(at, path_start)
+                .ok_or(AssetIndexError::BadPathEnd(at))?;
+            if !is_static_path(entry.path) {
+                return Err(AssetIndexError::RefusedPath(at));
+            }
+            if previous.is_some_and(|previous| previous >= entry.path) {
+                return Err(AssetIndexError::Unsorted(at));
+            }
+            if entry.size.contains(&0) && entry.size != [0; 2] {
+                return Err(AssetIndexError::OneSidedSize(at));
+            }
+            index.assets_total_bytes = (index.assets_total_bytes)
+                .checked_add(entry.len)
+                .ok_or(AssetIndexError::TotalOverflow)?;
+            previous = Some(entry.path);
+            path_start = path_end;
+        }
+        if path_start != paths.len() {
+            return Err(AssetIndexError::TrailingBytes(paths.len() - path_start));
+        }
+        Ok(index)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len() / ASSET_ENTRY_BYTES
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total byte size across all entries in the index.
+    pub fn assets_total_bytes(&self) -> u64 {
+        self.assets_total_bytes
+    }
+
+    /// The entry of the route path `path`, by binary search over the sorted paths.
+    pub fn find(&self, path: &str) -> Option<AssetEntry<'a>> {
+        let (mut low, mut high) = (0, self.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let entry = self.entry_at(middle)?;
+            match entry.path.cmp(path) {
+                Ordering::Less => low = middle + 1,
+                Ordering::Greater => high = middle,
+                Ordering::Equal => return Some(entry),
+            }
+        }
+        None
+    }
+
+    /// The entries in the order of their paths.
+    pub fn entries(&self) -> impl Iterator<Item = AssetEntry<'a>> + '_ {
+        (0..self.len()).filter_map(|at| self.entry_at(at))
+    }
+
+    fn entry_at(&self, at: usize) -> Option<AssetEntry<'a>> {
+        let path_start = match at.checked_sub(1) {
+            Some(before) => self.read_path_end(before)?,
+            None => 0,
+        };
+        self.read_entry(at, path_start).map(|(_, entry)| entry)
+    }
+
+    fn read_path_end(&self, at: usize) -> Option<usize> {
+        let field = self.entries.get(at * ASSET_ENTRY_BYTES..)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*field) as usize)
+    }
+
+    // The entry at `at` whose path starts at `path_start`, and the end of its path, or `None` when that path ends
+    // before it starts, past the paths or inside a UTF-8 character
+    fn read_entry(&self, at: usize, path_start: usize) -> Option<(usize, AssetEntry<'a>)> {
+        let field = self
+            .entries
+            .get(at * ASSET_ENTRY_BYTES..)?
+            .first_chunk::<ASSET_ENTRY_BYTES>()?;
+        let (path_end, rest) = field.split_first_chunk::<4>()?;
+        let (width, rest) = rest.split_first_chunk::<2>()?;
+        let (height, rest) = rest.split_first_chunk::<2>()?;
+        let (len, rest) = rest.split_first_chunk::<8>()?;
+        let sha256 = *rest.first_chunk::<32>()?;
+        let path_end = u32::from_le_bytes(*path_end) as usize;
+        let path = std::str::from_utf8(self.paths.get(path_start..path_end)?).ok()?;
+        let entry = AssetEntry {
+            path,
+            len: u64::from_le_bytes(*len),
+            sha256,
+            size: [u16::from_le_bytes(*width), u16::from_le_bytes(*height)],
+        };
+        Some((path_end, entry))
+    }
+}
+
+/// Why an asset index fails `AssetIndex::parse` or `encode_asset_index`. Variants carrying usize report the
+/// zero-based entry index, apart from `TooLarge`, `TooManyEntries` and `TrailingBytes`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AssetIndexError {
+    /// Carries the byte length of the index.
+    TooLarge(usize),
+    Truncated,
+    BadMagic,
+    /// Carries the entry count.
+    TooManyEntries(usize),
+    /// The path of the entry ends before it starts, past the paths or inside a UTF-8 character.
+    BadPathEnd(usize),
+    /// The path of the entry is not one a folder of static files serves.
+    RefusedPath(usize),
+    /// The path of the entry does not come after the path of the entry before it.
+    Unsorted(usize),
+    /// The picture of the entry has one side of 0 and the other above 0.
+    OneSidedSize(usize),
+    TotalOverflow,
+    /// Carries the count of bytes after the last path.
+    TrailingBytes(usize),
+    /// The index is not the one the `AssetIndexRecord` of the image binds, by its length, its SHA-256 or its total.
+    NotOfImage,
+}
+
+impl fmt::Display for AssetIndexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge(len) => write!(f, "it is {len} bytes long, above {MAX_INDEX_BYTES}"),
+            Self::Truncated => f.write_str("it ends inside its head or its entries"),
+            Self::BadMagic => f.write_str("it does not start with the magic of an asset index"),
+            Self::TooManyEntries(count) => write!(f, "it holds {count} entries, above {MAX_ASSET_ENTRIES}"),
+            Self::BadPathEnd(at) => write!(f, "the path of entry {at} does not lie inside the paths"),
+            Self::RefusedPath(at) => write!(f, "the path of entry {at} is not a valid static asset path"),
+            Self::Unsorted(at) => write!(f, "the path of entry {at} does not come after the path before it"),
+            Self::OneSidedSize(at) => write!(f, "the picture of entry {at} has one side of 0"),
+            Self::TotalOverflow => f.write_str("its files take more bytes than a u64 holds"),
+            Self::TrailingBytes(len) => write!(f, "{len} bytes follow the last path"),
+            Self::NotOfImage => f.write_str("does not match its .nak, it comes from another build or is damaged"),
+        }
+    }
+}
+
+/// Why `build_folder_index` cannot index a folder.
+#[derive(Debug)]
+pub enum AssetFolderError {
+    Read { path: PathBuf, error: io::Error },
+    Index(AssetIndexError),
+}
+
+impl fmt::Display for AssetFolderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, error } => write!(f, "cannot read {}: {error}", path.display()),
+            Self::Index(error) => write!(f, "its asset index is invalid ({error})"),
+        }
+    }
+}
+
+/// Writes the index of `entries` in the order of their paths, and refuses what `AssetIndex::parse` refuses.
+pub fn encode_asset_index(entries: &[AssetEntry<'_>]) -> Result<Vec<u8>, AssetIndexError> {
+    if entries.len() > MAX_ASSET_ENTRIES {
+        return Err(AssetIndexError::TooManyEntries(entries.len()));
+    }
+    let mut sorted: Vec<&AssetEntry<'_>> = entries.iter().collect();
+    sorted.sort_unstable_by_key(|entry| entry.path);
+    let paths_len = (sorted.iter()).fold(0_usize, |sum, entry| sum.saturating_add(entry.path.len()));
+    let len = (sorted.len() * ASSET_ENTRY_BYTES)
+        .saturating_add(INDEX_HEAD_BYTES)
+        .saturating_add(paths_len);
+    if len > MAX_INDEX_BYTES {
+        return Err(AssetIndexError::TooLarge(len));
+    }
+    let mut index = Vec::with_capacity(len);
+    index.extend_from_slice(&ASSET_INDEX_MAGIC);
+    index.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    let mut path_end = 0;
+    for entry in &sorted {
+        path_end += entry.path.len();
+        index.extend_from_slice(&(path_end as u32).to_le_bytes());
+        index.extend_from_slice(&entry.size[0].to_le_bytes());
+        index.extend_from_slice(&entry.size[1].to_le_bytes());
+        index.extend_from_slice(&entry.len.to_le_bytes());
+        index.extend_from_slice(&entry.sha256);
+    }
+    for entry in &sorted {
+        index.extend_from_slice(entry.path.as_bytes());
+    }
+    AssetIndex::parse(&index)?;
+    Ok(index)
+}
+
+/// Checks that `index` is the one `record` binds to a signed image, then parses it.
+pub fn verify_asset_index<'a>(record: &AssetIndexRecord, index: &'a [u8]) -> Result<AssetIndex<'a>, AssetIndexError> {
+    if index.len() != record.index_bytes as usize || Sha256::digest(index)[..] != record.index_sha256[..] {
+        return Err(AssetIndexError::NotOfImage);
+    }
+    let parsed = AssetIndex::parse(index)?;
+    if parsed.assets_total_bytes() != record.assets_total_bytes {
+        return Err(AssetIndexError::NotOfImage);
+    }
+    Ok(parsed)
+}
+
+/// Walks `folder` by the rules of a folder of static files and writes the index of every file it serves. A name that
+/// `is_safe_segment` or `is_forbidden_file_name` refuses, a name that is not UTF-8, a link that leaves the folder and
+/// anything other than a file or a folder stay out of the index.
+pub fn build_folder_index(folder: &Path) -> Result<Vec<u8>, AssetFolderError> {
+    index_folder(folder, MAX_ASSET_ENTRIES)
+}
+
+struct FileSummary {
+    len: u64,
+    sha256: [u8; 32],
+    size: [u16; 2],
+}
+
+// The count of files is checked against `max_entries` before the first file is read, so a folder past the cap fails
+// without hashing its files
+fn index_folder(folder: &Path, max_entries: usize) -> Result<Vec<u8>, AssetFolderError> {
+    let to_read_error = |path: &Path, error| AssetFolderError::Read {
+        path: path.to_owned(),
+        error,
+    };
+    let root = fs::canonicalize(folder).map_err(|error| to_read_error(folder, error))?;
+    let mut files = Vec::new();
+    collect_folder_files(&root, &mut vec![root.clone()], "", &mut files)?;
+    if files.len() > max_entries {
+        return Err(AssetFolderError::Index(AssetIndexError::TooManyEntries(files.len())));
+    }
+    let mut chunk = vec![0; READ_CHUNK_BYTES];
+    let mut entries = Vec::with_capacity(files.len());
+    for (path, file) in &files {
+        let summary = summarize_file(file, &mut chunk).map_err(|error| to_read_error(file, error))?;
+        entries.push(AssetEntry {
+            path,
+            len: summary.len,
+            sha256: summary.sha256,
+            size: summary.size,
+        });
+    }
+    encode_asset_index(&entries).map_err(AssetFolderError::Index)
+}
+
+// A link is followed when its canonical path lies inside `root` with safe segments, as `nakd` checks the canonical path
+// of a request. `folders` holds the canonical folders from `root` down to the one walked, and a link to one of them is
+// left out so the walk ends
+fn collect_folder_files(
+    root: &Path,
+    folders: &mut Vec<PathBuf>,
+    route: &str,
+    files: &mut Vec<(String, PathBuf)>,
+) -> Result<(), AssetFolderError> {
+    let Some(folder) = folders.last().cloned() else {
+        return Ok(());
+    };
+    let to_read_error = |error| AssetFolderError::Read {
+        path: folder.clone(),
+        error,
+    };
+    let mut children: Vec<_> = fs::read_dir(&folder)
+        .map_err(to_read_error)?
+        .collect::<Result<_, _>>()
+        .map_err(to_read_error)?;
+    children.sort_by_key(|child| child.file_name());
+    for child in children {
+        let Some(name) = child.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let child_route = format!("{route}/{name}");
+        if !is_safe_segment(&name) || child_route.len() > MAX_ROUTE_BYTES || !is_route_path(&child_route) {
+            continue;
+        }
+        let Ok(target) = fs::canonicalize(child.path()) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&target) else {
+            continue;
+        };
+        if !is_inside(root, &target) {
+            continue;
+        }
+        if meta.is_dir() && !folders.contains(&target) {
+            folders.push(target);
+            collect_folder_files(root, folders, &child_route, files)?;
+            folders.pop();
+        } else if meta.is_file()
+            && target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !is_forbidden_file_name(name))
+            && is_static_path(&child_route)
+        {
+            files.push((child_route, target));
+        }
+    }
+    Ok(())
+}
+
+fn is_inside(root: &Path, target: &Path) -> bool {
+    let Ok(relative) = target.strip_prefix(root) else {
+        return false;
+    };
+    relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(name) if name.to_str().is_some_and(is_safe_segment)))
+}
+
+// The first read is walked as it is. A file that needs more bytes keeps a prefix of at most `MAX_SIZED_PREFIX_BYTES`,
+// walked again each time the prefix doubles and once at the end of the file, so the walks of a file stay linear in its
+// prefix
+fn summarize_file(path: &Path, chunk: &mut [u8]) -> io::Result<FileSummary> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut prefix = Vec::new();
+    let mut size = None;
+    let mut walked = 0;
+    let mut len = 0_u64;
+    loop {
+        let read = match file.read(chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let bytes = chunk.get(..read).unwrap_or_default();
+        hasher.update(bytes);
+        let is_first_read = len == 0;
+        len += read as u64;
+        if size.is_some() {
+            continue;
+        }
+        if is_first_read {
+            size = resolve_prefix_size(bytes);
+            if size.is_some() {
+                continue;
+            }
+        }
+        let room = MAX_SIZED_PREFIX_BYTES - prefix.len();
+        prefix.extend_from_slice(bytes.get(..room).unwrap_or(bytes));
+        if is_first_read {
+            walked = prefix.len();
+        } else if prefix.len() >= (2 * walked).min(MAX_SIZED_PREFIX_BYTES) && prefix.len() > walked {
+            size = resolve_prefix_size(&prefix);
+            walked = prefix.len();
+        }
+    }
+    if size.is_none() && prefix.len() > walked {
+        size = resolve_prefix_size(&prefix);
+    }
+    Ok(FileSummary {
+        len,
+        sha256: hasher.finalize().into(),
+        size: size.unwrap_or([0; 2]),
+    })
+}
+
+fn resolve_prefix_size(prefix: &[u8]) -> Option<[u16; 2]> {
+    match parse_prefix_size(prefix) {
+        PrefixSize::Size(size) => Some(size),
+        PrefixSize::Refused(_) => Some([0; 2]),
+        PrefixSize::MoreBytes => None,
+    }
+}
+
+fn is_route_path(route: &str) -> bool {
+    let parts = split_route(route);
+    parts.path.len() == route.len() && parts.validate().is_ok()
+}
+
+#[cfg(test)]
+mod tests;

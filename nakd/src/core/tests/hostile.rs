@@ -995,6 +995,8 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
     dir.write("cert.PeM", b"p");
     dir.write("app.NaK", b"n");
     dir.write("debug.SyM", b"s");
+    dir.write("index.nakidx", b"i");
+    dir.write("photos.NakIdx", b"i");
     dir.write("äöü.KEY", b"utf8-key");
     dir.write("dev.key.bak", b"key-backup");
     dir.write("server.key.old", b"key-old");
@@ -1079,6 +1081,8 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
         "/cert.PeM",
         "/app.NaK",
         "/debug.SyM",
+        "/index.nakidx",
+        "/photos.NakIdx",
         "/äöü.KEY",
         "/dev.key.bak",
         "/server.key.old",

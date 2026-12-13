@@ -34,7 +34,7 @@ pub(crate) fn check_static_path(text: &str) {
     let last = raw.rsplit('/').next().unwrap();
     assert!(!is_forbidden_file_name(last));
     let upper = last.to_uppercase();
-    assert!(!upper.ends_with(".NAK") && !upper.ends_with(".SYM"));
+    assert!(![".NAK", ".SYM", ".NAKIDX"].iter().any(|suffix| upper.ends_with(suffix)));
     assert!(!upper.split('.').skip(1).any(|extension| extension == "KEY"));
 }
 

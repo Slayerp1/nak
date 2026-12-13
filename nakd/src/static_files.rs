@@ -13,8 +13,8 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
+pub(crate) use nak_pack::static_path::{is_forbidden_file_name, is_safe_segment};
 
-use crate::catalog::is_windows_device_name;
 use crate::core::{BodyOutcome, Completion, ExchangeId, RequestHead};
 use crate::limits::OpenFileGuard;
 use crate::upstream::{format_app_suffix, is_under_prefix};
@@ -354,37 +354,6 @@ fn validate_canonical_relative(canon_file: &Path, canon_root: &Path) -> Result<(
         return Err(StaticOpenError::NotFound);
     }
     Ok(())
-}
-
-// @SECURITY Reject `~` alongside `.` prefixes so Unix `realpath` over NTFS, DrvFS, FAT, or SMB mounts cannot
-// resolve DOS 8.3 or Samba short-name aliases (`GIT~1`, `HIDDEN~1`, `KEY~1`) to hidden dotfiles or backup files
-pub(crate) fn is_safe_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && !seg.starts_with('.')
-        && !seg.ends_with(['.', ' '])
-        && !seg.bytes().any(|byte| matches!(byte, b'\\' | 0 | b':' | b'~'))
-        && !is_windows_device_name(seg)
-}
-
-// @SECURITY Fold each character through lowercase then uppercase so Unicode casefold mounts (`ext4 +F`, APFS)
-// map both Kelvin `U+212A` and long-s `U+017F` to ASCII `K` and `S` without directory scans, and block `.key.`
-// or `.pem.` backup names (`dev.key.bak`, `privkey.pem.1`) alongside terminal `.key`, `.pem`, `.nak`, and `.sym`
-fn is_forbidden_file_name(file_name: &str) -> bool {
-    let folded: String = file_name
-        .chars()
-        .flat_map(char::to_lowercase)
-        .flat_map(char::to_uppercase)
-        .collect();
-    let mut parts = folded.split('.');
-    let _stem = parts.next();
-    let mut last = None;
-    for ext in parts {
-        if matches!(ext, "KEY" | "PEM") {
-            return true;
-        }
-        last = Some(ext);
-    }
-    matches!(last, Some("NAK" | "SYM"))
 }
 
 #[cfg(unix)]

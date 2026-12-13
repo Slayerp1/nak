@@ -1,8 +1,14 @@
 //! Packages an `rv32im` ELF32 binary into an Ed25519 signed `.nak` image with its title and description as signed
-//! TLV records, and the `.sym` symbol table of its functions, whose SHA-256 the signed image holds.
+//! TLV records, the `.sym` symbol table of its functions and the `.nakidx` index of its assets, whose SHA-256 the signed
+//! image holds.
 //! Rejects an ELF flagged for compressed instructions or a hardware float ABI and checks every allocatable section VMA
 //! against `SectionLayout`.
 #![warn(clippy::indexing_slicing)]
+
+pub mod asset_index;
+#[doc(hidden)]
+pub mod header_walk;
+pub mod static_path;
 
 use std::ffi::CStr;
 use std::fmt;
@@ -20,12 +26,12 @@ use nak_abi::delegation::{
     NO_EXPIRATION_SECS, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
 use nak_abi::nak_file::{
-    ARENA_CODE_OFFSET, EnvelopeError, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE,
+    ARENA_CODE_OFFSET, AssetIndexRecord, EnvelopeError, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE,
     MAX_DESCRIPTION_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError, NAK_MAGIC,
     NakEnvelope, NakHeader, NakManifestSection, OS_PAGE_BYTES, SIGNED_HEADER_BYTES, SIGNED_PREFIX_BYTES, SectionLayout,
-    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH, TLV_TAG_TITLE, calculate_app_id,
-    encode_build_id_hex, is_symbol_name, parse_nak_envelope, parse_padded_metadata, validate_metadata_str,
-    write_signed_message,
+    TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE,
+    TLV_TAG_SYM_HASH, TLV_TAG_TITLE, calculate_app_id, encode_build_id_hex, is_symbol_name, parse_nak_envelope,
+    parse_padded_metadata, validate_metadata_str, write_signed_message,
 };
 use nak_abi::rotation::{
     ChainError, MAX_KEY_CHAIN_BYTES, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_BYTES, PublisherIdentity, build_rotation_message,
@@ -37,6 +43,8 @@ use nak_abi::update::{
     encode_update, parse_update, validate_changelog, validate_target, write_update_message,
 };
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
+
+use crate::asset_index::{AssetIndex, AssetIndexError};
 
 const GUEST_TARGET: &str = "riscv32im-unknown-none-elf";
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -61,16 +69,21 @@ pub struct Packed {
     pub image: Vec<u8>,
     /// The text of the `.sym` symbol table whose SHA-256 the image holds, or `None` for an ELF without functions.
     pub symbol_table: Option<String>,
+    /// The asset index whose SHA-256 the image holds, from `PackOptions::asset_index`.
+    pub asset_index: Option<Vec<u8>>,
 }
 
 /// Optional CLI title and description overrides replacing the values in the ELF `.nak_manifest` section.
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct PackOptions<'a> {
-    pub title: Option<&'a str>,
-    pub description: Option<&'a str>,
-    pub key_chain: Option<&'a [u8]>,
+    pub title       : Option<&'a str>,
+    pub description : Option<&'a str>,
+    pub key_chain   : Option<&'a [u8]>,
     /// The name of the binary, whose `calculate_app_id` replaces an `app_id` of zeros in the manifest.
-    pub binary_name: Option<&'a str>,
+    pub binary_name : Option<&'a str>,
+    /// The asset index of the app, which the image binds with a `TLV_TAG_ASSET_INDEX` record.
+    pub asset_index : Option<&'a [u8]>,
 }
 
 impl Packed {
@@ -123,6 +136,7 @@ pub enum PackError {
         size: usize,
         limit: u64,
     },
+    AssetIndex(AssetIndexError),
 }
 
 impl fmt::Display for PackError {
@@ -183,6 +197,7 @@ impl fmt::Display for PackError {
             Self::SymbolTableTooLarge { size, limit } => {
                 write!(f, "has a symbol table of {size} bytes, above {limit}")
             }
+            Self::AssetIndex(error) => write!(f, "has an invalid asset index ({error})"),
         }
     }
 }
@@ -347,8 +362,10 @@ pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) 
         Some(name) if guest.manifest.app_id == [0; 16] => calculate_app_id(name),
         _ => guest.manifest.app_id,
     };
+    let asset_record = options.asset_index.map(build_asset_index_record).transpose()?;
     let header = build_header(&guest, pubkey, app_id)?;
     let mut image = build_image(&header, &guest);
+    let tlv_start = image.len();
     let symbol_table = format_symbol_table(&guest.symbols)?;
     let sym_hash = symbol_table.as_ref().map(Sha256::digest);
     write_tlv_record(&mut image, TLV_TAG_TITLE, title.map(str::as_bytes));
@@ -356,9 +373,27 @@ pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) 
     let prefetches_route = guest.manifest.flags & MANIFEST_PREFETCH_ROUTE != 0;
     write_tlv_record(&mut image, TLV_TAG_PREFETCH_ROUTE, prefetches_route.then_some(&[][..]));
     write_tlv_record(&mut image, TLV_TAG_SYM_HASH, sym_hash.as_deref());
+    let asset_record_at = image.len() + TLV_HEADER_BYTES;
+    write_tlv_record(
+        &mut image,
+        TLV_TAG_ASSET_INDEX,
+        asset_record.as_ref().map(bytemuck::bytes_of),
+    );
     write_tlv_record(&mut image, TLV_TAG_KEY_CHAIN, options.key_chain);
+    if asset_record.is_some() {
+        let tlv_total_bytes = ((image.len() - tlv_start) as u32).to_le_bytes();
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the record was written at asset_record_at a moment before"
+        )]
+        image[asset_record_at..asset_record_at + tlv_total_bytes.len()].copy_from_slice(&tlv_total_bytes);
+    }
     sign_image(&mut image, &signing_key);
-    Ok(Packed { image, symbol_table })
+    Ok(Packed {
+        image,
+        symbol_table,
+        asset_index: options.asset_index.map(<[u8]>::to_vec),
+    })
 }
 
 /// Parses `image`, checks its Ed25519 signature with `verify_strict` over the message `pack` signs, and verifies the key
@@ -852,6 +887,17 @@ fn write_tlv_record(image: &mut Vec<u8>, tag: u16, value: Option<&[u8]>) {
     }
 }
 
+// The `tlv_total_bytes` of the record waits for the records after it, so `pack_with_options` writes it in place
+fn build_asset_index_record(index: &[u8]) -> Result<AssetIndexRecord, PackError> {
+    let parsed = AssetIndex::parse(index).map_err(PackError::AssetIndex)?;
+    Ok(AssetIndexRecord {
+        tlv_total_bytes: 0,
+        index_bytes: index.len() as u32,
+        assets_total_bytes: parsed.assets_total_bytes(),
+        index_sha256: Sha256::digest(index).into(),
+    })
+}
+
 /// Signs the message of `write_signed_message`, with the payload and the TLV records as `parse_nak_envelope` finds them.
 #[expect(
     clippy::expect_used,
@@ -1068,12 +1114,15 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use nak_abi::nak_file::{MAX_HEAP_BYTES, SYM_HASH_BYTES, TLV_HEADER_BYTES};
+    use crate::asset_index::{AssetEntry, encode_asset_index, verify_asset_index};
+    use nak_abi::nak_file::{MAX_HEAP_BYTES, SYM_HASH_BYTES};
 
     const TEST_KEY: [u8; 32] = [0x15; 32];
     const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
     const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
     const SYM_RECORD_BYTES: usize = TLV_HEADER_BYTES + SYM_HASH_BYTES;
+    // The `len` field of the first entry of an index, behind the head and the end, the width and the height of its path
+    const INDEX_ENTRY_LEN_AT: usize = 16;
 
     #[test]
     fn pack_rejects_rvc_float_abi_unknown_alloc_sections_bad_entry_and_layout_mismatch() {
@@ -1351,6 +1400,61 @@ mod tests {
         let unknown = MANIFEST_PREFETCH_ROUTE | 1 << 1;
         elf[flags_at..flags_at + 4].copy_from_slice(&unknown.to_le_bytes());
         assert_eq!(pack(&elf, &TEST_KEY).err(), Some(PackError::ManifestFlags(unknown)));
+    }
+
+    // Catches a record written out of the ascending order of the tags, a `tlv_total_bytes` counted before the key chain
+    // behind it, a record of other bytes than the index, and an index the parse refuses that reaches the signature
+    #[test]
+    fn an_asset_index_packs_a_signed_record_before_the_key_chain_that_counts_every_record() {
+        build_guests();
+        let elf = read_guest_elf("hello");
+        let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
+        let rotated = parse_publisher_key_file(&build_rotated_key_file(&genesis, &[0x40; 32]).unwrap()).unwrap();
+        let entries = [AssetEntry {
+            path: "/photos/1.webp",
+            len: 4096,
+            sha256: [7; 32],
+            size: [640, 480],
+        }];
+        let index = encode_asset_index(&entries).unwrap();
+        let options = PackOptions {
+            key_chain: rotated.key_chain(),
+            asset_index: Some(&index),
+            ..PackOptions::default()
+        };
+        let packed = pack_with_options(&elf, &rotated.seed, options).unwrap();
+        assert_eq!(packed.asset_index.as_deref(), Some(&index[..]));
+        let envelope = verify_image(&packed.image).unwrap().envelope;
+        let record = envelope.asset_index.unwrap();
+        assert_eq!(record.tlv_total_bytes as usize, envelope.trailing_tlv.len());
+        assert_eq!(record.assets_total_bytes, 4096);
+        assert!(verify_asset_index(&record, &index).is_ok());
+        let mut tags = Vec::new();
+        let mut records = envelope.trailing_tlv;
+        while let Some((head, rest)) = records.split_first_chunk::<TLV_HEADER_BYTES>() {
+            tags.push(u16::from_le_bytes([head[0], head[1]]));
+            let len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
+            records = &rest[len..];
+        }
+        assert!(
+            tags.ends_with(&[TLV_TAG_SYM_HASH, TLV_TAG_ASSET_INDEX, TLV_TAG_KEY_CHAIN]),
+            "{tags:?}"
+        );
+        let mut other = index.clone();
+        other[INDEX_ENTRY_LEN_AT] ^= 1;
+        assert_eq!(
+            verify_asset_index(&record, &other).err(),
+            Some(AssetIndexError::NotOfImage)
+        );
+        let trailing = [&index[..], b"/z"].concat();
+        let options = PackOptions {
+            asset_index: Some(&trailing),
+            ..PackOptions::default()
+        };
+        assert_eq!(
+            pack_with_options(&elf, &TEST_KEY, options).err(),
+            Some(PackError::AssetIndex(AssetIndexError::TrailingBytes(2)))
+        );
     }
 
     #[test]

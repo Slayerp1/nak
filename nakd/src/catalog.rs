@@ -16,12 +16,10 @@ use nak_abi::nak_file::{
 };
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{MAX_CATALOG_BYTES, is_valid_slug};
+pub(crate) use nak_pack::static_path::is_windows_device_name;
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
 pub(crate) const ROOT_STEM: &str = "index";
-const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
-const NUMBERED_DEVICE_PREFIXES: [&str; 2] = ["COM", "LPT"];
-const DEVICE_NUMBERS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"];
 
 #[rustfmt::skip]
 pub(crate) struct App {
@@ -215,22 +213,6 @@ pub(crate) fn read_single_file_stem(path: &Path) -> Result<&str, String> {
         ));
     }
     Ok(stem)
-}
-
-/// Matches Windows reserved device names on the prefix before the first `.` after trimming trailing spaces and dots
-/// (matching Go `filepath.IsLocal` and CPython `ntpath.isreserved`).
-pub(crate) fn is_windows_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default().trim_end_matches([' ', '.']);
-    if DEVICE_NAMES.iter().any(|device| stem.eq_ignore_ascii_case(device)) {
-        return true;
-    }
-    let (Some(prefix), Some(number)) = (stem.get(..3), stem.get(3..)) else {
-        return false;
-    };
-    NUMBERED_DEVICE_PREFIXES
-        .iter()
-        .any(|device| prefix.eq_ignore_ascii_case(device))
-        && DEVICE_NUMBERS.contains(&number)
 }
 
 #[rustfmt::skip]

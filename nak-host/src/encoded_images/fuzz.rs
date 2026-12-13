@@ -3,6 +3,8 @@ use std::fs;
 #[cfg(test)]
 use std::path::Path;
 
+use nak_pack::header_walk::parse_prefix_size;
+
 use super::*;
 
 const MAX_FUZZ_DECODED_BYTES: u64 = 16 << 20;

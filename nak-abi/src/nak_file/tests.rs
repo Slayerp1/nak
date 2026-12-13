@@ -106,6 +106,70 @@ fn a_short_file_without_the_magic_is_no_image_and_one_with_it_is_cut_short() {
     }
 }
 
+// Catches a record of another length taken as a record, an index of 0 bytes that a Host would fetch, and a record whose
+// count of the records differs from them, which would cut the image of a one-file app in the wrong place. A tag of
+// the same range after it is skipped, as a Host of an earlier version skips this one.
+#[test]
+fn an_asset_index_record_parses_only_at_its_length_with_an_index_and_the_bytes_of_every_record() {
+    let build_records = |value: &[u8]| {
+        let mut records = TLV_TAG_ASSET_INDEX.to_le_bytes().to_vec();
+        records.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        records.extend_from_slice(value);
+        records.extend_from_slice(&(TLV_TAG_ASSET_INDEX + 1).to_le_bytes());
+        records.extend_from_slice(&0u32.to_le_bytes());
+        records
+    };
+    let tlv_bytes = 2 * TLV_HEADER_BYTES + ASSET_INDEX_RECORD_BYTES;
+    let record = AssetIndexRecord {
+        tlv_total_bytes: tlv_bytes as u32,
+        index_bytes: 120,
+        assets_total_bytes: 5 << 32,
+        index_sha256: [9; 32],
+    };
+    let records = build_records(bytemuck::bytes_of(&record));
+    assert_eq!(parse_trailing_tlv(&records).unwrap().asset_index, Some(record));
+    let rows = [
+        (
+            build_records(&bytemuck::bytes_of(&record)[..ASSET_INDEX_RECORD_BYTES - 1]),
+            EnvelopeError::InvalidAssetIndexSize(ASSET_INDEX_RECORD_BYTES - 1),
+        ),
+        (
+            build_records(bytemuck::bytes_of(&AssetIndexRecord {
+                index_bytes: 0,
+                ..record
+            })),
+            EnvelopeError::InvalidAssetIndexBytes(0),
+        ),
+        (
+            build_records(bytemuck::bytes_of(&AssetIndexRecord {
+                index_bytes: MIN_ASSET_INDEX_BYTES - 1,
+                ..record
+            })),
+            EnvelopeError::InvalidAssetIndexBytes(MIN_ASSET_INDEX_BYTES - 1),
+        ),
+        (
+            build_records(bytemuck::bytes_of(&AssetIndexRecord {
+                index_bytes: MAX_ASSET_INDEX_BYTES + 1,
+                ..record
+            })),
+            EnvelopeError::InvalidAssetIndexBytes(MAX_ASSET_INDEX_BYTES + 1),
+        ),
+        (
+            build_records(bytemuck::bytes_of(&AssetIndexRecord {
+                tlv_total_bytes: tlv_bytes as u32 + 1,
+                ..record
+            })),
+            EnvelopeError::AssetIndexTlvBytes {
+                declared: tlv_bytes as u32 + 1,
+                actual: tlv_bytes,
+            },
+        ),
+    ];
+    for (records, expected) in rows {
+        assert_eq!(parse_trailing_tlv(&records).err(), Some(expected));
+    }
+}
+
 #[test]
 fn the_app_id_of_a_name_is_its_fnv1a_128_hash_in_little_endian_bytes() {
     assert_eq!(calculate_app_id(""), FNV128_OFFSET_BASIS.to_le_bytes());

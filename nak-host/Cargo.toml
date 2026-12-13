@@ -20,6 +20,7 @@ path = "src/main.rs"
 [dependencies]
 nak-abi.workspace = true
 nak-ui.workspace = true
+nak-pack.workspace = true
 nak-transport.workspace = true
 bytemuck.workspace = true
 bytes.workspace = true
@@ -39,7 +40,6 @@ zeno.workspace = true
 png.workspace = true
 zune-jpeg.workspace = true
 image-webp.workspace = true
-crc32fast.workspace = true
 memchr.workspace = true
 
 [features]
@@ -48,7 +48,7 @@ e2e-test = []
 
 [dev-dependencies]
 bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
-nak-pack.workspace = true
+crc32fast.workspace = true
 nak-sdk = { path = "../nak-sdk", features = ["host-sim"] }
 nakd.workspace = true
 ed25519-dalek.workspace = true

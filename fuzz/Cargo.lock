@@ -885,6 +885,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "mio",
  "nak-abi",
+ "nak-pack",
  "nak-transport",
  "nak-ui",
  "png",
@@ -907,8 +908,10 @@ name = "nak-pack"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "crc32fast",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "memchr",
  "miniz_oxide 0.8.9",
  "nak-abi",
  "rustc-demangle",

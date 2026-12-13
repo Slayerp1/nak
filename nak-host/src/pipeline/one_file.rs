@@ -1,0 +1,492 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+
+use sha2::{Digest, Sha256};
+
+use super::{FNV_OFFSET, FNV_PRIME, STATIC_STREAM_BYTES, build_guests, read_guest_elf};
+use crate::data_dir::tests::TempDir;
+use crate::glyphs::HostFonts;
+use crate::gpu_primitive::GpuPrimitive;
+use crate::layout::{ClipRect, PIXELS_LEAF};
+use crate::local_files::LocalSource;
+use crate::net::test_support::{LOAD_WAIT, LocalServer, connect_client, wait_for_event};
+use crate::net::{CallRequest, NetClient, NetEvent, NetEventKind, Transports, WakeProxy};
+use crate::pins::tests::build_memory_pins;
+use crate::renderer::ImageTable;
+use crate::sandbox::test_support::TEST_KEY;
+use crate::view::path_images::CopyHeader;
+use crate::view::tests::build_image_table;
+use crate::view::{FrameTimings, PICTURE_ROW_OP, ROOT_ROUTE, View};
+use nak_abi::element::LEAF_KIND_MASK;
+use nak_abi::frame::FrameContext;
+use nak_abi::queue::{CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_QUERY, OP_STREAM_OPEN};
+use nak_abi::wire::{TRANSPORT_ERR_INTEGRITY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, WIRE_OP_QUERY};
+use nak_pack::asset_index::AssetIndex;
+use nak_pack::one_file::read_nak_file;
+
+const PICTURE_PATH: &str = "photos/pattern.png";
+const PICTURE_SIZE: [i32; 2] = [6, 4];
+const NOTE_PATH: &str = "notes.txt";
+const NOTE: &[u8] = b"plain text";
+const DECOY_NOTE: &[u8] = b"a file of the folder beside the app";
+const DATA_PATH: &str = "data/world.bin";
+const APP_SLUG: &str = "gallery";
+const INTEGRITY_TEXT: &str = "file differs from its signed hash";
+const NO_ORIGIN_TEXT: &str = "no network origin";
+const UNSERVED_FRAMES: usize = 4;
+const VIEWPORT: [u16; 2] = [640, 480];
+const STAGING_BYTES: usize = 64 * 1024;
+const PRIMITIVES: usize = 256;
+
+/// A one file that the real `nak-pack` wrote, beside the bare `.nak` and the folder it packed.
+struct PackedApp {
+    dir: TempDir,
+    picture: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl PackedApp {
+    fn one_file(&self) -> PathBuf {
+        self.dir.path.join("site.nak")
+    }
+
+    fn bare(&self) -> PathBuf {
+        self.dir.path.join("app.nak")
+    }
+
+    // A folder that holds the one file as the app of `APP_SLUG`, and a file at the path of its note in the folder of
+    // that slug, which a server of the folder serves for the slug when the one file does not answer
+    fn write_folder_with_app(&self) -> PathBuf {
+        let folder = self.dir.path.join("apps");
+        fs::create_dir_all(folder.join(APP_SLUG)).unwrap();
+        fs::copy(self.one_file(), folder.join(format!("{APP_SLUG}.nak"))).unwrap();
+        fs::write(folder.join(APP_SLUG).join(NOTE_PATH), DECOY_NOTE).unwrap();
+        folder
+    }
+
+    fn format_served_texts(&self) -> [String; 5] {
+        [
+            format!("note {} {}", NOTE.len(), sum(NOTE)),
+            format!("data {} {}", self.data.len(), sum(&self.data)),
+            "data end 1".to_owned(),
+            format!("small {} {}", NOTE.len(), sum(NOTE)),
+            "small end 1".to_owned(),
+        ]
+    }
+
+    // The long stream hands out every byte of the changed file before its last result fails, and the stream that fits
+    // its first chunk fails with that chunk
+    fn format_refused_texts(&self) -> [String; 5] {
+        let mut changed = self.data.clone();
+        let middle = changed.len() / 2;
+        changed[middle] ^= 1;
+        [
+            format!("note error {INTEGRITY_TEXT}"),
+            format!("data {} {}", changed.len(), sum(&changed)),
+            format!("data error {INTEGRITY_TEXT}"),
+            format!("small 0 {FNV_OFFSET}"),
+            format!("small error {INTEGRITY_TEXT}"),
+        ]
+    }
+}
+
+/// The image table and the buffers that a frame of the window lends to the placement of the pictures of a View.
+#[rustfmt::skip]
+struct Placement {
+    images     : ImageTable,
+    staging    : Vec<u8>,
+    primitives : Vec<GpuPrimitive>,
+    fonts      : HostFonts,
+    frame      : u64,
+}
+
+impl Placement {
+    fn new() -> Self {
+        Self {
+            images: build_image_table(),
+            staging: vec![0; STAGING_BYTES],
+            primitives: vec![GpuPrimitive::default(); PRIMITIVES],
+            fonts: HostFonts::new(),
+            frame: 0,
+        }
+    }
+
+    // Solves and places the pictures, and decodes on this thread the ones the placement asks for, as `--screenshot` does.
+    // Gives the boxes of the pictures
+    fn draw(&mut self, view: &mut View) -> Vec<[i32; 2]> {
+        let view_rect = ClipRect::from_viewport(0, 0, VIEWPORT[0].into(), VIEWPORT[1].into());
+        self.frame += 1;
+        self.images.start_frame(self.frame);
+        loop {
+            view.solve(view_rect, -1, -1, &mut self.fonts, &mut self.primitives);
+            view.place_images(&mut self.images, &mut self.staging, &mut self.primitives);
+            if !view.decode_requested_pictures() {
+                break;
+            }
+        }
+        view.place_images(&mut self.images, &mut self.staging, &mut self.primitives);
+        view.stage_decoded_images(&mut self.images, &mut self.staging, &mut self.primitives);
+        let solver = view.solver();
+        (0..solver.elements().len())
+            .filter(|&index| solver.elements()[index].layout_flags & LEAF_KIND_MASK == PIXELS_LEAF)
+            .map(|index| solver.node_rect(index))
+            .map(|rect| [rect.w, rect.h])
+            .collect()
+    }
+}
+
+// Catches a one file whose image differs from the bare `.nak`, a picture that lays out at another size at Frame 0 or
+// waits for its bytes to get its size, a `Query` or a `Stream` that reads past or short of its asset, a one file app of a
+// folder that the files of the folder answer, a Reload or a copy of the View that loses its assets, a changed asset byte
+// that reaches the guest or fails the View, a bare `.nak` beside its index that reads its assets, and a cut file, bytes
+// after the assets or a changed signed length that the Host opens
+#[test]
+fn a_one_file_opens_with_its_picture_sizes_and_serves_each_asset_checked_against_its_index() {
+    let app = pack_one_file("one-file-host");
+    let bare = fs::read(app.bare()).unwrap();
+    let one = fs::read(app.one_file()).unwrap();
+    let folder = app.write_folder_with_app();
+    let (net, loads) = build_local_client();
+    let mut pins = build_memory_pins();
+    let first = View::open_file(&app.one_file(), ROOT_ROUTE, &net).expect("the one file opens");
+    let copy = first.clone_fresh(&net, &mut pins).expect("the one file opens again");
+    let mut reloaded = View::open_file(&app.one_file(), ROOT_ROUTE, &net).expect("the one file opens");
+    assert!(reloaded.reload(&net, &mut pins));
+    let opened = [
+        first,
+        View::open_folder(&folder, &format!("/{APP_SLUG}"), &net).expect("the folder opens its app"),
+        copy,
+        reloaded,
+    ];
+    for mut view in opened {
+        let image = view.guest().expect("a guest runs").image();
+        assert_eq!(Sha256::digest(image), Sha256::digest(&bare));
+        view.render(build_context(), &mut FrameTimings::default());
+        let mut placement = Placement::new();
+        assert_eq!(placement.draw(&mut view), [PICTURE_SIZE]);
+        let picture = run_until_answered(&mut view, &mut placement, &app.format_served_texts(), &loads);
+        assert_eq!(picture, app.picture);
+        assert_eq!(placement.draw(&mut view), [PICTURE_SIZE]);
+        assert_eq!(placement.images.count_view_images(view.serial()), 1);
+    }
+
+    let index_bytes = fs::read(app.dir.path.join("app.nakidx")).unwrap();
+    let index = AssetIndex::parse(&index_bytes).unwrap();
+    let mut changed = one.clone();
+    let mut offset = one.len() - index.assets_total_bytes() as usize;
+    for entry in index.entries() {
+        changed[offset + entry.len as usize / 2] ^= 1;
+        offset += entry.len as usize;
+    }
+    let changed_path = app.dir.path.join("changed.nak");
+    fs::write(&changed_path, &changed).unwrap();
+    let mut view = View::open_file(&changed_path, ROOT_ROUTE, &net).expect("a changed asset leaves the image intact");
+    view.render(build_context(), &mut FrameTimings::default());
+    let mut placement = Placement::new();
+    assert_eq!(placement.draw(&mut view), [PICTURE_SIZE]);
+    run_until_answered(&mut view, &mut placement, &app.format_refused_texts(), &loads);
+    assert_eq!(placement.draw(&mut view), [[0, 0]]);
+    assert_eq!(placement.images.count_view_images(view.serial()), 0);
+    assert!(view.is_running() && view.build_banner().is_none());
+    let rows = view.guest().expect("a guest runs").requests().rows();
+    let integrity_rows: Vec<(u16, &str)> = (rows.iter())
+        .filter(|row| row.outcome == CQE_OUTCOME_TRANSPORT_ERROR && row.code == TRANSPORT_ERR_INTEGRITY)
+        .map(|row| (row.op, row.path.as_str()))
+        .collect();
+    let refused = [
+        (OP_QUERY, "/notes.txt"),
+        (OP_STREAM_OPEN, "/data/world.bin"),
+        (OP_STREAM_OPEN, "/notes.txt"),
+        (PICTURE_ROW_OP, "/photos/pattern.png"),
+    ];
+    for row in refused {
+        assert!(integrity_rows.contains(&row), "{row:?} {integrity_rows:?}");
+    }
+
+    while loads.try_recv().is_ok() {}
+    let mut view = View::open_file(&app.bare(), ROOT_ROUTE, &net).expect("the bare file opens");
+    let mut placement = Placement::new();
+    let unserved = [
+        format!("note error {NO_ORIGIN_TEXT}"),
+        format!("data error {NO_ORIGIN_TEXT}"),
+        format!("small error {NO_ORIGIN_TEXT}"),
+    ];
+    for _ in 0..UNSERVED_FRAMES {
+        view.render(build_context(), &mut FrameTimings::default());
+        placement.draw(&mut view);
+        view.start_picture_fetches(Instant::now(), true);
+    }
+    let solver = view.solver();
+    for text in &unserved {
+        assert!(
+            (0..solver.elements().len()).any(|index| solver.element_text(index) == *text),
+            "{text}"
+        );
+    }
+    let rows = view.guest().expect("a guest runs").requests().rows();
+    let unserved_rows: Vec<(u16, &str)> = (rows.iter())
+        .filter(|row| row.outcome == CQE_OUTCOME_TRANSPORT_ERROR && row.code == TRANSPORT_ERR_NO_NETWORK_ORIGIN)
+        .map(|row| (row.op, row.path.as_str()))
+        .collect();
+    for row in refused {
+        assert!(unserved_rows.contains(&row), "{row:?} {unserved_rows:?}");
+    }
+    assert!(
+        loads.try_recv().is_err(),
+        "a bare file starts no read of the files beside it"
+    );
+
+    let hash_at = (one.windows(32))
+        .position(|window| window == Sha256::digest(&index_bytes).as_slice())
+        .unwrap();
+    let mut longer_record = one.clone();
+    longer_record[hash_at - 16] += 1;
+    let refusals = [
+        (one[..one.len() - 1].to_vec(), "ends before byte"),
+        ([&one[..], b"x"].concat(), "1 bytes follow byte"),
+        (longer_record, "a record after its code is cut short"),
+    ];
+    for (file, reason) in refusals {
+        fs::write(&changed_path, file).unwrap();
+        let refused = View::open_file(&changed_path, ROOT_ROUTE, &net)
+            .err()
+            .expect("the Host refuses the file");
+        assert!(refused.contains(reason), "{refused}");
+    }
+}
+
+// Catches a one file that finds an asset under another case than the folder it was packed from, which serves a file
+// only under the case of its names
+#[test]
+fn a_one_file_and_its_folder_answer_a_path_only_under_the_case_of_its_names() {
+    let app = pack_one_file("one-file-case");
+    let assets = read_nak_file(&app.one_file())
+        .unwrap()
+        .assets
+        .expect("the one file holds its assets");
+    let sources = [
+        LocalSource::OneFile(Arc::new(assets)),
+        LocalSource::Folder(Arc::from(app.dir.path.join("dist").as_path())),
+    ];
+    let (net, loads) = build_local_client();
+    let paths = [
+        ("/notes.txt", Some(NOTE)),
+        ("/NOTES.TXT", None),
+        ("/Notes.txt", None),
+        ("/Photos/pattern.png", None),
+    ];
+    for source in &sources {
+        for (ticket, (path, expected)) in (1..).zip(paths) {
+            net.local_files().call(source, build_query(path), ticket);
+            let event = loads.recv_timeout(LOAD_WAIT).expect("the files answer");
+            let NetEventKind::Call(result) = event.kind else {
+                panic!("the files answer a call");
+            };
+            match expected {
+                Some(bytes) => assert_eq!(
+                    (result.outcome, result.body.as_slice()),
+                    (CQE_OUTCOME_OK, bytes),
+                    "{source:?} {path}"
+                ),
+                None => assert_eq!(
+                    (result.outcome, result.code),
+                    (CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_NOT_FOUND),
+                    "{source:?} {path}"
+                ),
+            }
+        }
+    }
+}
+
+// Catches a server of a one file that answers an asset with bytes of another asset, of the index or past its end, a
+// stream of it that loses or repeats a chunk, a picture it does not find, an image it sends with its assets, and a one
+// file app of a served folder whose assets come from the folder of its slug
+#[test]
+fn nakd_serves_the_assets_of_a_one_file_with_the_bytes_it_serves_from_the_folder() {
+    let app = pack_one_file("one-file-nakd");
+    let folder = app.dir.path.join("folder");
+    copy_folder(&app.dir.path.join("dist"), &folder);
+    fs::copy(app.bare(), folder.join("index.nak")).unwrap();
+    fs::copy(app.dir.path.join("app.nakidx"), folder.join("index.nakidx")).unwrap();
+    let bare = fs::read(app.bare()).unwrap();
+    let one_file = app.one_file();
+    let apps = app.write_folder_with_app();
+    let app_route = format!("/{APP_SLUG}");
+    let mut served = Vec::new();
+    for (target, route) in [(&folder, ROOT_ROUTE), (&one_file, ROOT_ROUTE), (&apps, &app_route)] {
+        let server = LocalServer::start(target, &TEST_KEY);
+        for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+            let (net, loads) = connect_client(transports);
+            let mut pins = build_memory_pins();
+            let mut view = View::open_remote(server.parse_link(route), &net, &mut pins);
+            let (_, kind) = wait_for_event(&loads);
+            let NetEventKind::Load(outcome) = kind else {
+                panic!("the network thread reports an image");
+            };
+            assert!(view.complete_load(outcome, &mut pins, false));
+            let image = view.guest().expect("a guest runs").image();
+            assert_eq!(image, &bare[..], "{transports:?} {}", target.display());
+            view.render(build_context(), &mut FrameTimings::default());
+            let mut placement = Placement::new();
+            let texts = app.format_served_texts();
+            let picture = run_until_answered(&mut view, &mut placement, &texts, &loads);
+            served.push((target.clone(), transports, picture));
+        }
+    }
+    for (target, transports, picture) in served {
+        assert_eq!(picture, app.picture, "{transports:?} {}", target.display());
+    }
+}
+
+// Packs the `one_file` guest with a folder of a picture, a note and a file past three stream chunks through the real
+// `nak-pack`, then writes its one file with `bundle`
+fn pack_one_file(name: &str) -> PackedApp {
+    build_guests();
+    let dir = TempDir::create(name);
+    let nak_pack = build_nak_pack(&dir.path.join("pack-target"));
+    fs::write(dir.path.join("one_file.elf"), read_guest_elf("one_file")).unwrap();
+    fs::write(dir.path.join("dev.key"), TEST_KEY).unwrap();
+    let dist = dir.path.join("dist");
+    let picture = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("test-images/pattern.png")).unwrap();
+    let data: Vec<u8> = (0..STATIC_STREAM_BYTES).map(|at| (at * 7 + at / 251) as u8).collect();
+    for (path, bytes) in [(PICTURE_PATH, &picture[..]), (NOTE_PATH, NOTE), (DATA_PATH, &data)] {
+        let path = dist.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let pack = [
+        "pack",
+        "one_file.elf",
+        "--key",
+        "dev.key",
+        "--out",
+        "app.nak",
+        "--assets",
+        "dist",
+    ];
+    run_nak_pack(&nak_pack, &dir.path, &pack);
+    run_nak_pack(
+        &nak_pack,
+        &dir.path,
+        &["bundle", "app.nak", "--assets", "dist", "--out", "site.nak"],
+    );
+    PackedApp { dir, picture, data }
+}
+
+// A client whose local files answer through the returned receiver, with the network thread left out
+fn build_local_client() -> (NetClient, Receiver<NetEvent>) {
+    let (results, loads) = mpsc::channel();
+    (NetClient::idle(results, WakeProxy::default()), loads)
+}
+
+// Renders `view` with the answers of `loads` until it shows `texts` and its picture ended, and gives the bytes its
+// picture got
+fn run_until_answered(
+    view: &mut View,
+    placement: &mut Placement,
+    texts: &[String],
+    loads: &Receiver<NetEvent>,
+) -> Vec<u8> {
+    let mut picture = Vec::new();
+    loop {
+        placement.draw(view);
+        view.start_picture_fetches(Instant::now(), true);
+        for job in view.take_path_headers(usize::MAX) {
+            view.accept_path_header(job.id, CopyHeader::read(job.copy_serial, &job.bytes));
+            picture = job.bytes.to_vec();
+        }
+        let solver = view.solver();
+        let shows = |text: &String| (0..solver.elements().len()).any(|index| solver.element_text(index) == *text);
+        let has_picture_ended = !view.waits_for_network() || !picture.is_empty();
+        if texts.iter().all(shows) && has_picture_ended {
+            return picture;
+        }
+        let event = loads.recv_timeout(LOAD_WAIT).expect("the files or the server answer");
+        match event.kind {
+            NetEventKind::Call(call) => {
+                view.complete_call(event.ticket, call);
+            }
+            NetEventKind::PicturePrefix(prefix) => {
+                view.complete_picture_prefix(event.ticket, &prefix);
+            }
+            NetEventKind::Load(_) | NetEventKind::Symbols(_) => panic!("a running guest gets calls"),
+        }
+        view.render(build_context(), &mut FrameTimings::default());
+    }
+}
+
+fn build_query(path: &str) -> CallRequest {
+    CallRequest {
+        wire_op: WIRE_OP_QUERY,
+        flags: 0,
+        instance: 1,
+        slug: String::new(),
+        path: Bytes::copy_from_slice(path.as_bytes()),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: 0,
+        recv_len: 1024,
+        timeout: Duration::from_secs(1),
+        deadline: Instant::now(),
+        takes_digest: false,
+        renews_deadline: false,
+    }
+}
+
+fn build_context() -> FrameContext {
+    FrameContext {
+        viewport_width: VIEWPORT[0],
+        viewport_height: VIEWPORT[1],
+        ..FrameContext::default()
+    }
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn sum(bytes: &[u8]) -> u32 {
+    (bytes.iter()).fold(FNV_OFFSET, |sum, &byte| (sum ^ u32::from(byte)).wrapping_mul(FNV_PRIME))
+}
+
+fn run_nak_pack(nak_pack: &Path, folder: &Path, args: &[&str]) {
+    let output = Command::new(nak_pack).current_dir(folder).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "nak-pack {args:?}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// The binary builds into `target` inside the folder of the test, since the target folder of the tests stays locked while
+// they run, and leaves with that folder
+fn build_nak_pack(target: &Path) -> PathBuf {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let status = Command::new(env!("CARGO"))
+        .current_dir(&workspace)
+        .args(["build", "--offline", "-p", "nak-pack", "--bin", "nak-pack"])
+        .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .status()
+        .unwrap();
+    assert!(status.success(), "the build of nak-pack failed");
+    target
+        .join("debug")
+        .join(format!("nak-pack{}", env::consts::EXE_SUFFIX))
+}

@@ -23,7 +23,7 @@ fn a_path_out_of_the_folder_does_not_find_a_file_and_the_file_inside_stays_serve
     fs::write(dir.path.join("outside.txt"), b"outside").unwrap();
     fs::write(site.join("inside.txt"), b"inside").unwrap();
     let (client, events) = build_client();
-    let folder: Arc<Path> = Arc::from(site.as_path());
+    let folder = LocalSource::Folder(Arc::from(site.as_path()));
     let paths = [
         "/notes/../../outside.txt",
         "/../outside.txt",
@@ -50,7 +50,7 @@ fn a_file_of_the_folder_answers_only_under_the_case_of_its_names() {
     fs::create_dir_all(dir.path.join("data")).unwrap();
     fs::write(dir.path.join("data/note.txt"), b"note").unwrap();
     let (client, events) = build_client();
-    let folder: Arc<Path> = Arc::from(dir.path.as_path());
+    let folder = LocalSource::Folder(Arc::from(dir.path.as_path()));
     client.call(&folder, build_request(WIRE_OP_QUERY, "/data/note.txt", 1024), 1);
     let (_, result) = wait_for_call(&events);
     assert_eq!((result.outcome, result.body), (CQE_OUTCOME_OK, b"note".to_vec()));
@@ -69,7 +69,7 @@ fn a_stream_of_a_file_sends_one_chunk_per_read_then_its_end_and_stops_on_cancel(
     let bytes: Vec<u8> = (0..STREAM_BYTES).map(|at| at as u8).collect();
     fs::write(dir.path.join("feed.bin"), &bytes).unwrap();
     let (client, events) = build_client();
-    let folder: Arc<Path> = Arc::from(dir.path.as_path());
+    let folder = LocalSource::Folder(Arc::from(dir.path.as_path()));
     client.call(&folder, build_request(WIRE_OP_STREAM, "/feed.bin", CHUNK_BYTES), 1);
     client.read_stream(1, 0);
     client.read_stream(1, CHUNK_BYTES);
@@ -103,7 +103,7 @@ fn a_picture_of_a_folder_comes_without_the_utf8_flag_that_a_query_of_the_same_fi
     let dir = TempDir::create("folder-picture-flags");
     fs::write(dir.path.join("plain.txt"), b"plain text").unwrap();
     let (client, events) = build_client();
-    let folder: Arc<Path> = Arc::from(dir.path.as_path());
+    let folder = LocalSource::Folder(Arc::from(dir.path.as_path()));
     client.fetch_picture(&folder, build_request(WIRE_OP_QUERY, "/plain.txt", 1024), 1);
     let (_, picture) = wait_for_call(&events);
     client.call(&folder, build_request(WIRE_OP_QUERY, "/plain.txt", 1024), 2);
@@ -117,15 +117,15 @@ fn a_picture_of_a_folder_comes_without_the_utf8_flag_that_a_query_of_the_same_fi
 fn a_stop_returns_before_the_reads_that_wait_behind_the_next_command() {
     let dir = TempDir::create("folder-stop");
     fs::write(dir.path.join("hello.txt"), b"hello").unwrap();
-    let folder: Arc<Path> = Arc::from(dir.path.as_path());
+    let folder = LocalSource::Folder(Arc::from(dir.path.as_path()));
     let (commands, received) = mpsc::channel();
     for ticket in [1, 2] {
         commands.send(build_call(&folder, WIRE_OP_QUERY, ticket, 1)).unwrap();
     }
-    commands.send(FolderCommand::Stop).unwrap();
+    commands.send(LocalCommand::Stop).unwrap();
     commands.send(build_call(&folder, WIRE_OP_QUERY, 3, 1)).unwrap();
     let (results, events) = mpsc::channel();
-    run_folder_loop(&received, &results, &WakeProxy::default());
+    run_local_loop(&received, &results, &WakeProxy::default());
     assert!(events.try_recv().is_err(), "the stop returns ahead of the queued reads");
 }
 
@@ -135,22 +135,22 @@ fn a_stop_returns_before_the_reads_that_wait_behind_the_next_command() {
 fn a_cancel_drops_the_queued_calls_of_its_ticket_and_instance_before_their_reads() {
     let dir = TempDir::create("folder-cancel");
     fs::write(dir.path.join("hello.txt"), b"hello").unwrap();
-    let folder: Arc<Path> = Arc::from(dir.path.as_path());
+    let folder = LocalSource::Folder(Arc::from(dir.path.as_path()));
     let (commands, received) = mpsc::channel();
-    let picture = FolderCommand::Call {
+    let picture = LocalCommand::Call {
         ticket: 4,
-        folder: Arc::clone(&folder),
+        source: folder.clone(),
         request: Box::new(build_request_of(WIRE_OP_QUERY, "/hello.txt", 1024, 2)),
         is_picture: true,
     };
     let queued = [
         build_call(&folder, WIRE_OP_QUERY, 1, 1),
         build_call(&folder, WIRE_OP_QUERY, 2, 1),
-        FolderCommand::Cancel { ticket: 2 },
+        LocalCommand::Cancel { ticket: 2 },
         build_call(&folder, WIRE_OP_QUERY, 3, 2),
         picture,
         build_call(&folder, WIRE_OP_STREAM, 5, 2),
-        FolderCommand::CancelInstance { instance: 2 },
+        LocalCommand::CancelInstance { instance: 2 },
         build_call(&folder, WIRE_OP_QUERY, 6, 3),
     ];
     for command in queued {
@@ -158,14 +158,14 @@ fn a_cancel_drops_the_queued_calls_of_its_ticket_and_instance_before_their_reads
     }
     drop(commands);
     let (results, events) = mpsc::channel();
-    run_folder_loop(&received, &results, &WakeProxy::default());
+    run_local_loop(&received, &results, &WakeProxy::default());
     let answered: Vec<u64> = events.try_iter().map(|event| event.ticket).collect();
     assert_eq!(answered, [1, 6]);
 }
 
-fn build_client() -> (FolderClient, Receiver<NetEvent>) {
+fn build_client() -> (LocalFiles, Receiver<NetEvent>) {
     let (results, events) = mpsc::channel();
-    (FolderClient::new(results, WakeProxy::default()), events)
+    (LocalFiles::new(results, WakeProxy::default()), events)
 }
 
 fn build_request(wire_op: u8, path: &str, recv_len: u32) -> CallRequest {
@@ -190,10 +190,10 @@ fn build_request_of(wire_op: u8, path: &str, recv_len: u32, instance: u64) -> Ca
     }
 }
 
-fn build_call(folder: &Arc<Path>, wire_op: u8, ticket: u64, instance: u64) -> FolderCommand {
-    FolderCommand::Call {
+fn build_call(folder: &LocalSource, wire_op: u8, ticket: u64, instance: u64) -> LocalCommand {
+    LocalCommand::Call {
         ticket,
-        folder: Arc::clone(folder),
+        source: folder.clone(),
         request: Box::new(build_request_of(wire_op, "/hello.txt", 1024, instance)),
         is_picture: false,
     }

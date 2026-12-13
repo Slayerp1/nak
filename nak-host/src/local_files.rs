@@ -1,11 +1,12 @@
-//! The origin of a folder that a person opened from the disk, whose files answer the requests of its apps on one thread.
-//! A path reaches a file by the rules of `nak_pack::site`, the rules `nakd` serves the same folder with.
+//! The origin of a folder or a one file that a person opened from the disk, whose files answer the requests of its apps
+//! on one thread. A path reaches a file by the rules of `nak_pack::site`, the rules `nakd` serves the same folder with,
+//! and an asset of a one file reaches the guest only when its SHA-256 matches the index that the image signs.
 #![forbid(unsafe_code)]
 #![warn(clippy::indexing_slicing)]
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
@@ -13,18 +14,19 @@ use std::thread::{self, JoinHandle};
 
 use sha2::{Digest, Sha256};
 
-use nak_abi::nak_file::{MAX_IMAGE_BYTES, NAK_FILE_SUFFIX};
+use nak_abi::nak_file::NAK_FILE_SUFFIX;
 use nak_abi::queue::{CQE_MORE, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8};
 use nak_abi::wire::{
-    CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_STREAM_CHUNK_BYTES, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
-    TRANSPORT_ERR_RESET_OR_TRUNCATED, WIRE_OP_QUERY, WIRE_OP_STREAM,
+    CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_STREAM_CHUNK_BYTES, TRANSPORT_ERR_INTEGRITY, TRANSPORT_ERR_NOT_FOUND,
+    TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_RESET_OR_TRUNCATED, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
 use nak_pack::asset_index::read_asset_index_file;
-use nak_pack::site::{ROOT_STEM, find_app_slug, open_regular_file, resolve_site_file};
+use nak_pack::one_file::{NakFile, NakFileError, OneFileAssets, read_nak_file};
+use nak_pack::site::{ROOT_STEM, find_app_slug, is_static_path, open_regular_file, resolve_site_file};
 
 use crate::console::ConsoleLog;
 use crate::net::{CallRequest, CallResult, CatalogApp, LoadError, NetEvent, NetEventKind, WakeProxy, notify};
-use crate::sandbox::verify_nak;
+use crate::sandbox::{NakVerifyError, verify_nak};
 
 /// The apps of a folder without a root app in the order of their slugs, and the count of apps that need a newer nak.
 pub struct FolderCatalog {
@@ -32,16 +34,23 @@ pub struct FolderCatalog {
     pub hidden_apps: u32,
 }
 
-/// The handle to the thread that reads the files of the opened folders, started by the first request and stopped when
-/// the last clone drops.
-#[derive(Clone)]
-pub struct FolderClient {
-    results: Sender<NetEvent>,
-    wake: WakeProxy,
-    worker: Arc<OnceLock<Option<FolderWorker>>>,
+/// The files that answer the requests of an app opened from the disk, a folder or the assets of a one file.
+#[derive(Clone, Debug)]
+pub enum LocalSource {
+    Folder(Arc<Path>),
+    OneFile(Arc<OneFileAssets>),
 }
 
-impl FolderClient {
+/// The handle to the thread that reads the files of the opened folders and one files, started by the first request and
+/// stopped when the last clone drops.
+#[derive(Clone)]
+pub struct LocalFiles {
+    results: Sender<NetEvent>,
+    wake: WakeProxy,
+    worker: Arc<OnceLock<Option<LocalWorker>>>,
+}
+
+impl LocalFiles {
     pub fn new(results: Sender<NetEvent>, wake: WakeProxy) -> Self {
         Self {
             results,
@@ -50,39 +59,39 @@ impl FolderClient {
         }
     }
 
-    /// Answers a `QUERY`, an `ACTION` or a `STREAM` of the app `request.slug` from the files of `folder` with the result
+    /// Answers a `QUERY`, an `ACTION` or a `STREAM` of the app `request.slug` from the files of `source` with the result
     /// of `ticket`.
-    pub fn call(&self, folder: &Arc<Path>, request: CallRequest, ticket: u64) {
-        self.send_call(folder, request, ticket, false);
+    pub fn call(&self, source: &LocalSource, request: CallRequest, ticket: u64) {
+        self.send_call(source, request, ticket, false);
     }
 
     /// Answers the fetch of a picture by path as `call` answers a `QUERY`, without the `CQE_UTF8` flag the network thread
     /// leaves off a picture.
-    pub fn fetch_picture(&self, folder: &Arc<Path>, request: CallRequest, ticket: u64) {
-        self.send_call(folder, request, ticket, true);
+    pub fn fetch_picture(&self, source: &LocalSource, request: CallRequest, ticket: u64) {
+        self.send_call(source, request, ticket, true);
     }
 
     /// Reads up to `max_len` bytes for the next chunk of the stream `ticket`, and pauses it when `max_len` is `0`.
     pub fn read_stream(&self, ticket: u64, max_len: u32) {
-        self.send_if_running(FolderCommand::ReadStream { ticket, max_len });
+        self.send_if_running(LocalCommand::ReadStream { ticket, max_len });
     }
 
     pub fn cancel(&self, ticket: u64) {
-        self.send_if_running(FolderCommand::Cancel { ticket });
+        self.send_if_running(LocalCommand::Cancel { ticket });
     }
 
     pub fn cancel_instance(&self, instance: u64) {
-        self.send_if_running(FolderCommand::CancelInstance { instance });
+        self.send_if_running(LocalCommand::CancelInstance { instance });
     }
 
-    fn send_call(&self, folder: &Arc<Path>, request: CallRequest, ticket: u64, is_picture: bool) {
-        let command = FolderCommand::Call {
+    fn send_call(&self, source: &LocalSource, request: CallRequest, ticket: u64, is_picture: bool) {
+        let command = LocalCommand::Call {
             ticket,
-            folder: Arc::clone(folder),
+            source: source.clone(),
             request: Box::new(request),
             is_picture,
         };
-        let worker = (self.worker).get_or_init(|| FolderWorker::spawn(self.results.clone(), Arc::clone(&self.wake)));
+        let worker = (self.worker).get_or_init(|| LocalWorker::spawn(self.results.clone(), Arc::clone(&self.wake)));
         let is_sent = worker
             .as_ref()
             .is_some_and(|worker| worker.commands.send(command).is_ok());
@@ -92,7 +101,7 @@ impl FolderClient {
         }
     }
 
-    fn send_if_running(&self, command: FolderCommand) {
+    fn send_if_running(&self, command: LocalCommand) {
         if let Some(Some(worker)) = self.worker.get() {
             let _ = worker.commands.send(command);
         }
@@ -115,7 +124,7 @@ pub fn build_app_image_path(folder: &Path, slug: &str) -> PathBuf {
 /// Reads and verifies every app file of `folder` other than `index.nak`, in the order of their stems. A file that
 /// `nakd` serving the folder skips stays out of the list with the line `nakd` writes for it in `console`.
 pub fn read_folder_catalog(folder: &Path, console: &mut ConsoleLog) -> Result<FolderCatalog, LoadError> {
-    let entries = fs::read_dir(folder).map_err(|error| LoadError::Folder(format!("{}: {error}", folder.display())))?;
+    let entries = fs::read_dir(folder).map_err(|error| LoadError::Folder(error.to_string()))?;
     let mut files: Vec<(String, PathBuf)> = (entries.flatten())
         .map(|entry| entry.path())
         .filter(|path| path.is_file())
@@ -136,17 +145,19 @@ pub fn read_folder_catalog(folder: &Path, console: &mut ConsoleLog) -> Result<Fo
                 continue;
             }
         };
-        let image = match read_image_file(&path) {
-            Ok(image) => image,
+        let (image, is_one_file) = match read_app_file(&path) {
+            Ok(NakFile { image, assets }) => (image, assets.is_some()),
             Err(error) => {
                 console.push_host(&format!("Skipped {stem}{NAK_FILE_SUFFIX} ({error})"));
                 continue;
             }
         };
+        // The index of a one file is inside it, and a bare image that signs one needs it beside
         match verify_nak(&image) {
             Ok(verified)
-                if let Some(Err(reason)) =
-                    (verified.asset_index()).map(|record| read_asset_index_file(&path, &record)) =>
+                if !is_one_file
+                    && let Some(Err(reason)) =
+                        (verified.asset_index()).map(|record| read_asset_index_file(&path, &record)) =>
             {
                 console.push_host(&format!("Skipped {stem}{NAK_FILE_SUFFIX} ({reason})"));
             }
@@ -168,28 +179,20 @@ pub fn read_folder_catalog(folder: &Path, console: &mut ConsoleLog) -> Result<Fo
     Ok(FolderCatalog { apps, hidden_apps })
 }
 
-pub(crate) fn read_image_file(path: &Path) -> Result<Vec<u8>, LoadError> {
-    let cannot_read = |error: io::Error| LoadError::File(error.to_string());
-    let file = File::open(path).map_err(cannot_read)?;
-    let size = file.metadata().map_err(cannot_read)?.len();
-    if size > MAX_IMAGE_BYTES {
-        return Err(LoadError::TooLarge(size));
-    }
-    let mut image = Vec::new();
-    (&file)
-        .take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut image)
-        .map_err(cannot_read)?;
-    if image.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(LoadError::TooLarge(image.len() as u64));
-    }
-    Ok(image)
+/// Reads the image of the `.nak` file at `path`, and for a one file its asset index, with the reader of `nak-pack` that
+/// checks every length against the signed numbers of the image.
+pub(crate) fn read_app_file(path: &Path) -> Result<NakFile, LoadError> {
+    read_nak_file(path).map_err(|error| match error {
+        NakFileError::Read(error) => LoadError::File(error.to_string()),
+        NakFileError::Envelope(error) => LoadError::Verify(NakVerifyError::Envelope(error)),
+        error => LoadError::File(error.to_string()),
+    })
 }
 
-enum FolderCommand {
+enum LocalCommand {
     Call {
         ticket: u64,
-        folder: Arc<Path>,
+        source: LocalSource,
         request: Box<CallRequest>,
         is_picture: bool,
     },
@@ -206,7 +209,7 @@ enum FolderCommand {
     Stop,
 }
 
-impl FolderCommand {
+impl LocalCommand {
     /// Whether this command is a call or a read that `cancel`, a `Cancel` or a `CancelInstance`, stops.
     fn is_stopped_by(&self, cancel: &Self, streams: &[FileStream]) -> bool {
         let (ticket, instance) = match self {
@@ -225,17 +228,17 @@ impl FolderCommand {
     }
 }
 
-struct FolderWorker {
-    commands: Sender<FolderCommand>,
+struct LocalWorker {
+    commands: Sender<LocalCommand>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl FolderWorker {
+impl LocalWorker {
     fn spawn(results: Sender<NetEvent>, wake: WakeProxy) -> Option<Self> {
         let (commands, received) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("nak-folder".to_owned())
-            .spawn(move || run_folder_loop(&received, &results, &wake))
+            .name("nak-local-files".to_owned())
+            .spawn(move || run_local_loop(&received, &results, &wake))
             .ok()?;
         Some(Self {
             commands,
@@ -244,9 +247,9 @@ impl FolderWorker {
     }
 }
 
-impl Drop for FolderWorker {
+impl Drop for LocalWorker {
     fn drop(&mut self) {
-        let _ = self.commands.send(FolderCommand::Stop);
+        let _ = self.commands.send(LocalCommand::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -258,18 +261,16 @@ impl Drop for FolderWorker {
 struct FileStream {
     ticket    : u64,
     instance  : u64,
-    file      : File,
+    reader    : AssetReader,
     remaining : u64,
     total_len : u32,
-    /// The hash of the chunks read so far, for a request that takes a digest.
-    digest    : Option<Sha256>,
 }
 
 // The commands that wait behind the next one are taken before its file is read, so a stop returns at once and a cancel
 // drops the calls and the reads it names ahead of their reads
-fn run_folder_loop(received: &Receiver<FolderCommand>, results: &Sender<NetEvent>, wake: &WakeProxy) {
+fn run_local_loop(received: &Receiver<LocalCommand>, results: &Sender<NetEvent>, wake: &WakeProxy) {
     let mut streams: Vec<FileStream> = Vec::new();
-    let mut waiting: VecDeque<FolderCommand> = VecDeque::new();
+    let mut waiting: VecDeque<LocalCommand> = VecDeque::new();
     let send = |ticket: u64, result: CallResult| notify(results, wake, build_event(ticket, result));
     loop {
         let Some(mut next) = waiting.pop_front().or_else(|| received.recv().ok()) else {
@@ -277,8 +278,8 @@ fn run_folder_loop(received: &Receiver<FolderCommand>, results: &Sender<NetEvent
         };
         while let Ok(command) = received.try_recv() {
             match command {
-                FolderCommand::Stop => return,
-                cancel @ (FolderCommand::Cancel { .. } | FolderCommand::CancelInstance { .. }) => {
+                LocalCommand::Stop => return,
+                cancel @ (LocalCommand::Cancel { .. } | LocalCommand::CancelInstance { .. }) => {
                     waiting.retain(|command| !command.is_stopped_by(&cancel, &streams));
                     if next.is_stopped_by(&cancel, &streams) {
                         next = cancel;
@@ -290,44 +291,49 @@ fn run_folder_loop(received: &Receiver<FolderCommand>, results: &Sender<NetEvent
             }
         }
         match next {
-            FolderCommand::Call {
+            LocalCommand::Call {
                 ticket,
-                folder,
+                source,
                 request,
                 is_picture,
             } => match request.wire_op {
-                WIRE_OP_QUERY => send(ticket, answer_query(&folder, &request, is_picture)),
+                WIRE_OP_QUERY => send(ticket, answer_query(&source, &request, is_picture)),
                 WIRE_OP_STREAM => {
-                    let (head, stream) = open_stream(&folder, &request, ticket);
+                    let (head, stream) = open_stream(&source, &request, ticket);
                     streams.extend(stream);
                     send(ticket, head);
                 }
                 _ => send(ticket, build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
             },
-            FolderCommand::ReadStream { ticket, max_len } => {
-                let found = streams.iter_mut().find(|stream| stream.ticket == ticket);
-                let Some(stream) = found.filter(|_| max_len > 0) else {
+            LocalCommand::ReadStream { ticket, max_len } => {
+                let found = streams.iter().position(|stream| stream.ticket == ticket);
+                let Some((at, stream)) = found
+                    .filter(|_| max_len > 0)
+                    .and_then(|at| Some((at, streams.get_mut(at)?)))
+                else {
                     continue;
                 };
-                let answers = read_next_chunk(stream, max_len);
-                let is_ended = answers.last().is_some_and(|result| result.flags & CQE_MORE == 0);
-                for result in answers {
-                    send(ticket, result);
-                }
-                if is_ended {
-                    streams.retain(|stream| stream.ticket != ticket);
+                let chunk = read_next_chunk(stream, max_len);
+                let is_failed = chunk.outcome != CQE_OUTCOME_OK;
+                let is_last = stream.remaining == 0;
+                send(ticket, chunk);
+                if is_failed || is_last {
+                    let stream = streams.swap_remove(at);
+                    if !is_failed {
+                        send(ticket, build_stream_end(stream));
+                    }
                 }
             }
-            FolderCommand::Cancel { ticket } => streams.retain(|stream| stream.ticket != ticket),
-            FolderCommand::CancelInstance { instance } => streams.retain(|stream| stream.instance != instance),
-            FolderCommand::Stop => return,
+            LocalCommand::Cancel { ticket } => streams.retain(|stream| stream.ticket != ticket),
+            LocalCommand::CancelInstance { instance } => streams.retain(|stream| stream.instance != instance),
+            LocalCommand::Stop => return,
         }
     }
 }
 
 /// The answer of `nakd` to a `QUERY` of a static file, with the limits the network thread puts on the reply.
-fn answer_query(folder: &Path, request: &CallRequest, is_picture: bool) -> CallResult {
-    let (mut file, total_len) = match open_site_file(folder, request) {
+fn answer_query(source: &LocalSource, request: &CallRequest, is_picture: bool) -> CallResult {
+    let (mut reader, total_len) = match open_asset(source, request) {
         Ok(opened) => opened,
         Err(failure) => return failure,
     };
@@ -337,96 +343,141 @@ fn answer_query(folder: &Path, request: &CallRequest, is_picture: bool) -> CallR
             ..CallResult::fail(TRANSPORT_ERR_OVERSIZED)
         };
     }
-    let Some(body) = read_bytes(&mut file, u64::from(total_len)) else {
+    let Some(body) = reader.read(u64::from(total_len)) else {
         return CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED);
     };
-    let sha256 = request.takes_digest.then(|| Sha256::digest(&body).into());
     if is_picture {
-        return CallResult {
+        let answer = CallResult {
             outcome: CQE_OUTCOME_OK,
             content_type: CONTENT_BYTES,
             body_len_hint: total_len,
             body,
-            sha256,
             ..CallResult::default()
         };
+        return reader.finish_answer(answer);
     }
-    CallResult {
-        sha256,
-        ..build_answer(total_len, body, 0)
-    }
+    reader.finish_answer(build_answer(total_len, body, 0))
 }
 
 /// The head of a stream of a static file with its first chunk, and the stream that goes on when the file holds more.
-fn open_stream(folder: &Path, request: &CallRequest, ticket: u64) -> (CallResult, Option<FileStream>) {
-    let (mut file, total_len) = match open_site_file(folder, request) {
+fn open_stream(source: &LocalSource, request: &CallRequest, ticket: u64) -> (CallResult, Option<FileStream>) {
+    let (mut reader, total_len) = match open_asset(source, request) {
         Ok(opened) => opened,
         Err(failure) => return (failure, None),
     };
     let demand = request.recv_len.min(MAX_STREAM_CHUNK_BYTES).min(total_len);
-    let Some(chunk) = read_bytes(&mut file, u64::from(demand)) else {
+    let Some(chunk) = reader.read(u64::from(demand)) else {
         return (CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED), None);
     };
-    let mut digest = request.takes_digest.then(Sha256::new);
-    if let Some(digest) = &mut digest {
-        digest.update(&chunk);
-    }
     if demand == total_len {
-        let sha256 = digest.map(|digest| digest.finalize().into());
-        return (
-            CallResult {
-                sha256,
-                ..build_answer(total_len, chunk, 0)
-            },
-            None,
-        );
+        return (reader.finish_answer(build_answer(total_len, chunk, 0)), None);
     }
     let stream = FileStream {
         ticket,
         instance: request.instance,
-        file,
+        reader,
         remaining: u64::from(total_len - demand),
         total_len,
-        digest,
     };
     (build_answer(total_len, chunk, CQE_MORE), Some(stream))
 }
 
-/// The next chunk of `stream` up to `max_len` bytes, and after the last chunk the end of the stream, as the network
-/// thread hands them over.
-fn read_next_chunk(stream: &mut FileStream, max_len: u32) -> Vec<CallResult> {
+/// The next chunk of `stream` up to `max_len` bytes as the network thread hands it over.
+fn read_next_chunk(stream: &mut FileStream, max_len: u32) -> CallResult {
     let len = stream.remaining.min(u64::from(max_len));
-    let Some(chunk) = read_bytes(&mut stream.file, len) else {
-        return vec![CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED)];
+    let Some(chunk) = stream.reader.read(len) else {
+        return CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED);
     };
     stream.remaining -= len;
-    if let Some(digest) = &mut stream.digest {
-        digest.update(&chunk);
-    }
-    let chunk = build_answer(stream.total_len, chunk, CQE_MORE);
-    if stream.remaining > 0 {
-        return vec![chunk];
-    }
-    let sha256 = stream.digest.take().map(|digest| digest.finalize().into());
-    vec![
-        chunk,
-        CallResult {
-            sha256,
-            ..build_answer(stream.total_len, Vec::new(), 0)
-        },
-    ]
+    build_answer(stream.total_len, chunk, CQE_MORE)
 }
 
-/// The file the path of `request` names and its length, or the answer of `nakd` when it does not serve one.
-fn open_site_file(folder: &Path, request: &CallRequest) -> Result<(File, u32), CallResult> {
+/// The end of a stream after its last chunk, with the SHA-256 of the stream.
+fn build_stream_end(stream: FileStream) -> CallResult {
+    stream
+        .reader
+        .finish_answer(build_answer(stream.total_len, Vec::new(), 0))
+}
+
+/// The reader of the file of a folder or of the asset of a one file that the path of `request` names, and its length, or
+/// the answer of `nakd` when it does not serve one.
+fn open_asset(source: &LocalSource, request: &CallRequest) -> Result<(AssetReader, u32), CallResult> {
     let not_found = || build_gateway_error(TRANSPORT_ERR_NOT_FOUND);
     let route = str::from_utf8(&request.path).map_err(|_| not_found())?;
     let raw_path = route.split_once('?').map_or(route, |(path, _)| path);
-    let site_file = resolve_site_file(folder, &request.slug, raw_path).ok_or_else(not_found)?;
-    let (file, metadata) = open_regular_file(&site_file.canon_file).map_err(|_| not_found())?;
-    match u32::try_from(metadata.len()) {
-        Ok(total_len) if total_len <= MAX_RESPONSE_BYTES => Ok((file, total_len)),
+    let (reader, len) = match source {
+        LocalSource::Folder(folder) => {
+            let site_file = resolve_site_file(folder, &request.slug, raw_path).ok_or_else(not_found)?;
+            let (file, metadata) = open_regular_file(&site_file.canon_file).map_err(|_| not_found())?;
+            let digest = request.takes_digest.then(Sha256::new);
+            (AssetReader::File { file, digest }, metadata.len())
+        }
+        LocalSource::OneFile(assets) => {
+            let asset = (assets.find(raw_path))
+                .filter(|_| is_static_path(raw_path))
+                .ok_or_else(not_found)?;
+            let reader = AssetReader::OneFile {
+                assets: Arc::clone(assets),
+                offset: asset.offset,
+                sha256: asset.sha256,
+                hasher: Sha256::new(),
+            };
+            (reader, asset.len)
+        }
+    };
+    match u32::try_from(len) {
+        Ok(total_len) if total_len <= MAX_RESPONSE_BYTES => Ok((reader, total_len)),
         _ => Err(build_gateway_error(TRANSPORT_ERR_OVERSIZED)),
+    }
+}
+
+// A file of a folder reads from its cursor and hashes its bytes for a request that takes a digest. An asset of a one file
+// reads at its offset and hashes every byte it hands out, which its last read checks against the index
+enum AssetReader {
+    File {
+        file: File,
+        digest: Option<Sha256>,
+    },
+    OneFile {
+        assets: Arc<OneFileAssets>,
+        offset: u64,
+        sha256: [u8; 32],
+        hasher: Sha256,
+    },
+}
+
+impl AssetReader {
+    fn read(&mut self, len: u64) -> Option<Vec<u8>> {
+        let (bytes, hasher) = match self {
+            Self::File { file, digest } => (read_bytes(file, len)?, digest.as_mut()),
+            Self::OneFile {
+                assets, offset, hasher, ..
+            } => {
+                let mut bytes = vec![0; usize::try_from(len).ok()?];
+                assets.read_exact_at(*offset, &mut bytes).ok()?;
+                *offset += len;
+                (bytes, Some(hasher))
+            }
+        };
+        if let Some(hasher) = hasher {
+            hasher.update(&bytes);
+        }
+        Some(bytes)
+    }
+
+    /// `answer` with the SHA-256 of the bytes read, the last result of the asset.
+    // @SECURITY The bytes of an asset of a one file count as the app's only when their hash is the one the publisher
+    // signed, so this thread checks them as it reads and the View compares the same hash with the index it holds
+    fn finish_answer(self, answer: CallResult) -> CallResult {
+        let (digest, signed) = match self {
+            Self::File { digest, .. } => (digest, None),
+            Self::OneFile { sha256, hasher, .. } => (Some(hasher), Some(sha256)),
+        };
+        let sha256: Option<[u8; 32]> = digest.map(|digest| digest.finalize().into());
+        if signed.is_some() && sha256 != signed {
+            return CallResult::fail(TRANSPORT_ERR_INTEGRITY);
+        }
+        CallResult { sha256, ..answer }
     }
 }
 

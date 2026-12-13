@@ -559,6 +559,13 @@ impl RenderJob {
     }
 }
 
+impl Guest {
+    /// The bytes of the image the guest runs.
+    pub(crate) fn image(&self) -> &[u8] {
+        &self.image
+    }
+}
+
 // Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured
 // against the limit of a later call, and a fault that fails to stop a throttled view.
 #[test]
@@ -744,7 +751,7 @@ fn an_animating_view_is_slow_past_the_rest_of_the_next_refresh_and_any_other_vie
 fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_later_one_under_the_frame_limit() {
     let path = env::temp_dir().join(format!("nak-first-frame-{}.nak", process::id()));
     fs::write(&path, counted_loop_image(INIT_LOOP_ITERATIONS)).unwrap();
-    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
     let net = build_idle_client();
     let mut timings = FrameTimings::default();
     view.render(FrameContext::default(), &mut timings);
@@ -1257,7 +1264,7 @@ fn each_end_of_an_instance_sends_one_cancel_instance() {
     assert_eq!(sent.collect().drops.len(), 1, "a closed View");
     let path = env::temp_dir().join(format!("nak-drop-instance-{}.nak", process::id()));
     fs::write(&path, build_static_frame_image(&[root], "")).unwrap();
-    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
     let (client, sent) = build_recording_client();
     view.attach_test_origin(client.clone());
     view.apply_test_requests(&[build_request(OP_QUERY, 1)]);
@@ -2941,7 +2948,7 @@ fn a_damaged_store_fails_a_nak_address_before_its_command_leaves_and_a_local_fil
     assert!(find_pin_failure_button(&view, PinFailureAction::StartNewStore).is_some());
     let path = dir.path.join("local.nak");
     fs::write(&path, counted_loop_image(1)).unwrap();
-    let local = View::open_file(&path, ROOT_ROUTE).unwrap();
+    let local = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
     assert_eq!(local.guest().unwrap().key.status, KeyStatus::File);
 }
 
@@ -2996,7 +3003,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
     let path = env::temp_dir().join(format!("nak-solve-cache-{}.nak", process::id()));
     fs::write(&path, &packed.image).unwrap();
-    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
     let mut fonts = HostFonts::with_empty_system();
     let viewport = FrameContext {
         viewport_width: CACHE_VIEW_W,
@@ -3320,9 +3327,21 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     assert!(view.focus_ring_index.is_some());
     let path = env::temp_dir().join(format!("failed-reload-ring-{}.nak", process::id()));
     fs::write(&path, b"not a nak").unwrap();
-    assert!(!view.reload_file(&path, "/"));
+    assert!(!view.reload_file(&path, "/", &build_idle_client()));
     fs::remove_file(&path).unwrap();
     assert_eq!(view.focus_ring_index, None);
+}
+
+// Catches a folder that does not list whose error names its path twice
+#[test]
+fn a_folder_that_does_not_list_names_its_path_once() {
+    let dir = TempDir::create("view-folder-gone");
+    let folder = dir.path.join("gone");
+    let error = View::open_folder(&folder, ROOT_ROUTE, &build_idle_client())
+        .err()
+        .expect("the folder is absent");
+    assert_eq!(error.matches(&folder.display().to_string()).count(), 1, "{error}");
+    assert!(error.contains("failed to read folder: "), "{error}");
 }
 
 // Catches a dotted name read as a name with an extension, a View that keeps the typed path so its `.sym` and Reload look
@@ -3364,7 +3383,7 @@ fn a_replaced_view_keeps_the_console_lines_of_the_view_that_replaces_it() {
     let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
     fs::write(dir.path.join("index.nak"), &packed.image).unwrap();
     fs::write(dir.path.join("blog.nak"), b"not a nak").unwrap();
-    let mut view = View::open_file(&dir.path.join("index.nak"), ROOT_ROUTE).unwrap();
+    let mut view = View::open_file(&dir.path.join("index.nak"), ROOT_ROUTE, &build_idle_client()).unwrap();
     view.console_mut().push_host("a line of the first app");
     let opened = View::open_folder(&dir.path, "/blog", &build_idle_client()).expect("the folder opens");
     view.replace(opened, HistoryWrite::Push);
@@ -3628,7 +3647,7 @@ fn the_scale_of_every_frame_comes_from_the_host() {
 fn a_reloaded_view_keeps_its_scale() {
     let path = env::temp_dir().join(format!("scaled-reload-{}.nak", process::id()));
     fs::write(&path, build_static_frame_image(&build_scaled_card(), "")).unwrap();
-    let mut view = View::open_file(&path, ROOT_ROUTE).unwrap();
+    let mut view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
     view.set_scale(1250);
     assert!(view.reload(&build_idle_client(), &mut build_memory_pins()));
     fs::remove_file(&path).unwrap();
@@ -4553,7 +4572,7 @@ fn open_showcase(name: &str) -> View {
     let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
     let path = env::temp_dir().join(format!("{name}-{}.nak", process::id()));
     fs::write(&path, &packed.image).unwrap();
-    let view = View::open_file(&path, ROOT_ROUTE).unwrap();
+    let view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
     fs::remove_file(&path).unwrap();
     view
 }

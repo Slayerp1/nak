@@ -29,7 +29,9 @@ use crate::layout::{
     OVERLAY, PIXELS_LEAF, SizeMetrics, TEXT_INPUT_LEAF, TextInputRefusal, takes_pointer,
 };
 use crate::link::{ResolvedTarget, resolve_target};
-use crate::net::test_support::{LOAD_WAIT, LocalServer, build_recording_client, connect_client, wait_for_event};
+use crate::net::test_support::{
+    LOAD_WAIT, LocalServer, build_idle_client, build_recording_client, connect_client, wait_for_event,
+};
 use crate::net::{
     CallResult, Fetched, LoadError, MAX_INDEX_ATTEMPTS, NetClient, NetEvent, NetEventKind, RemoteAddress, Transports,
     WakeProxy,
@@ -3728,7 +3730,8 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     let read_banner = |view: &View| view.build_banner().expect("the guest stopped").text;
     let names_render = |view: &View| read_banner(view).contains("(nak_render+0x");
 
-    let mut local = View::open_file(&dir.join("named.nak"), ROOT_ROUTE).expect("open the local guest");
+    let mut local =
+        View::open_file(&dir.join("named.nak"), ROOT_ROUTE, &build_idle_client()).expect("open the local guest");
     crash(&mut local);
     assert!(names_render(&local), "{}", read_banner(&local));
     assert!(read_banner(&local).contains(&in_build), "{}", read_banner(&local));
@@ -3741,7 +3744,8 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
 
     let mut bare_views = Vec::new();
     for stem in ["renamed", "foreign", "bare"] {
-        let mut local = View::open_file(&dir.join(format!("{stem}.nak")), ROOT_ROUTE).expect("open the guest");
+        let mut local = View::open_file(&dir.join(format!("{stem}.nak")), ROOT_ROUTE, &build_idle_client())
+            .expect("open the guest");
         crash(&mut local);
         bare_views.push((format!("local {stem}"), local));
         let mut view = open(stem);
@@ -3807,7 +3811,7 @@ fn a_crash_names_the_caller_of_the_panic_and_lists_the_callers_on_both_engines_w
     let (net, _sent) = build_recording_client();
     let read_hex = |text: &str| u32::from_str_radix(&text[2..10], 16).expect("8 hex digits after 0x");
     let crash = |file: &str, route: &str, uses_interpreter: bool| {
-        let mut view = View::open_file(&dir.join(file), route).expect("open the crash guest");
+        let mut view = View::open_file(&dir.join(file), route, &build_idle_client()).expect("open the crash guest");
         if uses_interpreter {
             view.switch_engine();
         }
@@ -5574,7 +5578,7 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
         height: 800,
     };
     let png_path = dir.join("hello.png");
-    let mut view = View::open_file(&hello, ROOT_ROUTE).expect("hello opens");
+    let mut view = View::open_file(&hello, ROOT_ROUTE, &build_idle_client()).expect("hello opens");
     let loads = mpsc::channel().1;
     write_screenshot(&mut view, &mut base, &settings, &loads, page, 1250, &png_path)
         .expect("the scaled screenshot of hello is written");
@@ -5584,7 +5588,7 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
         height: 10,
     };
     let wide_path = dir.join("wide.png");
-    let mut view = View::open_file(&hello, ROOT_ROUTE).expect("hello opens");
+    let mut view = View::open_file(&hello, ROOT_ROUTE, &build_idle_client()).expect("hello opens");
     let refused = write_screenshot(&mut view, &mut base, &settings, &loads, wide, 1250, &wide_path);
     drop(base);
     let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
@@ -5619,7 +5623,7 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
     let settings = SettingsState::default();
 
     let hello_png = dir.join("hello.png");
-    let mut view = View::open_file(&hello, ROOT_ROUTE).expect("hello opens");
+    let mut view = View::open_file(&hello, ROOT_ROUTE, &build_idle_client()).expect("hello opens");
     let scale_permille = DEFAULT_SCALE_PERMILLE;
     let loads = mpsc::channel().1;
     write_screenshot(
@@ -5633,7 +5637,7 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
     )
     .expect("the screenshot of hello is written");
     let stopping_png = dir.join("stopping.png");
-    let mut view = View::open_file(&stopping, ROOT_ROUTE).expect("the stopping guest opens");
+    let mut view = View::open_file(&stopping, ROOT_ROUTE, &build_idle_client()).expect("the stopping guest opens");
     let stopped = write_screenshot(
         &mut view,
         &mut base,
@@ -6039,3 +6043,5 @@ fn solve_and_place_pictures(view: &mut View) -> Vec<[i32; 2]> {
         .map(|rect| [rect.w, rect.h])
         .collect()
 }
+
+mod one_file;

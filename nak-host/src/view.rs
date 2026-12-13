@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use crate::console::{ConsoleLog, LineKind};
 use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels};
-use crate::folder::{FolderCatalog, build_app_image_path, has_folder_app, read_folder_catalog, read_image_file};
 use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region};
@@ -25,6 +24,9 @@ use crate::layout::{
     capture_panic_lines,
 };
 use crate::link::{escape_target, resolve_route};
+use crate::local_files::{
+    FolderCatalog, LocalSource, build_app_image_path, has_folder_app, read_app_file, read_folder_catalog,
+};
 use crate::net::{
     CallResult, Fetched, FetchedApp, FetchedCatalog, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad,
 };
@@ -58,7 +60,8 @@ use nak_abi::nak_file::{
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::route::{RouteParts, split_route, strip_slug, write_app_route};
-use nak_pack::asset_index::read_asset_index_file;
+use nak_pack::asset_index::{VerifiedAssetIndex, read_asset_index_file};
+use nak_pack::one_file::{NakFile, OneFileAssets};
 use nak_pack::site::{SiteRoute, find_site_route};
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 use path_images::{CopyHeader, CopyTier, HeaderJob, PathImages, is_path_id};
@@ -426,12 +429,13 @@ impl View {
         }
     }
 
-    /// The folder at `path` as the origin of its files, and any other path as a `.nak` file without an origin.
+    /// The folder at `path` as the origin of its files, and any other path as a `.nak` file whose assets, when it holds
+    /// them, are its origin.
     pub fn open_local(path: &Path, route: &str, net: &NetClient) -> Result<Self, String> {
         if path.is_dir() {
             return Self::open_folder(path, route, net);
         }
-        Self::open_file(path, route)
+        Self::open_file(path, route, net)
     }
 
     /// `open_local` that gives a failure page of the address for a load that fails.
@@ -439,18 +443,19 @@ impl View {
         if path.is_dir() {
             return Self::open_folder_or_failure(path, route, net);
         }
-        Self::open_file_or_failure(path, route)
+        Self::open_file_or_failure(path, route, net)
     }
 
-    pub fn open_file(path: &Path, route: &str) -> Result<Self, String> {
+    /// The guest of the `.nak` file at `path`, whose requests the assets of a one file answer through `net`.
+    pub fn open_file(path: &Path, route: &str, net: &NetClient) -> Result<Self, String> {
         let path = find_image_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        Self::load_file(&path, route).map_err(|error| format!("{}: {error}", path.display()))
+        Self::load_file(&path, route, net).map_err(|error| format!("{}: {error}", path.display()))
     }
 
     /// The guest of the file at `path` started at `route`, or a failure page of that address that Reload opens again.
-    pub fn open_file_or_failure(path: &Path, route: &str) -> Self {
+    pub fn open_file_or_failure(path: &Path, route: &str, net: &NetClient) -> Self {
         let path = &find_image_file(path).unwrap_or_else(|_| path.to_path_buf());
-        Self::load_file(path, route).unwrap_or_else(|error| {
+        Self::load_file(path, route, net).unwrap_or_else(|error| {
             let address = GuestAddress::File {
                 path: path.to_path_buf(),
                 route: route.to_owned(),
@@ -497,7 +502,7 @@ impl View {
         };
         match &*address {
             GuestAddress::Remote(remote) => Ok(Self::open_typed_remote(remote.clone(), typed_host, net, pins)),
-            GuestAddress::File { path, .. } => Self::open_file(path, ROOT_ROUTE),
+            GuestAddress::File { path, .. } => Self::open_file(path, ROOT_ROUTE, net),
             GuestAddress::Folder { folder, route } => Self::open_folder(folder, route, net),
         }
     }
@@ -2265,7 +2270,7 @@ impl View {
                 };
                 self.start_load(request, net, pins)
             }
-            GuestAddress::File { path, route } => self.reload_file(&path, &route),
+            GuestAddress::File { path, route } => self.reload_file(&path, &route, net),
             GuestAddress::Folder { folder, route } => {
                 self.input = InputState::default();
                 self.focus_ring_index = None;
@@ -2911,15 +2916,21 @@ impl View {
         }
     }
 
-    fn load_file(path: &Path, route: &str) -> Result<Self, LoadError> {
+    // @SECURITY The index of a one file reaches the guest only through the record of the image that `create_instance`
+    // verified, so the sizes and the assets it hands out are the ones the publisher signed. A bare file stays without an
+    // origin
+    fn load_file(path: &Path, route: &str, net: &NetClient) -> Result<Self, LoadError> {
         let path = find_image_file(path)?;
-        let image = read_image_file(&path)?;
+        let NakFile { image, assets } = read_app_file(&path)?;
         let created = create_instance(&image, None)?;
         let address = GuestAddress::File {
             path,
             route: route.to_owned(),
         };
         let mut view = Self::new(address, image, created, None, KeyStatus::File);
+        if let ViewSource::Guest(guest) = &mut view.source {
+            guest.net = Some(build_local_net(net, assets, None, "", None));
+        }
         view.set_fragment_scroll();
         Ok(view)
     }
@@ -2951,35 +2962,29 @@ impl View {
                 SiteRoute::NotFound => return Err(LoadError::NotFound),
             };
             let image_path = build_app_image_path(folder, slug);
-            let created = (read_image_file(&image_path))
-                .and_then(|image| create_instance(&image, None).map(|created| (image, created)))
-                .and_then(|(image, created)| {
-                    let index = (created.asset_index.as_ref())
-                        .map(|record| read_asset_index_file(&image_path, record).map_err(LoadError::AssetIndexFile))
-                        .transpose()?;
-                    Ok((image, created, index))
+            let created = (read_app_file(&image_path))
+                .and_then(|file| create_instance(&file.image, None).map(|created| (file, created)))
+                .and_then(|(file, created)| {
+                    // A one file holds its index, and a bare image that signs one needs it beside
+                    let index = match (&file.assets, created.asset_index.as_ref()) {
+                        (None, Some(record)) => {
+                            Some(read_asset_index_file(&image_path, record).map_err(LoadError::AssetIndexFile)?)
+                        }
+                        (Some(_), _) | (None, None) => None,
+                    };
+                    Ok((file, created, index))
                 });
             match created {
-                Ok((image, created, index)) => {
+                Ok((NakFile { image, assets }, created, index)) => {
                     let mut view = Self::new(address, image, created, None, KeyStatus::Folder);
                     if let ViewSource::Guest(guest) = &mut view.source {
                         guest.route = guest.address.format_guest_route(slug);
-                        let origin = CallOrigin::folder(net.clone(), Arc::from(folder), slug.to_owned());
-                        let mut guest_net = GuestNet::new(Some(origin));
-                        if let Some(index) = index {
-                            guest_net.keep_verified_asset_index(index);
-                        }
-                        guest.net = Some(guest_net);
+                        guest.net = Some(build_local_net(net, assets, Some(folder), slug, index));
                         slug.clone_into(&mut guest.slug);
                     }
                     break view;
                 }
-                Err(
-                    error @ (LoadError::File(_)
-                    | LoadError::TooLarge(_)
-                    | LoadError::Verify(_)
-                    | LoadError::AssetIndexFile(_)),
-                ) => {
+                Err(error @ (LoadError::File(_) | LoadError::Verify(_) | LoadError::AssetIndexFile(_))) => {
                     hides_root |= slug.is_empty() && error.needs_newer_nak();
                     let name = image_path
                         .file_name()
@@ -3646,10 +3651,10 @@ impl View {
         Some(saved)
     }
 
-    fn reload_file(&mut self, path: &Path, route: &str) -> bool {
+    fn reload_file(&mut self, path: &Path, route: &str, net: &NetClient) -> bool {
         self.input = InputState::default();
         self.focus_ring_index = None;
-        self.apply_reload(Self::load_file(path, route))
+        self.apply_reload(Self::load_file(path, route, net))
     }
 
     fn apply_reload(&mut self, loaded: Result<Self, LoadError>) -> bool {
@@ -4618,6 +4623,31 @@ fn find_image_file(path: &Path) -> Result<PathBuf, LoadError> {
         }
         Err(error) => Err(LoadError::File(error.to_string())),
     }
+}
+
+// The assets of a one file answer its app with the index inside the file, whether it was opened alone or in `folder`,
+// and the files of `folder` answer an app of a bare `.nak` in it with `index` read beside it. A bare `.nak` opened alone
+// gets no origin
+fn build_local_net(
+    net: &NetClient,
+    assets: Option<OneFileAssets>,
+    folder: Option<&Path>,
+    slug: &str,
+    index: Option<VerifiedAssetIndex>,
+) -> GuestNet {
+    let (source, index) = match (assets, folder) {
+        (Some(assets), _) => {
+            let index = assets.verified_index().clone();
+            (LocalSource::OneFile(Arc::new(assets)), Some(index))
+        }
+        (None, Some(folder)) => (LocalSource::Folder(Arc::from(folder)), index),
+        (None, None) => return GuestNet::new(None),
+    };
+    let mut guest_net = GuestNet::new(Some(CallOrigin::local(net.clone(), source, slug.to_owned())));
+    if let Some(index) = index {
+        guest_net.keep_verified_asset_index(index);
+    }
+    guest_net
 }
 
 fn read_header(image: &[u8]) -> NakHeader {

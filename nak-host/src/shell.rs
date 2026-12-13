@@ -24,7 +24,6 @@ use winit::window::CursorIcon;
 
 use crate::crash_report::{self, ignore_poison};
 use crate::data_dir::{CRASHES_DIR_NAME, DataDir};
-use crate::folder::has_folder_app;
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
@@ -35,6 +34,7 @@ use crate::layout::{
 };
 use crate::link::address_preview::AddressParts;
 use crate::link::{ResolvedTarget, escape_target, resolve_target};
+use crate::local_files::has_folder_app;
 use crate::net::{KeySource, LoadError, NetClient, NetEvent, NetEventKind, RemoteAddress, WakeProxy};
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
@@ -378,7 +378,8 @@ impl Shell {
         }
     }
 
-    /// A Shell whose first View `open` makes with the client of the Shell, which the requests of a folder go through.
+    /// A Shell whose first View `open` makes with the client of the Shell, which the requests of a folder or a one file go
+    /// through.
     pub fn open_local(open: impl FnOnce(&NetClient) -> Result<View, String>) -> Result<Self, String> {
         let mut shell = Self::new(View::from_page(HostPage::Home));
         shell.tabs[0].views[0] = open(&shell.net)?;

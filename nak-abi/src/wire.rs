@@ -675,10 +675,10 @@ pub fn validate_request_header(header: &RequestHeader) -> Result<(), WireError> 
 ///
 /// - `OUTCOME_OK` and `OUTCOME_APP_ERROR` carry application `content_type`, `code`, and body bytes.
 /// - `OUTCOME_GATEWAY_ERROR` requires `content_type == 0` and a `code` of a server, any nonzero code apart from the
-///   client-local `TRANSPORT_ERR_NO_NETWORK_ORIGIN`, `TRANSPORT_ERR_OUT_OF_MEMORY` and `TRANSPORT_ERR_QUIC_UNAVAILABLE`,
-///   and is relayed to the client as received, except that `TRANSPORT_ERR_BUSY` on `WIRE_OP_ACTION` is rewritten to
-///   `TRANSPORT_ERR_UPSTREAM_UNAVAILABLE` so clients do not retry an action the upstream may have started. A code the
-///   client does not know reaches its guest as an unknown transport error.
+///   client-local `TRANSPORT_ERR_NO_NETWORK_ORIGIN`, `TRANSPORT_ERR_OUT_OF_MEMORY`, `TRANSPORT_ERR_QUIC_UNAVAILABLE` and
+///   `TRANSPORT_ERR_INTEGRITY`, and is relayed to the client as received, except that `TRANSPORT_ERR_BUSY` on
+///   `WIRE_OP_ACTION` is rewritten to `TRANSPORT_ERR_UPSTREAM_UNAVAILABLE` so clients do not retry an action the
+///   upstream may have started. A code the client does not know reaches its guest as an unknown transport error.
 /// - `OUTCOME_RETRY_1RTT` requires `content_type`, `code` and `body_len_hint` of 0 and is valid only when the request
 ///   carried `nak-early-data` set to `"1"`. Answering `OUTCOME_RETRY_1RTT` to any other request closes the connection
 ///   and answers the client with `TRANSPORT_ERR_PROTOCOL_ERROR`.
@@ -730,7 +730,10 @@ pub fn validate_response_header(header: &ResponseHeader) -> Result<(), WireError
             // with the client
             let is_client_code = matches!(
                 header.code,
-                0 | TRANSPORT_ERR_NO_NETWORK_ORIGIN | TRANSPORT_ERR_OUT_OF_MEMORY | TRANSPORT_ERR_QUIC_UNAVAILABLE
+                0 | TRANSPORT_ERR_NO_NETWORK_ORIGIN
+                    | TRANSPORT_ERR_OUT_OF_MEMORY
+                    | TRANSPORT_ERR_QUIC_UNAVAILABLE
+                    | TRANSPORT_ERR_INTEGRITY
             );
             if is_client_code {
                 return Err(WireError::TransportCode(header.code));

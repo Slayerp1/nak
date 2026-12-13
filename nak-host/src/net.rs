@@ -14,12 +14,11 @@ use mio::Waker;
 use winit::event_loop::EventLoopProxy;
 
 use crate::crash_report::ignore_poison;
-use crate::folder::FolderClient;
+use crate::local_files::LocalFiles;
 use crate::pins::{HostPin, PinExpectation, PinStoreError};
 use crate::sandbox::NakVerifyError;
 use image_cache::ImageCache;
 use job::{JobKind, PictureFetch};
-use nak_abi::nak_file::MAX_IMAGE_BYTES;
 use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
 use nak_abi::rotation::{PublisherIdentity, read_chain_key, validate_chain_signer};
 use nak_abi::wire::{
@@ -261,9 +260,8 @@ pub enum Fetched {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
     File(String),
-    /// A folder opened from the disk that cannot be listed, named with the error of the system.
+    /// A folder opened from the disk that cannot be listed, with the error of the system.
     Folder(String),
-    TooLarge(u64),
     Resolve(String),
     Connect(String),
     Unanswered,
@@ -376,7 +374,6 @@ impl LoadError {
             Self::AssetIndex(_) | Self::AssetIndexFile(_) => TRANSPORT_ERR_INTEGRITY,
             Self::File(_)
             | Self::Folder(_)
-            | Self::TooLarge(_)
             | Self::Resolve(_)
             | Self::Connect(_)
             | Self::Unanswered
@@ -400,11 +397,7 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::File(error) => write!(f, "failed to read file: {error}"),
-            Self::Folder(error) => write!(f, "failed to read folder {error}"),
-            Self::TooLarge(size) => write!(
-                f,
-                "app image is {size} bytes, exceeding the {MAX_IMAGE_BYTES}-byte limit"
-            ),
+            Self::Folder(error) => write!(f, "failed to read folder: {error}"),
             Self::Resolve(error) => write!(f, "failed to resolve host: {error}"),
             Self::Connect(error) => write!(f, "failed to connect to server: {error}"),
             Self::Unanswered => f.write_str(
@@ -495,12 +488,12 @@ impl Transports {
 #[rustfmt::skip]
 #[derive(Clone)]
 pub struct NetClient {
-    results    : Sender<NetEvent>,
-    wake       : WakeProxy,
-    transports : Transports,
-    worker     : Arc<OnceLock<Option<Worker>>>,
-    images     : Arc<Mutex<ImageCache>>,
-    folder     : FolderClient,
+    results     : Sender<NetEvent>,
+    wake        : WakeProxy,
+    transports  : Transports,
+    worker      : Arc<OnceLock<Option<Worker>>>,
+    images      : Arc<Mutex<ImageCache>>,
+    local_files : LocalFiles,
 }
 
 impl NetClient {
@@ -512,9 +505,10 @@ impl NetClient {
         Self::with_transports(results, wake, transports)
     }
 
-    /// The requests of the apps of folders opened from the disk, answered on a thread apart from the network thread.
-    pub fn folder(&self) -> &FolderClient {
-        &self.folder
+    /// The requests of the apps of folders and one files opened from the disk, answered on a thread apart from the
+    /// network thread.
+    pub fn local_files(&self) -> &LocalFiles {
+        &self.local_files
     }
 
     pub fn load(&self, remote: &RemoteAddress, pin: Option<PinExpectation>, ticket: u64) {
@@ -638,7 +632,7 @@ impl NetClient {
 
     pub fn with_transports(results: Sender<NetEvent>, wake: WakeProxy, transports: Transports) -> Self {
         Self {
-            folder: FolderClient::new(results.clone(), Arc::clone(&wake)),
+            local_files: LocalFiles::new(results.clone(), Arc::clone(&wake)),
             results,
             wake,
             transports,
@@ -666,7 +660,7 @@ impl NetClient {
         };
         let wake = WakeProxy::default();
         let client = Self {
-            folder: FolderClient::new(results.clone(), Arc::clone(&wake)),
+            local_files: LocalFiles::new(results.clone(), Arc::clone(&wake)),
             results,
             wake,
             transports,

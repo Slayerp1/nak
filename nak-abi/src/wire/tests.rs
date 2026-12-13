@@ -208,6 +208,7 @@ fn a_gateway_error_carries_any_code_but_the_ones_of_the_client() {
         TRANSPORT_ERR_NO_NETWORK_ORIGIN,
         TRANSPORT_ERR_OUT_OF_MEMORY,
         TRANSPORT_ERR_QUIC_UNAVAILABLE,
+        TRANSPORT_ERR_INTEGRITY,
     ];
     for code in (0..=20).chain([u32::MAX]) {
         let header = ResponseHeader {

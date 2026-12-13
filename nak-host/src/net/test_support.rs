@@ -23,7 +23,7 @@ use super::job::JobKind;
 use super::net_loop::Command;
 use super::{CallRequest, NetClient, NetEvent, NetEventKind, RemoteAddress, RouteClaim, Transports, WakeProxy, Worker};
 use crate::data_dir::tests::TempDir;
-use crate::folder::FolderClient;
+use crate::local_files::LocalFiles;
 use crate::pins::{HostPin, PinExpectation};
 
 pub(crate) const LOAD_WAIT: Duration = Duration::from_secs(20);
@@ -313,7 +313,7 @@ pub(crate) fn build_recording_client() -> (NetClient, SentCommands) {
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
     let client = NetClient {
-        folder: FolderClient::new(results.clone(), WakeProxy::default()),
+        local_files: LocalFiles::new(results.clone(), WakeProxy::default()),
         results,
         wake: WakeProxy::default(),
         transports: Transports::BOTH,

@@ -1,8 +1,6 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
-use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,6 +15,7 @@ use super::path_images::MAX_PICTURE_FILE_BYTES;
 use crate::console::ConsoleLog;
 use crate::input_region::Completion;
 use crate::layout::SqeEntry;
+use crate::local_files::LocalSource;
 use crate::net::{
     AssetIndexFailure, CallRequest, CallResult, DEFAULT_CALL_TIMEOUT_MS, MAX_UTF8_BYTES, NetClient, RemoteAddress,
     RouteClaim, find_whole_len,
@@ -66,11 +65,11 @@ impl CallOrigin {
         }
     }
 
-    /// A folder opened from the disk, whose files answer the calls without a socket.
-    pub fn folder(net: NetClient, folder: Arc<Path>, slug: String) -> Self {
+    /// A folder or a one file opened from the disk, whose files answer the calls without a socket.
+    pub fn local(net: NetClient, source: LocalSource, slug: String) -> Self {
         Self {
             net,
-            endpoint: Endpoint::Folder(folder),
+            endpoint: Endpoint::Local(source),
             slug,
         }
     }
@@ -78,35 +77,35 @@ impl CallOrigin {
     fn call(&self, request: CallRequest, ticket: u64) {
         match &self.endpoint {
             Endpoint::Remote { remote, pin } => self.net.call(remote, *pin, request, ticket),
-            Endpoint::Folder(folder) => self.net.folder().call(folder, request, ticket),
+            Endpoint::Local(source) => self.net.local_files().call(source, request, ticket),
         }
     }
 
     fn fetch_picture(&self, request: CallRequest, ticket: u64) {
         match &self.endpoint {
             Endpoint::Remote { remote, pin } => self.net.fetch_picture(remote, *pin, request, ticket),
-            Endpoint::Folder(folder) => self.net.folder().fetch_picture(folder, request, ticket),
+            Endpoint::Local(source) => self.net.local_files().fetch_picture(source, request, ticket),
         }
     }
 
     fn read_stream(&self, ticket: u64, max_len: u32) {
         match &self.endpoint {
             Endpoint::Remote { .. } => self.net.read_stream(ticket, max_len),
-            Endpoint::Folder(_) => self.net.folder().read_stream(ticket, max_len),
+            Endpoint::Local(_) => self.net.local_files().read_stream(ticket, max_len),
         }
     }
 
     fn cancel(&self, ticket: u64) {
         match &self.endpoint {
             Endpoint::Remote { .. } => self.net.cancel(ticket),
-            Endpoint::Folder(_) => self.net.folder().cancel(ticket),
+            Endpoint::Local(_) => self.net.local_files().cancel(ticket),
         }
     }
 
     fn cancel_instance(&self, instance: u64) {
         match &self.endpoint {
             Endpoint::Remote { .. } => self.net.cancel_instance(instance),
-            Endpoint::Folder(_) => self.net.folder().cancel_instance(instance),
+            Endpoint::Local(_) => self.net.local_files().cancel_instance(instance),
         }
     }
 }
@@ -1260,7 +1259,7 @@ enum Endpoint {
         remote: RemoteAddress,
         pin: Option<PinExpectation>,
     },
-    Folder(Arc<Path>),
+    Local(LocalSource),
 }
 
 #[rustfmt::skip]

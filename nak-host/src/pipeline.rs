@@ -3281,6 +3281,7 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
         remote: gallery,
         write: HistoryWrite::Push,
         keeps_same_app: true,
+        stays_in_app: false,
         typed_host: None,
     };
     view.start_load(request, &net, &mut pins);
@@ -3372,6 +3373,7 @@ fn a_folder_without_index_served_by_nakd_lists_its_apps_and_a_row_loads_its_app(
         remote,
         write: HistoryWrite::Push,
         keeps_same_app: true,
+        stays_in_app: false,
         typed_host: None,
     };
     view.start_load(request, &net, &mut pins);

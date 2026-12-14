@@ -94,7 +94,8 @@ use ui::{
     KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS,
     OPEN_SHORTCUTS, OPEN_UPDATES, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT,
     TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview,
-    write_autoscroll_ring, write_cells, write_cut_tooltip, write_dividers, write_viewport_size, write_window_bar,
+    write_autoscroll_ring, write_capture_pill, write_cells, write_cut_tooltip, write_dividers, write_viewport_size,
+    write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -226,6 +227,7 @@ pub struct Shell {
     revealed_view          : Option<usize>,
     pointer_view           : Option<usize>,
     body_rect              : ClipRect,
+    locked_app             : Option<GuestAddress>,
 
     display_scale_permille : u16,
     fonts                  : HostFonts,
@@ -306,6 +308,7 @@ impl Shell {
             revealed_view: None,
             pointer_view: None,
             body_rect: ClipRect::default(),
+            locked_app: None,
             display_scale_permille: DEFAULT_SCALE_PERMILLE,
             fonts: HostFonts::new(),
             environment: HostEnvironment::default(),
@@ -392,6 +395,21 @@ impl Shell {
         let view = View::open_remote(remote, &shell.net, &mut shell.pins);
         shell.tabs[0].views[0] = view;
         shell
+    }
+
+    /// Holds the window on the app of its View, without the window bar and the View bar, with the shortcuts of the shell
+    /// off apart from Back, Forward, zoom and DevTools.
+    pub fn lock_to_app(&mut self) {
+        if let ViewAddress::Guest(address) = self.active_view().to_entry().address {
+            self.locked_app = Some(address);
+        }
+    }
+
+    /// The taskbar id of a window in app mode, which groups the windows of one app apart from the windows of nak.
+    pub fn format_window_app_id(&self) -> Option<String> {
+        self.locked_app
+            .as_ref()
+            .and_then(|_| self.active_view().format_window_app_id())
     }
 
     pub fn install_wake(&self, proxy: EventLoopProxy<()>) {
@@ -720,6 +738,9 @@ impl Shell {
         let view = self.active_view();
         let title = view.format_title();
         out.clear();
+        if self.locked_app.is_some() && !title.is_empty() {
+            return out.push_str(&title);
+        }
         if !view.is_home_page() && !title.is_empty() {
             out.push_str(&title);
             out.push_str(" - ");
@@ -738,7 +759,7 @@ impl Shell {
     /// Solves the first frame of the window into primitives of the Host that no frame draws, so its glyphs wait in the
     /// glyph cache and the first draw finds them, with the bytes copied into the atlas by the first frame.
     pub fn bake_opening_glyphs(&mut self, window_w: u32, window_h: u32) {
-        self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
+        self.body_rect = calculate_body_rect(window_w, window_h, self.bar_height(), self.scale_permille());
         let mut primitives = vec![GpuPrimitive::default(); RING_SLOT_PRIMITIVES];
         let rects = self.calculate_view_rects();
         for (index, &view_rect) in rects.iter().enumerate().take(self.tab().views.len()) {
@@ -847,7 +868,7 @@ impl Shell {
         let window_w = slot.viewport_width;
         let window_h = slot.viewport_height;
         self.input.pending_drop = false;
-        self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
+        self.body_rect = calculate_body_rect(window_w, window_h, self.bar_height(), self.scale_permille());
         self.has_drawn_frame = true;
         self.shell_hot_id = self.find_shell_hot_id();
         let rerun_us = if mem::take(&mut self.input.pending_shell_change) {
@@ -1027,6 +1048,22 @@ impl Shell {
         timings.frames_presented = frames_presented;
         self.record_frame(has_resized, input, input_to_present_us, frame_started);
         self.devtools.add_frame(frame_started)
+    }
+
+    #[cfg(feature = "e2e-test")]
+    pub fn write_window_line_for_test(&self, window_w: u32, window_h: u32) {
+        let mut title = String::new();
+        self.write_window_title(&mut title);
+        let rect = self.calculate_view_rects()[self.tab().active_view];
+        crate::e2e::write_window_line(format!(
+            "title={title}|tabs={}|views={}|view={},{},{},{}|client={window_w}x{window_h}\n",
+            self.tabs.len(),
+            self.tab().views.len(),
+            rect.min_x,
+            rect.min_y,
+            rect.max_x,
+            rect.max_y,
+        ));
     }
 
     #[cfg(feature = "e2e-test")]
@@ -1506,12 +1543,15 @@ impl Shell {
     }
 
     pub fn open_dropped_file(&mut self, path: &Path, window_w: u32, window_h: u32) {
+        if self.locked_app.is_some() {
+            return;
+        }
         let is_first_file = !mem::replace(&mut self.input.pending_drop, true);
         self.input.pending_shell_change = true;
         self.release_capture();
         self.open_popover = None;
         self.revealed_view = None;
-        self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
+        self.body_rect = calculate_body_rect(window_w, window_h, self.bar_height(), self.scale_permille());
         let body_rect = self.body_rect;
         let pointer_x = i32::from(self.input.pointer_x);
         let pointer_y = i32::from(self.input.pointer_y);
@@ -1948,7 +1988,7 @@ impl Shell {
         } else if self.has_presented && self.view(index).is_home_page() {
             self.settings.refresh_system();
         }
-        self.body_rect = calculate_body_rect(window_w, window_h, self.scale_permille());
+        self.body_rect = calculate_body_rect(window_w, window_h, self.bar_height(), self.scale_permille());
         let view_rect = self.calculate_view_rects()[index];
         let has_pointer = self.find_pointer_view(self.shell_hot_id) == Some(index);
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
@@ -3056,6 +3096,8 @@ impl Shell {
             _ => None,
         };
         let has_capture = self.has_capture();
+        let is_app_mode = self.locked_app.is_some();
+        let bar_height = self.bar_height();
         let menu_visible = matches!(self.open_popover, Some(ShellPopover::Menu));
         let popover = self.open_popover.as_ref();
         let mut tooltips = BarTips {
@@ -3075,20 +3117,22 @@ impl Shell {
         let metrics = &mut self.fonts.metrics;
         let mut ui = self.shell_solver.begin_host_frame(self.shell_hot_id);
         ui.container(Style::new(), |ui| {
-            write_window_bar(
-                ui,
-                metrics,
-                tabs,
-                active,
-                window_w,
-                has_capture,
-                has_settings_warning,
-                has_update_dot,
-                menu_visible,
-                shows_tab_dots,
-                &mut tooltips,
-                scale_permille,
-            );
+            if !is_app_mode {
+                write_window_bar(
+                    ui,
+                    metrics,
+                    tabs,
+                    active,
+                    window_w,
+                    has_capture,
+                    has_settings_warning,
+                    has_update_dot,
+                    menu_visible,
+                    shows_tab_dots,
+                    &mut tooltips,
+                    scale_permille,
+                );
+            }
             write_cells(
                 ui,
                 tab,
@@ -3097,9 +3141,13 @@ impl Shell {
                 revealed_view,
                 always_shows_address_bar,
                 has_search_engine,
+                is_app_mode,
                 popover.zip(key_popover_view),
                 &mut tooltips,
             );
+            if is_app_mode && has_capture {
+                write_capture_pill(ui);
+            }
             let dividers = tab.calculate_dividers(body_rect);
             write_dividers(ui, dividers, highlighted_id, scale_permille);
             if tab.views.len() > 1 {
@@ -3119,7 +3167,7 @@ impl Shell {
                 );
             }
             if devtools.visible {
-                let overlay = Style::new().overlay().expand_w().expand_h().pad_top(BAR_HEIGHT);
+                let overlay = Style::new().overlay().expand_w().expand_h().pad_top(bar_height);
                 ui.container(overlay, |ui| {
                     let layer = Style::new().expand_w().expand_h().pad(BODY_PADDING);
                     ui.container(layer, |ui| {
@@ -3815,7 +3863,7 @@ impl Shell {
 
     fn apply_divider_key(&mut self, key: PhysicalKey, is_repeat: bool, now: Instant) -> Option<bool> {
         let modifiers = self.modifiers;
-        if !modifiers.alt_key() || !modifiers.shift_key() || modifiers.control_key() {
+        if !modifiers.alt_key() || !modifiers.shift_key() || modifiers.control_key() || self.locked_app.is_some() {
             return None;
         }
         let direction = match key {
@@ -4007,6 +4055,12 @@ impl Shell {
                     return;
                 };
                 let entry = entry.clone();
+                if self.locked_app.is_some()
+                    && let ViewAddress::Guest(address) = &entry.address
+                    && !self.is_inside_locked_app(index, address)
+                {
+                    return self.push_locked_line(index);
+                }
                 if view.can_change_route(&entry)
                     && let ViewAddress::Guest(address) = entry.address
                 {
@@ -4014,6 +4068,10 @@ impl Shell {
                     return;
                 }
                 (entry.address.into(), HistoryWrite::Step(step), false)
+            }
+            Navigation::Leave if self.locked_app.is_some() => {
+                self.exit_requested = true;
+                return;
             }
             Navigation::Leave => {
                 let address = (view.history().peek_leave())
@@ -4156,6 +4214,12 @@ impl Shell {
             Err(reason) => Err(format!("the link was not followed, {reason}")),
             Ok(text) => resolve_target(base, text),
         };
+        if self.locked_app.is_some()
+            && let Ok(ResolvedTarget::Nak(address)) = &resolved
+            && (in_background || !self.is_inside_locked_app(index, address))
+        {
+            return self.push_locked_line(index);
+        }
         match resolved {
             Ok(ResolvedTarget::Nak(address)) if in_background => self.open_background_tab(address),
             Ok(ResolvedTarget::Nak(address)) => {
@@ -4222,6 +4286,7 @@ impl Shell {
                     remote,
                     write,
                     keeps_same_app,
+                    stays_in_app: self.locked_app.is_some(),
                     typed_host,
                 };
                 return self.start_view_load(index, request, window_w, window_h);
@@ -4657,6 +4722,16 @@ impl Shell {
                 .then(|| find_zoom_shortcut_id(&event.logical_key, event.physical_key, active_view))
                 .flatten();
         };
+        self.find_action_id(action)
+    }
+
+    fn find_action_id(&self, action: ShellAction) -> Option<u64> {
+        let active_view = self.tab().active_view as u32;
+        if self.locked_app.is_some()
+            && !matches!(action, ShellAction::Back | ShellAction::Forward | ShellAction::DevTools)
+        {
+            return None;
+        }
         Some(match action {
             ShellAction::Back => item_id(BAR_BACK_ID_NAME, active_view),
             ShellAction::Forward => item_id(BAR_FORWARD_ID_NAME, active_view),
@@ -5370,10 +5445,42 @@ impl Shell {
     }
 
     fn calculate_view_rect(&self, mut pane: ClipRect, view: &View) -> ClipRect {
-        if is_bar_always_shown(view, self.settings.values.always_shows_address_bar) {
+        if self.locked_app.is_none() && is_bar_always_shown(view, self.settings.values.always_shows_address_bar) {
             pane.min_y = (pane.min_y + self.to_device(BAR_HEIGHT)).min(pane.max_y);
         }
         pane
+    }
+
+    fn push_locked_line(&mut self, index: usize) {
+        let line = "the link was not followed, since app mode keeps the window on its app";
+        self.view_mut(index).console_mut().push_host(line);
+    }
+
+    fn bar_height(&self) -> u16 {
+        if self.locked_app.is_some() { 0 } else { BAR_HEIGHT }
+    }
+
+    // Whether `target` stays on the app of View `index` in app mode. A remote target passes on its host, port, key and the
+    // slug of its route here, and `finish_pending_load` refuses the answer of another app at the same place
+    fn is_inside_locked_app(&self, index: usize, target: &GuestAddress) -> bool {
+        let view = self.view(index);
+        let Some(guest) = view.find_running_guest() else {
+            return false;
+        };
+        match (guest.address(), target) {
+            (GuestAddress::File { path, .. }, GuestAddress::File { path: target, .. }) => path == target,
+            (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: target, route }) => {
+                folder == target && opens_same_app(target, route, guest.slug())
+            }
+            (GuestAddress::Remote(running), GuestAddress::Remote(target)) => {
+                let genesis = view.publisher_key().map(|key| key.genesis);
+                running.host() == target.host()
+                    && running.port() == target.port()
+                    && target.key().is_none_or(|key| Some(*key) == genesis)
+                    && target.format_guest_route(guest.slug()).is_some()
+            }
+            _ => false,
+        }
     }
 
     fn update_bar_reveal(&mut self) -> bool {
@@ -5387,7 +5494,7 @@ impl Shell {
     }
 
     fn find_reveal_zone_view(&self) -> Option<usize> {
-        if self.open_popover.is_some() {
+        if self.open_popover.is_some() || self.locked_app.is_some() {
             return None;
         }
         let pointer_x = i32::from(self.input.pointer_x);
@@ -6315,8 +6422,8 @@ fn calculate_logical_viewport(view_rect: ClipRect, scale_permille: u16) -> [u16;
         .map(|size| to_logical_size(size.into(), scale_permille).min(u16::MAX.into()) as u16)
 }
 
-fn calculate_body_rect(window_w: u32, window_h: u32, scale_permille: u16) -> ClipRect {
-    let bar_h = to_device_px(BAR_HEIGHT.into(), scale_permille);
+fn calculate_body_rect(window_w: u32, window_h: u32, bar_height: u16, scale_permille: u16) -> ClipRect {
+    let bar_h = to_device_px(bar_height.into(), scale_permille);
     let body_h = window_h.saturating_sub(bar_h);
     ClipRect::from_viewport(0, clamp_to_i32(bar_h), clamp_to_i32(window_w), clamp_to_i32(body_h))
 }

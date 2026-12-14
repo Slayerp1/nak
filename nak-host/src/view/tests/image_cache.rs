@@ -100,6 +100,7 @@ fn build_kept_request() -> LoadRequest {
         remote: RemoteAddress::parse(KEPT_ADDRESS).unwrap(),
         write: HistoryWrite::Push,
         keeps_same_app: true,
+        stays_in_app: false,
         typed_host: None,
     }
 }

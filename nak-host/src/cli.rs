@@ -41,6 +41,7 @@ use crate::view::{GuestAddress, ROOT_ROUTE, View};
 use crate::window::{App, VulkanStartup};
 
 const USAGE_EXIT_CODE: u8 = 2;
+const ABOUT_PREFIX: &[u8] = b"about:";
 const DESCRIPTION: &str = "Runs .nak apps from a file, a folder or a nak:// address.";
 const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | <folder> | nak://host[:port]/path[?nak-key=<key>]]";
 const ERROR_LABEL: &str = "error:";
@@ -64,8 +65,9 @@ const WINDOW_FLAGS: [FlagId; 4] = [
     FlagId::MeasureResize,
 ];
 #[rustfmt::skip]
-const FLAGS: [Flag; 17] = [
-    Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
+const FLAGS: [Flag; 18] = [
+    Flag { id: FlagId::App,            name: "--app",             short_name: None,       placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "open the app in a window without the bars of nak" },
+    Flag { id: FlagId::DataDir,       name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
     Flag { id: FlagId::Screenshot,     name: "--screenshot",      short_name: None,       placeholder: Some("<png>"),    section: "OPTIONS",     is_experimental: false, description: "write the first frame to <png>, then exit" },
     Flag { id: FlagId::Size,           name: "--size",            short_name: None,       placeholder: Some("<W>x<H>"),  section: "OPTIONS",     is_experimental: false, description: "the page size of --screenshot, 1280x800 by default" },
@@ -160,6 +162,7 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
     os::desktop::check_display_libraries()?;
     // A nak:// address loads against the saved keys at once, so only its folder is decided before the Vulkan worker starts
     let mut early_dir = None;
+    let mut is_app_mode = options.is_app_mode;
     let mut shell = match address {
         None => Shell::new(View::from_page(HostPage::Home)),
         Some(ViewAddress::Page(page)) => Shell::new(View::from_page(page)),
@@ -169,11 +172,15 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
             Shell::open_local(|net| open_guest(&path, net, &mut timer))?
         }
         Some(ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. })) => {
-            Shell::open_local(|net| Ok(View::open_local_or_failure(&path, ROOT_ROUTE, net)))?
+            Shell::open_local(|net| {
+                let view = View::open_local_or_failure(&path, ROOT_ROUTE, net);
+                is_app_mode |= view.prefers_app_mode();
+                Ok(view)
+            })?
         }
         Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => {
             let window_dir = resolve_window_data_dir(options.data_dir.as_deref());
-            let shell = if window_dir.held.is_some() {
+            let shell = if window_dir.held.is_some() && !is_app_mode {
                 let mut shell = Shell::new(View::from_page(HostPage::Home));
                 shell.hold_address(remote);
                 shell
@@ -184,6 +191,9 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
             shell
         }
     };
+    if is_app_mode {
+        shell.lock_to_app();
+    }
 
     let validation = cfg!(debug_assertions) && !options.measure_startup;
     let name_of_gpu = options.name_of_gpu;
@@ -230,15 +240,17 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
         let install_data_dir = find_install_data_dir(data_home.as_deref())?;
         Some(FirstRun::new(install_dir, install_data_dir, is_named))
     };
-    if let Some(mut held) = held {
+    if let Some(mut held) = held.filter(|_| !is_app_mode) {
         held.first_run = offer_first_run(Some(&held.data_dir));
         held.move_target = find_target(&held.data_dir);
         settings.held_data_dir = Some(held);
-    } else if !settings.is_first_run_answered() {
+    } else if !settings.is_first_run_answered() && !is_app_mode {
         settings.first_run = offer_first_run(settings.data_dir.as_ref());
     }
     shell.set_settings(settings);
-    shell.set_update_policy(UpdatePolicy::of_this_build(installation, measures));
+    if !is_app_mode {
+        shell.set_update_policy(UpdatePolicy::of_this_build(installation, measures));
+    }
     shell.install_wake(event_loop.create_proxy());
     if options.frame_log.is_some() {
         shell.start_frame_log();
@@ -384,6 +396,7 @@ fn write_frame_log(path: &Path, app: &mut App) -> Result<(), String> {
 #[derive(Default)]
 struct Options {
     address          : Option<OsString>,
+    is_app_mode      : bool,
     name_of_gpu      : Option<String>,
     present_mode     : Option<vk::PresentModeKHR>,
     uses_interpreter : bool,
@@ -429,6 +442,7 @@ enum UsageError {
     UnsafeAddress(OsString),
     SizeWithoutScreenshot,
     WindowFlagWithScreenshot(&'static str),
+    AppWithoutApp,
 }
 
 impl fmt::Display for UsageError {
@@ -459,12 +473,16 @@ impl fmt::Display for UsageError {
             Self::WindowFlagWithScreenshot(name_of_flag) => {
                 write!(f, "{name_of_flag} needs a window, and --screenshot opens none")
             }
+            Self::AppWithoutApp => {
+                f.write_str("--app needs the address of an app, a .nak file, a folder or a nak:// link")
+            }
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum FlagId {
+    App,
     DataDir,
     Help,
     Version,
@@ -544,7 +562,16 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
     }
     first_error
         .or_else(|| find_screenshot_conflict(&given_flags))
+        .or_else(|| find_app_conflict(&options))
         .map_or(Ok(Action::Open(options)), Err)
+}
+
+fn find_app_conflict(options: &Options) -> Option<UsageError> {
+    let address = options.address.as_deref().map(OsStr::as_encoded_bytes);
+    let is_page = address
+        .and_then(|bytes| bytes.get(..ABOUT_PREFIX.len()))
+        .is_some_and(|head| head.eq_ignore_ascii_case(ABOUT_PREFIX));
+    (options.is_app_mode && (address.is_none() || is_page)).then_some(UsageError::AppWithoutApp)
 }
 
 fn find_screenshot_conflict(given_flags: &[FlagId]) -> Option<UsageError> {
@@ -597,6 +624,7 @@ fn apply_flag(
         FlagId::Register | FlagId::Unregister | FlagId::Install | FlagId::Uninstall => {
             return Err(UsageError::SystemFlagWithArguments(flag.name));
         }
+        FlagId::App => options.is_app_mode = true,
         FlagId::DataDir => options.data_dir = Some(PathBuf::from(value?)),
         FlagId::Gpu => options.name_of_gpu = Some(value?.to_string_lossy().into_owned()),
         FlagId::Present => {

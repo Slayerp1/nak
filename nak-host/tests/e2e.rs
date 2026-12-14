@@ -1,5 +1,5 @@
-//! The end-to-end tests of the updater, of a copy beside the installed one and of the banners of a server that needs a
-//! newer nak. Two debug builds of nak with the `e2e-test` feature, an install of the first with `--install`,
+//! The end-to-end tests of the updater, of a copy beside the installed one, of the banners of a server that needs a
+//! newer nak and of app mode. Two debug builds of nak with the `e2e-test` feature, an install of the first with `--install`,
 //! windows of the installed copy and of the builds, a server on the loopback address with releases that `nak-pack`
 //! signs, and a debug build of nakd with the `e2e-test` feature.
 #![allow(
@@ -10,6 +10,7 @@
 )]
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
@@ -255,7 +256,7 @@ fn a_server_that_needs_another_nak_shows_its_banner_and_updates_opens_about_upda
         for row in &rows {
             let name = format!("{}-{transport}", row.name);
             eprintln!("{name}");
-            let server = WireServer::start(&root, &builds.nakd, &name, &key, &apps, row);
+            let server = WireServer::start(&root, &builds.nakd, &name, &key, &apps, &[(row.variable, row.value)]);
             let mut command = Command::new(&builds.nak);
             command
                 .arg(format!("nak://127.0.0.1:{}/", server.port))
@@ -288,6 +289,50 @@ fn a_server_that_needs_another_nak_shows_its_banner_and_updates_opens_about_upda
             drop(server);
         }
     }
+}
+
+// Catches an app mode that keeps the window bar or the View bar, a View that leaves part of the window, a title with the
+// name of nak, a file that declares app mode and opens in a tab, and a link to that app that opens without the bars
+#[test]
+#[ignore = "builds nak, nakd and two guests and opens windows, run by hand"]
+fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_opens_in_a_tab() {
+    let root = Root::create("app-mode");
+    let builds = WireBuilds::create(&root.path);
+    let pack = build_binary("nak-pack", None, &[]);
+    let key = root.path.join("publisher.key");
+    fs::write(&key, TEST_SEED).unwrap();
+    let apps = root.path.join("apps");
+    fs::create_dir_all(&apps).unwrap();
+    let hello = pack_guest(&pack, &key, "hello", &apps);
+    let declared = pack_guest(&pack, &key, "app_mode", &apps);
+
+    let opened = [
+        ("flag", vec![OsStr::new("--app"), hello.as_os_str()], "title=Hello|"),
+        ("file", vec![OsStr::new("--"), declared.as_os_str()], "title=App mode|"),
+    ];
+    for (name, args, title) in opened {
+        let mut command = Command::new(&builds.nak);
+        command
+            .args(args)
+            .env("NAK_DATA_DIR", root.path.join(format!("data-{name}")));
+        let mut window = open_window(&root, name, command);
+        let line = window.wait_for_line_where(|line| line.starts_with(title));
+        assert!(line.contains("|tabs=1|views=1|"), "{line}");
+        let [width, height] = read_client_size(&line);
+        assert_eq!(find_field(&line, "view"), format!("0,0,{width},{height}"), "{line}");
+        window.assert_running();
+    }
+
+    let server = WireServer::start(&root, &builds.nakd, "link", &key, &apps, &[]);
+    let mut command = Command::new(&builds.nak);
+    command
+        .arg(format!("nak://127.0.0.1:{}/app_mode", server.port))
+        .env("NAK_DATA_DIR", root.path.join("data-link"))
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "link", command);
+    let line = window.wait_for_line_where(|line| line.starts_with("title=App mode - NAK|"));
+    let [_, top, _, _] = read_view_rect(&line);
+    assert!(top > 0, "{line}");
 }
 
 #[cfg(windows)]
@@ -522,7 +567,7 @@ struct WireServer {
 }
 
 impl WireServer {
-    fn start(root: &Root, nakd: &Path, name: &str, key: &Path, apps: &Path, row: &WireRow) -> Self {
+    fn start(root: &Root, nakd: &Path, name: &str, key: &Path, apps: &Path, envs: &[(&str, &str)]) -> Self {
         let port = find_free_port();
         let error_log = root.path.join(format!("{name}.nakd.error.log"));
         let output_log = root.path.join(format!("{name}.nakd.output.log"));
@@ -533,7 +578,7 @@ impl WireServer {
             .arg(apps)
             .env_remove("NAK_E2E_WIRE_VERSION")
             .env_remove("NAK_E2E_ALPN")
-            .env(row.variable, row.value)
+            .envs(envs.iter().copied())
             .stdout(Stdio::from(fs::File::create(output_log).unwrap()))
             .stderr(Stdio::from(fs::File::create(&error_log).unwrap()))
             .spawn()
@@ -775,6 +820,38 @@ fn build_binary(package: &str, feature: Option<&str>, envs: &[(&str, &str)]) -> 
 fn find_field<'a>(line: &'a str, name: &str) -> &'a str {
     let prefix = format!("{name}=");
     (line.split('|').find_map(|field| field.strip_prefix(prefix.as_str()))).unwrap_or_default()
+}
+
+fn read_client_size(line: &str) -> [u32; 2] {
+    let (width, height) = find_field(line, "client").split_once('x').unwrap();
+    [width, height].map(|side| side.parse().unwrap())
+}
+
+fn read_view_rect(line: &str) -> [i32; 4] {
+    let sides: Vec<i32> = find_field(line, "view")
+        .split(',')
+        .map(|side| side.parse().unwrap())
+        .collect();
+    sides.try_into().unwrap()
+}
+
+fn pack_guest(pack: &Path, key: &Path, name: &str, out: &Path) -> PathBuf {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let image = out.join(format!("{name}.nak"));
+    let status = Command::new(pack)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(workspace.join("guests").join("Cargo.toml"))
+        .args(["-p", name, "--key"])
+        .arg(key)
+        .arg("--out")
+        .arg(&image)
+        .args(["--", "--offline"])
+        .env_remove("CARGO_TARGET_DIR")
+        .status()
+        .unwrap();
+    assert!(status.success(), "nak-pack build of {name} failed");
+    image
 }
 
 // nakd binds the port on UDP and TCP, so a port free on TCP alone can fail its start

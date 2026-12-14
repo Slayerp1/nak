@@ -150,6 +150,7 @@ fn a_load_that_keeps_the_instance_claims_in_its_first_frame_told_of_the_route() 
         remote: parse_public_remote(),
         write: HistoryWrite::Push,
         keeps_same_app: true,
+        stays_in_app: false,
         typed_host: None,
     };
     assert!(!view.start_load(request, &net, &mut pins));
@@ -207,6 +208,7 @@ fn a_back_to_a_staged_app_arms_the_offsets_of_its_entry_at_the_commit() {
         remote: parse_public_remote(),
         write: HistoryWrite::Step(-1),
         keeps_same_app: false,
+        stays_in_app: false,
         typed_host: None,
     };
     assert!(!view.start_load(back, &net, &mut pins));
@@ -372,6 +374,7 @@ fn build_next_request() -> LoadRequest {
         remote: RemoteAddress::parse(NEXT_ADDRESS).unwrap(),
         write: HistoryWrite::Push,
         keeps_same_app: false,
+        stays_in_app: false,
         typed_host: None,
     }
 }

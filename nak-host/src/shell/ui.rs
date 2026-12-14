@@ -224,6 +224,7 @@ pub(super) fn write_cells(
     revealed_view: Option<usize>,
     always_shows_address_bar: bool,
     has_search_engine: bool,
+    is_app_mode: bool,
     key_popover: Option<(&ShellPopover, usize)>,
     tooltips: &mut BarTips,
 ) {
@@ -243,10 +244,23 @@ pub(super) fn write_cells(
             is_revealed,
             always_shows_address_bar,
             has_search_engine,
+            is_app_mode,
             popover,
             tooltips,
         );
     }
+}
+
+pub(super) fn write_capture_pill(ui: &mut Ui<&mut LayoutSolver>) {
+    let place = Style::new()
+        .overlay()
+        .row()
+        .expand_w()
+        .center_main()
+        .pad_top(BAR_PADDING_Y);
+    ui.container(place, |ui| {
+        ui.badge(CAPTURE_HINT, Tone::Info);
+    });
 }
 
 pub(super) fn format_same_key(same_key: &SameKey) -> [Option<String>; 2] {
@@ -526,6 +540,7 @@ fn write_cell(
     is_revealed: bool,
     always_shows_address_bar: bool,
     has_search_engine: bool,
+    is_app_mode: bool,
     popover: Option<&ShellPopover>,
     tooltips: &mut BarTips,
 ) {
@@ -533,15 +548,16 @@ fn write_cell(
     let banner = view.build_banner();
     let open_error = tab.open_error.as_ref().filter(|_| index == tab.active_view);
     let load_banner = view.load_banner();
-    let search_offer = view.find_search_offer().filter(|_| has_search_engine);
+    let search_offer = view.find_search_offer().filter(|_| has_search_engine && !is_app_mode);
     let has_banners = open_error.is_some() || banner.is_some() || load_banner.is_some();
-    let shows_bar = is_bar_always_shown(view, always_shows_address_bar)
-        || edited.is_some()
-        || is_revealed
-        || has_banners
-        || view.has_pending_load()
-        || popover.is_some()
-        || view.bar_reveal != BarReveal::None;
+    let shows_bar = !is_app_mode
+        && (is_bar_always_shown(view, always_shows_address_bar)
+            || edited.is_some()
+            || is_revealed
+            || has_banners
+            || view.has_pending_load()
+            || popover.is_some()
+            || view.bar_reveal != BarReveal::None);
     let cell = Style::new()
         .overlay()
         .offset(rect.min_x, rect.min_y)
@@ -573,7 +589,7 @@ fn write_cell(
                 ui.banner(Tone::Danger, failed.format_text().as_str(), |ui| {
                     let retry = item_id(RETRY_LOAD_ID_NAME, index as u32);
                     ui.button(retry, "Retry", Variant::Secondary);
-                    if failed.error.needs_newer_nak() {
+                    if failed.error.needs_newer_nak() && !is_app_mode {
                         write_updates_button(ui, index);
                     }
                     if let Some(text) = search_offer {
@@ -588,7 +604,10 @@ fn write_cell(
                     let reload = item_id(RELOAD_VIEW_ID_NAME, index as u32);
                     ui.button(reload, "Reload", Variant::Secondary);
                     // One Updates button per View, since both banners would give it one id
-                    if banner.offers_updates && !load_banner.is_some_and(|failed| failed.error.needs_newer_nak()) {
+                    if banner.offers_updates
+                        && !is_app_mode
+                        && !load_banner.is_some_and(|failed| failed.error.needs_newer_nak())
+                    {
                         write_updates_button(ui, index);
                     }
                     if let Some(text) = search_offer.filter(|_| load_banner.is_none()) {

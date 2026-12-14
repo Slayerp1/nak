@@ -445,11 +445,13 @@ impl App {
             }
             None => INITIAL_SIZE.into(),
         };
+        let app_id = self.shell.format_window_app_id();
         let attributes = desktop::add_window_icons(
             Window::default_attributes()
                 .with_title(&self.title)
                 .with_inner_size(size)
                 .with_visible(false),
+            app_id.as_deref(),
         )?;
         let window = event_loop
             .create_window(attributes)
@@ -609,6 +611,9 @@ impl App {
             input_to_present_us,
             frame_started,
         );
+        #[cfg(feature = "e2e-test")]
+        self.shell
+            .write_window_line_for_test(frame_size.width, frame_size.height);
         #[cfg(feature = "e2e-test")]
         let has_frame_request =
             has_frame_request || self.shell.press_banner_for_test(frame_size.width, frame_size.height);

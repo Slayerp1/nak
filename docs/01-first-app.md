@@ -75,7 +75,7 @@ Every `render(frame, ui, app)` call runs top to bottom in three steps:
 Two practical rules follow from this layout:
 
 - **Text lifetimes:** `ui.text`, `ui.title`, and `ui.image_path` store only the address of a `&str`, and the Host reads the bytes after `render()` returns. String literals, `static`s, and `&TextBuffer` fields in `App` work directly. Numbers, `char`, `format_args!`, and tuples like `("Clicks: ", app.clicks)` are copied into the Frame Arena automatically. For temporary stack slices, use `ui.text_copy` or `ui.title_copy`.
-- **Settings in `nak_main!`:** override `frame_arena_size`, `heap_size`, `stack_size`, `title`, `description`, `app_version`, `prefetch_route`, and `prefers_app_mode` as trailing arguments to `nak_main!`. With `prefers_app_mode = true` a `.nak` opened from the disk opens as a program without the bars of nak, and a link to it still opens in a tab.
+- **Settings in `nak_main!`:** override `frame_arena_size`, `heap_size`, `stack_size`, `title`, `description`, `app_version`, `prefetch_route`, and `prefers_app_mode` as trailing arguments to `nak_main!`. With `prefers_app_mode = true` a `.nak` opened from the disk opens as a program without the bars of nak, and a link to it still opens in a tab. `nak --app <address>` opens any app that way.
 
 ## Debugging
 

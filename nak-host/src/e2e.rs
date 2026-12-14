@@ -17,6 +17,7 @@ const TRANSPORT_VARIABLE: &str = "NAK_E2E_TRANSPORT";
 
 static BANNER_PRESSES: AtomicU8 = AtomicU8::new(0);
 static LAST_BANNER_LINE: Mutex<String> = Mutex::new(String::new());
+static LAST_WINDOW_LINE: Mutex<String> = Mutex::new(String::new());
 
 pub struct BannerLine<'a> {
     pub address: &'a str,
@@ -49,6 +50,11 @@ pub fn write_banner_line(line: &BannerLine<'_>) {
         u8::from(line.has_updates)
     );
     append_changed_line(&LAST_BANNER_LINE, text, line.banner.is_some());
+}
+
+/// Logs the title, the tabs and the Views of the window and the rect of the active View against the window at each change.
+pub fn write_window_line(line: String) {
+    append_changed_line(&LAST_WINDOW_LINE, line, true);
 }
 
 /// With `NAK_E2E_AUTO_BANNER`, presses Updates on a banner that offers it, opens the failed address on the Updates page

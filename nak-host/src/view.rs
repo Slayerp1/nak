@@ -56,6 +56,7 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{
     AssetIndexRecord, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char,
+    parse_nak_envelope,
 };
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
@@ -65,6 +66,7 @@ use nak_pack::one_file::{NakFile, OneFileAssets};
 use nak_pack::site::{SiteRoute, find_site_route};
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 use path_images::{CopyHeader, CopyTier, HeaderJob, PathImages, is_path_id};
+use sha2::{Digest, Sha256};
 
 mod asset_index;
 mod guest_net;
@@ -92,6 +94,8 @@ const NOT_LOADED_STATUS: &str = "Not loaded";
 const MAX_LEFT_EDITS: usize = 32;
 const MIN_HOLD_US: u64 = 100_000;
 const HOLD_MARGIN_US: u64 = 40_000;
+const WINDOW_APP_ID_PREFIX: &str = "nak.app.";
+const WINDOW_APP_ID_BYTES: usize = 16;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 static NEXT_VIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -259,6 +263,8 @@ pub struct LoadRequest {
     pub remote: RemoteAddress,
     pub write: HistoryWrite,
     pub keeps_same_app: bool,
+    /// Whether the window is in app mode, where an answer of another app or of a catalog is refused.
+    pub stays_in_app: bool,
     pub typed_host: Option<String>,
 }
 
@@ -505,6 +511,31 @@ impl View {
             GuestAddress::File { path, .. } => Self::open_file(path, ROOT_ROUTE, net),
             GuestAddress::Folder { folder, route } => Self::open_folder(folder, route, net),
         }
+    }
+
+    /// Whether the app of the guest declares that it reads best in app mode.
+    pub fn prefers_app_mode(&self) -> bool {
+        self.guest()
+            .is_some_and(|guest| parse_nak_envelope(&guest.image).is_ok_and(|envelope| envelope.prefers_app_mode))
+    }
+
+    /// The taskbar id of the app, from the genesis key and the `app_id` of a running guest, or from the address of a remote
+    /// app that has not loaded yet.
+    pub fn format_window_app_id(&self) -> Option<String> {
+        let identity = match &self.source {
+            ViewSource::Guest(guest) => [&guest.key.genesis[..], &read_header(&guest.image).app_id[..]].concat(),
+            ViewSource::Address {
+                address: GuestAddress::Remote(remote),
+                ..
+            } => remote.format_without_key().into_bytes(),
+            _ => return None,
+        };
+        let hash = Sha256::digest(identity);
+        let hex: String = hash[..WINDOW_APP_ID_BYTES]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Some(format!("{WINDOW_APP_ID_PREFIX}{hex}"))
     }
 
     pub fn format_title(&self) -> Cow<'_, str> {
@@ -2266,6 +2297,7 @@ impl View {
                     remote,
                     write: HistoryWrite::Replace,
                     keeps_same_app: false,
+                    stays_in_app: false,
                     typed_host,
                 };
                 self.start_load(request, net, pins)
@@ -2354,6 +2386,7 @@ impl View {
             remote: remote.clone(),
             write: HistoryWrite::Replace,
             keeps_same_app: false,
+            stays_in_app: false,
             typed_host: None,
         };
         let created = outcome.and_then(|fetched| {
@@ -3139,6 +3172,15 @@ impl View {
             Err(error) => return self.fail_pending_load(request, error),
         };
         let remote = &request.remote;
+        // A link of the root app to /blog reads as a route of that app until the server names the app of its answer
+        if request.stays_in_app
+            && self.find_running_guest().is_some()
+            && !matches!(&fetched, Fetched::App(body) if self.runs_app(remote, &body.load.slug))
+        {
+            self.console
+                .push_host("the link was not followed, since app mode keeps the window on its app");
+            return false;
+        }
         if let Fetched::App(body) = &fetched {
             // @SECURITY The instance stays only for the bytes of the image it runs, so an answer of another build of the app
             // starts that build

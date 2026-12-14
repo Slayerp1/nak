@@ -108,7 +108,9 @@ mod os {
         DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, RemoveWindowSubclass, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetSystemMetrics, KillTimer, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON,
         SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SetTimer, SystemParametersInfoW, WM_ENTERSIZEMOVE,
@@ -160,7 +162,13 @@ mod os {
         }
     }
 
-    pub fn add_window_icons(attributes: WindowAttributes) -> Result<WindowAttributes, String> {
+    // The taskbar reads the id of the process when the window opens, so the id is set before the window exists
+    pub fn add_window_icons(attributes: WindowAttributes, app_id: Option<&str>) -> Result<WindowAttributes, String> {
+        if let Some(app_id) = app_id {
+            let wide: Vec<u16> = app_id.encode_utf16().chain([0]).collect();
+            // @SAFETY The id is a NUL-terminated UTF-16 string that outlives the call
+            let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
+        }
         let load = |size| {
             Icon::from_resource(APP_ICON_GROUP, size).map_err(|error| format!("cannot load the window icon: {error}"))
         };
@@ -369,10 +377,11 @@ mod os {
         }
     }
 
-    pub fn add_window_icons(attributes: WindowAttributes) -> Result<WindowAttributes, String> {
+    pub fn add_window_icons(attributes: WindowAttributes, app_id: Option<&str>) -> Result<WindowAttributes, String> {
         let icon = Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), WINDOW_ICON_SIZE, WINDOW_ICON_SIZE)
             .map_err(|error| format!("invalid window icon: {error}"))?;
-        Ok(attributes.with_window_icon(Some(icon)).with_name(APP_ID, APP_ID))
+        let app_id = app_id.unwrap_or(APP_ID);
+        Ok(attributes.with_window_icon(Some(icon)).with_name(app_id, app_id))
     }
 
     // A timer of CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET ends its read with ECANCELED when the clock is set and when

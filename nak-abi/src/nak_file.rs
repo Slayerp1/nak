@@ -32,7 +32,7 @@ pub const MAX_TITLE_BYTES: usize = 128;
 /// The most bytes of the description of an app, in `NakManifestSection::description` and in the `TLV_TAG_DESCRIPTION` record.
 pub const MAX_DESCRIPTION_BYTES: usize = 512;
 /// The most bytes of the signed TLV records after the payload of an image.
-pub const MAX_TRAILING_TLV_BYTES: usize = 64 * 1024;
+pub const MAX_TRAILING_TLV_BYTES: usize = 512 * 1024;
 /// The bytes in front of the value of a TLV record, a little endian `u16` tag and a little endian `u32` length.
 pub const TLV_HEADER_BYTES: usize = size_of::<u16>() + size_of::<u32>();
 /// Set in the tag of a TLV record that a Host which does not know the tag must reject. A Host skips an unknown tag without it.

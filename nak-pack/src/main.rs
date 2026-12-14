@@ -1892,7 +1892,7 @@ mod tests {
         );
         let image = build_image(Some(SYMBOL_TABLE));
         let records = parse_nak_envelope(&image).unwrap().trailing_tlv.len() + MAX_TRAILING_TLV_BYTES + 1;
-        fs::write(&nak.0, [&image[..], &[0; MAX_TRAILING_TLV_BYTES + 1]].concat()).unwrap();
+        fs::write(&nak.0, [&image[..], &vec![0; MAX_TRAILING_TLV_BYTES + 1]].concat()).unwrap();
         assert_eq!(
             verify_nak(&nak.0, None),
             Err(format!(

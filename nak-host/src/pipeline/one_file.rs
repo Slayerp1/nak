@@ -47,6 +47,7 @@ const NO_ORIGIN_TEXT: &str = "no network origin";
 const UNSERVED_FRAMES: usize = 4;
 const VIEWPORT: [u16; 2] = [640, 480];
 const STAGING_BYTES: usize = 64 * 1024;
+const PAGE_BYTES: usize = 4096;
 const PRIMITIVES: usize = 256;
 
 /// A one file that the real `nak-pack` wrote, beside the bare `.nak` and the folder it packed.
@@ -502,6 +503,26 @@ fn a_one_file_inside_a_larger_file_reads_only_from_its_range() {
             _ => matches!(error, NakFileError::TotalOverflow),
         };
         assert!(is_expected, "{case} gives {error:?}");
+    }
+}
+
+// Catches a reader that keeps the window it read past the records, up to the cap of the records, as spare room of the
+// image for as long as the app runs
+#[test]
+fn a_one_file_read_from_the_disk_holds_its_image_without_the_room_of_the_read() {
+    let app = pack_one_file("one-file-spare");
+    let one_file = fs::read(app.one_file()).unwrap();
+    let path = app.dir.path.join("bundle.bin");
+    fs::write(&path, [&[0x5A; PAGE_BYTES][..], &one_file].concat()).unwrap();
+    let whole = read_nak_file(&app.one_file()).unwrap();
+    let ranged = read_nak_from_file(File::open(&path).unwrap(), PAGE_BYTES as u64, one_file.len() as u64).unwrap();
+    for image in [whole.image, ranged.image] {
+        assert!(
+            image.capacity() - image.len() < PAGE_BYTES,
+            "{} of {}",
+            image.capacity(),
+            image.len()
+        );
     }
 }
 

@@ -207,6 +207,7 @@ pub fn read_nak_from_file(file: File, offset: u64, len: u64) -> Result<NakFile, 
         });
     }
     image.truncate(image_len as usize);
+    image.shrink_to_fit();
     parse_nak_envelope(&image).map_err(NakFileError::Envelope)?;
     if len == image_len {
         return Ok(NakFile { image, assets: None });

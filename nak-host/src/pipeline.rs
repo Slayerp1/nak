@@ -892,7 +892,7 @@ fn build_tlv_rows(header: NakHeader, payload: &[u8]) -> Vec<HostileImage> {
     let filler = build_tlv_record(UNKNOWN_INFORMATIONAL_TAG, &vec![b'l'; filler_len]);
     vec![
         trailed(
-            "trailing TLV past 64 KB",
+            "trailing TLV past the cap",
             &[&oversized],
             EnvelopeError::TrailingTlvTooLarge(MAX_TRAILING_TLV_BYTES + 1),
         ),
@@ -955,7 +955,7 @@ fn build_tlv_rows(header: NakHeader, payload: &[u8]) -> Vec<HostileImage> {
             EnvelopeError::InvalidSymHashSize(SYM_HASH_BYTES - 1),
         ),
         HostileImage::new(
-            "unknown informational TLV tag that fills the 64 KB, skipped",
+            "unknown informational TLV tag that fills the cap, skipped",
             signed_image(
                 test_header(4, 0, 0),
                 &[&UNIMP.to_le_bytes()[..], &title(b"hello"), &filler].concat(),

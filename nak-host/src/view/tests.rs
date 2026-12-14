@@ -1810,6 +1810,42 @@ fn app_mode_holds_a_view_on_its_app_through_a_link_and_a_reload_of_a_stopped_gue
     assert_eq!(view.guest().map(Guest::slug), Some("doom"));
 }
 
+// Catches a taskbar id of a remote app that differs between two of its routes, stays on the host once the app lands,
+// or goes back to the host when a Reload of the stopped guest fails
+#[test]
+fn a_remote_app_takes_the_taskbar_id_of_its_app_when_it_lands_and_keeps_it() {
+    let net = build_idle_client();
+    let mut pins = build_memory_pins();
+    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
+    let open = |address: &str, pins: &mut PinStore| {
+        let mut view = View::open_remote(RemoteAddress::parse(address).unwrap(), &net, pins);
+        view.lock_to_app();
+        view
+    };
+    let find_id = |view: &View| view.find_taskbar_app().map(|app| app.id);
+    let mut view = open("nak://example.org/doom/level", &mut pins);
+    let mut other_route = open("nak://example.org/doom", &mut pins);
+    let host_id = find_id(&view);
+    assert!(host_id.is_some());
+    assert_eq!(find_id(&other_route), host_id);
+
+    view.complete_load(Ok(build_fetched(publisher, "doom")), &mut pins, false);
+    other_route.complete_load(Ok(build_fetched(publisher, "doom")), &mut pins, false);
+    let app_id = find_id(&view);
+    assert_ne!(app_id, host_id);
+    assert_eq!(find_id(&other_route), app_id);
+    assert_eq!(
+        view.find_taskbar_app().map(|app| app.address),
+        Some("nak://example.org/doom/level".to_owned())
+    );
+
+    view.state = ViewState::Throttled;
+    view.reload(&net, &mut pins);
+    view.complete_load(Ok(build_fetched(publisher, "")), &mut pins, false);
+    assert_eq!(view.state, ViewState::Failed(ViewError::Load(LoadError::OtherApp)));
+    assert_eq!(find_id(&view), app_id);
+}
+
 // Catches app mode that shows the list of apps a server answers at its address, whose rows all fail in a locked window
 #[test]
 fn app_mode_fails_the_list_of_apps_of_a_server() {

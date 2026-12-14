@@ -12,6 +12,7 @@ use winit::raw_window_handle::RawWindowHandle;
 use winit::window::Window;
 
 use crate::net::WakeProxy;
+use crate::view::TaskbarApp;
 pub use os::{CLOAKS_FIRST_SHOW, DRAWS_IN_RESIZE, add_window_icons, read_scroll_preferences};
 
 const CHANGE_ENVIRONMENT: u8 = 1 << 0;
@@ -66,6 +67,22 @@ pub fn cancel_size_move_timer(window: RawWindowHandle) {
     }
 }
 
+/// Gives `window` the taskbar id of `app`, with the command that opens the app again from a pinned button and `name`
+/// beside it. Linux takes the id when the window opens, in `add_window_icons`.
+pub fn set_taskbar_app(window: RawWindowHandle, app: &TaskbarApp, name: &str) {
+    if let RawWindowHandle::Win32(handle) = window {
+        os::set_taskbar_app(handle.hwnd.get(), app, name);
+    }
+}
+
+#[cfg(feature = "e2e-test")]
+pub fn read_taskbar_app_id(window: RawWindowHandle) -> Option<String> {
+    match window {
+        RawWindowHandle::Win32(handle) => os::read_taskbar_app_id(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
 pub fn set_transitions_disabled(window: RawWindowHandle, disabled: bool) {
     if let RawWindowHandle::Win32(handle) = window {
         os::set_transitions_disabled(handle.hwnd.get(), disabled);
@@ -99,6 +116,9 @@ pub fn check_display_libraries() -> Result<(), String> {
 
 #[cfg(windows)]
 mod os {
+    use std::env;
+    use std::ffi::c_void;
+    use std::ptr;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -108,15 +128,14 @@ mod os {
         DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-    use windows_sys::Win32::UI::Shell::{
-        DefSubclassProc, RemoveWindowSubclass, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass,
-    };
+    use windows_sys::Win32::UI::Shell::PropertiesSystem::SHGetPropertyStoreForWindow;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetSystemMetrics, KillTimer, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON,
-        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SetTimer, SystemParametersInfoW, WM_ENTERSIZEMOVE,
-        WM_EXITSIZEMOVE, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
+        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SetTimer, SystemParametersInfoW, WM_DESTROY,
+        WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
     };
-    use windows_sys::core::BOOL;
+    use windows_sys::core::{BOOL, GUID, HRESULT};
     use winit::dpi::PhysicalSize;
     use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
     use winit::raw_window_handle::RawWindowHandle;
@@ -126,6 +145,7 @@ mod os {
     use crate::crash_report::ignore_poison;
     use crate::net::WakeProxy;
     use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences, WheelStep};
+    use crate::view::TaskbarApp;
 
     // @PERF A resize draws inside the size message, because request_redraw is a WM_PAINT that waits for an empty queue and
     // the DWM stretches the previous frame until then
@@ -137,6 +157,42 @@ mod os {
     static IS_SIZE_MOVE_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
     static SIZE_MOVE_WAKE: OnceLock<WakeProxy> = OnceLock::new();
     const MESSAGES_SUBCLASS_ID: usize = 1;
+    const IID_PROPERTY_STORE: GUID = GUID::from_u128(0x886D8EEB_8CF2_4446_8D02_CDBA1DBDCF99);
+    const APP_USER_MODEL_KEYS: GUID = GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3);
+    const RELAUNCH_COMMAND_KEY: u32 = 2;
+    const RELAUNCH_NAME_KEY: u32 = 4;
+    const APP_ID_KEY: u32 = 5;
+    const VALUE_EMPTY: u16 = 0;
+    const VALUE_TEXT: u16 = 31;
+    static HAS_TASKBAR_APP: AtomicBool = AtomicBool::new(false);
+
+    // The property store of a window and its key and value, which windows-sys 0.61 leaves out, as far as this file uses
+    // them
+    #[repr(C)]
+    struct PropertyKey {
+        format_id: GUID,
+        id: u32,
+    }
+
+    #[repr(C)]
+    struct PropertyValue {
+        kind: u16,
+        reserved: [u16; 3],
+        text: *mut u16,
+        rest: usize,
+    }
+
+    #[rustfmt::skip]
+    #[repr(C)]
+    struct PropertyStoreVtbl {
+        query_interface : usize,
+        add_ref         : usize,
+        release         : unsafe extern "system" fn(*mut c_void) -> u32,
+        get_count       : usize,
+        get_at          : usize,
+        get_value       : unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropertyValue) -> HRESULT,
+        set_value       : unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropertyValue) -> HRESULT,
+    }
 
     // Animation effects turned off in the settings of Windows turn the glide off, and a setting of 0 lines
     // scrolls one, because a wheel that moves nothing looks broken
@@ -162,13 +218,8 @@ mod os {
         }
     }
 
-    // The taskbar reads the id of the process when the window opens, so the id is set before the window exists
-    pub fn add_window_icons(attributes: WindowAttributes, app_id: Option<&str>) -> Result<WindowAttributes, String> {
-        if let Some(app_id) = app_id {
-            let wide: Vec<u16> = app_id.encode_utf16().chain([0]).collect();
-            // @SAFETY The id is a NUL-terminated UTF-16 string that outlives the call
-            let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
-        }
+    // Windows takes the taskbar id on the window once it exists, in `set_taskbar_app`
+    pub fn add_window_icons(attributes: WindowAttributes, _app_id: Option<&str>) -> Result<WindowAttributes, String> {
         let load = |size| {
             Icon::from_resource(APP_ICON_GROUP, size).map_err(|error| format!("cannot load the window icon: {error}"))
         };
@@ -226,6 +277,51 @@ mod os {
                 KillTimer(hwnd as HWND, SIZE_MOVE_TIMER_ID);
             }
         }
+    }
+
+    // The command and the name of the pinned button go before the id, which regroups the button
+    pub(super) fn set_taskbar_app(hwnd: isize, app: &TaskbarApp, name: &str) {
+        let exe = env::current_exe().unwrap_or_default();
+        let command = format!("\"{}\" --app -- \"{}\"", exe.display(), app.address);
+        let values = [
+            (RELAUNCH_COMMAND_KEY, Some(command.as_str())),
+            (RELAUNCH_NAME_KEY, Some(name)),
+            (APP_ID_KEY, Some(app.id.as_str())),
+        ];
+        HAS_TASKBAR_APP.store(write_app_properties(hwnd, values), Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "e2e-test")]
+    pub(super) fn read_taskbar_app_id(hwnd: isize) -> Option<String> {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+
+        let store = open_property_store(hwnd)?;
+        // @SAFETY An IPropertyStore starts with the pointer to its table of methods, in the order of PropertyStoreVtbl
+        let methods = unsafe { &**(store as *mut *const PropertyStoreVtbl) };
+        let key = PropertyKey {
+            format_id: APP_USER_MODEL_KEYS,
+            id: APP_ID_KEY,
+        };
+        let mut value = PropertyValue {
+            kind: VALUE_EMPTY,
+            reserved: [0; 3],
+            text: ptr::null_mut(),
+            rest: 0,
+        };
+        // @SAFETY The store is alive, the key outlives the call, and the call writes one value that this function owns
+        unsafe { (methods.get_value)(store, &key, &mut value) };
+        let text = (value.kind == VALUE_TEXT && !value.text.is_null()).then(|| {
+            // @SAFETY A value of text points to a NUL terminated UTF 16 string that the store allocated
+            let len = (0..).take_while(|&at| unsafe { *value.text.add(at) } != 0).count();
+            // @SAFETY The string holds `len` units before its NUL
+            let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value.text, len) });
+            // @SAFETY The store allocated the string with the task allocator, and this is its one release
+            unsafe { CoTaskMemFree(value.text.cast()) };
+            text
+        });
+        // @SAFETY SHGetPropertyStoreForWindow gave one reference, released once here
+        unsafe { (methods.release)(store) };
+        text
     }
 
     pub(super) fn set_transitions_disabled(hwnd: isize, disabled: bool) {
@@ -301,6 +397,15 @@ mod os {
         if matches!(message, WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE) {
             IS_IN_SIZE_MOVE.store(message == WM_ENTERSIZEMOVE, Ordering::Relaxed);
         }
+        // The shell frees the properties of the taskbar only when the window clears them before it goes
+        if message == WM_DESTROY && HAS_TASKBAR_APP.swap(false, Ordering::Relaxed) {
+            let values = [
+                (RELAUNCH_COMMAND_KEY, None),
+                (RELAUNCH_NAME_KEY, None),
+                (APP_ID_KEY, None),
+            ];
+            write_app_properties(hwnd as isize, values);
+        }
         let is_size_move_timer = message == WM_TIMER && wparam == SIZE_MOVE_TIMER_ID;
         if is_size_move_timer || matches!(message, WM_EXITSIZEMOVE | WM_NCDESTROY) {
             cancel_size_move_timer(hwnd as isize);
@@ -318,6 +423,42 @@ mod os {
             }
             DefSubclassProc(hwnd, message, wparam, lparam)
         }
+    }
+
+    // Writes each text, or clears the value of `None`, on the property store of the window, and returns whether the
+    // store opened. A window whose store does not open stays in the group of nak
+    fn write_app_properties(hwnd: isize, values: [(u32, Option<&str>); 3]) -> bool {
+        let Some(store) = open_property_store(hwnd) else {
+            return false;
+        };
+        // @SAFETY An IPropertyStore starts with the pointer to its table of methods, in the order of PropertyStoreVtbl
+        let methods = unsafe { &**(store as *mut *const PropertyStoreVtbl) };
+        for (id, text) in values {
+            let mut wide: Option<Vec<u16>> = text.map(|text| text.encode_utf16().chain([0]).collect());
+            let value = PropertyValue {
+                kind: if wide.is_some() { VALUE_TEXT } else { VALUE_EMPTY },
+                reserved: [0; 3],
+                text: wide.as_mut().map_or(ptr::null_mut(), |wide| wide.as_mut_ptr()),
+                rest: 0,
+            };
+            let key = PropertyKey {
+                format_id: APP_USER_MODEL_KEYS,
+                id,
+            };
+            // @SAFETY The store is alive, and the key and the value with its text outlive the call, which copies them
+            unsafe { (methods.set_value)(store, &key, &value) };
+        }
+        // @SAFETY SHGetPropertyStoreForWindow gave one reference, released once here
+        unsafe { (methods.release)(store) };
+        true
+    }
+
+    fn open_property_store(hwnd: isize) -> Option<*mut c_void> {
+        let mut store: *mut c_void = ptr::null_mut();
+        // @SAFETY The HWND belongs to a live window of this thread, the identifier outlives the call, and the call writes
+        // one pointer to store
+        let opened = unsafe { SHGetPropertyStoreForWindow(hwnd as HWND, &IID_PROPERTY_STORE, &mut store) };
+        (opened >= 0 && !store.is_null()).then_some(store)
     }
 }
 
@@ -342,6 +483,7 @@ mod os {
     use crate::net::WakeProxy;
     use crate::os::portal;
     use crate::scroll::ScrollPreferences;
+    use crate::view::TaskbarApp;
 
     // A resize asks for a frame, so the frame of a Wayland window waits for the frame callback of the compositor
     pub const DRAWS_IN_RESIZE: bool = false;
@@ -409,6 +551,13 @@ mod os {
     }
 
     pub(super) fn cancel_size_move_timer(_hwnd: isize) {}
+
+    pub(super) fn set_taskbar_app(_hwnd: isize, _app: &TaskbarApp, _name: &str) {}
+
+    #[cfg(feature = "e2e-test")]
+    pub(super) fn read_taskbar_app_id(_hwnd: isize) -> Option<String> {
+        None
+    }
 
     pub(super) fn set_transitions_disabled(_hwnd: isize, _disabled: bool) {}
 

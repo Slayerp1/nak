@@ -270,11 +270,14 @@ pub struct LoadRequest {
 
 /// The app that a View in app mode stays on. A remote address takes its slug and its genesis key from the first app
 /// that lands, apart from a key its link names.
+#[rustfmt::skip]
 #[derive(Clone)]
 struct AppLock {
-    address: GuestAddress,
-    slug: Option<String>,
-    genesis: Option<[u8; 32]>,
+    address    : GuestAddress,
+    slug       : Option<String>,
+    genesis    : Option<[u8; 32]>,
+    app_id     : Option<[u8; 16]>,
+    taskbar_id : Option<String>,
 }
 
 impl AppLock {
@@ -336,7 +339,34 @@ impl AppLock {
     fn learn(&mut self, guest: &Guest) {
         self.slug.get_or_insert_with(|| guest.slug.clone());
         self.genesis.get_or_insert(guest.key.genesis);
+        if self.app_id.is_none() {
+            self.app_id = Some(read_header(&guest.image).app_id);
+            self.taskbar_id = self.format_taskbar_id();
+        }
     }
+
+    // The id from the genesis key and the `app_id` of the app, or from the host and the port of a remote app until its
+    // first app lands
+    fn format_taskbar_id(&self) -> Option<String> {
+        let identity = match (&self.genesis, &self.app_id, &self.address) {
+            (Some(genesis), Some(app_id), _) => [&genesis[..], &app_id[..]].concat(),
+            (_, _, GuestAddress::Remote(remote)) => remote.format_host_with_port().into_bytes(),
+            _ => return None,
+        };
+        let hash = Sha256::digest(identity);
+        let hex: String = hash[..WINDOW_APP_ID_BYTES]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Some(format!("{WINDOW_APP_ID_PREFIX}{hex}"))
+    }
+}
+
+/// The taskbar button of a window in app mode, with the id that groups the windows of one app and the address that a
+/// pinned button opens again.
+pub struct TaskbarApp {
+    pub id: String,
+    pub address: String,
 }
 
 pub struct LoadBanner {
@@ -590,19 +620,29 @@ impl View {
     /// Holds this View on its app, so a load that answers with another app or with a list of apps fails, and a list of
     /// apps on screen fails at once.
     pub fn lock_to_app(&mut self) {
-        let (address, slug, genesis) = match &self.source {
-            ViewSource::Guest(guest) => (guest.address.clone(), Some(guest.slug.clone()), Some(guest.key.genesis)),
-            ViewSource::Address { address, .. } => {
-                let genesis = match address {
-                    GuestAddress::Remote(remote) => remote.key().copied(),
-                    GuestAddress::File { .. } | GuestAddress::Folder { .. } => None,
-                };
-                (address.clone(), None, genesis)
-            }
-            ViewSource::Catalog(catalog) => (catalog.to_address(), None, None),
+        let address = match &self.source {
+            ViewSource::Guest(guest) => guest.address.clone(),
+            ViewSource::Address { address, .. } => address.clone(),
+            ViewSource::Catalog(catalog) => catalog.to_address(),
             ViewSource::Page(_) => return,
         };
-        let lock = AppLock { address, slug, genesis };
+        let genesis = match &address {
+            GuestAddress::Remote(remote) => remote.key().copied(),
+            GuestAddress::File { .. } | GuestAddress::Folder { .. } => None,
+        };
+        let mut lock = AppLock {
+            address,
+            slug: None,
+            genesis,
+            app_id: None,
+            taskbar_id: None,
+        };
+        if let ViewSource::Guest(guest) = &self.source {
+            lock.learn(guest);
+        }
+        if lock.taskbar_id.is_none() {
+            lock.taskbar_id = lock.format_taskbar_id();
+        }
         let failed = matches!(self.source, ViewSource::Catalog(_))
             .then(|| Self::from_failed_load(lock.address.clone(), LoadError::OtherApp));
         self.app_lock = Some(lock);
@@ -625,23 +665,18 @@ impl View {
         self.guest().is_some_and(|guest| guest.prefers_app_mode)
     }
 
-    /// The taskbar id of the app, from the genesis key and the `app_id` of a running guest, or from the address of a
-    /// remote app that has not loaded yet.
-    pub fn format_window_app_id(&self) -> Option<String> {
-        let identity = match &self.source {
-            ViewSource::Guest(guest) => [&guest.key.genesis[..], &read_header(&guest.image).app_id[..]].concat(),
-            ViewSource::Address {
-                address: GuestAddress::Remote(remote),
-                ..
-            } => remote.format_without_key().into_bytes(),
-            _ => return None,
-        };
-        let hash = Sha256::digest(identity);
-        let hex: String = hash[..WINDOW_APP_ID_BYTES]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Some(format!("{WINDOW_APP_ID_PREFIX}{hex}"))
+    /// The taskbar button of a View in app mode, whose id comes from the genesis key and the `app_id` of the locked app,
+    /// or from the host and the port of a remote app until its first app lands.
+    pub fn find_taskbar_app(&self) -> Option<TaskbarApp> {
+        let lock = self.app_lock.as_ref()?;
+        Some(TaskbarApp {
+            id: lock.taskbar_id.clone()?,
+            address: lock.address.format().into_owned(),
+        })
+    }
+
+    pub fn taskbar_app_id(&self) -> Option<&str> {
+        self.app_lock.as_ref()?.taskbar_id.as_deref()
     }
 
     pub fn format_title(&self) -> Cow<'_, str> {
@@ -886,6 +921,10 @@ impl View {
 
     pub fn has_pending_load(&self) -> bool {
         self.pending_load.is_some()
+    }
+
+    pub fn find_load_started_at(&self) -> Option<Instant> {
+        self.pending_load.as_ref().map(|pending| pending.started_at)
     }
 
     /// The step from the entry on screen to the entry `delta` away from the target of a pending Back or Forward, or from
@@ -4609,6 +4648,7 @@ struct PendingLoad {
     staged_focus  : u64,
     /// Whether a frame of app2 called for the commit, which the next exchange of the worker jobs makes.
     is_commit_due : bool,
+    started_at    : Instant,
 }
 
 impl PendingLoad {
@@ -4620,6 +4660,7 @@ impl PendingLoad {
             commit_at_us: None,
             staged_focus: 0,
             is_commit_due: false,
+            started_at: Instant::now(),
         }
     }
 }

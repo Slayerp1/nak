@@ -18,6 +18,7 @@ use nak_abi::icon;
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ButtonState, CLOSABLE_TAB_MIN_WIDTH, ICON_FONT_SIZE,
     INACTIVE_TAB_MIN_WIDTH, Style, TONE_FILL_ALPHA, Tone, Ui, Variant, blend_opaque, icon_text, id, item_id,
+    with_alpha,
 };
 
 pub(super) const BAR_PADDING_X: u16 = 4;
@@ -88,7 +89,17 @@ const CUT_TOOLTIP_RADIUS: u16 = 6;
 // A host of 253 bytes would push the other buttons of a banner out of a narrow pane
 const SEARCH_BUTTON_MAX_WIDTH: u16 = 320;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
-const LOADING_MARK: &str = "Loading";
+pub(super) const SPINNER_DOTS: usize = 8;
+pub(super) const SPINNER_ID_NAME: &str = "spinner";
+pub(super) const LOADING_PILL: u64 = id("loading_pill");
+const SPINNER_SIZE: u16 = 18;
+const SPINNER_DOT_SIZE: u16 = 4;
+const SPINNER_PILL_PADDING: u16 = 6;
+// The places of the dots on a ring of `SPINNER_SIZE`, clockwise from the top
+const SPINNER_DOT_OFFSETS: [[i32; 2]; SPINNER_DOTS] =
+    [[7, 0], [12, 2], [14, 7], [12, 12], [7, 14], [2, 12], [0, 7], [2, 2]];
+// The alpha of a dot by the steps it trails the brightest one
+const SPINNER_DOT_ALPHAS: [u8; SPINNER_DOTS] = [0xFF, 0xC0, 0x90, 0x68, 0x48, 0x34, 0x28, 0x28];
 const TAB_TITLE_SEPARATOR: &str = " | ";
 const BAR_STYLE: Style = Style::new()
     .row()
@@ -225,6 +236,7 @@ pub(super) fn write_cells(
     always_shows_address_bar: bool,
     has_search_engine: bool,
     is_app_mode: bool,
+    spinner_steps: &[Option<usize>; 4],
     key_popover: Option<(&ShellPopover, usize)>,
     tooltips: &mut BarTips,
 ) {
@@ -245,6 +257,7 @@ pub(super) fn write_cells(
             always_shows_address_bar,
             has_search_engine,
             is_app_mode,
+            spinner_steps[index],
             popover,
             tooltips,
         );
@@ -262,6 +275,25 @@ pub(super) fn write_capture_pill(ui: &mut Ui<&mut LayoutSolver>) {
         let fill = blend_opaque(ui.theme.bg, ui.theme.tone_color(Tone::Info), TONE_FILL_ALPHA);
         let pill = ui.style_badge(Tone::Info).bg(fill);
         ui.text(pill, CAPTURE_HINT);
+    });
+}
+
+/// The spinner of a load that runs in a window in app mode, at the top of the View on an opaque round pill.
+pub(super) fn write_loading_pill(ui: &mut Ui<&mut LayoutSolver>, step: usize) {
+    let place = Style::new()
+        .overlay()
+        .row()
+        .expand_w()
+        .center_main()
+        .pad_top(BAR_PADDING_Y);
+    let theme = ui.theme;
+    let pill = Style::new()
+        .pad(SPINNER_PILL_PADDING)
+        .radius(SPINNER_SIZE / 2 + SPINNER_PILL_PADDING)
+        .bg(theme.bg)
+        .border(theme.border, 1);
+    ui.container(place, |ui| {
+        ui.container(pill, |ui| write_spinner(ui, LOADING_PILL, step))
     });
 }
 
@@ -543,6 +575,7 @@ fn write_cell(
     always_shows_address_bar: bool,
     has_search_engine: bool,
     is_app_mode: bool,
+    spinner_step: Option<usize>,
     popover: Option<&ShellPopover>,
     tooltips: &mut BarTips,
 ) {
@@ -568,7 +601,7 @@ fn write_cell(
     ui.device_px_container(cell, |ui| {
         if shows_bar {
             let is_closable = tab.views.len() > 1;
-            write_view_bar(ui, index, view, edited, is_closable, popover, tooltips);
+            write_view_bar(ui, index, view, edited, is_closable, spinner_step, popover, tooltips);
         }
         if !has_banners {
             return;
@@ -625,6 +658,25 @@ fn write_cell(
     });
 }
 
+// The ring of the dots of a spinner, whose brightest dot is the one at `step`
+fn write_spinner(ui: &mut Ui<&mut LayoutSolver>, id: u64, step: usize) {
+    let color = ui.theme.text;
+    let ring = Style::new().w(SPINNER_SIZE).h(SPINNER_SIZE).no_select().id(id);
+    ui.container(ring, |ui| {
+        for (index, [x, y]) in SPINNER_DOT_OFFSETS.into_iter().enumerate() {
+            let trail = (step + SPINNER_DOTS - index) % SPINNER_DOTS;
+            let dot = Style::new()
+                .overlay()
+                .offset(x, y)
+                .w(SPINNER_DOT_SIZE)
+                .h(SPINNER_DOT_SIZE)
+                .radius(SPINNER_DOT_SIZE / 2)
+                .bg(with_alpha(color, SPINNER_DOT_ALPHAS[trail]));
+            ui.element(dot);
+        }
+    });
+}
+
 fn write_updates_button(ui: &mut Ui<&mut LayoutSolver>, index: usize) {
     ui.button(
         item_id(BANNER_UPDATES_ID_NAME, index as u32),
@@ -647,6 +699,7 @@ fn write_view_bar(
     view: &View,
     edited: Option<&str>,
     is_closable: bool,
+    spinner_step: Option<usize>,
     popover: Option<&ShellPopover>,
     tooltips: &mut BarTips,
 ) {
@@ -685,8 +738,8 @@ fn write_view_bar(
         };
         let draft = view.address_draft.as_ref().map(TextEdit::text);
         ui.text_field_copy(field, edited.or(draft).unwrap_or(&address));
-        if view.has_pending_load() && !view.is_status_page() {
-            ui.badge(LOADING_MARK, Tone::Neutral);
+        if let Some(step) = spinner_step {
+            write_spinner(ui, item_id(SPINNER_ID_NAME, index as u32), step);
         }
         if let Some(key) = view.publisher_key() {
             let target = (ui.style_button(item_id(KEY_ID_NAME, index as u32), Variant::Ghost))

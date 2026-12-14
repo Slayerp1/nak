@@ -58,7 +58,7 @@ use crate::update::{TrustedKeys, UpdatePolicy, Updater, build_release_source, re
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
 use crate::view::{
     APP_MODE_REFUSAL_LINE, BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE,
-    RenderDeadlines, RenderJob, View, calculate_elapsed_us, limit_path_copies,
+    RenderDeadlines, RenderJob, TaskbarApp, View, calculate_elapsed_us, limit_path_copies,
 };
 use decode_threads::{DecodeReply, DecodeResult, DecodeThreads, order_decode_requests};
 use devtools::{
@@ -90,10 +90,10 @@ use ui::{
     BarTips, COPY_KEY, CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip, DEVTOOLS,
     DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME,
     KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS,
-    OPEN_SHORTCUTS, OPEN_UPDATES, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPLIT,
-    TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview,
-    write_autoscroll_ring, write_capture_pill, write_cells, write_cut_tooltip, write_dividers, write_viewport_size,
-    write_window_bar,
+    OPEN_SHORTCUTS, OPEN_UPDATES, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME,
+    SPINNER_DOTS, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border,
+    write_address_preview, write_autoscroll_ring, write_capture_pill, write_cells, write_cut_tooltip, write_dividers,
+    write_loading_pill, write_viewport_size, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -113,6 +113,9 @@ pub const BAR_HEIGHT: u16 = 32;
 pub const VIEW_BAKE_BUDGET: Duration = Duration::from_millis(16);
 const REVEAL_ZONE_PX: u16 = BAR_HEIGHT / 2;
 const BAR_REVEAL_DURATION: Duration = Duration::from_millis(1500);
+const SPINNER_STEP_US: u64 = 100_000;
+// A load of a window in app mode that ends sooner shows no spinner, so a fast link does not flash one
+const APP_SPINNER_DELAY_US: u64 = 200_000;
 const BODY_PADDING: u16 = 8;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE_PX: u16 = 4;
@@ -403,12 +406,13 @@ impl Shell {
         self.view_mut(index).lock_to_app();
     }
 
-    /// The taskbar id of a window in app mode, which groups the windows of one app apart from the windows of nak.
-    pub fn format_window_app_id(&self) -> Option<String> {
-        if !self.is_app_mode {
-            return None;
-        }
-        self.active_view().format_window_app_id()
+    /// The taskbar button of a window in app mode, which groups the windows of one app apart from the windows of nak.
+    pub fn find_taskbar_app(&self) -> Option<TaskbarApp> {
+        self.active_view().find_taskbar_app()
+    }
+
+    pub fn taskbar_app_id(&self) -> Option<&str> {
+        self.active_view().taskbar_app_id()
     }
 
     /// The logical height of the window bar, which app mode leaves out.
@@ -1055,12 +1059,12 @@ impl Shell {
     }
 
     #[cfg(feature = "e2e-test")]
-    pub fn write_window_line_for_test(&self, window_w: u32, window_h: u32) {
+    pub fn write_window_line_for_test(&self, window_w: u32, window_h: u32, taskbar_id: &str) {
         let mut title = String::new();
         self.write_window_title(&mut title);
         let rect = self.calculate_view_rects()[self.tab().active_view];
         crate::e2e::write_window_line(format!(
-            "title={title}|tabs={}|views={}|view={},{},{},{}|client={window_w}x{window_h}\n",
+            "title={title}|tabs={}|views={}|view={},{},{},{}|client={window_w}x{window_h}|taskbar={taskbar_id}\n",
             self.tabs.len(),
             self.tab().views.len(),
             rect.min_x,
@@ -1462,6 +1466,13 @@ impl Shell {
             }
         }
         let has_woken_picture = self.wake_picture_retries(now);
+        let spinner_stepped = (self.tab().views.iter())
+            .filter_map(View::find_load_started_at)
+            .map(|started_at| self.calculate_clock_us(started_at))
+            .any(|started_us| {
+                advanced_at_us.saturating_sub(started_us) / SPINNER_STEP_US
+                    != now_us.saturating_sub(started_us) / SPINNER_STEP_US
+            });
         let has_shown_arrival = self.receive_worker_replies();
         let has_hidden_title = self.waits_hidden_title && self.take_hidden_title_draw(now);
         let tooltips_shown = self.advance_tooltips(now);
@@ -1492,6 +1503,7 @@ impl Shell {
             || has_expired_call
             || has_woken_picture
             || has_commit
+            || spinner_stepped
     }
 
     pub fn find_next_deadline(&self) -> Option<Instant> {
@@ -1532,6 +1544,12 @@ impl Shell {
         let hidden_title_draw = (self.hidden_title_drawn_at)
             .filter(|_| self.waits_hidden_title)
             .map(|drawn_at| drawn_at + HIDDEN_TITLE_DRAW_INTERVAL);
+        let spinner_steps = (self.tab().views.iter())
+            .filter_map(View::find_load_started_at)
+            .map(|started_at| {
+                let steps = self.advanced_at_us.saturating_sub(self.calculate_clock_us(started_at)) / SPINNER_STEP_US;
+                started_at + Duration::from_micros((steps + 1) * SPINNER_STEP_US)
+            });
         escape_deadline
             .into_iter()
             .chain(track_step)
@@ -1543,6 +1561,7 @@ impl Shell {
             .chain(picture_retries)
             .chain(commits)
             .chain(hidden_title_draw)
+            .chain(spinner_steps)
             .min()
     }
 
@@ -3101,6 +3120,11 @@ impl Shell {
         };
         let has_capture = self.has_capture();
         let is_app_mode = self.is_app_mode;
+        let spinner_steps: [Option<usize>; 4] =
+            array::from_fn(|index| (tab.views.get(index)).and_then(|view| self.find_spinner_step(view, 0)));
+        let app_spinner = (is_app_mode && !has_capture)
+            .then(|| self.find_spinner_step(self.active_view(), APP_SPINNER_DELAY_US))
+            .flatten();
         let bar_height = self.bar_height();
         let menu_visible = matches!(self.open_popover, Some(ShellPopover::Menu));
         let popover = self.open_popover.as_ref();
@@ -3146,11 +3170,15 @@ impl Shell {
                 always_shows_address_bar,
                 has_search_engine,
                 is_app_mode,
+                &spinner_steps,
                 popover.zip(key_popover_view),
                 &mut tooltips,
             );
             if is_app_mode && has_capture {
                 write_capture_pill(ui);
+            }
+            if let Some(step) = app_spinner {
+                write_loading_pill(ui, step);
             }
             let dividers = tab.calculate_dividers(body_rect);
             write_dividers(ui, dividers, highlighted_id, scale_permille);
@@ -5452,6 +5480,15 @@ impl Shell {
             pane.min_y = (pane.min_y + self.to_device(BAR_HEIGHT)).min(pane.max_y);
         }
         pane
+    }
+
+    // The step of the spinner of the pending load of `view` on the Host clock, once that load ran for `delay_us`. The
+    // first load of an address shows its page of status in its place
+    fn find_spinner_step(&self, view: &View, delay_us: u64) -> Option<usize> {
+        let started_us = self.calculate_clock_us(view.find_load_started_at()?);
+        let elapsed_us = self.advanced_at_us.saturating_sub(started_us);
+        (elapsed_us >= delay_us && !view.is_status_page())
+            .then_some((elapsed_us / SPINNER_STEP_US) as usize % SPINNER_DOTS)
     }
 
     fn push_locked_line(&mut self, index: usize) {

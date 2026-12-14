@@ -292,7 +292,8 @@ fn a_server_that_needs_another_nak_shows_its_banner_and_updates_opens_about_upda
 }
 
 // Catches an app mode that keeps the window bar or the View bar, a View that leaves part of the window, a title with the
-// name of nak, a file that declares app mode and opens in a tab, and a link to that app that opens without the bars
+// name of nak, a file that declares app mode and opens in a tab, a link to that app that opens without the bars, and on
+// Windows a taskbar id that two apps share or that the app from a server does not share with the same app from its file
 #[test]
 #[ignore = "builds nak, nakd and two guests and opens windows, run by hand"]
 fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_opens_in_a_tab() {
@@ -310,6 +311,7 @@ fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_op
         ("flag", vec![OsStr::new("--app"), hello.as_os_str()]),
         ("file", vec![OsStr::new("--"), declared.as_os_str()]),
     ];
+    let mut taskbar_ids = Vec::new();
     for (name, args) in opened {
         let mut command = Command::new(&builds.nak);
         command
@@ -323,19 +325,44 @@ fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_op
         assert!(line.contains("|tabs=1|views=1|"), "{line}");
         let [width, height] = parse_client_size(&line);
         assert_eq!(parse_view_rect(&line), [0, 0, width, height], "{line}");
+        taskbar_ids.push(find_field(&line, "taskbar").to_owned());
         window.assert_running();
+    }
+    if cfg!(windows) {
+        assert!(
+            taskbar_ids.iter().all(|id| id.starts_with("nak.app.")),
+            "{taskbar_ids:?}"
+        );
+        assert_ne!(taskbar_ids[0], taskbar_ids[1]);
     }
 
     let server = WireServer::start(&root, &builds.nakd, "link", &key, &apps, &[]);
+    let address = format!("nak://127.0.0.1:{}/app_mode", server.port);
     let mut command = Command::new(&builds.nak);
     command
-        .arg(format!("nak://127.0.0.1:{}/app_mode", server.port))
+        .args(["--app", "--", &address])
+        .env("NAK_DATA_DIR", root.path.join("data-server"))
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "server", command);
+    let line = window.wait_for_line_where(|line| line.starts_with("title=App mode|"));
+    if cfg!(windows) {
+        let line = window.wait_for_line_where(|line| find_field(line, "taskbar") == taskbar_ids[1]);
+        assert!(line.contains("|tabs=1|views=1|"), "{line}");
+    }
+    let [width, height] = parse_client_size(&line);
+    assert_eq!(parse_view_rect(&line), [0, 0, width, height], "{line}");
+    window.assert_running();
+
+    let mut command = Command::new(&builds.nak);
+    command
+        .arg(&address)
         .env("NAK_DATA_DIR", root.path.join("data-link"))
         .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
     let mut window = open_window(&root, "link", command);
     let line = window.wait_for_line_where(|line| line.starts_with("title=App mode - NAK|"));
     let [_, top, _, _] = parse_view_rect(&line);
     assert!(top > 0, "{line}");
+    assert_eq!(find_field(&line, "taskbar"), "", "{line}");
     window.assert_running();
 }
 

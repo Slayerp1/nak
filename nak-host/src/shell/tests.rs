@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 
 use super::devtools::{DEVTOOLS_CORNER, DEVTOOLS_LEFT_EDGE, DEVTOOLS_PANEL, DEVTOOLS_TOP_EDGE};
-use super::ui::{BAR_PADDING_X, KEY_PANEL, VIEW_BAR, format_same_key};
+use super::ui::{BAR_PADDING_X, KEY_PANEL, LOADING_PILL, SPINNER_ID_NAME, VIEW_BAR, format_same_key};
 use super::*;
 use crate::console::LineKind;
 use crate::data_dir::tests::{TempDir, build_named_data_dir};
@@ -13786,17 +13786,52 @@ fn a_file_reads_its_declaration_of_app_mode_and_one_app_keeps_one_taskbar_id() {
     let open = |name: &str, image: Vec<u8>| {
         let path = dir.path.join(name);
         fs::write(&path, image).unwrap();
-        View::open_file(&path, ROOT_ROUTE, &net).unwrap()
+        let mut view = View::open_file(&path, ROOT_ROUTE, &net).unwrap();
+        view.lock_to_app();
+        view
     };
+    let find_id = |view: &View| view.find_taskbar_app().map(|app| app.id);
     let declared = open("declared.nak", pack_guest("app_mode", &TEST_KEY));
     let copy = open("copy.nak", pack_guest("app_mode", &TEST_KEY));
     let other = open("other.nak", pack_guest("app_mode", &OTHER_SIGNING_KEY));
     let plain = open("plain.nak", pack_guest("hello", &TEST_KEY));
     assert!(declared.prefers_app_mode());
     assert!(!plain.prefers_app_mode());
-    assert!(declared.format_window_app_id().is_some());
-    assert_eq!(declared.format_window_app_id(), copy.format_window_app_id());
-    assert_ne!(declared.format_window_app_id(), other.format_window_app_id());
+    assert!(find_id(&declared).is_some());
+    assert_eq!(find_id(&declared), find_id(&copy));
+    assert_ne!(find_id(&declared), find_id(&other));
+}
+
+// Catches a load without a spinner in the View bar of a tab, a spinner of a window in app mode before its delay, one
+// that the clock of the Host does not step or wake for its next step, and one that stays once the load ends
+#[test]
+fn a_load_shows_a_spinner_that_steps_on_the_clock_and_app_mode_shows_it_after_a_delay() {
+    let (mut shell, loads) = open_answered_shell();
+    shell.render_opening_frame(1280, 800);
+    open_through_bar(&mut shell, "nak://example.org/app");
+    assert!(loads.answer(&mut shell, Ok("app")));
+    follow(&mut shell, "nak://example.org/app/next");
+    let started_at = shell.view(0).find_load_started_at().expect("the link loads");
+    let mut buffers = FrameBuffers::new();
+    shell.advance_deadlines(started_at);
+    buffers.draw(&mut shell);
+    assert!(find_shell_index(&shell, item_id(SPINNER_ID_NAME, 0)).is_some());
+
+    shell.lock_to_app();
+    shell.advance_deadlines(started_at + Duration::from_millis(150));
+    buffers.draw(&mut shell);
+    assert!(find_shell_index(&shell, LOADING_PILL).is_none());
+    assert!(shell.advance_deadlines(started_at + Duration::from_millis(250)));
+    buffers.draw(&mut shell);
+    assert!(find_shell_index(&shell, LOADING_PILL).is_some());
+    let next_step = started_at + Duration::from_millis(300);
+    assert!(shell.find_next_deadline().is_some_and(|deadline| deadline <= next_step));
+    assert!(shell.advance_deadlines(next_step));
+    assert!(!shell.advance_deadlines(next_step + Duration::from_millis(50)));
+
+    assert!(loads.answer(&mut shell, Ok("app")));
+    buffers.draw(&mut shell);
+    assert!(find_shell_index(&shell, LOADING_PILL).is_none());
 }
 
 fn open_idle_shell(dir: Option<&TempDir>) -> (Shell, Receiver<NetEvent>) {

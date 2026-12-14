@@ -82,6 +82,7 @@ pub struct App {
     title                     : String,
     next_title                : String,
     title_set_at              : Option<Instant>,
+    taskbar_app_id            : Option<String>,
 
     cursor                    : CursorIcon,
     is_pointer_locked         : bool,
@@ -134,6 +135,7 @@ impl App {
             title,
             next_title: String::new(),
             title_set_at: None,
+            taskbar_app_id: None,
             cursor: CursorIcon::Default,
             is_pointer_locked: false,
             ime_focus: None,
@@ -327,6 +329,7 @@ impl ApplicationHandler for App {
         let pacer_wake = self.pacer.find_wake_time();
         let resize_wake = self.advance_resize_run(event_loop, now);
         let title_wake = self.update_title(now);
+        self.update_taskbar_app();
         let resource_wake = self.free_due_resources(event_loop, now);
         self.update_pointer_lock();
         self.update_ime();
@@ -393,6 +396,7 @@ impl App {
             self.shell.set_render_deadlines(Some(MIN_RENDER_DEADLINE));
 
             self.window = Some(Arc::clone(window));
+            self.update_taskbar_app();
             // @PERF DWM transitions stay off for the first show so the window appears without the 9 to 10 ms open fade,
             // and come back after TRANSITION_FRAMES so minimize and restore animate again
             self.set_transitions_disabled(true);
@@ -445,7 +449,7 @@ impl App {
             }
             None => INITIAL_SIZE.into(),
         };
-        let app_id = self.shell.format_window_app_id();
+        let app_id = self.shell.find_taskbar_app().map(|app| app.id);
         let attributes = desktop::add_window_icons(
             Window::default_attributes()
                 .with_title(&self.title)
@@ -612,8 +616,14 @@ impl App {
             frame_started,
         );
         #[cfg(feature = "e2e-test")]
-        self.shell
-            .write_window_line_for_test(frame_size.width, frame_size.height);
+        {
+            let taskbar_id = (self.window.as_ref())
+                .and_then(|window| window.window_handle().ok())
+                .and_then(|handle| desktop::read_taskbar_app_id(handle.as_raw()))
+                .unwrap_or_default();
+            self.shell
+                .write_window_line_for_test(frame_size.width, frame_size.height, &taskbar_id);
+        }
         #[cfg(feature = "e2e-test")]
         let has_frame_request =
             has_frame_request || self.shell.press_banner_for_test(frame_size.width, frame_size.height);
@@ -820,6 +830,25 @@ impl App {
         };
         self.shell.open_dropped_file(path, size.width, size.height);
         self.request_input_redraw();
+    }
+
+    // Gives the window the taskbar id of its app when that id is new, as when the first app of a remote address lands
+    // behind its page and commits
+    fn update_taskbar_app(&mut self) {
+        if self.shell.taskbar_app_id() == self.taskbar_app_id.as_deref() {
+            return;
+        }
+        let Some(app) = self.shell.find_taskbar_app() else {
+            return;
+        };
+        if let Some(window) = &self.window
+            && let Ok(handle) = window.window_handle()
+        {
+            desktop::set_taskbar_app(handle.as_raw(), &app, &self.title);
+            self.taskbar_app_id = Some(app.id);
+            #[cfg(feature = "e2e-test")]
+            self.request_redraw();
+        }
     }
 
     // Returns when a title that waits for `TITLE_INTERVAL` goes to the window, and the title of the latest frame wins

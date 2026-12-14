@@ -89,6 +89,7 @@ const CUT_TOOLTIP_RADIUS: u16 = 6;
 // A host of 253 bytes would push the other buttons of a banner out of a narrow pane
 const SEARCH_BUTTON_MAX_WIDTH: u16 = 320;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
+pub(super) const CAPTURE_PILL: u64 = id("capture_pill");
 pub(super) const SPINNER_DOTS: usize = 8;
 pub(super) const SPINNER_ID_NAME: &str = "spinner";
 pub(super) const LOADING_PILL: u64 = id("loading_pill");
@@ -273,7 +274,7 @@ pub(super) fn write_capture_pill(ui: &mut Ui<&mut LayoutSolver>) {
         .pad_top(BAR_PADDING_Y);
     ui.container(place, |ui| {
         let fill = blend_opaque(ui.theme.bg, ui.theme.tone_color(Tone::Info), TONE_FILL_ALPHA);
-        let pill = ui.style_badge(Tone::Info).bg(fill);
+        let pill = ui.style_badge(Tone::Info).bg(fill).id(CAPTURE_PILL);
         ui.text(pill, CAPTURE_HINT);
     });
 }

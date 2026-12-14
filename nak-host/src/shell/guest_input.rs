@@ -10,29 +10,42 @@ use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use nak_abi::key;
 
 const ESCAPE_HOLD: Duration = Duration::from_millis(600);
+const HINT_OPENING: Duration = Duration::from_secs(5);
+const HINT_HOLD: Duration = Duration::from_millis(200);
+const HINT_LINGER: Duration = Duration::from_secs(2);
 
+#[rustfmt::skip]
 pub(super) struct Capture {
-    pub(super) view_index: usize,
-    pub(super) escape_deadline: Option<Instant>,
-    pub(super) hidden_pointer: [i16; 2],
-    motion_remainder: [f64; 2],
+    pub(super) view_index      : usize,
+    pub(super) escape_deadline : Option<Instant>,
+    pub(super) hint_until      : Option<Instant>,
+    pub(super) hidden_pointer  : [i16; 2],
+    motion_remainder : [f64; 2],
 }
 
 impl Capture {
-    pub(super) fn new(view_index: usize, hidden_pointer: [i16; 2]) -> Self {
+    pub(super) fn new(view_index: usize, hidden_pointer: [i16; 2], opens_hint: bool) -> Self {
         Self {
             view_index,
             escape_deadline: None,
+            hint_until: opens_hint.then(|| Instant::now() + HINT_OPENING),
             hidden_pointer,
             motion_remainder: [0.0; 2],
         }
     }
 
     /// Starts the hold of Escape that ends the capture on a first press, and stops it on the release.
-    pub(super) fn apply_escape_key(&mut self, key: PhysicalKey, is_pressed: bool, is_repeat: bool) {
+    pub(super) fn apply_escape_key(&mut self, key: PhysicalKey, is_pressed: bool, is_repeat: bool, now: Instant) {
         if key == PhysicalKey::Code(KeyCode::Escape) && !is_repeat {
-            self.escape_deadline = is_pressed.then(|| Instant::now() + ESCAPE_HOLD);
+            if !is_pressed && self.find_hint_hold_at().is_some_and(|hold_at| now >= hold_at) {
+                self.hint_until = self.hint_until.max(Some(now + HINT_LINGER));
+            }
+            self.escape_deadline = is_pressed.then(|| now + ESCAPE_HOLD);
         }
+    }
+
+    pub(super) fn find_hint_hold_at(&self) -> Option<Instant> {
+        self.escape_deadline.map(|deadline| deadline - ESCAPE_HOLD + HINT_HOLD)
     }
 
     /// The motion of the mouse in whole sixteenths of a count, with the fraction left kept for the next motion.

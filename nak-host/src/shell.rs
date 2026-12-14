@@ -230,6 +230,7 @@ pub struct Shell {
     body_rect              : ClipRect,
     is_app_mode            : bool,
     allows_devtools        : bool,
+    has_shown_capture_hint : bool,
 
     display_scale_permille : u16,
     fonts                  : HostFonts,
@@ -312,6 +313,7 @@ impl Shell {
             body_rect: ClipRect::default(),
             is_app_mode: false,
             allows_devtools: true,
+            has_shown_capture_hint: false,
             display_scale_permille: DEFAULT_SCALE_PERMILLE,
             fonts: HostFonts::new(),
             environment: HostEnvironment::default(),
@@ -1387,7 +1389,8 @@ impl Shell {
             // @INVARIANT When releasing a hold ends input capture, route the key as uncaptured while skipping window
             // shortcuts so a `Ctrl+W` pressed during gameplay cannot close the tab
             if !ends_capture {
-                return self.apply_captured_key(event.physical_key, &event.logical_key, text, true, event.repeat)
+                let now = Instant::now();
+                return self.apply_captured_key(event.physical_key, &event.logical_key, text, true, event.repeat, now)
                     || released;
             }
         }
@@ -1408,7 +1411,8 @@ impl Shell {
 
     pub fn apply_key_release(&mut self, event: &KeyEvent) -> bool {
         if matches!(self.mode, Mode::Captured(_)) {
-            return self.apply_captured_key(event.physical_key, &event.logical_key, None, false, event.repeat);
+            let now = Instant::now();
+            return self.apply_captured_key(event.physical_key, &event.logical_key, None, false, event.repeat, now);
         }
         self.send_key_release(self.tab().active_view, event.physical_key)
     }
@@ -1461,6 +1465,10 @@ impl Shell {
         let redraw_passed = self
             .collect_redraw_times()
             .any(|redraw_at_us| advanced_at_us < redraw_at_us && redraw_at_us <= now_us);
+        let hint_changed = self.collect_capture_hint_changes().any(|time| {
+            let changes_at_us = self.calculate_clock_us(time);
+            advanced_at_us < changes_at_us && changes_at_us <= now_us
+        });
         let escape_deadline = self.capture().and_then(|capture| capture.escape_deadline);
         let released = escape_deadline.is_some_and(|deadline| now >= deadline) && self.release_capture();
         let track_stepped = self.advance_scrollbar_track(now);
@@ -1504,6 +1512,7 @@ impl Shell {
             }
         }
         released
+            || hint_changed
             || track_stepped
             || bar_closed
             || redraw_passed
@@ -1518,6 +1527,9 @@ impl Shell {
 
     pub fn find_next_deadline(&self) -> Option<Instant> {
         let escape_deadline = self.capture().and_then(|capture| capture.escape_deadline);
+        let hint_changes = self
+            .collect_capture_hint_changes()
+            .filter(|&time| self.calculate_clock_us(time) > self.advanced_at_us);
         let track_step = match self.mode {
             Mode::Dragging(Drag::ScrollbarTrack { next_step_at, .. }) => next_step_at,
             _ => None,
@@ -1562,6 +1574,7 @@ impl Shell {
             });
         escape_deadline
             .into_iter()
+            .chain(hint_changes)
             .chain(track_step)
             .chain(bar_deadlines)
             .chain(redraw_wakes)
@@ -3134,9 +3147,10 @@ impl Shell {
         };
         let has_capture = self.has_capture();
         let is_app_mode = self.is_app_mode;
+        let shows_capture_pill = self.shows_capture_pill();
         let spinner_steps: [Option<usize>; 4] =
             array::from_fn(|index| (tab.views.get(index)).and_then(|view| self.find_spinner_step(view, 0)));
-        let app_spinner = (is_app_mode && !has_capture)
+        let app_spinner = (is_app_mode && !shows_capture_pill)
             .then(|| self.find_spinner_step(self.active_view(), APP_SPINNER_DELAY_US))
             .flatten();
         let bar_height = self.bar_height();
@@ -3188,7 +3202,7 @@ impl Shell {
                 popover.zip(key_popover_view),
                 &mut tooltips,
             );
-            if is_app_mode && has_capture {
+            if shows_capture_pill {
                 write_capture_pill(ui);
             }
             if let Some(step) = app_spinner {
@@ -3710,7 +3724,8 @@ impl Shell {
         self.blur_view(index);
         let hidden_pointer = [self.input.pointer_x, self.input.pointer_y];
         self.record_pointer_left();
-        self.mode = Mode::Captured(Capture::new(index, hidden_pointer));
+        let opens_hint = !mem::replace(&mut self.has_shown_capture_hint, true);
+        self.mode = Mode::Captured(Capture::new(index, hidden_pointer, opens_hint));
     }
 
     // A field keeps the focus `focus_field` gave it, so Space and Enter keep typing into it
@@ -5893,6 +5908,20 @@ impl Shell {
         true
     }
 
+    fn shows_capture_pill(&self) -> bool {
+        let is_ahead = |time: Instant| self.advanced_at_us < self.calculate_clock_us(time);
+        self.capture().filter(|_| self.is_app_mode).is_some_and(|capture| {
+            capture.hint_until.is_some_and(is_ahead) || capture.find_hint_hold_at().is_some_and(|time| !is_ahead(time))
+        })
+    }
+
+    fn collect_capture_hint_changes(&self) -> impl Iterator<Item = Instant> {
+        let capture = self.capture().filter(|_| self.is_app_mode);
+        capture
+            .into_iter()
+            .flat_map(|capture| capture.hint_until.into_iter().chain(capture.find_hint_hold_at()))
+    }
+
     fn release_lost_capture(&mut self) {
         if let Some(capture) = self.capture()
             && !self
@@ -5912,11 +5941,12 @@ impl Shell {
         text: Option<&str>,
         is_pressed: bool,
         is_repeat: bool,
+        now: Instant,
     ) -> bool {
         let Mode::Captured(capture) = &mut self.mode else {
             return false;
         };
-        capture.apply_escape_key(key, is_pressed, is_repeat);
+        capture.apply_escape_key(key, is_pressed, is_repeat, now);
         let index = capture.view_index;
         if is_pressed {
             self.send_key_press(index, key, logical_key, text, is_repeat)

@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 
 use super::devtools::{DEVTOOLS_CORNER, DEVTOOLS_LEFT_EDGE, DEVTOOLS_PANEL, DEVTOOLS_TOP_EDGE};
-use super::ui::{BAR_PADDING_X, KEY_PANEL, LOADING_PILL, SPINNER_ID_NAME, VIEW_BAR, format_same_key};
+use super::ui::{BAR_PADDING_X, CAPTURE_PILL, KEY_PANEL, LOADING_PILL, SPINNER_ID_NAME, VIEW_BAR, format_same_key};
 use super::*;
 use crate::console::LineKind;
 use crate::data_dir::tests::{TempDir, build_named_data_dir};
@@ -5538,7 +5538,7 @@ fn enter_captures_a_pane_that_asked_with_nothing_in_focus_and_its_repeat_never_r
     assert!(shell.calculate_view_rects()[0].contains(pointer.x, pointer.y));
     let key = PhysicalKey::Code(KeyCode::Enter);
     let logical_key = Key::Named(NamedKey::Enter);
-    assert!(!shell.apply_captured_key(key, &logical_key, None, true, true));
+    assert!(!shell.apply_captured_key(key, &logical_key, None, true, true, Instant::now()));
     buffers.draw(&mut shell);
     assert_eq!(read_shown_input(shell.view(0)), ShownInput::new_captured(&[], 0));
     assert!(shell.view(0).read_guest_events().is_empty());
@@ -5797,7 +5797,8 @@ fn typed_text_reaches_a_captured_guest_whole_with_its_key() {
     let mut shell = open_captured_keys(&files, &mut buffers);
     let typed = format!("a{}", "αβγδεζηθικλμνξοπρστυ");
     let key = Key::Character("a".into());
-    assert!(shell.apply_captured_key(PhysicalKey::Code(KeyCode::KeyA), &key, Some(&typed), true, false));
+    let key_a = PhysicalKey::Code(KeyCode::KeyA);
+    assert!(shell.apply_captured_key(key_a, &key, Some(&typed), true, false, Instant::now()));
     assert!(shell.has_redraw_request());
     buffers.draw(&mut shell);
     let events = shell.view(0).read_guest_events();
@@ -6872,7 +6873,8 @@ fn the_input_of_a_captured_pane_while_its_job_is_out_reaches_its_next_job() {
     buffers.draw_past_deadline(&mut shell);
     shell.record_mouse_motion(5.0, 3.0);
     let key = Key::Character("a".into());
-    shell.apply_captured_key(PhysicalKey::Code(KeyCode::KeyA), &key, Some("ab"), true, false);
+    let key_a = PhysicalKey::Code(KeyCode::KeyA);
+    shell.apply_captured_key(key_a, &key, Some("ab"), true, false, Instant::now());
     assert!(wait_for_arrivals(&mut shell));
     buffers.draw(&mut shell);
     let events = shell.view(0).read_guest_events();
@@ -12702,7 +12704,11 @@ fn bring_view_element_into_view(
 }
 
 fn apply_key(shell: &mut Shell, code: KeyCode, is_pressed: bool) -> bool {
-    shell.apply_captured_key(PhysicalKey::Code(code), &Key::Dead(None), None, is_pressed, false)
+    apply_key_at(shell, code, is_pressed, Instant::now())
+}
+
+fn apply_key_at(shell: &mut Shell, code: KeyCode, is_pressed: bool, now: Instant) -> bool {
+    shell.apply_captured_key(PhysicalKey::Code(code), &Key::Dead(None), None, is_pressed, false, now)
 }
 
 fn scancode_bits(scancodes: &[u8]) -> [u64; 4] {
@@ -13832,6 +13838,62 @@ fn a_load_shows_a_spinner_that_steps_on_the_clock_and_app_mode_shows_it_after_a_
     assert!(loads.answer(&mut shell, Ok("app")));
     buffers.draw(&mut shell);
     assert!(find_shell_index(&shell, LOADING_PILL).is_none());
+}
+
+// Catches a hint of the capture in app mode that stays past its opening seconds or opens again at a later capture, one
+// that a short press of Esc brings up, one that a hold past the floor leaves hidden or that goes with the release of
+// the key, a change of the hint that the clock does not wake for, and a wake for the hint in a window with its bars
+#[test]
+fn the_capture_hint_of_app_mode_shows_at_the_first_capture_and_on_a_held_escape() {
+    let files = GuestFiles::write("capture_pill", 1);
+    let mut shell = open_workspace_guest(&files, "keys");
+    shell.lock_to_app();
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_at(&mut shell, &mut buffers, 640, 400);
+    let has_pill = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        buffers.draw(shell);
+        find_shell_index(shell, CAPTURE_PILL).is_some()
+    };
+    let opening_end = shell.capture().unwrap().hint_until.unwrap();
+    shell.advance_deadlines(opening_end - Duration::from_millis(1));
+    assert!(has_pill(&mut shell, &mut buffers));
+    assert_eq!(shell.find_next_deadline(), Some(opening_end));
+    assert!(shell.advance_deadlines(opening_end));
+    assert!(!has_pill(&mut shell, &mut buffers));
+
+    let tap = opening_end + Duration::from_secs(1);
+    apply_key_at(&mut shell, KeyCode::Escape, true, tap);
+    let tap_end = tap + Duration::from_millis(199);
+    shell.advance_deadlines(tap_end);
+    assert!(!has_pill(&mut shell, &mut buffers));
+    apply_key_at(&mut shell, KeyCode::Escape, false, tap_end);
+    assert!(!has_pill(&mut shell, &mut buffers));
+
+    let hold = tap + Duration::from_secs(1);
+    apply_key_at(&mut shell, KeyCode::Escape, true, hold);
+    let floor = hold + Duration::from_millis(200);
+    assert_eq!(shell.find_next_deadline(), Some(floor));
+    assert!(shell.advance_deadlines(floor));
+    assert!(has_pill(&mut shell, &mut buffers));
+    let release = hold + Duration::from_millis(300);
+    apply_key_at(&mut shell, KeyCode::Escape, false, release);
+    let linger_end = release + Duration::from_secs(2);
+    shell.advance_deadlines(linger_end - Duration::from_millis(1));
+    assert!(has_pill(&mut shell, &mut buffers));
+    assert_eq!(shell.find_next_deadline(), Some(linger_end));
+    assert!(shell.advance_deadlines(linger_end));
+    assert!(!has_pill(&mut shell, &mut buffers));
+    assert!(shell.capture().is_some());
+
+    assert!(shell.apply_focus_loss());
+    buffers.draw(&mut shell);
+    click_at(&mut shell, &mut buffers, 640, 400);
+    assert_eq!(shell.capture().unwrap().hint_until, None);
+    assert!(!has_pill(&mut shell, &mut buffers));
+
+    let shell = open_captured_keys(&files, &mut buffers);
+    assert!(shell.collect_capture_hint_changes().next().is_none());
 }
 
 fn open_idle_shell(dir: Option<&TempDir>) -> (Shell, Receiver<NetEvent>) {

@@ -1,6 +1,5 @@
-//! The origin of a folder or a one file that a person opened from the disk, whose files answer the requests of its apps
-//! on one thread. A path reaches a file by the rules of `nak_pack::site`, the rules `nakd` serves the same folder with,
-//! and an asset of a one file reaches the guest only when its SHA-256 matches the index that the image signs.
+//! Local origin serving requests from an opened folder, a one-file `.nak`, or a bundled app on a background thread.
+//! Folder paths follow `nak_pack::site`, and bundled or one-file assets must match the SHA-256 in the signed index.
 #![forbid(unsafe_code)]
 #![warn(clippy::indexing_slicing)]
 
@@ -27,6 +26,7 @@ use nak_pack::site::{
     ROOT_STEM, SiteRoute, find_app_slug, find_site_route, is_static_path, open_regular_file, resolve_site_file,
 };
 
+use crate::bundle::BundleApp;
 use crate::console::ConsoleLog;
 use crate::net::{CallRequest, CallResult, CatalogApp, LoadError, NetEvent, NetEventKind, WakeProxy, notify};
 use crate::sandbox::{NakVerifyError, verify_nak};
@@ -45,12 +45,13 @@ pub enum LocalSource {
 }
 
 /// The handle to the thread that reads the files of the opened folders and one files, started by the first request and
-/// stopped when the last clone drops.
+/// stopped when the last clone drops, and the app of a bundle that every View of the bundle opens from memory.
 #[derive(Clone)]
 pub struct LocalFiles {
     results: Sender<NetEvent>,
     wake: WakeProxy,
     worker: Arc<OnceLock<Option<LocalWorker>>>,
+    bundle: Arc<OnceLock<Arc<BundleApp>>>,
 }
 
 impl LocalFiles {
@@ -59,7 +60,17 @@ impl LocalFiles {
             results,
             wake,
             worker: Arc::new(OnceLock::new()),
+            bundle: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Holds the app of the bundle for every clone of these files. The first app held stays.
+    pub fn hold_bundle(&self, app: Arc<BundleApp>) {
+        let _ = self.bundle.set(app);
+    }
+
+    pub fn bundle(&self) -> Option<&BundleApp> {
+        self.bundle.get().map(|app| &**app)
     }
 
     /// Answers a `QUERY`, an `ACTION` or a `STREAM` of the app `request.slug` from the files of `source` with the result

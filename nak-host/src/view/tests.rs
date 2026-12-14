@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::bundle::BundleApp;
 use crate::data_dir::tests::TempDir;
 use crate::encoded_images::tests::{PNG, build_dnl_jpeg, encode_png};
 use crate::encoded_images::{BrokenImage, EncodedId, EncodedPicture, IMAGE_CLOCK, parse_header};
@@ -1810,6 +1811,37 @@ fn app_mode_holds_a_view_on_its_app_through_a_link_and_a_reload_of_a_stopped_gue
     assert_eq!(view.guest().map(Guest::slug), Some("doom"));
 }
 
+// Catches a bundle whose windows share the taskbar button of `nak --app` of the same app, whose pin then starts nak,
+// and an id of a bundle that differs between two starts of it
+#[test]
+fn a_bundle_groups_apart_from_the_same_app_in_nak_on_the_taskbar_and_keeps_its_id() {
+    let dir = TempDir::create("view-bundle-taskbar");
+    let image = counted_loop_image(1);
+    let path = dir.path.join("app.nak");
+    fs::write(&path, &image).unwrap();
+    let open_bundle = || {
+        let net = build_idle_client();
+        let app = BundleApp {
+            image: image.clone(),
+            assets: None,
+            title: "App".to_owned(),
+        };
+        net.local_files().hold_bundle(Arc::new(app));
+        let mut view = View::open_bundle(ROOT_ROUTE, &net).unwrap();
+        view.lock_to_app();
+        view.find_taskbar_app().unwrap()
+    };
+    let mut file = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
+    file.lock_to_app();
+    let file = file.find_taskbar_app().unwrap();
+    let [first, second] = [open_bundle(), open_bundle()];
+    assert_eq!(first.id, second.id);
+    assert_ne!(first.id, file.id);
+    assert!(first.id.starts_with(WINDOW_APP_ID_PREFIX), "{}", first.id);
+    assert_eq!(first.relaunch_address, None);
+    assert_eq!(file.relaunch_address, Some(path.to_string_lossy().into_owned()));
+}
+
 // Catches a taskbar id of a remote app that differs between two of its routes, stays on the host once the app lands,
 // or goes back to the host when a Reload of the stopped guest fails
 #[test]
@@ -1835,7 +1867,7 @@ fn a_remote_app_takes_the_taskbar_id_of_its_app_when_it_lands_and_keeps_it() {
     assert_ne!(app_id, host_id);
     assert_eq!(find_id(&other_route), app_id);
     assert_eq!(
-        view.find_taskbar_app().map(|app| app.address),
+        view.find_taskbar_app().and_then(|app| app.relaunch_address),
         Some("nak://example.org/doom/level".to_owned())
     );
 

@@ -34,6 +34,9 @@ pub fn resolve_target(base: Option<(&GuestAddress, &str)>, target: &str) -> Resu
         (LinkKind::App(_), Some((GuestAddress::File { .. }, _))) => {
             Err(refused("names a path of a server, and a local file does not have one"))
         }
+        (LinkKind::App(_), Some((GuestAddress::Bundle { .. }, _))) => {
+            Err(refused("names a path of a server, and a bundled app does not have one"))
+        }
         (LinkKind::App(parts), Some((folder @ GuestAddress::Folder { .. }, _))) => folder
             .with_folder_route("", &parts.to_string())
             .map(ResolvedTarget::Nak)
@@ -73,6 +76,11 @@ pub fn resolve_route((address, slug): (&GuestAddress, &str), parts: RouteParts<'
         GuestAddress::Folder { .. } => {
             let joined = join_route(&address.format_guest_route(slug), parts);
             address.with_folder_route(slug, &joined)
+        }
+        GuestAddress::Bundle { route } => {
+            let joined = join_route(route, parts);
+            split_route(&joined).validate().ok()?;
+            Some(GuestAddress::Bundle { route: joined })
         }
     }
 }

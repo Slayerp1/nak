@@ -617,12 +617,15 @@ impl App {
         );
         #[cfg(feature = "e2e-test")]
         {
-            let taskbar_id = (self.window.as_ref())
-                .and_then(|window| window.window_handle().ok())
+            let handle = (self.window.as_ref()).and_then(|window| window.window_handle().ok());
+            let taskbar_id = (handle.as_ref())
                 .and_then(|handle| desktop::read_taskbar_app_id(handle.as_raw()))
                 .unwrap_or_default();
+            let relaunch = (handle.as_ref())
+                .and_then(|handle| desktop::read_taskbar_relaunch_command(handle.as_raw()))
+                .unwrap_or_default();
             self.shell
-                .write_window_line_for_test(frame_size.width, frame_size.height, &taskbar_id);
+                .write_window_line_for_test(frame_size.width, frame_size.height, &taskbar_id, &relaunch);
         }
         #[cfg(feature = "e2e-test")]
         let has_frame_request =

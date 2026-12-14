@@ -229,6 +229,7 @@ pub struct Shell {
     pointer_view           : Option<usize>,
     body_rect              : ClipRect,
     is_app_mode            : bool,
+    allows_devtools        : bool,
 
     display_scale_permille : u16,
     fonts                  : HostFonts,
@@ -310,6 +311,7 @@ impl Shell {
             pointer_view: None,
             body_rect: ClipRect::default(),
             is_app_mode: false,
+            allows_devtools: true,
             display_scale_permille: DEFAULT_SCALE_PERMILLE,
             fonts: HostFonts::new(),
             environment: HostEnvironment::default(),
@@ -404,6 +406,10 @@ impl Shell {
         self.is_app_mode = true;
         let index = self.tab().active_view;
         self.view_mut(index).lock_to_app();
+    }
+
+    pub fn set_devtools_allowed(&mut self, allows_devtools: bool) {
+        self.allows_devtools = allows_devtools;
     }
 
     /// The taskbar button of a window in app mode, which groups the windows of one app apart from the windows of nak.
@@ -1059,12 +1065,16 @@ impl Shell {
     }
 
     #[cfg(feature = "e2e-test")]
-    pub fn write_window_line_for_test(&self, window_w: u32, window_h: u32, taskbar_id: &str) {
+    pub fn write_window_line_for_test(&self, window_w: u32, window_h: u32, taskbar_id: &str, relaunch: &str) {
         let mut title = String::new();
         self.write_window_title(&mut title);
         let rect = self.calculate_view_rects()[self.tab().active_view];
+        let data_dir = (self.settings.data_dir.as_ref())
+            .map(|data_dir| data_dir.path.display().to_string())
+            .unwrap_or_default();
         crate::e2e::write_window_line(format!(
-            "title={title}|tabs={}|views={}|view={},{},{},{}|client={window_w}x{window_h}|taskbar={taskbar_id}\n",
+            "title={title}|tabs={}|views={}|view={},{},{},{}|client={window_w}x{window_h}|taskbar={taskbar_id}\
+             |relaunch={relaunch}|data_dir={data_dir}\n",
             self.tabs.len(),
             self.tab().views.len(),
             rect.min_x,
@@ -1366,7 +1376,7 @@ impl Shell {
         let text = event.text.as_deref();
         let mut ends_capture = false;
         if let Mode::Captured(capture) = &self.mode
-            && event.logical_key != Key::Named(NamedKey::F12)
+            && self.keeps_key_in_capture(&event.logical_key)
         {
             let index = capture.view_index;
             let released = self.ready_view_for_key(index, &event.logical_key);
@@ -1650,6 +1660,10 @@ impl Shell {
             .flat_map(|tab| &mut tab.views)
             .find(|view| view.serial() == view_serial);
         view.map(|view| view.console_mut().push_host(line)).is_some()
+    }
+
+    fn keeps_key_in_capture(&self, logical_key: &Key) -> bool {
+        *logical_key != Key::Named(NamedKey::F12) || !self.allows_devtools
     }
 
     // @INVARIANT Keys routed to View `index` release any held frame and clear any pending navigation scroll before acting so
@@ -4137,6 +4151,7 @@ impl Shell {
             (GuestAddress::File { path, .. }, GuestAddress::File { path: target, .. }) if path == target => {
                 Some(HistoryWrite::Push)
             }
+            (GuestAddress::Bundle { .. }, GuestAddress::Bundle { .. }) => Some(HistoryWrite::Push),
             (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: target, route })
                 if folder == target && opens_same_app(target, route, guest.slug()) =>
             {
@@ -4326,6 +4341,9 @@ impl Shell {
             }
             (ViewAddress::Guest(GuestAddress::Folder { folder, route }), HistoryWrite::Step(_)) => {
                 Ok(View::open_folder_or_failure(&folder, &route, &self.net))
+            }
+            (ViewAddress::Guest(GuestAddress::Bundle { route }), HistoryWrite::Step(_)) => {
+                Ok(View::open_bundle_or_failure(&route, &self.net))
             }
             (address, _) => View::open_address(&address.into(), &self.net, &mut self.pins),
         };
@@ -4761,6 +4779,9 @@ impl Shell {
     fn find_action_id(&self, action: ShellAction) -> Option<u64> {
         let active_view = self.tab().active_view as u32;
         if self.is_app_mode && !matches!(action, ShellAction::Back | ShellAction::Forward | ShellAction::DevTools) {
+            return None;
+        }
+        if matches!(action, ShellAction::DevTools) && !self.allows_devtools {
             return None;
         }
         Some(match action {

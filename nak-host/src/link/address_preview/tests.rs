@@ -122,6 +122,24 @@ fn a_local_file_loses_its_folders_before_its_name() {
     assert_eq!(format_in_chars(&parts, 11), "...pure.nak");
 }
 
+// Catches a bundle whose preview shows a file or server head it does not have, and an empty preview for its root
+// route
+#[test]
+fn a_bundle_shows_only_its_route() {
+    let preview = |route: &str, max_w: usize| {
+        let target = ResolvedTarget::Nak(GuestAddress::Bundle {
+            route: route.to_owned(),
+        });
+        format_in_chars(&AddressParts::from_target(&target), max_w)
+    };
+    assert_eq!(preview("/", 100), "/");
+    assert_eq!(preview("/", 1), "/");
+    assert_eq!(
+        preview("/gallery/photos/deep?tab=2#top", 100),
+        "/gallery/photos/deep?tab=2#top"
+    );
+}
+
 fn parts_of(text: &str) -> AddressParts {
     let target = match text.strip_prefix("nak") {
         Some(_) => ResolvedTarget::Nak(GuestAddress::Remote(RemoteAddress::parse(text).unwrap())),

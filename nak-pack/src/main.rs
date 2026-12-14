@@ -1,6 +1,7 @@
 #![warn(clippy::indexing_slicing)]
 
 mod build;
+mod bundle;
 mod json;
 
 use std::env;
@@ -41,6 +42,7 @@ use nak_pack::{
 };
 
 use crate::build::Build;
+use crate::bundle::{Bundle, write_bundle};
 
 const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
     Some(date) if !date.is_empty() => Some(date),
@@ -75,6 +77,7 @@ const MESSAGE_FORMAT_FLAG: &str = "--message-format";
 const MANIFEST_PATH_FLAG: &str = "--manifest-path";
 const DELEGATE_FLAGS: [&str; 6] = ["--key", "--out", "--server-key", "--server-pubkey", "--san", "--days"];
 const ROTATE_FLAGS: [&str; 2] = ["--key", "--out"];
+const BUNDLE_FLAGS: [&str; 3] = ["--out", "--assets", "--runtime"];
 const SIGN_UPDATE_FLAGS: [&str; 5] = ["--release", "--key", "--changelog", "--endorsement", "--out"];
 const ENDORSE_FLAGS: [&str; 4] = ["--key", "--signer-pubkey", "--days", "--out"];
 const VERIFY_FLAGS: [&str; 1] = ["--sym"];
@@ -104,6 +107,7 @@ fn main() -> ExitCode {
             write_pack(&elf, &key, &out, options, assets.as_deref(), is_one_file)
         }
         Ok(Action::Build(build)) => build::write_naks(&build),
+        Ok(Action::WriteBundle(bundle)) => write_bundle(&bundle),
         Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
         Ok(Action::WriteRotate { key, out }) => write_rotate(&key, &out),
         Ok(Action::WriteSignUpdate(sign_update)) => write_sign_update(&sign_update),
@@ -337,9 +341,6 @@ fn write_one_file(packed: &Packed, folder: &Path, out_path: &Path) -> Result<Str
     ))
 }
 
-// Each file opens by the rules `nakd` serves the folder with, goes in the order of the index and is checked against its
-// entry while it is copied, so a file changed after the walk of the folder, a link out of the folder or a FIFO does not
-// reach the one file
 fn create_one_file(
     image: &[u8],
     index: &[u8],
@@ -350,20 +351,31 @@ fn create_one_file(
     let cannot_write = |e: io::Error| format!("cannot write {}: {e}", out_path.display());
     let created = OpenOptions::new().write(true).create_new(true).open(out_path);
     let mut out = io::BufWriter::new(created.map_err(cannot_write)?);
+    write_one_file_payload(&mut out, image, index, parsed, folder, out_path)?;
+    out.flush().map_err(cannot_write)
+}
+
+// The image, its index and the files of `folder` in the order of the index, the bytes of a one file, which `pack`
+// writes into a file and `bundle` writes after the runtime. Each file opens by the rules `nakd` serves the folder with
+// and is checked against its entry while it is copied, so a file changed after the walk of the folder, a link out of
+// the folder or a FIFO does not reach the one file
+fn write_one_file_payload(
+    out: &mut impl Write,
+    image: &[u8],
+    index: &[u8],
+    parsed: AssetIndex<'_>,
+    folder: &Path,
+    out_path: &Path,
+) -> Result<(), String> {
+    let cannot_write = |e: io::Error| format!("cannot write {}: {e}", out_path.display());
     out.write_all(image).map_err(cannot_write)?;
     out.write_all(index).map_err(cannot_write)?;
     let mut chunk = vec![0; COPY_CHUNK_BYTES];
     for entry in parsed.entries() {
-        let file_path = (entry.path.split('/').skip(1)).fold(folder.to_path_buf(), |path, segment| path.join(segment));
-        let cannot_read = |e: io::Error| format!("cannot read {}: {e}", file_path.display());
-        let Some(site_file) = resolve_site_file(folder, "", entry.path) else {
-            return Err(format!(
-                "{} is not a file of the folder by the rules nakd serves it with",
-                file_path.display()
-            ));
-        };
-        let (file, _) = open_regular_file(&site_file.canon_file).map_err(cannot_read)?;
-        let mut file = file.take(entry.len + 1);
+        let AssetFile { shown_path, canon_path } = find_asset_file(folder, entry.path)?;
+        let cannot_read = |e: io::Error| format!("cannot read {}: {e}", shown_path.display());
+        let (file, _) = open_regular_file(&canon_path).map_err(cannot_read)?;
+        let mut file = file.take(entry.len.saturating_add(1));
         let mut hasher = Sha256::new();
         let mut len = 0;
         loop {
@@ -381,11 +393,31 @@ fn create_one_file(
         if len != entry.len || hasher.finalize()[..] != entry.sha256[..] {
             return Err(format!(
                 "{} changed while nak-pack read the folder, pack the app again",
-                file_path.display()
+                shown_path.display()
             ));
         }
     }
-    out.flush().map_err(cannot_write)
+    Ok(())
+}
+
+struct AssetFile {
+    shown_path: PathBuf,
+    canon_path: PathBuf,
+}
+
+fn find_asset_file(folder: &Path, entry_path: &str) -> Result<AssetFile, String> {
+    let shown_path = (entry_path.split('/').skip(1)).fold(folder.to_path_buf(), |path, segment| path.join(segment));
+    match resolve_site_file(folder, "", entry_path) {
+        Some(site_file) => Ok(AssetFile {
+            shown_path,
+            canon_path: site_file.canon_file,
+        }),
+        None if !shown_path.exists() => Err(format!("{} is missing, and the index names it", shown_path.display())),
+        None => Err(format!(
+            "{} is not a file of the folder by the rules nakd serves it with",
+            shown_path.display()
+        )),
+    }
 }
 
 fn verify_nak(nak_path: &Path, sym_path: Option<&Path>) -> Result<String, String> {
@@ -800,6 +832,7 @@ enum Action {
         is_one_file: bool,
     },
     Build(Build),
+    WriteBundle(Bundle),
     WriteDelegate(Delegate),
     WriteRotate {
         key: PathBuf,
@@ -861,6 +894,7 @@ struct Options {
     description   : Option<String>,
     assets        : Option<PathBuf>,
     is_one_file   : bool,
+    runtime       : Option<PathBuf>,
 
     manifest_path : Option<PathBuf>,
     packages      : Vec<String>,
@@ -889,6 +923,7 @@ impl Options {
             ("--description", self.description.is_some()),
             ("--assets", self.assets.is_some()),
             ("--one-file", self.is_one_file),
+            ("--runtime", self.runtime.is_some()),
             ("--server-key", self.server_key.is_some()),
             ("--server-pubkey", self.server_pubkey.is_some()),
             ("--san", !self.sans.is_empty()),
@@ -943,6 +978,7 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
                 options.is_one_file = true;
                 Ok(())
             }
+            Some(flag @ "--runtime") => parse_path(flag, &mut args, &mut options.runtime),
             Some(flag @ "--server-key") => parse_path(flag, &mut args, &mut options.server_key),
             Some(flag @ "--server-pubkey") => parse_text(flag, &mut args, &mut options.server_pubkey),
             Some(flag @ "--days") => parse_text(flag, &mut args, &mut options.days),
@@ -974,13 +1010,14 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
     }
     let mut words = words.into_iter();
     let command = words.next().ok_or(
-        "missing command (expected keygen, pubkey, rotate, pack, build, delegate, sign-update, endorse, verify, or symbolize)",
+        "missing command (expected keygen, pubkey, rotate, pack, build, bundle, delegate, sign-update, endorse, verify, or symbolize)",
     )?;
     let allowed: &[&str] = match command.to_str() {
         Some("keygen" | "pubkey") => &[],
         Some("rotate") => &ROTATE_FLAGS,
         Some("pack") => &PACK_FLAGS,
         Some("build") => &BUILD_FLAGS,
+        Some("bundle") => &BUNDLE_FLAGS,
         Some("delegate") => &DELEGATE_FLAGS,
         Some("sign-update") => &SIGN_UPDATE_FLAGS,
         Some("endorse") => &ENDORSE_FLAGS,
@@ -1054,6 +1091,12 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
                 cargo_args,
             })
         }
+        Some("bundle") => Action::WriteBundle(Bundle {
+            app: words.next().ok_or("bundle requires a .nak path")?,
+            out: options.out.ok_or("bundle requires --out <file>")?,
+            assets: options.assets,
+            runtime: options.runtime,
+        }),
         Some("sign-update") => {
             let files: Vec<PathBuf> = words.by_ref().collect();
             if files.is_empty() {
@@ -1275,6 +1318,15 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
+        "  {}                 Append the verified <nak> to the nak of --runtime and write a standalone program to --out",
+        name("bundle")
+    );
+    let _ = writeln!(
+        help,
+        "                         A Linux bundle written on Windows needs chmod +x before it runs, or an executable mode in tar"
+    );
+    let _ = writeln!(
+        help,
         "  {}               Sign an X.509v3 server delegation certificate into <cert>",
         name("delegate")
     );
@@ -1318,6 +1370,15 @@ fn format_help(has_colors: bool) -> String {
         help,
         "  {} <folder>      Asset folder whose index the signed image binds, written to <nak>.nakidx or into <nak> with --one-file",
         name("--assets")
+    );
+    let _ = writeln!(
+        help,
+        "                         With bundle, the asset folder of a bare <nak> whose .nakidx sits beside it"
+    );
+    let _ = writeln!(
+        help,
+        "  {} <file>       The nak that bundle appends the app to, by default the nak beside nak-pack",
+        name("--runtime")
     );
     let _ = writeln!(
         help,
@@ -1407,13 +1468,15 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]]\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]] [{separator} <args>...]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]]\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]] [{separator} <args>...]\n  nak-pack {bundle} <nak> {out} <file> [{assets} <folder>] [{runtime} <file>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
         rotate = name("rotate"),
         pack = name("pack"),
         build_command = name("build"),
+        bundle = name("bundle"),
+        runtime = name("--runtime"),
         delegate = name("delegate"),
         sign_update = name("sign-update"),
         endorse = name("endorse"),
@@ -1487,20 +1550,27 @@ mod tests {
         TLV_TAG_SYM_HASH, parse_nak_envelope, write_signed_message,
     };
     use nak_abi::update::{MAX_CHANGELOG_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion, UpdateEndorsement, UpdateError};
-    use nak_pack::asset_index::build_folder_index;
+    use nak_pack::asset_index::{AssetEntry, AssetIndex, build_folder_index, encode_asset_index};
+    use nak_pack::bundle_slot::{
+        BUNDLE_MAGIC_MASK, BUNDLE_SLOT_BYTES, BundleSlot, build_plain_slot, unmask_bundle_magic, write_payload_range,
+    };
     use nak_pack::{
         PackError, PackOptions, Packed, PublisherKeyFile, UpdateBuildError, UpdateFile, build_endorsement,
         build_rotated_key_file, build_unsigned_update, derive_pubkey, format_build_id, format_pubkey_hex,
         parse_publisher_key_file, sign_update_manifest,
     };
 
+    use super::bundle::{Bundle, MAX_PE_BUNDLE_BYTES, check_bundle_len, write_bundle};
     use super::{
         Action, Delegate, Endorse, ServerKey, SignUpdate, build_delegate, parse_command, read_pubkey_line,
         read_publisher_key, symbolize, verify_nak, write_delegate, write_endorse, write_key, write_pack, write_packed,
         write_rotate, write_sign_update,
     };
 
+    const DAMAGED_PE: &str = "starts as a PE whose headers do not parse, so it is a damaged runtime";
     const NOT_AFTER: u64 = 1_795_737_600;
+    const PE_HEADER_AT: usize = 0x40;
+    const PE_OPTIONAL_AT: usize = PE_HEADER_AT + 4 + 20;
     const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
     const SYMBOL_TABLE: &str = "00010000 4 nak_render\n";
     const RFC_8032_TEST_1_SECRET: [u8; 32] = [
@@ -2546,5 +2616,405 @@ mod tests {
             sign_update(unread, "0.2.0", None, "daily.key"),
             Err(UpdateBuildError::Format(UpdateError::TargetCount(MAX_UPDATE_TARGETS + 1)).to_string())
         );
+    }
+
+    // Catches a bundle of a bare `.nak` with `--assets` whose app differs from the one file of the same pack, a slot
+    // left without the place of the app or with another one, a payload that does not end the bundle, and a CheckSum of
+    // the runtime that stays and no longer matches the file
+    #[test]
+    fn a_bare_nak_with_its_assets_and_its_one_file_bundle_into_the_same_bytes() {
+        let root = TempFolder::new("bundle-same-bytes");
+        let app = AssetApp::write(&root.0);
+        let runtime = root.0.join("nak.exe");
+        fs::write(&runtime, build_runtime(Some(16), false, build_plain_slot())).unwrap();
+        let from_bare = root.0.join("from-bare.exe");
+        let from_one_file = root.0.join("from-one-file.exe");
+        write_bundle(&bundle_of(&app.bare, &from_bare, Some(&app.dist), &runtime)).unwrap();
+        let line = write_bundle(&bundle_of(&app.one_file, &from_one_file, None, &runtime)).unwrap();
+        let one_file = fs::read(&app.one_file).unwrap();
+        let runtime_len = fs::read(&runtime).unwrap().len();
+        assert!(line.contains(&format!("{runtime_len} of the runtime")), "{line}");
+        let bundle = fs::read(&from_bare).unwrap();
+        assert_eq!(bundle, fs::read(&from_one_file).unwrap());
+        assert_eq!(&bundle[runtime_len..], &one_file[..]);
+        let slot = read_runtime_slot(&bundle);
+        assert_eq!(
+            (slot.payload_offset, slot.payload_len),
+            (runtime_len as u64, one_file.len() as u64)
+        );
+        let checksum_at = PE_OPTIONAL_AT + 64;
+        assert_eq!(&bundle[checksum_at..checksum_at + 4], &[0; 4]);
+    }
+
+    // Catches a runtime or an app that becomes a bundle that a nak would not start or that would carry a signature it
+    // breaks, an input that `--out` overwrites, a refusal that leaves a partial file or an output behind, a PE whose
+    // headers do not parse taken as an ELF, and the section headers of a PE with 4 directories read as its Certificate
+    // Table
+    #[test]
+    fn bundle_refuses_each_runtime_and_app_it_cannot_join_with_its_reason() {
+        let root = TempFolder::new("bundle-refusals");
+        let app = AssetApp::write(&root.0);
+        let bare_image = root.0.join("plain.nak");
+        fs::write(&bare_image, build_image(None)).unwrap();
+        let out = root.0.join("app.exe");
+        let mut filled = build_plain_slot();
+        write_payload_range(&mut filled, 1, 1);
+        let mut offset_only = build_plain_slot();
+        write_payload_range(&mut offset_only, 7, 0);
+        let mut newer_slot = build_plain_slot();
+        newer_slot[16..20].copy_from_slice(&2u32.to_le_bytes());
+        let slot_of_range = |min: u16, max: u16| {
+            let mut slot = build_plain_slot();
+            slot[20..22].copy_from_slice(&min.to_le_bytes());
+            slot[22..24].copy_from_slice(&max.to_le_bytes());
+            slot
+        };
+        let damaged = |directories: u32, at: usize, bytes: &[u8]| {
+            let mut runtime = build_runtime(Some(directories), false, build_plain_slot());
+            runtime[at..at + bytes.len()].copy_from_slice(bytes);
+            runtime
+        };
+        let without_slot = build_runtime(Some(16), false, [0; BUNDLE_SLOT_BYTES]);
+        let twice = [
+            build_runtime(Some(16), false, build_plain_slot()),
+            build_plain_slot().to_vec(),
+        ]
+        .concat();
+        let runtimes = [
+            ("without-slot", without_slot, "does not hold the slot of a bundle"),
+            ("twice", twice, "holds the magic of the slot more than once"),
+            ("filled", build_runtime(Some(16), false, filled), "is a bundle already"),
+            (
+                "offset-only",
+                build_runtime(Some(16), false, offset_only),
+                "is a bundle already",
+            ),
+            (
+                "newer-slot",
+                build_runtime(Some(16), false, newer_slot),
+                "has a slot of version 2",
+            ),
+            (
+                "newer-abi",
+                build_runtime(Some(16), false, slot_of_range(ABI_VERSION + 1, ABI_VERSION + 1)),
+                "runs versions 2 to 2",
+            ),
+            (
+                "older-abi",
+                build_runtime(Some(16), false, slot_of_range(0, ABI_VERSION - 1)),
+                "runs versions 0 to 0",
+            ),
+            (
+                "signed",
+                build_runtime(Some(16), true, build_plain_slot()),
+                "carries an Authenticode signature",
+            ),
+            ("pe-far", damaged(16, 0x3C, &u32::MAX.to_le_bytes()), DAMAGED_PE),
+            ("pe-signature", damaged(16, PE_HEADER_AT, b"NE\0\0"), DAMAGED_PE),
+            (
+                "optional-past-end",
+                damaged(16, PE_HEADER_AT + 20, &u16::MAX.to_le_bytes()),
+                DAMAGED_PE,
+            ),
+            (
+                "optional-magic",
+                damaged(16, PE_OPTIONAL_AT, &0x107u16.to_le_bytes()),
+                DAMAGED_PE,
+            ),
+            (
+                "entry-past-optional",
+                damaged(4, PE_OPTIONAL_AT + 108, &16u32.to_le_bytes()),
+                DAMAGED_PE,
+            ),
+        ];
+        let assert_refused = |bundle: &Bundle, reason: &str| {
+            let refused = write_bundle(bundle).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+            assert!(!out.exists(), "{reason}");
+            let names: Vec<_> = (fs::read_dir(&root.0).unwrap().flatten())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(names.iter().all(|name| !name.ends_with(".partial")), "{names:?}");
+        };
+        for (name, bytes, reason) in runtimes {
+            let runtime = root.0.join(format!("{name}.exe"));
+            fs::write(&runtime, bytes).unwrap();
+            assert_refused(&bundle_of(&app.one_file, &out, None, &runtime), reason);
+        }
+
+        let runtime = root.0.join("nak.exe");
+        fs::write(&runtime, build_runtime(None, false, build_plain_slot())).unwrap();
+        let apps = [
+            (
+                &app.bare,
+                None,
+                "signs an asset index, so bundle needs --assets <folder>",
+            ),
+            (&app.one_file, Some(&app.dist), "is a one file that holds its assets"),
+            (&bare_image, Some(&app.dist), "does not sign one"),
+        ];
+        for (nak, assets, reason) in apps {
+            assert_refused(&bundle_of(nak, &out, assets.map(PathBuf::as_path), &runtime), reason);
+        }
+        let as_app = bundle_of(&app.one_file, &app.one_file, None, &runtime);
+        let one_file = fs::read(&app.one_file).unwrap();
+        assert!(
+            write_bundle(&as_app)
+                .unwrap_err()
+                .contains("names the app, which bundle reads")
+        );
+        assert_eq!(fs::read(&app.one_file).unwrap(), one_file);
+        let as_runtime = bundle_of(&app.one_file, &runtime, None, &runtime);
+        assert!(
+            write_bundle(&as_runtime)
+                .unwrap_err()
+                .contains("names the runtime, which bundle reads")
+        );
+        let index = app.bare.with_extension("nakidx");
+        let index_bytes = fs::read(&index).unwrap();
+        let as_index = bundle_of(&app.bare, &index, Some(&app.dist), &runtime);
+        assert!(
+            write_bundle(&as_index)
+                .unwrap_err()
+                .contains("names the asset index, which bundle reads")
+        );
+        assert_eq!(fs::read(&index).unwrap(), index_bytes);
+        let default_runtime = Bundle {
+            runtime: None,
+            ..bundle_of(&app.one_file, &out, None, &runtime)
+        };
+        assert_refused(
+            &default_runtime,
+            "is missing beside nak-pack, so pass a nak with --runtime <file>",
+        );
+
+        let out_folder = root.0.join("out-folder");
+        fs::create_dir(&out_folder).unwrap();
+        let into_folder = write_bundle(&bundle_of(&app.one_file, &out_folder, None, &runtime)).unwrap_err();
+        assert!(into_folder.contains("is a folder"), "{into_folder}");
+        assert_eq!(fs::read_dir(&out_folder).unwrap().count(), 0);
+        assert_refused(
+            &bundle_of(&app.one_file, &out, None, &out_folder),
+            "a folder, and nak-pack reads files",
+        );
+
+        let line = write_bundle(&bundle_of(&app.one_file, &out, None, &runtime)).unwrap();
+        assert!(line.starts_with(&format!("wrote {}", out.display())), "{line}");
+        for (min, max) in [(ABI_VERSION, ABI_VERSION + 5), (0, ABI_VERSION)] {
+            let edge = root.0.join(format!("abi-{min}-{max}.exe"));
+            fs::write(&edge, build_runtime(Some(16), false, slot_of_range(min, max))).unwrap();
+            write_bundle(&bundle_of(&app.one_file, &root.0.join("edge.exe"), None, &edge)).unwrap();
+        }
+
+        let few_directories = root.0.join("four-directories.exe");
+        fs::write(&few_directories, build_runtime(Some(4), true, build_plain_slot())).unwrap();
+        let from_few = root.0.join("from-four-directories.exe");
+        write_bundle(&bundle_of(&app.one_file, &from_few, None, &few_directories)).unwrap();
+        let checksum_at = PE_OPTIONAL_AT + 64;
+        assert_eq!(&fs::read(&from_few).unwrap()[checksum_at..checksum_at + 4], &[0; 4]);
+    }
+
+    // Catches a cap that lets a PE pass the size Windows starts and its signatures fit in, one that holds back a PE
+    // below it or an ELF of any size, and a sum of lengths that wraps
+    #[test]
+    fn a_pe_bundle_stops_at_the_cap_and_an_elf_bundle_at_the_largest_length() {
+        assert!(check_bundle_len(MAX_PE_BUNDLE_BYTES - 10, 10, true).is_ok());
+        let refused = check_bundle_len(MAX_PE_BUNDLE_BYTES - 10, 11, true).unwrap_err();
+        assert!(
+            refused.contains(&format!("{} bytes", MAX_PE_BUNDLE_BYTES + 1)),
+            "{refused}"
+        );
+        assert!(check_bundle_len(MAX_PE_BUNDLE_BYTES, 1 << 40, false).is_ok());
+        assert!(check_bundle_len(u64::MAX, 1, false).is_err());
+    }
+
+    // Catches a bundle that fails once its partial file exists and leaves that file behind, writes an output, or
+    // changes the output of an earlier bundle
+    #[test]
+    fn a_bundle_whose_asset_copy_fails_removes_its_partial_and_keeps_the_earlier_out() {
+        let root = TempFolder::new("bundle-copy-fails");
+        let app = AssetApp::write(&root.0);
+        let runtime = root.0.join("nak.exe");
+        fs::write(&runtime, build_runtime(Some(16), false, build_plain_slot())).unwrap();
+        let out = root.0.join("app.exe");
+        write_bundle(&bundle_of(&app.one_file, &out, None, &runtime)).unwrap();
+        let earlier = fs::read(&out).unwrap();
+        let mut one_file = fs::read(&app.one_file).unwrap();
+        *one_file.last_mut().unwrap() ^= 1;
+        let changed = root.0.join("changed.nak");
+        fs::write(&changed, one_file).unwrap();
+        fs::write(app.dist.join("notes.txt"), b"plain text, changed").unwrap();
+        let failures = [
+            (
+                bundle_of(&changed, &out, None, &runtime),
+                "differ from its entry in the index the image signs",
+            ),
+            (
+                bundle_of(&app.bare, &out, Some(&app.dist), &runtime),
+                "notes.txt changed while nak-pack read the folder",
+            ),
+        ];
+        for (bundle, reason) in failures {
+            let refused = write_bundle(&bundle).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+            assert_eq!(fs::read(&out).unwrap(), earlier, "{reason}");
+            let names: Vec<_> = (fs::read_dir(&root.0).unwrap().flatten())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(names.iter().all(|name| !name.ends_with(".partial")), "{names:?}");
+        }
+    }
+
+    // Catches an `--out` inside the folder of the assets, which replaces an asset or joins the next pack, an `--assets`
+    // that is not a folder or misses a file of the index and fails only after the runtime is written, and lengths of a
+    // signed index that wrap past the cap of a bundle
+    #[test]
+    fn bundle_refuses_an_out_among_the_assets_a_wrong_folder_and_assets_past_a_file() {
+        let root = TempFolder::new("bundle-assets-refusals");
+        let app = AssetApp::write(&root.0);
+        let runtime = root.0.join("nak.exe");
+        fs::write(&runtime, build_runtime(None, false, build_plain_slot())).unwrap();
+        let out = root.0.join("app.exe");
+        let empty = root.0.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let assets_before = list_names(&app.dist);
+        let huge_index = encode_asset_index(&[AssetEntry {
+            path: "/huge.bin",
+            len: u64::MAX - 8,
+            sha256: [0; 32],
+            size: [0, 0],
+        }])
+        .unwrap();
+        let huge = root.0.join("huge.nak");
+        write_packed(&build_asset_packed(huge_index), &huge, None).unwrap();
+        let refusals = [
+            (
+                app.dist.join("app.exe"),
+                &app.bare,
+                app.dist.clone(),
+                "lies inside --assets",
+            ),
+            (
+                app.dist.join("photos").join("new").join("app.exe"),
+                &app.bare,
+                app.dist.clone(),
+                "lies inside --assets",
+            ),
+            (out.clone(), &app.bare, app.one_file.clone(), "is not a folder"),
+            (out.clone(), &app.bare, root.0.join("missing"), "is not a folder"),
+            (
+                out.clone(),
+                &app.bare,
+                empty.clone(),
+                "is missing, and the index names it",
+            ),
+            (out.clone(), &huge, empty.clone(), "take more bytes than a file holds"),
+        ];
+        for (out_path, nak, assets, reason) in refusals {
+            let refused = write_bundle(&bundle_of(nak, &out_path, Some(&assets), &runtime)).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+            assert!(!out_path.exists(), "{reason}");
+            assert_eq!(list_names(&app.dist), assets_before, "{reason}");
+            assert!(list_names(&root.0).iter().all(|name| !name.ends_with(".partial")));
+        }
+        let missing = write_bundle(&bundle_of(&app.bare, &out, Some(&empty), &runtime)).unwrap_err();
+        assert!(missing.contains(&empty.display().to_string()), "{missing}");
+    }
+
+    struct AssetApp {
+        dist: PathBuf,
+        bare: PathBuf,
+        one_file: PathBuf,
+    }
+
+    impl AssetApp {
+        fn write(root: &Path) -> Self {
+            let dist = root.join("dist");
+            fs::create_dir_all(dist.join("photos")).unwrap();
+            fs::write(dist.join("notes.txt"), b"plain text").unwrap();
+            fs::write(dist.join("photos").join("a.txt"), b"a photo").unwrap();
+            let packed = build_asset_packed(build_folder_index(&dist).unwrap());
+            let bare = root.join("app.nak");
+            let one_file = root.join("site.nak");
+            write_packed(&packed, &bare, None).unwrap();
+            write_packed(&packed, &one_file, Some(&dist)).unwrap();
+            Self { dist, bare, one_file }
+        }
+    }
+
+    fn build_asset_packed(index: Vec<u8>) -> Packed {
+        let assets_total_bytes = AssetIndex::parse(&index).unwrap().assets_total_bytes();
+        let record = AssetIndexRecord {
+            tlv_total_bytes: (TLV_HEADER_BYTES + ASSET_INDEX_RECORD_BYTES) as u32,
+            index_bytes: index.len() as u32,
+            assets_total_bytes,
+            index_sha256: Sha256::digest(&index).into(),
+        };
+        let mut tlv = TLV_TAG_ASSET_INDEX.to_le_bytes().to_vec();
+        tlv.extend_from_slice(&(ASSET_INDEX_RECORD_BYTES as u32).to_le_bytes());
+        tlv.extend_from_slice(bytemuck::bytes_of(&record));
+        let key = parse_publisher_key_file(&PUBLISHER_KEY).unwrap();
+        Packed {
+            image: sign_records(&key, &tlv),
+            symbol_table: None,
+            asset_index: Some(index),
+        }
+    }
+
+    fn list_names(folder: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut waiting = vec![folder.to_path_buf()];
+        while let Some(next) = waiting.pop() {
+            for entry in fs::read_dir(&next).unwrap().flatten() {
+                let path = entry.path();
+                names.push(path.strip_prefix(folder).unwrap().to_string_lossy().into_owned());
+                if path.is_dir() {
+                    waiting.push(path);
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    fn bundle_of(app: &Path, out: &Path, assets: Option<&Path>, runtime: &Path) -> Bundle {
+        Bundle {
+            app: app.to_path_buf(),
+            out: out.to_path_buf(),
+            assets: assets.map(Path::to_path_buf),
+            runtime: Some(runtime.to_path_buf()),
+        }
+    }
+
+    fn build_runtime(directories: Option<u32>, is_signed: bool, slot: [u8; BUNDLE_SLOT_BYTES]) -> Vec<u8> {
+        let mut bytes = vec![0x90; 0x200];
+        if let Some(directories) = directories {
+            let optional_len = 112 + 8 * directories as u16;
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[0x3C..0x40].copy_from_slice(&(PE_HEADER_AT as u32).to_le_bytes());
+            bytes[PE_HEADER_AT..PE_HEADER_AT + 4].copy_from_slice(b"PE\0\0");
+            bytes[PE_HEADER_AT + 20..PE_HEADER_AT + 22].copy_from_slice(&optional_len.to_le_bytes());
+            bytes[PE_OPTIONAL_AT..PE_OPTIONAL_AT + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+            bytes[PE_OPTIONAL_AT + 64..PE_OPTIONAL_AT + 68].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            bytes[PE_OPTIONAL_AT + 108..PE_OPTIONAL_AT + 112].copy_from_slice(&directories.to_le_bytes());
+            let entry_at = PE_OPTIONAL_AT + 112 + 4 * 8;
+            let entry = if is_signed {
+                [0x00, 0x10, 0, 0, 0x08, 0, 0, 0]
+            } else {
+                [0; 8]
+            };
+            bytes[entry_at..entry_at + 8].copy_from_slice(&entry);
+        }
+        bytes.extend_from_slice(&slot);
+        bytes.extend_from_slice(&[0x90; 0x100]);
+        bytes
+    }
+
+    fn read_runtime_slot(bundle: &[u8]) -> BundleSlot {
+        let magic = unmask_bundle_magic(BUNDLE_MAGIC_MASK);
+        let at = (bundle.windows(magic.len()))
+            .position(|window| window == magic)
+            .unwrap();
+        BundleSlot::parse(bundle[at..at + BUNDLE_SLOT_BYTES].try_into().unwrap())
     }
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
@@ -5,13 +6,14 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use ash::vk;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use winit::event_loop::EventLoop;
 
+use crate::bundle::{BundleApp, BundleStart, format_exe_stem, read_bundle_start};
 use crate::console;
 use crate::crash_report;
 use crate::data_dir::{
@@ -26,7 +28,7 @@ use crate::os::install::{
     InstallChoices, Installation, SwapGate, find_installed_exe, read_exe_path, read_installation,
 };
 use crate::os::startup::StartupTimer;
-use crate::pages::HostPage;
+use crate::pages::{HostPage, format_licenses_text};
 use crate::pins::PinStore;
 use crate::renderer::{RendererError, VulkanBase};
 use crate::sandbox;
@@ -57,17 +59,29 @@ const PRESENT_MODES: &str = "fifo, mailbox or immediate";
 const ENGINES: &str = "jit or interpreter";
 const PAGE_SIZES: &str = "a size like 1280x800";
 const SCALES: &str = "a factor from 0.25 to 10, like 1.25";
-const WINDOW_FLAGS: [FlagId; 4] = [
+const WINDOW_FLAGS: [FlagId; 5] = [
     FlagId::Present,
     FlagId::FrameLog,
     FlagId::MeasureStartup,
     FlagId::MeasureResize,
+    FlagId::DevTools,
+];
+const BUNDLE_ONLY_FLAGS: [FlagId; 2] = [FlagId::DevTools, FlagId::Licenses];
+const BUNDLE_REFUSED_FLAGS: [FlagId; 6] = [
+    FlagId::App,
+    FlagId::DataDir,
+    FlagId::Register,
+    FlagId::Unregister,
+    FlagId::Install,
+    FlagId::Uninstall,
 ];
 #[rustfmt::skip]
-const FLAGS: [Flag; 18] = [
+const FLAGS: [Flag; 20] = [
     Flag { id: FlagId::App,            name: "--app",             short_name: None,       placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "open the app in a window without the bars of nak" },
     Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
+    Flag { id: FlagId::DevTools,       name: "--devtools",        short_name: None,       placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "allow F12 to open DevTools" },
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
+    Flag { id: FlagId::Licenses,       name: "--licenses",        short_name: None,       placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print the licenses of nak, its fonts and its crates" },
     Flag { id: FlagId::Screenshot,     name: "--screenshot",      short_name: None,       placeholder: Some("<png>"),    section: "OPTIONS",     is_experimental: false, description: "write the first frame to <png>, then exit" },
     Flag { id: FlagId::Size,           name: "--size",            short_name: None,       placeholder: Some("<W>x<H>"),  section: "OPTIONS",     is_experimental: false, description: "the page size of --screenshot, 1280x800 by default" },
     Flag { id: FlagId::Scale,          name: "--scale",           short_name: None,       placeholder: Some("<factor>"), section: "OPTIONS",     is_experimental: false, description: "the display scale, the system's (1 for --screenshot)" },
@@ -90,14 +104,34 @@ pub fn run() -> ExitCode {
     let _ = read_exe_path();
     crash_report::install_panic_hook();
     let timer = StartupTimer::start();
+    let bundle = match read_bundle_start() {
+        BundleStart::Plain => None,
+        BundleStart::Bundle(app) => {
+            os::startup::set_dialog_caption(app.title.clone());
+            Some(Arc::new(app))
+        }
+        BundleStart::Damaged(text) => {
+            os::startup::set_dialog_caption(format_exe_stem().into_owned());
+            report_error(&text, true, |has_colors| {
+                let label = paint(ERROR_LABEL, ERROR_STYLE, has_colors);
+                format!("{label} {text}\n")
+            });
+            return ExitCode::FAILURE;
+        }
+    };
+    let bundle_title = bundle.as_ref().map(|app| app.title.as_str());
     let mut shows_dialog = true;
-    let result = match parse_options(env::args_os().skip(1).collect()) {
+    let result = match parse_options(env::args_os().skip(1).collect(), bundle.is_some()) {
         Ok(Action::PrintHelp) => {
-            print_text(format_help);
+            print_text(|has_colors| format_help(has_colors, bundle_title));
             return ExitCode::SUCCESS;
         }
         Ok(Action::PrintVersion) => {
-            print_text(|_| format_version() + "\n");
+            print_text(|_| format_version(bundle_title) + "\n");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Action::PrintLicenses) => {
+            print_text(|_| format_licenses_text());
             return ExitCode::SUCCESS;
         }
         Ok(Action::Register) => os::associations::register().and_then(|()| {
@@ -120,13 +154,13 @@ pub fn run() -> ExitCode {
             crash_report::set_shows_dialog(shows_dialog);
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
             let has_display_filter = unsafe { os::startup::prepare(options.name_of_gpu.is_none()) };
-            let ran = open_address(options, has_display_filter, timer);
+            let ran = open_address(options, bundle.clone(), has_display_filter, timer);
             console::finish_stderr_log();
             ran
         }
         Err(error) => {
             report_error(&error.to_string(), true, |has_colors| {
-                format_usage_error(&error, has_colors)
+                format_usage_error(&error, has_colors, bundle_title)
             });
             return ExitCode::from(USAGE_EXIT_CODE);
         }
@@ -143,7 +177,12 @@ pub fn run() -> ExitCode {
     }
 }
 
-fn open_address(mut options: Options, has_display_filter: bool, mut timer: StartupTimer) -> Result<(), String> {
+fn open_address(
+    mut options: Options,
+    bundle: Option<Arc<BundleApp>>,
+    has_display_filter: bool,
+    mut timer: StartupTimer,
+) -> Result<(), String> {
     if options.uses_interpreter {
         sandbox::request_interpreter();
     }
@@ -152,16 +191,22 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
     {
         console::start_stderr_log(stderr);
     }
-    let address = (options.address.take())
-        .map(|arg| parse_command_line_address(&arg).and_then(make_absolute))
-        .transpose()?;
+    let address = match &bundle {
+        Some(_) => Some(ViewAddress::Guest(GuestAddress::Bundle {
+            route: ROOT_ROUTE.to_owned(),
+        })),
+        None => (options.address.take())
+            .map(|arg| parse_command_line_address(&arg).and_then(make_absolute))
+            .transpose()?,
+    };
     if let Some(png_path) = &options.screenshot {
-        return run_screenshot(&options, address, png_path, has_display_filter, timer);
+        return run_screenshot(&options, address, bundle, png_path, has_display_filter, timer);
     }
     os::desktop::check_display_libraries()?;
+    let measures = options.measure_startup || options.measure_resize;
     // A nak:// address loads against the saved keys at once, so only its folder is decided before the Vulkan worker starts
     let mut early_dir = None;
-    let mut is_app_mode = options.is_app_mode;
+    let mut is_app_mode = options.is_app_mode || bundle.is_some();
     let mut shell = match address {
         None => Shell::new(View::from_page(HostPage::Home)),
         Some(ViewAddress::Page(page)) => Shell::new(View::from_page(page)),
@@ -193,6 +238,14 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
             early_dir = Some(window_dir);
             shell
         }
+        Some(ViewAddress::Guest(GuestAddress::Bundle { route })) => Shell::open_local(|net| {
+            if let Some(app) = &bundle {
+                net.local_files().hold_bundle(Arc::clone(app));
+            }
+            let view = View::open_bundle(&route, net)?;
+            timer.mark("verified");
+            Ok(view)
+        })?,
     };
     if is_app_mode {
         shell.lock_to_app();
@@ -222,37 +275,14 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
             return Err(format!("cannot open the event loop: {error}"));
         }
     };
-    let WindowDataDir { data_dir, held } =
-        early_dir.unwrap_or_else(|| resolve_window_data_dir(options.data_dir.as_deref()));
-    let exe = env::current_exe().ok();
-    let data_home = os::files::find_data_home().ok();
-    let installation = read_installation();
-    let is_installed = matches!(installation, Installation::ThisCopy { .. });
-    // An uninstall removes the folder of the installed copy, so its data does not move there
-    let exe_dir = exe.as_deref().and_then(Path::parent).filter(|_| !is_installed);
-    let find_target = |dir: &DataDir| find_move_target(dir, exe_dir, data_home.as_deref());
-    let move_target = data_dir.as_ref().and_then(find_target);
-    let mut settings = read_settings(data_dir);
-    settings.uses_system = true;
-    settings.move_target = move_target;
-    // The installed copy is the answer, and a run that measures itself stays comparable with the runs before the question
-    let measures = options.measure_startup || options.measure_resize;
-    let offer_first_run = |data_dir: Option<&DataDir>| {
-        let is_named = data_dir.filter(|_| !is_installed && !measures)?.is_named();
-        let install_dir = find_installed_exe().ok()?.parent()?.to_path_buf();
-        let install_data_dir = find_install_data_dir(data_home.as_deref())?;
-        Some(FirstRun::new(install_dir, install_data_dir, is_named))
-    };
-    if let Some(mut held) = held.filter(|_| !is_app_mode) {
-        held.first_run = offer_first_run(Some(&held.data_dir));
-        held.move_target = find_target(&held.data_dir);
-        settings.held_data_dir = Some(held);
-    } else if !settings.is_first_run_answered() && !is_app_mode {
-        settings.first_run = offer_first_run(settings.data_dir.as_ref());
-    }
-    shell.set_settings(settings);
-    if !is_app_mode {
-        shell.set_update_policy(UpdatePolicy::of_this_build(installation, measures));
+    // A bundle runs without a data folder, and it does not read the installed nak, offer the first run or check for
+    // updates
+    if bundle.is_some() {
+        shell.set_settings(read_settings(None));
+        shell.set_devtools_allowed(options.allows_devtools);
+    } else {
+        let window_dir = early_dir.unwrap_or_else(|| resolve_window_data_dir(options.data_dir.as_deref()));
+        set_window_settings(&mut shell, window_dir, is_app_mode, measures);
     }
     shell.install_wake(event_loop.create_proxy());
     if options.frame_log.is_some() {
@@ -276,16 +306,56 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
     app.take_failure().map_or(written, Err)
 }
 
+fn set_window_settings(shell: &mut Shell, window_dir: WindowDataDir, is_app_mode: bool, measures: bool) {
+    let WindowDataDir { data_dir, held } = window_dir;
+    let exe = env::current_exe().ok();
+    let data_home = os::files::find_data_home().ok();
+    let installation = read_installation();
+    let is_installed = matches!(installation, Installation::ThisCopy { .. });
+    // An uninstall removes the folder of the installed copy, so its data does not move there
+    let exe_dir = exe.as_deref().and_then(Path::parent).filter(|_| !is_installed);
+    let find_target = |dir: &DataDir| find_move_target(dir, exe_dir, data_home.as_deref());
+    let move_target = data_dir.as_ref().and_then(find_target);
+    let mut settings = read_settings(data_dir);
+    settings.uses_system = true;
+    settings.move_target = move_target;
+    // The installed copy is the answer, and a run that measures itself stays comparable with the runs before the question
+    let offer_first_run = |data_dir: Option<&DataDir>| {
+        let is_named = data_dir.filter(|_| !is_installed && !measures)?.is_named();
+        let install_dir = find_installed_exe().ok()?.parent()?.to_path_buf();
+        let install_data_dir = find_install_data_dir(data_home.as_deref())?;
+        Some(FirstRun::new(install_dir, install_data_dir, is_named))
+    };
+    if let Some(mut held) = held.filter(|_| !is_app_mode) {
+        held.first_run = offer_first_run(Some(&held.data_dir));
+        held.move_target = find_target(&held.data_dir);
+        settings.held_data_dir = Some(held);
+    } else if !settings.is_first_run_answered() && !is_app_mode {
+        settings.first_run = offer_first_run(settings.data_dir.as_ref());
+    }
+    shell.set_settings(settings);
+    if !is_app_mode {
+        shell.set_update_policy(UpdatePolicy::of_this_build(installation, measures));
+    }
+}
+
 fn run_screenshot(
     options: &Options,
     address: Option<ViewAddress>,
+    bundle: Option<Arc<BundleApp>>,
     png_path: &Path,
     has_display_filter: bool,
     mut timer: StartupTimer,
 ) -> Result<(), String> {
     let (load_sender, loads) = mpsc::channel();
     let net = NetClient::new(load_sender, WakeProxy::default());
-    let WindowDataDir { data_dir, .. } = resolve_window_data_dir(options.data_dir.as_deref());
+    let data_dir = match bundle {
+        Some(app) => {
+            net.local_files().hold_bundle(app);
+            None
+        }
+        None => resolve_window_data_dir(options.data_dir.as_deref()).data_dir,
+    };
     let mut pins = PinStore::new(data_dir.clone(), WakeProxy::default());
     let mut view = match address {
         None => View::from_page(HostPage::Home),
@@ -294,6 +364,7 @@ fn run_screenshot(
             open_guest(&path, &net, &mut timer)?
         }
         Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => View::open_remote(remote, &net, &mut pins),
+        Some(ViewAddress::Guest(GuestAddress::Bundle { route })) => View::open_bundle(&route, &net)?,
     };
     let validation = cfg!(debug_assertions);
     let name_of_gpu = options.name_of_gpu.as_deref();
@@ -400,6 +471,7 @@ fn write_frame_log(path: &Path, app: &mut App) -> Result<(), String> {
 struct Options {
     address          : Option<OsString>,
     is_app_mode      : bool,
+    allows_devtools  : bool,
     name_of_gpu      : Option<String>,
     present_mode     : Option<vk::PresentModeKHR>,
     uses_interpreter : bool,
@@ -422,6 +494,7 @@ enum Action {
     Open(Options),
     PrintHelp,
     PrintVersion,
+    PrintLicenses,
     Register,
     Unregister,
     Install,
@@ -446,6 +519,9 @@ enum UsageError {
     SizeWithoutScreenshot,
     WindowFlagWithScreenshot(&'static str),
     AppWithoutApp,
+    AddressInBundle(OsString),
+    FlagOfNak(&'static str),
+    FlagOfBundle(&'static str),
 }
 
 impl fmt::Display for UsageError {
@@ -479,6 +555,15 @@ impl fmt::Display for UsageError {
             Self::AppWithoutApp => {
                 f.write_str("--app needs the address of an app, a .nak file, a folder or a nak:// link")
             }
+            Self::AddressInBundle(arg) => write!(
+                f,
+                "this program runs the app it holds and does not open '{}'",
+                arg.display()
+            ),
+            Self::FlagOfNak(name_of_flag) => {
+                write!(f, "{name_of_flag} is an option of nak, and this program runs one app")
+            }
+            Self::FlagOfBundle(name_of_flag) => write!(f, "{name_of_flag} works only in a bundled app"),
         }
     }
 }
@@ -487,7 +572,9 @@ impl fmt::Display for UsageError {
 enum FlagId {
     App,
     DataDir,
+    DevTools,
     Help,
+    Licenses,
     Version,
     Register,
     Unregister,
@@ -523,7 +610,9 @@ impl Flag {
     }
 }
 
-fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
+// A bundle runs the one app it holds, so it refuses an address and the options that pick a data folder or change the
+// installed nak, and only a bundle takes the options that allow DevTools and print the licenses
+fn parse_options(args: Vec<OsString>, is_bundle: bool) -> Result<Action, UsageError> {
     let is_alone = args.len() == 1;
     let mut args = args.into_iter().peekable();
     let mut options = Options::default();
@@ -538,21 +627,27 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
                 Some(_) => Err(UsageError::SecondAddress(arg)),
                 None => Ok(()),
             };
-            args.by_ref()
-                .fold(slot, |result, arg| result.and(place_address(&mut options.address, arg)))
+            args.by_ref().fold(slot, |result, arg| {
+                result.and(place_address(&mut options.address, arg, is_bundle))
+            })
         } else if !is_flag(&arg) {
-            place_address(&mut options.address, arg)
+            place_address(&mut options.address, arg, is_bundle)
         } else if let Some(flag) = find_flag(&arg) {
             let value = flag.placeholder.and_then(|_| args.next_if(|next| !is_flag(next)));
             if given_flags.contains(&flag.id) {
                 Err(UsageError::RepeatedFlag(flag.name))
+            } else if !is_flag_available(flag, is_bundle) {
+                Err(match is_bundle {
+                    true => UsageError::FlagOfNak(flag.name),
+                    false => UsageError::FlagOfBundle(flag.name),
+                })
             } else {
                 given_flags.push(flag.id);
                 apply_flag(flag, value, is_alone, &mut options).map(|chosen| action = action.take().or(chosen))
             }
         } else {
             Err(UsageError::UnknownFlag {
-                suggestion: suggest_flag(&arg),
+                suggestion: suggest_flag(&arg, is_bundle),
                 arg,
             })
         };
@@ -567,6 +662,14 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
         .or_else(|| find_screenshot_conflict(&given_flags))
         .or_else(|| find_app_conflict(&options))
         .map_or(Ok(Action::Open(options)), Err)
+}
+
+fn is_flag_available(flag: &Flag, is_bundle: bool) -> bool {
+    if is_bundle {
+        !BUNDLE_REFUSED_FLAGS.contains(&flag.id)
+    } else {
+        !BUNDLE_ONLY_FLAGS.contains(&flag.id)
+    }
 }
 
 fn find_app_conflict(options: &Options) -> Option<UsageError> {
@@ -591,7 +694,10 @@ fn is_flag(arg: &OsStr) -> bool {
     arg.as_encoded_bytes().starts_with(b"-")
 }
 
-fn place_address(address: &mut Option<OsString>, arg: OsString) -> Result<(), UsageError> {
+fn place_address(address: &mut Option<OsString>, arg: OsString, is_bundle: bool) -> Result<(), UsageError> {
+    if is_bundle {
+        return Err(UsageError::AddressInBundle(arg));
+    }
     let is_unsafe = arg
         .as_encoded_bytes()
         .iter()
@@ -618,6 +724,7 @@ fn apply_flag(
     match flag.id {
         FlagId::Help => return Ok(Some(Action::PrintHelp)),
         FlagId::Version => return Ok(Some(Action::PrintVersion)),
+        FlagId::Licenses => return Ok(Some(Action::PrintLicenses)),
         FlagId::Register if is_alone => return Ok(Some(Action::Register)),
         FlagId::Unregister if is_alone => return Ok(Some(Action::Unregister)),
         FlagId::Install if is_alone => return Ok(Some(Action::Install)),
@@ -626,6 +733,7 @@ fn apply_flag(
             return Err(UsageError::SystemFlagWithArguments(flag.name));
         }
         FlagId::App => options.is_app_mode = true,
+        FlagId::DevTools => options.allows_devtools = true,
         FlagId::DataDir => options.data_dir = Some(PathBuf::from(value?)),
         FlagId::Gpu => options.name_of_gpu = Some(value?.to_string_lossy().into_owned()),
         FlagId::Present => {
@@ -703,17 +811,16 @@ fn find_flag(arg: &OsStr) -> Option<&'static Flag> {
         .find(|flag| arg == flag.name || flag.short_name.is_some_and(|short_name| arg == short_name))
 }
 
-fn suggest_flag(arg: &OsStr) -> Option<&'static str> {
+fn suggest_flag(arg: &OsStr, is_bundle: bool) -> Option<&'static str> {
     let arg = arg.to_str()?;
+    let taken = || FLAGS.iter().filter(|flag| is_flag_available(flag, is_bundle));
     // Every short flag is one edit away from -h, so a short flag is matched with its case ignored
     if arg.chars().count() == SHORT_FLAG_CHARS {
-        return FLAGS
-            .iter()
+        return taken()
             .filter_map(|flag| flag.short_name)
             .find(|short_name| short_name.eq_ignore_ascii_case(arg));
     }
-    FLAGS
-        .iter()
+    taken()
         .map(|flag| flag.name)
         .filter(|name| calculate_edit_distance(arg, name) <= MAX_SUGGESTION_DISTANCE)
         .min_by_key(|name| calculate_edit_distance(arg, name))
@@ -756,11 +863,19 @@ fn supports_colors(stream: &impl IsTerminal) -> bool {
         && env::var_os("TERM").is_none_or(|term| term != "dumb")
 }
 
-fn format_help(has_colors: bool) -> String {
-    let mut help = format!("{}\n{DESCRIPTION}\n\n{}", format_version(), format_usage(has_colors));
-    let width = FLAGS.iter().map(Flag::calculate_width).max().unwrap_or(0);
+fn format_help(has_colors: bool, bundle_title: Option<&str>) -> String {
+    let is_bundle = bundle_title.is_some();
+    let description = if is_bundle {
+        String::new()
+    } else {
+        format!("{DESCRIPTION}\n")
+    };
+    let usage = format_usage(has_colors, is_bundle);
+    let mut help = format!("{}\n{description}\n{usage}", format_version(bundle_title));
+    let shown = || FLAGS.iter().filter(|flag| is_flag_available(flag, is_bundle));
+    let width = shown().map(Flag::calculate_width).max().unwrap_or(0);
     let mut section = "";
-    for flag in &FLAGS {
+    for flag in shown() {
         if flag.section != section {
             section = flag.section;
             let _ = writeln!(help, "\n{}", paint(section, HEADING_STYLE, has_colors));
@@ -792,10 +907,13 @@ fn format_flag_row(flag: &Flag, width: usize, has_colors: bool) -> String {
     )
 }
 
-fn format_usage(has_colors: bool) -> String {
+fn format_usage(has_colors: bool, is_bundle: bool) -> String {
+    let heading = paint("USAGE", HEADING_STYLE, has_colors);
+    if is_bundle {
+        return format!("{heading}\n  {} [options]\n", format_exe_stem());
+    }
     format!(
         "{heading}\n  {ADDRESS_USAGE}\n  nak {register} | {unregister} | {install} | {uninstall}\n",
-        heading = paint("USAGE", HEADING_STYLE, has_colors),
         register = paint("--register", FLAG_STYLE, has_colors),
         unregister = paint("--unregister", FLAG_STYLE, has_colors),
         install = paint("--install", FLAG_STYLE, has_colors),
@@ -803,16 +921,24 @@ fn format_usage(has_colors: bool) -> String {
     )
 }
 
-fn format_usage_error(error: &UsageError, has_colors: bool) -> String {
+fn format_usage_error(error: &UsageError, has_colors: bool, bundle_title: Option<&str>) -> String {
+    let program = match bundle_title {
+        Some(_) => format_exe_stem(),
+        None => Cow::Borrowed("nak"),
+    };
     format!(
-        "{label} {error}\n\n{usage}\nRun 'nak --help' for every option.\n",
+        "{label} {error}\n\n{usage}\nRun '{program} --help' for every option.\n",
         label = paint(ERROR_LABEL, ERROR_STYLE, has_colors),
-        usage = format_usage(has_colors),
+        usage = format_usage(has_colors, bundle_title.is_some()),
     )
 }
 
-fn format_version() -> String {
-    format!("nak {}", format_app_version())
+fn format_version(bundle_title: Option<&str>) -> String {
+    let version = format!("nak {}", format_app_version());
+    match bundle_title {
+        Some(title) => format!("{title}\n{version}"),
+        None => version,
+    }
 }
 
 fn paint(text: &str, style: &str, has_colors: bool) -> String {
@@ -829,12 +955,19 @@ mod tests {
     use std::iter;
     use std::path::PathBuf;
 
-    use super::{Action, FLAGS, Options, PageSize, UsageError, format_help, parse_options};
+    use super::{
+        Action, BUNDLE_ONLY_FLAGS, FLAGS, Options, PageSize, UsageError, format_exe_stem, format_help,
+        format_usage_error, format_version, is_flag_available, parse_options,
+    };
 
     const MAX_HELP_COLUMNS: usize = 80;
 
     fn parse(args: &[&str]) -> Result<Action, UsageError> {
-        parse_options(args.iter().map(OsString::from).collect())
+        parse_options(args.iter().map(OsString::from).collect(), false)
+    }
+
+    fn parse_in_bundle(args: &[&str]) -> Result<Action, UsageError> {
+        parse_options(args.iter().map(OsString::from).collect(), true)
     }
 
     fn expect_options(args: &[&str]) -> Options {
@@ -1037,11 +1170,96 @@ mod tests {
         assert_eq!(find_suggestion("--gpuu"), Some("--gpu"));
     }
 
+    // Catches a help wider than a terminal of 80 columns, and a help that lists an option its program refuses or leaves
+    // out one it takes
     #[test]
-    fn every_line_of_the_help_fits_in_80_columns() {
-        for line in format_help(false).lines() {
-            assert!(line.chars().count() <= MAX_HELP_COLUMNS, "{line}");
+    fn the_help_of_nak_and_of_a_bundle_lists_the_options_each_takes_in_80_columns() {
+        for (title, is_bundle) in [(None, false), (Some("Hello"), true)] {
+            let help = format_help(false, title);
+            for line in help.lines() {
+                assert!(line.chars().count() <= MAX_HELP_COLUMNS, "{line}");
+            }
+            let rows: Vec<&str> = help.lines().filter(|line| line.starts_with("  ")).collect();
+            for flag in &FLAGS {
+                let is_listed = rows
+                    .iter()
+                    .any(|row| row.split_whitespace().any(|word| word == flag.name));
+                assert_eq!(is_listed, is_flag_available(flag, is_bundle), "{} {title:?}", flag.name);
+            }
+            assert_eq!(help.lines().next(), Some(title.unwrap_or(&format_version(None))));
         }
+    }
+
+    // Catches a bundle that opens a second app, picks a data folder, or installs or registers itself where the nak of
+    // the person goes, and a plain nak that takes the options of a bundle
+    #[test]
+    fn a_bundle_refuses_an_address_and_the_options_of_nak_and_nak_refuses_the_options_of_a_bundle() {
+        assert!(matches!(
+            parse_in_bundle(&["other.nak"]),
+            Err(UsageError::AddressInBundle(_))
+        ));
+        assert!(matches!(
+            parse_in_bundle(&["--", "nak://host/app"]),
+            Err(UsageError::AddressInBundle(_))
+        ));
+        assert!(matches!(
+            parse_in_bundle(&["a.nak", "b.nak"]),
+            Err(UsageError::AddressInBundle(arg)) if arg == "a.nak"
+        ));
+        assert!(matches!(parse_in_bundle(&["--"]), Ok(Action::Open(_))));
+        let suggest = |args: Result<Action, UsageError>| match args {
+            Err(UsageError::UnknownFlag { suggestion, .. }) => suggestion,
+            _ => panic!("the flag is unknown"),
+        };
+        assert_eq!(suggest(parse_in_bundle(&["--instal"])), None);
+        assert_eq!(suggest(parse(&["--instal"])), Some("--install"));
+        assert_eq!(suggest(parse_in_bundle(&["--licens"])), Some("--licenses"));
+        assert_eq!(suggest(parse(&["--licens"])), None);
+        for args in [
+            &["--install"][..],
+            &["--uninstall"],
+            &["--register"],
+            &["--unregister"],
+            &["--app"],
+            &["--data-dir", "profile"],
+        ] {
+            assert!(
+                matches!(parse_in_bundle(args), Err(UsageError::FlagOfNak(name)) if name == args[0]),
+                "{args:?}"
+            );
+        }
+        assert!(matches!(parse_in_bundle(&["--licenses"]), Ok(Action::PrintLicenses)));
+        assert!(matches!(parse_in_bundle(&["--version"]), Ok(Action::PrintVersion)));
+        match parse_in_bundle(&["--devtools", "--measure-startup"]) {
+            Ok(Action::Open(options)) => {
+                assert!(options.allows_devtools && options.measure_startup && options.address.is_none());
+            }
+            _ => panic!("a bundle opens its app with DevTools allowed"),
+        }
+        assert!(matches!(
+            parse_in_bundle(&["--screenshot", "page.png"]),
+            Ok(Action::Open(_))
+        ));
+        assert!(matches!(
+            parse_in_bundle(&["--devtools", "--screenshot", "page.png"]),
+            Err(UsageError::WindowFlagWithScreenshot("--devtools"))
+        ));
+        for name in ["--licenses", "--devtools"] {
+            assert!(
+                matches!(parse(&[name]), Err(UsageError::FlagOfBundle(refused)) if refused == name),
+                "{name}"
+            );
+        }
+        let Err(refused) = parse_in_bundle(&["--app"]) else {
+            panic!("a bundle refuses --app");
+        };
+        let report = format_usage_error(&refused, false, Some("Notes"));
+        let stem = format_exe_stem();
+        assert!(report.contains(&format!("\n  {stem} [options]\n")), "{report}");
+        assert!(
+            report.ends_with(&format!("Run '{stem} --help' for every option.\n")),
+            "{report}"
+        );
     }
 
     #[test]
@@ -1049,11 +1267,11 @@ mod tests {
         for (at, flag) in FLAGS.iter().enumerate() {
             assert!(FLAGS[..at].iter().all(|earlier| earlier.id != flag.id), "{}", flag.name);
             let args: Vec<&str> = iter::once(flag.name).chain(flag.placeholder.map(|_| "x")).collect();
-            assert!(
-                !matches!(parse(&args), Err(UsageError::MissingValue(_))),
-                "{}",
-                flag.name
-            );
+            let parsed = match BUNDLE_ONLY_FLAGS.contains(&flag.id) {
+                true => parse_in_bundle(&args),
+                false => parse(&args),
+            };
+            assert!(!matches!(parsed, Err(UsageError::MissingValue(_))), "{}", flag.name);
         }
     }
 }

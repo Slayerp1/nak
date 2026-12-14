@@ -14052,7 +14052,9 @@ fn read_folder_route(shell: &Shell) -> &str {
 fn read_file_route(shell: &Shell) -> &str {
     match shell.view(0).guest().unwrap().address() {
         GuestAddress::File { route, .. } => route,
-        GuestAddress::Folder { .. } | GuestAddress::Remote(_) => panic!("the guest is a local file"),
+        GuestAddress::Folder { .. } | GuestAddress::Remote(_) | GuestAddress::Bundle { .. } => {
+            panic!("the guest is a local file")
+        }
     }
 }
 
@@ -14272,6 +14274,7 @@ fn a_link_to_an_app_file_of_a_folder_loads_by_its_name_and_the_load_skips_a_file
     );
 }
 
+mod bundle_app;
 mod publisher_lifecycle;
 mod route_prefetch;
 mod update_lifecycle;

@@ -83,6 +83,14 @@ pub fn read_taskbar_app_id(window: RawWindowHandle) -> Option<String> {
     }
 }
 
+#[cfg(feature = "e2e-test")]
+pub fn read_taskbar_relaunch_command(window: RawWindowHandle) -> Option<String> {
+    match window {
+        RawWindowHandle::Win32(handle) => os::read_taskbar_relaunch_command(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
 pub fn set_transitions_disabled(window: RawWindowHandle, disabled: bool) {
     if let RawWindowHandle::Win32(handle) = window {
         os::set_transitions_disabled(handle.hwnd.get(), disabled);
@@ -116,8 +124,8 @@ pub fn check_display_libraries() -> Result<(), String> {
 
 #[cfg(windows)]
 mod os {
-    use std::env;
     use std::ffi::c_void;
+    use std::path::Path;
     use std::ptr;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +152,7 @@ mod os {
     use super::{CHANGE_CLOCK, CHANGE_ENVIRONMENT, IS_IN_SIZE_MOVE, OS_CHANGES};
     use crate::crash_report::ignore_poison;
     use crate::net::WakeProxy;
+    use crate::os::install::read_exe_path;
     use crate::scroll::{DEFAULT_WHEEL_LINES, ScrollPreferences, WheelStep};
     use crate::view::TaskbarApp;
 
@@ -279,10 +288,14 @@ mod os {
         }
     }
 
-    // The command and the name of the pinned button go before the id, which regroups the button
+    // The command and the name of the pinned button go before the id, which regroups the button. A bundle refuses an
+    // address, so its command holds the exe by itself
     pub(super) fn set_taskbar_app(hwnd: isize, app: &TaskbarApp, name: &str) {
-        let exe = env::current_exe().unwrap_or_default();
-        let command = format!("\"{}\" --app -- \"{}\"", exe.display(), app.address);
+        let exe = read_exe_path().unwrap_or(Path::new(""));
+        let command = match &app.relaunch_address {
+            Some(address) => format!("\"{}\" --app -- \"{address}\"", exe.display()),
+            None => format!("\"{}\"", exe.display()),
+        };
         let values = [
             (RELAUNCH_COMMAND_KEY, Some(command.as_str())),
             (RELAUNCH_NAME_KEY, Some(name)),
@@ -293,35 +306,12 @@ mod os {
 
     #[cfg(feature = "e2e-test")]
     pub(super) fn read_taskbar_app_id(hwnd: isize) -> Option<String> {
-        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        read_taskbar_property(hwnd, APP_ID_KEY)
+    }
 
-        let store = open_property_store(hwnd)?;
-        // @SAFETY An IPropertyStore starts with the pointer to its table of methods, in the order of PropertyStoreVtbl
-        let methods = unsafe { &**(store as *mut *const PropertyStoreVtbl) };
-        let key = PropertyKey {
-            format_id: APP_USER_MODEL_KEYS,
-            id: APP_ID_KEY,
-        };
-        let mut value = PropertyValue {
-            kind: VALUE_EMPTY,
-            reserved: [0; 3],
-            text: ptr::null_mut(),
-            rest: 0,
-        };
-        // @SAFETY The store is alive, the key outlives the call, and the call writes one value that this function owns
-        unsafe { (methods.get_value)(store, &key, &mut value) };
-        let text = (value.kind == VALUE_TEXT && !value.text.is_null()).then(|| {
-            // @SAFETY A value of text points to a NUL terminated UTF 16 string that the store allocated
-            let len = (0..).take_while(|&at| unsafe { *value.text.add(at) } != 0).count();
-            // @SAFETY The string holds `len` units before its NUL
-            let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value.text, len) });
-            // @SAFETY The store allocated the string with the task allocator, and this is its one release
-            unsafe { CoTaskMemFree(value.text.cast()) };
-            text
-        });
-        // @SAFETY SHGetPropertyStoreForWindow gave one reference, released once here
-        unsafe { (methods.release)(store) };
-        text
+    #[cfg(feature = "e2e-test")]
+    pub(super) fn read_taskbar_relaunch_command(hwnd: isize) -> Option<String> {
+        read_taskbar_property(hwnd, RELAUNCH_COMMAND_KEY)
     }
 
     pub(super) fn set_transitions_disabled(hwnd: isize, disabled: bool) {
@@ -453,6 +443,39 @@ mod os {
         true
     }
 
+    #[cfg(feature = "e2e-test")]
+    fn read_taskbar_property(hwnd: isize, id: u32) -> Option<String> {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+
+        let store = open_property_store(hwnd)?;
+        // @SAFETY An IPropertyStore starts with the pointer to its table of methods, in the order of PropertyStoreVtbl
+        let methods = unsafe { &**(store as *mut *const PropertyStoreVtbl) };
+        let key = PropertyKey {
+            format_id: APP_USER_MODEL_KEYS,
+            id,
+        };
+        let mut value = PropertyValue {
+            kind: VALUE_EMPTY,
+            reserved: [0; 3],
+            text: ptr::null_mut(),
+            rest: 0,
+        };
+        // @SAFETY The store is alive, the key outlives the call, and the call writes one value that this function owns
+        unsafe { (methods.get_value)(store, &key, &mut value) };
+        let text = (value.kind == VALUE_TEXT && !value.text.is_null()).then(|| {
+            // @SAFETY A value of text points to a NUL terminated UTF 16 string that the store allocated
+            let len = (0..).take_while(|&at| unsafe { *value.text.add(at) } != 0).count();
+            // @SAFETY The string holds `len` units before its NUL
+            let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value.text, len) });
+            // @SAFETY The store allocated the string with the task allocator, and this is its one release
+            unsafe { CoTaskMemFree(value.text.cast()) };
+            text
+        });
+        // @SAFETY SHGetPropertyStoreForWindow gave one reference, released once here
+        unsafe { (methods.release)(store) };
+        text
+    }
+
     fn open_property_store(hwnd: isize) -> Option<*mut c_void> {
         let mut store: *mut c_void = ptr::null_mut();
         // @SAFETY The HWND belongs to a live window of this thread, the identifier outlives the call, and the call writes
@@ -556,6 +579,11 @@ mod os {
 
     #[cfg(feature = "e2e-test")]
     pub(super) fn read_taskbar_app_id(_hwnd: isize) -> Option<String> {
+        None
+    }
+
+    #[cfg(feature = "e2e-test")]
+    pub(super) fn read_taskbar_relaunch_command(_hwnd: isize) -> Option<String> {
         None
     }
 

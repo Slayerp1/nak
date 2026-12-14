@@ -1,6 +1,7 @@
 //! The end-to-end tests of `nak-pack build`, of the `app_id` that `nak-pack pack` writes for an ELF without one, and of
-//! the asset index of `pack --assets` and of the one file of `--one-file`. The real binary runs cargo on temporary crates in
-//! the form of the Rust template and on the guests workspace, and signs what cargo builds.
+//! the asset index of `pack --assets`, of the one file of `--one-file` and of the exit code of a refused `bundle`. The
+//! real binary runs cargo on temporary crates in the form of the Rust template and on the guests workspace, and signs
+//! what cargo builds.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -624,6 +625,20 @@ fn pack_with_one_file_leaves_a_fifo_out_and_verify_refuses_one_without_waiting_o
         "{}",
         stderr_of(&verified)
     );
+}
+
+// Catches a refused `bundle` that exits with success or with the code of a usage error, or that leaves an output
+#[test]
+fn a_refused_bundle_exits_with_code_1_and_names_its_reason() {
+    let root = TempFolder::new("bundle-refused");
+    let output = run_nak_pack(&root.0, &["bundle", "app.nak", "--out", "app.exe", "--runtime", "."]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(
+        stderr_of(&output).contains("a folder, and nak-pack reads files"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(!root.0.join("app.exe").exists());
 }
 
 fn copy_folder(from: &Path, to: &Path) {

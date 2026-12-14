@@ -1,10 +1,9 @@
-//! Reader for bare `.nak` images and one-file `.nak` files (`[image][index][assets]`). Delimits the image from byte 0
-//! through its signed [`AssetIndexRecord`] and checks every byte range against the signed lengths before exposing the
-//! image or any asset.
+//! Reader for bare and one-file `.nak` apps (`[image][index][assets]`), whole or inside a range such as a bundle.
+//! Delimits the image via its signed [`AssetIndexRecord`] and checks every range before exposing the image or assets.
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
+use std::io;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -161,23 +160,34 @@ impl OneFileAssets {
 pub fn read_nak_file(path: &Path) -> Result<NakFile, NakFileError> {
     let canonical = fs::canonicalize(path).map_err(NakFileError::Read)?;
     let (file, metadata) = open_regular_file(&canonical).map_err(NakFileError::Read)?;
-    let file_len = metadata.len();
-    let mut image = Vec::new();
-    read_up_to(&file, HEADER_BYTES, &mut image)?;
+    let len = metadata.len();
+    read_nak_from_file(file, 0, len)
+}
+
+/// Reads the `.nak` file that lies in `file` from `offset` for `len` bytes, as `read_nak_file` reads a whole file.
+/// Every read stays inside that range, the lengths of an error count from its start, and the offsets of the assets
+/// count from the start of `file`.
+pub fn read_nak_from_file(file: File, offset: u64, len: u64) -> Result<NakFile, NakFileError> {
+    let file_len = file.metadata().map_err(NakFileError::Read)?.len();
+    let range_end = offset.checked_add(len).ok_or(NakFileError::TotalOverflow)?;
+    if range_end > file_len {
+        return Err(NakFileError::Cut {
+            expected: len,
+            actual: file_len.saturating_sub(offset),
+        });
+    }
+    let mut image = vec![0; len.min(HEADER_BYTES) as usize];
+    read_exact_at(&file, offset, &mut image).map_err(NakFileError::Read)?;
     let Some(payload_end) = calculate_payload_end(&image) else {
         return Err(NakFileError::Envelope(find_envelope_error(&image)));
     };
-    let window_end = file_len.min(payload_end + MAX_TRAILING_TLV_BYTES as u64);
-    read_up_to(&file, window_end.saturating_sub(HEADER_BYTES), &mut image)?;
-    if (image.len() as u64) < window_end {
-        return Err(NakFileError::Cut {
-            expected: window_end,
-            actual: image.len() as u64,
-        });
-    }
+    let window_end = len.min(payload_end + MAX_TRAILING_TLV_BYTES as u64);
+    image.resize(window_end as usize, 0);
+    let window = image.get_mut(HEADER_BYTES as usize..).unwrap_or_default();
+    read_exact_at(&file, offset + HEADER_BYTES, window).map_err(NakFileError::Read)?;
     let records = image.get(payload_end as usize..).unwrap_or_default();
     let Some(record) = find_asset_record(records) else {
-        let tlv_bytes = file_len.saturating_sub(payload_end);
+        let tlv_bytes = len.saturating_sub(payload_end);
         if tlv_bytes > MAX_TRAILING_TLV_BYTES as u64 {
             let tlv_bytes = usize::try_from(tlv_bytes).unwrap_or(usize::MAX);
             return Err(NakFileError::Envelope(EnvelopeError::TrailingTlvTooLarge(tlv_bytes)));
@@ -190,36 +200,30 @@ pub fn read_nak_file(path: &Path) -> Result<NakFile, NakFileError> {
         let error = EnvelopeError::TrailingTlvTooLarge(record.tlv_total_bytes as usize);
         return Err(NakFileError::Envelope(error));
     }
-    if image_len > file_len {
+    if image_len > len {
         return Err(NakFileError::Cut {
             expected: image_len,
-            actual: file_len,
+            actual: len,
         });
     }
     image.truncate(image_len as usize);
     parse_nak_envelope(&image).map_err(NakFileError::Envelope)?;
-    if file_len == image_len {
+    if len == image_len {
         return Ok(NakFile { image, assets: None });
     }
     // @SECURITY The envelope parse above holds `index_bytes` inside `MAX_ASSET_INDEX_BYTES`, which bounds the buffer below
     let region = image_len + u64::from(record.index_bytes);
     let expected = (region.checked_add(record.assets_total_bytes)).ok_or(NakFileError::TotalOverflow)?;
-    if file_len < expected {
-        return Err(NakFileError::Cut {
-            expected,
-            actual: file_len,
-        });
+    if len < expected {
+        return Err(NakFileError::Cut { expected, actual: len });
     }
-    if file_len > expected {
-        return Err(NakFileError::Trailing {
-            expected,
-            actual: file_len,
-        });
+    if len > expected {
+        return Err(NakFileError::Trailing { expected, actual: len });
     }
     let mut index = vec![0; record.index_bytes as usize];
-    read_exact_at(&file, image_len, &mut index).map_err(NakFileError::Read)?;
+    read_exact_at(&file, offset + image_len, &mut index).map_err(NakFileError::Read)?;
     let index = VerifiedAssetIndex::verify(&record, index).map_err(NakFileError::Index)?;
-    let starts = calculate_starts(index.index(), region);
+    let starts = calculate_starts(index.index(), offset + region);
     Ok(NakFile {
         image,
         assets: Some(OneFileAssets { file, index, starts }),
@@ -234,17 +238,6 @@ fn calculate_starts(parsed: AssetIndex<'_>, region: u64) -> Vec<u64> {
         offset += entry.len;
     }
     starts
-}
-
-fn read_up_to(file: &File, len: u64, out: &mut Vec<u8>) -> Result<(), NakFileError> {
-    let mut reader = file.take(len);
-    loop {
-        match reader.read_to_end(out) {
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(NakFileError::Read(error)),
-        }
-    }
 }
 
 // The end of `.data` in the file, when the header of `head` has the magic and sizes that `SectionLayout` accepts
@@ -292,12 +285,12 @@ fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         match file.seek_read(buf, offset) {
-            Ok(0) => return Err(io::Error::from(ErrorKind::UnexpectedEof)),
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
             Ok(read) => {
                 buf = buf.get_mut(read..).unwrap_or_default();
                 offset += read as u64;
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }

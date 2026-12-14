@@ -2,6 +2,7 @@
 //! Filters idle Vulkan drivers and implicit layers, raises the main thread, and times the startup stages from process birth.
 
 use std::env;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 pub use os::{lower_thread_priority, open_log_stderr, print_to_parent_console, report_failure};
@@ -19,6 +20,10 @@ const LOADER_DRIVER_VARIABLES: [&str; 5] = [
     "VK_ICD_FILENAMES",
     "VK_ADD_DRIVER_FILES",
 ];
+#[cfg(not(debug_assertions))]
+const DEFAULT_DIALOG_CAPTION: &str = "nak";
+
+static DIALOG_CAPTION: OnceLock<String> = OnceLock::new();
 
 pub struct StartupTimer {
     origin: Instant,
@@ -108,6 +113,11 @@ pub(crate) unsafe fn remove_driver_filter() {
     unsafe { env::remove_var(DRIVER_FILTER_VARIABLE) };
 }
 
+/// Names the failure dialogs of the process after the app of a bundle, set once when the start of the bundle is known.
+pub(crate) fn set_dialog_caption(caption: String) {
+    let _ = DIALOG_CAPTION.set(caption);
+}
+
 struct StageMark {
     stage: &'static str,
     ms: f64,
@@ -129,6 +139,11 @@ unsafe fn disable_implicit_vulkan_layers() {
     // @PERF Overlay DLLs that load as implicit layers cost 2 to 6 ms in vkCreateInstance, and any of the three variables
     // keeps them because a user who set one chose layers, RenderDoc included since it loads as an implicit layer
     unsafe { env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~") };
+}
+
+#[cfg(not(debug_assertions))]
+fn read_dialog_caption() -> &'static str {
+    DIALOG_CAPTION.get().map_or(DEFAULT_DIALOG_CAPTION, String::as_str)
 }
 
 #[cfg(windows)]
@@ -308,7 +323,7 @@ mod os {
     #[cfg(not(debug_assertions))]
     fn show_failure(message: &str) {
         let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
-        let caption: Vec<u16> = "nak".encode_utf16().chain([0]).collect();
+        let caption: Vec<u16> = super::read_dialog_caption().encode_utf16().chain([0]).collect();
         unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR) };
     }
 
@@ -580,12 +595,13 @@ mod os {
     #[cfg(not(debug_assertions))]
     fn show_failure(message: &str) {
         let text = format!("--text={message}");
+        let title = format!("--title={}", super::read_dialog_caption());
         let zenity = Command::new("zenity")
-            .args(["--error", "--no-markup", "--title=nak", &text])
+            .args(["--error", "--no-markup", &title, &text])
             .status();
         if zenity.is_err() {
             let _ = Command::new("kdialog")
-                .args(["--title", "nak", "--error", message])
+                .args([title.as_str(), "--error", message])
                 .status();
         }
     }

@@ -12,7 +12,7 @@ pub(crate) fn check_bar_text(text: &str) {
                 assert!(!has_delimiter, "{text:?}");
             }
             match address {
-                ViewAddress::Page(_) => {}
+                ViewAddress::Page(_) | ViewAddress::Guest(GuestAddress::Bundle { .. }) => {}
                 ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. }) => {
                     let path = path.to_str().expect("the bar reads UTF-8");
                     assert!(!is_shared_or_device_path(path), "{text:?}");

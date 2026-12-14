@@ -96,3 +96,41 @@ fn a_page_without_an_app_resolves_whole_addresses_and_refuses_the_others() {
         assert!(resolve_target(None, target).is_err(), "{target}");
     }
 }
+
+// Catches a link of a bundle that loses the route, the query or the fragment it keeps, a whole address joined under the
+// bundle, and a path of a server or a route with `//` or a dot segment that resolves
+#[test]
+fn a_target_resolves_against_the_route_of_a_bundle() {
+    let bundle = |route: &str| GuestAddress::Bundle {
+        route: route.to_owned(),
+    };
+    let current = bundle("/list?tab=2#top");
+    let base = Some((&current, ""));
+    for (target, route) in [
+        ("/gallery", "/gallery"),
+        ("#cards", "/list?tab=2#cards"),
+        ("?q", "/list?q"),
+        ("/", "/"),
+    ] {
+        assert_eq!(
+            resolve_target(base, target),
+            Ok(ResolvedTarget::Nak(bundle(route))),
+            "{target}"
+        );
+    }
+    assert_eq!(
+        resolve_target(base, "nak://h/x"),
+        Ok(ResolvedTarget::Nak(remote("nak://h/x")))
+    );
+    let server_path = resolve_target(base, "nak:/chat").unwrap_err();
+    assert!(server_path.contains("a bundled app does not have one"), "{server_path}");
+    for target in ["/a//b", "/a/../admin"] {
+        assert!(resolve_target(base, target).is_err(), "{target}");
+    }
+    let parts = RouteParts {
+        path: "/photos",
+        query: Some("page=3"),
+        fragment: None,
+    };
+    assert_eq!(resolve_route((&current, ""), parts), Some(bundle("/photos?page=3")));
+}

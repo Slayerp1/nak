@@ -1,7 +1,8 @@
 //! The end-to-end tests of the updater, of a copy beside the installed one, of the banners of a server that needs a
-//! newer nak and of app mode. Two debug builds of nak with the `e2e-test` feature, an install of the first with
-//! `--install`, windows of the installed copy and of the builds, a server on the loopback address with releases that
-//! `nak-pack` signs, and a debug build of nakd with the `e2e-test` feature.
+//! newer nak, of app mode and of a bundle. Two debug builds of nak with the `e2e-test` feature, an install of the first
+//! with `--install`, windows of the installed copy and of the builds, a server on the loopback address with releases
+//! that `nak-pack` signs, and a debug build of nakd with the `e2e-test` feature. The bundle tests also build nak and
+//! nak-pack with the release profile, whose optimizer the slot of a bundle has to pass.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -14,13 +15,18 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, Stdio};
+use std::process::{self, Child, Command, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
+
+use nak_abi::nak_file::NakHeader;
+use nak_pack::bundle_slot::{BUNDLE_MAGIC_MASK, BUNDLE_SLOT_BYTES, BundleSlot, unmask_bundle_magic};
 
 const V1: &str = "0.98.1";
 const V2: &str = "0.98.2";
@@ -36,6 +42,23 @@ const CHECK_ONLY: &str = "|install_button=0|release_page=0|check_button=1";
 const INSTALL_AND_CHECK: &str = "|install_button=1|release_page=0|check_button=1";
 const RELEASE_PAGE_AND_CHECK: &str = "|install_button=0|release_page=1|check_button=1";
 const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const INSTALLED_BYTES: &[u8] = b"the nak installed on this computer";
+const PICTURE_ASSET: &str = "nak-mark-96.png";
+const CRATES_HEADING: &str = "Licenses of the third-party crates linked into nak";
+#[cfg(unix)]
+const PROGRAM_MODE: u32 = 0o755;
+#[cfg(windows)]
+const BUNDLE_SUFFIX: &str = ".exe";
+#[cfg(not(windows))]
+const BUNDLE_SUFFIX: &str = "";
+#[cfg(windows)]
+const DATA_HOME_VARIABLE: &str = "LOCALAPPDATA";
+#[cfg(not(windows))]
+const DATA_HOME_VARIABLE: &str = "XDG_DATA_HOME";
+#[cfg(windows)]
+const INSTALLED_EXE_IN_DATA_HOME: [&str; 3] = ["Programs", "nak", "nak.exe"];
+#[cfg(not(windows))]
+const INSTALLED_EXE_IN_HOME: [&str; 3] = [".local", "bin", "nak"];
 #[cfg(target_os = "linux")]
 const FOCUS_ATTEMPTS: usize = 5;
 #[cfg(target_os = "linux")]
@@ -366,6 +389,209 @@ fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_op
     window.assert_running();
 }
 
+// Catches a slot that the optimizer of the release profile folds into the code or copies, a nak-pack whose file holds
+// the magic of the slot, a bundle that draws its app other than nak draws the same app, a bare `.nak` with `--assets`
+// that bundles into other bytes than its one file, and a plain nak of the same build that does not open its home page
+#[test]
+#[ignore = "builds nak and nak-pack with the release profile and the guests, run by hand"]
+fn a_release_bundle_draws_its_app_as_nak_draws_it_and_the_plain_nak_opens_its_home_page() {
+    let root = Root::create("bundle-release");
+    let kit = BundleKit::create(&root, build_release("nak-host"), build_release("nak-pack"));
+    assert_eq!(count_slot_magic(&fs::read(&kit.nak).unwrap()), 1);
+    assert_eq!(count_slot_magic(&fs::read(&kit.pack).unwrap()), 0);
+    let hello_exe = kit.bundle(&kit.hello, "hello", None);
+    let pictures_exe = kit.bundle(&kit.pictures_bare, "pictures", Some(&kit.dist));
+    let from_one_file = kit.bundle(&kit.pictures_one_file, "pictures-one-file", None);
+    assert_eq!(fs::read(&pictures_exe).unwrap(), fs::read(&from_one_file).unwrap());
+    for (exe, app, name) in [
+        (&hello_exe, &kit.hello, "hello"),
+        (&pictures_exe, &kit.pictures_one_file, "pictures"),
+    ] {
+        let from_nak = kit.write_screenshot(&kit.nak, Some(app.as_path()), &format!("{name}-nak"));
+        let from_bundle = kit.write_screenshot(exe, None, &format!("{name}-bundle"));
+        assert!(from_nak == from_bundle, "the screenshots of {name} differ");
+    }
+    kit.write_screenshot(&kit.nak, None, "home");
+}
+
+// Catches a bundle with a changed byte of its app that starts, a bundle cut short that starts or fails with another
+// text, a bundle that takes an address or an option of nak and touches the installed nak, the system entries or the
+// registration, `--licenses` or `--version` failing or omitting the nak line, and a plain nak taking bundle options
+#[test]
+#[ignore = "builds nak and nak-pack with the release profile and the guests, run by hand"]
+fn a_damaged_bundle_and_the_options_of_nak_fail_and_the_installed_nak_stays_as_it_was() {
+    let root = Root::create("bundle-refusals");
+    let kit = BundleKit::create(&root, build_release("nak-host"), build_release("nak-pack"));
+    let hello_exe = kit.bundle(&kit.hello, "hello", None);
+    let bytes = fs::read(&hello_exe).unwrap();
+    let code_at = read_payload_offset(&bytes) + size_of::<NakHeader>();
+    let mut changed = bytes.clone();
+    changed[code_at] ^= 0xFF;
+    let damaged = [
+        ("changed", changed, "its signature does not match its contents"),
+        (
+            "cut",
+            bytes[..bytes.len() - 1].to_vec(),
+            "This program is damaged and cannot start",
+        ),
+    ];
+    for (name, damaged_bytes, text) in damaged {
+        let exe = root.path.join(format!("{name}{BUNDLE_SUFFIX}"));
+        write_program(&exe, &damaged_bytes);
+        for args in [&[][..], &["--version"], &["--help"]] {
+            let output = kit.run(&exe, args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{name} {args:?} {stderr}");
+            assert!(stderr.contains(text), "{name} {args:?} {stderr}");
+            assert!(output.stdout.is_empty(), "{name} {args:?}");
+        }
+        assert_eq!(fs::read(&exe).unwrap(), damaged_bytes);
+    }
+
+    let installed = kit.write_installed_nak();
+    let entries = list_tree(&kit.data_home);
+    let keys = read_registration_keys();
+    let data_dir = root.path.join("picked-data").into_os_string();
+    let refusals = [
+        (vec![OsStr::new("--install")], "--install is an option of nak"),
+        (vec![OsStr::new("--uninstall")], "--uninstall is an option of nak"),
+        (vec![OsStr::new("--register")], "--register is an option of nak"),
+        (
+            vec![OsStr::new("--data-dir"), &data_dir],
+            "--data-dir is an option of nak",
+        ),
+        (vec![OsStr::new("--app")], "--app is an option of nak"),
+        (
+            vec![kit.hello.as_os_str()],
+            "this program runs the app it holds and does not open",
+        ),
+    ];
+    for (args, text) in refusals {
+        let output = kit.run(&hello_exe, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?} {stderr}");
+        assert!(stderr.contains(text), "{args:?} {stderr}");
+        assert_eq!(fs::read(&installed).unwrap(), INSTALLED_BYTES, "{args:?}");
+        assert_eq!(list_tree(&kit.data_home), entries, "{args:?}");
+        assert!(!Path::new(&data_dir).exists(), "{args:?}");
+        assert_eq!(list_tree(&kit.system_entries), Vec::<PathBuf>::new(), "{args:?}");
+        assert_eq!(read_registration_keys(), keys, "{args:?}");
+    }
+
+    let source_line = "Mozilla Public License 2.0, source at https://github.com/nak-labs/nak";
+    let licenses = kit.run(&hello_exe, &["--licenses"]);
+    assert_eq!(licenses.status.code(), Some(0));
+    let licenses = String::from_utf8_lossy(&licenses.stdout);
+    let first = licenses.lines().next().unwrap_or_default();
+    assert!(first.starts_with("nak ") && first.ends_with(source_line), "{first}");
+    let crates = licenses
+        .split_once("\nCrates\n\n")
+        .map(|(_, crates)| crates)
+        .unwrap_or_default();
+    assert!(crates.starts_with(CRATES_HEADING), "the licenses leave out the crates");
+    let version = kit.run(&hello_exe, &["--version"]);
+    assert_eq!(version.status.code(), Some(0));
+    let version = String::from_utf8_lossy(&version.stdout);
+    let lines: Vec<&str> = version.lines().collect();
+    assert!(
+        lines.len() == 2 && lines[0] == "Hello" && lines[1].starts_with("nak "),
+        "{version}"
+    );
+    let help = kit.run(&hello_exe, &["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert_eq!(help.lines().next(), Some("Hello"), "{help}");
+    assert!(help.contains("\n  hello [options]\n"), "{help}");
+    let refused = kit.run(&kit.nak, &["--licenses"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--licenses works only in a bundled app"), "{stderr}");
+}
+
+// Catches a bundle whose Shell holds a data folder, which settings, saved keys, the state of the updater and the crash
+// folder go into, and a bundle that writes into the folder that NAK_DATA_DIR names, into a nak-data folder beside its
+// exe or into the data home of nak, while a plain nak under the same environment holds the named folder, and without
+// NAK_DATA_DIR the folder in the data home
+#[test]
+#[ignore = "builds nak with the e2e-test feature and opens four windows, run by hand"]
+fn a_bundle_does_not_write_into_a_data_folder_of_nak() {
+    let root = Root::create("bundle-data");
+    let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+    let kit = BundleKit::create(
+        &root,
+        find_nak(&root.path, made.as_deref(), V1),
+        build_binary("nak-pack", None, &[]),
+    );
+    let hello_exe = kit.bundle(&kit.hello, "hello", None);
+    let portable = hello_exe.with_file_name("nak-data");
+    let named = root.path.join("named-data");
+    fs::create_dir_all(&portable).unwrap();
+    fs::create_dir_all(&named).unwrap();
+    let home_data_dir = kit.data_home.join("nak");
+    let home_folders = [
+        portable.clone(),
+        home_data_dir.clone(),
+        kit.find_installed_nak().parent().unwrap().to_path_buf(),
+    ];
+    let open = |exe: &Path, app: Option<&Path>, named: Option<&Path>, name: &str| {
+        let mut command = kit.command(exe);
+        command.env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+        if let Some(named) = named {
+            command.env("NAK_DATA_DIR", named);
+        }
+        if let Some(app) = app {
+            command.arg(app);
+        }
+        open_window(&root, name, command)
+    };
+
+    for (named, round) in [(Some(named.as_path()), "named"), (None, "unset")] {
+        let mut window = open(&hello_exe, None, named, &format!("bundle-{round}"));
+        let line = window.wait_for_line_where(|line| line.starts_with("title=Hello|"));
+        assert_eq!(find_field(&line, "data_dir"), "", "{round} {line}");
+        window.assert_running();
+        drop(window);
+        for folder in home_folders.iter().chain(named.map(Path::to_path_buf).as_ref()) {
+            assert_eq!(list_tree(folder), Vec::<PathBuf>::new(), "{round} {}", folder.display());
+        }
+        let mut window = open(&kit.nak, Some(&kit.hello), named, &format!("nak-{round}"));
+        let line = window.wait_for_line_where(|line| !find_field(line, "data_dir").is_empty());
+        let held = Path::new(find_field(&line, "data_dir"));
+        assert_eq!(held, named.unwrap_or(&home_data_dir), "{round} {line}");
+    }
+}
+
+// Catches the pinned button of a bundle whose command passes an address, which the bundle refuses, or names another
+// exe, and a window of a bundle with the bars of nak or a title with the name of nak
+#[test]
+#[ignore = "builds nak with the e2e-test feature and opens a window, run by hand"]
+fn the_pinned_button_of_a_bundle_starts_its_exe_without_an_address() {
+    let root = Root::create("bundle-taskbar");
+    let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+    let kit = BundleKit::create(
+        &root,
+        find_nak(&root.path, made.as_deref(), V1),
+        build_binary("nak-pack", None, &[]),
+    );
+    let hello_exe = kit.bundle(&kit.hello, "hello", None);
+    let mut command = kit.command(&hello_exe);
+    command.env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "bundle", command);
+    let line = window.wait_for_line_where(|line| {
+        line.starts_with("title=Hello|") && (cfg!(not(windows)) || !find_field(line, "relaunch").is_empty())
+    });
+    assert!(line.contains("|tabs=1|views=1|"), "{line}");
+    let [width, height] = parse_client_size(&line);
+    assert_eq!(parse_view_rect(&line), [0, 0, width, height], "{line}");
+    if cfg!(windows) {
+        let relaunch = find_field(&line, "relaunch");
+        let exe = relaunch.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
+        let exe = exe.unwrap_or_else(|| panic!("the command holds more than the quoted exe: {relaunch}"));
+        assert_eq!(fs::canonicalize(exe).unwrap(), fs::canonicalize(&hello_exe).unwrap());
+    }
+    window.assert_running();
+}
+
 #[cfg(windows)]
 const TARGET_SUFFIX: &str = "pc-windows-msvc";
 #[cfg(not(windows))]
@@ -493,12 +719,7 @@ impl Place {
     // The registry is only read, since an e2e build writes no registration on Windows
     fn read_system_entries(&self) -> Vec<Vec<u8>> {
         let files = SYSTEM_ENTRY_FILES.map(|name| fs::read(self.system_entries.join(name)).unwrap_or_default());
-        #[cfg(windows)]
-        let files = files.into_iter().chain(REGISTRATION_KEYS.map(|key| {
-            let output = Command::new("reg").args(["query", key, "/ve"]).output().unwrap();
-            [format!("{:?}", output.status.code()).into_bytes(), output.stdout].concat()
-        }));
-        files.into_iter().collect()
+        files.into_iter().chain(read_registration_keys()).collect()
     }
 
     fn open_updates_window(&self, root: &Root, name: &str, installs: bool) -> Window {
@@ -664,6 +885,139 @@ struct WireRow {
 }
 
 #[rustfmt::skip]
+struct BundleKit {
+    root              : PathBuf,
+    nak               : PathBuf,
+    pack              : PathBuf,
+    hello             : PathBuf,
+    pictures_bare     : PathBuf,
+    pictures_one_file : PathBuf,
+    dist              : PathBuf,
+    data_home         : PathBuf,
+    home              : PathBuf,
+    system_entries    : PathBuf,
+}
+
+impl BundleKit {
+    fn create(root: &Root, nak: PathBuf, pack: PathBuf) -> Self {
+        let key = root.path.join("publisher.key");
+        fs::write(&key, TEST_SEED).unwrap();
+        let apps = root.path.join("apps");
+        let dist = root.path.join("dist");
+        let data_home = root.path.join("data-home");
+        let home = root.path.join("home");
+        let system_entries = match SYSTEM_ENTRIES_VARIABLE == DATA_HOME_VARIABLE {
+            true => data_home.clone(),
+            false => root.path.join("system-entries"),
+        };
+        for folder in [&apps, &dist, &data_home, &home, &system_entries] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let picture = workspace.join("guests/showcase/assets").join(PICTURE_ASSET);
+        fs::copy(picture, dist.join(PICTURE_ASSET)).unwrap();
+        let hello = pack_guest(&pack, &key, "hello", &apps);
+        let pictures_bare = apps.join("pictures.nak");
+        let pictures_one_file = apps.join("site.nak");
+        pack_picture_guest(&pack, &key, &dist, &pictures_bare, false);
+        pack_picture_guest(&pack, &key, &dist, &pictures_one_file, true);
+        Self {
+            root: root.path.clone(),
+            nak,
+            pack,
+            hello,
+            pictures_bare,
+            pictures_one_file,
+            dist,
+            data_home,
+            home,
+            system_entries,
+        }
+    }
+
+    // Each bundle goes into a separate folder, which a nak-data folder beside it then belongs to
+    fn bundle(&self, app: &Path, name: &str, assets: Option<&Path>) -> PathBuf {
+        let folder = self.root.join(format!("bundle-{name}"));
+        fs::create_dir_all(&folder).unwrap();
+        let out = folder.join(format!("{name}{BUNDLE_SUFFIX}"));
+        let output = Command::new(&self.pack)
+            .arg("bundle")
+            .arg(app)
+            .arg("--out")
+            .arg(&out)
+            .arg("--runtime")
+            .arg(&self.nak)
+            .args(
+                assets
+                    .map(|assets| [OsStr::new("--assets"), assets.as_os_str()])
+                    .into_iter()
+                    .flatten(),
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        out
+    }
+
+    fn command(&self, exe: &Path) -> Command {
+        let mut command = Command::new(exe);
+        command
+            .env(DATA_HOME_VARIABLE, &self.data_home)
+            .env("HOME", &self.home)
+            .env_remove("NAK_DATA_DIR")
+            .env_remove("NAK_E2E_STATUS_LOG")
+            .env_remove("NAK_E2E_AUTO_INSTALL")
+            .env_remove("NAK_E2E_AUTO_REPLACE");
+        if SYSTEM_ENTRIES_VARIABLE != DATA_HOME_VARIABLE {
+            command.env(SYSTEM_ENTRIES_VARIABLE, &self.system_entries);
+        }
+        command
+    }
+
+    fn run<S: AsRef<OsStr>>(&self, exe: &Path, args: &[S]) -> Output {
+        self.command(exe).args(args).output().unwrap()
+    }
+
+    fn write_screenshot(&self, exe: &Path, app: Option<&Path>, name: &str) -> Vec<u8> {
+        let png = self.root.join(format!("{name}.png"));
+        let mut command = self.command(exe);
+        command
+            .arg("--screenshot")
+            .arg(&png)
+            .env("NAK_DATA_DIR", self.root.join(format!("data-{name}")));
+        if let Some(app) = app {
+            command.arg("--").arg(app);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{name} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read(png).unwrap()
+    }
+
+    fn find_installed_nak(&self) -> PathBuf {
+        #[cfg(windows)]
+        let path = INSTALLED_EXE_IN_DATA_HOME
+            .iter()
+            .fold(self.data_home.clone(), |path, part| path.join(part));
+        #[cfg(not(windows))]
+        let path = INSTALLED_EXE_IN_HOME
+            .iter()
+            .fold(self.home.clone(), |path, part| path.join(part));
+        path
+    }
+
+    fn write_installed_nak(&self) -> PathBuf {
+        let path = self.find_installed_nak();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, INSTALLED_BYTES).unwrap();
+        path
+    }
+}
+
+#[rustfmt::skip]
 #[derive(Default)]
 struct Releases {
     manifest     : Vec<u8>,
@@ -826,6 +1180,14 @@ fn find_nak(root: &Path, made: Option<&Path>, version: &str) -> PathBuf {
 }
 
 fn build_binary(package: &str, feature: Option<&str>, envs: &[(&str, &str)]) -> PathBuf {
+    build_with_profile(package, feature, envs, false)
+}
+
+fn build_release(package: &str) -> PathBuf {
+    build_with_profile(package, None, &[], true)
+}
+
+fn build_with_profile(package: &str, feature: Option<&str>, envs: &[(&str, &str)], is_release: bool) -> PathBuf {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
     let target = env::var_os("CARGO_TARGET_DIR")
         .map_or_else(|| workspace.join("target"), PathBuf::from)
@@ -840,12 +1202,14 @@ fn build_binary(package: &str, feature: Option<&str>, envs: &[(&str, &str)]) -> 
     command
         .current_dir(&workspace)
         .args(["build", "--offline", "-p", package, "--bin", bin])
+        .args(is_release.then_some("--release"))
         .args(feature.map(|feature| ["--features", feature]).into_iter().flatten())
         .env("CARGO_TARGET_DIR", &target)
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .envs(envs.iter().copied());
     assert!(command.status().unwrap().success(), "the build of {package} failed");
-    target.join("debug").join(name)
+    let profile = if is_release { "release" } else { "debug" };
+    target.join(profile).join(name)
 }
 
 fn find_field<'a>(line: &'a str, name: &str) -> &'a str {
@@ -893,6 +1257,73 @@ fn find_free_port() -> u16 {
             return port;
         }
     }
+}
+
+fn pack_picture_guest(pack: &Path, key: &Path, dist: &Path, out: &Path, is_one_file: bool) {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let status = Command::new(pack)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(workspace.join("guests").join("Cargo.toml"))
+        .args(["-p", "pictures", "--bin", "pictures_by_path", "--key"])
+        .arg(key)
+        .arg("--out")
+        .arg(out)
+        .arg("--assets")
+        .arg(dist)
+        .args(is_one_file.then_some("--one-file"))
+        .args(["--", "--offline"])
+        .env_remove("CARGO_TARGET_DIR")
+        .status()
+        .unwrap();
+    assert!(status.success(), "nak-pack build of pictures_by_path failed");
+}
+
+fn count_slot_magic(bytes: &[u8]) -> usize {
+    let magic = unmask_bundle_magic(BUNDLE_MAGIC_MASK);
+    bytes.windows(magic.len()).filter(|window| *window == magic).count()
+}
+
+fn read_payload_offset(bundle: &[u8]) -> usize {
+    let magic = unmask_bundle_magic(BUNDLE_MAGIC_MASK);
+    let at = (bundle.windows(magic.len()))
+        .position(|window| window == magic)
+        .expect("the bundle holds its slot");
+    let slot = BundleSlot::parse(bundle[at..at + BUNDLE_SLOT_BYTES].try_into().unwrap());
+    slot.payload_offset as usize
+}
+
+fn list_tree(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut waiting = vec![folder.to_path_buf()];
+    while let Some(next) = waiting.pop() {
+        for entry in fs::read_dir(&next).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                waiting.push(path.clone());
+            }
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+fn write_program(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(PROGRAM_MODE)).unwrap();
+}
+
+fn read_registration_keys() -> Vec<Vec<u8>> {
+    #[cfg(windows)]
+    let keys = REGISTRATION_KEYS.map(|key| {
+        let output = Command::new("reg").args(["query", key, "/ve"]).output().unwrap();
+        [format!("{:?}", output.status.code()).into_bytes(), output.stdout].concat()
+    });
+    #[cfg(not(windows))]
+    let keys: [Vec<u8>; 0] = [];
+    keys.to_vec()
 }
 
 fn wait_until(what: &str, is_reached: impl Fn() -> bool) {

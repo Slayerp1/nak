@@ -59,6 +59,7 @@ fn read_bar_text(text: &str) -> Read {
             ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. }) => {
                 Read::Path(path)
             }
+            ViewAddress::Guest(GuestAddress::Bundle { .. }) => panic!("the bar opened a bundled app from {text:?}"),
         },
         Err(_) => Read::Refused,
     }

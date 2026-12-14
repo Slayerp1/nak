@@ -54,6 +54,7 @@ const PAGES: [HostPage; 5] = [
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
 const CASCADIA_LICENSE: &str = include_str!("../fonts/CascadiaCode-LICENSE");
 const THIRD_PARTY_LICENSES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/THIRD_PARTY_LICENSES.zlib"));
+const SOURCE_URL: &str = "https://github.com/nak-labs/nak";
 const PAGE_PADDING: u16 = 24;
 const HEADER_GAP: u16 = 8;
 const ROW_GAP: u16 = 8;
@@ -896,6 +897,14 @@ pub fn build_copy_banner(installation: &Installation) -> Option<CopyBanner> {
     }
 }
 
+pub(crate) fn format_licenses_text() -> String {
+    format!(
+        "{}\n\nInter\n\n{INTER_LICENSE}\nCascadia Mono\n\n{CASCADIA_LICENSE}\nCrates\n\n{}\n",
+        format_source_line(),
+        read_third_party_licenses()
+    )
+}
+
 struct ShortcutGroup {
     title: &'static str,
     shortcuts: &'static [(&'static str, &'static str)],
@@ -977,6 +986,15 @@ fn format_key_groups(key: &[u8; 32]) -> String {
         .map(|group| group.iter().copied().map(char::from).collect())
         .collect();
     groups.join(" ")
+}
+
+/// The license of nak and where to get its source, the notice that MPL 2.0 section 3.2 requires for every executable
+/// copy. It is the first line of the licenses page and of `--licenses`.
+fn format_source_line() -> String {
+    format!(
+        "nak {}, Mozilla Public License 2.0, source at {SOURCE_URL}",
+        format_app_version()
+    )
 }
 
 fn write_saved_key(ui: &mut Ui<&mut LayoutSolver>, saved: &HostPin, unix_secs: u64) {
@@ -1539,6 +1557,7 @@ fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
     ui.container(page, |ui| {
         let heading = Style::new().font_size(HEADING_FONT_PX);
         let text = ui.style_text_muted().font_size(DETAIL_FONT_PX);
+        ui.text(Style::new(), &format_source_line());
         ui.text(heading, "Inter");
         ui.text(text, INTER_LICENSE);
         ui.text(heading, "Cascadia Mono");
@@ -2366,7 +2385,9 @@ mod tests {
             .collect();
         let crates = read_third_party_licenses();
         assert!(!crates.is_empty(), "the build embedded no THIRD_PARTY_LICENSES");
+        let source_line = format_source_line();
         for text in [
+            &source_line,
             "Inter",
             INTER_LICENSE,
             "Cascadia Mono",

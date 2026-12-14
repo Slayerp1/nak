@@ -1,5 +1,5 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,7 +32,7 @@ use nak_abi::wire::{
     TRANSPORT_ERR_INTEGRITY, TRANSPORT_ERR_NO_NETWORK_ORIGIN, TRANSPORT_ERR_NOT_FOUND, WIRE_OP_ACTION, WIRE_OP_QUERY,
 };
 use nak_pack::asset_index::AssetIndex;
-use nak_pack::one_file::read_nak_file;
+use nak_pack::one_file::{NakFileError, read_nak_file, read_nak_from_file};
 use nakd::{BackendOptions, Reply, Router, Server, ServerLimits};
 
 const PICTURE_PATH: &str = "photos/pattern.png";
@@ -457,6 +457,52 @@ fn one_site_reads_the_same_from_its_folder_and_its_one_file_on_the_disk_and_thro
         .map(|row| (row.op, row.path.as_str()))
         .collect();
     assert_eq!(refused, [(OP_STREAM_OPEN, "/data/world.bin")]);
+}
+
+// Catches a reader of a range that reads before its start or past its end, as the start of a bundle with a signature
+// after its app would, an asset offset that counts from the range in place of the file, a range shorter than a header
+// that passes, and an end of a range that wraps
+#[test]
+fn a_one_file_inside_a_larger_file_reads_only_from_its_range() {
+    let app = pack_one_file("one-file-range");
+    let one_file = fs::read(app.one_file()).unwrap();
+    let whole = read_nak_file(&app.one_file()).unwrap();
+    let head = vec![0x5A; 4096];
+    let tail = b"bytes after the app, such as the certificate table of a signature".repeat(8);
+    let path = app.dir.path.join("bundle.bin");
+    fs::write(&path, [&head[..], &one_file, &tail].concat()).unwrap();
+    let read_range = |offset: u64, len: u64| read_nak_from_file(File::open(&path).unwrap(), offset, len);
+    let [start, len] = [head.len() as u64, one_file.len() as u64];
+    let ranged = read_range(start, len).unwrap();
+    assert_eq!(ranged.image, whole.image);
+    let (whole_assets, ranged_assets) = (whole.assets.unwrap(), ranged.assets.unwrap());
+    assert_eq!(ranged_assets.index_bytes(), whole_assets.index_bytes());
+    for ((name, asset), (_, ranged_asset)) in whole_assets.assets().zip(ranged_assets.assets()) {
+        assert_eq!(ranged_asset.offset, asset.offset + start, "{name}");
+        let mut bytes = vec![0; asset.len as usize];
+        ranged_assets.read_exact_at(ranged_asset.offset, &mut bytes).unwrap();
+        assert_eq!(Sha256::digest(&bytes)[..], asset.sha256[..], "{name}");
+    }
+    let refusals = [
+        (read_range(start, 16), "a range shorter than a header"),
+        (read_range(start, len - 1), "a range one byte short"),
+        (read_range(start, len + 1), "a range with the first byte after the app"),
+        (
+            read_range(start, len + tail.len() as u64 + 1),
+            "a range past the end of the file",
+        ),
+        (read_range(u64::MAX, 2), "a range whose end wraps"),
+    ];
+    for (read, case) in refusals {
+        let error = read.expect_err(case);
+        let is_expected = match case {
+            "a range shorter than a header" => matches!(error, NakFileError::Envelope(_)),
+            "a range one byte short" | "a range past the end of the file" => matches!(error, NakFileError::Cut { .. }),
+            "a range with the first byte after the app" => matches!(error, NakFileError::Trailing { .. }),
+            _ => matches!(error, NakFileError::TotalOverflow),
+        };
+        assert!(is_expected, "{case} gives {error:?}");
+    }
 }
 
 // Packs the `one_file` guest with a folder of a picture, a note and a file past three stream chunks through the real

@@ -54,6 +54,18 @@ impl AddressParts {
                     fragment: parts.fragment.map(str::to_owned),
                 }
             }
+            ResolvedTarget::Nak(GuestAddress::Bundle { route }) => {
+                let parts = split_route(route);
+                Self {
+                    scheme: "",
+                    head: String::new(),
+                    units: HeadUnits::Folders,
+                    port: String::new(),
+                    path: parts.path.to_owned(),
+                    query: parts.query.map(str::to_owned),
+                    fragment: parts.fragment.map(str::to_owned),
+                }
+            }
             ResolvedTarget::External(url) => match url.strip_prefix(MAIL_SCHEME) {
                 Some(rest) => {
                     let (recipients, query) = match rest.split_once('?') {

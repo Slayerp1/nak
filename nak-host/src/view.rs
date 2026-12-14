@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::bundle::format_exe_stem;
 use crate::console::{ConsoleLog, LineKind};
 use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels};
 use crate::glyphs::{HostFonts, TextMetrics};
@@ -97,6 +98,7 @@ const MAX_LEFT_EDITS: usize = 32;
 const MIN_HOLD_US: u64 = 100_000;
 const HOLD_MARGIN_US: u64 = 40_000;
 const WINDOW_APP_ID_PREFIX: &str = "nak.app.";
+const BUNDLE_TASKBAR_TAG: &[u8] = b"bundle\0";
 const WINDOW_APP_ID_BYTES: usize = 16;
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 static NEXT_VIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -285,6 +287,7 @@ impl AppLock {
     fn holds_target(&self, target: &GuestAddress, slug: Option<&str>) -> bool {
         match (&self.address, target) {
             (GuestAddress::File { path, .. }, GuestAddress::File { path: target, .. }) => path == target,
+            (GuestAddress::Bundle { .. }, GuestAddress::Bundle { .. }) => true,
             (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: target, route }) => {
                 folder == target
                     && self.slug.as_deref().is_none_or(|locked| {
@@ -316,6 +319,7 @@ impl AppLock {
     fn holds_guest(&self, guest: &Guest) -> bool {
         match (&self.address, &guest.address) {
             (GuestAddress::File { path, .. }, GuestAddress::File { path: running, .. }) => path == running,
+            (GuestAddress::Bundle { .. }, GuestAddress::Bundle { .. }) => true,
             (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: running, .. }) => {
                 folder == running && self.slug.as_deref().is_none_or(|locked| locked == guest.slug)
             }
@@ -348,7 +352,11 @@ impl AppLock {
     // The id from the genesis key and the `app_id` of the app, or from the host and the port of a remote app until its
     // first app lands
     fn format_taskbar_id(&self) -> Option<String> {
+        // The exe of a bundle is a separate program, so its windows group apart from `nak --app` of the same app
         let identity = match (&self.genesis, &self.app_id, &self.address) {
+            (Some(genesis), Some(app_id), GuestAddress::Bundle { .. }) => {
+                [BUNDLE_TASKBAR_TAG, &genesis[..], &app_id[..]].concat()
+            }
             (Some(genesis), Some(app_id), _) => [&genesis[..], &app_id[..]].concat(),
             (_, _, GuestAddress::Remote(remote)) => remote.format_host_with_port().into_bytes(),
             _ => return None,
@@ -363,10 +371,14 @@ impl AppLock {
 }
 
 /// The taskbar button of a window in app mode, with the id that groups the windows of one app and the address that a
-/// pinned button opens again.
+/// pinned button opens again, `None` for a bundle, which a pinned button starts without one.
 pub struct TaskbarApp {
     pub id: String,
-    pub address: String,
+    #[cfg_attr(
+        all(not(windows), not(test)),
+        expect(dead_code, reason = "only Windows keeps a command that a pinned button runs")
+    )]
+    pub relaunch_address: Option<String>,
 }
 
 pub struct LoadBanner {
@@ -480,7 +492,7 @@ impl View {
         };
         let slug = (remote_load.as_ref()).map_or_else(String::new, |load| load.slug.clone());
         let route = match &address {
-            GuestAddress::File { route, .. } => route.clone(),
+            GuestAddress::File { route, .. } | GuestAddress::Bundle { route } => route.clone(),
             GuestAddress::Folder { .. } | GuestAddress::Remote(_) => ROOT_ROUTE.to_owned(),
         };
         let uses_jit = instance.uses_jit();
@@ -536,7 +548,21 @@ impl View {
                 let typed_host = typed.typed_host.clone();
                 Ok(Self::open_typed_remote(remote.clone(), typed_host, net, pins))
             }
+            ViewAddress::Guest(GuestAddress::Bundle { route }) => Self::open_bundle(route, net),
         }
+    }
+
+    pub fn open_bundle(route: &str, net: &NetClient) -> Result<Self, String> {
+        Self::load_bundle(route, net).map_err(|error| error.to_string())
+    }
+
+    pub fn open_bundle_or_failure(route: &str, net: &NetClient) -> Self {
+        Self::load_bundle(route, net).unwrap_or_else(|error| {
+            let address = GuestAddress::Bundle {
+                route: route.to_owned(),
+            };
+            Self::from_failed_load(address, error)
+        })
     }
 
     /// The folder at `path` as the origin of its files, and any other path as a `.nak` file whose assets, when it holds
@@ -614,6 +640,7 @@ impl View {
             GuestAddress::Remote(remote) => Ok(Self::open_typed_remote(remote.clone(), typed_host, net, pins)),
             GuestAddress::File { path, .. } => Self::open_file(path, ROOT_ROUTE, net),
             GuestAddress::Folder { folder, route } => Self::open_folder(folder, route, net),
+            GuestAddress::Bundle { .. } => Self::open_bundle(ROOT_ROUTE, net),
         }
     }
 
@@ -628,7 +655,7 @@ impl View {
         };
         let genesis = match &address {
             GuestAddress::Remote(remote) => remote.key().copied(),
-            GuestAddress::File { .. } | GuestAddress::Folder { .. } => None,
+            GuestAddress::File { .. } | GuestAddress::Folder { .. } | GuestAddress::Bundle { .. } => None,
         };
         let mut lock = AppLock {
             address,
@@ -669,9 +696,13 @@ impl View {
     /// or from the host and the port of a remote app until its first app lands.
     pub fn find_taskbar_app(&self) -> Option<TaskbarApp> {
         let lock = self.app_lock.as_ref()?;
+        let relaunch_address = match &lock.address {
+            GuestAddress::Bundle { .. } => None,
+            address => Some(address.format().into_owned()),
+        };
         Some(TaskbarApp {
             id: lock.taskbar_id.clone()?,
-            address: lock.address.format().into_owned(),
+            relaunch_address,
         })
     }
 
@@ -1022,6 +1053,7 @@ impl View {
             (ViewAddress::Guest(GuestAddress::File { path, .. }), _, GuestAddress::File { path: running, .. }) => {
                 path == running
             }
+            (ViewAddress::Guest(GuestAddress::Bundle { .. }), _, GuestAddress::Bundle { .. }) => true,
             (
                 ViewAddress::Guest(GuestAddress::Folder { folder, .. }),
                 Some(slug),
@@ -2447,6 +2479,11 @@ impl View {
                 self.start_load(request, net, pins)
             }
             GuestAddress::File { path, route } => self.reload_file(&path, &route, net),
+            GuestAddress::Bundle { route } => {
+                self.input = InputState::default();
+                self.focus_ring_index = None;
+                self.apply_reload(Self::load_bundle(&route, net))
+            }
             GuestAddress::Folder { folder, route } => {
                 self.input = InputState::default();
                 self.focus_ring_index = None;
@@ -3119,7 +3156,24 @@ impl View {
         };
         let mut view = Self::new(address, image, created, None, KeyStatus::File);
         if let ViewSource::Guest(guest) = &mut view.source {
-            guest.net = Some(build_local_net(net, assets, None, "", None));
+            guest.net = Some(build_local_net(net, assets.map(Arc::new), None, "", None));
+        }
+        view.set_fragment_scroll();
+        Ok(view)
+    }
+
+    // @SECURITY The image verified at the start of the bundle is verified again by `create_instance`, so every View of
+    // the bundle runs only bytes the publisher signed
+    fn load_bundle(route: &str, net: &NetClient) -> Result<Self, LoadError> {
+        let app = (net.local_files().bundle())
+            .ok_or_else(|| LoadError::File("the program does not hold an app".to_owned()))?;
+        let created = create_instance(&app.image, None)?;
+        let address = GuestAddress::Bundle {
+            route: route.to_owned(),
+        };
+        let mut view = Self::new(address, app.image.clone(), created, None, KeyStatus::File);
+        if let ViewSource::Guest(guest) = &mut view.source {
+            guest.net = Some(build_local_net(net, app.assets.clone(), None, "", None));
         }
         view.set_fragment_scroll();
         Ok(view)
@@ -3169,7 +3223,7 @@ impl View {
                     let mut view = Self::new(address, image, created, None, KeyStatus::Folder);
                     if let ViewSource::Guest(guest) = &mut view.source {
                         guest.route = guest.address.format_guest_route(slug);
-                        guest.net = Some(build_local_net(net, assets, Some(folder), slug, index));
+                        guest.net = Some(build_local_net(net, assets.map(Arc::new), Some(folder), slug, index));
                         slug.clone_into(&mut guest.slug);
                     }
                     break view;
@@ -4152,12 +4206,14 @@ impl View {
 }
 
 /// The address of a guest. The route of a file is the route of its guest, and the route of a folder is the path in the
-/// folder as a server of that folder receives it, with the query and the fragment.
+/// folder as a server of that folder receives it, with the query and the fragment. A bundle has one app, the one in the
+/// file of the program, held in memory by `LocalFiles`, so its address is the route of that app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuestAddress {
     File { path: PathBuf, route: String },
     Folder { folder: PathBuf, route: String },
     Remote(RemoteAddress),
+    Bundle { route: String },
 }
 
 impl GuestAddress {
@@ -4192,7 +4248,7 @@ impl GuestAddress {
 
     pub(crate) fn format_guest_route(&self, slug: &str) -> String {
         match self {
-            Self::File { route, .. } => route.clone(),
+            Self::File { route, .. } | Self::Bundle { route } => route.clone(),
             Self::Folder { route, .. } => {
                 let parts = split_route(route);
                 let path = strip_slug(parts.path, slug).unwrap_or(ROOT_ROUTE);
@@ -4206,6 +4262,7 @@ impl GuestAddress {
         match self {
             Self::File { path, .. } | Self::Folder { folder: path, .. } => path.to_string_lossy(),
             Self::Remote(remote) => Cow::Owned(remote.to_string()),
+            Self::Bundle { route } => Cow::Borrowed(route),
         }
     }
 
@@ -4213,6 +4270,7 @@ impl GuestAddress {
         match self {
             Self::File { path, .. } | Self::Folder { folder: path, .. } => path.to_string_lossy(),
             Self::Remote(remote) => Cow::Owned(remote.format_without_key()),
+            Self::Bundle { route } => Cow::Borrowed(route),
         }
     }
 }
@@ -4276,7 +4334,7 @@ impl Guest {
 
     pub fn remote(&self) -> Option<&RemoteAddress> {
         match &self.address {
-            GuestAddress::File { .. } | GuestAddress::Folder { .. } => None,
+            GuestAddress::File { .. } | GuestAddress::Folder { .. } | GuestAddress::Bundle { .. } => None,
             GuestAddress::Remote(remote) => Some(remote),
         }
     }
@@ -4300,6 +4358,7 @@ impl Guest {
     pub fn format_fallback_title(&self) -> Cow<'_, str> {
         match (&self.address, &self.remote_load) {
             (GuestAddress::File { path, .. }, _) => format_file_title(path),
+            (GuestAddress::Bundle { .. }, _) => format_exe_stem(),
             (GuestAddress::Folder { .. }, _) if !self.slug.is_empty() => Cow::Borrowed(&self.slug),
             (GuestAddress::Folder { folder, .. }, _) => format_file_title(folder),
             (GuestAddress::Remote(_), Some(_)) if !self.slug.is_empty() => Cow::Borrowed(&self.slug),
@@ -4723,7 +4782,7 @@ impl ViewSource {
             Self::Address { address, .. } => (ViewAddress::Guest(address.clone()), None),
             Self::Guest(guest) => {
                 let slug = match &guest.address {
-                    GuestAddress::File { .. } => None,
+                    GuestAddress::File { .. } | GuestAddress::Bundle { .. } => None,
                     GuestAddress::Folder { .. } | GuestAddress::Remote(_) => Some(guest.slug.clone()),
                 };
                 (ViewAddress::Guest(guest.address.clone()), slug)
@@ -4753,6 +4812,10 @@ impl ViewSource {
                 address: GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. },
                 ..
             } => format_file_title(path),
+            Self::Address {
+                address: GuestAddress::Bundle { .. },
+                ..
+            } => format_exe_stem(),
             Self::Page(page) => Cow::Borrowed(page.address()),
             Self::Catalog(catalog) => match &catalog.origin {
                 CatalogOrigin::Remote { remote, .. } => remote.format_host(),
@@ -4834,7 +4897,7 @@ fn find_image_file(path: &Path) -> Result<PathBuf, LoadError> {
 // gets no origin
 fn build_local_net(
     net: &NetClient,
-    assets: Option<OneFileAssets>,
+    assets: Option<Arc<OneFileAssets>>,
     folder: Option<&Path>,
     slug: &str,
     index: Option<VerifiedAssetIndex>,
@@ -4842,7 +4905,7 @@ fn build_local_net(
     let (source, index) = match (assets, folder) {
         (Some(assets), _) => {
             let index = assets.verified_index().clone();
-            (LocalSource::OneFile(Arc::new(assets)), Some(index))
+            (LocalSource::OneFile(assets), Some(index))
         }
         (None, Some(folder)) => (LocalSource::Folder(Arc::from(folder)), index),
         (None, None) => return GuestNet::new(None),

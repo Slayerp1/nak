@@ -51,6 +51,33 @@ const VERSION_KEYS: [&str; 4] = ["FileDescription", "ProductName", "InternalName
 const RT_ICON: u16 = 3;
 #[cfg(windows)]
 const RT_GROUP_ICON: u16 = 14;
+#[cfg(windows)]
+const SIGNING_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+    $rsa = [System.Security.Cryptography.RSA]::Create(2048); \
+    $request = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest('CN=NAK bundle test', $rsa, \
+    [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1); \
+    $usages = New-Object System.Security.Cryptography.OidCollection; \
+    [void]$usages.Add((New-Object System.Security.Cryptography.Oid('1.3.6.1.5.5.7.3.3'))); \
+    $request.CertificateExtensions.Add((New-Object \
+    System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension($usages, $false))); \
+    $request.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509KeyUsageExtension(\
+    [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature, $false))); \
+    $now = [DateTimeOffset]::Now; \
+    $certificate = $request.CreateSelfSigned($now.AddDays(-1), $now.AddDays(1)); \
+    $folder = $env:NAK_TEST_SIGN_FOLDER; \
+    $exe = $env:NAK_TEST_SIGN_EXE; \
+    $cer = Join-Path $folder 'test-signing.cer'; \
+    [System.IO.File]::WriteAllBytes($cer, \
+    $certificate.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)); \
+    & $env:NAK_TEST_SIGNTOOL sign /dg $folder /f $cer /fd sha256 $exe; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    $digest_path = Join-Path $folder ([System.IO.Path]::GetFileName($exe) + '.dig'); \
+    $digest = [Convert]::FromBase64String([System.IO.File]::ReadAllText($digest_path)); \
+    $signature = $rsa.SignHash($digest, [System.Security.Cryptography.HashAlgorithmName]::SHA256, \
+    [System.Security.Cryptography.RSASignaturePadding]::Pkcs1); \
+    [System.IO.File]::WriteAllText($digest_path + '.signed', [Convert]::ToBase64String($signature)); \
+    & $env:NAK_TEST_SIGNTOOL sign /di $folder $exe; \
+    exit $LASTEXITCODE";
 #[cfg(unix)]
 const PROGRAM_MODE: u32 = 0o755;
 #[cfg(windows)]
@@ -428,6 +455,53 @@ fn a_release_bundle_draws_its_app_as_nak_draws_it_and_the_plain_nak_opens_its_ho
         assert!(bundle.groups[1].is_none() && nak.groups[1].is_some());
         assert!(!bundle.icons.is_empty() && bundle.icons == nak.icons);
     }
+}
+
+// Catches a release bundle whose bytes a signature of signtool does not cover, a changed byte of the app or of the slot
+// up to the last byte of the app that a signed bundle still verifies with, a signature that keeps the bundle from
+// starting or from serving the assets of its app or changes what it draws, and an unsigned bundle that Windows takes as
+// signed
+#[cfg(windows)]
+#[test]
+#[ignore = "builds nak and nak-pack with the release profile and needs signtool of the Windows SDK, run by hand"]
+fn a_signed_bundle_verifies_to_its_untrusted_test_root_and_a_changed_byte_breaks_its_digest() {
+    use windows_sys::Win32::Foundation::{CERT_E_UNTRUSTEDROOT, TRUST_E_BAD_DIGEST, TRUST_E_NOSIGNATURE};
+
+    let root = Root::create("bundle-signed");
+    let signtool = find_signtool();
+    let kit = BundleKit::create(&root, build_release("nak-host"), build_release("nak-pack"));
+    let unsigned = kit.bundle(&kit.pictures_one_file, "pictures", None);
+    let signed = kit.bundle_as(&kit.pictures_one_file, "pictures-signed", "pictures", None);
+    sign_with_test_certificate(&signtool, &signed, &root.path.join("signing"));
+    let signed_bytes = fs::read(&signed).unwrap();
+    assert_eq!(verify_trust(&unsigned), TRUST_E_NOSIGNATURE);
+    assert_eq!(verify_trust(&signed), CERT_E_UNTRUSTEDROOT);
+    let magic = unmask_bundle_magic(BUNDLE_MAGIC_MASK);
+    let slot_at = (signed_bytes.windows(magic.len()))
+        .position(|window| window == magic)
+        .expect("the signed bundle holds its slot");
+    let slot = BundleSlot::parse(signed_bytes[slot_at..slot_at + BUNDLE_SLOT_BYTES].try_into().unwrap());
+    let payload_end = (slot.payload_offset + slot.payload_len) as usize;
+    let changed_bytes = [
+        ("start of the payload", slot.payload_offset as usize + 64),
+        ("last byte of the payload", payload_end - 1),
+        ("slot", slot_at + magic.len()),
+    ];
+    for (index, (name, at)) in changed_bytes.into_iter().enumerate() {
+        let mut changed = signed_bytes.clone();
+        changed[at] ^= 1;
+        let folder = root.path.join(format!("bundle-changed-{index}"));
+        fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join(format!("pictures{BUNDLE_SUFFIX}"));
+        fs::write(&exe, changed).unwrap();
+        assert_eq!(verify_trust(&exe), TRUST_E_BAD_DIGEST, "a changed byte of the {name}");
+    }
+    let from_unsigned = kit.write_screenshot(&unsigned, None, "pictures-unsigned");
+    let from_signed = kit.write_screenshot(&signed, None, "pictures-signed");
+    assert!(
+        from_unsigned == from_signed,
+        "the screenshots of the signed and the unsigned bundle differ"
+    );
 }
 
 // Catches a bundle with a changed byte of its app that starts, a bundle cut short that starts or fails with another
@@ -1418,6 +1492,92 @@ fn read_exe_resources(exe: &Path) -> ExeResources {
     // @SAFETY The module came from LoadLibraryExW above and is freed once
     unsafe { FreeLibrary(module) };
     ExeResources { strings, groups, icons }
+}
+
+#[cfg(windows)]
+fn find_signtool() -> PathBuf {
+    let on_path = (env::var_os("PATH").iter())
+        .flat_map(env::split_paths)
+        .map(|folder| folder.join("signtool.exe"))
+        .find(|path| path.is_file());
+    if let Some(path) = on_path {
+        return path;
+    }
+    let program_files = env::var_os("ProgramFiles(x86)").unwrap_or_default();
+    let sdk_bin = Path::new(&program_files).join("Windows Kits").join("10").join("bin");
+    let versions = fs::read_dir(&sdk_bin).into_iter().flatten().flatten();
+    let newest = versions
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let version: Option<Vec<u32>> = name.split('.').map(|part| part.parse().ok()).collect();
+            let signtool = entry.path().join("x64").join("signtool.exe");
+            version
+                .filter(|_| signtool.is_file())
+                .map(|version| (version, signtool))
+        })
+        .max_by(|left, right| left.0.cmp(&right.0));
+    let Some((_, signtool)) = newest else {
+        panic!(
+            "signtool.exe is not on PATH or under {}, so install the Windows SDK",
+            sdk_bin.display()
+        );
+    };
+    signtool
+}
+
+// The key of a code-signing certificate stays in the memory of one PowerShell process, which signs the digest that
+// `signtool` writes into `work`, without touching a certificate store or a key folder of the user
+#[cfg(windows)]
+fn sign_with_test_certificate(signtool: &Path, exe: &Path, work: &Path) {
+    fs::create_dir_all(work).unwrap();
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SIGNING_SCRIPT])
+        .env("NAK_TEST_SIGNTOOL", signtool)
+        .env("NAK_TEST_SIGN_FOLDER", work)
+        .env("NAK_TEST_SIGN_EXE", exe)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "signing {} failed\n{}\n{}",
+        exe.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+fn verify_trust(exe: &Path) -> i32 {
+    use std::mem;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::Win32::Security::WinTrust::{
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+        WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
+        WTD_STATEACTION_IGNORE, WTD_UI_NONE, WinVerifyTrust,
+    };
+
+    let wide: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: wide.as_ptr(),
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+        dwStateAction: WTD_STATEACTION_IGNORE,
+        dwProvFlags: WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // @SAFETY `data` points at `file`, which points at the NUL terminated path, and all three outlive the call. The
+    // state action does not keep a handle that a second call would have to close
+    unsafe { WinVerifyTrust(ptr::null_mut(), &mut action, (&raw mut data).cast()) }
 }
 
 fn write_program(path: &Path, bytes: &[u8]) {

@@ -1538,6 +1538,10 @@ mod tests {
     use std::{env, fs, process};
 
     use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+    use editpe::{
+        Image, ResourceData, ResourceDirectory, ResourceEntry, ResourceEntryName, ResourceTable, VersionInfo,
+        VersionStringTable,
+    };
     use miniz_oxide::deflate::compress_to_vec_zlib;
     use sha2::{Digest, Sha256};
 
@@ -1547,7 +1551,7 @@ mod tests {
         ARENA_CODE_OFFSET, ASSET_INDEX_RECORD_BYTES, AssetIndexRecord, KNOWN_MANIFEST_FLAGS, MANIFEST_PREFETCH_ROUTE,
         MAX_SYM_BYTES, MAX_TRAILING_TLV_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES,
         SIGNED_PREFIX_BYTES, SYM_HASH_BYTES, TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_KEY_CHAIN,
-        TLV_TAG_SYM_HASH, parse_nak_envelope, write_signed_message,
+        TLV_TAG_SYM_HASH, TLV_TAG_TITLE, parse_nak_envelope, write_signed_message,
     };
     use nak_abi::update::{MAX_CHANGELOG_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion, UpdateEndorsement, UpdateError};
     use nak_pack::asset_index::{AssetEntry, AssetIndex, build_folder_index, encode_asset_index};
@@ -1568,9 +1572,19 @@ mod tests {
     };
 
     const DAMAGED_PE: &str = "starts as a PE whose headers do not parse, so it is a damaged runtime";
+    const DAMAGED_RESOURCES: &str = "holds resources that do not parse, so it is a damaged runtime";
+    const CANNOT_REWRITE: &str = "holds resources that this nak-pack cannot rewrite safely";
+    const NAK_ICON_GROUPS: &[(u32, &[u32])] = &[(1, &[1, 2]), (2, &[3, 4])];
     const NOT_AFTER: u64 = 1_795_737_600;
     const PE_HEADER_AT: usize = 0x40;
     const PE_OPTIONAL_AT: usize = PE_HEADER_AT + 4 + 20;
+    const PE_FILE_ALIGNMENT: u32 = 0x200;
+    const PE_SECTION_ALIGNMENT: u32 = 0x1000;
+    const PE_HEADERS_BYTES: usize = 0x400;
+    const RT_ICON: u32 = 3;
+    const RT_GROUP_ICON: u32 = 14;
+    const RT_VERSION: u32 = 16;
+    const RT_RCDATA: u32 = 10;
     const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
     const SYMBOL_TABLE: &str = "00010000 4 nak_render\n";
     const RFC_8032_TEST_1_SECRET: [u8; 32] = [
@@ -2627,21 +2641,20 @@ mod tests {
         let app = AssetApp::write(&root.0);
         let runtime = root.0.join("nak.exe");
         fs::write(&runtime, build_runtime(Some(16), false, build_plain_slot())).unwrap();
-        let from_bare = root.0.join("from-bare.exe");
-        let from_one_file = root.0.join("from-one-file.exe");
+        let [from_bare, from_one_file] = ["from-bare", "from-one-file"].map(|folder| {
+            fs::create_dir(root.0.join(folder)).unwrap();
+            root.0.join(folder).join("app.exe")
+        });
         write_bundle(&bundle_of(&app.bare, &from_bare, Some(&app.dist), &runtime)).unwrap();
         let line = write_bundle(&bundle_of(&app.one_file, &from_one_file, None, &runtime)).unwrap();
         let one_file = fs::read(&app.one_file).unwrap();
-        let runtime_len = fs::read(&runtime).unwrap().len();
-        assert!(line.contains(&format!("{runtime_len} of the runtime")), "{line}");
         let bundle = fs::read(&from_bare).unwrap();
-        assert_eq!(bundle, fs::read(&from_one_file).unwrap());
-        assert_eq!(&bundle[runtime_len..], &one_file[..]);
+        assert!(bundle == fs::read(&from_one_file).unwrap());
         let slot = read_runtime_slot(&bundle);
-        assert_eq!(
-            (slot.payload_offset, slot.payload_len),
-            (runtime_len as u64, one_file.len() as u64)
-        );
+        let payload_at = slot.payload_offset as usize;
+        assert!(line.contains(&format!("{payload_at} of the runtime")), "{line}");
+        assert!(bundle[payload_at..] == one_file[..]);
+        assert_eq!(slot.payload_len, one_file.len() as u64);
         let checksum_at = PE_OPTIONAL_AT + 64;
         assert_eq!(&bundle[checksum_at..checksum_at + 4], &[0; 4]);
     }
@@ -2806,8 +2819,9 @@ mod tests {
             write_bundle(&bundle_of(&app.one_file, &root.0.join("edge.exe"), None, &edge)).unwrap();
         }
 
+        // Four directories end before the Certificate Table, and the `.data` header stands where directory 4 would be
         let few_directories = root.0.join("four-directories.exe");
-        fs::write(&few_directories, build_runtime(Some(4), true, build_plain_slot())).unwrap();
+        fs::write(&few_directories, build_runtime(Some(4), false, build_plain_slot())).unwrap();
         let from_few = root.0.join("from-four-directories.exe");
         write_bundle(&bundle_of(&app.one_file, &from_few, None, &few_directories)).unwrap();
         let checksum_at = PE_OPTIONAL_AT + 64;
@@ -2921,6 +2935,306 @@ mod tests {
         assert!(missing.contains(&empty.display().to_string()), "{missing}");
     }
 
+    // Catches a PE bundle that keeps the version info of nak beside the new one, a title, an internal name or an
+    // original file name that does not follow the app and `--out`, `.exe` kept in the internal name, a file icon of nak
+    // left in the bundle, an icon of group 1 lost or changed, and a payload that does not start at the end of the
+    // edited runtime
+    #[test]
+    fn a_pe_bundle_takes_the_title_of_its_app_and_drops_the_file_icon_of_nak() {
+        let root = TempFolder::new("bundle-resources");
+        let runtime = root.0.join("nak.exe");
+        let runtime_bytes = build_runtime(Some(16), false, build_plain_slot());
+        fs::write(&runtime, &runtime_bytes).unwrap();
+        let titled = root.0.join("notes.nak");
+        write_titled_app(&titled, "Notes Ωmega");
+        let untitled = root.0.join("plain.nak");
+        fs::write(&untitled, build_image(None)).unwrap();
+        let apps = [
+            (&titled, "notes.exe", "Notes Ωmega", "notes"),
+            (&untitled, "Plain App.EXE", "Plain App", "Plain App"),
+        ];
+        for (app, out_name, title, internal_name) in apps {
+            let out = root.0.join(out_name);
+            write_bundle(&bundle_of(app, &out, None, &runtime)).unwrap();
+            let bundle = fs::read(&out).unwrap();
+            let resources = read_resources(&bundle);
+            assert_eq!(resources.icons, [1, 2], "{out_name}");
+            assert_eq!(resources.groups, [1], "{out_name}");
+            assert_eq!(resources.languages, [1033], "{out_name}");
+            let read_string = |key: &str| {
+                (resources.strings.iter())
+                    .find(|(name, _)| name == key)
+                    .map(|(_, text)| text.as_str())
+            };
+            assert_eq!(read_string("FileDescription"), Some(title));
+            assert_eq!(read_string("ProductName"), Some(title));
+            assert_eq!(read_string("InternalName"), Some(internal_name));
+            assert_eq!(read_string("OriginalFilename"), Some(out_name));
+            assert_eq!(read_string("FileVersion"), Some("0.1.0"));
+            for id in [1, 2] {
+                assert_eq!(read_icon_bytes(&bundle, id), read_icon_bytes(&runtime_bytes, id));
+            }
+            let slot = read_runtime_slot(&bundle);
+            let payload_at = slot.payload_offset as usize;
+            assert_eq!(&bundle[payload_at..], &fs::read(app).unwrap()[..]);
+            assert_eq!(payload_at + slot.payload_len as usize, bundle.len());
+        }
+
+        let shared_runtime = root.0.join("shared-icon.exe");
+        let shared = build_nak_resources(&[(1, &[1, 2]), (2, &[2, 3])], true);
+        let shared_bytes = build_pe_runtime(16, false, build_plain_slot(), PeLayout::new(Some(&shared)));
+        fs::write(&shared_runtime, &shared_bytes).unwrap();
+        let out = root.0.join("shared.exe");
+        write_bundle(&bundle_of(&titled, &out, None, &shared_runtime)).unwrap();
+        let bundle = fs::read(&out).unwrap();
+        let resources = read_resources(&bundle);
+        assert_eq!((resources.icons, resources.groups), (vec![1, 2], vec![1]));
+        assert_eq!(read_icon_bytes(&bundle, 2), read_icon_bytes(&shared_bytes, 2));
+    }
+
+    // Catches a PE without the resources of nak written as a bundle that cannot start or that keeps the file icon of
+    // nak, a malformed icon group taken as one, a damaged resource section handed to `editpe`, which panics or shifts
+    // the sections after `.rsrc`, a `.rsrc` whose new size crosses the address of a section above it, an icon kept as an
+    // empty table, a refusal that touches an earlier `--out`, a `.rsrc` at the end whose directory grows inside its
+    // spare bytes refused, a title or a file name whose UTF-16 form is the magic of the slot, and a runtime whose only
+    // magic sits in a version string the edit replaces reported as such a title
+    #[test]
+    fn bundle_refuses_a_pe_without_the_resources_of_nak_and_a_title_that_writes_the_magic() {
+        let root = TempFolder::new("bundle-resource-refusals");
+        let plain = root.0.join("plain.nak");
+        fs::write(&plain, build_image(None)).unwrap();
+        let out = root.0.join("app.exe");
+        let pe_of = |layout: PeLayout| build_pe_runtime(16, false, build_plain_slot(), layout);
+        let nak_with = |groups: &[(u32, &[u32])], has_strings: bool| build_nak_resources(groups, has_strings);
+        let mut missing_icon = nak_with(&[(1, &[1, 2])], true);
+        (missing_icon.root_mut().get_mut(ResourceEntryName::ID(RT_ICON)))
+            .and_then(ResourceEntry::as_table_mut)
+            .unwrap()
+            .remove(ResourceEntryName::ID(2));
+        let mut cursor_group = nak_with(NAK_ICON_GROUPS, true);
+        edit_group(&mut cursor_group, 1, |bytes| bytes[2] = 2);
+        let mut cut_group = nak_with(NAK_ICON_GROUPS, true);
+        edit_group(&mut cut_group, 2, |bytes| bytes.truncate(bytes.len() - 1));
+        let mut without_raw = build_runtime(Some(16), false, build_plain_slot());
+        let rsrc_header = PE_OPTIONAL_AT + 112 + 16 * 8 + 40;
+        without_raw[rsrc_header + 20..rsrc_header + 24].fill(0);
+        let mut past_raw = build_runtime(Some(16), false, build_plain_slot());
+        let raw_len = u32::from_le_bytes(past_raw[rsrc_header + 16..rsrc_header + 20].try_into().unwrap());
+        let size_at = PE_OPTIONAL_AT + 112 + 2 * 8 + 4;
+        past_raw[size_at..size_at + 4].copy_from_slice(&(raw_len + 1).to_le_bytes());
+        let without_file_icon = nak_with(&[(1, &[1, 2])], true);
+        let mut empty_icon = nak_with(&[(1, &[1, 2])], true);
+        (empty_icon.root_mut().get_mut(ResourceEntryName::ID(RT_ICON)))
+            .and_then(ResourceEntry::as_table_mut)
+            .unwrap()
+            .insert(ResourceEntryName::ID(2), ResourceEntry::Table(ResourceTable::default()));
+        let mut slot_in_strings = nak_with(NAK_ICON_GROUPS, true);
+        let mut info = slot_in_strings.get_version_info().unwrap().unwrap();
+        let slot_text: String = (build_plain_slot().as_chunks::<2>().0.iter())
+            .map(|pair| char::from_u32(u32::from(u16::from_le_bytes(*pair))).unwrap())
+            .collect();
+        info.strings[0].strings.insert("FileDescription".to_owned(), slot_text);
+        slot_in_strings.remove_version_info().unwrap();
+        slot_in_strings.set_version_info(&info).unwrap();
+        let long_title = root.0.join("long.nak");
+        write_titled_app(&long_title, &"Long title ".repeat(11));
+        let near_page = build_resources_of_size(&without_file_icon, PE_SECTION_ALIGNMENT - 0x40);
+        let measure = root.0.join("measure");
+        fs::create_dir(&measure).unwrap();
+        let measure_runtime = measure.join("rsrc-last.exe");
+        let last_layout = PeLayout {
+            has_reloc: false,
+            ..PeLayout::new(Some(&near_page))
+        };
+        fs::write(&measure_runtime, pe_of(last_layout)).unwrap();
+        write_bundle(&bundle_of(
+            &long_title,
+            &measure.join("app.exe"),
+            None,
+            &measure_runtime,
+        ))
+        .unwrap();
+        let read_raw_len =
+            |bytes: &[u8]| u32::from_le_bytes(bytes[rsrc_header + 16..rsrc_header + 20].try_into().unwrap());
+        let grown_raw = read_raw_len(&fs::read(measure.join("app.exe")).unwrap());
+        let near_raw = read_raw_len(&pe_of(PeLayout::new(Some(&near_page))));
+        assert!(near_raw == PE_SECTION_ALIGNMENT && grown_raw > near_raw);
+        let runtimes = [
+            (
+                "without-resources",
+                pe_of(PeLayout::new(None)),
+                "is a PE without resources",
+            ),
+            (
+                "without-strings",
+                pe_of(PeLayout::new(Some(&nak_with(NAK_ICON_GROUPS, false)))),
+                "without the version strings of nak",
+            ),
+            (
+                "without-group-1",
+                pe_of(PeLayout::new(Some(&nak_with(&[(2, &[3, 4])], true)))),
+                "without icon group 1 and its icons",
+            ),
+            (
+                "missing-icon",
+                pe_of(PeLayout::new(Some(&missing_icon))),
+                "without icon group 1 and its icons",
+            ),
+            (
+                "empty-group-1",
+                pe_of(PeLayout::new(Some(&nak_with(&[(1, &[])], true)))),
+                "without icon group 1 and its icons",
+            ),
+            (
+                "cursor-group-1",
+                pe_of(PeLayout::new(Some(&cursor_group))),
+                "without icon group 1 and its icons",
+            ),
+            (
+                "empty-group-2",
+                pe_of(PeLayout::new(Some(&nak_with(&[(1, &[1, 2]), (2, &[])], true)))),
+                DAMAGED_RESOURCES,
+            ),
+            ("cut-group-2", pe_of(PeLayout::new(Some(&cut_group))), DAMAGED_RESOURCES),
+            ("without-raw", without_raw, DAMAGED_RESOURCES),
+            ("past-raw", past_raw, DAMAGED_RESOURCES),
+            (
+                "shrinks",
+                pe_of(PeLayout {
+                    rsrc_spare: 0x800,
+                    ..PeLayout::new(Some(&without_file_icon))
+                }),
+                CANNOT_REWRITE,
+            ),
+            (
+                "full-headers",
+                pe_of(PeLayout {
+                    headers_bytes: PE_OPTIONAL_AT + 112 + 16 * 8 + 3 * 40,
+                    ..PeLayout::new(Some(&without_file_icon))
+                }),
+                CANNOT_REWRITE,
+            ),
+            (
+                "crosses-next",
+                pe_of(PeLayout {
+                    rsrc_spare: grown_raw - near_raw,
+                    ..PeLayout::new(Some(&near_page))
+                }),
+                CANNOT_REWRITE,
+            ),
+            (
+                "crosses-bss",
+                pe_of(PeLayout {
+                    has_bss: true,
+                    ..last_layout
+                }),
+                CANNOT_REWRITE,
+            ),
+            (
+                "empty-icon",
+                pe_of(PeLayout::new(Some(&empty_icon))),
+                "without icon group 1 and its icons",
+            ),
+            (
+                "slot-in-strings",
+                build_pe_runtime(
+                    16,
+                    false,
+                    [0x90; BUNDLE_SLOT_BYTES],
+                    PeLayout::new(Some(&slot_in_strings)),
+                ),
+                "does not hold the slot of a bundle",
+            ),
+        ];
+        let earlier = b"an earlier bundle".as_slice();
+        fs::write(&out, earlier).unwrap();
+        let assert_refused = |runtime: &Path, nak: &Path, out: &Path, reason: &str| {
+            let refused = write_bundle(&bundle_of(nak, out, None, runtime)).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+            let names = list_names(&root.0);
+            assert!(names.iter().all(|name| !name.ends_with(".partial")), "{names:?}");
+        };
+        for (name, bytes, reason) in runtimes {
+            let runtime = root.0.join(format!("{name}.exe"));
+            fs::write(&runtime, bytes).unwrap();
+            assert_refused(&runtime, &long_title, &out, reason);
+            assert!(fs::read(&out).unwrap() == earlier, "{name}");
+        }
+
+        let last = root.0.join("rsrc-last.exe");
+        let last_bytes = pe_of(PeLayout {
+            rsrc_spare: 0x800,
+            has_reloc: false,
+            ..PeLayout::new(Some(&without_file_icon))
+        });
+        fs::write(&last, &last_bytes).unwrap();
+        write_bundle(&bundle_of(&long_title, &out, None, &last)).unwrap();
+        let bundle = fs::read(&out).unwrap();
+        let slot = read_runtime_slot(&bundle);
+        assert!(slot.payload_offset <= last_bytes.len() as u64);
+        assert_eq!(slot.payload_offset + slot.payload_len, bundle.len() as u64);
+        let resources = read_resources(&bundle[..slot.payload_offset as usize]);
+        assert!(
+            resources
+                .strings
+                .contains(&("ProductName".to_owned(), "Long title ".repeat(11)))
+        );
+
+        let grows = root.0.join("grows.exe");
+        let grows_bytes = pe_of(PeLayout::new(Some(&without_file_icon)));
+        fs::write(&grows, &grows_bytes).unwrap();
+        write_bundle(&bundle_of(&long_title, &out, None, &grows)).unwrap();
+        let bundle = fs::read(&out).unwrap();
+        let slot = read_runtime_slot(&bundle);
+        assert!(slot.payload_offset > grows_bytes.len() as u64);
+        assert_eq!(read_resources(&bundle[..slot.payload_offset as usize]).groups, [1]);
+
+        let magic = unmask_bundle_magic(BUNDLE_MAGIC_MASK);
+        let magic_name: String = (magic.as_chunks::<2>().0.iter())
+            .map(|pair| char::from_u32(u32::from(u16::from_le_bytes(*pair))).unwrap())
+            .collect();
+        let magic_app = root.0.join("magic.nak");
+        write_titled_app(&magic_app, &magic_name);
+        let runtime = root.0.join("nak.exe");
+        fs::write(&runtime, build_runtime(Some(16), false, build_plain_slot())).unwrap();
+        let magic_out = root.0.join(format!("{magic_name}.exe"));
+        let magic_text = "the title of";
+        assert_refused(&runtime, &magic_app, &out, magic_text);
+        assert_refused(&runtime, &plain, &magic_out, magic_text);
+        assert!(!magic_out.exists());
+    }
+
+    // The PE64 of `build_pe_runtime` holds `.data` with the slot, `.rsrc` with `resources` and `rsrc_spare` raw bytes
+    // after them, then `.reloc` when `has_reloc` is set, and its section data starts at `headers_bytes`
+    #[rustfmt::skip]
+    #[derive(Clone, Copy)]
+    struct PeLayout<'a> {
+        resources     : Option<&'a ResourceDirectory>,
+        rsrc_spare    : u32,
+        has_reloc     : bool,
+        has_bss       : bool,
+        headers_bytes : usize,
+    }
+
+    impl<'a> PeLayout<'a> {
+        fn new(resources: Option<&'a ResourceDirectory>) -> Self {
+            PeLayout {
+                resources,
+                rsrc_spare: 0,
+                has_reloc: true,
+                has_bss: false,
+                headers_bytes: PE_HEADERS_BYTES,
+            }
+        }
+    }
+
+    struct BundleResources {
+        icons: Vec<u32>,
+        groups: Vec<u32>,
+        strings: Vec<(String, String)>,
+        languages: Vec<u32>,
+    }
+
     struct AssetApp {
         dist: PathBuf,
         bare: PathBuf,
@@ -2987,27 +3301,229 @@ mod tests {
     }
 
     fn build_runtime(directories: Option<u32>, is_signed: bool, slot: [u8; BUNDLE_SLOT_BYTES]) -> Vec<u8> {
-        let mut bytes = vec![0x90; 0x200];
-        if let Some(directories) = directories {
-            let optional_len = 112 + 8 * directories as u16;
-            bytes[..2].copy_from_slice(b"MZ");
-            bytes[0x3C..0x40].copy_from_slice(&(PE_HEADER_AT as u32).to_le_bytes());
-            bytes[PE_HEADER_AT..PE_HEADER_AT + 4].copy_from_slice(b"PE\0\0");
-            bytes[PE_HEADER_AT + 20..PE_HEADER_AT + 22].copy_from_slice(&optional_len.to_le_bytes());
-            bytes[PE_OPTIONAL_AT..PE_OPTIONAL_AT + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
-            bytes[PE_OPTIONAL_AT + 64..PE_OPTIONAL_AT + 68].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-            bytes[PE_OPTIONAL_AT + 108..PE_OPTIONAL_AT + 112].copy_from_slice(&directories.to_le_bytes());
-            let entry_at = PE_OPTIONAL_AT + 112 + 4 * 8;
-            let entry = if is_signed {
-                [0x00, 0x10, 0, 0, 0x08, 0, 0, 0]
-            } else {
-                [0; 8]
-            };
-            bytes[entry_at..entry_at + 8].copy_from_slice(&entry);
+        match directories {
+            Some(directories) => {
+                let resources = build_nak_resources(NAK_ICON_GROUPS, true);
+                build_pe_runtime(directories, is_signed, slot, PeLayout::new(Some(&resources)))
+            }
+            None => [&[0x90; 0x200][..], &slot, &[0x90; 0x100]].concat(),
         }
-        bytes.extend_from_slice(&slot);
-        bytes.extend_from_slice(&[0x90; 0x100]);
+    }
+
+    fn build_pe_runtime(directories: u32, is_signed: bool, slot: [u8; BUNDLE_SLOT_BYTES], layout: PeLayout) -> Vec<u8> {
+        let rsrc_va = 2 * PE_SECTION_ALIGNMENT;
+        let rsrc = layout.resources.map(|resources| {
+            let mut bytes = resources.build(rsrc_va);
+            let raw_len = (bytes.len() as u32).next_multiple_of(PE_FILE_ALIGNMENT) + layout.rsrc_spare;
+            bytes.resize(raw_len as usize, 0);
+            (resources.size(), bytes)
+        });
+        let mut data = slot.to_vec();
+        data.resize(PE_FILE_ALIGNMENT as usize, 0x90);
+        let mut sections = vec![(*b".data\0\0\0", data.len() as u32, data)];
+        if let Some((size, bytes)) = &rsrc {
+            sections.push((*b".rsrc\0\0\0", *size, bytes.clone()));
+        }
+        if layout.has_reloc {
+            sections.push((
+                *b".reloc\0\0",
+                PE_FILE_ALIGNMENT,
+                vec![0x11; PE_FILE_ALIGNMENT as usize],
+            ));
+        }
+        if layout.has_bss {
+            sections.push((*b".bss\0\0\0\0", PE_SECTION_ALIGNMENT, Vec::new()));
+        }
+        let optional_len = 112 + 8 * directories as usize;
+        let mut bytes = vec![0; layout.headers_bytes];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3C..0x40].copy_from_slice(&(PE_HEADER_AT as u32).to_le_bytes());
+        bytes[PE_HEADER_AT..PE_HEADER_AT + 4].copy_from_slice(b"PE\0\0");
+        bytes[PE_HEADER_AT + 4..PE_HEADER_AT + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[PE_HEADER_AT + 6..PE_HEADER_AT + 8].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        bytes[PE_HEADER_AT + 20..PE_HEADER_AT + 22].copy_from_slice(&(optional_len as u16).to_le_bytes());
+        write_u32_at(&mut bytes, PE_OPTIONAL_AT, 0x20B);
+        write_u32_at(&mut bytes, PE_OPTIONAL_AT + 32, PE_SECTION_ALIGNMENT);
+        write_u32_at(&mut bytes, PE_OPTIONAL_AT + 36, PE_FILE_ALIGNMENT);
+        write_u32_at(&mut bytes, PE_OPTIONAL_AT + 60, layout.headers_bytes as u32);
+        write_u32_at(&mut bytes, PE_OPTIONAL_AT + 64, 0x1234_5678);
+        write_u32_at(&mut bytes, PE_OPTIONAL_AT + 108, directories);
+        if let Some((size, _)) = rsrc.as_ref().filter(|_| directories > 2) {
+            write_u32_at(&mut bytes, PE_OPTIONAL_AT + 112 + 2 * 8, rsrc_va);
+            write_u32_at(&mut bytes, PE_OPTIONAL_AT + 112 + 2 * 8 + 4, *size);
+        }
+        if is_signed && directories > 4 {
+            write_u32_at(&mut bytes, PE_OPTIONAL_AT + 112 + 4 * 8, 0x1000);
+            write_u32_at(&mut bytes, PE_OPTIONAL_AT + 112 + 4 * 8 + 4, 8);
+        }
+        let mut raw_at = layout.headers_bytes as u32;
+        let mut virtual_at = PE_SECTION_ALIGNMENT;
+        for (index, (name, virtual_len, data)) in sections.iter().enumerate() {
+            let at = PE_OPTIONAL_AT + optional_len + index * 40;
+            bytes[at..at + 8].copy_from_slice(name);
+            write_u32_at(&mut bytes, at + 8, *virtual_len);
+            write_u32_at(&mut bytes, at + 12, virtual_at);
+            write_u32_at(&mut bytes, at + 16, data.len() as u32);
+            write_u32_at(&mut bytes, at + 20, if data.is_empty() { 0 } else { raw_at });
+            write_u32_at(&mut bytes, at + 36, 0x4000_0040);
+            raw_at += data.len() as u32;
+            virtual_at += virtual_len.next_multiple_of(PE_SECTION_ALIGNMENT);
+        }
+        write_u32_at(&mut bytes, PE_OPTIONAL_AT + 56, virtual_at);
+        for (_, _, data) in &sections {
+            bytes.extend_from_slice(data);
+        }
         bytes
+    }
+
+    fn build_resources_of_size(resources: &ResourceDirectory, size: u32) -> ResourceDirectory {
+        let mut filler_len = 0;
+        loop {
+            let mut data = ResourceData::default();
+            data.set_data(vec![0x5A; filler_len]);
+            let mut languages = ResourceTable::default();
+            languages.insert(ResourceEntryName::ID(0), ResourceEntry::Data(data));
+            let mut names = ResourceTable::default();
+            names.insert(ResourceEntryName::ID(1), ResourceEntry::Table(languages));
+            let mut sized = resources.clone();
+            sized
+                .root_mut()
+                .insert(ResourceEntryName::ID(RT_RCDATA), ResourceEntry::Table(names));
+            if sized.size() >= size {
+                return sized;
+            }
+            filler_len += (size - sized.size()) as usize;
+        }
+    }
+
+    fn edit_group(resources: &mut ResourceDirectory, group: u32, edit: impl FnOnce(&mut Vec<u8>)) {
+        let data = (resources.root_mut().get_mut(ResourceEntryName::ID(RT_GROUP_ICON)))
+            .and_then(ResourceEntry::as_table_mut)
+            .and_then(|groups| groups.get_mut(ResourceEntryName::ID(group)))
+            .and_then(ResourceEntry::as_table_mut)
+            .and_then(|languages| languages.get_mut(ResourceEntryName::ID(0)))
+            .and_then(ResourceEntry::as_data_mut)
+            .unwrap();
+        let mut bytes = data.data().to_vec();
+        edit(&mut bytes);
+        data.set_data(bytes);
+    }
+
+    fn write_u32_at(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn build_nak_resources(groups: &[(u32, &[u32])], has_strings: bool) -> ResourceDirectory {
+        let in_language = |bytes: Vec<u8>| {
+            let mut data = ResourceData::default();
+            data.set_data(bytes);
+            let mut languages = ResourceTable::default();
+            languages.insert(ResourceEntryName::ID(0), ResourceEntry::Data(data));
+            ResourceEntry::Table(languages)
+        };
+        let mut icons = ResourceTable::default();
+        let mut group_table = ResourceTable::default();
+        for &(group, ids) in groups {
+            let mut entries = [0, 0, 1, 0].to_vec();
+            entries.extend_from_slice(&(ids.len() as u16).to_le_bytes());
+            for &id in ids {
+                icons.insert(ResourceEntryName::ID(id), in_language(vec![id as u8; 40]));
+                entries.extend_from_slice(&[0x10; 12]);
+                entries.extend_from_slice(&(id as u16).to_le_bytes());
+            }
+            group_table.insert(ResourceEntryName::ID(group), in_language(entries));
+        }
+        let mut info = VersionInfo::default();
+        if has_strings {
+            let strings = [
+                ("FileDescription", "NAK"),
+                ("ProductName", "NAK"),
+                ("FileVersion", "0.1.0"),
+            ];
+            info.strings.push(VersionStringTable {
+                key: "040904B0".to_owned(),
+                strings: (strings.into_iter())
+                    .map(|(key, text)| (key.to_owned(), text.to_owned()))
+                    .collect(),
+            });
+        }
+        let mut names = ResourceTable::default();
+        names.insert(ResourceEntryName::ID(1), in_language(info.build()));
+        let mut resources = ResourceDirectory::default();
+        let root = resources.root_mut();
+        root.insert(ResourceEntryName::ID(RT_ICON), ResourceEntry::Table(icons));
+        root.insert(ResourceEntryName::ID(RT_GROUP_ICON), ResourceEntry::Table(group_table));
+        root.insert(ResourceEntryName::ID(RT_VERSION), ResourceEntry::Table(names));
+        resources
+    }
+
+    fn read_resources(bundle: &[u8]) -> BundleResources {
+        let image = Image::parse(bundle).unwrap();
+        let resources = image.resource_directory().unwrap();
+        let ids_of = |kind: u32| -> Vec<u32> {
+            let table = resources
+                .root()
+                .get(ResourceEntryName::ID(kind))
+                .and_then(ResourceEntry::as_table);
+            (table.map(ResourceTable::entries).unwrap_or_default().into_iter())
+                .filter_map(|name| match name {
+                    ResourceEntryName::ID(id) => Some(*id),
+                    ResourceEntryName::Name(_) => None,
+                })
+                .collect()
+        };
+        let names = resources
+            .root()
+            .get(ResourceEntryName::ID(RT_VERSION))
+            .and_then(ResourceEntry::as_table);
+        let languages = names
+            .and_then(|names| names.get(ResourceEntryName::ID(1)))
+            .and_then(ResourceEntry::as_table)
+            .map(|languages| {
+                (languages.entries().into_iter())
+                    .filter_map(|name| match name {
+                        ResourceEntryName::ID(id) => Some(*id),
+                        ResourceEntryName::Name(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let info = resources.get_version_info().unwrap().unwrap();
+        let strings = (info.strings.iter())
+            .flat_map(|table| table.strings.iter())
+            .map(|(key, text)| (key.clone(), text.clone()))
+            .collect();
+        BundleResources {
+            icons: ids_of(RT_ICON),
+            groups: ids_of(RT_GROUP_ICON),
+            strings,
+            languages,
+        }
+    }
+
+    fn read_icon_bytes(bundle: &[u8], id: u32) -> Vec<u8> {
+        let image = Image::parse(bundle).unwrap();
+        let resources = image.resource_directory().unwrap();
+        let languages = (resources.root().get(ResourceEntryName::ID(RT_ICON)))
+            .and_then(ResourceEntry::as_table)
+            .and_then(|icons| icons.get(ResourceEntryName::ID(id)))
+            .and_then(ResourceEntry::as_table)
+            .unwrap();
+        let first = languages.entries()[0];
+        languages
+            .get(first)
+            .and_then(ResourceEntry::as_data)
+            .unwrap()
+            .data()
+            .to_vec()
+    }
+
+    fn write_titled_app(path: &Path, title: &str) {
+        let mut tlv = TLV_TAG_TITLE.to_le_bytes().to_vec();
+        tlv.extend_from_slice(&(title.len() as u32).to_le_bytes());
+        tlv.extend_from_slice(title.as_bytes());
+        let key = parse_publisher_key_file(&PUBLISHER_KEY).unwrap();
+        fs::write(path, sign_records(&key, &tlv)).unwrap();
     }
 
     fn read_runtime_slot(bundle: &[u8]) -> BundleSlot {

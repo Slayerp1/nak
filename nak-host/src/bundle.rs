@@ -9,16 +9,13 @@ use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
-use nak_abi::nak_file::is_forbidden_metadata_char;
-use nak_pack::bundle_slot::{BUNDLE_SLOT_BYTES, BUNDLE_SLOT_VERSION, BundleSlot, build_plain_slot};
+use nak_pack::bundle_slot::{BUNDLE_SLOT_BYTES, BUNDLE_SLOT_VERSION, BundleSlot, build_plain_slot, format_exe_name};
 use nak_pack::one_file::{NakFile, OneFileAssets, read_nak_from_file};
 
 use crate::os::install::read_exe_path;
 use crate::sandbox::verify_nak;
 
 const DAMAGED_TEXT: &str = "This program is damaged and cannot start. Download it again from its publisher.";
-const EXE_SUFFIX: &str = ".exe";
-const FALLBACK_NAME: &str = "app";
 #[cfg(not(windows))]
 const OWN_FILE_LINK: &str = "/proc/self/exe";
 
@@ -57,7 +54,7 @@ pub(crate) fn read_bundle_app(file: File, offset: u64, len: u64) -> Result<Bundl
     }
     let title = match verified.title() {
         Some(title) if !title.is_empty() => title.to_owned(),
-        _ => format_exe_stem().into_owned(),
+        _ => read_exe_stem().into_owned(),
     };
     Ok(BundleApp {
         image,
@@ -66,9 +63,9 @@ pub(crate) fn read_bundle_app(file: File, offset: u64, len: u64) -> Result<Bundl
     })
 }
 
-pub(crate) fn format_exe_stem() -> Cow<'static, str> {
+pub(crate) fn read_exe_stem() -> Cow<'static, str> {
     let name = (read_exe_path().ok()).and_then(Path::file_name).unwrap_or_default();
-    Cow::Owned(format_exe_name(&name.to_string_lossy()))
+    Cow::Owned(format_exe_name(&name.to_string_lossy(), cfg!(windows)))
 }
 
 fn read_bundle_start_from(slot: BundleSlot, open_file: impl FnOnce() -> io::Result<File>) -> BundleStart {
@@ -84,27 +81,6 @@ fn read_bundle_start_from(slot: BundleSlot, open_file: impl FnOnce() -> io::Resu
     match app {
         Ok(app) => BundleStart::Bundle(app),
         Err(text) => BundleStart::Damaged(text),
-    }
-}
-
-/// Formats an executable file name as a fallback title, stripping `.exe` on Windows regardless of letter case while
-/// keeping every other dot so `infiltrator-0.1.0` keeps its version, and dropping characters forbidden in a title.
-fn format_exe_name(file_name: &str) -> String {
-    let at = file_name.len().saturating_sub(EXE_SUFFIX.len());
-    let has_suffix = cfg!(windows)
-        && file_name
-            .get(at..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(EXE_SUFFIX));
-    let stem = if has_suffix {
-        file_name.get(..at).unwrap_or_default()
-    } else {
-        file_name
-    };
-    let name: String = stem.chars().filter(|&ch| !is_forbidden_metadata_char(ch)).collect();
-    if name.is_empty() {
-        FALLBACK_NAME.to_owned()
-    } else {
-        name
     }
 }
 
@@ -139,6 +115,7 @@ fn open_own_file() -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::fs::{self, File};
 
     use sha2::{Digest, Sha256};
@@ -146,7 +123,7 @@ mod tests {
     use nak_pack::asset_index::{AssetEntry, encode_asset_index};
     use nak_pack::bundle_slot::{BUNDLE_SLOT_VERSION, BundleSlot, build_plain_slot};
 
-    use super::{BundleStart, DAMAGED_TEXT, format_exe_name, format_exe_stem, read_bundle_start_from};
+    use super::{BundleStart, DAMAGED_TEXT, read_bundle_start_from, read_exe_stem};
     use crate::data_dir::tests::TempDir;
     use crate::sandbox::test_support::{add_asset_index_record, counted_loop_image};
 
@@ -198,31 +175,14 @@ mod tests {
             panic!("a whole app in the range starts as a bundle");
         };
         assert!(app.image == plain_image && app.assets.is_none());
-        assert_eq!(app.title, format_exe_stem());
-    }
-
-    // Catches a title that cuts the version of a Linux bundle at its last dot, keeps `.exe` on Windows or cuts it on
-    // Linux, carries a BiDi override into the title bar, or comes out empty
-    #[test]
-    fn the_title_of_a_bundle_from_its_file_name_keeps_its_dots_and_has_a_word() {
-        assert_eq!(format_exe_name("infiltrator-0.1.0"), "infiltrator-0.1.0");
-        assert_eq!(format_exe_name("Hello\u{202E}.txt"), "Hello.txt");
-        assert_eq!(format_exe_name(""), "app");
-        let [named, bare] = if cfg!(windows) {
-            ["Hello", "app"]
+        assert_eq!(app.title, read_exe_stem());
+        let exe = env::current_exe().unwrap();
+        let exe_name = exe.file_name().unwrap().to_string_lossy();
+        let stem = if cfg!(windows) {
+            exe_name.strip_suffix(".exe").unwrap()
         } else {
-            ["Hello.EXE", ".exe"]
+            &exe_name
         };
-        assert_eq!(format_exe_name("Hello.EXE"), named);
-        assert_eq!(format_exe_name(".exe"), bare);
-        assert_eq!(format_exe_name("é.ex"), "é.ex");
-        let several_bytes = if cfg!(windows) {
-            ["Ωμέγα", "日本語", "🙂"]
-        } else {
-            ["Ωμέγα.exe", "日本語.Exe", "🙂.EXE"]
-        };
-        for (name, title) in ["Ωμέγα.exe", "日本語.Exe", "🙂.EXE"].into_iter().zip(several_bytes) {
-            assert_eq!(format_exe_name(name), title);
-        }
+        assert_eq!(read_exe_stem(), stem);
     }
 }

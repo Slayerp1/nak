@@ -1,6 +1,7 @@
-//! The little-endian slot in a `nak` binary that locates an appended app, written by `nak-pack bundle` and read at
-//! startup. The magic stays masked here so only the runtime's own slot holds the plain bytes.
+//! The little-endian slot in a `nak` binary that locates an appended app, and the fallback title rule for executable
+//! file names. The slot magic stays masked here so only the runtime's own slot holds the plain bytes.
 
+use nak_abi::nak_file::is_forbidden_metadata_char;
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 
 pub const BUNDLE_SLOT_BYTES: usize = 40;
@@ -11,6 +12,8 @@ pub const BUNDLE_MAGIC_MASKED: [u8; BUNDLE_MAGIC_BYTES] = [
     0xEB, 0xE4, 0xEE, 0xFA, 0xE7, 0xF0, 0xEB, 0xE1, 0xE9, 0xE0, 0xFA, 0xF6, 0xE9, 0xEA, 0xF1, 0x94,
 ];
 
+const EXE_SUFFIX: &str = ".exe";
+const FALLBACK_NAME: &str = "app";
 const VERSION_AT: usize = BUNDLE_MAGIC_BYTES;
 const MIN_ABI_AT: usize = VERSION_AT + 4;
 const MAX_ABI_AT: usize = MIN_ABI_AT + 2;
@@ -94,10 +97,56 @@ pub fn write_payload_range(slot: &mut [u8; BUNDLE_SLOT_BYTES], payload_offset: u
     len.copy_from_slice(&payload_len.to_le_bytes());
 }
 
+/// Formats an executable file name as a title, stripping `.exe` regardless of letter case when `cuts_exe` is set while
+/// keeping every other dot so `infiltrator-0.1.0` keeps its version, and dropping characters forbidden in a title.
+/// `nak` cuts on Windows, and `nak-pack` cuts for a PE runtime on any system.
+pub fn format_exe_name(file_name: &str, cuts_exe: bool) -> String {
+    let at = file_name.len().saturating_sub(EXE_SUFFIX.len());
+    let has_suffix = cuts_exe
+        && file_name
+            .get(at..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(EXE_SUFFIX));
+    let stem = if has_suffix {
+        file_name.get(..at).unwrap_or_default()
+    } else {
+        file_name
+    };
+    let name: String = stem.chars().filter(|&ch| !is_forbidden_metadata_char(ch)).collect();
+    if name.is_empty() {
+        FALLBACK_NAME.to_owned()
+    } else {
+        name
+    }
+}
+
 fn read_array<const N: usize>(bytes: &[u8; BUNDLE_SLOT_BYTES], at: usize) -> [u8; N] {
     let mut out = [0; N];
     if let Some(field) = bytes.get(at..at + N) {
         out.copy_from_slice(field);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_exe_name;
+
+    // Catches a title that cuts the version of a Linux bundle at its last dot, keeps `.exe` where it is cut or cuts it
+    // where it is kept, cuts inside a letter of several bytes, carries a BiDi override into the title bar, or comes out
+    // empty
+    #[test]
+    fn the_title_of_a_bundle_from_its_file_name_keeps_its_dots_and_has_a_word() {
+        for cuts_exe in [false, true] {
+            assert_eq!(format_exe_name("infiltrator-0.1.0", cuts_exe), "infiltrator-0.1.0");
+            assert_eq!(format_exe_name("Hello\u{202E}.txt", cuts_exe), "Hello.txt");
+            assert_eq!(format_exe_name("", cuts_exe), "app");
+            assert_eq!(format_exe_name("é.ex", cuts_exe), "é.ex");
+        }
+        let names = ["Hello.EXE", ".exe", "Ωμέγα.exe", "日本語.Exe", "🙂.EXE"];
+        let cut = ["Hello", "app", "Ωμέγα", "日本語", "🙂"];
+        for (name, title) in names.into_iter().zip(cut) {
+            assert_eq!(format_exe_name(name, true), title);
+            assert_eq!(format_exe_name(name, false), name);
+        }
+    }
 }

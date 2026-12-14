@@ -45,6 +45,12 @@ const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length:
 const INSTALLED_BYTES: &[u8] = b"the nak installed on this computer";
 const PICTURE_ASSET: &str = "nak-mark-96.png";
 const CRATES_HEADING: &str = "Licenses of the third-party crates linked into nak";
+#[cfg(windows)]
+const VERSION_KEYS: [&str; 4] = ["FileDescription", "ProductName", "InternalName", "OriginalFilename"];
+#[cfg(windows)]
+const RT_ICON: u16 = 3;
+#[cfg(windows)]
+const RT_GROUP_ICON: u16 = 14;
 #[cfg(unix)]
 const PROGRAM_MODE: u32 = 0o755;
 #[cfg(windows)]
@@ -401,8 +407,8 @@ fn a_release_bundle_draws_its_app_as_nak_draws_it_and_the_plain_nak_opens_its_ho
     assert_eq!(count_slot_magic(&fs::read(&kit.pack).unwrap()), 0);
     let hello_exe = kit.bundle(&kit.hello, "hello", None);
     let pictures_exe = kit.bundle(&kit.pictures_bare, "pictures", Some(&kit.dist));
-    let from_one_file = kit.bundle(&kit.pictures_one_file, "pictures-one-file", None);
-    assert_eq!(fs::read(&pictures_exe).unwrap(), fs::read(&from_one_file).unwrap());
+    let from_one_file = kit.bundle_as(&kit.pictures_one_file, "pictures-one-file", "pictures", None);
+    assert!(fs::read(&pictures_exe).unwrap() == fs::read(&from_one_file).unwrap());
     for (exe, app, name) in [
         (&hello_exe, &kit.hello, "hello"),
         (&pictures_exe, &kit.pictures_one_file, "pictures"),
@@ -412,6 +418,16 @@ fn a_release_bundle_draws_its_app_as_nak_draws_it_and_the_plain_nak_opens_its_ho
         assert!(from_nak == from_bundle, "the screenshots of {name} differ");
     }
     kit.write_screenshot(&kit.nak, None, "home");
+    #[cfg(windows)]
+    {
+        let bundle = read_exe_resources(&hello_exe);
+        let nak = read_exe_resources(&kit.nak);
+        assert_eq!(bundle.strings, ["Hello", "Hello", "hello", "hello.exe"]);
+        assert_eq!(nak.strings, ["NAK", "NAK", "nak", "nak.exe"]);
+        assert!(bundle.groups[0].is_some() && bundle.groups[0] == nak.groups[0]);
+        assert!(bundle.groups[1].is_none() && nak.groups[1].is_some());
+        assert!(!bundle.icons.is_empty() && bundle.icons == nak.icons);
+    }
 }
 
 // Catches a bundle with a changed byte of its app that starts, a bundle cut short that starts or fails with another
@@ -884,6 +900,13 @@ struct WireRow {
     offers_updates : bool,
 }
 
+#[cfg(windows)]
+struct ExeResources {
+    strings: [String; 4],
+    groups: [Option<Vec<u8>>; 2],
+    icons: Vec<Vec<u8>>,
+}
+
 #[rustfmt::skip]
 struct BundleKit {
     root              : PathBuf,
@@ -935,11 +958,15 @@ impl BundleKit {
         }
     }
 
-    // Each bundle goes into a separate folder, which a nak-data folder beside it then belongs to
     fn bundle(&self, app: &Path, name: &str, assets: Option<&Path>) -> PathBuf {
-        let folder = self.root.join(format!("bundle-{name}"));
+        self.bundle_as(app, name, name, assets)
+    }
+
+    // Each bundle goes into a separate folder, which a nak-data folder beside it then belongs to
+    fn bundle_as(&self, app: &Path, folder_name: &str, file_name: &str, assets: Option<&Path>) -> PathBuf {
+        let folder = self.root.join(format!("bundle-{folder_name}"));
         fs::create_dir_all(&folder).unwrap();
-        let out = folder.join(format!("{name}{BUNDLE_SUFFIX}"));
+        let out = folder.join(format!("{file_name}{BUNDLE_SUFFIX}"));
         let output = Command::new(&self.pack)
             .arg("bundle")
             .arg(app)
@@ -1307,6 +1334,90 @@ fn list_tree(folder: &Path) -> Vec<PathBuf> {
     }
     found.sort();
     found
+}
+
+#[cfg(windows)]
+fn read_exe_resources(exe: &Path) -> ExeResources {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::slice;
+
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW, LoadResource,
+        LockResource, SizeofResource,
+    };
+
+    let wide: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    // @SAFETY The path is a NUL terminated UTF-16 string that outlives the call
+    let info_len = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), ptr::null_mut()) };
+    let mut info = vec![0u16; (info_len as usize).div_ceil(2)];
+    // @SAFETY The buffer of UTF-16 units holds at least the `info_len` bytes the call writes
+    let has_info = unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, info_len, info.as_mut_ptr().cast()) } != 0;
+    assert!(has_info, "{} lacks version info", exe.display());
+    let strings = VERSION_KEYS.map(|key| {
+        let query: Vec<u16> = format!("\\StringFileInfo\\040904B0\\{key}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut value = ptr::null_mut();
+        let mut len = 0u32;
+        // @SAFETY The block is the buffer GetFileVersionInfoW filled, and the query is NUL terminated
+        let has_value = unsafe { VerQueryValueW(info.as_ptr().cast(), query.as_ptr(), &mut value, &mut len) } != 0;
+        if !has_value || len == 0 {
+            return String::new();
+        }
+        // @SAFETY VerQueryValueW points `value` at `len` UTF-16 units inside the block, which `info` keeps aligned
+        let units = unsafe { slice::from_raw_parts(value as *const u16, len as usize) };
+        String::from_utf16_lossy(units).trim_end_matches('\0').to_owned()
+    });
+    let flags = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+    // @SAFETY The path is NUL terminated, and a data file module does not run code from the file
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), flags) };
+    assert!(!module.is_null(), "{} does not load as a data file", exe.display());
+    let read_resource = |kind: u16, id: u16| -> Option<Vec<u8>> {
+        // @SAFETY An id below 0x10000 passes as the pointer value of the name and of the type, as MAKEINTRESOURCE does
+        let found = unsafe { FindResourceW(module, usize::from(id) as *const u16, usize::from(kind) as *const u16) };
+        if found.is_null() {
+            return None;
+        }
+        // @SAFETY The resource comes from FindResourceW on the module, which stays loaded until FreeLibrary below
+        let (loaded, len) = unsafe { (LoadResource(module, found), SizeofResource(module, found) as usize) };
+        assert!(
+            !loaded.is_null() && len > 0,
+            "resource {kind}/{id} of {} does not load",
+            exe.display()
+        );
+        // @SAFETY The handle came from LoadResource on the module above
+        let data = unsafe { LockResource(loaded) } as *const u8;
+        assert!(
+            !data.is_null(),
+            "resource {kind}/{id} of {} does not lock",
+            exe.display()
+        );
+        // @SAFETY LockResource points `data` at the `len` bytes SizeofResource gives, inside the loaded module
+        Some(unsafe { slice::from_raw_parts(data, len) }.to_vec())
+    };
+    let groups = [1, 2].map(|id| read_resource(RT_GROUP_ICON, id));
+    let icons = (groups[0].as_deref())
+        .map(|group| {
+            let count = usize::from(u16::from_le_bytes([group[4], group[5]]));
+            let entries = group
+                .get(6..6 + count * 14)
+                .expect("an icon group holds the entries of its count");
+            (entries.as_chunks::<14>().0.iter())
+                .map(|entry| u16::from_le_bytes([entry[12], entry[13]]))
+                .map(|id| {
+                    read_resource(RT_ICON, id)
+                        .unwrap_or_else(|| panic!("icon {id} of group 1 of {} does not load", exe.display()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // @SAFETY The module came from LoadLibraryExW above and is freed once
+    unsafe { FreeLibrary(module) };
+    ExeResources { strings, groups, icons }
 }
 
 fn write_program(path: &Path, bytes: &[u8]) {

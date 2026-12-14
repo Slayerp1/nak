@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::bundle::format_exe_stem;
+use crate::bundle::read_exe_stem;
 use crate::console::{ConsoleLog, LineKind};
 use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels};
 use crate::glyphs::{HostFonts, TextMetrics};
@@ -4358,7 +4358,7 @@ impl Guest {
     pub fn format_fallback_title(&self) -> Cow<'_, str> {
         match (&self.address, &self.remote_load) {
             (GuestAddress::File { path, .. }, _) => format_file_title(path),
-            (GuestAddress::Bundle { .. }, _) => format_exe_stem(),
+            (GuestAddress::Bundle { .. }, _) => read_exe_stem(),
             (GuestAddress::Folder { .. }, _) if !self.slug.is_empty() => Cow::Borrowed(&self.slug),
             (GuestAddress::Folder { folder, .. }, _) => format_file_title(folder),
             (GuestAddress::Remote(_), Some(_)) if !self.slug.is_empty() => Cow::Borrowed(&self.slug),
@@ -4815,7 +4815,7 @@ impl ViewSource {
             Self::Address {
                 address: GuestAddress::Bundle { .. },
                 ..
-            } => format_exe_stem(),
+            } => read_exe_stem(),
             Self::Page(page) => Cow::Borrowed(page.address()),
             Self::Catalog(catalog) => match &catalog.origin {
                 CatalogOrigin::Remote { remote, .. } => remote.format_host(),

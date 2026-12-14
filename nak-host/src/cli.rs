@@ -13,7 +13,7 @@ use ash::vk;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 use winit::event_loop::EventLoop;
 
-use crate::bundle::{BundleApp, BundleStart, format_exe_stem, read_bundle_start};
+use crate::bundle::{BundleApp, BundleStart, read_bundle_start, read_exe_stem};
 use crate::console;
 use crate::crash_report;
 use crate::data_dir::{
@@ -111,7 +111,7 @@ pub fn run() -> ExitCode {
             Some(Arc::new(app))
         }
         BundleStart::Damaged(text) => {
-            os::startup::set_dialog_caption(format_exe_stem().into_owned());
+            os::startup::set_dialog_caption(read_exe_stem().into_owned());
             report_error(&text, true, |has_colors| {
                 let label = paint(ERROR_LABEL, ERROR_STYLE, has_colors);
                 format!("{label} {text}\n")
@@ -910,7 +910,7 @@ fn format_flag_row(flag: &Flag, width: usize, has_colors: bool) -> String {
 fn format_usage(has_colors: bool, is_bundle: bool) -> String {
     let heading = paint("USAGE", HEADING_STYLE, has_colors);
     if is_bundle {
-        return format!("{heading}\n  {} [options]\n", format_exe_stem());
+        return format!("{heading}\n  {} [options]\n", read_exe_stem());
     }
     format!(
         "{heading}\n  {ADDRESS_USAGE}\n  nak {register} | {unregister} | {install} | {uninstall}\n",
@@ -923,7 +923,7 @@ fn format_usage(has_colors: bool, is_bundle: bool) -> String {
 
 fn format_usage_error(error: &UsageError, has_colors: bool, bundle_title: Option<&str>) -> String {
     let program = match bundle_title {
-        Some(_) => format_exe_stem(),
+        Some(_) => read_exe_stem(),
         None => Cow::Borrowed("nak"),
     };
     format!(
@@ -956,8 +956,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Action, BUNDLE_ONLY_FLAGS, FLAGS, Options, PageSize, UsageError, format_exe_stem, format_help,
-        format_usage_error, format_version, is_flag_available, parse_options,
+        Action, BUNDLE_ONLY_FLAGS, FLAGS, Options, PageSize, UsageError, format_help, format_usage_error,
+        format_version, is_flag_available, parse_options, read_exe_stem,
     };
 
     const MAX_HELP_COLUMNS: usize = 80;
@@ -1254,7 +1254,7 @@ mod tests {
             panic!("a bundle refuses --app");
         };
         let report = format_usage_error(&refused, false, Some("Notes"));
-        let stem = format_exe_stem();
+        let stem = read_exe_stem();
         assert!(report.contains(&format!("\n  {stem} [options]\n")), "{report}");
         assert!(
             report.ends_with(&format!("Run '{stem} --help' for every option.\n")),

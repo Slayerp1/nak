@@ -17,6 +17,7 @@ nak-abi.workspace = true
 bytemuck.workspace = true
 crc32fast.workspace = true
 ed25519-dalek = { workspace = true, features = ["zeroize"] }
+editpe.workspace = true
 miniz_oxide.workspace = true
 sha2.workspace = true
 getrandom.workspace = true

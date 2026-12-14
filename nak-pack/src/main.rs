@@ -1481,10 +1481,10 @@ mod tests {
     use nak_abi::ABI_VERSION;
     use nak_abi::delegation::{DelegationSan, NO_EXPIRATION_SECS, parse_delegation_cert};
     use nak_abi::nak_file::{
-        ARENA_CODE_OFFSET, ASSET_INDEX_RECORD_BYTES, AssetIndexRecord, MANIFEST_PREFETCH_ROUTE, MAX_SYM_BYTES,
-        MAX_TRAILING_TLV_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES, SIGNED_PREFIX_BYTES,
-        SYM_HASH_BYTES, TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_KEY_CHAIN, TLV_TAG_SYM_HASH, parse_nak_envelope,
-        write_signed_message,
+        ARENA_CODE_OFFSET, ASSET_INDEX_RECORD_BYTES, AssetIndexRecord, KNOWN_MANIFEST_FLAGS, MANIFEST_PREFETCH_ROUTE,
+        MAX_SYM_BYTES, MAX_TRAILING_TLV_BYTES, MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYTES,
+        SIGNED_PREFIX_BYTES, SYM_HASH_BYTES, TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_KEY_CHAIN,
+        TLV_TAG_SYM_HASH, parse_nak_envelope, write_signed_message,
     };
     use nak_abi::update::{MAX_CHANGELOG_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion, UpdateEndorsement, UpdateError};
     use nak_pack::asset_index::build_folder_index;
@@ -2291,8 +2291,9 @@ mod tests {
             parse_publisher_key_file(&mixed).err(),
             Some("its key chain ends at another key than the key of its seed".to_owned())
         );
-        let flags = PackError::ManifestFlags(MANIFEST_PREFETCH_ROUTE | 2).to_string();
-        assert_eq!(flags, "sets the unknown manifest flags 0x00000002");
+        let unknown = 1 << KNOWN_MANIFEST_FLAGS.trailing_ones();
+        let flags = PackError::ManifestFlags(MANIFEST_PREFETCH_ROUTE | unknown).to_string();
+        assert_eq!(flags, format!("sets the unknown manifest flags 0x{unknown:08x}"));
     }
 
     #[test]

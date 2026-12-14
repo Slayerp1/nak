@@ -50,6 +50,9 @@ pub const TLV_TAG_SYM_HASH: u16 = 0x0006;
 /// The tag of the TLV record that binds the asset index of the app, an `AssetIndexRecord`.
 /// A Host without the tag skips it, and an image without the record does not take an asset index.
 pub const TLV_TAG_ASSET_INDEX: u16 = 0x0007;
+/// The tag of the empty TLV record of an app whose publisher prefers app mode, a window without the bars of nak.
+/// A Host without the tag skips it and opens the app in a tab.
+pub const TLV_TAG_PREFERS_APP_MODE: u16 = 0x0008;
 /// The tag of the TLV record that holds the key chain from the genesis key of the publisher to `NakHeader::pubkey`.
 // @SECURITY The tag is critical, since a reader that skips the chain takes the signing key for the identity
 pub const TLV_TAG_KEY_CHAIN: u16 = 0x8003;
@@ -57,6 +60,10 @@ pub const TLV_TAG_KEY_CHAIN: u16 = 0x8003;
 pub const KNOWN_PERMISSIONS_MASK: u32 = 0;
 /// Set in `NakManifestSection::flags` by `prefetch_route`, and packed as the `TLV_TAG_PREFETCH_ROUTE` record.
 pub const MANIFEST_PREFETCH_ROUTE: u32 = 1 << 0;
+/// Set in `NakManifestSection::flags` by `prefers_app_mode`, and packed as the `TLV_TAG_PREFERS_APP_MODE` record.
+pub const MANIFEST_PREFERS_APP_MODE: u32 = 1 << 1;
+/// The bits of `NakManifestSection::flags` that `nak-pack` knows. Another bit fails the pack.
+pub const KNOWN_MANIFEST_FLAGS: u32 = MANIFEST_PREFETCH_ROUTE | MANIFEST_PREFERS_APP_MODE;
 
 /// File extension (`.nak`) for signed NAK guest application images.
 pub const NAK_FILE_SUFFIX: &str = ".nak";
@@ -151,7 +158,7 @@ pub struct NakManifestSection {
     pub frame_arena_size : u32,
     /// Guest Persistent App Heap size in bytes (0 or 16 KB multiple up to `MAX_HEAP_BYTES`).
     pub heap_size        : u32,
-    /// The `MANIFEST_*` bits of the app (must stay within `MANIFEST_PREFETCH_ROUTE`).
+    /// The `MANIFEST_*` bits of the app (must stay within `KNOWN_MANIFEST_FLAGS`).
     pub flags            : u32,
     /// UTF-8 application title padded with trailing zero bytes (all zero when unset).
     pub title            : [u8; MAX_TITLE_BYTES],
@@ -213,6 +220,16 @@ impl NakManifestSection {
             self.flags | MANIFEST_PREFETCH_ROUTE
         } else {
             self.flags & !MANIFEST_PREFETCH_ROUTE
+        };
+        self
+    }
+
+    /// Sets or clears `MANIFEST_PREFERS_APP_MODE`.
+    pub const fn prefers_app_mode(mut self, is_on: bool) -> Self {
+        self.flags = if is_on {
+            self.flags | MANIFEST_PREFERS_APP_MODE
+        } else {
+            self.flags & !MANIFEST_PREFERS_APP_MODE
         };
         self
     }
@@ -438,6 +455,8 @@ pub enum EnvelopeError {
     InvalidKeyChain(ChainError),
     /// `TLV_TAG_PREFETCH_ROUTE` carried a value, where the record is empty.
     PrefetchRouteValue,
+    /// `TLV_TAG_PREFERS_APP_MODE` carried a value, where the record is empty.
+    PrefersAppModeValue,
     /// The value of a `TLV_TAG_SYM_HASH` record was not `SYM_HASH_BYTES` long (carries its byte length).
     InvalidSymHashSize(usize),
     /// The value of a `TLV_TAG_ASSET_INDEX` record was not `ASSET_INDEX_RECORD_BYTES` long (carries its byte length).
@@ -484,6 +503,9 @@ impl fmt::Display for EnvelopeError {
             Self::InvalidDescription(error) => write!(f, "its description {error}"),
             Self::InvalidKeyChain(error) => write!(f, "its key chain {error}"),
             Self::PrefetchRouteValue => f.write_str("its prefetch record holds a value, and the format keeps it empty"),
+            Self::PrefersAppModeValue => {
+                f.write_str("its app mode record holds a value, and the format keeps it empty")
+            }
             Self::InvalidSymHashSize(len) => {
                 write!(
                     f,
@@ -535,6 +557,8 @@ pub struct NakEnvelope<'a> {
     pub key_chain        : Option<&'a [u8]>,
     /// Whether the image carries `TLV_TAG_PREFETCH_ROUTE`.
     pub prefetches_route : bool,
+    /// Whether the image carries `TLV_TAG_PREFERS_APP_MODE`.
+    pub prefers_app_mode : bool,
     /// Optional SHA-256 of the `.sym` symbol table of this build from `TLV_TAG_SYM_HASH`.
     pub sym_hash         : Option<&'a [u8; SYM_HASH_BYTES]>,
     /// Optional asset index of the app from `TLV_TAG_ASSET_INDEX`.
@@ -554,6 +578,8 @@ pub struct TlvMetadata<'a> {
     pub key_chain        : Option<&'a [u8]>,
     /// Whether `TLV_TAG_PREFETCH_ROUTE` is present.
     pub prefetches_route : bool,
+    /// Whether `TLV_TAG_PREFERS_APP_MODE` is present.
+    pub prefers_app_mode : bool,
     /// SHA-256 of the `.sym` symbol table from `TLV_TAG_SYM_HASH`, if present.
     pub sym_hash         : Option<&'a [u8; SYM_HASH_BYTES]>,
     /// Asset index of the app from `TLV_TAG_ASSET_INDEX`, if present.
@@ -810,6 +836,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
         description: metadata.description,
         key_chain: metadata.key_chain,
         prefetches_route: metadata.prefetches_route,
+        prefers_app_mode: metadata.prefers_app_mode,
         sym_hash: metadata.sym_hash,
         asset_index: metadata.asset_index,
     })
@@ -826,6 +853,7 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
         description: None,
         key_chain: None,
         prefetches_route: false,
+        prefers_app_mode: false,
         sym_hash: None,
         asset_index: None,
     };
@@ -869,6 +897,12 @@ pub fn parse_trailing_tlv(trailing_tlv: &[u8]) -> Result<TlvMetadata<'_>, Envelo
             }
             TLV_TAG_ASSET_INDEX => {
                 metadata.asset_index = Some(parse_asset_index_record(value, trailing_tlv.len())?);
+            }
+            TLV_TAG_PREFERS_APP_MODE => {
+                if !value.is_empty() {
+                    return Err(EnvelopeError::PrefersAppModeValue);
+                }
+                metadata.prefers_app_mode = true;
             }
             TLV_TAG_KEY_CHAIN => {
                 validate_chain_shape(value).map_err(EnvelopeError::InvalidKeyChain)?;

@@ -27,12 +27,13 @@ use nak_abi::delegation::{
     NO_EXPIRATION_SECS, encode_delegation_cert, encode_delegation_tbs, parse_delegation_cert,
 };
 use nak_abi::nak_file::{
-    ARENA_CODE_OFFSET, AssetIndexRecord, EnvelopeError, HeaderError, KNOWN_PERMISSIONS_MASK, MANIFEST_PREFETCH_ROUTE,
-    MAX_DESCRIPTION_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError, NAK_MAGIC,
-    NakEnvelope, NakHeader, NakManifestSection, OS_PAGE_BYTES, SIGNED_HEADER_BYTES, SIGNED_PREFIX_BYTES, SectionLayout,
-    TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX, TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFETCH_ROUTE,
-    TLV_TAG_SYM_HASH, TLV_TAG_TITLE, calculate_app_id, encode_build_id_hex, is_symbol_name, parse_nak_envelope,
-    parse_padded_metadata, validate_metadata_str, write_signed_message,
+    ARENA_CODE_OFFSET, AssetIndexRecord, EnvelopeError, HeaderError, KNOWN_MANIFEST_FLAGS, KNOWN_PERMISSIONS_MASK,
+    MANIFEST_PREFERS_APP_MODE, MANIFEST_PREFETCH_ROUTE, MAX_DESCRIPTION_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES,
+    MIN_FRAME_ARENA_BYTES, MetadataTextError, NAK_MAGIC, NakEnvelope, NakHeader, NakManifestSection, OS_PAGE_BYTES,
+    SIGNED_HEADER_BYTES, SIGNED_PREFIX_BYTES, SectionLayout, TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX,
+    TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFERS_APP_MODE, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH,
+    TLV_TAG_TITLE, calculate_app_id, encode_build_id_hex, is_symbol_name, parse_nak_envelope, parse_padded_metadata,
+    validate_metadata_str, write_signed_message,
 };
 use nak_abi::rotation::{
     ChainError, MAX_KEY_CHAIN_BYTES, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_BYTES, PublisherIdentity, build_rotation_message,
@@ -174,7 +175,7 @@ impl fmt::Display for PackError {
                 write!(
                     f,
                     "sets the unknown manifest flags 0x{:08x}",
-                    flags & !MANIFEST_PREFETCH_ROUTE
+                    flags & !KNOWN_MANIFEST_FLAGS
                 )
             }
             Self::ManifestPermissions(permissions) => {
@@ -336,7 +337,7 @@ pub fn pack(elf: &[u8], seed: &[u8; 32]) -> Result<Packed, PackError> {
 /// Packages and signs `elf`, applying any title or description overrides in `options`.
 pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) -> Result<Packed, PackError> {
     let guest = parse_elf32(elf)?;
-    if guest.manifest.flags & !MANIFEST_PREFETCH_ROUTE != 0 {
+    if guest.manifest.flags & !KNOWN_MANIFEST_FLAGS != 0 {
         return Err(PackError::ManifestFlags(guest.manifest.flags));
     }
     if guest.manifest.permissions & !KNOWN_PERMISSIONS_MASK != 0 {
@@ -379,6 +380,12 @@ pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) 
         &mut image,
         TLV_TAG_ASSET_INDEX,
         asset_record.as_ref().map(bytemuck::bytes_of),
+    );
+    let prefers_app_mode = guest.manifest.flags & MANIFEST_PREFERS_APP_MODE != 0;
+    write_tlv_record(
+        &mut image,
+        TLV_TAG_PREFERS_APP_MODE,
+        prefers_app_mode.then_some(&[][..]),
     );
     write_tlv_record(&mut image, TLV_TAG_KEY_CHAIN, options.key_chain);
     if asset_record.is_some() {
@@ -1398,7 +1405,7 @@ mod tests {
         ];
         assert_eq!(tags, expected);
 
-        let unknown = MANIFEST_PREFETCH_ROUTE | 1 << 1;
+        let unknown = MANIFEST_PREFETCH_ROUTE | 1 << KNOWN_MANIFEST_FLAGS.trailing_ones();
         elf[flags_at..flags_at + 4].copy_from_slice(&unknown.to_le_bytes());
         assert_eq!(pack(&elf, &TEST_KEY).err(), Some(PackError::ManifestFlags(unknown)));
     }
@@ -1455,6 +1462,55 @@ mod tests {
         assert_eq!(
             pack_with_options(&elf, &TEST_KEY, options).err(),
             Some(PackError::AssetIndex(AssetIndexError::TrailingBytes(2)))
+        );
+    }
+
+    // Catches a pack that drops the record of app mode, writes it out of the ascending order of the tags, or leaves it
+    // out of the count of the asset index
+    #[test]
+    fn the_preference_for_app_mode_packs_an_empty_record_after_the_asset_index_that_the_index_counts() {
+        build_guests();
+        let mut elf = read_guest_elf("hello");
+        let manifest = read_u32(
+            &elf,
+            find_section_header(&elf, ".nak_manifest") + offset_of!(Elf32Shdr, sh_offset),
+        );
+        let flags_at = manifest as usize + offset_of!(NakManifestSection, flags);
+        let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
+        let rotated = parse_publisher_key_file(&build_rotated_key_file(&genesis, &[0x40; 32]).unwrap()).unwrap();
+        let entries = [AssetEntry {
+            path: "/photos/1.webp",
+            len: 4096,
+            sha256: [7; 32],
+            size: [640, 480],
+        }];
+        let index = encode_asset_index(&entries).unwrap();
+        let options = PackOptions {
+            key_chain: rotated.key_chain(),
+            asset_index: Some(&index),
+            ..PackOptions::default()
+        };
+        let plain = pack_with_options(&elf, &rotated.seed, options).unwrap().image;
+        assert!(!verify_image(&plain).unwrap().envelope.prefers_app_mode);
+
+        elf[flags_at..flags_at + 4].copy_from_slice(&MANIFEST_PREFERS_APP_MODE.to_le_bytes());
+        let image = pack_with_options(&elf, &rotated.seed, options).unwrap().image;
+        let envelope = verify_image(&image).unwrap().envelope;
+        assert!(envelope.prefers_app_mode);
+        assert!(!envelope.prefetches_route);
+        assert_eq!(image.len(), plain.len() + TLV_HEADER_BYTES);
+        let record = envelope.asset_index.unwrap();
+        assert_eq!(record.tlv_total_bytes as usize, envelope.trailing_tlv.len());
+        let mut tags = Vec::new();
+        let mut records = envelope.trailing_tlv;
+        while let Some((head, rest)) = records.split_first_chunk::<TLV_HEADER_BYTES>() {
+            tags.push(u16::from_le_bytes([head[0], head[1]]));
+            let len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
+            records = &rest[len..];
+        }
+        assert!(
+            tags.ends_with(&[TLV_TAG_ASSET_INDEX, TLV_TAG_PREFERS_APP_MODE, TLV_TAG_KEY_CHAIN]),
+            "{tags:?}"
         );
     }
 

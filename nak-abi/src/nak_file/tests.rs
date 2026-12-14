@@ -115,7 +115,7 @@ fn an_asset_index_record_parses_only_at_its_length_with_an_index_and_the_bytes_o
         let mut records = TLV_TAG_ASSET_INDEX.to_le_bytes().to_vec();
         records.extend_from_slice(&(value.len() as u32).to_le_bytes());
         records.extend_from_slice(value);
-        records.extend_from_slice(&(TLV_TAG_ASSET_INDEX + 1).to_le_bytes());
+        records.extend_from_slice(&(!TLV_CRITICAL_BIT).to_le_bytes());
         records.extend_from_slice(&0u32.to_le_bytes());
         records
     };
@@ -168,6 +168,27 @@ fn an_asset_index_record_parses_only_at_its_length_with_an_index_and_the_bytes_o
     for (records, expected) in rows {
         assert_eq!(parse_trailing_tlv(&records).err(), Some(expected));
     }
+}
+
+#[test]
+fn the_record_of_app_mode_parses_only_empty_and_its_absence_leaves_the_preference_off() {
+    let build_records = |value: &[u8]| {
+        let mut records = TLV_TAG_PREFERS_APP_MODE.to_le_bytes().to_vec();
+        records.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        records.extend_from_slice(value);
+        records
+    };
+    assert!(parse_trailing_tlv(&build_records(&[])).unwrap().prefers_app_mode);
+    assert!(!parse_trailing_tlv(&[]).unwrap().prefers_app_mode);
+    assert_eq!(
+        parse_trailing_tlv(&build_records(&[1])).err(),
+        Some(EnvelopeError::PrefersAppModeValue)
+    );
+    assert_eq!(TLV_TAG_PREFERS_APP_MODE & TLV_CRITICAL_BIT, 0);
+    assert_eq!(
+        NakManifestSection::new([0; 16]).prefers_app_mode(true).flags,
+        MANIFEST_PREFERS_APP_MODE
+    );
 }
 
 #[test]

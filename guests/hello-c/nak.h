@@ -478,6 +478,8 @@
 #define NAK_MAX_DESCRIPTION_BYTES     512u
 #define NAK_KNOWN_PERMISSIONS_MASK    0u
 #define NAK_MANIFEST_PREFETCH_ROUTE   1u
+#define NAK_MANIFEST_PREFERS_APP_MODE 2u
+#define NAK_KNOWN_MANIFEST_FLAGS      3u
 #define NAK_OS_PAGE_BYTES             0x4000u
 #define NAK_DEFAULT_STACK_BYTES       0x40000u
 #define NAK_DEFAULT_FRAME_ARENA_BYTES 0x100000u
@@ -905,20 +907,21 @@ NAK_CHECK(NakManifestSection_description,      offsetof(NakManifestSection, desc
 #define NAK_MEMORY __attribute__((weak))
 #endif
 
-#define NAK_MANIFEST_SIZED(version, stack, arena, heap, title_text, description_text)                                  \
+#define NAK_MANIFEST_SIZED(version, stack, arena, heap, manifest_flags, title_text, description_text)                  \
     __attribute__((section(".nak_manifest"), used)) static const NakManifestSection nak_manifest = {                    \
         .abi_version = NAK_ABI_VERSION,                                                                                 \
         .app_version = (version),                                                                                      \
         .stack_size = (stack),                                                                                         \
         .frame_arena_size = (arena),                                                                                   \
         .heap_size = (heap),                                                                                           \
+        .flags = (manifest_flags),                                                                                     \
         .title = title_text,                                                                                           \
         .description = description_text,                                                                              \
     }
 
 #define NAK_MANIFEST(title_text, description_text)                                                                     \
-    NAK_MANIFEST_SIZED(1, NAK_DEFAULT_STACK_BYTES, NAK_DEFAULT_FRAME_ARENA_BYTES, NAK_DEFAULT_HEAP_BYTES, title_text,  \
-                       description_text)
+    NAK_MANIFEST_SIZED(1, NAK_DEFAULT_STACK_BYTES, NAK_DEFAULT_FRAME_ARENA_BYTES, NAK_DEFAULT_HEAP_BYTES, 0,           \
+                       title_text, description_text)
 
 typedef uint32_t __attribute__((may_alias)) NakWord;
 

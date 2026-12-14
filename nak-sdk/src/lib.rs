@@ -1039,6 +1039,8 @@ pub fn heap_alloc_slice<T: Copy>(len: usize, fill: T) -> Option<&'static mut [T]
 /// `prefetch_route = true` lets a server that answers the route of the app from a `Router` route or an upstream send that
 /// reply together with the app. The first frame takes it when it calls `Query::fetch` with `frame.route()`, without meta
 /// or a body, so its data comes one round trip sooner.
+/// `prefers_app_mode = true` states that the app reads best as a program in a window without the bars of nak. A `.nak`
+/// file or a local app folder opened from the disk then opens in app mode. A link to the app still opens in a tab.
 /// `app_id` is derived as the 128-bit FNV-1a hash of `CARGO_BIN_NAME` (falling back to
 /// `CARGO_PKG_NAME` outside binary targets), so each binary in a crate gets its own id. The macro
 /// does not take an `app_id` override. Clients track the `app_version` floor per publisher and

@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::console::{ConsoleLog, LineKind};
 use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels};
 use crate::glyphs::{HostFonts, TextMetrics};
@@ -25,7 +27,8 @@ use crate::layout::{
 };
 use crate::link::{escape_target, resolve_route};
 use crate::local_files::{
-    FolderCatalog, LocalSource, build_app_image_path, has_folder_app, read_app_file, read_folder_catalog,
+    FolderCatalog, LocalSource, build_app_image_path, has_folder_app, opens_same_app, read_app_file,
+    read_folder_catalog,
 };
 use crate::net::{
     CallResult, Fetched, FetchedApp, FetchedCatalog, LoadError, LoadTimings, NetClient, RemoteAddress, RemoteLoad,
@@ -56,7 +59,6 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{
     AssetIndexRecord, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char,
-    parse_nak_envelope,
 };
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
 use nak_abi::rotation::PublisherIdentity;
@@ -66,7 +68,6 @@ use nak_pack::one_file::{NakFile, OneFileAssets};
 use nak_pack::site::{SiteRoute, find_site_route};
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 use path_images::{CopyHeader, CopyTier, HeaderJob, PathImages, is_path_id};
-use sha2::{Digest, Sha256};
 
 mod asset_index;
 mod guest_net;
@@ -83,6 +84,7 @@ pub(crate) const NO_POINTER: i16 = -1;
 pub(crate) const US_PER_SECOND: u64 = 1_000_000;
 pub(crate) const PIXEL_BUDGET_LINE: &str =
     "The frame covers more than 64 times the area of the View, and the primitives past that are dropped";
+pub(crate) const APP_MODE_REFUSAL_LINE: &str = "the link was not followed, since app mode keeps the window on its app";
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
 const PAGE_STEP_EIGHTHS: i32 = 7;
 const KEPT_SOLVE_IDLE_FRAMES: u32 = 2;
@@ -263,9 +265,78 @@ pub struct LoadRequest {
     pub remote: RemoteAddress,
     pub write: HistoryWrite,
     pub keeps_same_app: bool,
-    /// Whether the window is in app mode, where an answer of another app or of a catalog is refused.
-    pub stays_in_app: bool,
     pub typed_host: Option<String>,
+}
+
+/// The app that a View in app mode stays on. A remote address takes its slug and its genesis key from the first app
+/// that lands, apart from a key its link names.
+#[derive(Clone)]
+struct AppLock {
+    address: GuestAddress,
+    slug: Option<String>,
+    genesis: Option<[u8; 32]>,
+}
+
+impl AppLock {
+    // Whether `target` reaches the locked app, with `slug` the app that a history entry ran there
+    fn holds_target(&self, target: &GuestAddress, slug: Option<&str>) -> bool {
+        match (&self.address, target) {
+            (GuestAddress::File { path, .. }, GuestAddress::File { path: target, .. }) => path == target,
+            (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: target, route }) => {
+                folder == target
+                    && self.slug.as_deref().is_none_or(|locked| {
+                        slug.map_or_else(|| opens_same_app(target, route, locked), |slug| slug == locked)
+                    })
+            }
+            (GuestAddress::Remote(locked), GuestAddress::Remote(target)) => {
+                locked.host() == target.host()
+                    && locked.port() == target.port()
+                    && target
+                        .key()
+                        .is_none_or(|key| self.genesis.is_none_or(|genesis| *key == genesis))
+                    && self.slug.as_deref().is_none_or(|locked| {
+                        slug.map_or_else(|| target.format_guest_route(locked).is_some(), |slug| slug == locked)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn holds_source(&self, source: &ViewSource) -> bool {
+        match source {
+            ViewSource::Guest(guest) => self.holds_guest(guest),
+            ViewSource::Address { .. } => true,
+            ViewSource::Catalog(_) | ViewSource::Page(_) => false,
+        }
+    }
+
+    fn holds_guest(&self, guest: &Guest) -> bool {
+        match (&self.address, &guest.address) {
+            (GuestAddress::File { path, .. }, GuestAddress::File { path: running, .. }) => path == running,
+            (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: running, .. }) => {
+                folder == running && self.slug.as_deref().is_none_or(|locked| locked == guest.slug)
+            }
+            (GuestAddress::Remote(_), GuestAddress::Remote(running)) => {
+                self.holds_answer(running, &guest.slug, guest.key.genesis)
+            }
+            _ => false,
+        }
+    }
+
+    fn holds_answer(&self, remote: &RemoteAddress, slug: &str, genesis: [u8; 32]) -> bool {
+        let GuestAddress::Remote(locked) = &self.address else {
+            return false;
+        };
+        locked.host() == remote.host()
+            && locked.port() == remote.port()
+            && self.slug.as_deref().is_none_or(|locked| locked == slug)
+            && self.genesis.is_none_or(|locked| locked == genesis)
+    }
+
+    fn learn(&mut self, guest: &Guest) {
+        self.slug.get_or_insert_with(|| guest.slug.clone());
+        self.genesis.get_or_insert(guest.key.genesis);
+    }
 }
 
 pub struct LoadBanner {
@@ -305,6 +376,7 @@ pub struct View {
     /// Whether the last adopted frame told of the route of the guest dropped the reply of that route without a claim.
     has_left_route_reply    : bool,
     console                 : ConsoleLog,
+    app_lock                : Option<AppLock>,
 
     solver                  : LayoutSolver,
     solve_cache             : SolveCache,
@@ -364,6 +436,7 @@ impl View {
             sym_hash,
             verify_us,
             prefetches_route: _,
+            prefers_app_mode,
             asset_index: _,
         } = created;
         let identity = parse_app_identity(&image).map_or_else(
@@ -399,6 +472,7 @@ impl View {
             dynamic_title: String::new(),
             uses_jit,
             has_native_code,
+            prefers_app_mode,
             fault_symbol: FaultSymbol::Unresolved,
             sym_hash,
             net: Some(GuestNet::new(None)),
@@ -513,14 +587,46 @@ impl View {
         }
     }
 
-    /// Whether the app of the guest declares that it reads best in app mode.
-    pub fn prefers_app_mode(&self) -> bool {
-        self.guest()
-            .is_some_and(|guest| parse_nak_envelope(&guest.image).is_ok_and(|envelope| envelope.prefers_app_mode))
+    /// Holds this View on its app, so a load that answers with another app or with a list of apps fails, and a list of
+    /// apps on screen fails at once.
+    pub fn lock_to_app(&mut self) {
+        let (address, slug, genesis) = match &self.source {
+            ViewSource::Guest(guest) => (guest.address.clone(), Some(guest.slug.clone()), Some(guest.key.genesis)),
+            ViewSource::Address { address, .. } => {
+                let genesis = match address {
+                    GuestAddress::Remote(remote) => remote.key().copied(),
+                    GuestAddress::File { .. } | GuestAddress::Folder { .. } => None,
+                };
+                (address.clone(), None, genesis)
+            }
+            ViewSource::Catalog(catalog) => (catalog.to_address(), None, None),
+            ViewSource::Page(_) => return,
+        };
+        let lock = AppLock { address, slug, genesis };
+        let failed = matches!(self.source, ViewSource::Catalog(_))
+            .then(|| Self::from_failed_load(lock.address.clone(), LoadError::OtherApp));
+        self.app_lock = Some(lock);
+        self.bar_reveal = BarReveal::None;
+        if let Some(failed) = failed {
+            self.replace(failed, HistoryWrite::Replace);
+        }
     }
 
-    /// The taskbar id of the app, from the genesis key and the `app_id` of a running guest, or from the address of a remote
-    /// app that has not loaded yet.
+    /// Whether `target` reaches the app that app mode holds this View on, with `slug` the app that a history entry ran
+    /// there. A View out of app mode reaches every target.
+    pub fn opens_locked_app(&self, target: &GuestAddress, slug: Option<&str>) -> bool {
+        self.app_lock
+            .as_ref()
+            .is_none_or(|lock| lock.holds_target(target, slug))
+    }
+
+    /// Whether the app of the guest declares that it reads best in app mode.
+    pub fn prefers_app_mode(&self) -> bool {
+        self.guest().is_some_and(|guest| guest.prefers_app_mode)
+    }
+
+    /// The taskbar id of the app, from the genesis key and the `app_id` of a running guest, or from the address of a
+    /// remote app that has not loaded yet.
     pub fn format_window_app_id(&self) -> Option<String> {
         let identity = match &self.source {
             ViewSource::Guest(guest) => [&guest.key.genesis[..], &read_header(&guest.image).app_id[..]].concat(),
@@ -2297,7 +2403,6 @@ impl View {
                     remote,
                     write: HistoryWrite::Replace,
                     keeps_same_app: false,
-                    stays_in_app: false,
                     typed_host,
                 };
                 self.start_load(request, net, pins)
@@ -2386,7 +2491,6 @@ impl View {
             remote: remote.clone(),
             write: HistoryWrite::Replace,
             keeps_same_app: false,
-            stays_in_app: false,
             typed_host: None,
         };
         let created = outcome.and_then(|fetched| {
@@ -2534,10 +2638,23 @@ impl View {
     /// Puts `view` in the place of this View with the zoom, the history and the Console of this View, and writes the
     /// entry of `view` by `write`. The serial is the one of `view`, so the jobs and the images of this View retire.
     pub fn replace(&mut self, view: Self, write: HistoryWrite) {
+        let view = match &self.app_lock {
+            Some(lock) if !lock.holds_source(&view.source) => {
+                Self::from_failed_load(lock.address.clone(), LoadError::OtherApp)
+            }
+            _ => view,
+        };
         let scale_permille = self.scale_permille();
         let left = self.collect_saved_scroll();
         let old = mem::replace(self, view);
         self.zoom_pct = old.zoom_pct;
+        self.app_lock = old.app_lock;
+        if let Some(lock) = &mut self.app_lock {
+            self.bar_reveal = BarReveal::None;
+            if let ViewSource::Guest(guest) = &self.source {
+                lock.learn(guest);
+            }
+        }
         self.history = old.history;
         let incoming = mem::replace(&mut self.console, old.console);
         self.console.set_label(&self.source.format_console_label());
@@ -2915,6 +3032,7 @@ impl View {
             told_route_changes: 0,
             has_left_route_reply: false,
             console,
+            app_lock: None,
             solver: LayoutSolver::new(),
             solve_cache: SolveCache::default(),
             has_unsolved_frame: false,
@@ -3173,12 +3291,12 @@ impl View {
         };
         let remote = &request.remote;
         // A link of the root app to /blog reads as a route of that app until the server names the app of its answer
-        if request.stays_in_app
+        if let Some(lock) = &self.app_lock
             && self.find_running_guest().is_some()
-            && !matches!(&fetched, Fetched::App(body) if self.runs_app(remote, &body.load.slug))
+            && !matches!(&fetched, Fetched::App(body)
+                if lock.holds_answer(remote, &body.load.slug, body.publisher.genesis))
         {
-            self.console
-                .push_host("the link was not followed, since app mode keeps the window on its app");
+            self.console.push_host(APP_MODE_REFUSAL_LINE);
             return false;
         }
         if let Fetched::App(body) = &fetched {
@@ -4062,33 +4180,34 @@ impl GuestAddress {
 
 #[rustfmt::skip]
 pub struct Guest {
-    instance        : InstanceState,
-    image           : Vec<u8>,
-    address         : GuestAddress,
-    key             : PublisherKey,
+    instance         : InstanceState,
+    image            : Vec<u8>,
+    address          : GuestAddress,
+    key              : PublisherKey,
     /// The app of the guest on its server or in its folder, empty for the root app and for a file.
-    slug            : String,
-    route           : String,
-    remote_load     : Option<RemoteLoad>,
-    verify_us       : f64,
+    slug             : String,
+    route            : String,
+    remote_load      : Option<RemoteLoad>,
+    verify_us        : f64,
 
-    static_title    : Option<String>,
-    dynamic_title   : String,
+    static_title     : Option<String>,
+    dynamic_title    : String,
 
-    uses_jit        : bool,
-    has_native_code : bool,
-    fault_symbol    : FaultSymbol,
-    sym_hash        : Option<[u8; SYM_HASH_BYTES]>,
+    uses_jit         : bool,
+    has_native_code  : bool,
+    prefers_app_mode : bool,
+    fault_symbol     : FaultSymbol,
+    sym_hash         : Option<[u8; SYM_HASH_BYTES]>,
 
     /// Main-thread request state for this instance, cleared when a View failure cancels active requests.
-    net             : Option<GuestNet>,
+    net              : Option<GuestNet>,
     /// Latest observed connection round-trip time in microseconds.
-    rtt_us          : u64,
+    rtt_us           : u64,
     /// Rolling DevTools call log for this instance, preserved across guest faults.
-    requests        : RequestLog,
-    paths           : PathImages,
+    requests         : RequestLog,
+    paths            : PathImages,
 
-    hold            : FrameHold,
+    hold             : FrameHold,
 }
 
 impl Guest {
@@ -4342,6 +4461,7 @@ pub(crate) struct CreatedInstance {
     sym_hash         : Option<[u8; SYM_HASH_BYTES]>,
     verify_us        : f64,
     prefetches_route : bool,
+    prefers_app_mode : bool,
     asset_index      : Option<AssetIndexRecord>,
 }
 
@@ -4371,6 +4491,7 @@ pub(crate) fn create_instance(
         sym_hash: verified.sym_hash(),
         verify_us,
         prefetches_route: verified.prefetches_route(),
+        prefers_app_mode: verified.prefers_app_mode(),
         asset_index: verified.asset_index(),
     })
 }

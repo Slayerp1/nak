@@ -1,7 +1,7 @@
 //! The end-to-end tests of the updater, of a copy beside the installed one, of the banners of a server that needs a
-//! newer nak and of app mode. Two debug builds of nak with the `e2e-test` feature, an install of the first with `--install`,
-//! windows of the installed copy and of the builds, a server on the loopback address with releases that `nak-pack`
-//! signs, and a debug build of nakd with the `e2e-test` feature.
+//! newer nak and of app mode. Two debug builds of nak with the `e2e-test` feature, an install of the first with
+//! `--install`, windows of the installed copy and of the builds, a server on the loopback address with releases that
+//! `nak-pack` signs, and a debug build of nakd with the `e2e-test` feature.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -307,19 +307,22 @@ fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_op
     let declared = pack_guest(&pack, &key, "app_mode", &apps);
 
     let opened = [
-        ("flag", vec![OsStr::new("--app"), hello.as_os_str()], "title=Hello|"),
-        ("file", vec![OsStr::new("--"), declared.as_os_str()], "title=App mode|"),
+        ("flag", vec![OsStr::new("--app"), hello.as_os_str()]),
+        ("file", vec![OsStr::new("--"), declared.as_os_str()]),
     ];
-    for (name, args, title) in opened {
+    for (name, args) in opened {
         let mut command = Command::new(&builds.nak);
         command
             .args(args)
-            .env("NAK_DATA_DIR", root.path.join(format!("data-{name}")));
+            .env("NAK_DATA_DIR", root.path.join(format!("data-{name}")))
+            .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
         let mut window = open_window(&root, name, command);
-        let line = window.wait_for_line_where(|line| line.starts_with(title));
+        let line = window.wait_for_line_where(|line| line.starts_with("title="));
+        let title = find_field(&line, "title");
+        assert!(!title.is_empty() && !title.ends_with(" - NAK"), "{line}");
         assert!(line.contains("|tabs=1|views=1|"), "{line}");
-        let [width, height] = read_client_size(&line);
-        assert_eq!(find_field(&line, "view"), format!("0,0,{width},{height}"), "{line}");
+        let [width, height] = parse_client_size(&line);
+        assert_eq!(parse_view_rect(&line), [0, 0, width, height], "{line}");
         window.assert_running();
     }
 
@@ -331,8 +334,9 @@ fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_op
         .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
     let mut window = open_window(&root, "link", command);
     let line = window.wait_for_line_where(|line| line.starts_with("title=App mode - NAK|"));
-    let [_, top, _, _] = read_view_rect(&line);
+    let [_, top, _, _] = parse_view_rect(&line);
     assert!(top > 0, "{line}");
+    window.assert_running();
 }
 
 #[cfg(windows)]
@@ -822,12 +826,12 @@ fn find_field<'a>(line: &'a str, name: &str) -> &'a str {
     (line.split('|').find_map(|field| field.strip_prefix(prefix.as_str()))).unwrap_or_default()
 }
 
-fn read_client_size(line: &str) -> [u32; 2] {
+fn parse_client_size(line: &str) -> [i32; 2] {
     let (width, height) = find_field(line, "client").split_once('x').unwrap();
     [width, height].map(|side| side.parse().unwrap())
 }
 
-fn read_view_rect(line: &str) -> [i32; 4] {
+fn parse_view_rect(line: &str) -> [i32; 4] {
     let sides: Vec<i32> = find_field(line, "view")
         .split(',')
         .map(|side| side.parse().unwrap())

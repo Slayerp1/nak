@@ -130,6 +130,8 @@ pub use nak_abi::id::{ID_PLAIN_MASK, child_id};
 pub const BADGE_FONT_SIZE: u16 = 14;
 /// The left and the right padding of `Ui::badge`, in pixels.
 pub const BADGE_PADDING_X: u16 = 8;
+/// The alpha out of 255 of the color of a tone that fills a badge and a banner.
+pub const TONE_FILL_ALPHA: u8 = 0x33;
 /// The font size of the label of `Ui::button` and of `Ui::style_button`, in pixels.
 pub const BUTTON_FONT_SIZE: u16 = 14;
 /// The height of `Ui::button`, `Ui::icon_button`, `Ui::choice`, `Ui::tab` and `Ui::text_field`, in pixels. An icon button is
@@ -181,7 +183,6 @@ const CHECK_MARK_FONT_SIZE: u16 = 14;
 const TEXT_FIELD_PADDING: u16 = 10;
 const TEXT_FIELD_FONT_SIZE: u16 = 14;
 const TEXT_AREA_PADDING_Y: u16 = 6;
-const TONE_FILL_ALPHA: u8 = 0x33;
 // One text for each icon, in the order of the codepoints from `icon::CLOSE`, so an icon added to `nak_abi::icon` without its
 // text here does not compile
 const ICON_TEXTS: [&str; icon::COUNT as usize] = [

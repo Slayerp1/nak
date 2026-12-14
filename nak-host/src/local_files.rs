@@ -16,13 +16,16 @@ use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::NAK_FILE_SUFFIX;
 use nak_abi::queue::{CQE_MORE, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8};
+use nak_abi::route::split_route;
 use nak_abi::wire::{
     CONTENT_BYTES, MAX_RESPONSE_BYTES, MAX_STREAM_CHUNK_BYTES, TRANSPORT_ERR_INTEGRITY, TRANSPORT_ERR_NOT_FOUND,
     TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_RESET_OR_TRUNCATED, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
 use nak_pack::asset_index::read_asset_index_file;
 use nak_pack::one_file::{NakFile, NakFileError, OneFileAssets, read_nak_file};
-use nak_pack::site::{ROOT_STEM, find_app_slug, is_static_path, open_regular_file, resolve_site_file};
+use nak_pack::site::{
+    ROOT_STEM, SiteRoute, find_app_slug, find_site_route, is_static_path, open_regular_file, resolve_site_file,
+};
 
 use crate::console::ConsoleLog;
 use crate::net::{CallRequest, CallResult, CatalogApp, LoadError, NetEvent, NetEventKind, WakeProxy, notify};
@@ -113,6 +116,13 @@ impl LocalFiles {
 pub fn has_folder_app(folder: &Path, slug: &str) -> bool {
     let stem = if slug.is_empty() { ROOT_STEM } else { slug };
     find_app_slug(stem) == Ok(slug) && build_app_image_path(folder, slug).is_file()
+}
+
+/// Whether `route` in `folder` opens the app `slug` by the names of the files of the folder, whose instance then takes
+/// the route.
+pub fn opens_same_app(folder: &Path, route: &str, slug: &str) -> bool {
+    let path = split_route(route).path;
+    find_site_route(path, |app| has_folder_app(folder, app)) == SiteRoute::App(slug)
 }
 
 /// The path of the app file of `slug` in `folder`, `index.nak` for an empty slug.

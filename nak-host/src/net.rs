@@ -306,6 +306,8 @@ pub enum LoadError {
     /// The `.nakidx` beside an image in a folder is missing or of another build, with the reason a server of the folder
     /// gives when it skips the image.
     AssetIndexFile(String),
+    /// The address of a window in app mode answered with another app or with a list of apps.
+    OtherApp,
 }
 
 /// Why the asset index that the server answered for an image is not the one the image signs.
@@ -388,7 +390,8 @@ impl LoadError {
             | Self::PinStore(_)
             | Self::PinMismatch { .. }
             | Self::Rollback { .. }
-            | Self::KeyPositionConflict { .. } => TRANSPORT_ERR_CONNECT_FAILED,
+            | Self::KeyPositionConflict { .. }
+            | Self::OtherApp => TRANSPORT_ERR_CONNECT_FAILED,
         }
     }
 }
@@ -408,6 +411,9 @@ impl fmt::Display for LoadError {
             Self::Truncated => f.write_str("the server closed the stream before the whole answer"),
             Self::Busy => f.write_str("server is too busy to handle the request"),
             Self::NotFound => f.write_str("app was not found at this path"),
+            Self::OtherApp => f.write_str(
+                "this address opens another app or a list of apps, and app mode keeps the window on its app",
+            ),
             Self::Protocol(error) => write!(f, "nak/1 protocol error: {error}"),
             Self::Tls(alert) => write!(f, "TLS handshake failed ({alert})"),
             Self::NotNakServer => f.write_str("this server does not accept the TLS of nak, it is likely a web server"),

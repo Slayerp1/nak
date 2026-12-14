@@ -52,7 +52,8 @@ pub fn write_banner_line(line: &BannerLine<'_>) {
     append_changed_line(&LAST_BANNER_LINE, text, line.banner.is_some());
 }
 
-/// Logs the title, the tabs and the Views of the window and the rect of the active View against the window at each change.
+/// Logs the title, the tabs and the Views of the window and the rect of the active View against the window at each
+/// change.
 pub fn write_window_line(line: String) {
     append_changed_line(&LAST_WINDOW_LINE, line, true);
 }

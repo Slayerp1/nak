@@ -1389,13 +1389,7 @@ mod tests {
         let envelope = parse_nak_envelope(&image).unwrap();
         assert!(envelope.prefetches_route);
         assert_eq!(image.len(), plain.len() + TLV_HEADER_BYTES);
-        let mut tags = Vec::new();
-        let mut records = envelope.trailing_tlv;
-        while let Some((head, rest)) = records.split_first_chunk::<TLV_HEADER_BYTES>() {
-            tags.push(u16::from_le_bytes([head[0], head[1]]));
-            let len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
-            records = &rest[len..];
-        }
+        let tags = collect_tlv_tags(envelope.trailing_tlv);
         let expected = [
             TLV_TAG_TITLE,
             TLV_TAG_DESCRIPTION,
@@ -1416,34 +1410,14 @@ mod tests {
     fn an_asset_index_packs_a_signed_record_before_the_key_chain_that_counts_every_record() {
         build_guests();
         let elf = read_guest_elf("hello");
-        let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
-        let rotated = parse_publisher_key_file(&build_rotated_key_file(&genesis, &[0x40; 32]).unwrap()).unwrap();
-        let entries = [AssetEntry {
-            path: "/photos/1.webp",
-            len: 4096,
-            sha256: [7; 32],
-            size: [640, 480],
-        }];
-        let index = encode_asset_index(&entries).unwrap();
-        let options = PackOptions {
-            key_chain: rotated.key_chain(),
-            asset_index: Some(&index),
-            ..PackOptions::default()
-        };
-        let packed = pack_with_options(&elf, &rotated.seed, options).unwrap();
+        let (packed, index) = pack_rotated_with_index(&elf);
         assert_eq!(packed.asset_index.as_deref(), Some(&index[..]));
         let envelope = verify_image(&packed.image).unwrap().envelope;
         let record = envelope.asset_index.unwrap();
         assert_eq!(record.tlv_total_bytes as usize, envelope.trailing_tlv.len());
         assert_eq!(record.assets_total_bytes, 4096);
         assert!(verify_asset_index(&record, &index).is_ok());
-        let mut tags = Vec::new();
-        let mut records = envelope.trailing_tlv;
-        while let Some((head, rest)) = records.split_first_chunk::<TLV_HEADER_BYTES>() {
-            tags.push(u16::from_le_bytes([head[0], head[1]]));
-            let len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
-            records = &rest[len..];
-        }
+        let tags = collect_tlv_tags(envelope.trailing_tlv);
         assert!(
             tags.ends_with(&[TLV_TAG_SYM_HASH, TLV_TAG_ASSET_INDEX, TLV_TAG_KEY_CHAIN]),
             "{tags:?}"
@@ -1476,38 +1450,18 @@ mod tests {
             find_section_header(&elf, ".nak_manifest") + offset_of!(Elf32Shdr, sh_offset),
         );
         let flags_at = manifest as usize + offset_of!(NakManifestSection, flags);
-        let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
-        let rotated = parse_publisher_key_file(&build_rotated_key_file(&genesis, &[0x40; 32]).unwrap()).unwrap();
-        let entries = [AssetEntry {
-            path: "/photos/1.webp",
-            len: 4096,
-            sha256: [7; 32],
-            size: [640, 480],
-        }];
-        let index = encode_asset_index(&entries).unwrap();
-        let options = PackOptions {
-            key_chain: rotated.key_chain(),
-            asset_index: Some(&index),
-            ..PackOptions::default()
-        };
-        let plain = pack_with_options(&elf, &rotated.seed, options).unwrap().image;
+        let plain = pack_rotated_with_index(&elf).0.image;
         assert!(!verify_image(&plain).unwrap().envelope.prefers_app_mode);
 
         elf[flags_at..flags_at + 4].copy_from_slice(&MANIFEST_PREFERS_APP_MODE.to_le_bytes());
-        let image = pack_with_options(&elf, &rotated.seed, options).unwrap().image;
+        let image = pack_rotated_with_index(&elf).0.image;
         let envelope = verify_image(&image).unwrap().envelope;
         assert!(envelope.prefers_app_mode);
         assert!(!envelope.prefetches_route);
         assert_eq!(image.len(), plain.len() + TLV_HEADER_BYTES);
         let record = envelope.asset_index.unwrap();
         assert_eq!(record.tlv_total_bytes as usize, envelope.trailing_tlv.len());
-        let mut tags = Vec::new();
-        let mut records = envelope.trailing_tlv;
-        while let Some((head, rest)) = records.split_first_chunk::<TLV_HEADER_BYTES>() {
-            tags.push(u16::from_le_bytes([head[0], head[1]]));
-            let len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
-            records = &rest[len..];
-        }
+        let tags = collect_tlv_tags(envelope.trailing_tlv);
         assert!(
             tags.ends_with(&[TLV_TAG_ASSET_INDEX, TLV_TAG_PREFERS_APP_MODE, TLV_TAG_KEY_CHAIN]),
             "{tags:?}"
@@ -1788,5 +1742,34 @@ mod tests {
 
     fn read_u32(elf: &[u8], at: usize) -> u32 {
         read_pod(elf, at, "test offset").unwrap()
+    }
+
+    // Packs `elf` with a key rotated once from `TEST_KEY` and the asset index of one picture, and returns that index too
+    fn pack_rotated_with_index(elf: &[u8]) -> (Packed, Vec<u8>) {
+        let genesis = parse_publisher_key_file(&TEST_KEY).unwrap();
+        let rotated = parse_publisher_key_file(&build_rotated_key_file(&genesis, &[0x40; 32]).unwrap()).unwrap();
+        let entries = [AssetEntry {
+            path: "/photos/1.webp",
+            len: 4096,
+            sha256: [7; 32],
+            size: [640, 480],
+        }];
+        let index = encode_asset_index(&entries).unwrap();
+        let options = PackOptions {
+            key_chain: rotated.key_chain(),
+            asset_index: Some(&index),
+            ..PackOptions::default()
+        };
+        (pack_with_options(elf, &rotated.seed, options).unwrap(), index)
+    }
+
+    fn collect_tlv_tags(mut records: &[u8]) -> Vec<u16> {
+        let mut tags = Vec::new();
+        while let Some((head, rest)) = records.split_first_chunk::<TLV_HEADER_BYTES>() {
+            tags.push(u16::from_le_bytes([head[0], head[1]]));
+            let len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
+            records = &rest[len..];
+        }
+        tags
     }
 }

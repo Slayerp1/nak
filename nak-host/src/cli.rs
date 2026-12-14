@@ -41,7 +41,6 @@ use crate::view::{GuestAddress, ROOT_ROUTE, View};
 use crate::window::{App, VulkanStartup};
 
 const USAGE_EXIT_CODE: u8 = 2;
-const ABOUT_PREFIX: &[u8] = b"about:";
 const DESCRIPTION: &str = "Runs .nak apps from a file, a folder or a nak:// address.";
 const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | <folder> | nak://host[:port]/path[?nak-key=<key>]]";
 const ERROR_LABEL: &str = "error:";
@@ -67,7 +66,7 @@ const WINDOW_FLAGS: [FlagId; 4] = [
 #[rustfmt::skip]
 const FLAGS: [Flag; 18] = [
     Flag { id: FlagId::App,            name: "--app",             short_name: None,       placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "open the app in a window without the bars of nak" },
-    Flag { id: FlagId::DataDir,       name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
+    Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
     Flag { id: FlagId::Screenshot,     name: "--screenshot",      short_name: None,       placeholder: Some("<png>"),    section: "OPTIONS",     is_experimental: false, description: "write the first frame to <png>, then exit" },
     Flag { id: FlagId::Size,           name: "--size",            short_name: None,       placeholder: Some("<W>x<H>"),  section: "OPTIONS",     is_experimental: false, description: "the page size of --screenshot, 1280x800 by default" },
@@ -169,7 +168,11 @@ fn open_address(mut options: Options, has_display_filter: bool, mut timer: Start
         Some(ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. }))
             if options.measure_startup || options.measure_resize =>
         {
-            Shell::open_local(|net| open_guest(&path, net, &mut timer))?
+            Shell::open_local(|net| {
+                let view = open_guest(&path, net, &mut timer)?;
+                is_app_mode |= view.prefers_app_mode();
+                Ok(view)
+            })?
         }
         Some(ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. })) => {
             Shell::open_local(|net| {
@@ -567,10 +570,8 @@ fn parse_options(args: Vec<OsString>) -> Result<Action, UsageError> {
 }
 
 fn find_app_conflict(options: &Options) -> Option<UsageError> {
-    let address = options.address.as_deref().map(OsStr::as_encoded_bytes);
-    let is_page = address
-        .and_then(|bytes| bytes.get(..ABOUT_PREFIX.len()))
-        .is_some_and(|head| head.eq_ignore_ascii_case(ABOUT_PREFIX));
+    let address = options.address.as_deref();
+    let is_page = address.is_some_and(|arg| matches!(parse_command_line_address(arg), Ok(ViewAddress::Page(_))));
     (options.is_app_mode && (address.is_none() || is_page)).then_some(UsageError::AppWithoutApp)
 }
 
@@ -886,6 +887,18 @@ mod tests {
             Err(UsageError::MissingValue("--gpu"))
         ));
         assert!(matches!(parse(&["-x"]), Err(UsageError::UnknownFlag { .. })));
+    }
+
+    #[test]
+    fn the_app_flag_needs_the_address_of_an_app() {
+        assert!(matches!(parse(&["--app"]), Err(UsageError::AppWithoutApp)));
+        assert!(matches!(
+            parse(&["--app", "About:Settings"]),
+            Err(UsageError::AppWithoutApp)
+        ));
+        assert!(expect_options(&["--app", "hello.nak"]).is_app_mode);
+        assert!(expect_options(&["--app", "--", "nak://host/app"]).is_app_mode);
+        assert!(!expect_options(&["hello.nak"]).is_app_mode);
     }
 
     #[test]

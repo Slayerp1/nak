@@ -13680,6 +13680,125 @@ fn only_a_frame_with_an_input_of_the_person_and_the_frame_after_it_start_a_hold(
 }
 
 /// A shell whose loads go to an idle client, so a command that leaves comes back on the returned channel as an error.
+// Catches app mode that keeps a shortcut of the shell, the keys of the dividers, the window bar, a View bar that the
+// setting to always show it or a zoom step brings up, the name of nak in the title, and a View that leaves part of the
+// window
+#[test]
+fn app_mode_draws_the_app_over_the_whole_window_and_leaves_the_keys_of_the_shell_to_it() {
+    let dir = TempDir::create("shell-app-mode-window");
+    let path = dir.path.join("hello.nak");
+    fs::write(&path, pack_guest("hello", &TEST_KEY)).unwrap();
+    let mut shell = Shell::new(View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap());
+    shell.lock_to_app();
+    shell.settings.values.always_shows_address_bar = true;
+    shell.render_opening_frame(1280, 800);
+    shell.zoom_view(0, 150);
+    assert!(shell.view(0).bar_reveal == BarReveal::None);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    assert_eq!(
+        shell.calculate_view_rects()[0],
+        ClipRect::from_viewport(0, 0, 1280, 800)
+    );
+    assert!(find_shell_index(&shell, NEW_TAB).is_none());
+    assert!(find_shell_index(&shell, VIEW_BAR).is_none());
+    let mut title = String::new();
+    shell.write_window_title(&mut title);
+    assert_eq!(title, shell.active_view().format_title());
+    let off = [
+        ShellAction::Reload,
+        ShellAction::CycleTab { is_backward: false },
+        ShellAction::OpenInNewTab,
+        ShellAction::OpenInNewView,
+        ShellAction::Split,
+        ShellAction::PreviousSplit,
+        ShellAction::SelectView(1),
+        ShellAction::NewView,
+        ShellAction::CycleView { is_backward: false },
+        ShellAction::NewTab,
+        ShellAction::CloseTab,
+        ShellAction::CloseView,
+        ShellAction::FocusAddress,
+    ];
+    assert!(off.into_iter().all(|action| shell.find_action_id(action).is_none()));
+    let kept = [ShellAction::Back, ShellAction::Forward, ShellAction::DevTools];
+    assert!(kept.into_iter().all(|action| shell.find_action_id(action).is_some()));
+    shell.record_modifiers(ModifiersState::ALT | ModifiersState::SHIFT);
+    let left = PhysicalKey::Code(KeyCode::ArrowLeft);
+    assert_eq!(shell.apply_divider_key(left, false, Instant::now()), None);
+}
+
+// Catches app mode that refuses a link inside its app, follows a link to another app of its folder, opens a link in a
+// background tab or a dropped file, a Leave that closes the window over an earlier page of the app, and a Leave that
+// opens the home page of nak in the window of the app
+#[test]
+fn app_mode_keeps_the_window_on_its_app_and_writes_why_a_link_stayed() {
+    let dir = TempDir::create("shell-app-mode-lock");
+    let hello = pack_guest("hello", &TEST_KEY);
+    fs::write(dir.path.join("index.nak"), &hello).unwrap();
+    fs::write(dir.path.join("blog.nak"), &hello).unwrap();
+    let mut shell = Shell::open_local(|net| View::open_folder(&dir.path, ROOT_ROUTE, net)).unwrap();
+    shell.lock_to_app();
+    shell.render_opening_frame(1280, 800);
+    let serial = shell.view(0).serial();
+    shell.follow_link_target(0, Ok("/about".to_owned()), false, 1280, 800);
+    assert_eq!(read_folder_route(&shell), "/about");
+    shell.follow_link_target(0, Ok("/blog".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/".to_owned()), true, 1280, 800);
+    shell.open_dropped_file(&dir.path.join("blog.nak"), 1280, 800);
+    assert_eq!(shell.view(0).serial(), serial);
+    assert_eq!(shell.view(0).guest().map(Guest::slug), Some(""));
+    assert_eq!(read_folder_route(&shell), "/about");
+    assert_eq!((shell.tabs.len(), shell.tab().views.len()), (1, 1));
+    let lines = shell.view(0).console().lines();
+    let refused = (lines.iter())
+        .filter(|line| line.text == APP_MODE_REFUSAL_LINE)
+        .map(|line| u64::from(line.count))
+        .sum::<u64>();
+    assert_eq!(refused, 2, "{lines:?}");
+    shell.navigate(0, Navigation::Leave, 1280, 800);
+    assert!(!shell.exit_requested);
+    assert_eq!(read_folder_route(&shell), ROOT_ROUTE);
+    let serial = shell.view(0).serial();
+    shell.navigate(0, Navigation::Leave, 1280, 800);
+    assert!(shell.exit_requested);
+    assert_eq!(shell.view(0).serial(), serial);
+}
+
+// Catches `--app` on a folder without a root app, which would lock the window on a list of apps whose rows all fail
+#[test]
+fn app_mode_on_a_folder_without_a_root_app_fails_as_a_load() {
+    let dir = TempDir::create("shell-app-mode-catalog");
+    fs::write(dir.path.join("chat.nak"), pack_guest("hello", &TEST_KEY)).unwrap();
+    let mut shell = Shell::open_local(|net| View::open_folder(&dir.path, ROOT_ROUTE, net)).unwrap();
+    assert!(shell.view(0).catalog().is_some());
+    shell.lock_to_app();
+    assert!(shell.view(0).catalog().is_none());
+    assert!(shell.view(0).is_status_page());
+}
+
+// Catches a declaration of app mode in the manifest that the View of the file does not read, and a taskbar id that
+// differs between two copies of one app or matches the same app signed by another publisher
+#[test]
+fn a_file_reads_its_declaration_of_app_mode_and_one_app_keeps_one_taskbar_id() {
+    let dir = TempDir::create("shell-app-mode-declaration");
+    let net = build_idle_client();
+    let open = |name: &str, image: Vec<u8>| {
+        let path = dir.path.join(name);
+        fs::write(&path, image).unwrap();
+        View::open_file(&path, ROOT_ROUTE, &net).unwrap()
+    };
+    let declared = open("declared.nak", pack_guest("app_mode", &TEST_KEY));
+    let copy = open("copy.nak", pack_guest("app_mode", &TEST_KEY));
+    let other = open("other.nak", pack_guest("app_mode", &OTHER_SIGNING_KEY));
+    let plain = open("plain.nak", pack_guest("hello", &TEST_KEY));
+    assert!(declared.prefers_app_mode());
+    assert!(!plain.prefers_app_mode());
+    assert!(declared.format_window_app_id().is_some());
+    assert_eq!(declared.format_window_app_id(), copy.format_window_app_id());
+    assert_ne!(declared.format_window_app_id(), other.format_window_app_id());
+}
+
 fn open_idle_shell(dir: Option<&TempDir>) -> (Shell, Receiver<NetEvent>) {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     let (results, loads) = mpsc::channel();
@@ -13885,6 +14004,13 @@ fn read_entry_route(shell: &Shell, delta: isize) -> Option<&str> {
     match &shell.view(0).history().peek(delta)?.address {
         ViewAddress::Guest(GuestAddress::File { route, .. }) => Some(route),
         _ => None,
+    }
+}
+
+fn read_folder_route(shell: &Shell) -> &str {
+    match shell.view(0).guest().map(Guest::address) {
+        Some(GuestAddress::Folder { route, .. }) => route,
+        address => panic!("a folder app runs, and the View holds {address:?}"),
     }
 }
 
@@ -14109,79 +14235,6 @@ fn a_link_to_an_app_file_of_a_folder_loads_by_its_name_and_the_load_skips_a_file
         lines.iter().any(|line| line.text.starts_with("Skipped blog.nak (")),
         "{lines:?}"
     );
-}
-
-// Catches app mode that keeps a shortcut of the shell, the keys of the dividers, the window bar, the View bar or the name
-// of nak in the title, and a View that leaves part of the window
-#[test]
-fn app_mode_draws_the_app_over_the_whole_window_and_leaves_the_keys_of_the_shell_to_it() {
-    let files = GuestFiles::write("app_mode_window", 1);
-    fs::write(&files.paths[0], pack_guest("hello", &TEST_KEY)).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client()).unwrap());
-    shell.lock_to_app();
-    shell.render_opening_frame(1280, 800);
-    let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut shell);
-    assert_eq!(
-        shell.calculate_view_rects()[0],
-        ClipRect::from_viewport(0, 0, 1280, 800)
-    );
-    assert!(find_shell_index(&shell, NEW_TAB).is_none());
-    assert!(find_shell_index(&shell, super::ui::VIEW_BAR).is_none());
-    let mut title = String::new();
-    shell.write_window_title(&mut title);
-    assert_eq!(title, "Hello");
-    let off = [
-        ShellAction::Reload,
-        ShellAction::CycleTab { is_backward: false },
-        ShellAction::OpenInNewTab,
-        ShellAction::OpenInNewView,
-        ShellAction::Split,
-        ShellAction::PreviousSplit,
-        ShellAction::SelectView(1),
-        ShellAction::NewView,
-        ShellAction::CycleView { is_backward: false },
-        ShellAction::NewTab,
-        ShellAction::CloseTab,
-        ShellAction::CloseView,
-        ShellAction::FocusAddress,
-    ];
-    assert!(off.into_iter().all(|action| shell.find_action_id(action).is_none()));
-    let kept = [ShellAction::Back, ShellAction::Forward, ShellAction::DevTools];
-    assert!(kept.into_iter().all(|action| shell.find_action_id(action).is_some()));
-    shell.record_modifiers(ModifiersState::ALT | ModifiersState::SHIFT);
-    let left = PhysicalKey::Code(KeyCode::ArrowLeft);
-    assert_eq!(shell.apply_divider_key(left, false, Instant::now()), None);
-}
-
-// Catches app mode that follows a link to another app of its folder, opens a link in a background tab or a dropped file,
-// and a Leave that opens the home page of nak in the window of the app
-#[test]
-fn app_mode_keeps_the_window_on_its_app_and_writes_why_a_link_stayed() {
-    build_guests();
-    let dir = TempDir::create("shell-app-mode-lock");
-    let hello = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
-    fs::write(dir.path.join("index.nak"), &hello.image).unwrap();
-    fs::write(dir.path.join("blog.nak"), &hello.image).unwrap();
-    let mut shell = Shell::open_local(|net| View::open_folder(&dir.path, ROOT_ROUTE, net)).unwrap();
-    shell.lock_to_app();
-    shell.render_opening_frame(1280, 800);
-    let serial = shell.view(0).serial();
-    shell.follow_link_target(0, Ok("/blog".to_owned()), false, 1280, 800);
-    shell.follow_link_target(0, Ok("/".to_owned()), true, 1280, 800);
-    shell.open_dropped_file(&dir.path.join("blog.nak"), 1280, 800);
-    assert_eq!(shell.view(0).serial(), serial);
-    assert_eq!(shell.view(0).guest().map(Guest::slug), Some(""));
-    assert_eq!((shell.tabs.len(), shell.tab().views.len()), (1, 1));
-    let lines = shell.view(0).console().lines();
-    let refused = (lines.iter())
-        .filter(|line| line.text.contains("app mode keeps the window"))
-        .map(|line| u64::from(line.count))
-        .sum::<u64>();
-    assert_eq!(refused, 2, "{lines:?}");
-    shell.navigate(0, Navigation::Leave, 1280, 800);
-    assert!(shell.exit_requested);
-    assert_eq!(shell.view(0).serial(), serial);
 }
 
 mod publisher_lifecycle;

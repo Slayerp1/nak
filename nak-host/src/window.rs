@@ -24,7 +24,7 @@ use crate::os::pacer::{PACES_REDRAW, Pacer};
 use crate::os::startup::{StartupTimer, print_to_parent_console};
 use crate::renderer::{FrameOutcome, FrameStart, GPU_WAIT_TIMEOUT, Renderer, RendererError, VulkanBase};
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE, to_device_px};
-use crate::shell::{AppliedLoads, BAR_HEIGHT, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET};
+use crate::shell::{AppliedLoads, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET};
 use crate::view::calculate_elapsed_us;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 
@@ -693,7 +693,8 @@ impl App {
             event_loop.exit();
             return None;
         }
-        let Some(size) = run.find_next_size(now, scale_permille) else {
+        let bar_px = to_device_px(self.shell.bar_height().into(), scale_permille);
+        let Some(size) = run.find_next_size(now, bar_px) else {
             return Some(run.calculate_wake_time(now));
         };
         let window = self.window.as_ref()?;
@@ -1276,9 +1277,9 @@ impl ResizeRun {
 
     // @INVARIANT Request 0 is the largest size, asked for at once and held for the settle time, so a script can click
     // the page before the sweep, and request n after it is step n of the sweep
-    fn find_next_size(&self, now: Instant, scale_permille: u16) -> Option<PhysicalSize<u32>> {
+    fn find_next_size(&self, now: Instant, bar_px: u32) -> Option<PhysicalSize<u32>> {
         let is_due = self.awaited_size.is_none() && now < self.ends_at && now >= self.calculate_due_time();
-        is_due.then(|| calculate_resize_size(self.requested_sizes, scale_permille))
+        is_due.then(|| calculate_resize_size(self.requested_sizes, bar_px))
     }
 
     // winit can read the ConfigureNotify of X11 into its queue and sleep on the socket, so a wait for a size wakes the loop
@@ -1342,15 +1343,14 @@ impl ResizeRun {
     }
 }
 
-// The pages of the sweep keep their device sizes at every scale, under a window bar of the height of the scale
-fn calculate_resize_size(step: u32, scale_permille: u16) -> PhysicalSize<u32> {
+// The pages of the sweep keep their device sizes at every scale, under a window bar of `bar_px` device pixels
+fn calculate_resize_size(step: u32, bar_px: u32) -> PhysicalSize<u32> {
     let phase = step % (2 * RESIZE_STEPS_PER_SWEEP);
     let position = phase.min(2 * RESIZE_STEPS_PER_SWEEP - phase);
     let shrink = |largest: u32, smallest: u32| largest - (largest - smallest) * position / RESIZE_STEPS_PER_SWEEP;
     PhysicalSize::new(
         shrink(LARGEST_RESIZE_PAGE.width, SMALLEST_RESIZE_PAGE.width),
-        shrink(LARGEST_RESIZE_PAGE.height, SMALLEST_RESIZE_PAGE.height)
-            + to_device_px(BAR_HEIGHT.into(), scale_permille),
+        shrink(LARGEST_RESIZE_PAGE.height, SMALLEST_RESIZE_PAGE.height) + bar_px,
     )
 }
 
@@ -1386,6 +1386,7 @@ mod tests {
 
     use super::*;
     use crate::pages::HostPage;
+    use crate::shell::BAR_HEIGHT;
     use crate::view::View;
 
     fn build_app() -> App {
@@ -1459,7 +1460,7 @@ mod tests {
     #[test]
     fn the_resize_path_turns_at_step_60_and_is_back_at_its_first_size_at_step_120() {
         let bar = u32::from(BAR_HEIGHT);
-        let sweep_size = |step| calculate_resize_size(step, DEFAULT_SCALE_PERMILLE);
+        let sweep_size = |step| calculate_resize_size(step, bar);
         assert_eq!(sweep_size(0), PhysicalSize::new(1280, 800 + bar));
         assert_eq!(sweep_size(1), PhysicalSize::new(1272, 795 + bar));
         assert_eq!(sweep_size(60), PhysicalSize::new(800, 500 + bar));
@@ -1472,7 +1473,10 @@ mod tests {
                 "step {step} gives {size:?}"
             );
         }
-        assert_eq!(calculate_resize_size(0, 1250), PhysicalSize::new(1280, 840));
+        assert_eq!(
+            calculate_resize_size(0, to_device_px(bar, 1250)),
+            PhysicalSize::new(1280, 840)
+        );
     }
 
     // Catches a sweep that starts before the settle time is over, a size asked for before 16 ms have passed or before
@@ -1483,8 +1487,8 @@ mod tests {
     fn the_run_settles_at_the_largest_size_then_asks_for_a_size_every_16_ms_once_the_last_was_presented() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let sweep_size = |step| calculate_resize_size(step, DEFAULT_SCALE_PERMILLE);
-        let find_next_size = |run: &ResizeRun, now| run.find_next_size(now, DEFAULT_SCALE_PERMILLE);
+        let sweep_size = |step| calculate_resize_size(step, u32::from(BAR_HEIGHT));
+        let find_next_size = |run: &ResizeRun, now| run.find_next_size(now, u32::from(BAR_HEIGHT));
         let mut run = ResizeRun::new(start);
         let settle = find_next_size(&run, start);
         assert_eq!(settle, Some(sweep_size(0)));
@@ -1518,11 +1522,11 @@ mod tests {
     #[test]
     fn a_rounded_size_answers_the_request_and_a_size_far_from_it_asks_again() {
         let start = Instant::now();
-        let size = calculate_resize_size(0, DEFAULT_SCALE_PERMILLE);
+        let size = calculate_resize_size(0, u32::from(BAR_HEIGHT));
         let mut run = ResizeRun::new(start);
         run.record_request(Some(size), start, 0);
         run.record_resized(PhysicalSize::new(1600, 956));
-        assert_eq!(run.find_next_size(start, DEFAULT_SCALE_PERMILLE), Some(size));
+        assert_eq!(run.find_next_size(start, u32::from(BAR_HEIGHT)), Some(size));
         run.record_request(Some(size), start, 0);
         let rounded = PhysicalSize::new(size.width, size.height + 1);
         run.record_resized(rounded);

@@ -34,7 +34,7 @@ use crate::layout::{
 };
 use crate::link::address_preview::AddressParts;
 use crate::link::{ResolvedTarget, escape_target, resolve_target};
-use crate::local_files::has_folder_app;
+use crate::local_files::opens_same_app;
 use crate::net::{KeySource, LoadError, NetClient, NetEvent, NetEventKind, RemoteAddress, WakeProxy};
 use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
@@ -57,8 +57,8 @@ use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_tex
 use crate::update::{TrustedKeys, UpdatePolicy, Updater, build_release_source, read_unix_secs};
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
 use crate::view::{
-    BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE, RenderDeadlines, RenderJob,
-    View, calculate_elapsed_us, limit_path_copies,
+    APP_MODE_REFUSAL_LINE, BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE,
+    RenderDeadlines, RenderJob, View, calculate_elapsed_us, limit_path_copies,
 };
 use decode_threads::{DecodeReply, DecodeResult, DecodeThreads, order_decode_requests};
 use devtools::{
@@ -81,8 +81,6 @@ use nak_abi::frame::{
     FRAME_INPUT_TEXT_SUBMITTED, FrameContext,
 };
 use nak_abi::nak_file::NAK_FILE_SUFFIX;
-use nak_abi::route::split_route;
-use nak_pack::site::{SiteRoute, find_site_route};
 use nak_ui::{Style, id, item_id, item_index};
 use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
@@ -227,7 +225,7 @@ pub struct Shell {
     revealed_view          : Option<usize>,
     pointer_view           : Option<usize>,
     body_rect              : ClipRect,
-    locked_app             : Option<GuestAddress>,
+    is_app_mode            : bool,
 
     display_scale_permille : u16,
     fonts                  : HostFonts,
@@ -308,7 +306,7 @@ impl Shell {
             revealed_view: None,
             pointer_view: None,
             body_rect: ClipRect::default(),
-            locked_app: None,
+            is_app_mode: false,
             display_scale_permille: DEFAULT_SCALE_PERMILLE,
             fonts: HostFonts::new(),
             environment: HostEnvironment::default(),
@@ -397,19 +395,25 @@ impl Shell {
         shell
     }
 
-    /// Holds the window on the app of its View, without the window bar and the View bar, with the shortcuts of the shell
-    /// off apart from Back, Forward, zoom and DevTools.
+    /// Holds the window on the app of its View, without the window bar and the View bar, with the shortcuts of the
+    /// shell off apart from Back, Forward, zoom and DevTools.
     pub fn lock_to_app(&mut self) {
-        if let ViewAddress::Guest(address) = self.active_view().to_entry().address {
-            self.locked_app = Some(address);
-        }
+        self.is_app_mode = true;
+        let index = self.tab().active_view;
+        self.view_mut(index).lock_to_app();
     }
 
     /// The taskbar id of a window in app mode, which groups the windows of one app apart from the windows of nak.
     pub fn format_window_app_id(&self) -> Option<String> {
-        self.locked_app
-            .as_ref()
-            .and_then(|_| self.active_view().format_window_app_id())
+        if !self.is_app_mode {
+            return None;
+        }
+        self.active_view().format_window_app_id()
+    }
+
+    /// The logical height of the window bar, which app mode leaves out.
+    pub fn bar_height(&self) -> u16 {
+        if self.is_app_mode { 0 } else { BAR_HEIGHT }
     }
 
     pub fn install_wake(&self, proxy: EventLoopProxy<()>) {
@@ -738,7 +742,7 @@ impl Shell {
         let view = self.active_view();
         let title = view.format_title();
         out.clear();
-        if self.locked_app.is_some() && !title.is_empty() {
+        if self.is_app_mode && !title.is_empty() {
             return out.push_str(&title);
         }
         if !view.is_home_page() && !title.is_empty() {
@@ -1543,7 +1547,7 @@ impl Shell {
     }
 
     pub fn open_dropped_file(&mut self, path: &Path, window_w: u32, window_h: u32) {
-        if self.locked_app.is_some() {
+        if self.is_app_mode {
             return;
         }
         let is_first_file = !mem::replace(&mut self.input.pending_drop, true);
@@ -3096,7 +3100,7 @@ impl Shell {
             _ => None,
         };
         let has_capture = self.has_capture();
-        let is_app_mode = self.locked_app.is_some();
+        let is_app_mode = self.is_app_mode;
         let bar_height = self.bar_height();
         let menu_visible = matches!(self.open_popover, Some(ShellPopover::Menu));
         let popover = self.open_popover.as_ref();
@@ -3863,7 +3867,7 @@ impl Shell {
 
     fn apply_divider_key(&mut self, key: PhysicalKey, is_repeat: bool, now: Instant) -> Option<bool> {
         let modifiers = self.modifiers;
-        if !modifiers.alt_key() || !modifiers.shift_key() || modifiers.control_key() || self.locked_app.is_some() {
+        if !modifiers.alt_key() || !modifiers.shift_key() || modifiers.control_key() || self.is_app_mode {
             return None;
         }
         let direction = match key {
@@ -4055,21 +4059,20 @@ impl Shell {
                     return;
                 };
                 let entry = entry.clone();
-                if self.locked_app.is_some()
-                    && let ViewAddress::Guest(address) = &entry.address
-                    && !self.is_inside_locked_app(index, address)
-                {
-                    return self.push_locked_line(index);
-                }
                 if view.can_change_route(&entry)
                     && let ViewAddress::Guest(address) = entry.address
                 {
                     self.change_view_route(index, address, HistoryWrite::Step(step));
                     return;
                 }
+                if let ViewAddress::Guest(address) = &entry.address
+                    && !view.opens_locked_app(address, entry.slug.as_deref())
+                {
+                    return self.push_locked_line(index);
+                }
                 (entry.address.into(), HistoryWrite::Step(step), false)
             }
-            Navigation::Leave if self.locked_app.is_some() => {
+            Navigation::Leave if self.is_app_mode && !self.leaves_inside_locked_app(index) => {
                 self.exit_requested = true;
                 return;
             }
@@ -4214,9 +4217,9 @@ impl Shell {
             Err(reason) => Err(format!("the link was not followed, {reason}")),
             Ok(text) => resolve_target(base, text),
         };
-        if self.locked_app.is_some()
+        if self.is_app_mode
             && let Ok(ResolvedTarget::Nak(address)) = &resolved
-            && (in_background || !self.is_inside_locked_app(index, address))
+            && (in_background || !self.view(index).opens_locked_app(address, None))
         {
             return self.push_locked_line(index);
         }
@@ -4286,7 +4289,6 @@ impl Shell {
                     remote,
                     write,
                     keeps_same_app,
-                    stays_in_app: self.locked_app.is_some(),
                     typed_host,
                 };
                 return self.start_view_load(index, request, window_w, window_h);
@@ -4588,18 +4590,21 @@ impl Shell {
     }
 
     fn zoom_view(&mut self, index: usize, zoom_pct: u16) -> bool {
+        let shows_bar = !self.is_app_mode;
         let is_default = zoom_pct == self.settings.values.default_zoom_pct;
         let scale_permille = compose_scale(self.display_scale_permille, zoom_pct);
         let view = self.view_mut(index);
         let zoom_pct = (!is_default).then_some(zoom_pct);
         let was_bar_hidden = view.bar_reveal == BarReveal::None;
         let has_changed = view.zoom_pct() != zoom_pct;
-        view.bar_reveal = BarReveal::Pending;
+        if shows_bar {
+            view.bar_reveal = BarReveal::Pending;
+        }
         view.set_zoom_pct(zoom_pct);
         view.set_scale(scale_permille);
         self.input.pending_shell_change = true;
         if !has_changed {
-            return was_bar_hidden;
+            return was_bar_hidden && shows_bar;
         }
         self.end_drag();
         self.clicks = None;
@@ -4727,9 +4732,7 @@ impl Shell {
 
     fn find_action_id(&self, action: ShellAction) -> Option<u64> {
         let active_view = self.tab().active_view as u32;
-        if self.locked_app.is_some()
-            && !matches!(action, ShellAction::Back | ShellAction::Forward | ShellAction::DevTools)
-        {
+        if self.is_app_mode && !matches!(action, ShellAction::Back | ShellAction::Forward | ShellAction::DevTools) {
             return None;
         }
         Some(match action {
@@ -5445,42 +5448,23 @@ impl Shell {
     }
 
     fn calculate_view_rect(&self, mut pane: ClipRect, view: &View) -> ClipRect {
-        if self.locked_app.is_none() && is_bar_always_shown(view, self.settings.values.always_shows_address_bar) {
+        if !self.is_app_mode && is_bar_always_shown(view, self.settings.values.always_shows_address_bar) {
             pane.min_y = (pane.min_y + self.to_device(BAR_HEIGHT)).min(pane.max_y);
         }
         pane
     }
 
     fn push_locked_line(&mut self, index: usize) {
-        let line = "the link was not followed, since app mode keeps the window on its app";
-        self.view_mut(index).console_mut().push_host(line);
+        self.view_mut(index).console_mut().push_host(APP_MODE_REFUSAL_LINE);
     }
 
-    fn bar_height(&self) -> u16 {
-        if self.locked_app.is_some() { 0 } else { BAR_HEIGHT }
-    }
-
-    // Whether `target` stays on the app of View `index` in app mode. A remote target passes on its host, port, key and the
-    // slug of its route here, and `finish_pending_load` refuses the answer of another app at the same place
-    fn is_inside_locked_app(&self, index: usize, target: &GuestAddress) -> bool {
+    // Whether `Leave` of View `index` in app mode returns to an entry of its app, and the window stays open
+    fn leaves_inside_locked_app(&self, index: usize) -> bool {
         let view = self.view(index);
-        let Some(guest) = view.find_running_guest() else {
-            return false;
-        };
-        match (guest.address(), target) {
-            (GuestAddress::File { path, .. }, GuestAddress::File { path: target, .. }) => path == target,
-            (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: target, route }) => {
-                folder == target && opens_same_app(target, route, guest.slug())
-            }
-            (GuestAddress::Remote(running), GuestAddress::Remote(target)) => {
-                let genesis = view.publisher_key().map(|key| key.genesis);
-                running.host() == target.host()
-                    && running.port() == target.port()
-                    && target.key().is_none_or(|key| Some(*key) == genesis)
-                    && target.format_guest_route(guest.slug()).is_some()
-            }
-            _ => false,
-        }
+        view.history().peek_leave().is_some_and(|entry| match &entry.address {
+            ViewAddress::Guest(address) => view.opens_locked_app(address, entry.slug.as_deref()),
+            ViewAddress::Page(_) => false,
+        })
     }
 
     fn update_bar_reveal(&mut self) -> bool {
@@ -5494,7 +5478,7 @@ impl Shell {
     }
 
     fn find_reveal_zone_view(&self) -> Option<usize> {
-        if self.open_popover.is_some() || self.locked_app.is_some() {
+        if self.open_popover.is_some() || self.is_app_mode {
             return None;
         }
         let pointer_x = i32::from(self.input.pointer_x);
@@ -5591,6 +5575,9 @@ impl Shell {
     }
 
     fn is_pointer_in_bar(&self, view_index: usize) -> bool {
+        if self.is_app_mode {
+            return false;
+        }
         let pane = self.tab().calculate_pane_rects(self.body_rect)[view_index];
         let is_top_pane = pane.min_y == self.body_rect.min_y;
         let bar = ClipRect {
@@ -6471,13 +6458,6 @@ fn names_same_entry(typed: &ViewAddress, current: &ViewAddress) -> bool {
         ) => path == folder && route == current_route,
         _ => typed == current,
     }
-}
-
-/// Whether `route` in `folder` opens the app `slug` by the names of the files of the folder, whose instance then takes
-/// the route.
-fn opens_same_app(folder: &Path, route: &str, slug: &str) -> bool {
-    let path = split_route(route).path;
-    find_site_route(path, |app| has_folder_app(folder, app)) == SiteRoute::App(slug)
 }
 
 #[cfg(test)]

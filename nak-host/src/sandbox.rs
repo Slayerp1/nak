@@ -136,6 +136,11 @@ impl VerifiedNak<'_> {
         self.envelope.prefetches_route
     }
 
+    /// Whether the app declares that it reads best in app mode.
+    pub fn prefers_app_mode(&self) -> bool {
+        self.envelope.prefers_app_mode
+    }
+
     pub fn sym_hash(&self) -> Option<[u8; SYM_HASH_BYTES]> {
         self.envelope.sym_hash.copied()
     }

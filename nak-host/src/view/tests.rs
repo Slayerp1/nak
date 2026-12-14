@@ -335,7 +335,6 @@ impl View {
             remote: app,
             write: HistoryWrite::Leave,
             keeps_same_app: false,
-            stays_in_app: false,
             typed_host: None,
         };
         assert!(self.start_load(leave, net, pins));
@@ -1750,7 +1749,6 @@ fn a_navigation_of_the_guest_during_a_load_that_steps_replaces_its_entry() {
         remote: RemoteAddress::parse(ROUTED_ADDRESS).unwrap(),
         write: HistoryWrite::Step(-1),
         keeps_same_app: true,
-        stays_in_app: false,
         typed_host: None,
     };
     view.start_load(back, &net, &mut pins);
@@ -1769,11 +1767,11 @@ fn a_navigation_of_the_guest_during_a_load_that_steps_replaces_its_entry() {
     assert_eq!(next, Some(guest_entry));
 }
 
-// Catches app mode where the answer of another app of the same server replaces the running app, which a link of the
-// root app to another app reaches since the server names the app only in its answer
+// Catches app mode where the answer of another app of the server replaces the running app, which a link of the root
+// app reaches since the server names the app only in its answer, a Reload of a stopped guest that lands the root app
+// of the server, a lock that refuses its own app once the guest stops, and a Reload that refuses the app of the window
 #[test]
-fn in_app_mode_the_answer_of_another_app_of_the_server_leaves_the_running_app() {
-    let mut view = open_routed_guest();
+fn app_mode_holds_a_view_on_its_app_through_a_link_and_a_reload_of_a_stopped_guest() {
     let net = build_idle_client();
     let mut pins = build_memory_pins();
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
@@ -1781,26 +1779,52 @@ fn in_app_mode_the_answer_of_another_app_of_the_server_leaves_the_running_app() 
         remote: RemoteAddress::parse("nak://example.org/blog").unwrap(),
         write: HistoryWrite::Push,
         keeps_same_app: true,
-        stays_in_app: true,
         typed_host: None,
     };
-    view.start_load(request.clone(), &net, &mut pins);
+    let mut free = open_routed_guest();
+    free.start_load(request.clone(), &net, &mut pins);
+    free.complete_load(Ok(build_fetched(publisher, "blog")), &mut pins, false);
+    assert_eq!(free.guest().map(Guest::slug), Some("blog"));
+
+    let mut view = open_routed_guest();
+    view.lock_to_app();
+    view.start_load(request, &net, &mut pins);
     assert!(!view.complete_load(Ok(build_fetched(publisher, "blog")), &mut pins, false));
     assert_eq!(view.guest().map(Guest::slug), Some("doom"));
     assert!(view.pending_load.is_none());
     let lines = view.console().lines();
-    assert!(
-        lines.iter().any(|line| line.text.contains("app mode keeps the window")),
-        "{lines:?}"
-    );
+    assert!(lines.iter().any(|line| line.text == APP_MODE_REFUSAL_LINE), "{lines:?}");
 
-    let request = LoadRequest {
-        stays_in_app: false,
-        ..request
+    view.state = ViewState::Throttled;
+    view.reload(&net, &mut pins);
+    view.complete_load(Ok(build_fetched(publisher, "")), &mut pins, false);
+    assert!(view.guest().is_none());
+    assert_eq!(view.state, ViewState::Failed(ViewError::Load(LoadError::OtherApp)));
+    let inside = GuestAddress::Remote(RemoteAddress::parse("nak://example.org/doom/next").unwrap());
+    let outside = GuestAddress::Remote(RemoteAddress::parse("nak://example.org/blog").unwrap());
+    assert!(view.opens_locked_app(&inside, None));
+    assert!(!view.opens_locked_app(&outside, None));
+
+    view.reload(&net, &mut pins);
+    view.complete_load(Ok(build_fetched(publisher, "doom")), &mut pins, false);
+    assert_eq!(view.guest().map(Guest::slug), Some("doom"));
+}
+
+// Catches app mode that shows the list of apps a server answers at its address, whose rows all fail in a locked window
+#[test]
+fn app_mode_fails_the_list_of_apps_of_a_server() {
+    let remote = RemoteAddress::parse("nak://example.org/").unwrap();
+    let mut pins = build_memory_pins();
+    let mut view = View::open_remote(remote, &build_idle_client(), &mut pins);
+    view.lock_to_app();
+    let catalog = FetchedCatalog {
+        apps: build_catalog_apps(2),
+        hidden_apps: 0,
+        publisher: PublisherChain::from_chain(nak_pack::derive_pubkey(&TEST_KEY), None),
     };
-    view.start_load(request, &net, &mut pins);
-    view.complete_load(Ok(build_fetched(publisher, "blog")), &mut pins, false);
-    assert_eq!(view.guest().map(Guest::slug), Some("blog"));
+    assert!(view.complete_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
+    assert!(view.catalog().is_none());
+    assert_eq!(view.state, ViewState::Failed(ViewError::Load(LoadError::OtherApp)));
 }
 
 // Catches a route request of a hidden View that the View drops, and one that cancels a load the person started
@@ -1814,7 +1838,6 @@ fn a_route_request_of_a_hidden_view_changes_its_route_and_leaves_a_waiting_load(
         remote: RemoteAddress::parse("nak://example.org/elsewhere").unwrap(),
         write: HistoryWrite::Push,
         keeps_same_app: false,
-        stays_in_app: false,
         typed_host: None,
     };
     view.start_load(request, &build_idle_client(), &mut pins);
@@ -2541,7 +2564,6 @@ fn a_leave_through_a_failure_page_brings_the_app_back_at_its_offsets() {
         remote: app,
         write: HistoryWrite::Leave,
         keeps_same_app: false,
-        stays_in_app: false,
         typed_host: None,
     };
     assert!(view.start_load(request, &net, &mut pins));
@@ -2618,7 +2640,6 @@ fn a_forward_onto_an_entry_left_from_a_failure_page_lands_at_its_fragment() {
         remote: RemoteAddress::parse(ROUTED_ADDRESS).unwrap(),
         write: HistoryWrite::Step(-1),
         keeps_same_app: false,
-        stays_in_app: false,
         typed_host: None,
     };
     assert!(view.start_load(back, &net, &mut pins));
@@ -2627,7 +2648,6 @@ fn a_forward_onto_an_entry_left_from_a_failure_page_lands_at_its_fragment() {
         remote: gallery,
         write: HistoryWrite::Step(1),
         keeps_same_app: false,
-        stays_in_app: false,
         typed_host: None,
     };
     view.start_load(forward, &net, &mut pins);
@@ -5105,7 +5125,6 @@ fn a_load_over_a_crashed_guest_keeps_its_symbol_lookup() {
         remote: RemoteAddress::parse(ROUTED_ADDRESS).unwrap(),
         write: HistoryWrite::Push,
         keeps_same_app: false,
-        stays_in_app: false,
         typed_host: None,
     };
     view.start_load(request, &net, &mut build_memory_pins());
@@ -5126,7 +5145,6 @@ fn an_answer_that_keeps_the_instance_passes_the_checks_of_a_new_one() {
         remote: RemoteAddress::parse(text).unwrap(),
         write: HistoryWrite::Push,
         keeps_same_app: true,
-        stays_in_app: false,
         typed_host: None,
     };
     view.start_load(request("nak://example.org/doom/other"), &net, &mut pins);
@@ -5158,7 +5176,6 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
         remote: remote.clone(),
         write: HistoryWrite::Push,
         keeps_same_app: true,
-        stays_in_app: false,
         typed_host: None,
     };
     let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);

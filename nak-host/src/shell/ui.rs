@@ -17,7 +17,7 @@ use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_M
 use nak_abi::icon;
 use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_HEIGHT, ButtonState, CLOSABLE_TAB_MIN_WIDTH, ICON_FONT_SIZE,
-    INACTIVE_TAB_MIN_WIDTH, Style, Tone, Ui, Variant, icon_text, id, item_id,
+    INACTIVE_TAB_MIN_WIDTH, Style, TONE_FILL_ALPHA, Tone, Ui, Variant, blend_opaque, icon_text, id, item_id,
 };
 
 pub(super) const BAR_PADDING_X: u16 = 4;
@@ -259,7 +259,9 @@ pub(super) fn write_capture_pill(ui: &mut Ui<&mut LayoutSolver>) {
         .center_main()
         .pad_top(BAR_PADDING_Y);
     ui.container(place, |ui| {
-        ui.badge(CAPTURE_HINT, Tone::Info);
+        let fill = blend_opaque(ui.theme.bg, ui.theme.tone_color(Tone::Info), TONE_FILL_ALPHA);
+        let pill = ui.style_badge(Tone::Info).bg(fill);
+        ui.text(pill, CAPTURE_HINT);
     });
 }
 

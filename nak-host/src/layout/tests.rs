@@ -11222,6 +11222,46 @@ fn a_frame_with_tracks_solved_at_one_width_after_another_lays_out_like_a_new_sol
     }
 }
 
+// Catches a walk over the tracks that keeps the children, the sources or the path of the frame before, and one that
+// allocates its lists again for a frame that fits in them.
+#[test]
+fn a_frame_with_other_tracks_reuses_the_lists_of_the_walk_and_lays_out_like_a_new_solver() {
+    let write_bare_then_tracked = |ui: &mut Ui<&mut LayoutSolver>| {
+        ui.container(Style::new().col(), |ui| {
+            ui.element(Style::new().h(4).cq_pad(1, 8));
+            ui.element(Style::new().h(4).cq_pad(2, 8));
+            ui.container(CQ_TRACK.w(200), |ui| {
+                ui.element(Style::new().h(4).cq_pad(3, 8));
+            });
+        });
+    };
+    let rest = ScrollStates::default();
+    let mut kept = LayoutSolver::new();
+    capture_host_frame(&mut kept, write_cq_tour);
+    solve_at(&mut kept, 300, 0);
+    let read_lists = |solver: &LayoutSolver| {
+        let walk = &solver.cq_walk;
+        [&walk.first_children, &walk.next_siblings, &walk.sources, &walk.path]
+            .map(|list| (list.as_ptr(), list.capacity()))
+    };
+    let lists = read_lists(&kept);
+    capture_host_frame(&mut kept, write_bare_then_tracked);
+    assert_solves_like_a_new_solver(
+        &mut kept,
+        |fresh: &mut LayoutSolver| capture_host_frame(fresh, write_bare_then_tracked),
+        PRIMITIVE_CAPACITY,
+        NO_POINTER,
+        |solver, _, prims| {
+            let viewport = ClipRect::from_viewport(0, 0, 300, 300);
+            let fonts = &mut DeterministicFonts::default();
+            solver.solve(viewport, &rest, -1, -1, 0, None, None, fonts, prims)
+        },
+    );
+    let progress = [1, 2, 4].map(|index| kept.find_cq_progress(index));
+    assert_eq!(progress, [None, None, Some(HALF_PROGRESS)]);
+    assert_eq!(read_lists(&kept), lists);
+}
+
 // Catches a row in deficit that shrinks a child that follows a track from the minimum width of its full size, which lies
 // above its scaled preferred width and widens it past that width.
 #[test]

@@ -1968,6 +1968,7 @@ pub struct LayoutSolver {
     // @PERF Cold code alone reads the state of a compaction, and its 152 bytes inside the solver made the Passes 2..4 of the
     // dashboard 12 % slower in some processes and not in others
     compact             : Box<CompactState>,
+    cq_walk             : Box<CqWalk>,
 
     #[cfg(test)]
     margin_clip_count   : usize,
@@ -5021,9 +5022,18 @@ impl LayoutSolver {
             let at = elements[index].ext_index as usize - 1;
             &ext_words[at + count_ext_words_before(ext_words[at], component)..]
         };
+        let CqWalk {
+            first_children,
+            next_siblings,
+            sources,
+            hidden_tracks,
+            path,
+        } = &mut *self.cq_walk;
         // The lists hold the overlays too, which the lists of Pass 1 leave out, and 0 ends a list since the root is no child
-        let mut first_children = vec![0; elements.len()];
-        let mut next_siblings = vec![0; elements.len()];
+        first_children.clear();
+        first_children.resize(elements.len(), 0);
+        next_siblings.clear();
+        next_siblings.resize(elements.len(), 0);
         for index in (1..elements.len()).rev() {
             if let Some(first_child) = first_children.get_mut(elements[index].parent_index as usize) {
                 next_siblings[index] = *first_child;
@@ -5031,10 +5041,12 @@ impl LayoutSolver {
             }
         }
         // The entry 0 is the nearest track of any name, and a track hides the one above it until the walk leaves it
-        let mut sources = vec![NO_TRACK; elements.len()];
+        sources.clear();
+        sources.resize(elements.len(), NO_TRACK);
         let mut nearest_tracks = [NO_TRACK; TRACK_NAMES];
-        let mut hidden_tracks = Vec::new();
-        let mut path = vec![0];
+        hidden_tracks.clear();
+        path.clear();
+        path.push(0);
         while let Some(entry) = path.pop() {
             let index = (entry & !LEAVES_TRACK) as usize;
             let mask = read_mask(index);
@@ -6914,6 +6926,16 @@ impl CompactState {
         self.visits.clear();
         self.fixups.clear();
     }
+}
+
+#[rustfmt::skip]
+#[derive(Default)]
+struct CqWalk {
+    first_children : Vec<u32>,
+    next_siblings  : Vec<u32>,
+    sources        : Vec<u32>,
+    hidden_tracks  : Vec<[u32; 2]>,
+    path           : Vec<u32>,
 }
 
 #[derive(Copy, Clone)]

@@ -3,9 +3,12 @@ import re
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 ALLOWED_SIGNERS_FILE = ".github/allowed_signers"
+KEY_LISTED_LATE_THROUGH = "8e982aaebed20e452d2c12db32c4fa209b4d85f9"
+KEY_SWITCH = "1cdd751040bef7729c2c3721f9a8db31bb495099"
 GOOD_SIGNATURE = re.compile(r'^Good "git" signature for \S+ with ', re.MULTILINE)
 ALL_ZEROS = re.compile(r"^0+$")
 PUSH_TOOL = "commits reach main through the owner's push tool, which signs them"
@@ -32,6 +35,15 @@ class SignatureError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class PinnedCommits:
+    key_listed_late_through: str | None
+    key_switch: str | None
+
+
+PINNED_COMMITS = PinnedCommits(KEY_LISTED_LATE_THROUGH, KEY_SWITCH)
+
+
 def check_push(repo, start, tip):
     commit = find_commit(repo, tip)
     if commit is None:
@@ -43,7 +55,7 @@ def check_push(repo, start, tip):
     check_signatures(repo, previous, commit)
 
 
-def check_signatures(repo, previous, tip, trusted=None):
+def check_signatures(repo, previous, tip, trusted=None, pinned=PINNED_COMMITS):
     start = find_first_key_commit(repo, tip)
     commits = list_first_parent_commits(repo, previous, tip)
     if start in commits:
@@ -52,8 +64,15 @@ def check_signatures(repo, previous, tip, trusted=None):
               f"(where {ALLOWED_SIGNERS_FILE} first added a key)")
     else:
         print(f"checking signatures of {len(commits)} commits since {previous}")
+    listed_late = find_commits_listed_late(repo, pinned.key_listed_late_through)
+    key_switch = find_commit(repo, pinned.key_switch)
     for commit in commits:
-        keys_from = commit if commit in (start, trusted) else find_commit(repo, f"{commit}^1")
+        if commit in listed_late:
+            keys_from = find_commit(repo, pinned.key_listed_late_through)
+        elif commit in (start, trusted, key_switch):
+            keys_from = commit
+        else:
+            keys_from = find_commit(repo, f"{commit}^1")
         verify_commit(repo, commit, keys_from)
     print(f"verified the signatures of {len(commits)} commits")
 
@@ -88,6 +107,13 @@ def read_allowed_signers(repo, commit):
 def find_first_key_commit(repo, tip):
     changes = capture_text(repo, ["git", "rev-list", "--first-parent", "--reverse", tip, "--", ALLOWED_SIGNERS_FILE])
     return next((commit for commit in changes.split() if holds_key(read_allowed_signers(repo, commit))), None)
+
+
+def find_commits_listed_late(repo, through):
+    commit = find_commit(repo, through)
+    if commit is None:
+        return set()
+    return set(list_first_parent_commits(repo, None, commit))
 
 
 def list_first_parent_commits(repo, previous, tip):

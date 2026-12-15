@@ -19,6 +19,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Test the signature check
+        run: python3 scripts/signatures_test.py
+
       - name: Check commit signatures
         env:
           BEFORE: ${{ github.event.before }}

@@ -18,6 +18,8 @@
   <a href="https://github.com/subamanis/mezura"><img src="https://raw.githubusercontent.com/nak-labs/nak/mezura-badge/badge.svg" alt="Lines of code" /></a>
 </p>
 
+<br />
+
 A NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, lays out, and renders straight on your GPU, replacing megabytes of browser HTML, CSS, and JavaScript. You get zero-install delivery, responsive layout, and interactive UI at native speed.
 
 [![Three NAK apps in one tab, with a button that plays the demo video](https://raw.githubusercontent.com/nak-labs/nak/main/docs/assets/demo.webp)](https://www.youtube.com/watch?v=2cRNzguN8BI)

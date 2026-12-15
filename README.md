@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/nak-labs/nak/main/.github/assets/nak-protocol.svg" width="125" height="48" align="middle" alt="nak:// protocol" />
+  <img src="https://raw.githubusercontent.com/nak-labs/nak/main/.github/assets/nak-protocol.svg" width="125" align="middle" alt="nak:// protocol" />
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="https://raw.githubusercontent.com/nak-labs/nak/main/nak-host/assets/nak.svg" width="96" height="96" align="middle" alt="NAK logo" />
+  <img src="https://raw.githubusercontent.com/nak-labs/nak/main/nak-host/assets/nak.svg" width="96" align="middle" alt="NAK logo" />
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="https://raw.githubusercontent.com/nak-labs/nak/main/nak-host/assets/nak-file.svg" width="76" height="76" align="middle" alt=".nak app file" />&emsp;&emsp;&emsp;
+  <img src="https://raw.githubusercontent.com/nak-labs/nak/main/nak-host/assets/nak-file.svg" width="76" align="middle" alt=".nak app file" />&emsp;&emsp;&emsp;
 </p>
 
 <h1 align="center">NAK</h1>

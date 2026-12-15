@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 authors = ["Petros Papatheodorou"]
 edition = "2024"
 rust-version = "1.100"
@@ -22,11 +22,11 @@ readme = "README.md"
 
 [workspace.dependencies]
 # Workspace crates
-nak-abi = { path = "nak-abi", version = "0.0.1" }
-nak-ui = { path = "nak-ui", version = "0.0.1" }
-nak-pack = { path = "nak-pack", version = "0.0.1" }
-nak-transport = { path = "nak-transport", version = "0.0.1" }
-nakd = { path = "nakd", version = "0.0.1" }
+nak-abi = { path = "nak-abi", version = "0.1.0" }
+nak-ui = { path = "nak-ui", version = "0.1.0" }
+nak-pack = { path = "nak-pack", version = "0.1.0" }
+nak-transport = { path = "nak-transport", version = "0.1.0" }
+nakd = { path = "nakd", version = "0.1.0" }
 
 # Data layout, buffers, and compression
 bytemuck = { version = "1.25.2", default-features = false, features = ["derive"] }

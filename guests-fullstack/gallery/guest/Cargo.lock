@@ -31,14 +31,14 @@ dependencies = [
 
 [[package]]
 name = "nak-abi"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "nak-sdk"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "nak-abi",
  "nak-ui",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "nak-ui"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "nak-abi",
 ]

@@ -386,14 +386,14 @@ dependencies = [
 
 [[package]]
 name = "nak-abi"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "nak-pack"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "nak-transport"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "nakd"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "bytes",

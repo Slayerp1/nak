@@ -12,7 +12,7 @@ members = [
 
 [workspace.package]
 version = "0.1.0"
-authors = ["Petros Papatheodorou <petrospapa21@gmail.com>"]
+authors = ["Petros Papatheodorou"]
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"

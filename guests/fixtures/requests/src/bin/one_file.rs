@@ -44,7 +44,10 @@ fn show_assets(ui: &mut Ui, app: &mut App) {
     match (app.note.data(), app.note.error()) {
         (Some(note), _) => {
             let bytes = note.bytes();
-            ui.text(Style::new(), ("note ", bytes.len() as u32, " ", add_to_sum(FNV_OFFSET, bytes)));
+            ui.text(
+                Style::new(),
+                ("note ", bytes.len() as u32, " ", add_to_sum(FNV_OFFSET, bytes)),
+            );
         }
         (None, Some(error)) => ui.text(Style::new(), ("note error ", error.as_str())),
         (None, None) => ui.text(Style::new(), "note loading"),

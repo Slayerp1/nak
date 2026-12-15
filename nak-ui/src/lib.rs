@@ -59,7 +59,7 @@
 //! when given an id other than `0`, and `DISABLED_ID` disables the element while blocking hover
 //! and presses.
 //! At the top of `render`, read what happened since the previous frame from `nak_sdk::Frame`
-//! (`clicked_id`, `pressed_id`, `submitted_id`, `focused_id`, `dismissed`, `events`, `find_watch`),
+//! (`clicked_id`, `pressed_id`, `submitted_id`, `focused_id`, `is_dismissed`, `events`, `find_watch`),
 //! update `App` state, and emit the tree into `Ui`.
 //! The Host handles hover/active `Paint` states and tooltips on its own, waking `render` only on
 //! presses, top-layer dismissals, text edits, redraw requests, scheduled wakes, watched box
@@ -795,7 +795,7 @@ impl<S: ElementSink> Ui<S> {
     /// scrolls.
     ///
     /// Clicking the backdrop triggers `clicked_id() == backdrop_id`, and pressing `Esc` emits `EVENT_DISMISSED` for
-    /// `backdrop_id` (checked with `Frame::dismissed`). The panel uses `child_id(backdrop_id, 1)`, so clicks inside it
+    /// `backdrop_id` (checked with `Frame::is_dismissed`). The panel uses `child_id(backdrop_id, 1)`, so clicks inside it
     /// do not trigger `backdrop_id`.
     pub fn modal(&mut self, backdrop_id: u64, width: u16, children: impl FnOnce(&mut Self)) {
         let backdrop = Style::new()

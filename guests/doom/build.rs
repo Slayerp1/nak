@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command};
 use std::thread;
 
-const DEFAULT_DOOM_DIR: &str = "D:/dev/Doom";
-const DEFAULT_ZIG: &str = "D:/dev/Zig/lang/zig.exe";
+const DEFAULT_ZIG: &str = "zig";
 const DOOMGENERIC_COMMIT: &str = "e257a09";
 const DOOMGENERIC_URL: &str = "https://github.com/ozkl/doomgeneric";
 const WAD_BYTES: u64 = 4_196_020;
@@ -122,8 +121,13 @@ fn main() {
     for source in GUEST_SOURCES {
         println!("cargo:rerun-if-changed={source}");
     }
-    let doom_dir = read_path_variable("DOOM_DIR", DEFAULT_DOOM_DIR);
-    let zig = read_path_variable("ZIG", DEFAULT_ZIG);
+    let Some(doom_dir) = env::var_os("DOOM_DIR").map(PathBuf::from) else {
+        eprintln!(
+            "doom.nak needs DOOM_DIR, a folder with doomgeneric/ at commit {DOOMGENERIC_COMMIT} and wad/doom1.wad."
+        );
+        process::exit(1);
+    };
+    let zig = env::var_os("ZIG").map_or_else(|| PathBuf::from(DEFAULT_ZIG), PathBuf::from);
     let clone_dir = doom_dir.join("doomgeneric");
     let source_dir = clone_dir.join("doomgeneric");
     let wad = doom_dir.join("wad").join("doom1.wad");
@@ -152,10 +156,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static={LIBRARY_NAME}");
 }
 
-fn read_path_variable(name: &str, default: &str) -> PathBuf {
-    env::var_os(name).map_or_else(|| PathBuf::from(default), PathBuf::from)
-}
-
 fn check_inputs(clone_dir: &Path, source_dir: &Path, wad: &Path, zig: &Path) {
     let mut missing = Vec::new();
     if !source_dir.join("doomgeneric.c").is_file() {
@@ -170,9 +170,9 @@ fn check_inputs(clone_dir: &Path, source_dir: &Path, wad: &Path, zig: &Path) {
             wad = wad.display()
         ));
     }
-    if !zig.is_file() {
+    if !is_zig_found(zig) {
         missing.push(format!(
-            "Zig 0.17.1 at {zig}\n    {ZIG_URL}\n    sha256 {ZIG_SHA256}",
+            "Zig 0.17.1 on PATH, or at the path ZIG names ({zig})\n    {ZIG_URL}\n    sha256 {ZIG_SHA256}",
             zig = zig.display()
         ));
     }
@@ -185,6 +185,20 @@ fn check_inputs(clone_dir: &Path, source_dir: &Path, wad: &Path, zig: &Path) {
     }
     eprintln!("DOOM_DIR and ZIG point the build at other folders.");
     process::exit(1);
+}
+
+fn is_zig_found(zig: &Path) -> bool {
+    if is_bare_name(zig) {
+        return Command::new(zig)
+            .arg("version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+    }
+    zig.is_file()
+}
+
+fn is_bare_name(path: &Path) -> bool {
+    path.components().count() == 1 && path.file_name().is_some()
 }
 
 fn compile_sources(

@@ -15,7 +15,7 @@ This roadmap tracks the main areas of work planned after `v0.1`. Self-contained 
 - **Text, layout, and accessibility:** `rustybuzz` text shaping, BiDi/RTL layout, color emoji, app-supplied fonts (`.ttf`/`.woff2`), inline and grid layout, find-in-page (`Ctrl+F`), PDF export, and native OS accessibility (`AccessKit`).
 - **Graphics and media:** GPU gradients (Oklab), SVG, rounded child clipping and declarative transitions, 10-bit Display P3 / HDR, hardware video decode, audio playback, camera and microphone capture, and two-way guest streams and QUIC datagrams.
 - **Compute and performance:** `rv32imfd` floating-point instructions in the JIT, dynamic heap growth, guest worker threads, an optimizing `x86_64` JIT, and Vulkan 1.4 `hostImageCopy`.
-- **Platforms and packaging:** `AArch64` JIT, macOS (`MoltenVK`), Android, iOS, cross-origin embedded views, standalone packaging (`nak --app`, `nak-pack bundle`), and `nak-native` as a Rust GUI library.
+- **Platforms and packaging:** `AArch64` JIT, macOS (`MoltenVK`), Android, iOS, cross-origin embedded views, and `nak-native` as a Rust GUI library.
 - **Wire spec and app discovery:** full RFC-style wire specification for IANA permanent registration, plus a `LIST_APPS` indexer (with publisher views by genesis key and `--peer` server discovery) served as a `.nak` search app for the address bar.
 
 ## Stability

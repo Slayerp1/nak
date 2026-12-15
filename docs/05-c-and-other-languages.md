@@ -8,7 +8,7 @@ To target NAK from another language, a port provides four pieces:
 
 1. **Linker layout (`nak-sdk/link.x`):** Place `.text` at VMA `0x0001_0000`, `.rodata` on the next 16 KiB page boundary, `.data`/`.bss` in the writable data region, and a non-alloc `.nak_manifest` section holding `NakManifestSection` (ABI version, 16-byte `app_id`, `app_version`, `permissions`, `stack_size`, `frame_arena_size`, `heap_size`, `flags`, `title`, and `description`).
 2. **Entry point (`nak_render`):** Export `void nak_render(NakFrameContext *frame)` matching the `rv32im` ILP32 calling convention. The sandbox jumps to `nak_render` on every frame and traps cleanly on return.
-3. **ABI structs and constants:** Mirror `nak-abi` v1 (`NakFrameContext`, `NakUiElement`, style-extension words in `nak_ext_table`, `NakInputEvent`, `NakSqe`, `NakCqe`, `NakWatchEntry`) with exact `#[repr(C)]` sizes, alignments, and field offsets. Verify them at compile time (as `guests/hello-c/nak.h` does with its `NAK_CHECK` negative-array typedef macro, cross-checked against `nak-abi` by `nak-pack/tests/c_header.rs`).
+3. **ABI structs and constants:** Mirror `nak-abi` v1 (`FrameContext`, `UiElement`, style-extension words in `nak_ext_table`, `InputEvent`, `Sqe`, `Cqe`, `WatchEntry`) with exact `#[repr(C)]` sizes, alignments, and field offsets. Verify them at compile time (as `guests/hello-c/nak.h` does with its `NAK_CHECK` negative-array typedef macro, cross-checked against `nak-abi` by `nak-pack/tests/c_header.rs`).
 4. **Packing (`nak-pack pack`):** Sign the resulting `rv32im` ELF into a `.nak` file and `.sym` table:
    ```bash
    nak-pack pack path/to/app.elf --key dev.key --out app.nak
@@ -62,6 +62,7 @@ void nak_render(NakFrameContext *frame) {
 Build and run `hello-c` with Zig (`make`), `clang` (`make TOOLCHAIN=clang`), or `riscv64-unknown-elf-gcc` (`make TOOLCHAIN=gcc`):
 
 ```bash
+cargo build --release -p nak-pack -p nak-host
 cd guests/hello-c
 make NAK_PACK=../../target/release/nak-pack
 ../../target/release/nak hello-c.nak

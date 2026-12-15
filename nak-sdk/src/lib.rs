@@ -14,7 +14,8 @@
 //! See `nak_ui` for the layout model, the three levels of a responsive page, styles, element ids, and built-in
 //! components, [`net`] for origin server requests (`Query`, `Action`, `Stream`) and in-app navigation (`navigate`,
 //! `replace_route`), [`log`] for lines in the `Console` tab of DevTools, `nak_main!` for `prefetch_route` and memory
-//! limits, and `guests/README.md` for building, signing, serving, and running the `guests/hello` example below.
+//! limits, and [`guests/README.md`](https://github.com/nak-labs/nak/blob/main/guests/README.md) for building, signing,
+//! serving, and running the `guests/hello` example below.
 //!
 //! ```rust,ignore
 //! #![no_std]

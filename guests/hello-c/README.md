@@ -15,8 +15,10 @@ A counter written in C99 on `nak.h`, with no Rust. Its label comes from a buffer
 `ZIG`, `CLANG`, `GCC` and `NAK_PACK` name the programs. `LIBGCC` takes the path of a `libgcc.a` for `rv32im` when clang runs without that gcc.
 
 ```sh
-make NAK_PACK=../../target/debug/nak-pack
-nak hello-c.nak
+cargo build --release -p nak-pack -p nak-host
+cd guests/hello-c
+make NAK_PACK=../../target/release/nak-pack
+../../target/release/nak hello-c.nak
 ```
 
 ## nak.h

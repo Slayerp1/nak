@@ -1983,7 +1983,7 @@ mod tests {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
     // Catches an alignment taken from the start of the block, which overlaps two images, and the padding of an alignment
-    // lost for later allocations, on the image alignments the RTX 3070 and the Radeon integrated GPU report
+    // lost for later allocations, on the image alignments an NVIDIA desktop GPU and a Radeon integrated GPU report
     #[test]
     fn a_range_starts_at_its_alignment_and_leaves_the_padding_free() {
         for alignment in [256, 1024, 4096, 65536] {

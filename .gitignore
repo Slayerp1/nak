@@ -12,6 +12,7 @@
 /fuzz/artifacts
 /fuzz/corpus
 /fuzz/coverage
+/scratch
 **/*.rs.bk
 *.pdb
 *.key

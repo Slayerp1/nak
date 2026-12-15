@@ -61,10 +61,6 @@ python scripts/upstream.py --print --list <file> --state <file>
 python3 scripts/check-frame-colors.py hello-c.png 11111B 89B4FA
 ```
 
-## Measurements
-
-The dashboard comparisons with Chrome and Firefox live in the `dashboard-bench` repository.
-
 ## Hardware counters on Linux
 
 `measure-counters.sh` runs the pinned multi-pass measure tests under `perf stat`.

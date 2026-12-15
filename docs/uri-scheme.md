@@ -22,7 +22,7 @@ path-abempty  = *( "/" segment )   ; defaults to "/" when omitted
 
 A relative in-server form `nak:/path[?query][#fragment]` (single slash, no authority) is accepted inside guest link targets to reference another app on the current server origin and resolves to `nak://<current-authority>/path[?query][#fragment]`.
 
-The parser splits at the first `#` for `fragment` (allowing a second `#` inside `fragment`) and then at the first `?` before it for `query`. `path`, `query`, and `fragment` accept UTF-8 outside the forbidden character set below, rather than restricting strictly to RFC 3986 ASCII `pchar`.
+The parser splits at the first `#` for `fragment` (allowing a second `#` inside `fragment`) and then at the first `?` before it for `query`. `path`, `query`, and `fragment` accept any UTF-8 outside the forbidden character set below (beyond RFC 3986 ASCII `pchar`).
 
 ### Host, Port, and Encoding Rules
 
@@ -31,7 +31,7 @@ The parser splits at the first `#` for `fragment` (allowing a second `#` inside 
 - **IP literals:** IPv4 and bracketed IPv6 literals are allowed (IPv6 zone identifiers containing `%` are rejected). Rejected literal ranges: `0.0.0.0/8`, link-local `169.254.0.0/16`, `224.0.0.0/3` (multicast, reserved, and broadcast), IPv4-compatible `::/96` except `::1`, SIIT `::ffff:0:0:0/96`, link-local `fe80::/10`, multicast `ff00::/8`, and RFC 6052 `64:ff9b::/96` carrying an embedded IPv4 address in those rejected ranges. IPv4-mapped literals (`::ffff:0:0/96`) canonicalize to IPv4 and follow the IPv4 rules.
 - **Port:** Decimal integer `1..=65535` (`0` is invalid). Omitting `:port` defaults to port `443`, and canonical formatting omits `:443`.
 - **Path, query, and fragment limits:** The combined UTF-8 length of `path`, `?query` (after removing `nak-key`), and `#fragment` must not exceed `4096` bytes (`MAX_ROUTE_BYTES`). Whitespace, ASCII control characters, BiDi control characters, line/paragraph separators, private-use characters, and invisible formatting characters are forbidden.
-- **Path normalization and safety:** Empty path segments (`//`), dot segments (`.` or `..`, including percent-encoded `%2e` in either case), backslashes (`\`), and percent-encoded path separators (`%2f`, `%5c`) are rejected rather than collapsed.
+- **Path normalization and safety:** Empty path segments (`//`), dot segments (`.` or `..`, including percent-encoded `%2e` in either case), backslashes (`\`), and percent-encoded path separators (`%2f`, `%5c`) are rejected outright without collapsing them.
 - **Percent-encoding:** Query values and dynamic path segments percent-encode bytes outside RFC 3986 unreserved characters (`A-Za-z0-9-._~`) as uppercase `%XX`.
 
 ## App Slug, Route, and Fragment Semantics

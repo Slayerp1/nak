@@ -3,7 +3,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-zig="${ZIG:-D:/dev/Zig/lang/zig.exe}"
+zig="${ZIG:-zig}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 

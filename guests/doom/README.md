@@ -8,15 +8,17 @@ DOOM as a NAK guest. The C code of [doomgeneric](https://github.com/ozkl/doomgen
 
 | Variable | Default | Holds |
 |---|---|---|
-| `DOOM_DIR` | `D:/dev/Doom` | `doomgeneric/` at commit `e257a09` and `wad/doom1.wad` |
-| `ZIG` | `D:/dev/Zig/lang/zig.exe` | Zig 0.17.1 |
+| `DOOM_DIR` | required | `doomgeneric/` at commit `e257a09` and `wad/doom1.wad` |
+| `ZIG` | `zig` (from `PATH`) | Zig 0.17.1 |
 
-```powershell
-cd guests/doom; cargo build --release --offline
-```
+Run from the repository root (generate `dev.key` once if it does not exist yet):
 
-```powershell
-cargo run --offline --release -p nak-pack -- pack guests/doom/target/riscv32im-unknown-none-elf/release/doom --key dev.key --out doom.nak
+```bash
+cd guests/doom
+cargo build --release
+cd ../..
+cargo run --release -p nak-pack -- keygen dev.key
+cargo run --release -p nak-pack -- pack guests/doom/target/riscv32im-unknown-none-elf/release/doom --key dev.key --out doom.nak
 ```
 
 The crate has a separate `[workspace]` table, so `cargo test` and the `guests/` workspace never need Zig or DOOM.

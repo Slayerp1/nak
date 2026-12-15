@@ -416,7 +416,7 @@ impl VulkanBase {
         //     `written` cursor in a local.
         // (2) The writes happen one primitive at a time inside Pass 4, so the transfer over the link runs
         //     while the solver computes the next primitive. A `Vec` with one memcpy at the end measured
-        //     12 % slower at 17,074 primitives (880 µs against 775 µs on the RTX 3070).
+        //     12 % slower at 17,074 primitives (880 µs against 775 µs).
         // (3) The store kind makes no difference. memcpy, SSE2 aligned stores, SSE2 and AVX2 non-temporal
         //     stores all measured 23 GB/s into the BAR and 31 GB/s into system memory from 512 KB to 4 MB.
         // (4) In the BAR the bandwidth is the link's. The GPU idles at PCIe Gen1 and P8 with about 3 GB/s
@@ -968,8 +968,8 @@ impl Renderer {
                 .device_wait_idle()
                 .map_err(fail_in("vkDeviceWaitIdle"))?;
             self.destroy_per_image_objects();
-            // @WORKAROUND A present mode change builds the swapchain with a null old_swapchain, because on the RTX 3070
-            // (drivers 610.88 and 621.14) a swapchain built over a retired one with another present mode shows stretched
+            // @WORKAROUND A present mode change builds the swapchain with a null old_swapchain, because on NVIDIA drivers
+            // 610.88 and 621.14 a swapchain built over a retired one with another present mode shows stretched
             // old frames on every later resize, while each acquire and present succeeds and the extent equals the window.
             // A fixed driver does not remove it, since old drivers stay in use
             if self.swapchain_present_mode != self.present_mode {

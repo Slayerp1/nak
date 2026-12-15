@@ -67,14 +67,15 @@ const RETRY_PAUSE: Duration = Duration::from_millis(100);
 // @PERF A spin open at every gap tripled the CPU per request at one connection, open under this gap it left that row as it was
 const DENSE_SUBMIT_GAP: Duration = Duration::from_micros(25);
 const MAX_AVERAGE_SAMPLE: Duration = Duration::from_millis(1);
-// @PERF With one spinner of 50 µs a small query at 64 connections costs the 5600 29.8 µs of CPU over TCP and 33.4 µs over
-// QUIC, against 32.2 µs and 34.7 µs with two spinners, at 160,975 and 215,350 requests/s
+// @PERF On a 6-core server with one spinner of 50 µs, a small query at 64 connections costs 29.8 µs of CPU over TCP and
+// 33.4 µs over QUIC, against 32.2 µs and 34.7 µs with two spinners, at 160,975 and 215,350 requests/s
 const POOL_SPIN: Duration = Duration::from_micros(50);
-// @PERF On 2 CPUs of the 5600 a spinner took half the machine from the network threads: a small request at 8 connections
-// went from 23.2 to 32.5 µs of CPU over TCP and from 27.6 to 37.4 µs over QUIC, and the p99 of QUIC at 64 connections from
-// 1.24 to 6.43 ms. On 4 CPUs at 64 connections it went from 23.2 to 20.9 µs over TCP and from 26.1 to 22.4 µs over QUIC
+// @PERF On 2 CPUs of that server a spinner took half the machine from the network threads, so a small request at 8
+// connections went from 23.2 to 32.5 µs of CPU over TCP and from 27.6 to 37.4 µs over QUIC, and the p99 of QUIC at 64
+// connections from 1.24 to 6.43 ms. On 4 CPUs at 64 connections it went from 23.2 to 20.9 µs over TCP and from 26.1 to
+// 22.4 µs over QUIC
 const MIN_SPIN_CPUS: usize = 4;
-// @PERF The same run of the 5600, where a router job of a small query returns inside 30 µs. With a handler of 140 µs at
+// @PERF The same run on that server, where a router job of a small query returns inside 30 µs. With a handler of 140 µs at
 // 64 connections the spins of a pool raised the p99 from 3.9 to 4.4 ms and cut the requests/s from 57,218 to 55,927, so
 // a pool whose jobs take longer than this spin stays sparse, which gave 3.8 ms and 57,118
 const COMPLETION_SPIN: Duration = Duration::from_micros(30);

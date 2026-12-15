@@ -1,6 +1,6 @@
 # `nakd`
 
-`nakd` serves signed `.nak` apps and static files over `nak://` using QUIC and TLS 1.3 over TCP. Run `nakd` standalone as a reverse proxy of `nak/1` with `--upstream` for app backends on loopback or Unix sockets (including Rust backends served with `nakd::run_backend`), or embed `nakd::run` inside a Rust binary with `nakd::Router`.
+`nakd` serves signed `.nak` apps and static files over `nak://` using QUIC and TLS 1.3 over TCP. Run `nakd` standalone as a reverse proxy of `nak/1` with `--upstream` for app backends over TCP or Unix sockets (including Rust backends served with `nakd::run_backend`), or embed `nakd::run` inside a Rust binary with `nakd::Router`.
 
 Generate local API documentation for `nakd` from the repository root:
 
@@ -10,11 +10,11 @@ cargo doc --no-deps -p nakd --open
 
 ## 1. Embedded Rust Server (`nakd::Router`)
 
-Depend on `nakd` from a standard Rust binary crate:
+`nakd` is not published to crates.io yet while `nak-transport` tracks an unreleased `quinn-proto` patch, so depend on it as a git dependency from a standard Rust binary crate:
 
 ```toml
 [dependencies]
-nakd = { path = "../nakd" }
+nakd = { git = "https://github.com/nak-labs/nak", tag = "v0.1.0" }
 ```
 
 Register `.query`, `.action`, and `.stream` routes on `Router` and pass it to `nakd::run` (or configure startup programmatically with `ServeOptions`, `Site::prepare`, and `Server::start`):
@@ -59,7 +59,7 @@ Run your binary with the flags of `nakd`, such as `--key dev.key <dir>` (or `--k
 
 ## 2. Upstream Backend Protocol (`--upstream` and `--static`)
 
-With `--upstream`, `nakd` works as a reverse proxy of `nak/1`, terminating QUIC and TLS 1.3 and forwarding requests to app backends over loopback TCP or Unix stream sockets using little-endian `nak/1` framing. Upstream sockets run without TLS and omit the 8-byte TCP multiplexer header. Any language with sockets and binary struct packing can serve `Query`, `Action`, `Stream`, and `ui.image_path`.
+With `--upstream`, `nakd` works as a reverse proxy of `nak/1`, terminating QUIC and TLS 1.3 and forwarding requests to app backends over TCP or Unix stream sockets using little-endian `nak/1` framing. Upstream sockets run without TLS and omit the 8-byte TCP multiplexer header, so keep them on loopback or a private network. Any language with sockets and binary struct packing can serve `Query`, `Action`, `Stream`, and `ui.image_path`.
 
 Pass `--upstream <spec>` to `nakd` (at most one upstream per app, separate from `Router` on that app). Paths in an app's signed asset index (`--assets`) answer `QUERY` and `STREAM` from its files ahead of `--upstream`.
 
@@ -84,7 +84,7 @@ Startup fails when `--static` names an app without an unprefixed `--upstream`, o
 
 `<addr>` is an IP literal with a non-zero port (`127.0.0.1:9001` or `[::1]:9001`) or `unix:/absolute/path` on Unix. `nakd` does not resolve host names and refuses unspecified (`0.0.0.0`, `::`), multicast, and broadcast addresses.
 
-The client sends the slug apart from the route, so the upstream receives the route without `/<slug>`. Opening `nak://host/gallery/album?tag=cats` on `gallery.nak` sends `/album?tag=cats` to the upstream. With `prefetch_route = true`, `nakd` prefetches the opening route over `QUERY` from a matching `--upstream` or `Router` `.query`. That `QUERY` sends empty `meta` and `body_len = 0`, adding `nak-early-data` on a 0-RTT load. Opening routes listed in the app's signed asset index or under `--static` skip prefetching.
+The client sends the slug apart from the route, so the upstream receives the route without `/<slug>`. Opening `nak://host/gallery/album?tag=cats` on `gallery.nak` sends `/album?tag=cats` to the upstream. With `prefetch_route = true`, `nakd` prefetches the opening route over `QUERY` from a matching `--upstream` or `Router` `.query`. That `QUERY` sends empty client metadata and `body_len = 0`, while `--upstream` still receives the gateway pairs (`nak-client-ip`, plus `nak-early-data` on a 0-RTT load). Opening routes listed in the app's signed asset index or under `--static` skip prefetching.
 
 ### Serving a Rust `Router` as a Backend (`nakd::run_backend`)
 
@@ -158,7 +158,7 @@ Write one 12-byte little-endian `ResponseHeader` (Python `struct` format `"<BBHI
   * Input and quota codes are `1` `InvalidArg`, `2` `TooManyOps`, `7` `Oversized`, `11` `RateLimited`, and `15` `RequestTooLarge`.
   * Wire codes are `3` `Busy`, `5` `ConnectFailed`, `6` `Timeout`, `8` `ResetOrTruncated`, `9` `NotFound`, `10` `UpstreamUnavailable`, and `12` `ProtocolError`.
   * Clients retry `QUERY` on `3` (`Busy`), while `nakd` rewrites `3` on `ACTION` to `10` (`UpstreamUnavailable`).
-  * Client-local codes (`4`, `13`, `14`) are invalid from an upstream and fail with `ProtocolError`.
+  * Client-local codes (`4`, `13`, `14`, `16`) are invalid from an upstream and fail with `ProtocolError`.
 * `OUTCOME_RETRY_1RTT` (`3`) requires `content_type == 0`, `code == 0`, `body_len_hint == 0`, and `nak-early-data == "1"`, asking the client to resend over 1-RTT.
 
 ### Body Length, Limits, and Streaming
@@ -185,7 +185,7 @@ Write one 12-byte little-endian `ResponseHeader` (Python `struct` format `"<BBHI
 ### Minimal Python 3 Upstream Example
 
 ```python
-import socket, struct
+import socket, struct, threading
 
 def recv_exact(conn, n):
     buf = bytearray()
@@ -196,21 +196,27 @@ def recv_exact(conn, n):
         buf.extend(chunk)
     return bytes(buf)
 
+def serve_conn(conn):
+    with conn:
+        try:
+            while (hdr := recv_exact(conn, 16)) is not None:
+                _ver, op, _flags, _ct, _slug, path_len, meta_len, body_len = struct.unpack("<BBHHHHHI", hdr)
+                payload = recv_exact(conn, path_len + meta_len + body_len)
+                if payload is None:
+                    break
+                path = payload[:path_len].decode("utf-8")
+                if op == 4:  # WIRE_OP_QUERY
+                    body = f"hello from {path}".encode("utf-8")
+                    conn.sendall(struct.pack("<BBHII", 0, 0, 1, 0, len(body)) + body)
+                else:
+                    conn.sendall(struct.pack("<BBHII", 2, 0, 0, 9, 0))  # GATEWAY_ERROR, NotFound
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+
 srv = socket.create_server(("127.0.0.1", 9001), reuse_address=True)
 while True:
     conn, _ = srv.accept()
-    with conn:
-        while (hdr := recv_exact(conn, 16)) is not None:
-            _ver, op, _flags, _ct, _slug, path_len, meta_len, body_len = struct.unpack("<BBHHHHHI", hdr)
-            payload = recv_exact(conn, path_len + meta_len + body_len)
-            if payload is None:
-                break
-            path = payload[:path_len].decode("utf-8")
-            if op == 4:  # WIRE_OP_QUERY
-                body = f"hello from {path}".encode("utf-8")
-                conn.sendall(struct.pack("<BBHII", 0, 0, 1, 0, len(body)) + body)
-            else:
-                conn.sendall(struct.pack("<BBHII", 2, 0, 0, 9, 0))  # GATEWAY_ERROR, NotFound
+    threading.Thread(target=serve_conn, args=(conn,), daemon=True).start()
 ```
 
 ## 6. Running and Deploying `nakd`

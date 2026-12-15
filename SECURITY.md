@@ -45,6 +45,7 @@ Every production file outside the table below uses zero `unsafe` (with `#![forbi
 | `nak-host/src/sandbox.rs`, `sandbox/jit.rs` | 4 GB MMU arena (`mmap` / `VirtualAlloc` with 64 KB lower and upper guard pages), `x86_64` JIT codegen and execution, hardware fault recovery. |
 | `nak-host/src/renderer.rs` (`vulkan_setup.rs`, `gpu_images.rs`, `offscreen.rs`) | Vulkan 1.3 (`ash`) FFI and mapped BDA GPU buffers. |
 | `nak-host/src/scale.rs` | Single SSE2 block converting element coordinates over values. |
+| `nak-host/src/bundle.rs` | Volatile read of the static bundle slot that `nak-pack bundle` patches in the executable, plus `Sync` for its read-only wrapper. |
 | `nak-host/src/os/*.rs`, `cli.rs` (2 startup calls) | OS FFI (DirectWrite/fontconfig, Win32/X11 clipboard, D3DKMT vblank pacing, file associations, installer, external URL opener, startup environment). |
 | `nakd/src/os.rs` | Raising soft `RLIMIT_NOFILE` on Linux via `getrlimit` / `setrlimit` (`counting_allocator.rs` is test-only). |
 | `nak-sdk/src/**` | Guest-side Frame Arena/`.heap` cursors, `FrameContext` reads, logging, and network request slots (runs inside the untrusted guest sandbox). |

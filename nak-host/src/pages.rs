@@ -144,10 +144,11 @@ const DOOM_DESCRIPTION: &str = "The 1993 shooter, running inside the sandbox of 
 const DOOM_SOURCE_URL: &str = "https://github.com/nak-labs/doomgeneric";
 const DISCORD_URL: &str = "https://discord.gg/dwy5E5ar9N";
 #[rustfmt::skip]
-const COMMUNITY_LINKS: [(&str, &str, &str); 3] = [
-    (DISCORD_ICON_TEXT,         "Discord",      DISCORD_URL),
-    (icon_text(icon::LIST),     "awesome-naks", "https://github.com/nak-labs/awesome-naks"),
-    (icon_text(icon::TEMPLATE), "App template", "https://github.com/nak-labs/nak-app-template"),
+const COMMUNITY_LINKS: [(&str, &str, &str); 4] = [
+    (DISCORD_ICON_TEXT,         "Discord",       DISCORD_URL),
+    (icon_text(icon::LIST),     "awesome-naks",  "https://github.com/nak-labs/awesome-naks"),
+    (icon_text(icon::TEMPLATE), "Rust template", "https://github.com/nak-labs/nak-template-rust"),
+    (icon_text(icon::TEMPLATE), "C template",    "https://github.com/nak-labs/nak-template-c"),
 ];
 const KEYBOARD_SHORTCUTS_TITLE: &str = "Keyboard shortcuts";
 const SHORTCUT_FONT_PX: u16 = 16;

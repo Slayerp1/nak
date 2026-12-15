@@ -22,7 +22,7 @@ A NAK server delivers kilobyte-sized apps that the client verifies, sandboxes, l
 
 [![Three NAK apps in one tab, with a button that plays the demo video](https://raw.githubusercontent.com/nak-labs/nak/main/docs/assets/demo.webp)](https://www.youtube.com/watch?v=2cRNzguN8BI)
 
-The [demo video](https://www.youtube.com/watch?v=2cRNzguN8BI) runs three apps side by side in one tab, at 144 Hz in a single GPU draw call:
+The [demo video](https://www.youtube.com/watch?v=2cRNzguN8BI) runs three apps side by side in one tab at 144 Hz, with 0 to 2% total CPU on a Ryzen 7 9700X and 60 to 110 MB of RAM:
 
 - **Left (`studio`):** A live multiplayer app that receives 10,000 updates per second from a remote server.
 - **Top right (`gallery`):** An online photo gallery with live comments and reactions.
@@ -51,7 +51,7 @@ This builds `nak` and opens `about:home`. Active development happens on `main`, 
 - **Tiny, signed `.nak` apps:** Apps compile to 32-bit RISC-V (`rv32im`) binaries (~1.3 KB for `hello`, ~26 KB for a 10,000-card dashboard, tens of KB for full networked apps) signed with Ed25519 keys. The client verifies every signature before running an instruction. Any language targeting `rv32im` works (full Rust SDK and a low-level C99 header `nak.h` exist today, with more coming).
 - **Hardware MMU sandbox & fuel budget:** Each app runs inside an isolated 4 GB guard-paged memory sandbox on a single-pass `x86_64` JIT (with a pure-Rust interpreter fallback) and strict instruction limits per frame. A crashing or infinite-looping app stops cleanly with an error banner in its pane.
 - **Host-side layout, no idle work:** Apps run only when state changes (load, input, timers, network completions). Window resizes and scrolling run the native host layout solver directly, without running any guest code unless the app opts in, and an idle window does not draw any frames.
-- **Single-draw-call GPU renderer:** Text is rasterized on demand (embedded Inter and Cascadia Mono with OS system font fallback), and the entire window (tabs, split panes, F12 DevTools, and every open app) renders in 1 `vkCmdDraw` using 64-bit GPU pointers and dynamic rendering.
+- **Single-draw-call GPU renderer:** Text is rasterized on demand, and the entire window (tabs, split panes, F12 DevTools, and every open app) renders in 1 `vkCmdDraw` using 64-bit GPU pointers and dynamic rendering.
 
 ![NAK architecture from nakd server through the client sandbox, layout solver, and single-draw-call Vulkan renderer](https://raw.githubusercontent.com/nak-labs/nak/main/docs/assets/architecture-overview.png)
 

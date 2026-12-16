@@ -27,7 +27,8 @@ use crate::layout::tests::{
     find_anchor, has_cut_line,
 };
 use crate::layout::{
-    LayoutSolver, MASK_CHAR, MAX_DRAWN_VIEW_AREAS, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, measure_text_width,
+    LayoutSolver, MASK_CHAR, MAX_DRAWN_VIEW_AREAS, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, count_wrapped_lines,
+    measure_text_width,
 };
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client, connect_client, create_folder};
@@ -4734,6 +4735,56 @@ fn a_showcase_text_area_keeps_its_lines_moves_its_caret_by_lines_and_takes_the_w
     buffers.draw(&mut shell);
     assert_eq!(read_scroll_y(&shell), 0);
     assert!(!shell.scroll(MouseScrollDelta::LineDelta(0.0, 1.0), Instant::now()));
+}
+
+// Catches spaces typed at the end of a full line of a text area that open a line or push the caret out of the field, an
+// End and a press that stop before them, a letter that lands among them, and spaces that do not reach the guest.
+#[test]
+fn spaces_typed_past_the_edge_of_a_showcase_text_area_stay_on_their_line() {
+    let files = GuestFiles::write("text_area_spaces", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, NOTES);
+    buffers.draw(&mut shell);
+    let solver = shell.view(0).solver();
+    let index = find_view_element(shell.view(0), NOTES);
+    let font_size = solver.elements()[index].font_size;
+    let inner = solver.calculate_content_rect(index);
+    let inner_w = inner.max_x - inner.min_x;
+    let full_line = (1..)
+        .map(|count| "m".repeat(count))
+        .take_while(|text| count_wrapped_lines(&mut shell.fonts.metrics, text, font_size, inner_w) == 1)
+        .last()
+        .unwrap();
+    shell.apply_ime(&Ime::Commit(full_line.clone()));
+    buffers.draw(&mut shell);
+    let read_caret = |shell: &Shell| {
+        let caret = shell.view(0).solver().caret_rect().unwrap();
+        assert!(caret.min_x >= inner.min_x && caret.max_x <= inner.max_x);
+        (caret.min_y, read_field_edit(shell).caret())
+    };
+    let (line_y, _) = read_caret(&shell);
+    for typed in 1..=5 {
+        shell.apply_ime(&Ime::Commit(" ".to_owned()));
+        buffers.draw(&mut shell);
+        assert_eq!(read_caret(&shell), (line_y, full_line.len() + typed));
+    }
+    let line_end = full_line.len() + 5;
+    for (key, caret) in [(NamedKey::Home, 0), (NamedKey::End, line_end), (NamedKey::Home, 0)] {
+        shell.apply_field_key(&Key::Named(key), false);
+        buffers.draw(&mut shell);
+        assert_eq!(read_caret(&shell), (line_y, caret));
+    }
+    click_at(&mut shell, &mut buffers, inner.max_x - 1, line_y + 2);
+    buffers.draw(&mut shell);
+    assert_eq!(read_caret(&shell), (line_y, line_end));
+    shell.apply_ime(&Ime::Commit("n".to_owned()));
+    buffers.draw(&mut shell);
+    let (next_y, caret) = read_caret(&shell);
+    assert!(next_y > line_y);
+    assert_eq!(caret, line_end + 1);
+    assert_eq!(read_view_text(&shell, NOTES), format!("{full_line}     n"));
 }
 
 // Catches a drag past an edge of a field that scrolls nothing once the pointer rests, jumps to the caret on a

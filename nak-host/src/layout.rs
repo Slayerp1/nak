@@ -2894,7 +2894,8 @@ impl LayoutSolver {
     }
 
     /// The byte of the text input `field_id` nearest to the pointer, or the start of the glyph under it while
-    /// `picks_glyph_cell` holds, on the last line that starts above it, with the scroll of the last solve.
+    /// `picks_glyph_cell` holds, on the last line that starts above it, with the scroll of the last solve. When
+    /// `picks_glyph_cell` is false, the end of a line lies after any trailing spaces that do not fit on it.
     pub fn find_input_byte_at(
         &self,
         field_id: u64,
@@ -2911,7 +2912,12 @@ impl LayoutSolver {
         self.for_each_visible_element_line(index, metrics, |size, line| {
             if byte.is_none() || line.top_y <= i64::from(pointer_y) {
                 let line_x = i64::from(pointer_x) - line.start_x;
-                byte = Some(line.find_byte_at(size, text, line_x, picks_glyph_cell));
+                let at = line.find_byte_at(size, text, line_x, picks_glyph_cell);
+                byte = Some(if !picks_glyph_cell && at == line.end_byte() {
+                    find_trailing_spaces_end(text, at)
+                } else {
+                    at
+                });
             }
         });
         byte
@@ -2986,7 +2992,8 @@ impl LayoutSolver {
     }
 
     /// Where the caret of the text input `focus` lands `step` lines from the line of its caret, at `x` inside the line or at
-    /// the x of its caret inside its line, in the layout of the last solve.
+    /// the x of its caret inside its line, in the layout of the last solve. The end of a line lies after any trailing spaces
+    /// that do not fit on it.
     pub fn find_field_byte(
         &self,
         focus: FocusedField,
@@ -3007,14 +3014,19 @@ impl LayoutSolver {
         let line = lines.get(caret_line.checked_add_signed(step)?)?;
         let x = x.unwrap_or_else(|| {
             let own = &lines[caret_line];
+            if caret > own.end && find_trailing_spaces_end(text, own.end) > own.end {
+                return self.scratch[field.index].inner_w;
+            }
             let caret = text.floor_char_boundary(caret).clamp(own.start, own.end);
             measure_unwrapped_text(size, &text[own.start..caret], true).w
         });
-        let nearest = find_nearest_char_boundary(size, &text[line.clone()], x, false);
-        Some(CaretTarget {
-            byte: line.start + nearest,
-            x,
-        })
+        let nearest = line.start + find_nearest_char_boundary(size, &text[line.clone()], x, false);
+        let byte = if nearest == line.end {
+            find_trailing_spaces_end(text, line.end)
+        } else {
+            nearest
+        };
+        Some(CaretTarget { byte, x })
     }
 
     pub fn caret_rect(&self) -> Option<ClipRect> {
@@ -5700,7 +5712,12 @@ impl LayoutSolver {
                     if let Some(byte) = caret
                         && line.byte_offset == caret_line_start
                     {
-                        let caret_x = line.start_x + measure_to(size, byte.min(line_end));
+                        let mut caret_x = line.start_x + measure_to(size, byte.min(line_end));
+                        if (flags & LAYOUT_TEXT_WRAP) != 0 {
+                            let edge = self.calculate_caret_edge(i, caret_w);
+                            let is_past_edge = byte > line_end && find_trailing_spaces_end(text, line_end) > line_end;
+                            caret_x = if is_past_edge { edge } else { caret_x.min(edge) };
+                        }
                         let caret_box = ClipRect::from_rect_i64(caret_x, line.top_y, caret_w, line.line_h);
                         drawn_marks += write(caret_box, text_color, box_kind).1;
                         caret_rect = Some(caret_box);
@@ -6460,6 +6477,16 @@ impl LayoutSolver {
             scratch.inner_h,
         );
         scratch.clip_rect.intersect(inner_box)
+    }
+
+    // The last x inside the box of a field that wraps where its whole caret shows, since the clip of the field cuts it past
+    // that edge.
+    #[cold]
+    #[inline(never)]
+    fn calculate_caret_edge(&self, index: usize, caret_w: i64) -> i64 {
+        let LayoutNodeScratch { x, inner_w, .. } = self.scratch[index];
+        let text_left = i64::from(x) + i64::from(self.frame.elements()[index].padding[3]);
+        text_left + (i64::from(inner_w) - caret_w).max(0)
     }
 
     // @INVARIANT While `follows_caret` holds the scroll keeps the caret inside the field, no scroll leaves empty
@@ -8985,8 +9012,10 @@ fn count_text_lines(text: &str, size: &mut impl SizeMetrics, wrap_limit: Option<
 }
 
 // @INVARIANT Passes 1, 3 and 4 all measure text through `for_each_text_line` with one `26.6` fixed point pen
-// rounded up by `(pen + 63) >> 6`, so subpixel advances never move a Pass 4 glyph off the widths and line breaks
+// rounded up by `(pen + 63) >> 6`, so a subpixel advance does not move a Pass 4 glyph off the widths and line breaks
 // of Passes 1 and 3. The four subpixel phases of a glyph share one advance, so every walk reads the advance of phase 0
+// @INVARIANT A space does not end a line, and a wrapped line fits `max_width_px` apart from a single wider character.
+// The spaces at a break lie outside both lines, and at the end of a paragraph the line keeps those that fit
 fn for_each_text_line<'a, S: SizeMetrics>(
     text: &'a str,
     size: &mut S,
@@ -9041,7 +9070,13 @@ fn for_each_text_line<'a, S: SizeMetrics>(
                 para[cur..].chars().next().unwrap_or_default()
             };
             let adv = i64::from(size.measure_advance_26_6(ch));
-            if cur > line_start && pen_26_6 + adv > limit_26_6 {
+            if ch == ' ' {
+                if last_break.is_none() || cur > word_start {
+                    last_break = Some((cur, pen_26_6));
+                }
+                word_start = cur + 1;
+                word_start_pen_26_6 = pen_26_6 + adv;
+            } else if cur > line_start && pen_26_6 + adv > limit_26_6 {
                 if let Some((trim_end, trim_pen)) = last_break.take() {
                     let line = &para[line_start..trim_end];
                     let line_w = (trim_pen + 63) >> 6;
@@ -9061,20 +9096,47 @@ fn for_each_text_line<'a, S: SizeMetrics>(
                     pen_26_6 = 0;
                 }
             }
-            if ch == ' ' {
-                if last_break.is_none() || cur > word_start {
-                    last_break = Some((cur, pen_26_6));
-                }
-                word_start = cur + 1;
-                word_start_pen_26_6 = pen_26_6 + adv;
-            }
             pen_26_6 += adv;
             cur += ch.len_utf8();
         }
-        let line = &para[line_start..];
+        // A character past the limit takes the break before it, so a break left here opens the spaces at the end
+        let mut line_end = bytes.len();
+        if pen_26_6 > limit_26_6
+            && let Some(spaces) = last_break
+        {
+            (line_end, pen_26_6) = trim_trailing_spaces(size, spaces, limit_26_6);
+        }
+        let line = &para[line_start..line_end];
         if on_line(size, line, (pen_26_6 + 63) >> 6, para_start + line_start).is_break() {
             return;
         }
+    }
+}
+
+// The end and pen of a line that ends with spaces from `first` on and exceeds `limit_26_6`, trimmed before the first
+// space that does not fit.
+// @PERF Kept cold and out of line so a line pays one compare for its trailing spaces
+#[cold]
+#[inline(never)]
+fn trim_trailing_spaces(
+    size: &mut impl SizeMetrics,
+    (first, first_pen_26_6): (usize, i64),
+    limit_26_6: i64,
+) -> (usize, i64) {
+    let adv = i64::from(size.measure_advance_26_6(' '));
+    let room = (limit_26_6 - first_pen_26_6).max(0);
+    let kept = room.checked_div(adv).unwrap_or(0);
+    (first + kept as usize, first_pen_26_6 + kept * adv)
+}
+
+// The end of any spaces after `line_end` when they run to the end of the paragraph, and `line_end` otherwise.
+// Those spaces belong to the line even when they did not fit on it.
+fn find_trailing_spaces_end(text: &str, line_end: usize) -> usize {
+    let rest = text[line_end..].trim_start_matches(' ');
+    if rest.is_empty() || rest.starts_with('\n') {
+        text.len() - rest.len()
+    } else {
+        line_end
     }
 }
 

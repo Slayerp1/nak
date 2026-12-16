@@ -2392,6 +2392,7 @@ impl<E: Copy> Style<E> {
 
     /// Breaks a row or a text into lines at the width of the element. Without `expand_w` the element is as wide as its
     /// content on one line, up to the width of the parent.
+    /// In text, spaces at a break and those that do not fit at the end of a line do not take up width.
     /// The lines of a row start at its top. In a row taller than its lines they stay there, so a row with a `min_h`
     /// that wants its lines in the middle sits inside a parent that centers it.
     pub const fn wrap(mut self) -> Self {
@@ -2435,12 +2436,12 @@ impl<E: Copy> Style<E> {
 
     /// Flows the element's text and children as one paragraph, as `Ui::paragraph` and `Ui::span` do.
     ///
-    /// Lines break at spaces and `\n`, and run boundaries do not introduce breaks. `center_main` and `end_main` align
-    /// each line, and `gap` (overridden by `line_gap`) sets the vertical spacing between lines. Each line box is as
-    /// tall as its tallest run or inline box, and at least as tall as the paragraph's `font_size` when nonzero.
-    /// Horizontal padding on a run reserves space before its first character and after its last character. Vertical
-    /// padding expands its painted `bg` box without changing line height, so inline code chips match surrounding line
-    /// heights.
+    /// Lines break at spaces and `\n`, and run boundaries do not introduce breaks. Spaces at a break, and those that do
+    /// not fit at the end of a line, do not take up width. `center_main` and `end_main` align each line, and `gap`
+    /// (overridden by `line_gap`) sets the vertical spacing between lines. Each line box is as tall as its tallest run
+    /// or inline box, and at least as tall as the paragraph's `font_size` when nonzero. Horizontal padding on a run
+    /// reserves space before its first character and after its last character. Vertical padding expands its painted `bg`
+    /// box without changing line height, so inline code chips match surrounding line heights.
     ///
     /// A child with `w`, `h`, `w_permille`, `w_view_permille`, `h_view_permille`, `line_gap`, a `grow_w` above 1, or
     /// sizing bounds such as `max_w` becomes an inline box. Inline pictures clamp to their parent's inner width.

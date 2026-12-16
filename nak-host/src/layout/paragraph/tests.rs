@@ -1,10 +1,10 @@
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use super::*;
 use crate::layout::tests::{PRIMITIVE_CAPACITY, TestArena, build_column_root, find_element};
 use crate::layout::{
     DeterministicAtlas, DeterministicFonts, LAYOUT_HOST_SIZED, NodeRect, PIXELS_LEAF, TextPos, TextSelection,
-    count_wrapped_lines,
+    for_each_text_line,
 };
 use crate::scroll::{ScrollStates, VERTICAL};
 use crate::sim_world::SplitMix64;
@@ -445,18 +445,29 @@ impl Reference {
 
     fn find_cut(&self, start: usize, limit: i64, is_placed: &[bool]) -> Cut {
         let mut spaces: Option<Range<usize>> = None;
+        // The first space past the edge, used as the line end when no later word breaks the line
+        let mut first_overflow_space = None;
         for (at, item) in self.items.iter().enumerate().skip(start) {
             let cut_at_spaces = |spaces: Range<usize>| Cut {
                 end: spaces.start,
                 next: spaces.end,
             };
             let has_unit = self.items[start..at].iter().any(is_drawn);
-            if is_drawn(item) && has_unit && self.measure_line(start..at + 1, at, is_placed) > limit {
+            let is_past_edge = is_drawn(item) && self.measure_line(start..at + 1, at, is_placed) > limit;
+            if is_past_edge && has_unit && item.kind == ItemKind::Word {
                 return spaces.map_or(Cut { end: at, next: at }, cut_at_spaces);
             }
             match item.kind {
-                ItemKind::NewLine => return Cut { end: at, next: at + 1 },
+                ItemKind::NewLine => {
+                    return Cut {
+                        end: first_overflow_space.unwrap_or(at),
+                        next: at + 1,
+                    };
+                }
                 ItemKind::Space => {
+                    if is_past_edge {
+                        first_overflow_space = first_overflow_space.or(Some(at));
+                    }
                     let is_joined = |spaces: &Range<usize>| {
                         (self.items[spaces.end..at].iter()).all(|item| item.kind != ItemKind::Word)
                     };
@@ -474,7 +485,7 @@ impl Reference {
             }
         }
         Cut {
-            end: self.items.len(),
+            end: first_overflow_space.unwrap_or(self.items.len()),
             next: self.items.len(),
         }
     }
@@ -512,7 +523,7 @@ impl Reference {
                 }
                 Some(_) => {}
                 // A blank line belongs to the run that closes it, and the last line has no run without a character
-                None if cut.end < self.items.len() => {
+                None if cut.next < self.items.len() => {
                     let byte = self.items[start..].iter().find(|item| item.node == last.node);
                     let byte = byte.map_or(last.byte, |item| item.byte);
                     fragments.push(PlainFragment {
@@ -1004,6 +1015,35 @@ fn runs_below_a_set_height_stay_out_of_the_visible_list() {
     }
 }
 
+// Catches a space that does not fit and ends the line of a word that does, which leaves an empty line before the next word.
+#[test]
+fn word_that_fits_keeps_its_line_when_its_space_does_not() {
+    let mut solver = LayoutSolver::new();
+    for width in 30..40 {
+        let mut ui = solver.begin_host_frame(0);
+        let style = Style::new().font_size(13);
+        ui.container(Style::new(), |ui| {
+            ui.paragraph(Style::new().w(width), |ui| {
+                ui.span(style, "aa");
+                ui.span(style, "aa bbbb");
+            });
+            ui.text(style.w(width).wrap(), "aaaa bbbb");
+        });
+        solve_at(&mut solver, 400, 0);
+        let metrics = &mut DeterministicFonts::default().metrics;
+        let line_h = metrics.find_size(13).line_height();
+        // A word of 4 letters is 30.9 px wide and its space 7.7 px
+        let line_count = if width == 30 { 4 } else { 2 };
+        assert_eq!(
+            collect_solved_lines(&solver, PARAGRAPH_INDEX).len(),
+            line_count,
+            "{width} px"
+        );
+        let heights = [PARAGRAPH_INDEX, PARAGRAPH_INDEX + 3].map(|index| solver.node_rect(index).h);
+        assert_eq!(heights, [line_count as i32 * line_h; 2], "{width} px");
+    }
+}
+
 // Catches paragraph line breaking diverging from wrapped `ui.text` or breaking at run boundaries.
 #[test]
 fn single_font_paragraph_matches_wrapped_text_across_run_splits() {
@@ -1016,6 +1056,7 @@ fn single_font_paragraph_matches_wrapped_text_across_run_splits() {
         }
         let width = 1 + random.below(220) as u16;
         let style = Style::new().font_size(13);
+        let mut run_starts = Vec::new();
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new(), |ui| {
             ui.paragraph(Style::new().w(width), |ui| {
@@ -1025,6 +1066,7 @@ fn single_font_paragraph_matches_wrapped_text_across_run_splits() {
                         .ceil_char_boundary(start + 1 + random.below(20) as usize)
                         .min(text.len());
                     ui.span(style, &text[start..end]);
+                    run_starts.push(start);
                     start = end;
                 }
             });
@@ -1033,14 +1075,42 @@ fn single_font_paragraph_matches_wrapped_text_across_run_splits() {
         });
         solve_at(&mut solver, 400, 0);
         let metrics = &mut DeterministicFonts::default().metrics;
-        let count = count_wrapped_lines(metrics, &text, 13, width.into());
+        let mut text_lines = Vec::new();
+        for_each_text_line(
+            &text,
+            metrics.find_size(13),
+            Some(width.into()),
+            false,
+            |_, line, _, start| {
+                text_lines.push(start..start + line.len());
+                ControlFlow::Continue(())
+            },
+        );
         let leaf = solver.elements().len() - 1;
         for root in [PARAGRAPH_INDEX, leaf - 1] {
-            assert_eq!(
-                collect_solved_lines(&solver, root).len(),
-                count,
-                "case {case}, {width} px, {text:?}"
-            );
+            // A paragraph of spaces past the edge has one line and no fragment that names it
+            let span = solver.paragraphs.spans[root];
+            let lines = if span.first == span.end {
+                assert_eq!(text_lines.len(), 1, "case {case}, {width} px, {text:?}");
+                Vec::new()
+            } else {
+                let lines = collect_solved_lines(&solver, root);
+                assert_eq!(lines.len(), text_lines.len(), "case {case}, {width} px, {text:?}");
+                lines
+            };
+            for (line, text_line) in lines.iter().zip(&text_lines) {
+                let start_of = |fragment: &PlainFragment| match fragment.node {
+                    node if node == root => 0,
+                    node => run_starts[node - root - 1],
+                };
+                // The last line after a `\n` has no fragment
+                if let Some(first) = line.fragments.first()
+                    && let Some(last) = line.fragments.last()
+                {
+                    let bytes = start_of(first) + first.bytes.start..start_of(last) + last.bytes.end;
+                    assert_eq!(&bytes, text_line, "case {case}, {width} px, {text:?}");
+                }
+            }
             assert_eq!(solver.node_rect(root).h, solver.node_rect(leaf).h, "case {case}");
         }
     }

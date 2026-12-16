@@ -39,11 +39,12 @@ pub const CONTAINER_WRAP_COLUMNS: u32 = 5;
 /// parent width. Inside a fluid track, that intrinsic width uses the full unscaled child sizes like any other
 /// container.
 ///
-/// Lines break at spaces and `\n`, and run boundaries do not introduce breaks. Each line box is as tall as its tallest
-/// font or inline box. A paragraph's own font contributes to every line when its font size is nonzero, and an inline
-/// group's font contributes to the lines it spans. Main alignment aligns each line, `gap` sets the vertical spacing
-/// between lines, and cross alignment has no effect. Horizontal padding on a run or group reserves space before its
-/// start and after its end. Vertical padding expands its painted background box without increasing line height.
+/// Lines break at spaces and `\n`, and run boundaries do not introduce breaks. Spaces at a break, and those that do not
+/// fit at the end of a line, do not take up width. Each line box is as tall as its tallest font or inline box. A
+/// paragraph's own font contributes to every line when its font size is nonzero, and an inline group's font contributes
+/// to the lines it spans. Main alignment aligns each line, `gap` sets the vertical spacing between lines, and cross
+/// alignment has no effect. Horizontal padding on a run or group reserves space before its start and after its end.
+/// Vertical padding expands its painted background box without increasing line height.
 ///
 /// A run or group appears on a line only when it draws a character there or closes a blank line. A run contributing
 /// only trimmed spaces or a `\n` on a non-empty line starts on the following line along with its left padding.
@@ -211,6 +212,7 @@ pub const LEAF_TEXT_INPUT: u32 = 1;
 /// with SDF rounded corners and border.
 pub const LEAF_PIXELS: u32 = 2;
 /// Wraps element text across multiple lines at its content width (and enables multiline editing in `LEAF_TEXT_INPUT`).
+/// Spaces at a break, and those that do not fit at the end of a line, do not take up width.
 pub const LAYOUT_TEXT_WRAP: u32 = 1 << 26;
 /// Excludes the element text from user pointer text selection and copy.
 pub const LAYOUT_NO_SELECT: u32 = 1 << 27;

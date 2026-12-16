@@ -688,6 +688,7 @@ impl LayoutSolver {
             pending_count: 0,
             start: BreakPos::default(),
             space: None,
+            space_cut: None,
             line_has_unit: false,
             in_word: false,
             extent_parent: usize::MAX,
@@ -712,7 +713,7 @@ impl LayoutSolver {
                 byte: 0,
                 pen: breaker.pen,
             };
-            breaker.end_line(end, end);
+            breaker.end_line(breaker.space_cut.unwrap_or(end), end);
         }
         breaker.place_fragments(first);
         let span = &mut paragraphs.spans[root];
@@ -810,7 +811,9 @@ enum InlineStep {
 // Greedy line breaker operating in cumulative 26.6 pen coordinates. `line_pad` is the padding on the current line, and
 // `pending_pad` the left padding of the `pending_count` innermost open nodes, which wait for their first character or box.
 // @INVARIANT Breaks match `for_each_text_line` for single-font text (at the last spaces or before the overflowing unit).
-// Run boundaries are not break opportunities, and inline boxes act as single unbreakable units.
+// Run boundaries are not break opportunities, and inline boxes act as single unbreakable units. A space does not end a
+// line. `space_cut` is the position before the first space past the edge, used as the line end when the line closes on
+// spaces. The pen stays past the edge after it, so the next word or box breaks the line at `space` and clears it.
 #[rustfmt::skip]
 struct LineBreaker<'a> {
     root          : usize,
@@ -832,6 +835,7 @@ struct LineBreaker<'a> {
     pending_count : u32,
     start         : BreakPos,
     space         : Option<SpaceBreak>,
+    space_cut     : Option<BreakPos>,
     line_has_unit : bool,
     in_word       : bool,
     extent_parent : usize,
@@ -960,15 +964,19 @@ impl LineBreaker<'_> {
             }
             if bytes[cur] == b'\n' {
                 self.in_word = false;
-                self.end_line(self.pos_at(cur, 0), self.pos_at(cur + 1, 0));
+                self.end_line(self.space_cut.unwrap_or(self.pos_at(cur, 0)), self.pos_at(cur + 1, 0));
                 cur += 1;
                 continue;
             }
             let ch = text[cur..].chars().next().unwrap_or_default();
             let advance = i64::from(size.measure_advance_26_6(ch));
-            self.break_if_overflows(cur, advance);
             if ch == ' ' {
                 self.record_space(cur, advance, self.in_word);
+                if self.pen + advance > self.find_pen_limit() {
+                    self.space_cut = self.space_cut.or(Some(self.pos_at(cur, 0)));
+                }
+            } else {
+                self.break_if_overflows(cur, advance);
             }
             self.add_unit(advance, ch == ' ');
             cur = self.scan_fitting(bytes, cur + ch.len_utf8(), size);
@@ -1069,6 +1077,7 @@ impl LineBreaker<'_> {
     fn end_line(&mut self, end: BreakPos, next: BreakPos) {
         let start = mem::replace(&mut self.start, next);
         let space = self.space.take();
+        self.space_cut = None;
         let first = self.fragments.len();
         if first == MAX_FRAGMENTS {
             return;
@@ -1111,7 +1120,7 @@ impl LineBreaker<'_> {
             extent = [piece.ascent, piece.descent];
             // A trailing `\n` at the end of the paragraph adds an empty line box without attaching a fragment to the
             // run, as does a paragraph of only empty runs.
-            if end.piece < self.pieces.len() {
+            if next.piece < self.pieces.len() {
                 let byte = if last == start.piece { start.byte } else { 0 };
                 self.push_fragment(piece.node, [byte; 2], [0; 2]);
             }

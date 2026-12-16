@@ -23,7 +23,7 @@ ui.paragraph(Style::new().expand_w().gap(4), |ui| {
 });
 ```
 
-- Runs wrap across lines and continue inline on the same baseline. Line breaks occur at spaces and `\n`, and a run boundary does not force a break.
+- Runs wrap across lines and continue inline on the same baseline. Line breaks occur at spaces and `\n`, and a run boundary does not force a break. Spaces at a break, and trailing spaces that do not fit at the end of a line, do not take up width.
 - `center_main()` and `end_main()` align each line horizontally, and `gap` (overridden by `line_gap`) sets the vertical spacing between lines.
 - Runs do not inherit font size, color, or decoration from enclosing paragraphs, so each `span` sets its own style.
 - A nested `paragraph` groups runs under one shared style, such as a link containing bold words or code. Backgrounds and padding on runs and groups split cleanly across line breaks.

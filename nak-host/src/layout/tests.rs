@@ -224,6 +224,9 @@ pub(crate) const PATH_RECORD: [u32; 5] = build_image_record(
 pub(crate) const PRIMITIVE_CAPACITY: usize = 1024;
 const WIDE_GLYPH_PX: u16 = 16;
 const WIDE_GLYPH_VIEW: [u16; 2] = [64, 48];
+const FIELD_PAD: u16 = 5;
+const RANDOM_TEXTS: usize = 20_000;
+const UNEVEN_METRICS: UnevenMetrics = UnevenMetrics { space_26_6: 10 * 64 };
 
 type ReadRequests = Result<Vec<(Sqe, Vec<u8>)>, LayoutError>;
 type SqeEdit = fn(&mut Sqe);
@@ -238,6 +241,52 @@ impl GlyphBitmaps for DrawnGlyphs {
     }
     fn largest_ink_area(&self, font_size: u16) -> u64 {
         DeterministicAtlas::default().largest_ink_area(font_size)
+    }
+}
+
+// Test metrics with a wide `m`, a narrow `i`, and configurable space width so line steps land on distinct characters.
+#[derive(Copy, Clone)]
+struct UnevenMetrics {
+    space_26_6: i32,
+}
+
+impl FontMetrics for UnevenMetrics {
+    type Size = Self;
+
+    fn find_size(&mut self, _font_size: u16) -> &mut Self {
+        self
+    }
+
+    fn find_fractional_size(&mut self, _font_size: u16, _px_26_6: u32) -> &mut Self {
+        self
+    }
+}
+
+impl SizeMetrics for UnevenMetrics {
+    fn measure_advance_26_6(&mut self, ch: char) -> i32 {
+        match ch {
+            ' ' => self.space_26_6,
+            'i' => 4 * 64,
+            'm' => 12 * 64,
+            '\u{6f22}' => 30 * 64,
+            _ => 8 * 64 + 37,
+        }
+    }
+
+    fn ascent(&self) -> i32 {
+        10
+    }
+
+    fn line_height(&self) -> i32 {
+        14
+    }
+
+    fn underline(&self) -> LineDecoration {
+        DeterministicAtlas::default().underline()
+    }
+
+    fn strikethrough(&self) -> LineDecoration {
+        DeterministicAtlas::default().strikethrough()
     }
 }
 
@@ -1000,6 +1049,71 @@ fn solve_drawn_glyphs(
     );
     let glyphs = filter_primitives(&prims[..solved.emitted_primitives], PRIM_KIND_GLYPH_GRAY);
     (fonts.glyphs.0, glyphs.into_iter().copied().collect())
+}
+
+// Solves a field of `style` around `text` in a box `inner_w` wide and returns the caret at the byte `caret`.
+fn solve_field_caret(solver: &mut LayoutSolver, style: Style, text: &str, inner_w: u16, caret: usize) -> ClipRect {
+    let mut ui = solver.begin_host_frame(0);
+    let field = style.id(FIELD).text_color(HOST_TEXT_COLOR).pad(FIELD_PAD);
+    ui.container(Style::new(), |ui| {
+        ui.text_field_copy(field.w(inner_w + 2 * FIELD_PAD).h(100), text)
+    });
+    let mut fonts = Fonts {
+        metrics: UNEVEN_METRICS,
+        glyphs: DeterministicAtlas::default(),
+    };
+    solver.solve(
+        ClipRect::from_viewport(0, 0, 300, 300),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        Some(focus_at(caret)),
+        &mut fonts,
+        &mut vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY],
+    );
+    solver.caret_rect().unwrap()
+}
+
+fn focus_at(caret: usize) -> FocusedField {
+    FocusedField {
+        caret,
+        anchor: caret,
+        ..FOCUS_AT_START
+    }
+}
+
+// Reference line breaker following the wrapping rules directly, recomputing each line width from its start.
+fn break_text_plainly(text: &str, mut metrics: UnevenMetrics, limit_px: i64) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for para in text.split('\n') {
+        let chars: Vec<(usize, char)> = para.char_indices().collect();
+        let byte = |at: usize| offset + chars.get(at).map_or(para.len(), |&(byte, _)| byte);
+        let mut fits = |range: Range<usize>| {
+            let advances = chars[range].iter().map(|&(_, ch)| metrics.measure_advance_26_6(ch));
+            advances.sum::<i32>() <= limit_px as i32 * 64
+        };
+        let is_space = |at: usize| chars[at].1 == ' ';
+        let mut start = 0;
+        while let Some(over) = (start + 1..chars.len()).find(|&at| !is_space(at) && !fits(start..at + 1)) {
+            let next = (start..over).rfind(|&at| is_space(at)).map(|space| space + 1);
+            let mut end = next.unwrap_or(over);
+            while next.is_some() && end > start && is_space(end - 1) {
+                end -= 1;
+            }
+            lines.push(byte(start)..byte(end));
+            start = next.unwrap_or(over);
+        }
+        let mut end = chars.len();
+        while end > start && is_space(end - 1) && !fits(start..end) {
+            end -= 1;
+        }
+        lines.push(byte(start)..byte(end));
+        offset += para.len() + 1;
+    }
+    lines
 }
 
 fn solve_at(solver: &mut LayoutSolver, view_w: i32, scroll_y: i32) {
@@ -10030,9 +10144,145 @@ fn a_wrapped_text_bounded_to_two_lines_draws_two_and_ends_the_second_with_the_el
         ui.text(style.text_color(HOST_TEXT_COLOR), "aa\nbb\n")
     });
     assert_eq!(solve_drawn_glyphs(&mut solver, None, None).0, "aabb");
-    assert_eq!(draw(|text| text).0, "aaaabbbbb cc");
+    assert_eq!(draw(|text| text).0, "aaaabbbbbcc");
     let centered = draw(|text| text.h(70).center_main().center_cross());
     assert_eq!(centered, ("aaaabbbb…".to_string(), 10.0));
+}
+
+// Catches a space that ends a line before a word that fits, a line that keeps a space past its edge, a loop that drops the
+// only letter of a narrow box with the spaces after it, and a wider box that takes more lines.
+#[test]
+fn random_wrapped_texts_match_a_plain_walk_and_fit_their_box() {
+    let mut random = SplitMix64::new(0x3F17_5000_0001);
+    for case in 0..RANDOM_TEXTS {
+        let metrics = UnevenMetrics {
+            space_26_6: [10 * 64, 3 * 64 + 11, 0][random.pick(3)],
+        };
+        let len = random.below(40);
+        let text: String = (0..len)
+            .map(|_| [' ', ' ', ' ', 'm', 'm', 'i', 'a', 'b', '\u{6f22}', '\n'][random.pick(10)])
+            .collect();
+        let mut line_count = usize::MAX;
+        let first_width = random.below(60) as i64;
+        for width in (first_width..).step_by(7).take(12) {
+            let mut lines = Vec::new();
+            for_each_text_line(
+                &text,
+                &mut metrics.clone(),
+                Some(width),
+                false,
+                |_, line, line_w, start| {
+                    let is_wide_char = line.chars().count() == 1;
+                    assert!(
+                        line_w <= width.max(1) || is_wide_char,
+                        "case {case}, {width} px, {text:?}"
+                    );
+                    lines.push(start..start + line.len());
+                    ControlFlow::Continue(())
+                },
+            );
+            let plain = break_text_plainly(&text, metrics, width.max(1));
+            assert_eq!(lines, plain, "case {case}, {width} px, {text:?}");
+            assert!(lines.len() <= line_count, "case {case}, {width} px, {text:?}");
+            line_count = lines.len();
+        }
+    }
+}
+
+// Catches a line that keeps the spaces past its edge, which moves a centered text to the left, draws its underline and its
+// selection over them, and cuts a text that fits with `…`.
+#[test]
+fn spaces_past_the_edge_are_not_painted_or_counted_in_line_width() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let text = Style::new().wrap().w(66).font_size(20).text_color(HOST_TEXT_COLOR);
+    ui.container(Style::new(), |ui| {
+        ui.text(text.center_cross().underline(), "ab      \ncd");
+        ui.text(text.ellipsis(), "ab      ");
+    });
+    let [anchor, focus] = [0, 8].map(|byte_offset| TextPos {
+        element_index: 1,
+        byte_offset,
+    });
+    let selection = TextSelection {
+        anchor,
+        focus,
+        element_count: 3,
+    };
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let mut fonts = Fonts {
+        metrics: DeterministicAtlas::default(),
+        glyphs: DrawnGlyphs::default(),
+    };
+    let view = ClipRect::from_viewport(0, 0, 300, 300);
+    let rest = ScrollStates::default();
+    let solved = solver.solve(view, &rest, -1, -1, 0, Some(selection), None, &mut fonts, &mut prims);
+    assert_eq!(fonts.glyphs.0.replace(' ', ""), "abcdab");
+    // `ab` with the three spaces that fit is 60 px wide
+    let boxes = filter_primitives(&prims[..solved.emitted_primitives], PRIM_KIND_BOX);
+    let span_of = |color: u32| {
+        let first = boxes.iter().find(|prim| prim.bg_color == color).unwrap();
+        [first.pos[0], first.size[0]]
+    };
+    assert_eq!([SELECTION_COLOR, HOST_TEXT_COLOR].map(span_of), [[3.0, 60.0]; 2]);
+}
+
+// Catches End, an arrow and a press that stop before the spaces past the edge of a line, where the next typed letter
+// splits them, a step from a caret in those spaces that starts before the edge, an End that jumps over the spaces of a
+// break to the next line, a step from those that starts at the edge, and a double click that misses a line of such spaces.
+#[test]
+fn keys_and_presses_at_line_end_land_after_overflowing_spaces() {
+    let mut solver = LayoutSolver::new();
+    let area = Style::new().wrap();
+    let move_caret =
+        |solver: &mut LayoutSolver, text: &str, inner_w: u16, caret: usize, step: isize, x: Option<i32>| {
+            solve_field_caret(solver, area, text, inner_w, caret);
+            let target = solver.find_field_byte(focus_at(caret), step, x, &mut { UNEVEN_METRICS });
+            target.unwrap().byte
+        };
+    for inner_w in [60, 62, 66] {
+        assert_eq!(move_caret(&mut solver, "mmmmm\nmmmmm   ", inner_w, 5, 1, None), 14);
+        assert_eq!(move_caret(&mut solver, "mmmmm   \nmmmmm   ", inner_w, 17, -1, None), 8);
+        assert_eq!(move_caret(&mut solver, "mmmmm   ", inner_w, 2, 0, Some(i32::MAX)), 8);
+        let press = |picks| solver.find_input_byte_at(FIELD, 64, 10, picks, &mut { UNEVEN_METRICS });
+        assert_eq!([press(false), press(true)], [Some(8), Some(4)]);
+    }
+    let narrow = format!("mmmmm   \n{}", "i".repeat(16));
+    assert_eq!(move_caret(&mut solver, &narrow, 66, 7, 1, None), narrow.len());
+    assert_eq!(move_caret(&mut solver, "mm      mmmmm", 60, 0, 0, Some(i32::MAX)), 2);
+    assert_eq!(move_caret(&mut solver, "mmm      mmmmm", 60, 5, 1, None), 12);
+    solve_field_caret(&mut solver, area, "   ", 8, 0);
+    let press = |picks| solver.find_input_byte_at(FIELD, 9, 10, picks, &mut { UNEVEN_METRICS });
+    assert_eq!([press(false), press(true)], [Some(3), Some(0)]);
+}
+
+// Catches a caret that the clip of a wrapping field cuts at its right edge, one that leaves the edge while it passes the
+// spaces beyond it, one that jumps to the edge at a break in the middle of a text, and a field of one line that holds its
+// caret at the edge while the text under it is scrolled away.
+#[test]
+fn the_caret_of_a_wrapping_field_stays_inside_its_box() {
+    let mut solver = LayoutSolver::new();
+    let mut find_caret = |style: Style, text: &str, inner_w: u16, caret: usize| {
+        let caret = solve_field_caret(&mut solver, style, text, inner_w, caret);
+        [caret.min_x - i32::from(FIELD_PAD), caret.min_y - i32::from(FIELD_PAD)]
+    };
+    let area = Style::new().wrap();
+    assert_eq!(find_caret(area, "mmmmm", 60, 5), [59, 0]);
+    let after_word = [5, 6, 10].map(|caret| find_caret(area, "mmmmm     ", 64, caret));
+    assert_eq!(after_word, [[60, 0], [63, 0], [63, 0]]);
+    let at_break = [3, 5, 9, 10].map(|caret| find_caret(area, "mmm      mmmmm", 60, caret));
+    assert_eq!(at_break, [[36, 0], [36, 0], [0, 14], [12, 14]]);
+    assert_eq!(find_caret(Style::new(), "mmmmmmmmmm", 60, 10)[0], 120);
+
+    // The box is 1 px wide at this scale and the caret 2
+    solver.set_scale(2500);
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.text_field_copy(area.id(FIELD).text_color(HOST_TEXT_COLOR).pad(1).w(2).h(20), "m")
+    });
+    solve_drawn_glyphs(&mut solver, None, Some(focus_at(1)));
+    let caret = solver.caret_rect().unwrap();
+    assert_eq!([caret.min_x, caret.max_x], [2, 4]);
 }
 
 // Catches a press on `…` that lands on a hidden character under it, a selection of hidden bytes that leaves `…` unmarked,

@@ -221,7 +221,7 @@ while True:
 
 ## 6. Running and Deploying `nakd`
 
-`nakd` serves `.nak` apps and static files from a folder (`index.nak` is the root app and `<slug>.nak` is served at `/<slug>`). It preloads `.nak` files at startup, so restart it after repacking an app.
+`nakd` serves `.nak` apps and static files from a folder (`index.nak` is the root app and `<slug>.nak` is served at `/<slug>`). When no `index.nak` is present, `/` returns the app catalog and any unknown path returns `NotFound`. It preloads `.nak` files at startup, so restart it after repacking an app.
 
 ### Local Development
 

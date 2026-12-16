@@ -31,6 +31,9 @@ NAK runs untrusted `.nak` applications fetched over `nak://` inside a native hos
 
 ## Hardening and Verification
 
+- **W^X native code:** the JIT writes code to read-write pages and switches them to read-execute before the first run. The code sits in a separate reservation that guest addresses cannot reach.
+- **No host calls:** an `ecall` traps and stops the app. UI elements and network requests are plain data in guest memory that the host copies and validates.
+- **Linear compilation:** the JIT is single-pass with no optimizer or iterative pass, so translation time and memory grow linearly with the instruction count. `.text` and `.rodata` are capped at 16 MB combined, and emitted native code has a hard 1 GB ceiling (`rel32` reach).
 - **ISA compliance & differential testing:** `rv32ui` and `rv32um` compliance suites (`riscv-tests`) and differential fuzzing verify the `x86_64` JIT against the `#![forbid(unsafe_code)]` `rv32im` interpreter.
 - **Hostile `.nak` suite:** tests malformed headers, signatures, sections, guard-page faults, and Pass 0 abuse on both engines.
 - **Fuzzing & Miri:** `cargo-fuzz` (libFuzzer + ASan) exercises `.nak` verification, JIT vs interpreter execution, Pass 0 and layout, `nak/1` wire/SQE/CQE sequences, and image decoders, alongside `cargo miri` (Stacked and Tree Borrows) on `nak-sdk`, `sandbox`, `layout`, and `scale`.

@@ -27,6 +27,31 @@ pub const CONTAINER_WRAP_STACK: u32 = 4;
 /// that has a `width` or `min_w` to an equal column width (as in `CONTAINER_WRAP_MASONRY`). Lines do not distribute
 /// leftover width, so a short last line keeps the same column width.
 pub const CONTAINER_WRAP_COLUMNS: u32 = 5;
+/// Flows the element's text followed by its children as one paragraph wrapping at the inner width.
+///
+/// Flow children with `CONTAINER_PARAGRAPH` join the same inline layout as text runs or inline groups, and may carry
+/// both text and children. Any other flow child (another container mode, a picture, a text input, or a child with
+/// `width`, `height`, `LAYOUT_WIDTH_PERMILLE`, or `EXT_SIZING`) becomes an inline box aligned on the line baseline by
+/// its first text baseline, or by its bottom edge when it has no text. Inline pictures clamp to the parent's inner
+/// width. `LAYOUT_EXPAND_W` has no effect on runs or inline groups.
+///
+/// Without `width` or `LAYOUT_EXPAND_W`, a paragraph shrinks to its widest segment between `\n` breaks, clamped to its
+/// parent width. Inside a fluid track, that intrinsic width uses the full unscaled child sizes like any other
+/// container.
+///
+/// Lines break at spaces and `\n`, and run boundaries do not introduce breaks. Each line box is as tall as its tallest
+/// font or inline box. A paragraph's own font contributes to every line when its font size is nonzero, and an inline
+/// group's font contributes to the lines it spans. Main alignment aligns each line, `gap` sets the vertical spacing
+/// between lines, and cross alignment has no effect. Horizontal padding on a run or group reserves space before its
+/// start and after its end. Vertical padding expands its painted background box without increasing line height.
+///
+/// A run or group appears on a line only when it draws a character there or closes a blank line. A run contributing
+/// only trimmed spaces or a `\n` on a non-empty line starts on the following line along with its left padding.
+///
+/// Pass 0 rejects `CONTAINER_PARAGRAPH` on a leaf element, and rejects scroll flags, `ALIGN_SPACE_BETWEEN`, or
+/// `FONT_ELLIPSIS` on a paragraph or inline group. It also rejects `LAYOUT_OPTIONAL`, sticky placement, or
+/// `LAYOUT_EXPAND_H` on flow children, `EXT_OFFSET` on runs or groups, and inline group nesting deeper than 16 levels.
+pub const CONTAINER_PARAGRAPH: u32 = 6;
 /// Bit shift of the 2-bit main-axis alignment field in `layout_flags` of `UiElement`.
 pub const MAIN_ALIGN_SHIFT: u32 = 4;
 /// Bit mask covering the 2-bit main-axis alignment field in `layout_flags` of `UiElement`.

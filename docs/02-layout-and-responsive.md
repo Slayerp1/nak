@@ -9,6 +9,27 @@ NAK runs a 5-pass integer layout solver on the Host. A window resize re-runs tha
 - Lengths are integer logical pixels and colors are straight-alpha `0xRRGGBBAA` (`rgb`, `hex`, or `oklch!` at compile time).
 - When a `Style` carries hover/active paints, bounds, or fluid lengths (`Style<Ext>`) inside a loop, call `let row = ui.bake(...);` once before the loop so each row skips rebuilding and looking up the deduplicated style extension record.
 
+## Paragraphs
+
+`ui.paragraph(style, |ui| ...)` flows styled runs of text into one paragraph. `ui.span` emits a text run, and `ui.link` and `ui.link_to` flow inline inside a paragraph.
+
+```rust
+ui.paragraph(Style::new().expand_w().gap(4), |ui| {
+    ui.span(Style::new(), "Run ");
+    ui.span(Style::new().mono().bg(ui.theme.surface), "nak-pack new");
+    ui.span(Style::new(), " and open ");
+    ui.link_to(id("docs"), "the guide", "/docs");
+    ui.span(Style::new(), ".");
+});
+```
+
+- Runs wrap across lines and continue inline on the same baseline. Line breaks occur at spaces and `\n`, and a run boundary does not force a break.
+- `center_main()` and `end_main()` align each line horizontally, and `gap` (overridden by `line_gap`) sets the vertical spacing between lines.
+- Runs do not inherit font size, color, or decoration from enclosing paragraphs, so each `span` sets its own style.
+- A nested `paragraph` groups runs under one shared style, such as a link containing bold words or code. Backgrounds and padding on runs and groups split cleanly across line breaks.
+- Any other child (a picture, a badge, a `ui.text`, or a child with an explicit size) becomes an inline box aligned to the line baseline. Inline pictures clamp to their parent's inner width.
+- Pass 0 rejects `scroll_y`, `scroll_x`, `space_between`, and `ellipsis` on paragraphs, runs, and groups, and `optional`, `sticky_y`, `sticky_x`, and `expand_h` on inline children. It also rejects `offset` on a run or a group, and inline group nesting deeper than 16 levels.
+
 ## The 3-Level Responsive Stack
 
 Prefer lower levels first. Levels 1 and 2 run entirely on the Host during resize without waking the guest (unless an element carries a layout watch).

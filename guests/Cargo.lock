@@ -122,6 +122,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "paragraph"
+version = "0.1.0"
+dependencies = [
+ "nak-sdk",
+]
+
+[[package]]
 name = "pictures"
 version = "0.1.0"
 dependencies = [

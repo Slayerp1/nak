@@ -2693,6 +2693,8 @@ mod tests {
             build_plain_slot().to_vec(),
         ]
         .concat();
+        let newer_abi = format!("runs versions {0} to {0}", ABI_VERSION + 1);
+        let older_abi = format!("runs versions 0 to {}", ABI_VERSION - 1);
         let runtimes = [
             ("without-slot", without_slot, "does not hold the slot of a bundle"),
             ("twice", twice, "holds the magic of the slot more than once"),
@@ -2710,12 +2712,12 @@ mod tests {
             (
                 "newer-abi",
                 build_runtime(Some(16), false, slot_of_range(ABI_VERSION + 1, ABI_VERSION + 1)),
-                "runs versions 2 to 2",
+                &newer_abi,
             ),
             (
                 "older-abi",
                 build_runtime(Some(16), false, slot_of_range(0, ABI_VERSION - 1)),
-                "runs versions 0 to 0",
+                &older_abi,
             ),
             (
                 "signed",

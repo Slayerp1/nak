@@ -34,28 +34,29 @@ pub(crate) use deterministic_fonts::DeterministicFonts;
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER, A11Y_TOGGLED,
     A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
-    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW,
-    CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
-    CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
-    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX,
-    DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
-    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
-    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
-    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
-    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
-    IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS,
-    IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT,
-    LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
-    LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_HEADING_LEVEL,
-    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
-    ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words,
-    count_ext_words_before, count_first_mask_words, read_link_block,
+    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK,
+    CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
+    CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS,
+    CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK,
+    CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
+    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP,
+    EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
+    EXT_IMAGE, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
+    FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE,
+    HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
+    IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
+    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT,
+    LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR,
+    MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
+    PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO,
+    ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement,
+    WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words, count_ext_words_before, count_first_mask_words,
+    read_link_block,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
@@ -66,6 +67,8 @@ use nak_abi::nak_file::{MAX_FRAME_ARENA_BYTES, MAX_TITLE_BYTES, is_forbidden_met
 use nak_abi::queue::MAX_SQES;
 use nak_abi::wire::{MAX_ROUTE_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, Theme, Ui};
+pub use paragraph::ParagraphRefusal;
+use paragraph::{PARAGRAPH_BOX, PARAGRAPH_CHILD, PARAGRAPH_FLOW, PARAGRAPH_ROOT, PARAGRAPH_RUN, ParagraphLines};
 use scroll::{CLOSES_ALL, OpenScroll};
 #[cfg(test)]
 pub(crate) use sqe::SqeField;
@@ -82,6 +85,7 @@ mod anchor;
 mod deterministic_fonts;
 #[cfg(any(test, fuzzing))]
 pub(crate) mod fuzz;
+mod paragraph;
 mod scroll;
 mod scroll_target;
 mod sqe;
@@ -157,13 +161,14 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         A11Y_TOOLTIP_WHEN_CUT,
     ),
     element_bytes(
-        CONTAINER_WRAP_COLUMNS | BASELINE_CROSS | WATCH_SCROLL << WATCH_SHIFT | LEAF_PIXELS << LEAF_KIND_SHIFT,
+        CONTAINER_PARAGRAPH | BASELINE_CROSS | WATCH_SCROLL << WATCH_SHIFT | LEAF_PIXELS << LEAF_KIND_SHIFT,
         0,
         MAX_ROLE,
         MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT,
         A11Y_TOOLTIP_WHEN_CUT,
     ),
 );
+const CONTAINER_MODE_BYTE: usize = mem::offset_of!(UiElement, layout_flags);
 const WATCH_BYTE: usize = mem::offset_of!(UiElement, layout_flags) + (WATCH_SHIFT / 8) as usize;
 const CROSS_ALIGN_BYTE: usize = mem::offset_of!(UiElement, layout_flags) + (CROSS_ALIGN_SHIFT / 8) as usize;
 const TOOLTIP_WHEN_CUT_BYTE: usize =
@@ -297,6 +302,15 @@ impl ClipRect {
             min_y,
             max_x,
             max_y,
+        }
+    }
+
+    fn grow(self, by: i32) -> Self {
+        Self {
+            min_x: self.min_x - by,
+            min_y: self.min_y - by,
+            max_x: self.max_x + by,
+            max_y: self.max_y + by,
         }
     }
 
@@ -500,6 +514,10 @@ pub enum LayoutError {
         index: usize,
         reason: IdRefusal,
     },
+    InvalidParagraph {
+        index: usize,
+        reason: ParagraphRefusal,
+    },
     InvalidSqeList {
         sqe_offset: u32,
         sqe_count: u32,
@@ -643,6 +661,7 @@ impl fmt::Display for LayoutError {
                     write!(f, "element {index} is a top layer with DISABLED_ID")
                 }
             },
+            Self::InvalidParagraph { index, reason } => reason.write_text(f, index),
             // The four branches are the four rules of `read_sqe_list` and `GuestArena::read_sqes` in their order
             Self::InvalidSqeList { sqe_offset, sqe_count } => {
                 if sqe_count == 0 {
@@ -1217,7 +1236,9 @@ pub struct CacheAlignedElement(pub UiElement);
 /// record of the frame holds a lengths block and the next Pass 1 collects `cq_nodes`. While `has_cursor_hints` is set, a
 /// record of the frame holds a `CURSOR_*` hint. While `has_fit_content` is set, the frame holds a container that scrolls on
 /// x and is no row, whose fit children take the fit-content of CSS. `view_sized` lists in index order the elements with a
-/// length that follows the View, which a solve writes into the element in device pixels before Pass 1.
+/// length that follows the View, which a solve writes into the element in device pixels before Pass 1. `inline_kinds`
+/// stores `PARAGRAPH_*` flags per element and stays empty when the frame has no paragraphs. `awaits_paragraphs` is set
+/// when the host sink emitted a paragraph and cleared once the next solve marks them.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
@@ -1265,8 +1286,10 @@ pub struct CapturedFrame {
     has_fit_content    : bool,
     has_flow_offsets   : bool,
     has_cut_tooltips   : bool,
+    awaits_paragraphs  : bool,
     links              : Vec<FrameLink>,
     optionals          : Vec<u32>,
+    inline_kinds       : Vec<u8>,
 }
 
 impl CapturedFrame {
@@ -1438,6 +1461,8 @@ impl CapturedFrame {
         self.has_cut_tooltips = false;
         self.optionals.clear();
         self.links.clear();
+        self.inline_kinds.clear();
+        self.awaits_paragraphs = false;
     }
 
     #[cold]
@@ -1484,6 +1509,8 @@ impl CapturedFrame {
         self.view_sized.clear();
         self.optionals.clear();
         self.links.clear();
+        self.inline_kinds.clear();
+        self.awaits_paragraphs = false;
         self.holds_cq_lengths = false;
         self.awaits_cq_nodes = false;
         let context = arena.read_frame_context();
@@ -1606,6 +1633,9 @@ impl CapturedFrame {
                 }
                 self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
                 self.has_cut_tooltips = largest[TOOLTIP_WHEN_CUT_BYTE] != 0;
+                if u32::from(largest[CONTAINER_MODE_BYTE]) == CONTAINER_PARAGRAPH {
+                    self.mark_paragraphs()?;
+                }
             }
         }
         images.finish_frame();
@@ -1882,6 +1912,20 @@ impl CapturedFrame {
         let pad_v = i64::from(element.padding[0]) + i64::from(element.padding[2]);
         size.calculate_side((i64::from(element.height) - pad_v).max(0), 1)
     }
+
+    fn find_text_size<'m, M: FontMetrics>(&self, index: usize, metrics: &'m mut M) -> &'m mut M::Size {
+        let font_size = resolve_font_size(self.elements()[index].font_size);
+        let px_26_6 = if self.holds_cq_lengths {
+            self.cq_font_px_26_6[index]
+        } else {
+            0
+        };
+        if px_26_6.is_multiple_of(64) {
+            metrics.find_size(font_size)
+        } else {
+            metrics.find_fractional_size(font_size, px_26_6)
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1969,6 +2013,7 @@ pub struct LayoutSolver {
     // dashboard 12 % slower in some processes and not in others
     compact             : Box<CompactState>,
     cq_walk             : Box<CqWalk>,
+    paragraphs          : Box<ParagraphLines>,
 
     #[cfg(test)]
     margin_clip_count   : usize,
@@ -2289,6 +2334,7 @@ impl LayoutSolver {
     pub fn restore_written_element(&self, index: usize) -> UiElement {
         let mut element = self.elements()[index];
         element.layout_flags &= !HOST_HIDDEN;
+        element.layout_flags &= !self.frame.added_paragraph_flags(index);
         if self.frame.is_optional(index) {
             element.layout_flags |= LAYOUT_OPTIONAL;
         }
@@ -2365,6 +2411,7 @@ impl LayoutSolver {
         self.margin_pictures.clear();
         self.wanted_path_slots.clear();
         self.kept_path_slots.clear();
+        self.paragraphs.clear();
         // @INVARIANT The lines of a field cut the text of the frame they were solved in, so a frame left unsolved
         // drops the solved field and its caret
         self.solved_field = None;
@@ -2435,6 +2482,12 @@ impl LayoutSolver {
         let preedit = mem::take(&mut self.preedit);
         if n == 0 {
             return TargetSolve::default();
+        }
+        // @INVARIANT Paragraph marks must run on host-emitted elements before scale conversion copies them. Host pages
+        // build their own paragraphs, so an invalid host paragraph asserts in debug builds and stays unchanged in release.
+        if self.frame.awaits_paragraphs {
+            let marked = self.frame.mark_paragraphs();
+            debug_assert!(marked.is_ok(), "{marked:?}");
         }
         let scale_permille = self.scale_permille();
         if self.frame.scale_permille() != scale_permille {
@@ -3194,7 +3247,23 @@ impl LayoutSolver {
         // @INVARIANT The owners follow the elements that take the pointer and the parents of the elements, so every run of Pass 1
         // drops them and the next paint finds them again
         self.owners.clear();
-        for i in (0..n).rev() {
+        // @PERF Run one contiguous loop between paragraphs so frames without paragraphs pay zero per-element checks. A
+        // separate paragraph-frame loop slowed dashboard, showcase, and 10,000 wrapped cards by 1 to 2 % by duplicating call
+        // sites to shared helpers.
+        let mut end = n;
+        for root in (0..self.frame.inline_kinds.len()).rev() {
+            if self.frame.has_inline_kind(root, PARAGRAPH_ROOT) {
+                self.measure_intrinsic_range(root + 1..end, scale_permille, metrics);
+                self.measure_paragraph_intrinsic_node(root, scale_permille, metrics);
+                end = root;
+            }
+        }
+        self.measure_intrinsic_range(0..end, scale_permille, metrics);
+    }
+
+    #[inline(never)]
+    fn measure_intrinsic_range(&mut self, range: Range<usize>, scale_permille: u16, metrics: &mut impl FontMetrics) {
+        for i in range.rev() {
             if (self.frame.elements()[i].layout_flags & LAYOUT_HOST_SIZED) != 0 {
                 self.measure_sized_intrinsic_node(i, scale_permille, metrics);
             } else {
@@ -3357,6 +3426,9 @@ impl LayoutSolver {
         let flags = element.layout_flags;
         if is_top_layer(flags) {
             return self.calculate_layer_width(index, p_inner_w);
+        }
+        if is_pixels(flags) && self.frame.has_inline_kind(index, PARAGRAPH_BOX) {
+            return self.calculate_line_picture_width(index, p_inner_w);
         }
         let bounds = read_size_bounds(&self.frame.ext_words, &element);
         if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
@@ -3849,35 +3921,10 @@ impl LayoutSolver {
         // =========================================================================
         // PASS 3 Wrap & Intrinsic Heights (Reverse N - 1 ..= 0)
         // =========================================================================
-        for i in (0..n).rev() {
-            let element = self.frame.elements()[i];
-            let flags = element.layout_flags;
-            if ALIGNS_BASELINES && is_baseline_row(flags) {
-                self.measure_child_baselines(i, metrics);
-            }
-
-            let mut h = if element.height > 0 {
-                element.height as i64
-            } else {
-                self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(i, &element, false, metrics)
-            };
-            // @PERF One test sends a box with bounds and a scroll container out of line, so the loop tests no more than it
-            // did before the scroll. One test more at the top of this loop made the solve of the dashboard 3 % slower
-            if (flags & (LAYOUT_HOST_SIZED | SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
-                h = self.measure_bounded_height::<ALIGNS_BASELINES, HAS_CQ>(i, h, metrics);
-            }
-            let h = h.min(MAX_PX.into()) as i32;
-            self.scratch[i].h = h;
-            self.update_inner_height(i);
-
-            if i > 0 && (flags & OUT_OF_FLOW) == 0 {
-                let p = element.parent_index as usize;
-                self.scratch[p].used_child_h = (self.scratch[p].used_child_h + h).min(MAX_PX);
-                self.scratch[p].child_line_h = self.scratch[p].child_line_h.max(h);
-                if (flags & LAYOUT_EXPAND_H) != 0 {
-                    self.scratch[p].remaining_expand_h_count += 1;
-                }
-            }
+        if self.frame.inline_kinds.is_empty() {
+            self.measure_height_range::<ALIGNS_BASELINES, HAS_CQ>(0..n, metrics);
+        } else {
+            self.measure_paragraph_heights::<ALIGNS_BASELINES, HAS_CQ>(metrics);
         }
 
         if let Some(h) = self.calculate_root_height(&self.frame.elements()[0], viewport_height) {
@@ -3924,6 +3971,55 @@ impl LayoutSolver {
                 self.stretch_to_line_heights(p);
             }
             self.update_inner_height(i);
+        }
+    }
+
+    #[inline(never)]
+    fn measure_height_range<const ALIGNS_BASELINES: bool, const HAS_CQ: bool>(
+        &mut self,
+        range: Range<usize>,
+        metrics: &mut impl FontMetrics,
+    ) {
+        for i in range.rev() {
+            let element = self.frame.elements()[i];
+            if ALIGNS_BASELINES && is_baseline_row(element.layout_flags) {
+                self.measure_child_baselines(i, metrics);
+            }
+
+            let h = if element.height > 0 {
+                element.height as i64
+            } else {
+                self.measure_content_height::<ALIGNS_BASELINES, HAS_CQ>(i, &element, false, metrics)
+            };
+            self.finish_height::<ALIGNS_BASELINES, HAS_CQ>(i, &element, h, metrics);
+        }
+    }
+
+    #[inline(always)]
+    fn finish_height<const ALIGNS_BASELINES: bool, const HAS_CQ: bool>(
+        &mut self,
+        i: usize,
+        element: &UiElement,
+        mut h: i64,
+        metrics: &mut impl FontMetrics,
+    ) {
+        let flags = element.layout_flags;
+        // @PERF One test sends a box with bounds and a scroll container out of line, so the loop tests no more than it
+        // did before the scroll. One test more at the top of this loop made the solve of the dashboard 3 % slower
+        if (flags & (LAYOUT_HOST_SIZED | SCROLL_BITS | LAYOUT_HOST_VIRTUAL)) != 0 {
+            h = self.measure_bounded_height::<ALIGNS_BASELINES, HAS_CQ>(i, h, metrics);
+        }
+        let h = h.min(MAX_PX.into()) as i32;
+        self.scratch[i].h = h;
+        self.update_inner_height(i);
+
+        if i > 0 && (flags & OUT_OF_FLOW) == 0 {
+            let p = element.parent_index as usize;
+            self.scratch[p].used_child_h = (self.scratch[p].used_child_h + h).min(MAX_PX);
+            self.scratch[p].child_line_h = self.scratch[p].child_line_h.max(h);
+            if (flags & LAYOUT_EXPAND_H) != 0 {
+                self.scratch[p].remaining_expand_h_count += 1;
+            }
         }
     }
 
@@ -4534,11 +4630,12 @@ impl LayoutSolver {
             return self.calculate_bounded_child_width(child, inner_w);
         }
         let bounds = read_size_bounds(&self.frame.ext_words, &element);
-        // @INVARIANT Only a field and a text that wraps or cuts start at the whole line, the ones that Pass 1 measures
-        // with no width of their text. A row that wraps starts at the width of its content like any other container
+        // @INVARIANT Only paragraphs, text inputs, and wrapping or ellipsized text use full line width as their basis,
+        // matching Pass 1 measuring zero text width for them. A row that wraps starts at the width of its content like
+        // any other container.
         // In a stack they start at their preferred width and take the free width of the one line, so a button beside a field
         // stays on its line until the `min_w` of the field passes the room
-        let fills_width = fills_width_from_parent(&element);
+        let fills_width = fills_width_from_parent(&element) || container_mode(flags) == CONTAINER_PARAGRAPH;
         let pref_w = i64::from(self.intrinsic[child].pref_w);
         let basis = if element.width > 0 || bounds.min_w > 0 {
             bounds.calculate_basis(&element)
@@ -4597,13 +4694,17 @@ impl LayoutSolver {
         let mut child = first;
         while child != 0 {
             let index = child as usize;
-            let baseline = self.find_first_baseline(index, metrics);
-            self.baselines[index] = clamp_to_px(baseline.unwrap_or(self.scratch[index].h.into()));
+            self.write_baseline(index, metrics);
             child = self.intrinsic[index].next_sibling;
         }
         if first != 0 && !breaks_greedy_lines(flags) {
             self.scratch[row].child_line_h = clamp_to_px(self.measure_baseline_line(first, 0).h());
         }
+    }
+
+    fn write_baseline(&mut self, index: usize, metrics: &mut impl FontMetrics) {
+        let baseline = self.find_first_baseline(index, metrics);
+        self.baselines[index] = clamp_to_px(baseline.unwrap_or(self.scratch[index].h.into()));
     }
 
     fn find_first_baseline(&self, index: usize, metrics: &mut impl FontMetrics) -> Option<i64> {
@@ -4613,6 +4714,9 @@ impl LayoutSolver {
             let element = &self.frame.elements()[index];
             let flags = element.layout_flags;
             top += i64::from(element.padding[0]);
+            if container_mode(flags) == CONTAINER_PARAGRAPH {
+                return Some(top + self.find_paragraph_baseline(index)?);
+            }
             if (element.text_len > 0 || is_text_input(flags)) && !is_pixels(flags) {
                 let node = &self.scratch[index];
                 let [inner_w, inner_h] = [node.inner_w, node.inner_h].map(i64::from);
@@ -5140,7 +5244,11 @@ impl LayoutSolver {
         let mut start = 0;
         for at in 0..=self.frame.top_layers.len() {
             let end = (self.frame.top_layers.get(at)).map_or(n, |layer| layer.index as usize);
-            self.place_range::<ALIGNS_BASELINES>(start..end, view_rect);
+            if self.frame.inline_kinds.is_empty() {
+                self.place_range::<ALIGNS_BASELINES>(start..end, view_rect);
+            } else {
+                self.place_paragraph_range::<ALIGNS_BASELINES>(start..end, view_rect);
+            }
             if end < n {
                 self.place_layer_element::<ALIGNS_BASELINES>(end, view_rect);
             }
@@ -5153,7 +5261,11 @@ impl LayoutSolver {
 
     // Places the element `i` and gives it its clip. A top layer takes its place outside its anchor and the clip of the View
     #[inline(always)]
-    fn place_element<const ALIGNS_BASELINES: bool, const IS_TOP_LAYER: bool>(&mut self, i: usize, view_rect: ClipRect) {
+    fn place_element<const ALIGNS_BASELINES: bool, const IS_TOP_LAYER: bool, const IS_IN_LINE: bool>(
+        &mut self,
+        i: usize,
+        view_rect: ClipRect,
+    ) {
         let UiElement {
             parent_index,
             layout_flags: flags,
@@ -5178,6 +5290,8 @@ impl LayoutSolver {
                 // @PERF One test of the placement field sends an overlay and a sticky element out of the loop
                 if (flags & (PLACEMENT_MASK | HOST_HIDDEN)) != 0 {
                     self.place_positioned::<ALIGNS_BASELINES>(i, p, p_flags);
+                } else if IS_IN_LINE {
+                    self.place_in_line(i, p);
                 } else if container_mode(p_flags) == CONTAINER_WRAP_MASONRY {
                     // @INVARIANT The cursor step of the masonry parent placed this child, because the parent comes
                     // first in index order
@@ -5195,7 +5309,7 @@ impl LayoutSolver {
         }
 
         let UiElement {
-            padding: [pad_top, _, _, pad_left],
+            padding: [pad_top, _, pad_bottom, pad_left],
             shadow_blur,
             ..
         } = self.frame.elements()[i];
@@ -5239,10 +5353,16 @@ impl LayoutSolver {
         let self_clip = parent_clip.intersect(ClipRect::from_rect(x, y, w, h));
         self.scratch[i].clip_rect = self_clip;
 
-        // @INVARIANT The visible list holds every element with a clip that is not empty, every element whose shadow meets
-        // the clip of its shadow and the containers above such an element, so emit and the hit tests find all they need
+        // @INVARIANT The visible list holds every element with a clip that is not empty, every element whose shadow
+        // meets the clip of its shadow, every run whose vertical padding or shadow shows past its paragraph and the
+        // containers above such an element, so emit and the hit tests find all they need
         if !self_clip.is_empty() {
             self.visible_indices.push(i as u32);
+        } else if IS_IN_LINE
+            && (pad_top | pad_bottom | u16::from(shadow_blur)) != 0
+            && self.frame.has_inline_kind(i, PARAGRAPH_RUN)
+        {
+            self.list_shown_run(i, view_rect);
         } else if shadow_blur > 0 {
             self.list_shown_shadow(i, view_rect);
         }
@@ -5252,14 +5372,31 @@ impl LayoutSolver {
     #[inline(never)]
     fn place_range<const ALIGNS_BASELINES: bool>(&mut self, range: Range<usize>, view_rect: ClipRect) {
         for i in range {
-            self.place_element::<ALIGNS_BASELINES, false>(i, view_rect);
+            self.place_element::<ALIGNS_BASELINES, false, false>(i, view_rect);
         }
     }
 
     #[cold]
     #[inline(never)]
+    fn place_paragraph_range<const ALIGNS_BASELINES: bool>(&mut self, range: Range<usize>, view_rect: ClipRect) {
+        let end = range.end;
+        let mut start = range.start;
+        for i in range {
+            if self.frame.has_inline_kind(i, PARAGRAPH_CHILD) {
+                if start < i {
+                    self.place_range::<ALIGNS_BASELINES>(start..i, view_rect);
+                }
+                self.place_element::<ALIGNS_BASELINES, false, true>(i, view_rect);
+                start = i + 1;
+            }
+        }
+        self.place_range::<ALIGNS_BASELINES>(start..end, view_rect);
+    }
+
+    #[cold]
+    #[inline(never)]
     fn place_layer_element<const ALIGNS_BASELINES: bool>(&mut self, index: usize, view_rect: ClipRect) {
-        self.place_element::<ALIGNS_BASELINES, true>(index, view_rect);
+        self.place_element::<ALIGNS_BASELINES, true, false>(index, view_rect);
     }
 
     // @PERF Stays out of line, so `solve` carries only the decisions
@@ -5345,8 +5482,9 @@ impl LayoutSolver {
                 || (element.bg_color & 0xFF) != 0
                 || (element.border_width > 0 && (element.border_color & 0xFF) != 0)
                 || element.shadow_blur > 0;
-            // @INVARIANT A listed box meets its parent clip, or its shadow meets its shadow clip, or it holds an element listed
-            // for its shadow and draws nothing under its clip
+            // @INVARIANT A listed box meets its parent clip, or its shadow meets its shadow clip, or it is a run listed
+            // for its vertical padding, or it holds an element listed for its shadow or its vertical padding and draws
+            // nothing under its clip
             if has_visible_box && (written == out_primitives.len() || remaining_pixels == 0) {
                 dropped += 1;
             } else if has_visible_box {
@@ -5368,26 +5506,39 @@ impl LayoutSolver {
                     );
                     continue;
                 }
-                let border_sides = read_border_sides(&self.frame.ext_words, &element);
-                // @INVARIANT The clip of a shadow differs from the parent clip only when the containers it passes hold the
-                // box whole, so the box draws the same pixels under either clip
-                let clip = if element.shadow_blur > 0 {
-                    self.find_shadow_clip(i, view_rect)
+                if self.frame.has_inline_kind(i, PARAGRAPH_RUN) {
+                    self.emit_fragment_boxes(
+                        i,
+                        &element,
+                        view_rect,
+                        &mut fonts.metrics,
+                        out_primitives,
+                        &mut written,
+                        &mut dropped,
+                        &mut remaining_pixels,
+                    );
                 } else {
-                    parent_clip
-                };
-                let primitive = build_box_primitive(element, border_sides, x, y, w, h, clip, PRIM_KIND_BOX);
-                // @PERF A box without a blur covers its own clip, the box inside its parent clip, so it charges that clip
-                // with two subtractions where the quad of `vs_main` costs a box about 40 instructions
-                let charge = if element.shadow_blur > 0 {
-                    primitive.calculate_drawn_area()
-                } else {
-                    let [clip_w, clip_h] = [self_clip.max_x - self_clip.min_x, self_clip.max_y - self_clip.min_y];
-                    u64::from(clip_w as u32) * u64::from(clip_h as u32)
-                };
-                remaining_pixels = remaining_pixels.saturating_sub(charge);
-                out_primitives[written] = primitive;
-                written += 1;
+                    let border_sides = read_border_sides(&self.frame.ext_words, &element);
+                    // @INVARIANT The clip of a shadow differs from the parent clip only when the containers it passes hold the
+                    // box whole, so the box draws the same pixels under either clip
+                    let clip = if element.shadow_blur > 0 {
+                        self.find_shadow_clip(i, view_rect)
+                    } else {
+                        parent_clip
+                    };
+                    let primitive = build_box_primitive(element, border_sides, x, y, w, h, clip, PRIM_KIND_BOX);
+                    // @PERF A box without a blur covers its own clip, the box inside its parent clip, so it charges that clip
+                    // with two subtractions where the quad of `vs_main` costs a box about 40 instructions
+                    let charge = if element.shadow_blur > 0 {
+                        primitive.calculate_drawn_area()
+                    } else {
+                        let [clip_w, clip_h] = [self_clip.max_x - self_clip.min_x, self_clip.max_y - self_clip.min_y];
+                        u64::from(clip_w as u32) * u64::from(clip_h as u32)
+                    };
+                    remaining_pixels = remaining_pixels.saturating_sub(charge);
+                    out_primitives[written] = primitive;
+                    written += 1;
+                }
             }
 
             if (element.text_len > 0 || focus.is_some())
@@ -5408,7 +5559,11 @@ impl LayoutSolver {
                     .filter(|composed| composed.index == i)
                     .map(|composed| composed.preedit.clone());
                 let mut caret_rect = None;
-                let text_clip = self.calculate_content_clip(i);
+                let text_clip = if self.frame.inline_kinds.is_empty() {
+                    self.calculate_content_clip(i)
+                } else {
+                    self.find_text_clip(i)
+                };
                 let text_color = element.text_color;
                 let decorations = element.font_size & FONT_DECORATION_BITS;
                 let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
@@ -5464,7 +5619,11 @@ impl LayoutSolver {
                                     };
                                     [start_x, ellipsis.end_x]
                                 }
-                                _ => [measure_to(size, start), measure_to(size, end)],
+                                _ => {
+                                    let end_x = (line.fragment_w.filter(|_| end == line_end))
+                                        .unwrap_or_else(|| measure_to(size, end));
+                                    [measure_to(size, start), end_x]
+                                }
                             };
                             (line.start_x + start_x, end_x - start_x)
                         })
@@ -5476,7 +5635,7 @@ impl LayoutSolver {
                     }
 
                     let baseline_y = line.top_y + line.ascent;
-                    let mut pen_x_26_6 = 0i64;
+                    let mut pen_x_26_6 = i64::from(line.phase);
                     let ellipsis = if line.ellipsis.is_some() { ELLIPSIS } else { "" };
                     for part in [line.text, ellipsis] {
                         for ch in part.chars() {
@@ -5517,7 +5676,7 @@ impl LayoutSolver {
                             }
                         }
                     }
-                    let line_w = (pen_x_26_6 + 63) >> 6;
+                    let line_w = line.fragment_w.unwrap_or((pen_x_26_6 + 63) >> 6);
                     if decorations != 0 && line_w > 0 {
                         let lines = [
                             (FONT_UNDERLINE, size.underline()),
@@ -5662,8 +5821,8 @@ impl LayoutSolver {
         self.scratch[index].y = y.min(MAX_PX);
     }
 
-    // @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_COLUMNS` and place sends the children of a
-    // masonry elsewhere, so a parent that is neither a column nor a row is a wrapping row, a row of columns or a stack
+    // @INVARIANT Pass 0 accepts container modes up to `CONTAINER_PARAGRAPH`, and placement dispatches masonry and paragraph
+    // children earlier, so any remaining non-column, non-row parent is a wrapping row, columns, or stack.
     #[inline(always)]
     fn place_flow_child<const ALIGNS_BASELINES: bool>(&mut self, index: usize, parent: usize, p_flags: u32) {
         let p_gap = i32::from(self.frame.elements()[parent].gap);
@@ -6006,8 +6165,9 @@ impl LayoutSolver {
 
     // @PERF A shadow outside the View is dropped before the walk up its containers, so a long list scrolled away pays one
     // test for each element with a shadow
-    // @INVARIANT An element listed for its shadow comes after the containers between it and its nearest listed ancestor, so
-    // every listed element has a listed parent, which the paint order of the sticky elements and the scroll closings need
+    // @INVARIANT An element listed for its shadow or its padding comes after the containers between it and its nearest
+    // listed ancestor, so every listed element has a listed parent, which the paint order of the sticky elements and
+    // the scroll closings need
     #[cold]
     #[inline(never)]
     fn list_shown_shadow(&mut self, index: usize, view_rect: ClipRect) {
@@ -6024,6 +6184,10 @@ impl LayoutSolver {
         {
             return;
         }
+        self.list_with_containers(index);
+    }
+
+    fn list_with_containers(&mut self, index: usize) {
         let first = self.visible_indices.len();
         let last_listed = self.visible_indices.last().copied();
         let mut at = index;
@@ -6345,17 +6509,7 @@ impl LayoutSolver {
     }
 
     fn find_text_size<'m, M: FontMetrics>(&self, index: usize, metrics: &'m mut M) -> &'m mut M::Size {
-        let font_size = resolve_font_size(self.frame.elements()[index].font_size);
-        let px_26_6 = if self.frame.holds_cq_lengths {
-            self.frame.cq_font_px_26_6[index]
-        } else {
-            0
-        };
-        if px_26_6.is_multiple_of(64) {
-            metrics.find_size(font_size)
-        } else {
-            metrics.find_fractional_size(font_size, px_26_6)
-        }
+        self.frame.find_text_size(index, metrics)
     }
 
     fn for_each_visible_element_line<M: FontMetrics>(
@@ -6364,6 +6518,10 @@ impl LayoutSolver {
         metrics: &mut M,
         mut on_line: impl FnMut(&mut M::Size, ElementLine<'_>),
     ) {
+        if self.frame.has_inline_kind(index, PARAGRAPH_FLOW) {
+            self.for_each_visible_fragment(index, metrics, &mut on_line);
+            return;
+        }
         let element = self.frame.elements()[index];
         let flags = element.layout_flags;
         let scratch = self.solved_nodes()[index];
@@ -6458,6 +6616,8 @@ impl LayoutSolver {
                         ascent,
                         font_size,
                         ellipsis,
+                        phase: 0,
+                        fragment_w: None,
                     },
                 );
                 ControlFlow::Continue(())
@@ -6507,6 +6667,7 @@ impl ElementSink for &mut LayoutSolver {
         }
         self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
         self.frame.has_cut_tooltips |= (element.a11y_flags & A11Y_TOOLTIP_WHEN_CUT) != 0;
+        self.frame.awaits_paragraphs |= container_mode(element.layout_flags) == CONTAINER_PARAGRAPH;
         self.frame.elements.push(CacheAlignedElement(element));
         self.frame.snap_text_offsets.push(element.text_offset);
         true
@@ -6716,6 +6877,7 @@ fn cut_line<'a>(
     (&line[..end], Some(ellipsis))
 }
 
+// First glyph pen starts at `start_x` plus `phase` (26.6 subpixel offset). Paragraph fragments supply an explicit `fragment_w`.
 #[rustfmt::skip]
 struct ElementLine<'a> {
     text        : &'a str,
@@ -6726,6 +6888,8 @@ struct ElementLine<'a> {
     ascent      : i64,
     font_size   : u16,
     ellipsis    : Option<LineEllipsis>,
+    phase       : u8,
+    fragment_w  : Option<i64>,
 }
 
 impl ElementLine<'_> {
@@ -8323,8 +8487,8 @@ fn write_scaled_sizing_block(logical_ext_words: &[u32], ext_words: &mut [u32], e
     ext_words[block + 2] = line_gap_plus_one | (logical_ext_words[block + 2] & 0xFFFF_0000);
 }
 
-// @INVARIANT Pass 0 lets through only the modes up to `CONTAINER_WRAP_COLUMNS`, and every one of them apart from
-// `CONTAINER_COL` lays its children out along a row
+// @INVARIANT Pass 0 accepts container modes up to `CONTAINER_PARAGRAPH`, and every mode except `CONTAINER_COL` uses a
+// horizontal main axis.
 #[inline(always)]
 const fn is_row_axis(flags: u32) -> bool {
     (flags & CONTAINER_MODE_MASK) != CONTAINER_COL
@@ -8376,7 +8540,11 @@ const fn is_overlay(flags: u32) -> bool {
 }
 
 const fn is_compact_boundary(element: &UiElement, index: usize) -> bool {
-    index == 0 || element.width != 0 || element.text_len != 0 || (element.layout_flags & COMPACT_BOUNDARY_BITS) != 0
+    index == 0
+        || element.width != 0
+        || element.text_len != 0
+        || (element.layout_flags & COMPACT_BOUNDARY_BITS) != 0
+        || container_mode(element.layout_flags) == CONTAINER_PARAGRAPH
 }
 
 const fn is_expanding_w(element: &UiElement) -> bool {

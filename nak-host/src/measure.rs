@@ -58,6 +58,10 @@ const POINTER_OUTSIDE: [i32; 2] = [-1, -1];
 const OPEN_ID_NAME: &str = "open";
 const MEASURED_DASHBOARD_FRAMES: u64 = 10;
 const MEASURED_SHOWCASE_FRAMES: u64 = 1000;
+const PARAGRAPH_PAGE_BYTES: usize = 1 << 20;
+const PARAGRAPH_FONT_PX: u16 = 16;
+const PARAGRAPH_SENTENCE: &str =
+    "A page of words wraps into lines at the window width, and every line gets measured again on resize. ";
 const SCROLL_LISTS: u32 = 200;
 const ROWS_PER_LIST: usize = 50;
 const LIST_ID_NAME: &str = "list";
@@ -326,7 +330,17 @@ fn measure_fresh_solve(
 }
 
 fn measure_dashboard_solve_again(name: &str, view_widths: [i32; 2], scroll_shares: [i32; 2], pointers: [[i32; 2]; 2]) {
-    let CapturedDashboard { mut solver, .. } = capture_dashboard();
+    let CapturedDashboard { solver, .. } = capture_dashboard();
+    measure_solve_again(name, solver, view_widths, scroll_shares, pointers);
+}
+
+fn measure_solve_again(
+    name: &str,
+    mut solver: LayoutSolver,
+    view_widths: [i32; 2],
+    scroll_shares: [i32; 2],
+    pointers: [[i32; 2]; 2],
+) {
     let mut primitives = vec![GpuPrimitive::default(); VIEW_PRIMITIVES];
     let mut fonts = HostFonts::new();
     let elements = solver.elements().len();
@@ -367,6 +381,44 @@ fn measure_dashboard_solve_again(name: &str, view_widths: [i32; 2], scroll_share
         }
         MEASURED_DASHBOARD_FRAMES * elements as u64
     });
+}
+
+// Builds a 1 MB page styled like a Markdown document, mixing plain paragraphs with inline bold, links, and code chips
+fn build_paragraph_page() -> LayoutSolver {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let body = Style::new().font_size(PARAGRAPH_FONT_PX);
+    let code = Style::new().font_size(14).mono().pad_xy(5, 2).radius(5).bg(LIST_ROW_BG);
+    let block = body.expand_w().gap(4);
+    let plain = PARAGRAPH_SENTENCE.repeat(4);
+    ui.container(ui.style_page().pad(24).gap(12), |ui| {
+        let mut written = 0;
+        for index in 0.. {
+            if written >= PARAGRAPH_PAGE_BYTES {
+                break;
+            }
+            if index % 3 == 0 {
+                ui.span(block, &plain);
+                written += plain.len();
+                continue;
+            }
+            ui.paragraph(block, |ui| {
+                for part in 0..4 {
+                    ui.span(body, &PARAGRAPH_SENTENCE[..40]);
+                    ui.span(body.bold(), &PARAGRAPH_SENTENCE[40..54]);
+                    let link = ui.style_link(item_id(OPEN_ID_NAME, index * 4 + part));
+                    ui.paragraph(link, |ui| {
+                        ui.span(body.underline(), &PARAGRAPH_SENTENCE[54..70]);
+                        ui.span(body.underline().bold(), &PARAGRAPH_SENTENCE[70..76]);
+                    });
+                    ui.span(code, &PARAGRAPH_SENTENCE[76..88]);
+                    ui.span(body, &PARAGRAPH_SENTENCE[88..]);
+                    written += PARAGRAPH_SENTENCE.len();
+                }
+            });
+        }
+    });
+    solver
 }
 
 fn find_open_button_centers() -> [[i32; 2]; 2] {
@@ -992,6 +1044,43 @@ fn measure_dashboard_solve_again_one_pixel_narrower() {
 fn measure_dashboard_solve_again_at_another_scroll() {
     measure_dashboard_solve_again(
         "dashboard place and emit, 1280 px, top and middle",
+        [VIEW_W, VIEW_W],
+        [0, DASHBOARD_SCROLLED_SHARE],
+        POINTERS_OUTSIDE,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_paragraph_page_solve_at_the_top() {
+    measure_fresh_solve(
+        "1 MB of paragraphs, Passes 1..4, 1280 px, top",
+        build_paragraph_page(),
+        VIEW_W,
+        0,
+        POINTER_OUTSIDE,
+        MEASURED_DASHBOARD_FRAMES,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_paragraph_page_solve_again_one_pixel_narrower() {
+    measure_solve_again(
+        "1 MB of paragraphs, Passes 2..4, 1280 and 1279 px, top",
+        build_paragraph_page(),
+        [VIEW_W, VIEW_W - 1],
+        [0, 0],
+        POINTERS_OUTSIDE,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_paragraph_page_solve_again_at_another_scroll() {
+    measure_solve_again(
+        "1 MB of paragraphs, place and emit, 1280 px, top and middle",
+        build_paragraph_page(),
         [VIEW_W, VIEW_W],
         [0, DASHBOARD_SCROLLED_SHARE],
         POINTERS_OUTSIDE,

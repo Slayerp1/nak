@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Cursor;
 use std::iter;
 use std::mem::offset_of;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::{Once, mpsc};
@@ -64,7 +65,7 @@ use crate::view::{
 };
 use nak_abi::element::{
     A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TOGGLED, ALIGN_CENTER, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM,
-    BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
+    BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
     CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING,
     CQ_LERP_WIDTH, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK,
     EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_LINK, EXT_MORE, EXT_MORE_BITS,
@@ -385,6 +386,8 @@ const FAR_SCROLLED_BOX: GpuPrimitive = GpuPrimitive {
     clip_max_xy: GpuPrimitive::pack_xy(600, 600),
     ..BLURRED_BOX
 };
+const LINK_CODE_COLOR: [u8; 3] = [0x2A, 0x4E, 0x6E];
+const INLINE_PICTURE_COLOR: [u8; 3] = [0xFA, 0xB3, 0x87];
 const CLIPPED_SCENES: [GpuPrimitive; 4] = [BLURRED_BOX, CLIPPED_SHADOW, RADIUS_PAST_HALF_BOX, FAR_SCROLLED_BOX];
 
 pub(crate) fn build_guests() {
@@ -1263,7 +1266,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 parent_index: 1,
             },
         ),
-        flags("container mode the Host does not lay out", CONTAINER_WRAP_COLUMNS + 1),
+        flags("container mode the Host does not lay out", CONTAINER_PARAGRAPH + 1),
         flags("top layer at the root", PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT),
         flags(
             "overlay with a sticky bit",
@@ -5557,6 +5560,70 @@ fn pipeline_c_a_screenshot_of_a_folder_draws_the_picture_files_of_the_folder() {
         "the screenshot holds {drawn} pixels of the picture"
     );
     assert!(!view.waits_for_network());
+}
+
+// Catches guest paragraphs failing to wrap from the Frame Arena, links stuck on one line, inline code backgrounds stopping
+// at the first line, and inline pictures misaligned from the baseline
+#[test]
+fn pipeline_c_screenshot_of_paragraph_wraps_link_and_places_inline_picture() {
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    build_guests();
+    let dir = env::temp_dir().join(format!("nak-pipeline-paragraph-screenshot-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let guest = dir.join("paragraph.nak");
+    let packed = nak_pack::pack(&read_guest_elf("paragraph"), &TEST_KEY).expect("pack the guest ELF");
+    fs::write(&guest, packed.image).unwrap();
+    let png_path = dir.join("paragraph.png");
+    let mut view = View::open_file(&guest, ROOT_ROUTE, &build_idle_client()).expect("the guest opens");
+    let page = PageSize {
+        width: 450,
+        height: 520,
+    };
+    write_screenshot(
+        &mut view,
+        &mut base,
+        &SettingsState::default(),
+        &mpsc::channel().1,
+        page,
+        DEFAULT_SCALE_PERMILLE,
+        &png_path,
+    )
+    .expect("the screenshot of the paragraph is written");
+    drop(base);
+    let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
+    let mut reader = decoder.read_info().expect("the PNG header reads");
+    let mut rgb = vec![0; reader.output_buffer_size().expect("the image fits in memory")];
+    let info = reader.next_frame(&mut rgb).expect("the PNG decodes");
+    fs::remove_dir_all(&dir).unwrap();
+    let find_spans = |color: [u8; 3]| -> Vec<Option<Range<usize>>> {
+        rgb.chunks_exact(info.width as usize * 3)
+            .map(|row| {
+                let is_color = |pixel: &[u8; 3]| *pixel == color;
+                let first = row.as_chunks::<3>().0.iter().position(is_color)?;
+                Some(first..row.as_chunks::<3>().0.iter().rposition(is_color)? + 1)
+            })
+            .collect()
+    };
+    // The code span inside the link starts near the end of one line and finishes at the start of the next line
+    let code = find_spans(LINK_CODE_COLOR);
+    let starts: Vec<usize> = code.iter().flatten().map(|span| span.start).collect();
+    let [least, most] = [starts.iter().min(), starts.iter().max()].map(|start| *start.unwrap());
+    assert!(most - least > 100, "the code starts at {least} and {most}");
+    let first_rows = code.iter().flatten().filter(|span| span.start > least + 100).count();
+    assert!(
+        first_rows > 10 && starts.len() > 2 * first_rows - 4,
+        "{first_rows} of {} rows",
+        starts.len()
+    );
+    let picture: Vec<Range<usize>> = find_spans(INLINE_PICTURE_COLOR).into_iter().flatten().collect();
+    assert_eq!(picture.len(), 20);
+    assert!(
+        picture
+            .iter()
+            .all(|span| span == &picture[0] && span.len() == 30 && span.start > 60)
+    );
 }
 
 // Catches a scaled screenshot drawn at the logical size of its page, a guest that reads the device size as its viewport, and a

@@ -90,32 +90,33 @@ use nak_abi::element::{
     A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TAKES_POINTER, A11Y_TOGGLED,
     A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END,
     ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP,
-    CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT,
-    CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH,
-    CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB,
-    CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER,
-    CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
-    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK,
-    EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET,
-    EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR,
-    EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
-    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH,
-    FONT_UNDERLINE, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
-    IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
-    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK,
-    LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START,
-    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
-    MAX_EXT_WORDS, MAX_VIEW_PERMILLE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
-    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON,
-    ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_OPTION,
-    ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, ROLE_TOOLTIP,
-    UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words,
-    count_ext_words_before, count_first_mask_words, read_link_block,
+    CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
+    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR,
+    CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED,
+    CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID,
+    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP,
+    EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
+    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_LINK,
+    EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
+    EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS,
+    EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT,
+    EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
+    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL,
+    IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK,
+    IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END,
+    LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START,
+    LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
+    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
+    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_VIEW_PERMILLE, PLACEMENT_MASK,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
+    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE,
+    ROLE_LINK, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_PROGRESS, ROLE_RADIO, ROLE_RADIO_GROUP,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, ROLE_TOOLTIP, UiElement, WATCH_MASK, WATCH_SCROLL,
+    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before, count_first_mask_words,
+    read_link_block,
 };
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::{FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry};
@@ -426,6 +427,43 @@ impl<S: ElementSink> Ui<S> {
     #[inline]
     pub fn label(&mut self, text: impl TextSource) {
         self.text(Style::new(), text);
+    }
+
+    /// Emits a paragraph whose children flow inline across wrapped lines. `span` emits a text run, `link` and `link_to`
+    /// flow as runs, and a nested `paragraph` groups runs under one style, such as a link containing bold words or code.
+    /// Any other child (a picture, a badge, or a `text`) becomes an inline box aligned to the line baseline.
+    ///
+    /// ```
+    /// # use nak_ui::{ElementSink, Style, Ui, id};
+    /// # fn render<S: ElementSink>(ui: &mut Ui<S>) {
+    /// let body = Style::new().font_size(16);
+    /// let link = body.text_color(ui.theme.primary).underline();
+    /// ui.paragraph(body, |ui| {
+    ///     ui.span(body, "Read ");
+    ///     let docs = ui.style_link(id("docs"));
+    ///     ui.paragraph(docs, |ui| {
+    ///         ui.span(link, "the ");
+    ///         ui.span(link.bold(), "guide");
+    ///     });
+    ///     ui.span(body, " first.");
+    /// });
+    /// # }
+    /// ```
+    ///
+    /// Runs and groups do not inherit font, color, or decoration from enclosing paragraphs, so each `span` sets its own
+    /// style. See `Style::paragraph` for line-breaking and validation rules.
+    #[inline]
+    pub fn paragraph(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
+        let style = style.into_style(self).paragraph();
+        self.container(style, children);
+    }
+
+    /// Emits `text` as an inline run inside a paragraph, or as a standalone single-run paragraph outside one. `text`
+    /// follows the same lifetime rules as in `Ui::text`.
+    #[inline]
+    pub fn span(&mut self, style: impl IntoStyle, text: impl TextSource) {
+        let style = style.into_style(self).paragraph();
+        self.text(style, text);
     }
 
     /// Like `text`, with a copy of `text` written into the Frame Arena, so `text` may live on the stack or change
@@ -1078,9 +1116,10 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Emits `label` underlined in `Theme::primary` as a link that clicks `id`, with the `Pointer` under the pointer.
+    /// Inside a `paragraph`, it flows as an inline run.
     pub fn link(&mut self, id: u64, label: impl TextSource) {
         let style = self.style_link(id);
-        self.text(style, label);
+        self.emit_link(style, label);
     }
 
     /// Emits `label` as `link` does, as a link that opens `target` the way `style_link_to` describes. Two links to one
@@ -1088,7 +1127,7 @@ impl<S: ElementSink> Ui<S> {
     pub fn link_to(&mut self, id: u64, label: impl TextSource, target: &str) {
         let style = self.style_link(id);
         let style = self.style_link_to(id, style, target);
-        self.text(style, label);
+        self.emit_link(style, label);
     }
 
     /// Emits a bar 8 pixels tall filled in the color of `tone`.
@@ -1548,6 +1587,13 @@ impl<S: ElementSink> Ui<S> {
             index = child - 1;
         }
         parent
+    }
+
+    fn emit_link(&mut self, style: Style, label: impl TextSource) {
+        // If the frame arena ran out of room, `current_parent` was dropped and is absent from the sink
+        let is_in_paragraph = self.current_parent < self.count
+            && is_paragraph(self.sink.read_element_link(self.current_parent, self.count).1);
+        self.text(if is_in_paragraph { style.paragraph() } else { style }, label);
     }
 
     fn pick_handle_color(&self, id: u64, rest: u32) -> u32 {
@@ -2384,6 +2430,27 @@ impl<E: Copy> Style<E> {
     /// `max_w`. `grow_w` weights are ignored in this mode.
     pub const fn wrap_columns(mut self) -> Self {
         self.element.layout_flags = with_container_mode(self.element.layout_flags, CONTAINER_WRAP_COLUMNS);
+        self
+    }
+
+    /// Flows the element's text and children as one paragraph, as `Ui::paragraph` and `Ui::span` do.
+    ///
+    /// Lines break at spaces and `\n`, and run boundaries do not introduce breaks. `center_main` and `end_main` align
+    /// each line, and `gap` (overridden by `line_gap`) sets the vertical spacing between lines. Each line box is as
+    /// tall as its tallest run or inline box, and at least as tall as the paragraph's `font_size` when nonzero.
+    /// Horizontal padding on a run reserves space before its first character and after its last character. Vertical
+    /// padding expands its painted `bg` box without changing line height, so inline code chips match surrounding line
+    /// heights.
+    ///
+    /// A child with `w`, `h`, `w_permille`, `w_view_permille`, `h_view_permille`, `line_gap`, a `grow_w` above 1, or
+    /// sizing bounds such as `max_w` becomes an inline box. Inline pictures clamp to their parent's inner width.
+    /// `expand_w` has no effect on a run.
+    ///
+    /// Pass 0 rejects `scroll_y`, `scroll_x`, `space_between`, or `ellipsis` on a paragraph, run, or group, and
+    /// `optional`, `sticky_y`, `sticky_x`, `expand_h`, or `grow_h` on a flow child. It also rejects `offset` on a run
+    /// or group, and inline group nesting deeper than 16 levels (`InvalidParagraph`).
+    pub const fn paragraph(mut self) -> Self {
+        self.element.layout_flags = with_container_mode(self.element.layout_flags, CONTAINER_PARAGRAPH);
         self
     }
 
@@ -4830,6 +4897,10 @@ const fn has_tab_dots(width: u16, active: bool) -> bool {
     calculate_tab_room(width, active) > TAB_DOTS_WIDTH + TAB_GAP
 }
 
+const fn is_paragraph(flags: u32) -> bool {
+    (flags & CONTAINER_MODE_MASK) == CONTAINER_PARAGRAPH
+}
+
 // The two placement bits that `PLACEMENT_TOP_LAYER` and `PLACEMENT_TOP_LAYER_HOVER` set together
 const fn is_top_layer(flags: u32) -> bool {
     let bits = (PLACEMENT_OVERLAY | PLACEMENT_STICKY_X) << PLACEMENT_SHIFT;
@@ -5534,6 +5605,20 @@ mod tests {
         assert!(!ui.has_overflowed());
         ui.element(link.hover(Paint::new().bg(2)));
         assert!(ui.has_overflowed());
+    }
+
+    // Catches `link_to` failing to flow inline inside a paragraph, or `link` flowing inline inside a nested container
+    // box.
+    #[test]
+    fn links_flow_only_directly_inside_a_paragraph() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(TableSink::new(), &frame);
+        ui.paragraph(Style::new(), |ui| {
+            ui.link_to(id("target"), "Target", "/target");
+            ui.container(Style::new(), |ui| ui.link(id("boxed"), "Boxed"));
+        });
+        let flows = [1, 3].map(|index: usize| is_paragraph(ui.sink.elements[index].layout_flags));
+        assert_eq!(flows, [true, false]);
     }
 
     // Catches a picture by path whose record does not find room, which Pass 0 would read as an encoded file made of the

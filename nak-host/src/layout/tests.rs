@@ -417,10 +417,11 @@ impl LayoutSolver {
         viewport: [u16; 2],
         images: &mut EncodedImages,
     ) -> Result<(), LayoutError> {
-        let mut frame = mem::take(&mut self.frame);
-        let result = frame.capture_and_validate_pass0(arena, viewport, images, &mut SqeList::default());
+        let mut frame = CapturedFrame::default();
         self.swap_frame(&mut frame);
-        result
+        frame.capture_and_validate_pass0(arena, viewport, images, &mut SqeList::default())?;
+        self.swap_frame(&mut frame);
+        Ok(())
     }
 
     /// The width and the height of the pixels of the picture `index`.
@@ -15484,22 +15485,21 @@ fn a_weighted_row_keeps_its_proportions_at_another_scale() {
     assert!((middle - 2 * first).abs() <= 2, "{first} {middle}");
 }
 
-// Catches a Host that refuses the mode of a row of columns or lets through the next value, which the Host does not lay
-// out yet
+// Catches Pass 0 rejecting `CONTAINER_PARAGRAPH` or accepting the next undefined container mode
 #[test]
-fn pass0_lays_out_a_row_of_columns_and_refuses_the_next_mode() {
+fn pass0_accepts_paragraph_mode_and_rejects_next_mode() {
     let mut arena = TestArena::new();
     let mut solver = LayoutSolver::new();
     let root = |mode: u32| UiElement {
         layout_flags: mode,
         ..build_column_root()
     };
-    assert!(arena.capture(&mut solver, &[root(CONTAINER_WRAP_COLUMNS)], 0).is_ok());
+    assert!(arena.capture(&mut solver, &[root(CONTAINER_PARAGRAPH)], 0).is_ok());
     assert_eq!(
-        arena.capture(&mut solver, &[root(CONTAINER_WRAP_COLUMNS + 1)], 0),
+        arena.capture(&mut solver, &[root(CONTAINER_PARAGRAPH + 1)], 0),
         Err(LayoutError::UnsupportedLayoutFlags {
             index: 0,
-            flags: CONTAINER_WRAP_COLUMNS + 1,
+            flags: CONTAINER_PARAGRAPH + 1,
         })
     );
 }

@@ -37,6 +37,7 @@
 #define NAK_CONTAINER_WRAP_MASONRY       3u
 #define NAK_CONTAINER_WRAP_STACK         4u
 #define NAK_CONTAINER_WRAP_COLUMNS       5u
+#define NAK_CONTAINER_PARAGRAPH          6u
 #define NAK_MAIN_ALIGN_SHIFT             4u
 #define NAK_MAIN_ALIGN_MASK              48u
 #define NAK_LAYOUT_SCROLL_Y              64u
@@ -489,7 +490,7 @@
 #define NAK_MAX_FRAME_ARENA_BYTES     0x1000000u
 #define NAK_MAX_HEAP_BYTES            0x4000000u
 
-#define NAK_ABI_VERSION     1u
+#define NAK_ABI_VERSION     2u
 #define NAK_MIN_ABI_VERSION 1u
 typedef struct __attribute__((aligned(64))) NakFrameContext {
     uint16_t viewport_width;

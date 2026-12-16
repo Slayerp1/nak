@@ -35,7 +35,7 @@ const SEED_GUESTS: [&str; 3] = ["hello", "counter", "clock"];
 #[cfg(all(test, target_arch = "x86_64"))]
 const GENERATED_SEEDS: u64 = 8;
 #[cfg(test)]
-const PASS0_GUESTS: [&str; 5] = ["responsive", "fluid", "form", "hello", "pictures_by_bytes"];
+const PASS0_GUESTS: [&str; 6] = ["responsive", "fluid", "form", "hello", "pictures_by_bytes", "paragraph"];
 
 pub(crate) fn play_nak(data: &[u8]) {
     let _ = verify_nak(data);

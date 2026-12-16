@@ -11,7 +11,7 @@ Exact method signatures, flags, and ABI structs live in the Rust API documentati
 
 1. [Your First App](01-first-app.md): `nak_main!`, immediate-mode `render()`, persistent state, build and pack workflow, debugging, and guest limits.
 2. [Layout and Responsive UI](02-layout-and-responsive.md): boxes, layout modes, fluid lengths, viewport validity intervals, scrolling, sticky headers, and images.
-3. [Input, Timers, and State](03-input-and-state.md): controls, focus and `TextBuffer`, host-side hover and drag handles, animations, timers, raw capture, and watches.
+3. [Input, Timers, and State](03-input-and-state.md): controls, focus and `TextBuffer`, host-side hover and drag handles, animations, timers, raw capture, watches, and accessibility.
 4. [Networking, Keys, and `nakd`](04-networking-and-nakd.md): `Query`, `Action`, `Stream`, links and routes, publisher keys and delegation, `nakd` backends, and VPS deployment.
 5. [C and Other Languages](05-c-and-other-languages.md): targeting the `rv32im` ABI outside Rust, with side-by-side `nak-sdk` and C99 (`nak.h`) examples.
 

@@ -34,7 +34,7 @@ Key behaviors:
 
 Your Ed25519 publisher key is your permanent identity in NAK. Clients pin the publisher public key on first visit (Trust On First Use) for every public host and check every future `.nak` signature and server delegation against it.
 
-- **Keep the publisher key offline:** Losing or replacing your publisher key breaks every user who already pinned your domain (recovery keys are planned after v0.1).
+- **Keep the publisher key offline and backed up:** Keep the key and its backups away from the server. Key rotation (below) does not disturb users. If every copy is lost, a new key works for new visitors, but returning users see a warning page and continue only by choosing **Trust this key**. The page tells them to do that only after the publisher confirms the change through another channel. Offline recovery keys are on the [roadmap](../ROADMAP.md).
 - **Rotate without breaking pins:** Run `nak-pack rotate --key old.key --out new.key` to generate a successor key carrying a signed key chain back to the original genesis key. `nak-pack pubkey new.key` continues to print the original genesis identity.
 - **Delegate a domain key for production:** Never copy your offline publisher key onto a public VPS. Generate a separate server TLS key on the server, sign a delegation certificate offline with your publisher key, and pass both to `nakd`:
 

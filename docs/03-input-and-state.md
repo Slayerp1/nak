@@ -46,6 +46,17 @@ Games and interactive canvases call `ui.request_capture()` so clicking the pane 
 
 Attach `Style::watch_size_and_visibility()` or `Style::watch_scroll()` to an element with a unique ID when the guest must react to laid-out device pixel sizes, visibility, or scroll offsets (for example, sizing a pixel canvas to its box or loading the next page of an infinite list). Read the result on subsequent frames via `frame.find_watch(ID)`. Watch entries are capped at `frame_arena_size / 512` per frame (128 on a 64 KiB arena, up to 32,768 on a 16 MiB arena), and exceeding the limit rejects the frame (`InvalidWatch`).
 
+## Accessibility
+
+Screen readers do not work yet. Native OS accessibility through AccessKit is on the [roadmap](../ROADMAP.md).
+
+What works today:
+
+- **Keyboard and zoom:** The Host handles focus and activation of controls (see [Controls, Focus, and `TextBuffer`](#controls-focus-and-textbuffer)). Users can zoom each pane, and set a default zoom from 50% to 200% in `about:settings`.
+- **System preferences:** `EVENT_ENVIRONMENT` reports `ENV_HIGH_CONTRAST`, `ENV_REDUCED_MOTION`, and `ENV_DARK`, so an app can adapt its contrast, animations, and theme.
+
+To prepare an app for screen readers, use the built-in widgets such as `ui.button`, `ui.link_to`, `ui.checkbox`, `ui.select`, and `ui.modal`. They write the semantic role and state of each control. A plain box with only `Style::takes_pointer()` has no role, and `Tab` skips it. `nak-ui` does not offer heading levels or custom roles yet.
+
 ---
 
 **Companion examples:** [`guests/form`](../guests/form/src/main.rs), [`guests/animation`](../guests/animation/src/main.rs), [`guests/clock`](../guests/clock/src/main.rs), [`guests/keys`](../guests/keys/src/main.rs) · **Next:** [4. Networking, Keys, and `nakd`](04-networking-and-nakd.md)

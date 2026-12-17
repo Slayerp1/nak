@@ -6,7 +6,7 @@ use core::fmt;
 use bytemuck::{Pod, Zeroable};
 
 use crate::nak_file::{
-    MAX_IMAGE_BYTES, NakHeader, PAYLOAD_HASH_BYTES, SectionLayout, TlvMetadata, parse_trailing_tlv,
+    MAX_IMAGE_BYTES, NakHeader, PAYLOAD_HASH_BYTES, SectionLayout, TlvMetadata, parse_trailing_tlv, refuse_newer_abi,
     validate_metadata_str,
 };
 
@@ -998,6 +998,7 @@ fn split_catalog_entry(bytes: &[u8]) -> Result<SplitEntry<'_>, CatalogError> {
 // The caps and text rules belong to the `abi_version` of an image, so an app this client cannot read is hidden whatever
 // fails, keeping a newer or malformed entry from breaking the whole catalog
 fn parse_metadata<'a>(header: &NakHeader, trailing_tlv: &'a [u8]) -> Option<TlvMetadata<'a>> {
+    refuse_newer_abi(header).ok()?;
     SectionLayout::from_header(header).ok()?;
     parse_trailing_tlv(trailing_tlv).ok()
 }

@@ -74,7 +74,6 @@ fn a_catalog_keeps_only_the_slug_of_an_app_this_client_cannot_read() {
     };
     let mut newer = build_header();
     newer.abi_version = ABI_VERSION + 1;
-    newer.code_size = 0;
     let mut abi_0 = build_header();
     abi_0.abi_version = 0;
     let mut flagged = build_header();

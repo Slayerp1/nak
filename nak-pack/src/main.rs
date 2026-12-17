@@ -1545,6 +1545,7 @@ fn paint(text: &str, style: &str, has_colors: bool) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::mem::offset_of;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
     use std::{env, fs, process};
@@ -1915,6 +1916,20 @@ mod tests {
             assert!(refusal.contains("the public key of the viewer"), "{refusal}");
             assert!(refusal.contains("nak-pack keygen"), "{refusal}");
         }
+    }
+
+    #[test]
+    fn verify_refuses_an_app_of_a_newer_abi() {
+        let nak = TempFile::new("newer_abi.nak");
+        let mut image = build_image(None);
+        let abi_at = offset_of!(NakHeader, abi_version);
+        image[abi_at..abi_at + 2].copy_from_slice(&(ABI_VERSION + 1).to_le_bytes());
+        fs::write(&nak.0, image).unwrap();
+        let refusal = verify_nak(&nak.0, None).unwrap_err();
+        assert!(
+            refusal.contains(&format!("ABI version {}", ABI_VERSION + 1)),
+            "{refusal}"
+        );
     }
 
     #[test]

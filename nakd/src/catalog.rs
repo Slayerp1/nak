@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use nak_abi::nak_file::{
     MAX_SYM_BYTES, NAK_FILE_SUFFIX, NakHeader, SYM_FILE_SUFFIX, SYM_HASH_BYTES, parse_nak_envelope,
 };
-use nak_abi::rotation::PublisherIdentity;
+use nak_abi::rotation::{PublisherIdentity, holds_local_viewer_key};
 use nak_abi::wire::MAX_CATALOG_BYTES;
 use nak_pack::asset_index::{VerifiedAssetIndex, read_asset_index_file};
 use nak_pack::one_file::{NakFile, OneFileAssets, read_nak_file};
@@ -259,6 +259,9 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         ManifestCheckError::InvalidKeyChain(error) => format!("its key chain {error}"),
         _ => "invalid Ed25519 signature".to_owned(),
     })?;
+    if holds_local_viewer_key(envelope.key_chain, &identity.active) {
+        return Err("its key is the public key of the viewer inside nak".to_owned());
+    }
     let header = envelope.header;
     let prefetches_route = envelope.prefetches_route;
     let tlv_start = image.len() - envelope.trailing_tlv.len();

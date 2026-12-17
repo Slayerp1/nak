@@ -21,7 +21,7 @@ use nak_abi::element::{MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement};
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR};
 use nak_abi::nak_file::{
     AssetIndexRecord, EnvelopeError, HeaderError, NakEnvelope, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout,
-    parse_nak_envelope,
+    parse_nak_envelope, refuse_newer_abi,
 };
 use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_abi::rotation::{ChainError, LOCAL_VIEWER_KEY, PublisherIdentity, holds_local_viewer_key};
@@ -1042,6 +1042,7 @@ pub enum ElementsRead<E> {
 
 fn verify_signature(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
     let envelope = parse_nak_envelope(bytes).map_err(NakVerifyError::Envelope)?;
+    refuse_newer_abi(&envelope.header).map_err(|error| NakVerifyError::Envelope(EnvelopeError::Header(error)))?;
     let payload_hash: [u8; 32] = Sha256::digest(envelope.payload).into();
     let identity = verify_signed_manifest(
         &envelope.header,

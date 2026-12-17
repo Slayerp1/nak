@@ -37,7 +37,7 @@ use nak_abi::nak_file::{
     SIGNED_HEADER_BYTES, SIGNED_PREFIX_BYTES, SectionLayout, TLV_HEADER_BYTES, TLV_TAG_ASSET_INDEX,
     TLV_TAG_DESCRIPTION, TLV_TAG_KEY_CHAIN, TLV_TAG_PREFERS_APP_MODE, TLV_TAG_PREFETCH_ROUTE, TLV_TAG_SYM_HASH,
     TLV_TAG_TITLE, calculate_app_id, encode_build_id_hex, is_symbol_name, parse_nak_envelope, parse_padded_metadata,
-    validate_metadata_str, write_signed_message,
+    refuse_newer_abi, validate_metadata_str, write_signed_message,
 };
 use nak_abi::rotation::{
     ChainError, MAX_KEY_CHAIN_BYTES, MAX_KEY_ROTATIONS, MIN_KEY_CHAIN_BYTES, PublisherIdentity, build_rotation_message,
@@ -412,6 +412,7 @@ pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) 
 /// chain of the image from the genesis key of its publisher to the key that signed it.
 pub fn verify_image(image: &[u8]) -> Result<VerifiedImage<'_>, VerifyError> {
     let envelope = parse_nak_envelope(image).map_err(VerifyError::Envelope)?;
+    refuse_newer_abi(&envelope.header).map_err(|error| VerifyError::Envelope(EnvelopeError::Header(error)))?;
     let key = VerifyingKey::from_bytes(&envelope.header.pubkey).map_err(|_| VerifyError::InvalidPublisherKey)?;
     let signature = Signature::from_bytes(&envelope.header.signature);
     let mut message = vec![0; SIGNED_PREFIX_BYTES + envelope.trailing_tlv.len()];

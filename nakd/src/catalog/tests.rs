@@ -28,6 +28,8 @@ fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
     let mut broken = build_image(&PUBLISHER_KEY, None);
     broken[size_of::<NakHeader>()] ^= 1;
     dir.write("broken.nak", &broken);
+    let viewer_seed = include_bytes!("../../../nak-pack/viewer/viewer.seed");
+    dir.write("viewer.nak", &build_image(viewer_seed, Some("Viewer")));
     dir.write("Upper.nak", &images[1].1);
     dir.write("notes.txt", &images[1].1);
     #[cfg(unix)]
@@ -59,10 +61,11 @@ fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
         assert_eq!(entry.image_size() as usize, image.len(), "{stem}");
     }
     assert_eq!(entries[0].title, Some("Home"));
-    let expected_notices = if cfg!(unix) { 3 } else { 2 };
+    let expected_notices = if cfg!(unix) { 4 } else { 3 };
     assert_eq!(notices.len(), expected_notices, "{notices:?}");
     assert!(notices.iter().any(|notice| notice.starts_with("Skipped broken.nak")));
     assert!(notices.iter().any(|notice| notice.starts_with("Skipped Upper.nak")));
+    assert!(notices.iter().any(|notice| notice.starts_with("Skipped viewer.nak")));
     #[cfg(unix)]
     assert!(notices.iter().any(|notice| notice.starts_with("Skipped aux.nak")));
 }

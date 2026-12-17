@@ -315,7 +315,7 @@ impl fmt::Display for MetadataTextError {
 pub struct NakHeader {
     /// Four-byte file magic, must equal `NAK_MAGIC`.
     pub magic            : [u8; 4],
-    /// Guest ABI version (`MIN_ABI_VERSION..=ABI_VERSION`).
+    /// Guest ABI version, at least `MIN_ABI_VERSION`. Call `refuse_newer_abi` to enforce `ABI_VERSION`.
     pub abi_version      : u16,
     /// Reserved header flags bitmask, must be `0`.
     pub flags            : u16,
@@ -645,12 +645,14 @@ pub struct SectionLayout {
 }
 
 impl SectionLayout {
-    /// Validates every size cap and alignment rule of `h`, then computes the section offsets.
+    /// Validates the fields, size caps, and alignment rules of `h`, then computes section offsets. Allows
+    /// `abi_version > ABI_VERSION` so servers can serve newer apps. Callers that run, verify, or list apps also call
+    /// `refuse_newer_abi`.
     pub const fn from_header(h: &NakHeader) -> Result<Self, HeaderError> {
         if !matches!(h.magic, NAK_MAGIC) {
             return Err(HeaderError::BadMagic);
         }
-        if h.abi_version < MIN_ABI_VERSION || h.abi_version > ABI_VERSION {
+        if h.abi_version < MIN_ABI_VERSION {
             return Err(HeaderError::UnsupportedAbiVersion(h.abi_version));
         }
         if h.flags != 0 {
@@ -708,6 +710,15 @@ impl SectionLayout {
             heap_size: h.heap_size,
         })
     }
+}
+
+/// Refuses a header whose `abi_version` is above `ABI_VERSION`. Callers that run, verify, or list apps call this
+/// alongside `SectionLayout::from_header` or `parse_nak_envelope`.
+pub const fn refuse_newer_abi(header: &NakHeader) -> Result<(), HeaderError> {
+    if header.abi_version > ABI_VERSION {
+        return Err(HeaderError::UnsupportedAbiVersion(header.abi_version));
+    }
+    Ok(())
 }
 
 /// Whether `ch` is a character a title or a description of an app does not hold. These are the C0 and C1 controls,
@@ -796,8 +807,10 @@ pub const fn parse_padded_metadata(field: &[u8]) -> Result<Option<&str>, Metadat
     }
 }
 
-/// Splits an untrusted `.nak` image into its header, payload sections and trailing TLV records, and checks every
-/// size of the header, the length of the image and every TLV record. It checks no signature.
+/// Splits an untrusted `.nak` image into its header, payload sections, and trailing TLV records, checking header
+/// fields, payload length, and TLV records without verifying the signature. An image with `abi_version > ABI_VERSION`
+/// passes if it satisfies this build's header and TLV rules, and otherwise fails with
+/// `HeaderError::UnsupportedAbiVersion`.
 pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError> {
     if bytes.iter().zip(NAK_MAGIC).any(|(byte, magic)| *byte != magic) {
         return Err(EnvelopeError::Header(HeaderError::BadMagic));
@@ -808,7 +821,11 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
     // @SECURITY `pod_read_unaligned` copies out of the buffer, and `bytemuck::from_bytes` would panic on a network
     // buffer that is not aligned for the `u32` fields of `NakHeader`.
     let header: NakHeader = bytemuck::pod_read_unaligned(header_bytes);
-    let layout = SectionLayout::from_header(&header).map_err(EnvelopeError::Header)?;
+    // Caps, flags, and TLV rules belong to `abi_version`, so report a newer ABI instead of this build's rule failure.
+    let prefer_newer_abi = |error| refuse_newer_abi(&header).map_or_else(EnvelopeError::Header, |()| error);
+    let layout = SectionLayout::from_header(&header)
+        .map_err(EnvelopeError::Header)
+        .map_err(prefer_newer_abi)?;
     let payload_end =
         size_of::<NakHeader>() as u64 + header.code_size as u64 + header.rodata_size as u64 + header.data_size as u64;
     let truncated = || EnvelopeError::TruncatedPayload {
@@ -823,7 +840,7 @@ pub fn parse_nak_envelope(bytes: &[u8]) -> Result<NakEnvelope<'_>, EnvelopeError
     let payload = body
         .get(..code.len() + rodata.len() + data.len())
         .ok_or_else(truncated)?;
-    let metadata = parse_trailing_tlv(trailing_tlv)?;
+    let metadata = parse_trailing_tlv(trailing_tlv).map_err(prefer_newer_abi)?;
     Ok(NakEnvelope {
         header,
         layout,

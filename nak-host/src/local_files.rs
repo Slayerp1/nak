@@ -201,6 +201,7 @@ pub fn read_folder_catalog(folder: &Path, console: &mut ConsoleLog) -> Result<Fo
         let (image, is_one_file) = match read_app_file(&path) {
             Ok(NakFile { image, assets }) => (image, assets.is_some()),
             Err(error) => {
+                hidden_apps += u32::from(error.needs_newer_nak());
                 console.push_host(&format!("Skipped {stem}{NAK_FILE_SUFFIX} ({error})"));
                 continue;
             }

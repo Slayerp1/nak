@@ -42,8 +42,8 @@ use crate::pins::{KeyStatus, PinStore};
 use crate::renderer::{CLEAR_RGBA, ImageKey, ImageSource, RendererError, VulkanBase, read_validation_message_count};
 use crate::sandbox::test_support::{
     A0, A7, ADDI, BEQ, BNE, DATA_PICTURE, EBREAK, ECALL, FLW_FT0_A0, JALR, LUI, LW, NOP, RODATA_PICTURE, SLLI, SW, T0,
-    T1, T2, TEST_KEY, UNIMP, ZERO, b, build_panic_image, build_picture_frame_image, i, j, li, resign, ret, s,
-    sign_code, signed_image, test_header, u,
+    T1, T2, TEST_KEY, UNIMP, ZERO, b, build_listed_image, build_panic_image, build_picture_frame_image, i, j, li,
+    resign, ret, s, set_heap_size, sign_code, signed_image, test_header, u,
 };
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError, SandboxTrap, verify_nak};
 use crate::screenshot::{PageSize, wait_for_load, write_screenshot};
@@ -81,9 +81,9 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_BYTES, EnvelopeError, HeaderError, MAX_DESCRIPTION_BYTES,
-    MAX_FRAME_ARENA_BYTES, MAX_TITLE_BYTES, MAX_TRAILING_TLV_BYTES, MIN_FRAME_ARENA_BYTES, MetadataTextError,
-    NakHeader, NakManifestSection, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, TLV_HEADER_BYTES, TLV_TAG_DESCRIPTION,
-    TLV_TAG_SYM_HASH, TLV_TAG_TITLE, parse_nak_envelope,
+    MAX_FRAME_ARENA_BYTES, MAX_HEAP_BYTES, MAX_TITLE_BYTES, MAX_TRAILING_TLV_BYTES, MIN_FRAME_ARENA_BYTES,
+    MetadataTextError, NakHeader, NakManifestSection, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout, TLV_HEADER_BYTES,
+    TLV_TAG_DESCRIPTION, TLV_TAG_SYM_HASH, TLV_TAG_TITLE, parse_nak_envelope,
 };
 use nak_abi::queue::{
     CQE_OUTCOME_CANCELLED, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, OP_ACTION, OP_QUERY, OP_STREAM_OPEN,
@@ -3732,6 +3732,55 @@ fn a_folder_list_skips_the_files_nakd_skips_with_its_lines_and_counts_a_newer_ro
     }
     assert_eq!(lists, [["hello", "zeta"], ["hello", "zeta"]]);
     assert!(has_element_text(&opened, "1 more app requires a newer version of nak"));
+}
+
+// Covers both a valid newer-ABI app served by `nakd` and newer-ABI apps that break this build's heap or title rules.
+#[test]
+fn nakd_serves_an_app_of_a_newer_abi_and_the_client_asks_for_a_newer_nak() {
+    let dir = TempDir::create("pipeline-newer-abi");
+    let build_newer = |app_id, title, heap_size| {
+        let mut image = build_listed_image(&TEST_KEY, app_id, title, "");
+        let abi_at = offset_of!(NakHeader, abi_version);
+        image[abi_at..abi_at + 2].copy_from_slice(&(ABI_VERSION + 1).to_le_bytes());
+        set_heap_size(&mut image, heap_size);
+        image
+    };
+    let apps = [
+        ("chat", build_listed_image(&TEST_KEY, 1, "Chat", "")),
+        ("large", build_newer(2, "Newer", MAX_HEAP_BYTES + 1)),
+        ("next", build_newer(3, "Newer", 0)),
+        ("titled", build_newer(4, "Newer\ntitle", 0)),
+    ];
+    for (slug, image) in &apps {
+        fs::write(dir.path.join(format!("{slug}.nak")), image).unwrap();
+    }
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    let mut pins = build_memory_pins();
+    let mut open = |route| {
+        let mut view = View::open_remote(server.parse_link(route), &net, &mut pins);
+        wait_for_load(&mut view, &loads, &mut pins);
+        view
+    };
+    let mut served = open("/");
+    let refused = open("/next").build_banner().map(|banner| banner.text);
+    let asks_for_newer_nak = refused
+        .as_ref()
+        .is_some_and(|text| text.contains("requires a newer version of nak"));
+    assert!(asks_for_newer_nak, "{refused:?}");
+    let mut opened = View::open_local(&dir.path, ROOT_ROUTE, &net).expect("the folder opens");
+    let rows = [
+        (&mut served, "1 more app requires a newer version of nak"),
+        (&mut opened, "3 more apps require a newer version of nak"),
+    ];
+    for (view, hidden) in rows {
+        view.build_page(&SettingsState::default());
+        assert!(
+            has_element_text(view, "Chat") && has_element_text(view, hidden),
+            "{hidden}"
+        );
+        assert!(!has_element_text(view, "Newer"));
+    }
 }
 
 // Catches a file named `.nak` that a folder opens as its root app ahead of `index.nak` or lists as an app, where `nakd`

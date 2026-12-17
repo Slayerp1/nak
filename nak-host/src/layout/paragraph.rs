@@ -9,11 +9,12 @@ use std::{fmt, iter, mem};
 
 use super::{
     CapturedFrame, ClipRect, ElementLine, FontMetrics, IntrinsicNode, LayoutError, LayoutNodeScratch, LayoutSolver,
-    MAX_PX, SelectableText, SizeMetrics, TextPos, build_box_primitive, calculate_permille_width,
-    calculate_text_halves_hv, clamp_to_px, container_mode, find_layout_block, is_main_spread, is_overlay, is_sticky,
-    is_top_layer, read_border_sides, read_ext_mask, read_line_gap, read_size_bounds, resolve_font_size,
+    MAX_PX, SelectableText, SizeMetrics, TextPos, build_box_primitive, calculate_text_halves_hv, clamp_to_px,
+    container_mode, find_layout_block, is_main_spread, is_overlay, is_pixels, is_sticky, is_top_layer,
+    read_border_sides, read_ext_mask, read_line_gap, resolve_font_size,
 };
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX};
+use crate::layout::table::INSIDE_TABLE;
 use crate::scroll::SCROLL_BITS;
 use crate::text_edit::{TextUnit, find_unit_range};
 use nak_abi::element::{
@@ -182,6 +183,7 @@ impl CapturedFrame {
         let mut refusal = None;
         self.awaits_paragraphs = false;
         self.inline_kinds.reserve(self.elements.len());
+        let mut has_paragraph = false;
         for index in 0..self.elements.len() {
             let element = self.elements[index].0;
             let flags = element.layout_flags;
@@ -217,6 +219,7 @@ impl CapturedFrame {
             }
             let has_fluid_font = find_layout_block(&self.ext_words, element.ext_index, EXT_CQ_LERP)
                 .is_some_and(|block| (self.ext_words[block + 3] >> CQ_LERP_FLAGS_SHIFT) as u8 & CQ_LERP_FONT_SIZE != 0);
+            has_paragraph = true;
             let mut bits = kind;
             if (element.font_size & FONT_PX_MASK) != 0 || has_fluid_font {
                 bits |= NAMED_FONT;
@@ -229,6 +232,11 @@ impl CapturedFrame {
             }
             self.inline_kinds.push(bits);
             self.elements[index].0.layout_flags |= self.added_paragraph_flags(index);
+        }
+        // Frames whose highest container mode is `CONTAINER_TABLE` also reach this walk, so clear `inline_kinds` when
+        // no paragraph is present to keep later passes on the non-paragraph loops.
+        if !has_paragraph {
+            self.inline_kinds.clear();
         }
         match refusal {
             Some((index, reason)) => Err(LayoutError::InvalidParagraph { index, reason }),
@@ -386,7 +394,7 @@ impl LayoutSolver {
 
     // @INVARIANT Treat a paragraph with children like a single-child row of its longest unwrapped line so Pass 1 and fluid
     // tracks size it normally (using full unscaled sizes on a track). Expanding paragraphs report 0 content width and fill
-    // their parent, matching wrapped expanding text.
+    // their parent, matching wrapped expanding text. Inside a table, both report their content width.
     #[cold]
     #[inline(never)]
     pub(super) fn measure_paragraph_intrinsic_node(
@@ -397,8 +405,12 @@ impl LayoutSolver {
     ) {
         if self.intrinsic[root].first_child != 0 {
             let element = &self.frame.elements()[root];
-            let needs_content_w =
-                element.width == 0 && (element.layout_flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == 0;
+            let taken_flags = if self.frame.has_table_kind(root, INSIDE_TABLE) {
+                LAYOUT_WIDTH_PERMILLE
+            } else {
+                LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE
+            };
+            let needs_content_w = element.width == 0 && (element.layout_flags & taken_flags) == 0;
             let content_w = if needs_content_w {
                 self.measure_paragraph_content_w(root, metrics)
             } else {
@@ -409,23 +421,6 @@ impl LayoutSolver {
             node.child_count = 0;
         }
         self.measure_sized_intrinsic_node(root, scale_permille, metrics);
-    }
-
-    // Clamp an inline picture to the paragraph inner width even when the guest sets an explicit width.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn calculate_line_picture_width(&self, index: usize, p_inner_w: i64) -> i64 {
-        let element = &self.frame.elements()[index];
-        let w = if (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 {
-            calculate_permille_width(p_inner_w, element.width)
-        } else if (element.layout_flags & LAYOUT_EXPAND_W) != 0 {
-            p_inner_w
-        } else {
-            self.intrinsic[index].pref_w.into()
-        };
-        read_size_bounds(&self.frame.ext_words, element)
-            .cut_width(w)
-            .min(p_inner_w)
     }
 
     // @INVARIANT Runs and groups receive their geometry when their enclosing paragraph breaks later in reverse order, so
@@ -873,10 +868,20 @@ impl LayoutSolver {
 
     // Unwrapped content width across explicit `\n` breaks, in whole pixels.
     fn measure_paragraph_content_w(&self, root: usize, metrics: &mut impl FontMetrics) -> i64 {
+        self.measure_widest_segment::<false>(root, metrics)
+    }
+
+    // Widest word of the paragraph, in whole pixels. Words continue across run boundaries and include adjacent inline
+    // boxes at their minimum widths. Inline pictures shrink with their line and count as 0.
+    pub(super) fn measure_paragraph_word_w(&self, root: usize, metrics: &mut impl FontMetrics) -> i64 {
+        self.measure_widest_segment::<true>(root, metrics)
+    }
+
+    fn measure_widest_segment<const ENDS_AT_SPACES: bool>(&self, root: usize, metrics: &mut impl FontMetrics) -> i64 {
         let elements = self.frame.elements();
         let padding = |index: usize| elements[index].padding.map(|pad| i64::from(pad) << 6);
         let mut line = UnwrappedLine::default();
-        self.add_text_w(root, &mut line, metrics);
+        self.add_text_w::<ENDS_AT_SPACES>(root, &mut line, metrics);
         let mut step = InlineStep::Open(root);
         loop {
             step = next_inline_step(&self.frame, &self.intrinsic, step);
@@ -885,7 +890,7 @@ impl LayoutSolver {
                 InlineStep::Open(index) => {
                     line.pending_pad += padding(index)[3];
                     line.pending_count += 1;
-                    self.add_text_w(index, &mut line, metrics);
+                    self.add_text_w::<ENDS_AT_SPACES>(index, &mut line, metrics);
                 }
                 InlineStep::Close(index) => {
                     let [_, right, _, left] = padding(index);
@@ -896,15 +901,32 @@ impl LayoutSolver {
                         line.pen += right;
                     }
                 }
-                InlineStep::Box(index) => line.add_unit(i64::from(self.intrinsic[index].pref_w) << 6),
+                InlineStep::Box(index) => {
+                    let w = if !ENDS_AT_SPACES {
+                        self.intrinsic[index].pref_w
+                    } else if is_pixels(elements[index].layout_flags) {
+                        0
+                    } else {
+                        self.min_widths[index].min_w
+                    };
+                    line.add_unit(i64::from(w) << 6);
+                }
             }
         }
     }
 
-    fn add_text_w(&self, index: usize, line: &mut UnwrappedLine, metrics: &mut impl FontMetrics) {
+    fn add_text_w<const ENDS_AT_SPACES: bool>(
+        &self,
+        index: usize,
+        line: &mut UnwrappedLine,
+        metrics: &mut impl FontMetrics,
+    ) {
         let size = self.find_text_size(index, metrics);
         for ch in self.frame_text(index).chars() {
-            if ch == '\n' {
+            if ENDS_AT_SPACES && matches!(ch, ' ' | '\n') {
+                // Pending left padding stays with the next word, matching line breaks here.
+                line.has_unit = false;
+            } else if ch == '\n' {
                 line.end();
             } else {
                 line.add_unit(size.measure_advance_26_6(ch).into());

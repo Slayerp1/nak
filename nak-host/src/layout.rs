@@ -35,7 +35,7 @@ use nak_abi::element::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER, A11Y_TOGGLED,
     A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT,
     ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END,
-    CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS,
+    CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS,
     CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
     CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
     CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AUTO,
@@ -77,6 +77,8 @@ pub(crate) use sqe::fuzz as sqe_fuzz;
 pub use sqe::{SqeEntry, SqeList, SqeRefusal};
 pub(crate) use sqe::{capture_panic_lines, capture_sqes};
 use sticky::StickyNode;
+pub use table::TableRefusal;
+use table::{FrameTables, INSIDE_TABLE, TABLE, TABLE_ROW};
 pub use top_layer::{GroupStep, OpenLayer, PressDismissals, TooltipTrigger};
 use top_layer::{TopLayer, lies_in};
 
@@ -90,6 +92,7 @@ mod scroll;
 mod scroll_target;
 mod sqe;
 mod sticky;
+mod table;
 mod top_layer;
 
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
@@ -160,7 +163,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         A11Y_TOOLTIP_WHEN_CUT,
     ),
     element_bytes(
-        CONTAINER_PARAGRAPH | BASELINE_CROSS | WATCH_SCROLL << WATCH_SHIFT | LEAF_PIXELS << LEAF_KIND_SHIFT,
+        CONTAINER_TABLE | BASELINE_CROSS | WATCH_SCROLL << WATCH_SHIFT | LEAF_PIXELS << LEAF_KIND_SHIFT,
         0,
         MAX_ROLE,
         DIR_AUTO | MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT | ALIGN_SIDE_RIGHT,
@@ -535,6 +538,10 @@ pub enum LayoutError {
         index: usize,
         reason: ParagraphRefusal,
     },
+    InvalidTable {
+        index: usize,
+        reason: TableRefusal,
+    },
     InvalidSqeList {
         sqe_offset: u32,
         sqe_count: u32,
@@ -686,6 +693,7 @@ impl fmt::Display for LayoutError {
                 }
             },
             Self::InvalidParagraph { index, reason } => reason.write_text(f, index),
+            Self::InvalidTable { index, reason } => reason.write_text(f, index),
             // The four branches are the four rules of `read_sqe_list` and `GuestArena::read_sqes` in their order
             Self::InvalidSqeList { sqe_offset, sqe_count } => {
                 if sqe_count == 0 {
@@ -1247,17 +1255,18 @@ impl fmt::Display for TargetError {
 pub struct CacheAlignedElement(pub UiElement);
 
 /// One frame as Pass 0 or the host sink wrote it. Its elements and the sizing blocks of its ext table are in the device
-/// pixels of its scale, and away from `DEFAULT_SCALE_PERMILLE` `logical_elements` and `logical_ext_words` hold them as the
-/// guest wrote them. The elements of `device_px_elements`, in the order the host sink wrote them, keep at every scale the
-/// device pixels it wrote, and a frame of a guest has none. While `holds_cq_lengths` is set, the element of each of
-/// `cq_nodes` holds the lengths of its last progress and the node holds them at their full size, and `cq_font_px_26_6`
-/// holds the `26.6` size of the font of each element that follows a track, or 0. While `awaits_cq_nodes` is set, a
-/// record of the frame holds a lengths block and the next Pass 1 collects `cq_nodes`. While `has_cursor_hints` is set, a
-/// record of the frame holds a `CURSOR_*` hint. While `has_fit_content` is set, the frame holds a container that scrolls on
-/// x and is no row, whose fit children take the fit-content of CSS. `view_sized` lists in index order the elements with a
-/// length that follows the View, which a solve writes into the element in device pixels before Pass 1. `inline_kinds`
-/// stores `PARAGRAPH_*` flags per element and stays empty when the frame has no paragraphs. `awaits_paragraphs` is set
-/// when the host sink emitted a paragraph and cleared once the next solve marks them.
+/// pixels of its scale, and away from `DEFAULT_SCALE_PERMILLE` `logical_elements` and `logical_ext_words` hold them as
+/// the guest wrote them. The elements of `device_px_elements`, in the order the host sink wrote them, keep at every
+/// scale the device pixels it wrote, and a frame of a guest has none. While `holds_cq_lengths` is set, the element of
+/// each of `cq_nodes` holds the lengths of its last progress and the node holds them at their full size, and
+/// `cq_font_px_26_6` holds the `26.6` size of the font of each element that follows a track, or 0. While
+/// `awaits_cq_nodes` is set, a record of the frame holds a lengths block and the next Pass 1 collects `cq_nodes`. While
+/// `has_cursor_hints` is set, a record of the frame holds a `CURSOR_*` hint. While `has_fit_content` is set, the frame
+/// holds a container that scrolls on x and is no row, whose fit children take the fit-content of CSS. `view_sized`
+/// lists in index order the elements with a length that follows the View, which a solve writes into the element in
+/// device pixels before Pass 1. `inline_kinds` stores `PARAGRAPH_*` flags per element and stays empty when the frame
+/// has no paragraphs. `awaits_paragraphs` is set when the host sink emitted a paragraph and cleared once the next solve
+/// marks them. `tables` and `awaits_tables` track tables the same way.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct CapturedFrame {
@@ -1306,9 +1315,11 @@ pub struct CapturedFrame {
     has_flow_offsets   : bool,
     has_cut_tooltips   : bool,
     awaits_paragraphs  : bool,
+    awaits_tables      : bool,
     links              : Vec<FrameLink>,
     optionals          : Vec<u32>,
     inline_kinds       : Vec<u8>,
+    tables             : Box<FrameTables>,
 }
 
 impl CapturedFrame {
@@ -1485,6 +1496,8 @@ impl CapturedFrame {
         self.links.clear();
         self.inline_kinds.clear();
         self.awaits_paragraphs = false;
+        self.tables.clear();
+        self.awaits_tables = false;
     }
 
     #[cold]
@@ -1636,8 +1649,12 @@ impl CapturedFrame {
                 }
                 self.aligns_baselines = u32::from(largest[CROSS_ALIGN_BYTE]) == ALIGN_BASELINE;
                 self.has_cut_tooltips = largest[TOOLTIP_WHEN_CUT_BYTE] != 0;
-                if u32::from(largest[CONTAINER_MODE_BYTE]) == CONTAINER_PARAGRAPH {
+                let max_container_mode = u32::from(largest[CONTAINER_MODE_BYTE]);
+                if max_container_mode >= CONTAINER_PARAGRAPH {
                     self.mark_paragraphs()?;
+                    if max_container_mode == CONTAINER_TABLE {
+                        self.mark_tables()?;
+                    }
                 }
                 // @INVARIANT A side overrides `ALIGN_SPACE_BETWEEN`, so paragraphs must be validated against the
                 // alignment the guest actually wrote
@@ -2329,6 +2346,9 @@ impl LayoutSolver {
         let mut element = self.elements()[index];
         element.layout_flags &= !HOST_HIDDEN;
         element.layout_flags &= !self.frame.added_paragraph_flags(index);
+        if self.frame.has_table_kind(index, TABLE) {
+            element.layout_flags |= CONTAINER_TABLE;
+        }
         if self.frame.is_optional(index) {
             element.layout_flags |= LAYOUT_OPTIONAL;
         }
@@ -2481,6 +2501,10 @@ impl LayoutSolver {
         // build their own paragraphs, so an invalid host paragraph asserts in debug builds and stays unchanged in release.
         if self.frame.awaits_paragraphs {
             let marked = self.frame.mark_paragraphs();
+            debug_assert!(marked.is_ok(), "{marked:?}");
+        }
+        if self.frame.awaits_tables {
+            let marked = self.frame.mark_tables();
             debug_assert!(marked.is_ok(), "{marked:?}");
         }
         let scale_permille = self.scale_permille();
@@ -2918,13 +2942,40 @@ impl LayoutSolver {
 
     pub fn collect_selected_text(&self, selection: TextSelection) -> Option<String> {
         let range = selection.to_range(self.count_solved_nodes())?;
+        let [start, end] = [range.start, range.end].map(|pos| pos.element_index);
+        // A selection inside one cell keeps the line breaks of its text
+        let has_tables = !self.frame.tables.kinds.is_empty();
+        let spans_cells = has_tables && (start + 1..=end).any(|index| self.find_table_break(index).is_some());
+        let holders = iter::successors(Some(start), |&at| {
+            (at != 0).then(|| self.frame.elements()[at].parent_index as usize)
+        });
+        let row = holders
+            .filter(|&at| spans_cells && self.frame.has_table_kind(at, TABLE_ROW))
+            .last();
         let mut selected = String::new();
+        let mut breaks = String::new();
+        let mut is_in_row = false;
         let mut previous: Option<usize> = None;
-        for i in range.start.element_index..=range.end.element_index {
+        for i in row.unwrap_or(start)..=end {
+            if let Some(table_break) = self.find_table_break(i).filter(|_| spans_cells) {
+                breaks.push_str(table_break);
+                is_in_row = !table_break.is_empty();
+            }
+            if i == start {
+                breaks.clear();
+            }
             let Some(bytes) = self.find_selected_bytes(i, &range) else {
                 continue;
             };
-            if let Some(previous) = previous.filter(|&previous| !self.shares_paragraph_flow(previous, i)) {
+            let is_in_cell = is_in_row && self.frame.has_table_kind(i, INSIDE_TABLE);
+            let breaks = mem::take(&mut breaks);
+            if previous.is_none() {
+                // Empty cells in front of the first text keep their tabs when the selection holds their whole row
+                let tabs = breaks.rsplit_once('\n').map_or("", |(_, tabs)| tabs);
+                selected.push_str(if is_in_cell { tabs } else { "" });
+            } else if is_in_cell && !breaks.is_empty() {
+                selected.push_str(&breaks);
+            } else if let Some(previous) = previous.filter(|&previous| !self.shares_paragraph_flow(previous, i)) {
                 // The rect of a run holds its padding, which can reach over the paragraph below
                 let [previous, rect] = [previous, i].map(|index| {
                     let is_run = self.frame.has_inline_kind(index, PARAGRAPH_RUN);
@@ -2935,9 +2986,14 @@ impl LayoutSolver {
                     })
                 });
                 let shares_line = previous.y < rect.y + rect.h && rect.y < previous.y + previous.h;
-                selected.push(if shares_line { ' ' } else { '\n' });
+                selected.push(if shares_line || is_in_cell { ' ' } else { '\n' });
             }
-            selected.push_str(&self.element_text(i)[bytes]);
+            let text = &self.element_text(i)[bytes];
+            if is_in_cell && text.contains(['\n', '\t']) {
+                selected.push_str(&text.replace(['\n', '\t'], " "));
+            } else {
+                selected.push_str(text);
+            }
             previous = Some(i);
         }
         (!selected.is_empty()).then_some(selected)
@@ -3362,16 +3418,23 @@ impl LayoutSolver {
         // @INVARIANT The owners follow the elements that take the pointer and the parents of the elements, so every run of Pass 1
         // drops them and the next paint finds them again
         self.owners.clear();
-        // @PERF Run one contiguous loop between paragraphs so frames without paragraphs pay zero per-element checks. A
-        // separate paragraph-frame loop slowed dashboard, showcase, and 10,000 wrapped cards by 1 to 2 % by duplicating call
-        // sites to shared helpers.
+        self.frame.tables.columns.clear();
+        // @PERF Run one contiguous loop between paragraphs and tables so frames without them pay zero per-element
+        // checks. A separate paragraph-frame loop slowed dashboard, showcase, and 10,000 wrapped cards by 1 to 2 % by
+        // duplicating call sites to shared helpers.
         let mut end = n;
-        for root in (0..self.frame.inline_kinds.len()).rev() {
-            if self.frame.has_inline_kind(root, PARAGRAPH_ROOT) {
-                self.measure_intrinsic_range(root + 1..end, scale_permille, metrics);
-                self.measure_paragraph_intrinsic_node(root, scale_permille, metrics);
-                end = root;
+        for root in (0..self.frame.inline_kinds.len().max(self.frame.tables.kinds.len())).rev() {
+            let is_paragraph = self.frame.has_inline_kind(root, PARAGRAPH_ROOT);
+            if !is_paragraph && !self.frame.has_table_kind(root, TABLE) {
+                continue;
             }
+            self.measure_intrinsic_range(root + 1..end, scale_permille, metrics);
+            if is_paragraph {
+                self.measure_paragraph_intrinsic_node(root, scale_permille, metrics);
+            } else {
+                self.measure_table_intrinsic_node(root, scale_permille, metrics);
+            }
+            end = root;
         }
         self.measure_intrinsic_range(0..end, scale_permille, metrics);
     }
@@ -3409,9 +3472,10 @@ impl LayoutSolver {
         if i > 0 && (flags & LAYOUT_EXPAND_H) != 0 {
             self.expand_h_indices.push(i as u32);
         }
-        // @INVARIANT A wrapping or cut text or a text input that expands takes its width from the parent, so a
-        // long text never widens the row it sits in
-        let fills_width = fills_width_from_parent(&element);
+        // @INVARIANT Expanding wrapping text, ellipsized text, and text inputs take their width from the parent so long
+        // text never widens the row it sits in. Inside a table, wrapping and ellipsized text count their content in
+        // their column while text inputs still ask for none.
+        let fills_width = fills_width_from_parent(&element) && !(IS_SIZED && self.frame.uses_content_width(i, flags));
         let has_text = element.text_len > 0 || is_text_input(flags);
         // @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every picture, so the instance of the elements with
         // no bounds holds no test of the picture
@@ -3537,13 +3601,23 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn calculate_bounded_child_width(&self, index: usize, p_inner_w: i64) -> i64 {
+        let mut w = self.calculate_width_in_parent(index, p_inner_w);
+        let is_picture = is_pixels(self.frame.elements()[index].layout_flags);
+        // Inline pictures clamp to the paragraph inner width even with an explicit width.
+        if is_picture && self.frame.has_inline_kind(index, PARAGRAPH_BOX) {
+            w = w.min(p_inner_w);
+        }
+        self.clamp_to_column_min_w(index, w)
+    }
+
+    fn calculate_width_in_parent(&self, index: usize, p_inner_w: i64) -> i64 {
         let element = self.frame.elements()[index];
         let flags = element.layout_flags;
         if is_top_layer(flags) {
             return self.calculate_layer_width(index, p_inner_w);
         }
-        if is_pixels(flags) && self.frame.has_inline_kind(index, PARAGRAPH_BOX) {
-            return self.calculate_line_picture_width(index, p_inner_w);
+        if self.frame.has_table_kind(index, TABLE_ROW) {
+            return p_inner_w;
         }
         let bounds = read_size_bounds(&self.frame.ext_words, &element);
         if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
@@ -3789,11 +3863,17 @@ impl LayoutSolver {
         if HAS_CQ {
             self.frame.holds_cq_lengths = true;
         }
-        // @PERF The fit-content of a container that scrolls on x reads the minimum widths, measured here before the loop, so
-        // every call of the loop takes `&self` and the loop keeps its registers across them
-        if self.frame.has_fit_content && self.min_widths.is_empty() {
-            cold_path();
-            self.measure_min_widths();
+        // @PERF The fit-content of a container that scrolls on x and the columns of a table read the minimum widths,
+        // measured here before the loop, so every call of the loop takes `&self` and the loop keeps its registers
+        // across them
+        if self.min_widths.is_empty() {
+            if !self.frame.tables.list.is_empty() {
+                cold_path();
+                self.measure_min_widths_with_tables(metrics);
+            } else if self.frame.has_fit_content {
+                cold_path();
+                self.measure_min_widths();
+            }
         }
 
         // =========================================================================
@@ -3970,7 +4050,7 @@ impl LayoutSolver {
                 }
                 continue;
             }
-            let fills_width = fills_width_from_parent(&element);
+            let fills_width = fills_width_from_parent(&element) && !self.frame.uses_content_width(index, flags);
             let has_text = element.text_len > 0 || is_text_input(flags);
             let text_w = if is_pixels(flags) {
                 self.frame.measure_image_content_w(index)
@@ -4013,8 +4093,16 @@ impl LayoutSolver {
                 } else {
                     0
                 };
-                let child_min_w = i64::from(self.min_widths[index].child_min_w);
-                (child_min_w + row_gaps + pad_h).min(pref_w)
+                let child_min_w = i64::from(self.min_widths[index].child_min_w) + row_gaps;
+                // Runs of a paragraph take their own track progress later, so a paragraph with runs keeps its widest
+                // word at full size, which `measure_min_content_in_table` wrote into `child_min_w`.
+                let has_runs = self.frame.has_inline_kind(index, PARAGRAPH_ROOT) && intrinsic.first_child != 0;
+                let content_min_w = if self.frame.has_table_kind(index, INSIDE_TABLE) && !has_runs {
+                    self.measure_min_content_in_table(index, child_min_w, metrics)
+                } else {
+                    child_min_w
+                };
+                (content_min_w + pad_h).min(pref_w)
             };
             self.min_widths[index].min_w = clamp_to_px(self.cut_min_width(index, min_w));
         }
@@ -4231,6 +4319,7 @@ impl LayoutSolver {
                 marks[parent] |= MARK_HAS_COMPACTABLE_CHILD;
                 if (marks[parent] & (MARK_COMPACTABLE | MARK_CQ_BOUNDARY)) != 0
                     || is_compact_boundary(&elements[parent], parent)
+                    || self.frame.has_table_kind(parent, TABLE)
                 {
                     break;
                 }
@@ -4408,7 +4497,11 @@ impl LayoutSolver {
         if is_expanding_w(&element) && container_mode(parent_flags) == CONTAINER_ROW {
             let basis = read_size_bounds(&self.frame.ext_words, &element).calculate_basis(&element);
             visit.used_w += basis;
-            visit.min_sum_w += basis;
+            visit.min_sum_w += if self.frame.is_in_table(child) {
+                basis.max(min_w)
+            } else {
+                basis
+            };
         } else {
             visit.used_w += pref_w;
             visit.min_sum_w += min_w;
@@ -4547,23 +4640,17 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn hand_out_permille_widths(&mut self, row: usize, inner_w: i64) -> i64 {
-        // The running widths stay `i64` because a row of many permille children runs past `i32`, and only the width
-        // handed to each child is stored
-        let mut permille_before = 0;
-        let mut width_before = 0;
+        let mut shared = RunningShare::new(inner_w, MAX_PERMILLE.into());
+        // Keep `handed_w` in `i64` because many permille children can sum past `i32`.
         let mut handed_w = 0;
         let mut child = self.intrinsic[row].first_child as usize;
         while child != 0 {
             let element = self.frame.elements()[child];
             if (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0 {
-                let permille_after = permille_before + i128::from(element.width.min(MAX_PERMILLE));
-                let width_after = i128::from(inner_w) * permille_after / i128::from(MAX_PERMILLE);
-                let width_after = i64::try_from(width_after).unwrap_or(i64::MAX);
-                let width = read_size_bounds(&self.frame.ext_words, &element).cut_width(width_after - width_before);
+                let share = shared.take(element.width.min(MAX_PERMILLE).into());
+                let width = read_size_bounds(&self.frame.ext_words, &element).cut_width(share);
                 self.scratch[child].inner_w = clamp_to_px(width);
                 handed_w += width;
-                permille_before = permille_after;
-                width_before = width_after;
             }
             child = self.intrinsic[child].next_sibling as usize;
         }
@@ -4761,6 +4848,7 @@ impl LayoutSolver {
         } else {
             pref_w
         };
+        let basis = self.clamp_to_column_min_w(child, basis);
         self.scratch[child].inner_w = clamp_to_px(basis);
         basis
     }
@@ -5107,6 +5195,9 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn hand_out_shrunk_widths(&mut self, row: usize, children_w: i64) {
+        if self.frame.has_table_kind(row, TABLE_ROW) {
+            return self.hand_out_table_widths(row);
+        }
         if self.min_widths.is_empty() {
             self.measure_min_widths();
         }
@@ -5139,21 +5230,14 @@ impl LayoutSolver {
         if used_w - children_w > room_w && !self.frame.optionals.is_empty() {
             room_w = self.compact_min_widths(row, room_w);
         }
-        let loss_w = i128::from((used_w - children_w).min(room_w));
-        let mut room_before = 0;
-        let mut loss_before = 0;
+        let mut lost = RunningShare::new((used_w - children_w).min(room_w), room_w);
         let mut child = first;
         while child != 0 {
             let flags = self.frame.elements()[child].layout_flags;
             if (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == 0 {
                 let pref_w = i64::from(self.intrinsic[child].pref_w);
                 let min_w = i64::from(self.min_widths[child].min_w);
-                let room_after = room_before + i128::from(pref_w - min_w);
-                let loss_after = loss_w * room_after / i128::from(room_w.max(1));
-                let w = pref_w - (loss_after - loss_before) as i64;
-                self.scratch[child].inner_w = clamp_to_px(w);
-                room_before = room_after;
-                loss_before = loss_after;
+                self.scratch[child].inner_w = clamp_to_px(pref_w - lost.take(pref_w - min_w));
             }
             child = self.intrinsic[child].next_sibling as usize;
         }
@@ -5161,56 +5245,68 @@ impl LayoutSolver {
 
     // @PERF Runs for the first row in deficit after a Pass 1, so a frame whose rows all fit pays nothing for the
     // minimum widths. Written into Pass 1 they left a fresh frame of the 100,006 element dashboard 8 to 10 % slower
-    // @INVARIANT The reverse order hands every node the minimum of its children before its own visit. A node with a text
-    // that does not wrap and is not cut with `…`, or with a pixel buffer, keeps its preferred width, which for a leaf is its
-    // text, its caret, and its padding, as does a direct paragraph child of a `LAYOUT_SCROLL_X` container
+    // @INVARIANT The reverse walk hands every node its children's minimum width before visiting it. Unwrapped,
+    // unclipped text and pixel buffers keep their preferred width (text, caret, and padding for leaves), as does a
+    // direct paragraph child of a `LAYOUT_SCROLL_X` container. Wrapping text shrinks to 0 outside a table and to its
+    // widest word inside one.
     #[cold]
     #[inline(never)]
     fn measure_min_widths(&mut self) {
         let n = self.frame.elements.len();
         self.min_widths.resize(n, MinWidthNode::default());
         for i in (0..n).rev() {
-            let element = self.frame.elements()[i];
-            let flags = element.layout_flags;
-            let pref_w = i64::from(self.intrinsic[i].pref_w);
-            let keeps_pref_w = keeps_preferred_width(&element) || self.frame.keeps_whole_lines(i);
-            let mut min_w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
-                0
-            } else if element.width > 0 {
-                element.width as i64
-            } else if keeps_pref_w {
-                pref_w
+            self.measure_min_width(i, |_, child_min_w| child_min_w);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn measure_min_width(&mut self, i: usize, measure_content: impl FnOnce(&mut Self, i64) -> i64) {
+        let element = self.frame.elements()[i];
+        let flags = element.layout_flags;
+        let pref_w = i64::from(self.intrinsic[i].pref_w);
+        let keeps_pref_w = keeps_preferred_width(&element) || self.frame.keeps_whole_lines(i);
+        let mut min_w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
+            0
+        } else if element.width > 0 {
+            element.width as i64
+        } else if keeps_pref_w {
+            pref_w
+        } else {
+            let pad_h = (element.padding[1] as i64) + (element.padding[3] as i64);
+            let gaps = if container_mode(flags) == CONTAINER_ROW {
+                i64::from(self.intrinsic[i].child_count.saturating_sub(1)) * (element.gap as i64)
             } else {
-                let pad_h = (element.padding[1] as i64) + (element.padding[3] as i64);
-                let gaps = if container_mode(flags) == CONTAINER_ROW {
-                    i64::from(self.intrinsic[i].child_count.saturating_sub(1)) * (element.gap as i64)
-                } else {
-                    0
-                };
-                // @INVARIANT A minimum width of the children cut at `MAX_PX` lies at or above the preferred width, so
-                // the cut leaves the minimum width of the node as it is with the exact sum
-                let child_min_w = i64::from(self.min_widths[i].child_min_w);
-                (child_min_w + gaps + pad_h).min(pref_w)
+                0
             };
-            if (flags & (LAYOUT_HOST_SIZED | LAYOUT_SCROLL_X)) != 0 {
-                min_w = self.cut_min_width(i, min_w);
-            }
-            let min_w = clamp_to_px(min_w);
-            self.min_widths[i].min_w = min_w;
-            if i > 0 && !is_overlay(flags) {
-                let p = element.parent_index as usize;
-                let p_flags = self.frame.elements()[p].layout_flags;
-                let is_expand_w = (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
-                let child_min_w = &mut self.min_widths[p].child_min_w;
-                if container_mode(p_flags) != CONTAINER_ROW {
-                    *child_min_w = (*child_min_w).max(min_w);
-                } else if is_expand_w {
-                    let bounds = read_size_bounds(&self.frame.ext_words, &element);
-                    let sum = i64::from(*child_min_w) + bounds.calculate_basis(&element);
-                    *child_min_w = clamp_to_px(sum);
+            // @INVARIANT A minimum width of the children cut at `MAX_PX` lies at or above the preferred width, so
+            // the cut leaves the minimum width of the node as it is with the exact sum
+            let child_min_w = i64::from(self.min_widths[i].child_min_w) + gaps;
+            (measure_content(self, child_min_w) + pad_h).min(pref_w)
+        };
+        if (flags & (LAYOUT_HOST_SIZED | LAYOUT_SCROLL_X)) != 0 {
+            min_w = self.cut_min_width(i, min_w);
+        }
+        let min_w = clamp_to_px(min_w);
+        self.min_widths[i].min_w = min_w;
+        if i > 0 && !is_overlay(flags) {
+            let p = element.parent_index as usize;
+            let p_flags = self.frame.elements()[p].layout_flags;
+            let is_expand_w = (flags & (LAYOUT_EXPAND_W | LAYOUT_WIDTH_PERMILLE)) == LAYOUT_EXPAND_W;
+            let child_min_w = &mut self.min_widths[p].child_min_w;
+            if container_mode(p_flags) != CONTAINER_ROW {
+                *child_min_w = (*child_min_w).max(min_w);
+            } else if is_expand_w {
+                let bounds = read_size_bounds(&self.frame.ext_words, &element);
+                let basis = bounds.calculate_basis(&element);
+                let least_w = if self.frame.is_in_table(i) {
+                    basis.max(min_w.into())
                 } else {
-                    *child_min_w = clamp_to_px(i64::from(*child_min_w) + i64::from(min_w));
-                }
+                    basis
+                };
+                let sum = i64::from(*child_min_w) + least_w;
+                *child_min_w = clamp_to_px(sum);
+            } else {
+                *child_min_w = clamp_to_px(i64::from(*child_min_w) + i64::from(min_w));
             }
         }
     }
@@ -5332,7 +5428,8 @@ impl LayoutSolver {
         self.frame.cq_nodes = nodes;
         self.frame.cq_font_px_26_6.clear();
         self.frame.cq_font_px_26_6.resize(element_count, 0);
-        if moves_widths {
+        // Pass 2 measures the minimum widths of a frame with a table itself
+        if moves_widths && self.frame.tables.list.is_empty() {
             self.measure_min_widths();
         }
     }
@@ -5932,8 +6029,9 @@ impl LayoutSolver {
         self.scratch[index].y = y.min(MAX_PX);
     }
 
-    // @INVARIANT Pass 0 accepts container modes up to `CONTAINER_PARAGRAPH`, and placement dispatches masonry and paragraph
-    // children earlier, so any remaining non-column, non-row parent is a wrapping row, columns, or stack.
+    // @INVARIANT Pass 0 accepts container modes up to `CONTAINER_TABLE`, `mark_tables` rewrites tables to
+    // `CONTAINER_COL`, and placement dispatches masonry and paragraph children earlier, so any remaining non-column,
+    // non-row parent is a wrapping row, columns, or stack.
     #[inline(always)]
     fn place_flow_child<const ALIGNS_BASELINES: bool>(&mut self, index: usize, parent: usize, p_flags: u32) {
         let p_gap = i32::from(self.frame.elements()[parent].gap);
@@ -6796,6 +6894,7 @@ impl ElementSink for &mut LayoutSolver {
         self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
         self.frame.has_cut_tooltips |= (element.a11y_flags & A11Y_TOOLTIP_WHEN_CUT) != 0;
         self.frame.awaits_paragraphs |= container_mode(element.layout_flags) == CONTAINER_PARAGRAPH;
+        self.frame.awaits_tables |= container_mode(element.layout_flags) == CONTAINER_TABLE;
         self.frame.elements.push(CacheAlignedElement(element));
         self.frame.snap_text_offsets.push(element.text_offset);
         true
@@ -8662,8 +8761,8 @@ fn write_scaled_sizing_block(logical_ext_words: &[u32], ext_words: &mut [u32], e
     ext_words[block + 2] = line_gap_plus_one | (logical_ext_words[block + 2] & 0xFFFF_0000);
 }
 
-// @INVARIANT Pass 0 accepts container modes up to `CONTAINER_PARAGRAPH`, and every mode except `CONTAINER_COL` uses a
-// horizontal main axis.
+// @INVARIANT Pass 0 accepts container modes up to `CONTAINER_TABLE`, and `mark_tables` rewrites tables to
+// `CONTAINER_COL` before Passes 1..4, so every remaining mode except `CONTAINER_COL` uses a horizontal main axis.
 #[inline(always)]
 const fn is_row_axis(flags: u32) -> bool {
     (flags & CONTAINER_MODE_MASK) != CONTAINER_COL
@@ -8925,14 +9024,15 @@ fn has_unsupported_semantics(element: &UiElement) -> bool {
 }
 
 // Maps the physical side of `element` onto its horizontal alignment axis. All elements currently lay out
-// left-to-right, so left is start.
+// left-to-right, so left is start. The host sink resolves sides before `mark_tables` rewrites tables to columns.
 fn resolve_side(element: &mut UiElement) {
     let align = match element.dir_level_side & ALIGN_SIDE_MASK {
         ALIGN_SIDE_LEFT => ALIGN_START,
         ALIGN_SIDE_RIGHT => ALIGN_END,
         _ => return,
     };
-    let [mask, shift] = if is_row_axis(element.layout_flags) {
+    let is_table = container_mode(element.layout_flags) == CONTAINER_TABLE;
+    let [mask, shift] = if is_row_axis(element.layout_flags) && !is_table {
         [MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT]
     } else {
         [CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT]
@@ -9303,6 +9403,33 @@ fn find_trailing_spaces_end(text: &str, line_end: usize) -> usize {
         text.len() - rest.len()
     } else {
         line_end
+    }
+}
+
+// @INVARIANT Returned parts sum to `amount * total_taken / whole` (so `amount` when `total_taken == whole`), and none
+// exceeds its requested `part` while `amount <= whole`.
+struct RunningShare {
+    amount: i64,
+    whole: i64,
+    taken: i64,
+    given: i64,
+}
+
+impl RunningShare {
+    fn new(amount: i64, whole: i64) -> Self {
+        Self {
+            amount,
+            whole,
+            taken: 0,
+            given: 0,
+        }
+    }
+
+    fn take(&mut self, part: i64) -> i64 {
+        self.taken += part;
+        let given = i128::from(self.amount) * i128::from(self.taken) / i128::from(self.whole.max(1));
+        let given = given as i64;
+        given - mem::replace(&mut self.given, given)
     }
 }
 

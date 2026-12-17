@@ -68,6 +68,28 @@ pub const CONTAINER_WRAP_COLUMNS: u32 = 5;
 /// `FONT_ELLIPSIS` on a paragraph or inline group. It also rejects `LAYOUT_OPTIONAL`, sticky placement, or
 /// `LAYOUT_EXPAND_H` on flow children, `EXT_OFFSET` on runs or groups, and inline group nesting deeper than 16 levels.
 pub const CONTAINER_PARAGRAPH: u32 = 6;
+/// Stacks flow children vertically like `CONTAINER_COL`, while flow children with `CONTAINER_ROW` and no text share
+/// column widths.
+///
+/// Flow child `k` of each row occupies column `k`, and shorter rows end early. Non-row flow children stay outside the
+/// columns, as do rows carrying a widget role (`ROLE_BUTTON`, `ROLE_CHECKBOX`, `ROLE_SWITCH`, `ROLE_RADIO`,
+/// `ROLE_SLIDER`, or `ROLE_BANNER`). Every row uses the maximum `gap`, left padding, and right padding across all rows.
+///
+/// Cells of the first row set column `width`, `LAYOUT_WIDTH_PERMILLE`, `min_w`, and `max_w`. All other columns fit
+/// their widest cell, and any column with `LAYOUT_EXPAND_W` on any cell also takes a share of remaining width using the
+/// width weight of the first such cell. Expanding text inside a cell asks for its content width, while text inputs ask
+/// for none.
+///
+/// When columns overflow, expanding columns shrink down to their widest word and fitting columns shrink in proportion
+/// to the slack between their widest cell and widest word. A table without `width` or `max_w` does not shrink below
+/// that minimum (except as an expanding child of a row), causing an enclosing `LAYOUT_SCROLL_X` container to scroll.
+///
+/// Each row is as wide as the table or its columns, whichever is wider, and each cell fills its column. Columns use
+/// full-size font widths when a cell follows a fluid track.
+///
+/// Pass 0 rejects `CONTAINER_TABLE` on a leaf element and `EXT_VIRTUAL_LIST` on a table. It also rejects `EXT_CQ_LERP`
+/// on a table or row, and `CQ_LERP_WIDTH` or `LAYOUT_OPTIONAL` on a cell.
+pub const CONTAINER_TABLE: u32 = 7;
 /// Bit shift of the 2-bit main-axis alignment field in `layout_flags` of `UiElement`.
 pub const MAIN_ALIGN_SHIFT: u32 = 4;
 /// Bit mask covering the 2-bit main-axis alignment field in `layout_flags` of `UiElement`.
@@ -309,22 +331,20 @@ pub const ROLE_LISTBOX: u8 = 17;
 pub const ROLE_OPTION: u8 = 18;
 /// Advisory tooltip role (`19`), paired with `PLACEMENT_TOP_LAYER_HOVER`.
 pub const ROLE_TOOLTIP: u8 = 19;
-/// Table role (`20`), holding `ROLE_ROW` elements.
+/// Table role (`20`), holding `ROLE_HEADER_ROW` and `ROLE_ROW` elements.
 pub const ROLE_TABLE: u8 = 20;
-/// Table row role (`21`), holding `ROLE_COLUMN_HEADER` or `ROLE_CELL` elements.
+/// Table row role (`21`). Each child is a cell.
 pub const ROLE_ROW: u8 = 21;
-/// Header cell of a table column (`22`).
-pub const ROLE_COLUMN_HEADER: u8 = 22;
-/// Table cell role (`23`).
-pub const ROLE_CELL: u8 = 23;
-/// List role (`24`), holding `ROLE_LIST_ITEM` elements.
-pub const ROLE_LIST: u8 = 24;
-/// Item of a `ROLE_LIST` (`25`).
-pub const ROLE_LIST_ITEM: u8 = 25;
-/// Quoted block role (`26`).
-pub const ROLE_QUOTE: u8 = 26;
-/// Code block or inline code role (`27`).
-pub const ROLE_CODE: u8 = 27;
+/// Row role (`22`) whose children name the columns of a table.
+pub const ROLE_HEADER_ROW: u8 = 22;
+/// List role (`23`), holding `ROLE_LIST_ITEM` elements.
+pub const ROLE_LIST: u8 = 23;
+/// Item of a `ROLE_LIST` (`24`).
+pub const ROLE_LIST_ITEM: u8 = 24;
+/// Quoted block role (`25`).
+pub const ROLE_QUOTE: u8 = 25;
+/// Code block or inline code role (`26`).
+pub const ROLE_CODE: u8 = 26;
 /// Highest valid `ROLE_*` value accepted by Pass 0.
 pub const MAX_ROLE: u8 = ROLE_CODE;
 /// Low 2-bit mask extracting text direction (`DIR_*`) from `dir_level_side` of `UiElement`.
@@ -344,8 +364,9 @@ pub const HEADING_LEVEL_MASK: u8 = 0b111 << HEADING_LEVEL_SHIFT;
 /// Highest heading level allowed in `dir_level_side` (matches HTML `h1` through `h6`).
 pub const MAX_HEADING_LEVEL: u8 = 6;
 /// Bit mask covering the 2-bit physical side (`ALIGN_SIDE_*`) in `UiElement::dir_level_side`. When set, it overrides
-/// horizontal alignment (the main axis of every container mode except `CONTAINER_COL`) for the element's children and
-/// text lines in every writing direction, leaving vertical alignment unchanged. Pass 0 rejects value `3`.
+/// horizontal alignment (the main axis of every container mode except `CONTAINER_COL` and `CONTAINER_TABLE`) for the
+/// element's children and text lines in every writing direction, leaving vertical alignment unchanged. Pass 0 rejects
+/// value `3`.
 pub const ALIGN_SIDE_MASK: u8 = 0b11 << 5;
 /// Aligns to the left (`1` in the side field).
 pub const ALIGN_SIDE_LEFT: u8 = 1 << 5;

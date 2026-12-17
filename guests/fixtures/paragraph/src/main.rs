@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{Frame, Role, Style, Tone, Ui, id, nak_main};
+use nak_sdk::{Frame, Style, Tone, Ui, id, nak_main};
 
 const LINK: u64 = id("link");
 const PLAIN_LINK: u64 = id("plain_link");
@@ -10,6 +10,7 @@ const TITLE: u64 = id("title");
 const PICTURE: u64 = id("picture");
 const TOOLS: u64 = id("tools");
 const TABLE: u64 = id("table");
+const TABLE_BOX: u64 = id("table_box");
 const TABLE_TITLE: u64 = id("table_title");
 const PAGE_W: u16 = 400;
 const BODY_PX: u16 = 16;
@@ -24,7 +25,11 @@ const PARAGRAPH: Style = BODY.expand_w().gap(4);
 const CODE: Style = Style::new().font_size(CODE_PX).mono().pad_xy(5, 2).radius(5);
 const CODE_BG: u32 = 0x4557_5AFF;
 const LINK_CODE_BG: u32 = 0x2A4E_6EFF;
-const TABLE_ROWS: [[&str; 2]; 3] = [["File", "Size"], ["nak.exe", "9 MB"], ["notes.md", "2 KB"]];
+const TABLE_ROWS: [[&str; 2]; 3] = [
+    ["File", "Size"],
+    ["nak.exe", "9 MB"],
+    ["The notes of every meeting.md", "2 KB"],
+];
 
 fn render(_frame: &Frame, ui: &mut Ui) {
     let theme = ui.theme;
@@ -94,15 +99,20 @@ fn render(_frame: &Frame, ui: &mut Ui) {
             });
             let tools = Style::new().expand_w().h(40).center_cross().align_right();
             ui.row(tools.id(TOOLS), |ui| ui.badge("on the right", Tone::Success));
-            ui.heading(PARAGRAPH.bold().id(TABLE_TITLE), 2, "A table by roles");
-            ui.container(Style::new().expand_w().role(Role::Table).id(TABLE), |ui| {
-                for (index, [name, size]) in TABLE_ROWS.into_iter().enumerate() {
-                    let role = if index == 0 { Role::ColumnHeader } else { Role::Cell };
-                    let cell = BODY.w(PAGE_W / 2).role(role).dir_auto();
-                    ui.row(Style::new().role(Role::Row), |ui| {
-                        ui.span(cell.align_left(), name);
-                        ui.span(cell.align_right(), size);
-                    });
+        });
+        ui.heading(PARAGRAPH.bold().id(TABLE_TITLE), 2, "A table as wide as the window");
+        ui.container(Style::new().expand_w().scroll_x().id(TABLE_BOX), |ui| {
+            ui.table(Style::new().expand_w().id(TABLE), |ui| {
+                let row = Style::new().border_bottom(theme.border, 1);
+                let cell = BODY.pad_xy(13, 6).wrap().dir_auto();
+                let write_cells = |ui: &mut Ui, [name, size]: [&str; 2]| {
+                    ui.text(cell.expand_w().align_left(), name);
+                    ui.text(cell.align_right(), size);
+                };
+                let [head, files @ ..] = TABLE_ROWS;
+                ui.header_row(row, |ui| write_cells(ui, head));
+                for file in files {
+                    ui.row(row, |ui| write_cells(ui, file));
                 }
             });
         });

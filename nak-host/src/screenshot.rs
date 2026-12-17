@@ -104,8 +104,7 @@ pub fn write_screenshot(
     let mut fonts = HostFonts::new();
     // @INVARIANT A screenshot gets the environment of no user, so the same page gives the same picture on every machine
     view.start_guest_input(&HostEnvironment::default());
-    let metrics = &mut fonts.metrics;
-    view.render_without_hold(context, true, settings, metrics, &mut timings);
+    view.render_without_hold(context, true, settings, &mut timings);
     let extent = vk::Extent2D {
         width: size.width.into(),
         height: size.height.into(),
@@ -147,8 +146,7 @@ pub fn write_screenshot(
         let now = Instant::now();
         match find_settle(view, has_deferred_pictures, is_connected, now, settle_until) {
             Settle::Render => {
-                let metrics = &mut fonts.metrics;
-                view.render_without_hold(context, false, settings, metrics, &mut timings);
+                view.render_without_hold(context, false, settings, &mut timings);
             }
             Settle::Wait => is_connected = take_network_events(view, loads, now, settle_until),
             Settle::Draw => {}

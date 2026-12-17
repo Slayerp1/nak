@@ -20,7 +20,6 @@ use crate::encoded_images::{EncodedImages, MAX_ENCODED_BYTES, calculate_level_by
 use crate::glyphs::{GLYPH_PAGE_PAIR_BYTES, HostFonts};
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW};
 use crate::input_region::{InputQueue, write_input_region};
-use crate::layout::DeterministicAtlas;
 use crate::layout::tests::{
     PRIMITIVE_CAPACITY, TestArena, build_column_root, build_encoded_picture, build_image_record, find_element,
     scroll_root,
@@ -65,8 +64,8 @@ use crate::view::{
 };
 use nak_abi::element::{
     A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TOGGLED, ALIGN_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK,
-    ALIGN_SIDE_RIGHT, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM, BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH,
-    CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    ALIGN_SIDE_RIGHT, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM, BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_ROW,
+    CONTAINER_TABLE, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
     CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH, DIR_LEVEL_SIDE_RESERVED_BITS, DIR_RTL, DISABLED_ID,
     EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE,
     EXT_LINK, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
@@ -1267,7 +1266,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 parent_index: 1,
             },
         ),
-        flags("container mode the Host does not lay out", CONTAINER_PARAGRAPH + 1),
+        flags("container mode the Host does not lay out", CONTAINER_TABLE + 1),
         flags("top layer at the root", PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT),
         flags(
             "overlay with a sticky bit",
@@ -3446,7 +3445,7 @@ fn a_folder_without_index_served_by_nakd_lists_its_apps_and_a_row_loads_its_app(
     let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
     wait_for_load(&mut view, &loads, &mut pins);
     assert!(view.catalog().is_some(), "the root gives the catalog");
-    view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+    view.build_page(&SettingsState::default());
     let solver = view.solver();
     let targets: Vec<String> = (0..solver.elements().len())
         .filter_map(|index| solver.find_link(index)?.ok().map(str::to_owned))
@@ -3620,7 +3619,7 @@ fn a_folder_without_index_lists_its_apps_and_a_row_opens_its_app_over_the_folder
     let mut view = View::open_address(&typed, &net, &mut pins).expect("the folder opens");
     let catalog = view.catalog().expect("a folder without index.nak lists its apps");
     assert_eq!(catalog.to_address(), GuestAddress::folder(dir.path.clone()));
-    view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+    view.build_page(&SettingsState::default());
     let solver = view.solver();
     let targets: Vec<String> = (0..solver.elements().len())
         .filter_map(|index| solver.find_link(index)?.ok().map(str::to_owned))
@@ -3705,7 +3704,7 @@ fn a_folder_list_skips_the_files_nakd_skips_with_its_lines_and_counts_a_newer_ro
     drop(server);
     let mut lists = Vec::new();
     for view in [&mut served, &mut opened] {
-        view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+        view.build_page(&SettingsState::default());
         let solver = view.solver();
         let targets: Vec<String> = (0..solver.elements().len())
             .filter_map(|index| solver.find_link(index)?.ok())
@@ -3736,7 +3735,7 @@ fn a_file_named_dot_nak_is_skipped_as_nakd_skips_it_with_or_without_index() {
     fs::write(without_index.path.join("hello.nak"), &hello.image).unwrap();
     let mut listed = View::open_local(&without_index.path, ROOT_ROUTE, &net).expect("the folder opens");
     assert!(listed.catalog().is_some(), "a folder without index.nak lists its apps");
-    listed.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+    listed.build_page(&SettingsState::default());
     let solver = listed.solver();
     let targets: Vec<&str> = (0..solver.elements().len())
         .filter_map(|index| solver.find_link(index)?.ok())

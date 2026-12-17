@@ -60,7 +60,7 @@ To prepare an app for screen readers, use the built-in widgets such as `ui.butto
 For page structure:
 
 - `ui.heading(style, 2, "Install")` marks text as a heading (levels 1 to 6), and `ui.paragraph(style.heading(2), ...)` marks a heading that contains inline links or code. The level does not change the font, so `style` still controls size and weight. Adding an `id` makes the heading a target for `#fragment` links.
-- `Style::role` takes a `Role` for tables, rows, column headers, cells, lists, list items, quotes, and code. Interactive controls such as links and buttons keep their own role if `heading` or `role` is also applied, so clicks and `Tab` focus keep working. For a linked heading, place the link inside `ui.paragraph(style.heading(2), ...)`.
+- `Style::role` takes a `Role` for tables, rows, lists, list items, quotes, and code. Interactive controls such as links and buttons keep their own role if `heading` or `role` is also applied, so clicks and `Tab` focus keep working. For a linked heading, place the link inside `ui.paragraph(style.heading(2), ...)`.
 - `Style::dir_auto()` lets text determine its writing direction, and `Style::dir_ltr()` keeps code left-to-right. The Host currently lays out all text left-to-right.
 
 ---

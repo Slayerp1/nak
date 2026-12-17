@@ -35,6 +35,56 @@ ui.paragraph(Style::new().expand_w().gap(4), |ui| {
 - Any other child (a picture, a badge, a `ui.text`, or a child with an explicit size) becomes an inline box aligned to the line baseline. Inline pictures clamp to their parent's inner width.
 - Pass 0 rejects `scroll_y`, `scroll_x`, `space_between`, and `ellipsis` on paragraphs, runs, and groups, and `optional`, `sticky_y`, `sticky_x`, and `expand_h` on inline children. It also rejects `offset` on a run or a group, and inline group nesting deeper than 16 levels.
 
+## Tables
+
+`ui.table()` lines up the cells of its rows in columns.
+
+```rust
+let cell = Style::new().pad_xy(13, 6);
+let row = Style::new().border_bottom(ui.theme.border, 1);
+ui.container(Style::new().id(id("files")).expand_w().scroll_x(), |ui| {
+    ui.table(Style::new().expand_w(), |ui| {
+        ui.header_row(row, |ui| {
+            ui.text(cell.bold().expand_w(), "Name");
+            ui.button(SORT_SIZE, "Size", Variant::Ghost);
+        });
+        for file in files {
+            ui.row(row, |ui| {
+                ui.text(cell.wrap(), file.name);
+                ui.text(cell.align_right(), file.size);
+            });
+        }
+    });
+});
+```
+
+- A column is as wide as its widest cell, and `expand_w()` on any cell makes its column fill the remaining width.
+- On a cell of the first row, `w()`, `w_permille()`, `min_w()`, and `max_w()` apply to the entire column.
+- In a narrow window, cells with `wrap()` break between words, and below their widest-word width the `scroll_x()` box scrolls. Place the table directly inside that box, since an intermediate `expand_w()` card prevents scrolling.
+- A cell fills its column, so `align_right()`, `bg()`, and borders follow column edges. `center_cross()` on the row centers cells vertically.
+- An image inside a paragraph shrinks with its column. An image emitted directly as a cell fills the column, so wrap it in a container to keep its natural size.
+- Make a row into a link with `ui.row(ui.style_link_to(id, row, route), ...)`.
+- Selecting across multiple cells copies lines separated by tabs between columns so they paste cleanly into a spreadsheet.
+- A virtual list needs no table. Give it `Role::Table`, and plain rows align when their cells use the same `w()` and `expand_w()`.
+- Pass 0 rejects `optional()` and `cq_w` on a cell, and `cq_*` lengths on a table or row.
+
+`ui.aligned_rows()` aligns form labels and fields, or key-value lists, the same way.
+
+```rust
+ui.aligned_rows(Style::new().expand_w().gap(10), |ui| {
+    ui.row(Style::new().gap(13).center_cross(), |ui| {
+        ui.text(body, "Dark theme");
+        ui.toggle(DARK, "", is_dark);
+    });
+    ui.row(Style::new().gap(13).center_cross(), |ui| {
+        ui.text(body, "Name");
+        ui.text_field(NAME, &mut name, "Your name");
+    });
+});
+```
+
+A text field sets `expand_w()` itself, so its column takes the remaining width even when the first row holds a toggle. Typing in a field does not shift the columns.
+
 ## The 3-Level Responsive Stack
 
 Prefer lower levels first. Levels 1 and 2 run entirely on the Host during resize without waking the guest (unless an element carries a layout watch).

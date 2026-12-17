@@ -91,18 +91,18 @@ use nak_abi::element::{
     A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT,
     ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END,
     BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH,
-    CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK,
-    CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR,
-    CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO,
-    CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE,
-    CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX, DIR_AUTO,
-    DIR_LTR, DIR_MASK, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
-    EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS,
-    EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE,
-    EXT_IMAGE_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
-    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
+    CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
+    CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS,
+    CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK,
+    CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING,
+    CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE,
+    CURSOR_TEXT, DEFAULT_FONT_PX, DIR_AUTO, DIR_LTR, DIR_MASK, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
+    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK,
+    EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT,
+    EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET,
+    EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR,
+    EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH,
     FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL,
     IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK,
@@ -113,12 +113,12 @@ use nak_abi::element::{
     LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
     MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_VIEW_PERMILLE,
     PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
-    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON, ROLE_CELL, ROLE_CHECKBOX, ROLE_CODE,
-    ROLE_COLUMN_HEADER, ROLE_DIALOG, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX,
-    ROLE_MENU, ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION, ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP,
-    ROLE_ROW, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, ROLE_TEXT_INPUT, ROLE_TOOLTIP, UiElement, WATCH_MASK,
-    WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before,
-    count_first_mask_words, read_link_block,
+    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_CODE, ROLE_DIALOG,
+    ROLE_HEADER_ROW, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX, ROLE_MENU,
+    ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION, ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, ROLE_TEXT_INPUT, ROLE_TOOLTIP, UiElement, WATCH_MASK, WATCH_SCROLL,
+    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before, count_first_mask_words,
+    read_link_block,
 };
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::{FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry};
@@ -392,6 +392,60 @@ impl<S: ElementSink> Ui<S> {
     #[inline]
     pub fn row(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
         let style = style.into_style(self).row();
+        self.container(style, children);
+    }
+
+    /// Emits a data table. Children at the same position in each `row` and `header_row` share a column.
+    ///
+    /// ```
+    /// # use nak_ui::{ElementSink, Style, Ui, Variant, id};
+    /// # const SORT_SIZE: u64 = id("sort_size");
+    /// # struct File { name: &'static str, size: u32 }
+    /// # fn render<S: ElementSink>(ui: &mut Ui<S>, files: &[File]) {
+    /// let cell = Style::new().pad_xy(13, 6);
+    /// let row = Style::new().border_bottom(ui.theme.border, 1);
+    /// ui.table(Style::new().expand_w(), |ui| {
+    ///     ui.header_row(row, |ui| {
+    ///         ui.text(cell.bold().expand_w(), "Name");
+    ///         ui.button(SORT_SIZE, "Size", Variant::Ghost);
+    ///     });
+    ///     for file in files {
+    ///         ui.row(row, |ui| {
+    ///             ui.text(cell.wrap(), file.name);
+    ///             ui.text(cell.align_right(), file.size);
+    ///         });
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    ///
+    /// A column is as wide as its widest cell. `expand_w` on any cell makes its column fill remaining width. On a cell
+    /// of the first row, `w`, `w_permille`, `min_w`, and `max_w` apply to the entire column.
+    ///
+    /// In a narrow table, cells with `wrap` break between words. Below their widest-word width, a `scroll_x` container
+    /// directly around the table scrolls. Non-row children, such as a caption or checkbox, stay outside the columns.
+    ///
+    /// A cell cannot be `optional` or set `cq_w`, and a table and its rows cannot set any `cq_*` length
+    /// (`InvalidTable`). For a long table use a `VirtualList` with `Role::Table`, where plain rows with the same `w`
+    /// and `expand_w` cells line up.
+    #[inline]
+    pub fn table(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
+        let style = style.into_style(self).table().with_page_role(ROLE_TABLE);
+        self.container(style, children);
+    }
+
+    /// Like `row`, for the header row naming a table's columns.
+    #[inline]
+    pub fn header_row(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
+        let style = style.into_style(self).with_page_role(ROLE_HEADER_ROW);
+        self.row(style, children);
+    }
+
+    /// Aligns rows into shared columns like `table`, for forms or key-value lists. A `text_field` in any row makes its
+    /// column fill the remaining width.
+    #[inline]
+    pub fn aligned_rows(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
+        let style = style.into_style(self).table();
         self.container(style, children);
     }
 
@@ -3047,6 +3101,11 @@ impl<E: Copy> Style<E> {
         if cond { f(self) } else { R::from(self) }
     }
 
+    const fn table(mut self) -> Self {
+        self.element.layout_flags = with_container_mode(self.element.layout_flags, CONTAINER_TABLE);
+        self
+    }
+
     const fn with_role(mut self, role: u8) -> Self {
         self.element.role = role;
         self
@@ -3731,14 +3790,10 @@ impl Default for Style {
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// Table that holds `Row` elements.
+    /// Table holding header and data rows (`ROLE_HEADER_ROW` and `Role::Row`). `Ui::table` sets this automatically.
     Table = ROLE_TABLE,
-    /// Table row that holds `ColumnHeader` and `Cell` elements.
+    /// Table row. Each child is a cell.
     Row = ROLE_ROW,
-    /// Header cell of a table column.
-    ColumnHeader = ROLE_COLUMN_HEADER,
-    /// Table cell.
-    Cell = ROLE_CELL,
     /// List that holds `ListItem` elements.
     List = ROLE_LIST,
     /// Item of a `List`.
@@ -5325,6 +5380,26 @@ mod tests {
         assert_eq!(wrapped & CONTAINER_MODE_MASK, CONTAINER_WRAP_COLUMNS);
     }
 
+    // Catches a table call that sets another mode or role, clears what the style set, or takes the role of a link.
+    #[test]
+    fn table_calls_set_their_mode_and_role_and_keep_the_style() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(TableSink::new(), &frame);
+        let style = Style::new().expand_w().scroll_x();
+        ui.table(style, |ui| {
+            ui.header_row(Style::new().expand_w(), |_| {});
+            let link = ui.style_link_to(1, Style::new(), "/a");
+            ui.row(link, |_| {});
+        });
+        ui.aligned_rows(style, |_| {});
+        let read = |index: usize| (ui.sink.elements[index].layout_flags, ui.sink.elements[index].role);
+        let table = CONTAINER_TABLE | LAYOUT_EXPAND_W | LAYOUT_SCROLL_X;
+        assert_eq!(read(0), (table, ROLE_TABLE));
+        assert_eq!(read(1), (CONTAINER_ROW | LAYOUT_EXPAND_W, ROLE_HEADER_ROW));
+        assert_eq!(read(2), (CONTAINER_ROW, ROLE_LINK));
+        assert_eq!(read(3), (table, ROLE_NONE));
+    }
+
     // Catches a side cleared by a later alignment, mode, or heading call, and a heading clearing an earlier direction
     // or side.
     #[test]
@@ -5360,7 +5435,7 @@ mod tests {
             let element = Style::new().heading(5).heading(level).element;
             assert_eq!(element.dir_level_side, kept << HEADING_LEVEL_SHIFT);
         }
-        assert_eq!(Style::new().role(Role::ColumnHeader).element.role, ROLE_COLUMN_HEADER);
+        assert_eq!(Style::new().role(Role::Row).element.role, ROLE_ROW);
     }
 
     // Catches a weight that leaves its expand bit off, a weight of 1 written as a byte the Host reads as a weight, and a
@@ -5942,10 +6017,10 @@ mod tests {
         }
         let linked = ui.style_link_to(LINK, Style::new().heading(2), "/a");
         assert_eq!(read(linked.role(Role::Code)), (ROLE_LINK, 0));
-        let cell = Style::new().heading(2).align_right().role(Role::Cell);
-        assert_eq!(read(cell), (ROLE_CELL, ALIGN_SIDE_RIGHT));
-        assert_eq!(read(cell.role(Role::Table)), (ROLE_TABLE, ALIGN_SIDE_RIGHT));
-        assert_eq!(read(cell.heading(2)), (ROLE_HEADING, level | ALIGN_SIDE_RIGHT));
+        let quote = Style::new().heading(2).align_right().role(Role::Quote);
+        assert_eq!(read(quote), (ROLE_QUOTE, ALIGN_SIDE_RIGHT));
+        assert_eq!(read(quote.role(Role::Table)), (ROLE_TABLE, ALIGN_SIDE_RIGHT));
+        assert_eq!(read(quote.heading(2)), (ROLE_HEADING, level | ALIGN_SIDE_RIGHT));
     }
 
     // Catches pictures of one plain style that write a record each, and an unbaked style that writes its own record and

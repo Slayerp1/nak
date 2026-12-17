@@ -2096,9 +2096,7 @@ impl Shell {
     fn dispatch_view_job(&mut self, index: usize, context: FrameContext, is_opening: bool) -> Option<RenderJob> {
         let mut timings = FrameTimings::default();
         let view = &mut self.tabs[self.active].views[index];
-        let metrics = &mut self.fonts.metrics;
-        let settings = &self.settings;
-        let job = view.dispatch_render(context, is_opening, settings, metrics, &mut timings);
+        let job = view.dispatch_render(context, is_opening, &self.settings, &mut timings);
         if job.is_none() && index == self.tab().active_view {
             self.devtools.record_guest_timings(&timings);
         }
@@ -2340,8 +2338,7 @@ impl Shell {
             ..FrameContext::default()
         };
         let view = &mut self.tabs[self.active].views[index];
-        let metrics = &mut self.fonts.metrics;
-        if let Some(job) = view.dispatch_staged_render(context, &self.environment, &self.settings, metrics) {
+        if let Some(job) = view.dispatch_staged_render(context, &self.environment, &self.settings) {
             self.workers.send_job(job);
         }
     }
@@ -4606,10 +4603,9 @@ impl Shell {
 
     fn build_pages(&mut self) {
         let settings = &self.settings;
-        let metrics = &mut self.fonts.metrics;
         let views = self.tabs.iter_mut().flat_map(|tab| tab.views.iter_mut());
         for view in views.filter(|view| view.is_host_page()) {
-            view.build_page(settings, metrics);
+            view.build_page(settings);
         }
     }
 
@@ -4915,7 +4911,7 @@ impl Shell {
         let view = &mut self.tabs[self.active].views[index];
         let holds_host_page = view.holds_host_page();
         if holds_host_page {
-            view.build_page(&self.settings, &mut self.fonts.metrics);
+            view.build_page(&self.settings);
         }
         holds_host_page
     }

@@ -255,13 +255,8 @@ fn every_staged_frame_takes_the_scale_of_the_pane() {
         scale_permille: 1500,
         ..FrameContext::default()
     };
-    view.dispatch_staged_render(
-        context,
-        &HostEnvironment::default(),
-        &SettingsState::default(),
-        &mut DeterministicAtlas::default(),
-    )
-    .expect("app2 hands out a job");
+    view.dispatch_staged_render(context, &HostEnvironment::default(), &SettingsState::default())
+        .expect("app2 hands out a job");
     assert_eq!(view.staged().unwrap().scale_permille(), 1500);
 }
 
@@ -388,13 +383,8 @@ fn dispatch_staged_frame(view: &mut View, timestamp_us: u64) -> RenderJob {
         scale_permille: 1000,
         ..FrameContext::default()
     };
-    view.dispatch_staged_render(
-        context,
-        &HostEnvironment::default(),
-        &SettingsState::default(),
-        &mut DeterministicAtlas::default(),
-    )
-    .expect("app2 hands out a job")
+    view.dispatch_staged_render(context, &HostEnvironment::default(), &SettingsState::default())
+        .expect("app2 hands out a job")
 }
 
 fn adopt_staged_frame(view: &mut View, job: RenderJob, now_us: u64) -> bool {

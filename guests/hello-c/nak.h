@@ -38,6 +38,7 @@
 #define NAK_CONTAINER_WRAP_STACK         4u
 #define NAK_CONTAINER_WRAP_COLUMNS       5u
 #define NAK_CONTAINER_PARAGRAPH          6u
+#define NAK_CONTAINER_TABLE              7u
 #define NAK_MAIN_ALIGN_SHIFT             4u
 #define NAK_MAIN_ALIGN_MASK              48u
 #define NAK_LAYOUT_SCROLL_Y              64u
@@ -123,13 +124,12 @@
 #define NAK_ROLE_TOOLTIP                 19u
 #define NAK_ROLE_TABLE                   20u
 #define NAK_ROLE_ROW                     21u
-#define NAK_ROLE_COLUMN_HEADER           22u
-#define NAK_ROLE_CELL                    23u
-#define NAK_ROLE_LIST                    24u
-#define NAK_ROLE_LIST_ITEM               25u
-#define NAK_ROLE_QUOTE                   26u
-#define NAK_ROLE_CODE                    27u
-#define NAK_MAX_ROLE                     27u
+#define NAK_ROLE_HEADER_ROW              22u
+#define NAK_ROLE_LIST                    23u
+#define NAK_ROLE_LIST_ITEM               24u
+#define NAK_ROLE_QUOTE                   25u
+#define NAK_ROLE_CODE                    26u
+#define NAK_MAX_ROLE                     26u
 #define NAK_DIR_MASK                     3u
 #define NAK_DIR_INHERIT                  0u
 #define NAK_DIR_LTR                      1u

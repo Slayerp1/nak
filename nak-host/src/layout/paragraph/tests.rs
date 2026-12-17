@@ -2146,6 +2146,66 @@ fn adjacent_run_underlines_join_without_gap_or_overlap() {
     assert_eq!([lines[0][0], lines[2][1]], [0.0, text_w as f32]);
 }
 
+// Catches a column of a table narrower than a word over two runs, one with the padding of its runs, or one that touches
+// a box.
+#[test]
+fn no_word_of_a_paragraph_breaks_in_a_table_at_its_least_width() {
+    let mut random = SplitMix64::new(0x51A7_0000_0021);
+    let mut solver = LayoutSolver::new();
+    for case in 0..RANDOM_PARAGRAPHS {
+        let texts = [(); 4].map(|()| generate_text(&mut random, 14).replace(|ch: char| !ch.is_ascii(), "z"));
+        let pads = [(); 4].map(|()| random.below(7) as u16);
+        let box_w = random.below(50) as u16;
+        let body = Style::new().font_size(8 + random.below(12) as u16);
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().w(1).scroll_x(), |ui| {
+            ui.aligned_rows(Style::new(), |ui| {
+                ui.row(Style::new(), |ui| {
+                    ui.paragraph(body.id(PARAGRAPH), |ui| {
+                        ui.span(body.pad_left(pads[0]).pad_right(pads[1]), texts[0].as_str());
+                        ui.span(body, texts[1].as_str());
+                        ui.paragraph(body.pad_left(pads[2]).pad_right(pads[3]), |ui| {
+                            ui.span(body, texts[2].as_str())
+                        });
+                        ui.element(Style::new().w(box_w).h(4));
+                        ui.span(body, texts[3].as_str());
+                    });
+                });
+            });
+        });
+        solve_at(&mut solver, 400, 0);
+        // The paragraph as one text, with a `#` for the box, and the start of each element in it
+        let root = find_element(&solver, PARAGRAPH);
+        let mut joined = String::new();
+        let mut starts = Vec::new();
+        for index in 0..solver.elements().len() {
+            starts.push(joined.len());
+            if index == root + 5 {
+                joined.push('#');
+            } else {
+                joined.push_str(solver.element_text(index));
+            }
+        }
+        let lines = collect_solved_lines(&solver, root);
+        let ends: Vec<[usize; 2]> = (lines.iter())
+            .filter_map(|line| {
+                let runs = || line.fragments.iter().filter(|fragment| fragment.node > root);
+                let [first, last] = [runs().next()?, runs().next_back()?];
+                let last_len = if last.node == root + 5 { 1 } else { last.bytes.end };
+                Some([starts[first.node] + first.bytes.start, starts[last.node] + last_len])
+            })
+            .collect();
+        for pair in ends.windows(2) {
+            let cut = &joined[pair[0][1]..pair[1][0]];
+            assert!(
+                cut.contains([' ', '\n']),
+                "case {case}, {joined:?} breaks at {}, pads {pads:?}, box {box_w}",
+                pair[0][1]
+            );
+        }
+    }
+}
+
 // Catches an expanding paragraph in a wrapping row squeezing into leftover width alongside a sibling.
 #[test]
 fn expanding_paragraph_in_wrapping_row_takes_its_own_line() {

@@ -21,7 +21,6 @@ use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_heade
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGE_PAIR_BYTES, HostFonts, KEYBOARD_ICON_TEXT, SystemQuery};
 use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::input_region::HostEnvironment;
-use crate::layout::DeterministicAtlas;
 use crate::layout::tests::{
     SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors, collect_subtree, collect_thumbs,
     find_anchor, has_cut_line,
@@ -78,8 +77,8 @@ use nak_abi::element::{
     ALIGN_SIDE_RIGHT, CONTAINER_COL, CONTAINER_ROW, DIR_AUTO, EXT_LINK, EXT_MORE, FONT_BOLD, FONT_ELLIPSIS,
     FONT_ITALIC, FONT_MONO, HEADING_LEVEL_SHIFT, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
     LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CELL, ROLE_COLUMN_HEADER, ROLE_DIALOG, ROLE_HEADING,
-    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, UiElement, WATCH_SHIFT,
+    PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_NONE,
+    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, UiElement, WATCH_SHIFT,
     WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
@@ -4935,8 +4934,8 @@ fn a_guest_shows_its_headings_table_roles_and_sides_and_opens_at_a_heading() {
 
     let table = find("table");
     let [left, right] = [ALIGN_SIDE_LEFT, ALIGN_SIDE_RIGHT].map(|side| DIR_AUTO | side);
-    let row = |cell| [(ROLE_ROW, 0), (cell, left), (cell, right)];
-    let rows = [ROLE_COLUMN_HEADER, ROLE_CELL, ROLE_CELL].map(row).concat();
+    let row = |role| [(role, 0), (ROLE_NONE, left), (ROLE_NONE, right)];
+    let rows = [ROLE_HEADER_ROW, ROLE_NONE, ROLE_NONE].map(row).concat();
     assert_eq!(read(table), (ROLE_TABLE, 0));
     assert_eq!((table + 1..table + 10).map(read).collect::<Vec<_>>(), rows);
 
@@ -4946,6 +4945,79 @@ fn a_guest_shows_its_headings_table_roles_and_sides_and_opens_at_a_heading() {
     assert_eq!(badge.y - row.y, (row.h - badge.h) / 2);
     let icon = solver.node_rect(find("picture"));
     assert!(icon.w > 0 && icon.h > 0);
+}
+
+// Catches a guest table whose columns do not line up, whose first column does not take the rest of a wide window, or
+// whose box does not scroll to the last column once the widest words do not fit.
+#[test]
+fn a_guest_table_fills_a_wide_window_and_scrolls_in_a_narrow_one() {
+    let files = GuestFiles::write("guest_table", 1);
+    let mut shell = open_guest_at(&files, "paragraph", "/#table_title", [1280, 800]);
+    let mut buffers = FrameBuffers::new();
+    let mut solve = |shell: &mut Shell, width: u32| {
+        for _ in 0..2 {
+            buffers.draw_at(shell, width, 800);
+        }
+        let view = shell.view(0);
+        let [place, table] = ["table_box", "table"].map(|name| find_view_element(view, id(name)));
+        let read = |index: usize| view.solver().node_rect(index);
+        let rows = [0, 1, 2].map(|row| [1, 2, 3].map(|at| read(table + 3 * row + at)));
+        (read(place), read(table), rows)
+    };
+
+    let (place, table, rows) = solve(&mut shell, 1280);
+    assert_eq!(table.w, place.w);
+    for [row, name, size] in rows {
+        assert_eq!([row.w, name.x, size.x + size.w], [table.w, table.x, table.x + table.w]);
+        assert_eq!([name.w, size.w], [rows[0][1].w, rows[0][2].w]);
+        assert!(name.w > 1000 && size.w < 100);
+        assert_eq!(row.h, rows[0][0].h);
+    }
+    let (place, table, rows) = solve(&mut shell, 320);
+    assert_eq!(table.w, place.w);
+    assert!(rows[2][0].h > rows[0][0].h);
+
+    let (place, table, rows) = solve(&mut shell, 120);
+    let [_, name, size] = rows[2];
+    assert!(table.w > place.w && size.x >= place.x + place.w - size.w);
+    assert_eq!([name.x, size.x], [rows[0][1].x, rows[0][2].x]);
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(place.x + 5), f64::from(place.y + 5)));
+    for _ in 0..40 {
+        shell.scroll(MouseScrollDelta::LineDelta(-1.0, 0.0), Instant::now());
+    }
+    let (place, table, [.., [_, _, size]]) = solve(&mut shell, 120);
+    assert_eq!(size.x + size.w, place.x + place.w);
+    assert!(table.x < place.x);
+}
+
+// Catches a guest table that a person selects with the mouse and pastes as one column, or with a cell that misses its tab.
+#[test]
+fn a_drag_over_a_guest_table_copies_tabs_and_lines() {
+    let files = GuestFiles::write("guest_table_copy", 1);
+    fs::write(&files.paths[0], pack_guest("paragraph", &TEST_KEY)).unwrap();
+    let view = View::open_file(&files.paths[0], "/#table_title", &build_idle_client()).unwrap();
+    let mut shell = Shell::new(view);
+    shell.fonts = HostFonts::with_empty_system();
+    shell.render_opening_frame(1280, 800);
+    let mut buffers = FrameBuffers::new();
+    for _ in 0..2 {
+        buffers.draw_at(&mut shell, 1280, 800);
+    }
+    let solver = shell.view(0).solver();
+    let table = find_view_element(shell.view(0), id("table"));
+    let [from, to] = [table + 2, table + 9].map(|index| {
+        let rect = solver.calculate_content_rect(index);
+        [rect.min_x, rect.max_x].map(|x| PhysicalPosition::new(f64::from(x), f64::from(rect.min_y + 4)))
+    });
+    shell.apply_pointer_move(from[0]);
+    press_left(&mut shell);
+    buffers.draw_at(&mut shell, 1280, 800);
+    shell.apply_pointer_move(to[1]);
+    buffers.draw_at(&mut shell, 1280, 800);
+    assert!(release_left(&mut shell));
+    let copied = shell.collect_text_to_copy();
+    let rows = "File\tSize\nnak.exe\t9 MB\nThe notes of every meeting.md\t2 KB";
+    assert_eq!(copied.as_deref(), Some(rows));
 }
 
 // Catches a drag past an edge of a field that scrolls nothing once the pointer rests, jumps to the caret on a
@@ -6454,13 +6526,9 @@ fn a_job_out_since_an_earlier_frame_holds_up_no_frame_and_a_fast_pane_lands_besi
     let rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, rect, false, 0);
     let mut timings = FrameTimings::default();
-    let _out_job = shell.view_mut(0).dispatch_render(
-        context,
-        false,
-        &SettingsState::default(),
-        &mut DeterministicAtlas::default(),
-        &mut timings,
-    );
+    let _out_job = shell
+        .view_mut(0)
+        .dispatch_render(context, false, &SettingsState::default(), &mut timings);
     for index in 0..2 {
         shell.view_mut(index).input.pending_click = Some(0);
     }
@@ -6568,13 +6636,9 @@ fn a_job_that_comes_back_inside_the_wait_of_another_pane_sends_its_waiting_click
     let rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, rect, false, 0);
     let mut timings = FrameTimings::default();
-    let out_job = shell.view_mut(0).dispatch_render(
-        context,
-        false,
-        &SettingsState::default(),
-        &mut DeterministicAtlas::default(),
-        &mut timings,
-    );
+    let out_job = shell
+        .view_mut(0)
+        .dispatch_render(context, false, &SettingsState::default(), &mut timings);
     let mut out_job = out_job.expect("a guest View hands out a job");
     shell.view_mut(0).input.pending_click = Some(0);
     out_job.run();
@@ -6699,13 +6763,7 @@ fn a_view_that_hides_with_its_job_out_or_stored_takes_the_job_and_sends_its_hidd
         let mut timings = FrameTimings::default();
         let settings = SettingsState::default();
         let view = shell.view_mut(0);
-        let job = view.dispatch_render(
-            context,
-            false,
-            &settings,
-            &mut DeterministicAtlas::default(),
-            &mut timings,
-        );
+        let job = view.dispatch_render(context, false, &settings, &mut timings);
         shell.workers.send_job(job.expect("a guest View hands out a job"));
     };
     send_job(&mut shell);
@@ -8503,13 +8561,9 @@ fn an_opening_frame_out_past_the_deadline_holds_up_one_frame_after_its_handler()
     let rect = shell.calculate_view_rects()[0];
     let context = shell.build_frame_context(0, rect, false, 0);
     let mut timings = FrameTimings::default();
-    let _out_job = shell.view_mut(0).dispatch_render(
-        context,
-        true,
-        &SettingsState::default(),
-        &mut DeterministicAtlas::default(),
-        &mut timings,
-    );
+    let _out_job = shell
+        .view_mut(0)
+        .dispatch_render(context, true, &SettingsState::default(), &mut timings);
     shell.awaits_opening_frames = true;
     shell.set_render_deadlines(Some(Duration::ZERO));
     buffers.draw(&mut shell);
@@ -8601,13 +8655,9 @@ fn a_frame_that_waits_to_its_deadline_leaves_the_wait_out_of_the_next_deadline()
     let rect = shell.calculate_view_rects()[1];
     let context = shell.build_frame_context(1, rect, false, 0);
     let mut timings = FrameTimings::default();
-    let _out_job = shell.view_mut(1).dispatch_render(
-        context,
-        true,
-        &SettingsState::default(),
-        &mut DeterministicAtlas::default(),
-        &mut timings,
-    );
+    let _out_job = shell
+        .view_mut(1)
+        .dispatch_render(context, true, &SettingsState::default(), &mut timings);
     shell.awaits_opening_frames = true;
     let [waited, frame, period] = [5_000, 6_000, 16_667].map(Duration::from_micros);
     shell.set_render_deadlines(Some(waited));

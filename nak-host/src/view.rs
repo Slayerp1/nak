@@ -22,9 +22,8 @@ use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::{
-    CapturedFrame, CaretTarget, ClipRect, FocusedField, FontMetrics, HeaderOutput, LayoutError, LayoutSolveResult,
-    LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection, TooltipTrigger, capture_header_output,
-    capture_panic_lines,
+    CapturedFrame, CaretTarget, ClipRect, FocusedField, HeaderOutput, LayoutError, LayoutSolveResult, LayoutSolver,
+    ScrollContainer, SqeList, TargetSolve, TextSelection, TooltipTrigger, capture_header_output, capture_panic_lines,
 };
 use crate::link::{escape_target, resolve_route};
 use crate::local_files::{
@@ -1591,7 +1590,6 @@ impl View {
         mut context: FrameContext,
         is_opening: bool,
         settings: &SettingsState,
-        metrics: &mut impl FontMetrics,
         timings: &mut FrameTimings,
     ) -> Option<RenderJob> {
         let started = Instant::now();
@@ -1602,7 +1600,7 @@ impl View {
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
             ViewSource::Page(_) | ViewSource::Catalog(_) => {
-                self.build_page(settings, metrics);
+                self.build_page(settings);
                 record_host_frame(timings, started);
                 return None;
             }
@@ -1792,11 +1790,11 @@ impl View {
         Some(job)
     }
 
-    pub fn build_page(&mut self, settings: &SettingsState, metrics: &mut impl FontMetrics) {
+    pub fn build_page(&mut self, settings: &SettingsState) {
         match self.source {
             ViewSource::Page(_) => self.write_host_frame(|source, ui| {
                 if let ViewSource::Page(page) = source {
-                    page.build(ui, settings, metrics);
+                    page.build(ui, settings);
                 }
             }),
             ViewSource::Catalog(_) => self.write_catalog_frame(),
@@ -2596,7 +2594,6 @@ impl View {
         context: FrameContext,
         environment: &HostEnvironment,
         settings: &SettingsState,
-        metrics: &mut impl FontMetrics,
     ) -> Option<RenderJob> {
         let pending = self.pending_load.as_mut()?;
         let staged = pending.staged.as_mut()?;
@@ -2608,7 +2605,7 @@ impl View {
             staged.start_guest_input(environment);
         }
         let timings = &mut FrameTimings::default();
-        staged.dispatch_render(context, is_opening, settings, metrics, timings)
+        staged.dispatch_render(context, is_opening, settings, timings)
     }
 
     pub fn staged(&self) -> Option<&Self> {
@@ -2943,10 +2940,9 @@ impl View {
         context: FrameContext,
         is_opening: bool,
         settings: &SettingsState,
-        metrics: &mut impl FontMetrics,
         timings: &mut FrameTimings,
     ) {
-        if let Some(mut job) = self.dispatch_render(context, is_opening, settings, metrics, timings) {
+        if let Some(mut job) = self.dispatch_render(context, is_opening, settings, timings) {
             job.may_hold = false;
             let job = self.run_inline_job(job);
             self.adopt_render(job, None, timings);

@@ -17,7 +17,6 @@ use crate::encoded_images::tests::{PNG, build_dnl_jpeg, encode_png};
 use crate::encoded_images::{BrokenImage, EncodedId, EncodedPicture, IMAGE_CLOCK, parse_header};
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
-use crate::layout::DeterministicAtlas;
 use crate::layout::tests::{
     PATH_RECORD, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_LIST_H, VIRTUAL_PAGE, VIRTUAL_ROW_ESTIMATE,
     VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame, build_path_picture, capture_host_frame, collect_dot_colors,
@@ -238,7 +237,7 @@ pub(crate) fn open_catalog_view(address: &str, apps: Vec<CatalogApp>, pins: &mut
         publisher: PublisherChain::from_chain(publisher, None),
     };
     assert!(view.complete_load(Ok(Fetched::Catalog(catalog)), pins, false));
-    view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+    view.build_page(&SettingsState::default());
     view
 }
 
@@ -398,9 +397,7 @@ impl View {
     }
 
     pub(crate) fn render(&mut self, context: FrameContext, timings: &mut FrameTimings) {
-        let settings = SettingsState::default();
-        let atlas = &mut DeterministicAtlas::default();
-        self.render_without_hold(context, false, &settings, atlas, timings);
+        self.render_without_hold(context, false, &SettingsState::default(), timings);
     }
 
     pub(crate) fn collect_picture_sizes(&self) -> Vec<u32> {
@@ -683,7 +680,6 @@ fn an_animating_view_stays_slow_for_its_count_of_fast_jobs_and_any_other_view_fo
                     FrameContext::default(),
                     is_opening,
                     &SettingsState::default(),
-                    &mut DeterministicAtlas::default(),
                     &mut timings,
                 )
                 .expect("a guest View that holds its instance hands out a job");
@@ -730,13 +726,7 @@ fn an_animating_view_is_slow_past_the_rest_of_the_next_refresh_and_any_other_vie
         let mut timings = FrameTimings::default();
         view.render(FrameContext::default(), &mut timings);
         let mut job = view
-            .dispatch_render(
-                FrameContext::default(),
-                false,
-                &SettingsState::default(),
-                &mut DeterministicAtlas::default(),
-                &mut timings,
-            )
+            .dispatch_render(FrameContext::default(), false, &SettingsState::default(), &mut timings)
             .expect("a guest View that holds its instance hands out a job");
         job.run();
         job.cost_us = 1_650.0;
@@ -798,13 +788,7 @@ fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_eit
             let passed = view.solver.elements().to_vec();
             view.replace_guest_instance(image);
             let mut job = view
-                .dispatch_render(
-                    FrameContext::default(),
-                    false,
-                    &SettingsState::default(),
-                    &mut DeterministicAtlas::default(),
-                    &mut timings,
-                )
+                .dispatch_render(FrameContext::default(), false, &SettingsState::default(), &mut timings)
                 .expect("a guest View that holds its instance hands out a job");
             if runs_inline {
                 job = view.run_inline_job(job);
@@ -848,13 +832,7 @@ fn an_inline_job_leaves_the_spare_frame_unwritten_and_a_worker_job_leaves_the_la
     assert!(view.element_count() > 0);
     assert_eq!(count_spare_elements(&mut view), 0);
     let mut job = view
-        .dispatch_render(
-            FrameContext::default(),
-            false,
-            &SettingsState::default(),
-            &mut DeterministicAtlas::default(),
-            &mut timings,
-        )
+        .dispatch_render(FrameContext::default(), false, &SettingsState::default(), &mut timings)
         .expect("a guest View that holds its instance hands out a job");
     job.run();
     view.adopt_render(job, None, &mut timings);
@@ -1073,7 +1051,6 @@ fn every_frame_of_a_remote_guest_carries_its_route_between_the_watches_and_the_e
                 FrameContext::default(),
                 is_opening,
                 &SettingsState::default(),
-                &mut DeterministicAtlas::default(),
                 &mut timings,
             )
             .expect("a guest View that holds its instance hands out a job");
@@ -1099,14 +1076,8 @@ fn a_route_change_reaches_the_guest_in_the_next_frame_and_an_older_job_leaves_it
     let mut timings = FrameTimings::default();
     let settings = SettingsState::default();
     let mut dispatch = |view: &mut View| {
-        view.dispatch_render(
-            FrameContext::default(),
-            false,
-            &settings,
-            &mut DeterministicAtlas::default(),
-            &mut timings,
-        )
-        .expect("a guest View that holds its instance hands out a job")
+        view.dispatch_render(FrameContext::default(), false, &settings, &mut timings)
+            .expect("a guest View that holds its instance hands out a job")
     };
     let move_to = |view: &mut View, address: &str| {
         let remote = RemoteAddress::parse(address).unwrap();
@@ -2004,7 +1975,6 @@ fn the_first_frame_of_an_instance_tells_a_route_change_made_before_it() {
                 FrameContext::default(),
                 true,
                 &SettingsState::default(),
-                &mut DeterministicAtlas::default(),
                 &mut FrameTimings::default(),
             )
             .expect("a guest View that holds its instance hands out a job");
@@ -2030,7 +2000,6 @@ fn the_first_frame_of_an_instance_tells_a_route_change_made_before_it() {
             FrameContext::default(),
             true,
             &SettingsState::default(),
-            &mut DeterministicAtlas::default(),
             &mut FrameTimings::default(),
         )
         .expect("a guest View that holds its instance hands out a job");
@@ -3426,12 +3395,12 @@ fn the_splice_of_an_edit_starts_and_ends_on_character_boundaries_and_goes_in_par
 fn a_page_built_again_keeps_the_ring_on_its_element() {
     let mut view = View::from_page(HostPage::Settings);
     let settings = SettingsState::default();
-    view.build_page(&settings, &mut DeterministicAtlas::default());
+    view.build_page(&settings);
     let solver = view.solver();
     let first = solver.find_next_focus(0, false).unwrap();
     view.show_keyboard_focus(first);
     view.focus_ring_index = Some(0);
-    view.build_page(&settings, &mut DeterministicAtlas::default());
+    view.build_page(&settings);
     assert_eq!(view.focus_ring_index, view.solver().find_focusable_index(first));
     assert!(view.focus_ring_index.is_some());
 }
@@ -3770,13 +3739,7 @@ fn the_scale_of_every_frame_comes_from_the_host() {
     let mut view = open_image(build_rescaling_frame_image(&[root, card], 3000));
     view.set_scale(1250);
     let mut job = view
-        .dispatch_render(
-            scaled,
-            false,
-            &SettingsState::default(),
-            &mut DeterministicAtlas::default(),
-            &mut timings,
-        )
+        .dispatch_render(scaled, false, &SettingsState::default(), &mut timings)
         .expect("a guest View that holds its instance hands out a job");
     job.run();
     assert_eq!(job.frame.scale_permille(), 1250);
@@ -4570,13 +4533,7 @@ fn a_job_that_a_hidden_view_adopts_leaves_its_inline_levels_out() {
     let mut view = open_image(build_picture_frame_image(&[root, rodata_picture], &[], PNG));
     let mut timings = FrameTimings::default();
     let settings = SettingsState::default();
-    let job = view.dispatch_render(
-        build_picture_context(),
-        false,
-        &settings,
-        &mut DeterministicAtlas::default(),
-        &mut timings,
-    );
+    let job = view.dispatch_render(build_picture_context(), false, &settings, &mut timings);
     let job = view.run_inline_job(job.unwrap());
     view.set_hidden(true);
     view.adopt_render(job, None, &mut timings);
@@ -4799,7 +4756,6 @@ fn run_holding_context(view: &mut View, context: FrameContext, is_opening: bool,
             context,
             is_opening,
             &SettingsState::default(),
-            &mut DeterministicAtlas::default(),
             &mut FrameTimings::default(),
         )
         .expect("a guest View that holds its instance hands out a job");
@@ -5312,7 +5268,7 @@ fn a_catalog_of_newer_apps_only_counts_them_and_does_not_tell_of_an_empty_server
         publisher: PublisherChain::from_chain(nak_pack::derive_pubkey(&TEST_KEY), None),
     };
     assert!(view.complete_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
-    view.build_page(&SettingsState::default(), &mut DeterministicAtlas::default());
+    view.build_page(&SettingsState::default());
     assert!(has_page_text(
         &view,
         "2 apps on this server require a newer version of nak"
@@ -5666,13 +5622,7 @@ fn a_throttle_during_a_hold_drops_what_the_held_frame_asked_for() {
                 ..FrameContext::default()
             };
             let job = view
-                .dispatch_render(
-                    context,
-                    false,
-                    &SettingsState::default(),
-                    &mut DeterministicAtlas::default(),
-                    &mut FrameTimings::default(),
-                )
+                .dispatch_render(context, false, &SettingsState::default(), &mut FrameTimings::default())
                 .unwrap();
             let job = view.run_inline_job(job);
             view.throttle();
@@ -5723,13 +5673,7 @@ fn a_route_change_starts_the_hold_again_and_drops_what_the_old_page_asked_for() 
         ..FrameContext::default()
     };
     let job = view
-        .dispatch_render(
-            context,
-            false,
-            &settings,
-            &mut DeterministicAtlas::default(),
-            &mut FrameTimings::default(),
-        )
+        .dispatch_render(context, false, &settings, &mut FrameTimings::default())
         .unwrap();
     host_route(&mut view, "/later");
     let job = view.run_inline_job(job);
@@ -5900,14 +5844,8 @@ fn read_job_route(job: &RenderJob) -> &[u8] {
 fn dispatch_routed_job(view: &mut View) -> RenderJob {
     let settings = SettingsState::default();
     let mut timings = FrameTimings::default();
-    view.dispatch_render(
-        FrameContext::default(),
-        false,
-        &settings,
-        &mut DeterministicAtlas::default(),
-        &mut timings,
-    )
-    .expect("a guest View that holds its instance hands out a job")
+    view.dispatch_render(FrameContext::default(), false, &settings, &mut timings)
+        .expect("a guest View that holds its instance hands out a job")
 }
 
 fn adopt_routed_job(view: &mut View, mut job: RenderJob) {

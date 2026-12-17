@@ -12970,7 +12970,7 @@ fn every_page_of_the_host_passes_the_check_of_the_scroll_ids() {
         HostPage::Updates,
     ] {
         let mut ui = solver.begin_host_frame(0);
-        page.build(&mut ui, &settings, &mut DeterministicAtlas::default());
+        page.build(&mut ui, &settings);
         assert!(solver.find_root_scroll().is_some());
         assert_eq!(solver.frame.validate_scroll_ids(), Ok(()));
     }
@@ -15758,25 +15758,6 @@ fn a_weighted_row_keeps_its_proportions_at_another_scale() {
     assert!((middle - 2 * first).abs() <= 2, "{first} {middle}");
 }
 
-// Catches Pass 0 rejecting `CONTAINER_PARAGRAPH` or accepting the next undefined container mode
-#[test]
-fn pass0_accepts_paragraph_mode_and_rejects_next_mode() {
-    let mut arena = TestArena::new();
-    let mut solver = LayoutSolver::new();
-    let root = |mode: u32| UiElement {
-        layout_flags: mode,
-        ..build_column_root()
-    };
-    assert!(arena.capture(&mut solver, &[root(CONTAINER_PARAGRAPH)], 0).is_ok());
-    assert_eq!(
-        arena.capture(&mut solver, &[root(CONTAINER_PARAGRAPH + 1)], 0),
-        Err(LayoutError::UnsupportedLayoutFlags {
-            index: 0,
-            flags: CONTAINER_PARAGRAPH + 1,
-        })
-    );
-}
-
 fn write_card_grid(solver: &mut LayoutSolver, card: Style<Ext>) {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
@@ -16050,13 +16031,16 @@ fn a_side_takes_the_place_of_the_horizontal_alignment_in_every_container_mode() 
     let mut arena = TestArena::new();
     let rodata = arena.layout.rodata_offset;
     arena.write_bytes(rodata, TEXT);
-    for mode in CONTAINER_COL..=CONTAINER_PARAGRAPH {
-        let [horizontal, vertical] = if mode == CONTAINER_COL {
+    for mode in CONTAINER_COL..=CONTAINER_TABLE {
+        let [horizontal, vertical] = if matches!(mode, CONTAINER_COL | CONTAINER_TABLE) {
             [CROSS_ALIGN_SHIFT, MAIN_ALIGN_SHIFT]
         } else {
             [MAIN_ALIGN_SHIFT, CROSS_ALIGN_SHIFT]
         };
         for has_text in [false, true] {
+            if has_text && mode == CONTAINER_TABLE {
+                continue;
+            }
             let mut solve = |align: u32, side: u8| {
                 let holder = UiElement {
                     parent_index: 0,

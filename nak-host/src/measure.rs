@@ -29,8 +29,8 @@ use crate::text_edit::TextEdit;
 use crate::view::tests::create_test_instance;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::element::{
-    CONTAINER_COL, CONTAINER_ROW, DIR_AUTO, HEADING_LEVEL_SHIFT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, ROLE_LINK, UiElement,
+    CONTAINER_COL, CONTAINER_ROW, CONTAINER_TABLE, DIR_AUTO, HEADING_LEVEL_SHIFT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, ROLE_LINK, UiElement,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice};
 use nak_abi::nak_file::{NakHeader, SectionLayout};
@@ -82,6 +82,10 @@ const TABLE_CELL_W: u16 = 160;
 const TABLE_CELL_H: u16 = 32;
 const TABLE_ID_NAME: &str = "table";
 const TABLE_SCROLLS_PX: [[i32; 2]; 2] = [[480, 3200], [520, 3240]];
+const LONG_TABLE_ROWS: usize = 10_000;
+const LONG_TABLE_COLUMNS: usize = 5;
+const TEXT_TABLE_ROWS: usize = PARAGRAPH_PAGE_BYTES / (5 * PARAGRAPH_SENTENCE.len());
+const PLAIN_CELL: [&str; LONG_TABLE_COLUMNS] = ["nak_host", "layout.rs", "0.2 ms", "a few words", "ready"];
 const LONG_LIST_ROWS: usize = 10_000;
 const LONG_LIST_BOX_H: u16 = 600;
 const LONG_LIST_ID_NAME: &str = "long_list";
@@ -422,6 +426,27 @@ fn build_paragraph_page() -> LayoutSolver {
                 }
             });
         }
+    });
+    solver
+}
+
+fn build_text_table(rows: usize, cells: [&str; LONG_TABLE_COLUMNS]) -> LayoutSolver {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let cell = Style::new().font_size(PARAGRAPH_FONT_PX).pad_xy(13, 6);
+    ui.container(ui.style_page(), |ui| {
+        ui.container(Style::new().expand_w().scroll_x().id(id(TABLE_ID_NAME)), |ui| {
+            ui.table(Style::new().expand_w(), |ui| {
+                for _ in 0..rows {
+                    ui.row(Style::new(), |ui| {
+                        ui.span(cell.expand_w(), cells[0]);
+                        for text in &cells[1..] {
+                            ui.span(cell, *text);
+                        }
+                    });
+                }
+            });
+        });
     });
     solver
 }
@@ -1276,6 +1301,79 @@ fn measure_scroll_table_solve() {
     let name =
         format!("a table of {TABLE_ROWS} rows of {TABLE_COLUMNS} cells under scroll_x, Passes 1..4, {VIEW_W} px, top");
     measure_fresh_solve(&name, solver, VIEW_W, 0, POINTER_OUTSIDE, MEASURED_DASHBOARD_FRAMES);
+}
+
+#[test]
+#[ignore]
+fn measure_scroll_table_with_shared_columns_solve() {
+    let mut elements = build_scroll_table();
+    let table = elements
+        .iter()
+        .position(|element| element.id == item_id(TABLE_ID_NAME, 0))
+        .unwrap();
+    elements[table].layout_flags |= CONTAINER_TABLE;
+    let mut solver = LayoutSolver::new();
+    TestArena::new().capture(&mut solver, &elements, 0).unwrap();
+    measure_fresh_solve(
+        &format!("{TABLE_ROWS} rows of {TABLE_COLUMNS} set cells as a table, Passes 1..4, {VIEW_W} px, top"),
+        solver,
+        VIEW_W,
+        0,
+        POINTER_OUTSIDE,
+        MEASURED_DASHBOARD_FRAMES,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_long_table_solve_at_the_top() {
+    for view_w in [VIEW_W, NARROW_VIEW_W / 3] {
+        measure_fresh_solve(
+            &format!("table of {LONG_TABLE_ROWS} rows, Passes 1..4, {view_w} px, top"),
+            build_text_table(LONG_TABLE_ROWS, PLAIN_CELL),
+            view_w,
+            0,
+            POINTER_OUTSIDE,
+            MEASURED_DASHBOARD_FRAMES,
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn measure_long_table_solve_again_one_pixel_narrower() {
+    measure_solve_again(
+        &format!("table of {LONG_TABLE_ROWS} rows, Passes 2..4, 1280 and 1279 px, top"),
+        build_text_table(LONG_TABLE_ROWS, PLAIN_CELL),
+        [VIEW_W, VIEW_W - 1],
+        [0, 0],
+        POINTERS_OUTSIDE,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_long_table_solve_again_at_another_scroll() {
+    measure_solve_again(
+        &format!("table of {LONG_TABLE_ROWS} rows, place and emit, 1280 px, top and middle"),
+        build_text_table(LONG_TABLE_ROWS, PLAIN_CELL),
+        [VIEW_W, VIEW_W],
+        [0, DASHBOARD_SCROLLED_SHARE],
+        POINTERS_OUTSIDE,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_text_table_solve_at_the_top() {
+    measure_fresh_solve(
+        "1 MB of text in one table, Passes 1..4, 1280 px, top",
+        build_text_table(TEXT_TABLE_ROWS, [PARAGRAPH_SENTENCE; LONG_TABLE_COLUMNS]),
+        VIEW_W,
+        0,
+        POINTER_OUTSIDE,
+        MEASURED_DASHBOARD_FRAMES,
+    );
 }
 
 #[test]

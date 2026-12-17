@@ -1573,6 +1573,52 @@ fn texts_flow_only_directly_inside_a_paragraph_and_boxes_stay_boxes() {
     assert_eq!(kinds, expected);
 }
 
+// Catches paragraphs turning `\r` before `\n` into an empty line after overflowing spaces, leaving `\r` inside a drawn
+// line, or letting `\r` consume a padded run's pending left padding (including across a run split).
+#[test]
+fn a_paragraph_lays_out_windows_line_ends_as_plain_ones() {
+    let mut solver = LayoutSolver::new();
+    let style = Style::new().font_size(13);
+    let mut solve = |texts: [&str; 2], line_end: &str| {
+        let texts = texts.map(|text| text.replace('\n', line_end));
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new(), |ui| {
+            for width in [Style::new(), Style::new().w(60)] {
+                ui.paragraph(width, |ui| {
+                    ui.text(style, &texts[0]);
+                    ui.text(style.pad_xy(20, 0), &texts[1]);
+                });
+            }
+        });
+        solve_at(&mut solver, 400, 0);
+        let metrics = &mut DeterministicFonts::default().metrics;
+        let word_w = solver.measure_paragraph_word_w(PARAGRAPH_INDEX, metrics);
+        let roots = [PARAGRAPH_INDEX, PARAGRAPH_INDEX + 3];
+        let rects = roots.map(|root| solver.node_rect(root));
+        let lines = roots.map(|root| {
+            let lines = collect_solved_lines(&solver, root).into_iter();
+            let texts = lines.map(|line| {
+                let fragments = line.fragments.into_iter();
+                let drawn: String = fragments
+                    .map(|fragment| solver.element_text(fragment.node)[fragment.bytes].to_owned())
+                    .collect();
+                (line.top, drawn)
+            });
+            texts.collect::<Vec<_>>()
+        });
+        (word_w, rects.map(|rect| [rect.w, rect.h]), lines)
+    };
+    for texts in [
+        ["word            \nnext", "run"],
+        ["a\n\nb", "c            \n"],
+        ["a", "\nword"],
+    ] {
+        assert_eq!(solve(texts, "\r\n"), solve(texts, "\n"), "{texts:?}");
+    }
+    let [split, plain] = ["word            \r", "word            "].map(|text| solve([text, "\nnext"], "\n").1);
+    assert_eq!(split, plain);
+}
+
 // Catches paragraph line breaking diverging from wrapped `ui.text` or breaking at run boundaries.
 #[test]
 fn single_font_paragraph_matches_wrapped_text_across_run_splits() {

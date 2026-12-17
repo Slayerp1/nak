@@ -84,6 +84,7 @@ const MAX_FALLBACK_FONTS: usize = NO_FONT_SLOT as usize - 1;
 const MAX_QUERIES_PER_BLOCK: u8 = 4;
 const EMBOLDEN_EM_FRACTION: i32 = 24;
 const UNITS_PER_PX_26_6: i32 = 64;
+const TAB_SPACES: i32 = 4;
 const FIXED_TO_26_6_SHIFT: u32 = 16 - UNITS_PER_PX_26_6.trailing_zeros();
 const GLYPH_TABLE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 const GLYPH_TABLE_BYTES: usize = size_of::<GlyphTable>();
@@ -346,10 +347,12 @@ impl AdvanceTable {
             .advance_width(GlyphId::NOTDEF)
             .unwrap_or_default();
         let notdef = scale_advance(scale, notdef_units as i32);
-        let ascii = match find_face_units(font_size, 0) {
+        let mut ascii = match find_face_units(font_size, 0) {
             Some(units) => array::from_fn(|index| scale_advance(scale, units[index])),
             None => [notdef; BLOCK_CODEPOINTS],
         };
+        ascii[usize::from(b'\t')] = TAB_SPACES * ascii[usize::from(b' ')];
+        ascii[usize::from(b'\r')] = 0;
         Box::new(Self {
             ascii,
             blocks: Vec::new(),
@@ -888,6 +891,8 @@ impl GlyphBaker {
     ) -> Option<GlyphBitmap> {
         let offset = Vector::new(f32::from(phase) * PHASE_STEP_PX, 0.0);
         let px = font_size & FONT_PX_MASK;
+        // A tab and a `\r` have no ink, as a space, while most faces lack both and would draw the box of `.notdef`
+        let ch = if matches!(ch, '\t' | '\r') { ' ' } else { ch };
         let codepoint = u32::from(ch);
         if let Some(&(_, path)) = ICONS.get(codepoint.wrapping_sub(ICON_FIRST) as usize) {
             let em = f32::from(px);
@@ -1639,6 +1644,7 @@ mod tests {
             let face = read_face(face_bits);
             let charmap = face.font.charmap();
             let codepoints: Vec<u32> = (charmap.mappings().map(|(codepoint, _)| codepoint))
+                .filter(|&codepoint| codepoint != u32::from('\r'))
                 .chain(ICON_FIRST..ICON_FIRST + HOST_ICON_COUNT)
                 .chain([0x4E00, 0xE0001, 0x10FFFF])
                 .collect();
@@ -2182,6 +2188,29 @@ mod tests {
             }
         }
         assert_eq!(queries.get(), 0);
+    }
+
+    // Catches a tab or a `\r` that draws the tofu of the face, a tab with the advance of one space, and a `\r` that moves
+    // the text after it, at a fractional size too
+    #[test]
+    fn a_tab_is_four_empty_spaces_and_a_carriage_return_has_no_width_in_every_face() {
+        let mut glyphs = BakedGlyphs::with_system(create_empty_system());
+        for face in (0..FACE_COUNT as u16).map(|face| face << FACE_SHIFT) {
+            for px in [1, 13, 16, 300] {
+                let space = glyphs.measure(' ', face | px);
+                assert!(space > 0);
+                assert_eq!(glyphs.measure('\t', face | px), 4 * space);
+                assert_eq!(glyphs.measure('\r', face | px), 0);
+                for ch in ['\t', '\r'] {
+                    let (glyph, bitmap) = glyphs.bake(ch, face | px, 0).unwrap();
+                    assert_eq!((glyph.width, glyph.height, bitmap.len()), (0, 0, 0), "{ch:?} at {px}");
+                }
+            }
+            let size = glyphs.fonts.metrics.find_fractional_size(face | 13, 13 * 64 + 26);
+            let space = size.measure_advance_26_6(' ');
+            assert_eq!(size.measure_advance_26_6('\t'), 4 * space);
+            assert_eq!(size.measure_advance_26_6('\r'), 0);
+        }
     }
 
     // Catches a size whose block kept a codepoint unresolved before another size resolved it, which measures the -1 of

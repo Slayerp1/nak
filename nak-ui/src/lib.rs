@@ -474,7 +474,8 @@ impl<S: ElementSink> Ui<S> {
     /// final contents in every element, because the Host reads text bytes after `render()` returns.
     ///
     /// Text renders with embedded Inter and Cascadia Mono plus built-in `icon::*` glyphs, falling back to OS system
-    /// fonts for unsupported codepoints (missing glyphs render as empty boxes).
+    /// fonts for unsupported codepoints (missing glyphs render as empty boxes). A tab takes the width of four spaces, and
+    /// a `\r` takes none.
     ///
     /// Directly inside `paragraph`, a text flows with the lines around it. Outside one it is a single line, and
     /// `Style::wrap` breaks it at the width of its parent.
@@ -3028,8 +3029,8 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Draws the text in the monospace font, Cascadia Mono, where every character has the same advance. With `bold` and
-    /// `italic` it takes the bold and the italic of that font.
+    /// Draws the text in the monospace font, Cascadia Mono, where every character has the same advance. A tab has four of
+    /// them and a `\r` none. With `bold` and `italic` it takes the bold and the italic of that font.
     pub const fn mono(mut self) -> Self {
         self.element.font_size |= FONT_MONO;
         self

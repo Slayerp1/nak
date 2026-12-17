@@ -280,7 +280,8 @@ pub const DEFAULT_FONT_PX: u16 = 14;
 pub const FONT_BOLD: u16 = 1 << 10;
 /// Draws the text of an element italic.
 pub const FONT_ITALIC: u16 = 1 << 11;
-/// Draws the text of an element in the monospace font, where every character has the same advance.
+/// Draws the text of an element in the monospace font, where every character has the same advance. A tab has four of them
+/// and a `\r` none.
 pub const FONT_MONO: u16 = 1 << 12;
 /// Draws a line under every line of the text of an element, in its `text_color`.
 pub const FONT_UNDERLINE: u16 = 1 << 13;

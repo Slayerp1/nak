@@ -16,7 +16,7 @@ use super::{
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX};
 use crate::layout::table::INSIDE_TABLE;
 use crate::scroll::SCROLL_BITS;
-use crate::text_edit::{TextUnit, find_unit_range};
+use crate::text_edit::{TextUnit, find_next_char, find_unit_range};
 use nak_abi::element::{
     CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, EXT_CQ_LERP, EXT_OFFSET,
     EXT_SIZING, FONT_ELLIPSIS, FONT_PX_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_SCROLL_X, LAYOUT_TEXT_WRAP,
@@ -934,15 +934,25 @@ impl LayoutSolver {
         metrics: &mut impl FontMetrics,
     ) {
         let size = self.find_text_size(index, metrics);
+        // @PERF Letters pass a single compare. Testing for `\r` on every character slowed 200 code blocks by 5 %.
+        let last_break = if ENDS_AT_SPACES { ' ' } else { '\r' };
         for ch in self.frame_text(index).chars() {
-            if ENDS_AT_SPACES && matches!(ch, ' ' | '\n') {
-                // Pending left padding stays with the next word, matching line breaks here.
-                line.has_unit = false;
-            } else if ch == '\n' {
-                line.end();
-            } else {
-                line.add_unit(size.measure_advance_26_6(ch).into());
+            if ch <= last_break {
+                match ch {
+                    // Pending left padding stays with the next word, matching line breaks here.
+                    ' ' | '\n' if ENDS_AT_SPACES => {
+                        line.has_unit = false;
+                        continue;
+                    }
+                    '\n' => {
+                        line.end();
+                        continue;
+                    }
+                    '\r' => continue,
+                    _ => {}
+                }
             }
+            line.add_unit(size.measure_advance_26_6(ch).into());
         }
     }
 
@@ -1330,10 +1340,14 @@ impl LineBreaker<'_> {
             if self.fragments.len() == MAX_FRAGMENTS {
                 return;
             }
-            if bytes[cur] == b'\n' {
-                self.in_word = false;
-                self.end_line(self.space_cut.unwrap_or(self.pos_at(cur, 0)), self.pos_at(cur + 1, 0));
-                cur += 1;
+            // @PERF The `<= b'\r'` guard looks redundant, but removing it slowed the Greek paragraph probe by ~38 %.
+            if bytes[cur] <= b'\r' && matches!(bytes[cur], b'\n' | b'\r') {
+                let next = find_next_char(text, cur);
+                if bytes[next - 1] == b'\n' {
+                    self.in_word = false;
+                    self.end_line(self.space_cut.unwrap_or(self.pos_at(cur, 0)), self.pos_at(next, 0));
+                }
+                cur = next;
                 continue;
             }
             let ch = text[cur..].chars().next().unwrap_or_default();

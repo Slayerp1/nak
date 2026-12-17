@@ -10269,7 +10269,8 @@ fn spaces_past_the_edge_are_not_painted_or_counted_in_line_width() {
 
 // Catches End, an arrow and a press that stop before the spaces past the edge of a line, where the next typed letter
 // splits them, a step from a caret in those spaces that starts before the edge, an End that jumps over the spaces of a
-// break to the next line, a step from those that starts at the edge, and a double click that misses a line of such spaces.
+// break to the next line, a step from those that starts at the edge, a double click that misses a line of such spaces, and
+// an End or a press that lands between the two bytes of a Windows line end.
 #[test]
 fn keys_and_presses_at_line_end_land_after_overflowing_spaces() {
     let mut solver = LayoutSolver::new();
@@ -10283,9 +10284,16 @@ fn keys_and_presses_at_line_end_land_after_overflowing_spaces() {
     for inner_w in [60, 62, 66] {
         assert_eq!(move_caret(&mut solver, "mmmmm\nmmmmm   ", inner_w, 5, 1, None), 14);
         assert_eq!(move_caret(&mut solver, "mmmmm   \nmmmmm   ", inner_w, 17, -1, None), 8);
-        assert_eq!(move_caret(&mut solver, "mmmmm   ", inner_w, 2, 0, Some(i32::MAX)), 8);
-        let press = |picks| solver.find_input_byte_at(FIELD, 64, 10, picks, &mut { UNEVEN_METRICS });
-        assert_eq!([press(false), press(true)], [Some(8), Some(4)]);
+        for (text, end, last_char) in [
+            ("mmmmm   ", 8, 4),
+            ("mmmmm   \r\nm", 8, 4),
+            ("mm\r\nm", 2, 1),
+            ("mm\r", 3, 2),
+        ] {
+            assert_eq!(move_caret(&mut solver, text, inner_w, 2, 0, Some(i32::MAX)), end);
+            let press = |picks| solver.find_input_byte_at(FIELD, 64, 10, picks, &mut { UNEVEN_METRICS });
+            assert_eq!([press(false), press(true)], [Some(end), Some(last_char)]);
+        }
     }
     let narrow = format!("mmmmm   \n{}", "i".repeat(16));
     assert_eq!(move_caret(&mut solver, &narrow, 66, 7, 1, None), narrow.len());
@@ -10399,6 +10407,14 @@ fn a_text_without_wrap_cuts_each_paragraph_and_a_double_click_on_the_ellipsis_ta
     let text = solver.element_text(1);
     let word = crate::text_edit::find_unit_range(text, hit(5, true), crate::text_edit::TextUnit::Word);
     assert_eq!(&text[word], "abcdefghij");
+
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.text(style.h(24).ellipsis(), "abcdefghij\r\nklm\r\n")
+    });
+    assert_eq!(solve_drawn_glyphs(&mut solver, None, None).0, "abcd…");
+    let hit = solver.find_text_pos_at(50, 5, false, true, &mut DeterministicAtlas::default());
+    assert_eq!(hit.unwrap().pos.byte_offset, 14);
 }
 
 // Catches a text input with `FONT_ELLIPSIS` that draws its whole text while it lacks the focus, and a focused field that

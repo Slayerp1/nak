@@ -12,7 +12,7 @@ use crate::layout::{FocusedField, MASK_CHAR};
 use crate::scale::rescale_device_px;
 use crate::scroll::Glide;
 
-const WORD_SEPARATORS: [char; 10] = [' ', '\n', '\\', '/', '.', '#', '?', '=', '&', ':'];
+const WORD_SEPARATORS: [char; 12] = [' ', '\t', '\r', '\n', '\\', '/', '.', '#', '?', '=', '&', ':'];
 const HISTORY_BYTES: usize = 1 << 20;
 const TYPING_PAUSE: Duration = Duration::from_secs(1);
 
@@ -176,7 +176,7 @@ impl TextEdit {
             self.preedit.clear();
         }
         if keeps_text {
-            let len = self.text.floor_char_boundary(max_bytes);
+            let len = floor_line_end(&self.text, max_bytes);
             if len < self.text.len() {
                 self.text.truncate(len);
                 self.caret = self.caret.min(len);
@@ -186,13 +186,14 @@ impl TextEdit {
         } else if self.text != text {
             let after = &self.text[self.caret..];
             let prefix = common_char_prefix(&self.text[..self.caret], text);
-            self.caret = if !after.is_empty() && text[prefix..].ends_with(after) {
+            let caret = if !after.is_empty() && text[prefix..].ends_with(after) {
                 text.len() - after.len()
             } else {
-                text.floor_char_boundary(self.caret)
+                self.caret
             };
+            self.caret = floor_line_end(text, caret);
             self.text.replace_range(.., text);
-            self.anchor = self.anchor.map(|anchor| text.floor_char_boundary(anchor));
+            self.anchor = self.anchor.map(|anchor| floor_line_end(text, anchor));
             self.unit = TextUnit::Char;
             self.history = History::default();
         }
@@ -219,9 +220,9 @@ impl TextEdit {
         self.insert_with(typed, Some(EditKind::Typing));
     }
 
-    /// Keeps the line breaks of a field of many lines as `\n`, turns a tab and an inner line break of a field of one line into a
-    /// space, and drops the line breaks that end the text of one line and every other control character. A paste is one undo
-    /// edit.
+    /// Keeps the tabs and the line breaks of a field of many lines, the breaks as `\n`. In a field of one line a tab and an
+    /// inner line break become a space, and the line breaks at the end of the text go. Every other control character is
+    /// dropped. A paste is one undo edit.
     pub fn paste(&mut self, text: &str) {
         let kept = self.filter_pasted_text(text);
         self.insert_with(&kept, None);
@@ -297,7 +298,7 @@ impl TextEdit {
     }
 
     pub fn place_caret(&mut self, byte: usize, extends_selection: bool) {
-        let to = self.text.floor_char_boundary(byte);
+        let to = floor_line_end(&self.text, byte);
         self.move_caret(to, extends_selection);
     }
 
@@ -311,7 +312,7 @@ impl TextEdit {
     /// Places the caret at `drawn_byte` of the text the solver draws. A masked text selects a word as its whole line, so a
     /// double click and its drag never show where the spaces of a password are.
     pub fn place_caret_by_unit(&mut self, drawn_byte: usize, pressed_unit: Option<TextUnit>) {
-        let byte = self.text.floor_char_boundary(self.to_text_byte(drawn_byte));
+        let byte = floor_line_end(&self.text, self.to_text_byte(drawn_byte));
         let pressed_unit = pressed_unit.map(|unit| match unit {
             TextUnit::Word if self.is_masked => TextUnit::Line,
             unit => unit,
@@ -385,7 +386,7 @@ impl TextEdit {
         };
         (text.chars())
             .filter_map(|ch| match ch {
-                '\n' if is_multiline => Some(ch),
+                '\n' | '\t' if is_multiline => Some(ch),
                 '\n' | '\t' => Some(' '),
                 _ => (!ch.is_control()).then_some(ch),
             })
@@ -499,13 +500,13 @@ pub enum TextUnit {
 }
 
 pub fn find_unit_range(text: &str, byte: usize, unit: TextUnit) -> Range<usize> {
-    let byte = text.floor_char_boundary(byte);
+    let byte = floor_line_end(text, byte);
     match unit {
         TextUnit::Char => byte..byte,
         TextUnit::Line => {
             let start = text[..byte].rfind('\n').map_or(0, |index| index + 1);
             let end = text[byte..].find('\n').map_or(text.len(), |index| byte + index);
-            start..end
+            start..floor_line_end(text, end)
         }
         TextUnit::Word => {
             let Some(ch) = text[byte..].chars().next() else {
@@ -516,7 +517,7 @@ pub fn find_unit_range(text: &str, byte: usize, unit: TextUnit) -> Range<usize> 
             } else if is_gap_char(ch) {
                 is_gap_char
             } else {
-                return byte..byte + ch.len_utf8();
+                return byte..find_next_char(text, byte);
             };
             let start = text[..byte]
                 .char_indices()
@@ -530,6 +531,14 @@ pub fn find_unit_range(text: &str, byte: usize, unit: TextUnit) -> Range<usize> 
             start..end
         }
     }
+}
+
+pub fn find_next_char(text: &str, index: usize) -> usize {
+    let rest = &text[index..];
+    if rest.starts_with("\r\n") {
+        return index + 2;
+    }
+    rest.chars().next().map_or(index, |ch| index + ch.len_utf8())
 }
 
 pub fn extend_unit_selection<T: Ord + Copy>(origin: [T; 2], target: [T; 2]) -> [T; 2] {
@@ -622,15 +631,17 @@ fn is_word_char(ch: char) -> bool {
 }
 
 fn is_gap_char(ch: char) -> bool {
-    ch.is_whitespace() && ch != '\n'
+    ch.is_whitespace() && !matches!(ch, '\r' | '\n')
+}
+
+// The last char boundary of `text` up to `byte` that does not split a Windows line end.
+fn floor_line_end(text: &str, byte: usize) -> usize {
+    let byte = text.floor_char_boundary(byte);
+    byte - usize::from(text[byte..].starts_with('\n') && text[..byte].ends_with('\r'))
 }
 
 fn find_previous_char(text: &str, index: usize) -> usize {
-    text[..index].char_indices().next_back().map_or(0, |(start, _)| start)
-}
-
-fn find_next_char(text: &str, index: usize) -> usize {
-    text[index..].chars().next().map_or(index, |ch| index + ch.len_utf8())
+    (text[..index].char_indices().next_back()).map_or(0, |(start, _)| floor_line_end(text, start))
 }
 
 fn find_text_start(_text: &str, _index: usize) -> usize {
@@ -739,6 +750,37 @@ mod tests {
         assert_eq!(edit.caret, 16);
     }
 
+    // Catches a caret landing between `\r` and `\n` (where typing would leave a lone `\r` in a line), word moves stopping
+    // on blank Windows lines, and guest text sync or capacity truncation splitting `\r\n`.
+    #[test]
+    fn a_windows_line_end_is_one_character_for_the_caret() {
+        let text = "ab  \r\n\r\ncd";
+        assert_eq!([6, 8].map(|at| find_previous_char(text, at)), [4, 6]);
+        assert_eq!([4, 6].map(|at| find_next_char(text, at)), [6, 8]);
+        assert_eq!([find_word_start(text, 8), find_next_word_start(text, 0)], [0, 8]);
+        let words = [3, 5, 6].map(|byte| find_unit_range(text, byte, TextUnit::Word));
+        assert_eq!(words, [2..4, 4..6, 6..8]);
+        let lines = [1, 6, 9].map(|byte| find_unit_range(text, byte, TextUnit::Line));
+        assert_eq!(lines, [0..4, 6..6, 8..10]);
+
+        let mut edit = TextEdit::new(text, usize::MAX, true, false);
+        edit.place_caret(5, false);
+        assert_eq!(edit.caret, 4);
+        edit.place_caret_by_unit(7, Some(TextUnit::Char));
+        assert_eq!(edit.caret, 6);
+
+        for (caret, written) in [(1, "a\r\nb"), (2, "a\r\nc")] {
+            let mut edit = TextEdit::new("a\nb", usize::MAX, true, false);
+            edit.place_caret(2, false);
+            edit.place_caret(caret, true);
+            edit.sync(written, usize::MAX, true, false, false);
+            assert_eq!((edit.caret, edit.anchor), (1, Some(1)), "{written:?}");
+        }
+        let mut cut = TextEdit::new("a\r\nb", usize::MAX, true, false);
+        cut.sync("", 2, true, false, true);
+        assert_eq!(cut.text, "a");
+    }
+
     // Catches an insertion that grows the guest buffer past its capacity or cuts a character in half, which Pass 0
     // rejects and fails the guest, a text the guest wrote that comes back to it as an edit, and a caret or anchor
     // left inside a character or past the end once the guest rewrites its buffer, and a paste that glues the words of
@@ -758,6 +800,19 @@ mod tests {
         assert_eq!((edit.caret, edit.anchor), (0, Some(3)));
         edit.paste("a\tb\r\nc\n");
         assert_eq!(edit.text, "a b c");
+    }
+
+    // Catches pasted code or a text of the IME that loses its tabs in a field of many lines, and a tab that a move by word
+    // takes as a letter
+    #[test]
+    fn a_field_of_many_lines_keeps_the_tabs_of_a_paste_and_a_move_by_word_stops_at_them() {
+        let mut edit = TextEdit::new("", usize::MAX, true, false);
+        edit.paste("if a {\r\n\tb\tcd\0\r\n}\r\n");
+        assert_eq!(edit.text, "if a {\n\tb\tcd\n}\n");
+        edit.apply_ime(&Ime::Commit("\tx".to_owned()));
+        assert!(edit.text.ends_with("}\n\tx"));
+        assert_eq!(find_word_start("b\tcd", 4), 2);
+        assert_eq!(find_next_word_start("b\tcd", 0), 2);
     }
 
     // Catches a password whose caret or anchor reach the solver as bytes of its text, a byte of the bullets that lands inside

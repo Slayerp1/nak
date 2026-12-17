@@ -29,6 +29,24 @@ fn an_app_that_sorts_a_large_list_in_its_second_frame_draws_the_sorted_list() {
     assert!(picture.pixels.iter().all(|pixel| *pixel == SORTED_COLOR));
 }
 
+// Catches missing-glyph boxes for tabs and Windows line ends, and spurious empty lines after overflowing spaces before
+// `\r\n`.
+#[test]
+fn a_file_with_tabs_and_windows_line_ends_draws_as_one_with_spaces_and_plain_line_ends() {
+    let folder = AppFolder::create("file-text", "file_text");
+    let draw = |text: &str| {
+        fs::write(folder.path.join("note.txt"), text).unwrap();
+        folder.write_screenshot().map(|picture| picture.pixels)
+    };
+    let first = "if ready {".to_owned() + &" ".repeat(400);
+    let Some(tabs) = draw(&(first.clone() + "\r\n\tstart()\r\n\t\twait\tnow\r\n}\r\n")) else {
+        return;
+    };
+    let spaces = draw(&(first + "\n    start()\n        wait    now\n}\n")).unwrap();
+    assert!(tabs == spaces);
+    assert!(tabs != draw("").unwrap());
+}
+
 struct AppFolder {
     path: PathBuf,
 }

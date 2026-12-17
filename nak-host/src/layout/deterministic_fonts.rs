@@ -4,7 +4,8 @@ use nak_abi::element::FONT_PX_MASK;
 pub(crate) type DeterministicFonts = Fonts<DeterministicAtlas, DeterministicAtlas>;
 
 /// Metrics and glyphs that follow the font size and are the same for every character, so a test computes its numbers
-/// by hand. As `FontMetrics` it is its own size, set by the last `find_size` or `find_fractional_size`.
+/// by hand. A tab is four characters wide and a `\r` has no width, as in the faces of the Host. As `FontMetrics` it is
+/// its own size, set by the last `find_size` or `find_fractional_size`.
 #[derive(Clone, Debug)]
 pub(crate) struct DeterministicAtlas {
     px_26_6: i32,
@@ -40,8 +41,13 @@ impl FontMetrics for DeterministicAtlas {
 }
 
 impl SizeMetrics for DeterministicAtlas {
-    fn measure_advance_26_6(&mut self, _ch: char) -> i32 {
-        (self.px_26_6 * 38) >> 6
+    fn measure_advance_26_6(&mut self, ch: char) -> i32 {
+        let chars = match ch {
+            '\t' => 4,
+            '\r' => 0,
+            _ => 1,
+        };
+        chars * ((self.px_26_6 * 38) >> 6)
     }
 
     fn ascent(&self) -> i32 {

@@ -1300,7 +1300,7 @@ fn a_copied_table_keeps_its_rows_and_columns() {
             ui.text(text, "a\ngroup");
             ui.row(Style::new(), |ui| ui.text(text, "short"));
             ui.row(Style::new(), |ui| {
-                ui.text(text, "a");
+                ui.text(text, "a\r\nb");
                 ui.aligned_rows(Style::new(), |ui| {
                     for value in ["x", "y"] {
                         ui.row(Style::new(), |ui| ui.text(text, value));
@@ -1326,7 +1326,7 @@ fn a_copied_table_keeps_its_rows_and_columns() {
         })
     };
     let last = solver.elements().len() - 1;
-    let whole = "caption\n\tJan\tFeb\nSales net\t\tone two\na\ngroup\nshort\na\tx y\nafter";
+    let whole = "caption\n\tJan\tFeb\nSales net\t\tone two\na\ngroup\nshort\na b\tx y\nafter";
     assert_eq!(copy(0, last).as_deref(), Some(whole));
     let first_row = find("caption") + 1;
     assert_eq!(copy(first_row, find("Feb")).as_deref(), Some("\tJan\tFeb"));

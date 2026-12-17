@@ -3001,7 +3001,7 @@ impl LayoutSolver {
             }
             let text = &self.element_text(i)[bytes];
             if is_in_cell && text.contains(['\n', '\t']) {
-                selected.push_str(&text.replace(['\n', '\t'], " "));
+                selected.push_str(&text.replace("\r\n", " ").replace(['\n', '\t'], " "));
             } else {
                 selected.push_str(text);
             }
@@ -7141,7 +7141,7 @@ impl ElementLine<'_> {
     fn find_byte_at(&self, size: &mut impl SizeMetrics, text: &str, x: i64, picks_glyph_cell: bool) -> usize {
         match self.ellipsis {
             Some(ellipsis) if x >= ellipsis.x && picks_glyph_cell => {
-                let hidden = text[..ellipsis.hidden_end].trim_end_matches('\n');
+                let hidden = text[..ellipsis.hidden_end].trim_end_matches(['\r', '\n']);
                 (hidden.char_indices().next_back()).map_or(self.byte_offset, |(index, _)| index)
             }
             Some(ellipsis) if x >= ellipsis.x => ellipsis.hidden_end,
@@ -9328,6 +9328,11 @@ fn for_each_text_line<'a, S: SizeMetrics>(
     for para in text.split('\n') {
         let para_start = para_offset;
         para_offset += para.len() + 1;
+        let para = if para_offset <= text.len() {
+            para.strip_suffix('\r').unwrap_or(para)
+        } else {
+            para
+        };
         let Some(limit_px) = max_width_px else {
             let pen_26_6: i64 = if need_width {
                 para.chars().map(|ch| i64::from(size.measure_advance_26_6(ch))).sum()
@@ -9434,7 +9439,7 @@ fn trim_trailing_spaces(
 // Those spaces belong to the line even when they did not fit on it.
 fn find_trailing_spaces_end(text: &str, line_end: usize) -> usize {
     let rest = text[line_end..].trim_start_matches(' ');
-    if rest.is_empty() || rest.starts_with('\n') {
+    if rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n") {
         text.len() - rest.len()
     } else {
         line_end

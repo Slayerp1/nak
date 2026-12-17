@@ -40,7 +40,6 @@ use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, build_test_image
 use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
 use crate::pipeline::{build_guests, filter_primitives, find_sticky_bar, read_guest_elf};
 use crate::renderer::{CLEAR_RGBA, ImageTable, MAX_DRAWN_BYTES, RING_SLOT_BYTES};
-use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
 use crate::sandbox::test_support::{
     DATA_PICTURE, NOP, TEST_KEY, TITLE_ADDRESS, add_asset_index_record, build_banded_frame_image,
     build_extended_frame_image, build_field_steps_image, build_filled_field_image,
@@ -69,7 +68,7 @@ use crate::view::tests::{
     open_rodata_picture_view, parse_public_remote, parse_public_remote_with_key,
 };
 use crate::view::{
-    GuestAddress, INDEX_ROW_OP, PIXEL_BUDGET_LINE, SLOW_REDRAW_JOBS, US_PER_SECOND, calculate_hot_frame_instructions,
+    GuestAddress, HOT_FRAME_INSTRUCTIONS, INDEX_ROW_OP, PIXEL_BUDGET_LINE, SLOW_REDRAW_JOBS, US_PER_SECOND,
 };
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
@@ -147,14 +146,12 @@ const MAX_STAGED_JOBS: usize = 16;
 const REDRAW_AT_US: u64 = 2_500;
 const REDRAW_WAKE: Duration = Duration::from_millis(3);
 const LATER_REDRAW_AT_US: u64 = 5_500;
-// Two instructions an iteration keep the render under MAX_FRAME_INSTRUCTIONS and out on a worker for milliseconds
+// Two instructions an iteration keep the render under HOT_FRAME_INSTRUCTIONS and out on a worker for milliseconds
 const SLOW_RENDER_ITERATIONS: u32 = 15_000_000;
 const LATER_REDRAW_WAKE: Duration = Duration::from_millis(6);
 const CLOCK_MARGIN: Duration = Duration::from_secs(3 * 60 * 60);
-// The counted loop runs two instructions per iteration, so this count lands each frame halfway between
-// the hot threshold and the limit
-const HOT_LOOP_ITERATIONS: u32 =
-    (calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS) + MAX_FRAME_INSTRUCTIONS) / 4;
+// The counted loop runs two instructions per iteration, so a frame of these runs 1.5 times the hot threshold
+const HOT_LOOP_ITERATIONS: u32 = HOT_FRAME_INSTRUCTIONS / 4 * 3;
 const THUMB_DRAG_PX: i32 = 100;
 const OFF_GRID_SCROLL_Y: i32 = 151;
 const HOVER_SCROLL_PX: i32 = 60;
@@ -607,11 +604,11 @@ fn a_lone_pane_runs_its_startup_frame_and_jit_jobs_on_the_main_thread_and_interp
         assert_eq!(shell.workers.count_workers(), 0);
         assert!(!shell.awaits_opening_frames && !shell.view(0).is_in_flight());
         shell.view_mut(0).input.pending_click = Some(0);
-        shell.devtools.timings.guest_fuel.instructions = 0;
+        shell.devtools.timings.guest_instructions = 0;
         buffers.draw(&mut shell);
         assert_eq!(shell.workers.count_workers(), usize::from(uses_interpreter));
         assert!(!shell.view(0).is_in_flight());
-        assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+        assert!(shell.devtools.timings.guest_instructions > 0);
     }
 }
 
@@ -706,10 +703,9 @@ fn a_call_that_waits_in_the_fifo_of_a_view_ends_at_its_deadline_and_wakes_only_a
     fs::remove_dir_all(&directory).unwrap();
 }
 
-// Catches a frame run at once that leaves an answer past 1 MiB for a later frame, which keeps the answer from the page that
-// the release of a hold puts on screen
+// Catches a hold-releasing immediate frame deferring an answer past `MAX_INLINE_WRITEBACK_BYTES` to a later frame.
 #[test]
-fn the_frame_that_releases_a_hold_hands_the_guest_an_answer_past_a_mib() {
+fn the_frame_that_releases_a_hold_hands_the_guest_an_answer_past_the_inline_limit() {
     use crate::sandbox::test_support::set_heap_size;
     use nak_abi::nak_file::SectionLayout;
     use nak_abi::queue::OP_CANCEL;
@@ -898,11 +894,11 @@ fn a_failed_guest_does_not_run_again_when_its_tab_comes_back() {
     shell.render_opening_frame(1280, 800);
     assert!(shell.view(0).build_banner().is_some());
     shell.apply_shell_action(NEW_TAB, 1280, 800);
-    shell.devtools.timings.guest_fuel.instructions = u32::MAX;
+    shell.devtools.timings.guest_instructions = u32::MAX;
     let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     assert_eq!(shell.active, 0);
-    assert_eq!(shell.devtools.timings.guest_fuel.instructions, u32::MAX);
+    assert_eq!(shell.devtools.timings.guest_instructions, u32::MAX);
 
     let files = GuestFiles::write("failed_reload", 1);
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client()).unwrap());
@@ -910,10 +906,10 @@ fn a_failed_guest_does_not_run_again_when_its_tab_comes_back() {
     shell.reload_view(0, 1280, 800);
     assert!(shell.view(0).build_banner().is_some());
     shell.apply_shell_action(NEW_TAB, 1280, 800);
-    shell.devtools.timings.guest_fuel.instructions = u32::MAX;
+    shell.devtools.timings.guest_instructions = u32::MAX;
     let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
-    assert_eq!(shell.devtools.timings.guest_fuel.instructions, u32::MAX);
+    assert_eq!(shell.devtools.timings.guest_instructions, u32::MAX);
     assert!(shell.view(0).build_banner().is_some());
 }
 
@@ -3783,15 +3779,15 @@ fn a_showcase_resize_reaches_the_guest_in_its_frame_and_the_canvas_takes_its_dev
     assert!(!shell.has_redraw_request());
     assert!(!buffers.draw_and_detect_render(&mut shell));
 
-    shell.devtools.timings.guest_fuel.instructions = 0;
+    shell.devtools.timings.guest_instructions = 0;
     buffers.draw_at(&mut shell, 1280, 700);
-    assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+    assert!(shell.devtools.timings.guest_instructions > 0);
     assert!(read_size_text(&shell, shell.calculate_view_rects()[0]));
     assert!(!shell.has_redraw_request());
 
-    shell.devtools.timings.guest_fuel.instructions = 0;
+    shell.devtools.timings.guest_instructions = 0;
     buffers.draw_at(&mut shell, 1000, 700);
-    assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+    assert!(shell.devtools.timings.guest_instructions > 0);
     let resized = shell.calculate_view_rects()[0];
     assert_ne!(resized, rect);
     assert!(read_size_text(&shell, resized));
@@ -3874,9 +3870,9 @@ fn a_guest_that_watches_its_root_renders_in_the_frame_of_a_resize_or_in_the_next
     }
     assert!(!shell.has_redraw_request());
     let mut renders_at = |shell: &mut Shell, width: u32| {
-        shell.devtools.timings.guest_fuel.instructions = 0;
+        shell.devtools.timings.guest_instructions = 0;
         buffers.draw_at(shell, width, 700);
-        shell.devtools.timings.guest_fuel.instructions > 0
+        shell.devtools.timings.guest_instructions > 0
     };
 
     assert!(renders_at(&mut shell, 1000));
@@ -4011,9 +4007,9 @@ fn the_responsive_page_renders_when_the_width_crosses_a_band_and_its_menu_closes
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let renders_at = |shell: &mut Shell, buffers: &mut FrameBuffers, window_w: u32| {
-        shell.devtools.timings.guest_fuel.instructions = 0;
+        shell.devtools.timings.guest_instructions = 0;
         buffers.draw_at(shell, window_w, 800);
-        shell.devtools.timings.guest_fuel.instructions > 0
+        shell.devtools.timings.guest_instructions > 0
     };
     let find_progress = |shell: &Shell| {
         let view = shell.view(0);
@@ -4066,9 +4062,9 @@ fn a_showcase_resize_moves_the_fluid_card_with_no_guest_code() {
         (view.solver()).find_cq_progress(find_view_element(view, SHOWCASE_FLUID_CARD))
     };
     let wide = find_progress(&shell).expect("the fluid card follows a track");
-    shell.devtools.timings.guest_fuel.instructions = 0;
+    shell.devtools.timings.guest_instructions = 0;
     buffers.draw_at(&mut shell, 1000, 700);
-    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+    assert_eq!(shell.devtools.timings.guest_instructions, 0);
     assert!(find_progress(&shell).is_some_and(|narrow| narrow < wide));
 }
 
@@ -4080,9 +4076,9 @@ fn a_guest_renders_for_a_resize_only_in_the_frame_its_viewport_leaves_the_ranges
     let mut shell = open_banded_guest(&files, BANDED_CUTS);
     let mut buffers = FrameBuffers::new();
     let mut draw_and_detect_render = |shell: &mut Shell, [window_w, window_h]: [u32; 2]| {
-        shell.devtools.timings.guest_fuel.instructions = 0;
+        shell.devtools.timings.guest_instructions = 0;
         buffers.draw_at(shell, window_w, window_h);
-        shell.devtools.timings.guest_fuel.instructions > 0
+        shell.devtools.timings.guest_instructions > 0
     };
     let read_ranges = |shell: &Shell| shell.view(0).solver().valid_ranges();
     draw_and_detect_render(&mut shell, BANDED_WINDOW);
@@ -4152,9 +4148,9 @@ fn an_opening_frame_built_before_a_resize_is_drawn_once_and_the_next_frame_rende
     shell.set_window_hidden(false);
     assert!(shell.has_redraw_request());
 
-    shell.devtools.timings.guest_fuel.instructions = 0;
+    shell.devtools.timings.guest_instructions = 0;
     buffers.draw_at(&mut shell, 800, 800);
-    assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+    assert!(shell.devtools.timings.guest_instructions > 0);
     let ranges = shell.view(0).solver().valid_ranges();
     assert_eq!(ranges, [[0, 900], [600, 0]]);
     assert!(!shell.has_redraw_request());
@@ -5693,9 +5689,9 @@ fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_as
     let mut permilles = Vec::new();
     for _ in 0..2 {
         advance_shell_clock(&mut shell, ANIMATION_STEP);
-        shell.devtools.timings.guest_fuel.instructions = 0;
+        shell.devtools.timings.guest_instructions = 0;
         buffers.draw(&mut shell);
-        assert!(shell.devtools.timings.guest_fuel.instructions > 0);
+        assert!(shell.devtools.timings.guest_instructions > 0);
         assert!(shell.has_redraw_request());
         permilles.push(read_progress_permille(shell.view(0)));
     }
@@ -5704,9 +5700,9 @@ fn an_animating_guest_runs_every_frame_without_input_and_sleeps_once_it_stops_as
     click_view_element(&mut shell, &mut buffers, ANIMATE);
     assert!(!shell.has_redraw_request());
     advance_shell_clock(&mut shell, ANIMATION_STEP);
-    shell.devtools.timings.guest_fuel.instructions = 0;
+    shell.devtools.timings.guest_instructions = 0;
     buffers.draw(&mut shell);
-    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+    assert_eq!(shell.devtools.timings.guest_instructions, 0);
 }
 
 // Catches a redraw request that runs a guest behind another tab, and a guest that stays asleep when its tab comes back.
@@ -5748,6 +5744,7 @@ fn a_guest_that_asks_for_redraw_from_its_first_frame_runs_once_before_its_openin
     )
     .unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client()).unwrap());
+    shell.started = Instant::now() + CLOCK_MARGIN;
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     for reload in [false, true] {
@@ -5755,9 +5752,9 @@ fn a_guest_that_asks_for_redraw_from_its_first_frame_runs_once_before_its_openin
             shell.reload_view(0, 1280, 800);
             shell.wait_for_job_out(0);
         }
-        shell.devtools.timings.guest_fuel.instructions = 0;
+        shell.devtools.timings.guest_instructions = 0;
         buffers.draw(&mut shell);
-        assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+        assert_eq!(shell.devtools.timings.guest_instructions, 0);
         for _ in 0..2 {
             buffers.draw(&mut shell);
             assert!(shell.view(0).is_running());
@@ -6216,6 +6213,7 @@ fn the_capture_ends_once_its_guest_is_throttled() {
     )
     .unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client()).unwrap());
+    shell.started = Instant::now() + CLOCK_MARGIN;
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     click_at(&mut shell, &mut buffers, 640, 400);
@@ -6233,6 +6231,7 @@ fn a_click_on_a_throttled_view_does_not_reach_its_guest_after_resume() {
     let files = GuestFiles::write("throttled_click", 1);
     fs::write(&files.paths[0], counted_loop_image(HOT_LOOP_ITERATIONS)).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client()).unwrap());
+    shell.started = Instant::now() + CLOCK_MARGIN;
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     for _ in 0..3 {
@@ -6241,10 +6240,10 @@ fn a_click_on_a_throttled_view_does_not_reach_its_guest_after_resume() {
     assert!(!shell.view(0).is_running());
     click_at(&mut shell, &mut buffers, 640, 400);
     shell.view_mut(0).resume();
-    shell.devtools.timings.guest_fuel.instructions = 0;
+    shell.devtools.timings.guest_instructions = 0;
     buffers.draw(&mut shell);
     assert!(shell.view(0).is_running());
-    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+    assert_eq!(shell.devtools.timings.guest_instructions, 0);
 }
 
 // Catches a stopped View whose hot_id stays where it was when the guest stopped, or that a copy of its kept
@@ -6485,9 +6484,9 @@ fn a_press_paints_its_button_until_the_release_which_repaints_it_with_no_render_
         assert!(shell.apply_pointer_move(on));
         assert_eq!(draw_box(&mut shell), pressed);
         assert!(release_left(&mut shell));
-        shell.devtools.timings.guest_fuel.instructions = 0;
+        shell.devtools.timings.guest_instructions = 0;
         assert_eq!(draw_box(&mut shell), hovered);
-        assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+        assert_eq!(shell.devtools.timings.guest_instructions, 0);
         assert!(!release_left(&mut shell));
         press_left(&mut shell);
         draw_box(&mut shell);
@@ -8624,23 +8623,29 @@ fn an_opening_frame_never_marks_a_view_slow_and_an_engine_switch_clears_the_mark
     assert!(!shell.view(0).renders_past_deadline());
 }
 
-// Catches an engine switch whose opening frame counts toward the throttle, so a guest that runs near its
-// instruction limit is throttled by the switch itself.
+// Catches an engine switch whose hot opening frame counts toward the throttle or keeps the count before it, so the
+// switch itself or the click after it pauses a guest whose clicks are hot.
 #[test]
 fn an_engine_switch_never_counts_its_opening_frame_toward_the_throttle() {
     let files = GuestFiles::write("engine_throttle", 1);
     fs::write(&files.paths[0], counted_loop_image(HOT_LOOP_ITERATIONS)).unwrap();
     let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client()).unwrap());
+    shell.started = Instant::now() + CLOCK_MARGIN;
     let mut buffers = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     shell.view_mut(0).switch_engine();
-    shell.view_mut(0).input.pending_click = Some(0);
-    buffers.draw(&mut shell);
+    for count in 1..=2 {
+        shell.view_mut(0).input.pending_click = Some(0);
+        buffers.draw(&mut shell);
+        assert_eq!(shell.view(0).count_hot_frames(), Some(count));
+    }
     shell.apply_shell_action(ENGINE, 1280, 800);
     buffers.draw(&mut shell);
+    assert!(shell.devtools.timings.guest_instructions >= HOT_FRAME_INSTRUCTIONS);
+    assert_eq!(shell.view(0).count_hot_frames(), Some(0));
     shell.view_mut(0).input.pending_click = Some(0);
     buffers.draw(&mut shell);
-    assert!(shell.view(0).is_running());
+    assert_eq!(shell.view(0).count_hot_frames(), Some(1));
 }
 
 // Catches a Reload that waits for its opening frame inside the handler, which freezes the shell for the whole
@@ -11466,7 +11471,7 @@ fn a_tooltip_of_the_showcase_shows_after_its_delay_switches_at_once_and_hides_on
     let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_HELP, size);
     move_pointer(&mut shell, &mut buffers, x, y);
     assert_eq!(find_shown_view_tooltip(&shell), None);
-    shell.devtools.timings.guest_fuel.instructions = 0;
+    shell.devtools.timings.guest_instructions = 0;
     assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
     buffers.draw(&mut shell);
     let help_tooltip = "Appears after a brief hover delay with zero guest renders";
@@ -11475,7 +11480,7 @@ fn a_tooltip_of_the_showcase_shows_after_its_delay_switches_at_once_and_hides_on
     let select = view.solver().node_rect(find_view_element(view, SHOWCASE_VIEW_SELECT));
     move_pointer(&mut shell, &mut buffers, select.x + 5, select.y + 5);
     assert_eq!(find_shown_view_tooltip(&shell).as_deref(), Some("List layout"));
-    assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0);
+    assert_eq!(shell.devtools.timings.guest_instructions, 0);
     let still = winit::event::MouseScrollDelta::LineDelta(0.0, 0.0);
     assert!(shell.scroll(still, Instant::now()));
     buffers.draw(&mut shell);
@@ -12584,9 +12589,9 @@ impl FrameBuffers {
     }
 
     fn draw_and_detect_render(&mut self, shell: &mut Shell) -> bool {
-        shell.devtools.timings.guest_fuel.instructions = 0;
+        shell.devtools.timings.guest_instructions = 0;
         self.draw(shell);
-        shell.devtools.timings.guest_fuel.instructions > 0
+        shell.devtools.timings.guest_instructions > 0
     }
 }
 

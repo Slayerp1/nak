@@ -35,6 +35,7 @@ use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, open_store, reco
 use crate::pins::{PINS_FILE_NAME, PinStoreError};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::MAX_KEPT_BYTES;
+use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
 use crate::sandbox::test_support::{
     DATA_PICTURE, JALR, RA, RODATA_PICTURE, T0, TEST_KEY, UNIMP, add_sym_hash, build_blinking_picture_frame_image,
     build_ext_frame_image, build_false_viewport_frame_image, build_holding_frame_image, build_overlapping_frame_image,
@@ -43,7 +44,6 @@ use crate::sandbox::test_support::{
     build_stepping_requesting_frame_image, build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
     counted_output_loop_image, i, j, li, resign, resign_with, rotate_image, set_heap_size, sign_code,
 };
-use crate::sandbox::{MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS};
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
 use bytemuck::Pod;
 use nak_abi::element::{
@@ -102,13 +102,10 @@ const NO_POINTER: [i32; 2] = [-1, -1];
 const REDRAW_AT_US: u64 = 2_500;
 const LAST_CHUNK_STREAM: u32 = 1;
 const CLOSED_STREAM: u32 = 2;
-const HOT_FRAME_INSTRUCTIONS: u32 = calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS);
-// The counted loop runs two instructions per iteration, so these two counts land each frame halfway between the hot
-// threshold and the limit
-const LOOP_ITERATIONS: u32 = (HOT_FRAME_INSTRUCTIONS + MAX_FRAME_INSTRUCTIONS) / 4;
-const INIT_LOOP_ITERATIONS: u32 =
-    (calculate_hot_frame_instructions(MAX_FIRST_FRAME_INSTRUCTIONS) + MAX_FIRST_FRAME_INSTRUCTIONS) / 4;
-const RUNAWAY_INIT_LOOP_ITERATIONS: u32 = MAX_FIRST_FRAME_INSTRUCTIONS / 2;
+// The counted loop runs two instructions per iteration, so a frame of these runs 1.5 times the hot threshold
+const LOOP_ITERATIONS: u32 = HOT_FRAME_INSTRUCTIONS / 4 * 3;
+const FULL_BUDGET_ITERATIONS: u32 = MAX_FRAME_INSTRUCTIONS / 2 - 100;
+const RUNAWAY_LOOP_ITERATIONS: u32 = MAX_FRAME_INSTRUCTIONS / 2;
 const LICENSES_VIEW_H: i32 = 200;
 const THUMB_SHIFT_PX: i32 = 10;
 const OTHER_KEY: [u8; 32] = [0x11; 32];
@@ -378,6 +375,14 @@ impl View {
         self.state = ViewState::Throttled;
     }
 
+    /// The hot frames in a row that count toward the throttle, or `None` for a View that does not run.
+    pub(crate) fn count_hot_frames(&self) -> Option<u32> {
+        match &self.state {
+            ViewState::Running { hot_frames } => Some(hot_frames.map_or(0, |hot| hot.count)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn hold_until_released(&mut self) {
         let ViewSource::Guest(guest) = &mut self.source else {
             panic!("the View runs a guest");
@@ -564,33 +569,14 @@ impl Guest {
     }
 }
 
-// Catches a hot-frame counter that never resets on a cheap frame, a `>` where the limit is `>=`, a first call measured
-// against the limit of a later call, and a fault that fails to stop a throttled view.
+// Catches a hot-frame counter that does not reset on a cheap frame, a `>` where the threshold is `>=`, and a fault that
+// does not stop a throttled view.
 #[test]
 fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_state() {
-    let fuel = |instructions, instruction_limit| {
-        Ok(RenderFuel {
-            instructions,
-            instruction_limit,
-        })
-    };
-    let hot = fuel(HOT_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS);
-    let sequence = [hot, hot, fuel(1, MAX_FRAME_INSTRUCTIONS), hot, hot, hot];
-    let mut state = ViewState::Running { hot_frames: 0 };
-    let mut throttled_at = Vec::new();
-    for (index, result) in sequence.into_iter().enumerate() {
-        state = update_after_render(&state, result);
-        if state == ViewState::Throttled {
-            throttled_at.push(index);
-        }
-    }
-    assert_eq!(throttled_at, [5]);
-    let fresh = ViewState::Running { hot_frames: 0 };
-    let first_call = |instructions| update_after_render(&fresh, fuel(instructions, MAX_FIRST_FRAME_INSTRUCTIONS));
-    assert_eq!(first_call(HOT_FRAME_INSTRUCTIONS), fresh);
+    let [hot, cheap] = [HOT_FRAME_INSTRUCTIONS, HOT_FRAME_INSTRUCTIONS - 1];
     assert_eq!(
-        first_call(calculate_hot_frame_instructions(MAX_FIRST_FRAME_INSTRUCTIONS)),
-        ViewState::Running { hot_frames: 1 }
+        find_throttled_frame(&[hot, hot, cheap, hot, hot, hot].map(|it| (it, 0, 0))),
+        Some(5)
     );
 
     let fault = GuestFault {
@@ -600,59 +586,94 @@ fn three_consecutive_hot_frames_throttle_the_view_and_a_fault_fails_it_from_any_
         },
     };
     for state in [
-        ViewState::Running { hot_frames: 2 },
+        ViewState::Running {
+            hot_frames: Some(HotFrames {
+                count: 2,
+                ended_at_us: 0,
+            }),
+        },
         ViewState::Throttled,
         ViewState::Failed(ViewError::Layout(LayoutError::TextScratchOverflow)),
     ] {
         assert_eq!(
-            update_after_render(&state, Err(fault)),
+            update_after_render(&state, Err(fault), true, 0, 0),
             ViewState::Failed(ViewError::Guest(fault))
         );
     }
 }
 
-// Catches a throttle policy that counts instructions from the wrong source or lets a real guest keep burning its
-// budget past the third click.
+// Catches a count with no time in it, which stops an app after three clicks far apart that each sort a large list, a gap
+// measured from the start of the frame before, which lets an app that hangs on the interpreter run on, and a frame sent
+// before the one ahead of it ended that starts the count again.
 #[test]
-fn a_guest_that_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_click() {
+fn a_hot_frame_counts_only_within_a_second_of_the_end_of_the_hot_frame_before_it() {
+    let second = US_PER_SECOND;
+    let run = |gap: u64, duration: u64| {
+        let frames: Vec<_> = (0..6)
+            .map(|at| at * (gap + duration))
+            .map(|sent_at| (HOT_FRAME_INSTRUCTIONS, sent_at, sent_at + duration))
+            .collect();
+        find_throttled_frame(&frames)
+    };
+    assert_eq!(run(second, 5_000), Some(2));
+    assert_eq!(run(second + 1, 5_000), None);
+    assert_eq!(run(0, 3 * second), Some(2));
+    let overlapping = [(0, 4 * second), (second, 5 * second), (2 * second, 6 * second)];
+    let overlapping = overlapping.map(|(sent_at, ended_at)| (HOT_FRAME_INSTRUCTIONS, sent_at, ended_at));
+    assert_eq!(find_throttled_frame(&overlapping), Some(2));
+}
+
+// Catches a View that does not hand the clock of its frames to the throttle, a throttle that counts instructions from
+// the wrong source, and a real guest that keeps burning its budget past the third click in a row.
+#[test]
+fn hot_clicks_minutes_apart_leave_the_app_running_and_three_in_a_row_throttle_it() {
     let mut view = open_image(counted_loop_image(LOOP_ITERATIONS));
     let mut timings = FrameTimings::default();
-    view.render(FrameContext::default(), &mut timings);
-    let click = FrameContext {
-        clicked_id: 1,
-        ..FrameContext::default()
-    };
-    for expected in [
-        ViewState::Running { hot_frames: 1 },
-        ViewState::Running { hot_frames: 2 },
-        ViewState::Throttled,
-    ] {
+    let minutes = [1, 2, 3, 4].map(|minute| minute * 60 * US_PER_SECOND);
+    let clicks = minutes.map(|at_us| (at_us, Some(1)));
+    for (timestamp_us, expected) in clicks.into_iter().chain([(minutes[3], Some(2)), (minutes[3], None)]) {
+        let click = FrameContext {
+            clicked_id: 1,
+            timestamp_us,
+            ..FrameContext::default()
+        };
         view.render(click, &mut timings);
         assert!(
-            (HOT_FRAME_INSTRUCTIONS..MAX_FRAME_INSTRUCTIONS).contains(&timings.guest_fuel.instructions),
+            (HOT_FRAME_INSTRUCTIONS..MAX_FRAME_INSTRUCTIONS).contains(&timings.guest_instructions),
             "the loop ran {} instructions",
-            timings.guest_fuel.instructions
+            timings.guest_instructions
         );
-        assert_eq!(view.state, expected);
+        assert_eq!(view.count_hot_frames(), expected);
     }
+    assert_eq!(view.state, ViewState::Throttled);
+}
+
+// Catches a frame whose wait for a worker counts as time the app was idle, so hot frames behind those of other apps do
+// not add up.
+#[test]
+fn a_job_ends_on_the_clock_of_its_frame_with_its_wait_for_a_worker_in_it() {
+    let mut view = open_image(counted_loop_image(1));
+    view.set_hidden(true);
+    let mut job = view
+        .dispatch_hidden_render(FIRST_WAKE_US, WALL_CLOCK_MS)
+        .expect("the guest runs");
+    job.sent_at -= Duration::from_secs(3);
+    job.run();
+    assert!(job.ended_at_us >= FIRST_WAKE_US + 3 * US_PER_SECOND);
 }
 
 // Catches a redraw request that keeps a guest running past the throttle and a throttled view that still asks for frames.
 #[test]
-fn a_guest_that_requests_redraw_and_burns_ninety_percent_of_its_budget_is_throttled_on_the_third_frame() {
+fn a_guest_that_requests_redraw_and_runs_hot_frames_is_throttled_on_the_third_frame() {
     let mut view = open_image(counted_output_loop_image(LOOP_ITERATIONS, FRAME_OUTPUT_REQUEST_REDRAW));
     let mut timings = FrameTimings::default();
-    view.render(FrameContext::default(), &mut timings);
-    for expected in [
-        ViewState::Running { hot_frames: 1 },
-        ViewState::Running { hot_frames: 2 },
-        ViewState::Throttled,
-    ] {
+    for expected in [Some(1), Some(2), None] {
         view.render(FrameContext::default(), &mut timings);
-        assert!(timings.guest_fuel.instructions >= HOT_FRAME_INSTRUCTIONS);
-        assert_eq!(view.state, expected);
-        assert_eq!(view.is_animating(), expected != ViewState::Throttled);
+        assert!(timings.guest_instructions >= HOT_FRAME_INSTRUCTIONS);
+        assert_eq!(view.count_hot_frames(), expected);
+        assert_eq!(view.is_animating(), expected.is_some());
     }
+    assert_eq!(view.state, ViewState::Throttled);
 }
 
 // Catches an animating View, by the flag or by a redraw time, whose slow state ends at its first fast job, so a guest
@@ -736,29 +757,29 @@ fn an_animating_view_is_slow_past_the_rest_of_the_next_refresh_and_any_other_vie
     }
 }
 
-// Catches a first-call limit that holds on every call or on none, a Reload that keeps the spent first call, a banner
-// or timings that show the limit of another call, and a panic that shows a limit.
+// Catches a later frame or a hidden one with a smaller budget than the first, a frame past the budget that runs on, a
+// banner or timings that show another limit, and a panic that shows a limit.
 #[test]
-fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_later_one_under_the_frame_limit() {
-    let path = env::temp_dir().join(format!("nak-first-frame-{}.nak", process::id()));
-    fs::write(&path, counted_loop_image(INIT_LOOP_ITERATIONS)).unwrap();
-    let mut view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
-    let net = build_idle_client();
+fn every_render_of_an_instance_runs_under_the_same_limit() {
+    let mut view = open_image(counted_loop_image(FULL_BUDGET_ITERATIONS));
     let mut timings = FrameTimings::default();
-    view.render(FrameContext::default(), &mut timings);
-    assert_eq!(view.state, ViewState::Running { hot_frames: 1 });
-    assert_eq!(timings.guest_fuel.instruction_limit, MAX_FIRST_FRAME_INSTRUCTIONS);
-    view.render(FrameContext::default(), &mut timings);
-    assert_out_of_fuel(&view, &timings, MAX_FRAME_INSTRUCTIONS);
-    assert!(view.reload(&net, &mut build_memory_pins()));
-    view.render(FrameContext::default(), &mut timings);
-    fs::remove_file(&path).unwrap();
-    assert!(view.is_running());
-    assert_eq!(timings.guest_fuel.instruction_limit, MAX_FIRST_FRAME_INSTRUCTIONS);
+    for _ in 0..2 {
+        view.render(FrameContext::default(), &mut timings);
+        assert!(view.is_running());
+        let instructions = timings.guest_instructions;
+        assert!(instructions > MAX_FRAME_INSTRUCTIONS / 10 * 9, "{instructions}");
+    }
+    view.set_hidden(true);
+    let mut hidden = view
+        .dispatch_hidden_render(0, WALL_CLOCK_MS)
+        .expect("the guest runs hidden");
+    hidden.run();
+    assert!(hidden.guest_instructions() > MAX_FRAME_INSTRUCTIONS / 10 * 9);
+    assert!(hidden.result.is_ok());
 
-    let mut runaway = open_image(counted_loop_image(RUNAWAY_INIT_LOOP_ITERATIONS));
+    let mut runaway = open_image(counted_loop_image(RUNAWAY_LOOP_ITERATIONS));
     runaway.render(FrameContext::default(), &mut timings);
-    assert_out_of_fuel(&runaway, &timings, MAX_FIRST_FRAME_INSTRUCTIONS);
+    assert_out_of_fuel(&runaway, &timings, MAX_FRAME_INSTRUCTIONS);
 
     let mut panicked = open_image(build_panic_image());
     panicked.render(FrameContext::default(), &mut timings);
@@ -766,7 +787,7 @@ fn the_first_render_of_an_instance_runs_under_the_first_frame_limit_and_every_la
         panic!("the guest panics, the view is {:?}", panicked.state);
     };
     assert_eq!(fault.trap, SandboxTrap::GuestPanic);
-    assert_eq!(timings.guest_fuel.instructions, 0);
+    assert_eq!(timings.guest_instructions, 0);
     let text = panicked.build_banner().unwrap().text;
     assert!(!text.contains("instructions"), "{text}");
 }
@@ -2351,7 +2372,7 @@ fn a_request_past_the_waiting_completions_limit_stops_the_view() {
     let duplicate = ViewError::Request(RequestError::DuplicateUserData(1));
     assert_eq!(view.state, ViewState::Failed(duplicate));
 
-    view.state = ViewState::Running { hot_frames: 0 };
+    view.state = ViewState::Running { hot_frames: None };
     view.apply_test_requests(&[build_request(OP_QUERY, MAX_WAITING_CQES as u64 + 1)]);
     let full = ViewError::Request(RequestError::TooManyCompletions);
     assert_eq!(view.state, ViewState::Failed(full));
@@ -2445,7 +2466,7 @@ fn the_scroll_of_a_navigation_arms_with_the_first_job_on_screen_after_its_route_
     failed.pass0 = Err(LayoutError::TextScratchOverflow);
     view.adopt_render(failed, None, &mut FrameTimings::default());
     assert_eq!(view.input.scrolls.target(), None);
-    view.state = ViewState::Running { hot_frames: 0 };
+    view.state = ViewState::Running { hot_frames: None };
     let told = dispatch_routed_job(&mut view);
     adopt_routed_job(&mut view, told);
     assert_eq!(view.input.scrolls.target(), Some(&ScrollTarget::from_fragment("z")));
@@ -2709,7 +2730,7 @@ fn a_save_after_a_failed_frame_keeps_the_containers_stuck_to_their_bottom() {
     failed.run();
     failed.pass0 = Err(LayoutError::TextScratchOverflow);
     view.adopt_render(failed, None, &mut FrameTimings::default());
-    view.state = ViewState::Running { hot_frames: 0 };
+    view.state = ViewState::Running { hot_frames: None };
     move_routed_guest(&mut view, "/next", HistoryWrite::Push);
     let saved = view.history().peek(-1).unwrap().scroll.clone().unwrap();
     assert!(saved.stuck_ids.contains(&SCROLLED_LIST), "{saved:?}");
@@ -4787,6 +4808,16 @@ fn build_scaled_card() -> [UiElement; 2] {
     [root, card]
 }
 
+// The index of the frame that throttles a View which runs `frames` in a row, each with its instructions and the times it
+// was sent and ended at
+fn find_throttled_frame(frames: &[(u32, u64, u64)]) -> Option<usize> {
+    let mut state = ViewState::Running { hot_frames: None };
+    frames.iter().position(|&(instructions, sent_at_us, ended_at_us)| {
+        state = update_after_render(&state, Ok(instructions), false, sent_at_us, ended_at_us);
+        state == ViewState::Throttled
+    })
+}
+
 fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u32) {
     let ViewState::Failed(ViewError::Guest(fault)) = view.state else {
         panic!("the guest runs out of fuel, the view is {:?}", view.state);
@@ -4795,13 +4826,7 @@ fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u3
     let banner = view.build_banner().expect("a stopped guest shows a banner").text;
     let sentence = format!("one render() of the app ran past {instruction_limit} instructions, at pc ");
     assert!(banner.starts_with(&sentence), "{banner}");
-    assert_eq!(
-        timings.guest_fuel,
-        RenderFuel {
-            instructions: instruction_limit,
-            instruction_limit,
-        }
-    );
+    assert_eq!(timings.guest_instructions, instruction_limit);
     let text = view.build_banner().unwrap().text;
     let limit = format!("ran past {instruction_limit} instructions");
     assert!(text.contains(&limit), "{text}");

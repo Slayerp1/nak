@@ -362,7 +362,7 @@ fn check_stopped_pane_ignores_input(shell: &mut Shell, buffers: &mut FrameBuffer
     move_pointer_to(shell, empty);
     assert_eq!(draw_view_frame(shell, buffers).cursor, CursorIcon::Default);
     let focus = read_focus(shell.view(0));
-    shell.devtools.timings.guest_fuel.instructions = 0;
+    shell.devtools.timings.guest_instructions = 0;
     let check = |shell: &mut Shell, buffers: &mut FrameBuffers, input: &str| {
         let drawn = draw_view_frame(shell, buffers);
         assert_eq!(drawn.cursor, CursorIcon::Default, "{input}");
@@ -370,7 +370,7 @@ fn check_stopped_pane_ignores_input(shell: &mut Shell, buffers: &mut FrameBuffer
         assert!(shell.view(0).input.selection.is_none(), "{input}");
         assert!(shell.shell_selection.is_none(), "{input}");
         assert!(!shell.workers.has_jobs_in_flight(), "{input}");
-        assert_eq!(shell.devtools.timings.guest_fuel.instructions, 0, "{input}");
+        assert_eq!(shell.devtools.timings.guest_instructions, 0, "{input}");
     };
     move_pointer_to(shell, on_button);
     check(shell, buffers, "a pointer move onto the button");

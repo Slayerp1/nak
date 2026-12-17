@@ -70,10 +70,8 @@ const SAMPLE_MAX_SLEEP: u64 = 512_000_000;
 #[cfg(target_arch = "x86_64")]
 const SAMPLE_MIN_GAIN_PERCENT: u64 = 5;
 
-/// Instruction budget of one `render()` call after initialization.
-pub const MAX_FRAME_INSTRUCTIONS: u32 = 35_000_000;
-/// Instruction budget of the first `render()` call of each `NakInstance`, where a guest runs its initialization.
-pub const MAX_FIRST_FRAME_INSTRUCTIONS: u32 = 160_000_000;
+/// Instruction budget of one `render()` call, the first one of an instance and a hidden one included.
+pub const MAX_FRAME_INSTRUCTIONS: u32 = 160_000_000;
 
 static IS_INTERPRETER_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -236,12 +234,6 @@ pub struct GuestFault {
     pub trap: SandboxTrap,
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct RenderFuel {
-    pub instructions: u32,
-    pub instruction_limit: u32,
-}
-
 #[derive(Default)]
 pub struct FaultCallers {
     pub pcs: Vec<u32>,
@@ -346,16 +338,11 @@ impl NakInstance {
         l.frame_arena_offset + l.frame_arena_size
     }
 
-    /// The first call runs under `MAX_FIRST_FRAME_INSTRUCTIONS` and every later call under `MAX_FRAME_INSTRUCTIONS`.
-    /// `input` is the input region, which ends at `calculate_arena_end`, at most `calculate_input_budget` bytes and a
-    /// multiple of `HOST_INPUT_ALIGN`.
-    pub fn run_render(&mut self, context: FrameContext, input: &[u8]) -> Result<RenderFuel, GuestFault> {
-        let instruction_limit = if self.has_rendered {
-            MAX_FRAME_INSTRUCTIONS
-        } else {
-            MAX_FIRST_FRAME_INSTRUCTIONS
-        };
-        self.run_render_within(context, input, instruction_limit)
+    /// Runs one `render()` under `MAX_FRAME_INSTRUCTIONS` and returns the instructions it ran. `input` is the
+    /// input region, which ends at `calculate_arena_end`, at most `calculate_input_budget` bytes and a multiple of
+    /// `HOST_INPUT_ALIGN`.
+    pub fn run_render(&mut self, context: FrameContext, input: &[u8]) -> Result<u32, GuestFault> {
+        self.run_render_within(context, input, MAX_FRAME_INSTRUCTIONS)
     }
 
     fn run_render_within(
@@ -363,7 +350,7 @@ impl NakInstance {
         context: FrameContext,
         input: &[u8],
         instruction_limit: u32,
-    ) -> Result<RenderFuel, GuestFault> {
+    ) -> Result<u32, GuestFault> {
         if let Some(fault) = self.fault {
             cold_path();
             return Err(fault);
@@ -421,12 +408,7 @@ impl NakInstance {
             .expect("the FrameContext and the input region lie inside the committed Frame Arena");
         self.host_input_bytes = host_input_bytes;
         self.has_rendered = true;
-        let result = self
-            .call_guest(l.frame_arena_offset, instruction_limit)
-            .map(|instructions| RenderFuel {
-                instructions,
-                instruction_limit,
-            });
+        let result = self.call_guest(l.frame_arena_offset, instruction_limit);
         if let Err(fault) = result {
             cold_path();
             self.fault = Some(fault);
@@ -2592,10 +2574,7 @@ mod tests {
         let mut instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
 
         let stale: FrameContext = bytemuck::cast([u8::MAX; size_of::<FrameContext>()]);
-        assert_eq!(
-            instance.run_render(stale, &[]).map(|fuel| fuel.instructions),
-            Ok(4 + 6 * template_words + 4)
-        );
+        assert_eq!(instance.run_render(stale, &[]), Ok(4 + 6 * template_words + 4));
 
         let arena = instance.view();
         assert_eq!(

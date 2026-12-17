@@ -392,7 +392,7 @@ mod tests {
     const RISCV_TEST_FUEL: u32 = 100_000;
     const TESTNUM: usize = 3;
 
-    /// The slowest of the three loops on the JIT times 0.016 s sizes `MAX_FRAME_INSTRUCTIONS`.
+    /// 90 % of what the slowest of the three loops runs on the JIT in 16 ms sizes `HOT_FRAME_INSTRUCTIONS`.
     fn measure_program(name: &str, program: &[u32]) {
         let image = sign_code(program);
         let nak = verify_nak(&image).unwrap();

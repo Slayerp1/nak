@@ -112,12 +112,6 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
         Some(calculate_logical_viewport(pane, scale_permille)),
         "app2 behind the home page solves at the height it has after the commit"
     );
-    let give_up = Instant::now() + PAGE_WAIT;
-    while home_loads.route_replies == 0 {
-        assert!(Instant::now() < give_up, "the reply of the route comes");
-        home_loads.forward(&mut home);
-        thread::sleep(POLL_WAIT);
-    }
     home_loads.release(&mut home);
     home_loads.run_until(&mut home, &mut home_buffers, |shell| shell.view(0).guest().is_some());
     assert_eq!(read_route(&home), "/items/11");
@@ -259,7 +253,14 @@ impl RouteLoads {
         shell.apply_loads(1280, 800);
     }
 
+    /// Waits until the network thread has delivered a reply to hold, then releases held replies to `shell`.
     fn release(&mut self, shell: &mut Shell) -> AppliedLoads {
+        let give_up = Instant::now() + PAGE_WAIT;
+        while self.held.is_empty() {
+            assert!(Instant::now() < give_up, "the reply to hold comes");
+            self.forward(shell);
+            thread::sleep(POLL_WAIT);
+        }
         self.holds_route_reply = false;
         self.holds_calls = false;
         for result in self.held.drain(..) {

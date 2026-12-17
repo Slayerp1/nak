@@ -215,7 +215,6 @@ fn render_guest(instance: &mut NakInstance) -> u32 {
     instance
         .run_render(build_view_context(), &[])
         .expect("the guest renders inside its fuel")
-        .instructions
 }
 
 // Sends `text` to the text input `id` as the View does, in splices that fit the input region of each frame, the first one
@@ -1741,10 +1740,10 @@ fn measure_doom_timedemo() {
                 ..FrameContext::default()
             };
             let started = Instant::now();
-            let fuel = instance.run_render(context, &[]).unwrap();
+            let ran = instance.run_render(context, &[]).unwrap();
             if call > click {
                 demo += started.elapsed();
-                instructions += u64::from(fuel.instructions);
+                instructions += u64::from(ran);
             }
         }
         let ms = demo.as_secs_f64() * 1e3;

@@ -45,10 +45,7 @@ use crate::sandbox::test_support::{
     T1, T2, TEST_KEY, UNIMP, ZERO, b, build_panic_image, build_picture_frame_image, i, j, li, resign, ret, s,
     sign_code, signed_image, test_header, u,
 };
-use crate::sandbox::{
-    GuestFault, MAX_FIRST_FRAME_INSTRUCTIONS, MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError, SandboxTrap,
-    verify_nak,
-};
+use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError, SandboxTrap, verify_nak};
 use crate::screenshot::{PageSize, wait_for_load, write_screenshot};
 use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
@@ -59,8 +56,8 @@ use crate::view::image_decodes::ImageDecodes;
 use crate::view::path_images::CopyHeader;
 use crate::view::tests::{build_image_table, build_picture_file, create_test_instance, open_path_picture_view};
 use crate::view::{
-    FrameTimings, GuestAddress, INDEX_ROW_OP, LoadRequest, PICTURE_ROW_OP, ROOT_ROUTE, View, ViewError,
-    calculate_hot_frame_instructions, create_instance,
+    FrameTimings, GuestAddress, HOT_FRAME_INSTRUCTIONS, INDEX_ROW_OP, LoadRequest, PICTURE_ROW_OP, ROOT_ROUTE, View,
+    ViewError, create_instance,
 };
 use nak_abi::element::{
     A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TOGGLED, ALIGN_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_RIGHT,
@@ -594,10 +591,7 @@ fn create_interpreted_instance(name: &str) -> NakInstance {
 }
 
 fn count_instructions(instance: &mut NakInstance, context: FrameContext) -> u32 {
-    instance
-        .run_render(context, &[])
-        .expect("the frame renders")
-        .instructions
+    instance.run_render(context, &[]).expect("the frame renders")
 }
 
 fn render_frame(instance: &mut NakInstance, solver: &mut LayoutSolver, context: FrameContext) -> FrameContext {
@@ -1004,7 +998,7 @@ fn build_execution_rows() -> Vec<HostileImage> {
     let run = |name: &str, code: &[u32], expected| HostileImage::new(name, sign_code(code), expected);
     let slli_rv64 = i(SLLI, A0, A0, 32);
     let fuel = OutOfFuel {
-        instruction_limit: MAX_FIRST_FRAME_INSTRUCTIONS,
+        instruction_limit: MAX_FRAME_INSTRUCTIONS,
     };
     let mut rows = vec![
         run(
@@ -3280,7 +3274,7 @@ fn measure_hidden_views_with_a_stream() {
             renders.push(HiddenRender {
                 cost_us,
                 charged_us: budget.charge(cost_us, now_us),
-                instructions: job.calculate_fuel().instructions,
+                instructions: job.guest_instructions(),
             });
             view.adopt_hidden_render(job, now_us);
         }
@@ -4127,10 +4121,9 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
 
     let instructions = instance
         .run_render(viewport, &[])
-        .expect("the dashboard renders inside its fuel")
-        .instructions;
+        .expect("the dashboard renders inside its fuel");
     assert!(
-        instructions < calculate_hot_frame_instructions(MAX_FRAME_INSTRUCTIONS),
+        instructions < HOT_FRAME_INSTRUCTIONS,
         "the dashboard ran {instructions} instructions"
     );
     solver

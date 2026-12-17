@@ -107,7 +107,6 @@ mod tab;
 mod ui;
 mod workers;
 
-pub const MIN_RENDER_DEADLINE: Duration = Duration::from_micros(1500);
 pub const BAR_HEIGHT: u16 = 32;
 // @SECURITY The Views of a frame of the window rasterize new glyphs for at most this long, and the rest wait for the next
 // frame, so a guest that asks for tens of thousands of new glyphs in every frame keeps the window answering
@@ -137,10 +136,12 @@ const WHEEL_LATCH: Duration = Duration::from_millis(150);
 const TRACK_REPEAT_DELAY: Duration = Duration::from_millis(350);
 const TRACK_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 const SHELL_PRIMITIVES: usize = 16384;
+const MIN_RENDER_DEADLINE: Duration = Duration::from_micros(1500);
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const INLINE_REPLACE_RATIO: f64 = 1.5;
-/// Maximum completion writeback bytes an awaited job copies on the main thread before it goes to a worker.
-const MAX_INLINE_WRITEBACK_BYTES: usize = 1024 * 1024;
+/// Maximum completion writeback bytes of an awaited job on the main thread. Larger answers go to a worker because the
+/// guest also processes the bytes it receives.
+const MAX_INLINE_WRITEBACK_BYTES: usize = 256 * 1024;
 const HIDDEN_BUDGET_US: i64 = 1_000_000;
 const HIDDEN_BUDGET_REFILL_US: u64 = 60_000_000;
 const MIN_HIDDEN_WAKE_CHARGE_US: i64 = 250;

@@ -24,7 +24,7 @@ use crate::os::pacer::{PACES_REDRAW, Pacer};
 use crate::os::startup::{StartupTimer, print_to_parent_console};
 use crate::renderer::{FrameOutcome, FrameStart, GPU_WAIT_TIMEOUT, Renderer, RendererError, VulkanBase};
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE, to_device_px};
-use crate::shell::{AppliedLoads, ImeFocus, MIN_RENDER_DEADLINE, Shell, VIEW_BAKE_BUDGET};
+use crate::shell::{AppliedLoads, ImeFocus, Shell, VIEW_BAKE_BUDGET};
 use crate::view::calculate_elapsed_us;
 use nak_abi::frame::DEFAULT_SCALE_PERMILLE;
 
@@ -393,7 +393,9 @@ impl App {
             self.timer.mark("guest_first_frame");
             self.shell.bake_opening_glyphs(size.width, size.height);
             self.timer.mark("opening_glyphs");
-            self.shell.set_render_deadlines(Some(MIN_RENDER_DEADLINE));
+            // An app that gets a large local file renders on a worker, so the first awaited job gets a whole refresh
+            let refresh_period = read_refresh_period(window.current_monitor().as_ref());
+            self.shell.set_render_deadlines(Some(refresh_period));
 
             self.window = Some(Arc::clone(window));
             self.update_taskbar_app();

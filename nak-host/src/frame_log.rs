@@ -40,7 +40,7 @@ pub fn format_frame_log(records: &[FrameRecord]) -> String {
             record.input.unwrap_or(NO_INPUT),
             record.input_to_present_us,
             u8::from(record.has_rendered_guest),
-            guest.map_or(0, |guest| guest.guest_fuel.instructions),
+            guest.map_or(0, |guest| guest.guest_instructions),
             guest.map_or(0.0, |guest| guest.guest_us),
             guest.map_or(0.0, |guest| guest.pass0_us),
         );
@@ -67,7 +67,6 @@ pub fn format_frame_log(records: &[FrameRecord]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::RenderFuel;
 
     // Catches a column moved out of its place or written in another number format, which breaks the scripts that
     // read the log, a frame with no guest render that keeps the guest numbers of an earlier render, and a frame
@@ -75,10 +74,7 @@ mod tests {
     #[test]
     fn the_log_writes_one_line_per_frame_and_zeros_for_a_frame_with_no_guest_render() {
         let timings = FrameTimings {
-            guest_fuel: RenderFuel {
-                instructions: 1234,
-                instruction_limit: 5000,
-            },
+            guest_instructions: 1234,
             guest_us: 812.5,
             pass0_us: 40.5,
             solve_us: 300.0,

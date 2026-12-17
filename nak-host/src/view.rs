@@ -37,7 +37,7 @@ use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{CatalogOrigin, CatalogPage, HostPage, build_pin_failure_page, build_status_page};
 use crate::pins::{HostPin, KeyStatus, PinExpectation, PinStore, PublisherKey, parse_app_identity};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
-use crate::sandbox::{FaultCallers, GuestFault, NakInstance, RenderFuel, SandboxTrap, verify_nak};
+use crate::sandbox::{FaultCallers, GuestFault, NakInstance, SandboxTrap, verify_nak};
 use crate::scale::resolve_scale_permille;
 use crate::scroll::{
     HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SavedScroll, ScrollStates, ScrollTarget, ScrollThumb, Scrollbar,
@@ -85,7 +85,10 @@ pub(crate) const US_PER_SECOND: u64 = 1_000_000;
 pub(crate) const PIXEL_BUDGET_LINE: &str =
     "The frame covers more than 64 times the area of the View, and the primitives past that are dropped";
 pub(crate) const APP_MODE_REFUSAL_LINE: &str = "the link was not followed, since app mode keeps the window on its app";
+/// The instructions from which a frame counts toward the throttle, 90 % of what the slowest measured loop runs in 16 ms.
+pub(crate) const HOT_FRAME_INSTRUCTIONS: u32 = 31_500_000;
 const HOT_FRAMES_BEFORE_THROTTLE: u32 = 3;
+const HOT_FRAME_GAP_US: u64 = US_PER_SECOND;
 const PAGE_STEP_EIGHTHS: i32 = 7;
 const KEPT_SOLVE_IDLE_FRAMES: u32 = 2;
 const COPY_IDLE_FRAMES: u32 = 3;
@@ -105,7 +108,8 @@ static NEXT_VIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
 #[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct FrameTimings {
-    pub guest_fuel         : RenderFuel,
+    /// Instructions of the last `render()`, or 0 when no guest ran.
+    pub guest_instructions : u32,
     pub guest_us           : f64,
     pub pass0_us           : f64,
     pub solve_us           : f64,
@@ -136,10 +140,6 @@ pub(crate) fn calculate_elapsed_us(started: Instant) -> f64 {
 
 pub(crate) fn calculate_us_between(started: Instant, ended: Instant) -> f64 {
     ended.saturating_duration_since(started).as_secs_f64() * 1e6
-}
-
-pub(crate) const fn calculate_hot_frame_instructions(instruction_limit: u32) -> u32 {
-    9 * (instruction_limit / 10)
 }
 
 pub struct Banner {
@@ -1890,7 +1890,7 @@ impl View {
         let arms_scroll = job.result.is_ok() && job.pass0.is_ok();
         timings.guest_us = job.guest_us;
         timings.pass0_us = job.pass0_us;
-        timings.guest_fuel = job.calculate_fuel();
+        timings.guest_instructions = job.guest_instructions();
         let is_route_stale = self.start_adopted_job(&mut job);
         // @INVARIANT A failed Pass 0 leaves an empty pane behind the banner and a guest fault keeps the last frame,
         // the same on the main thread and on a worker
@@ -1921,10 +1921,6 @@ impl View {
             self.redraw_at_us = self.solver.redraw_at_us();
             self.output_flags = self.solver.output_flags();
             self.has_due_wake = (1..=job.context.timestamp_us).contains(&self.wake_at_us);
-        }
-        // @INVARIANT The throttle counts only frames driven by an event, so the opening frame and a Reload never count toward it
-        if is_opening && self.is_running() {
-            self.state = ViewState::Running { hot_frames: 0 };
         }
         let cost_us = job.cost_us;
         self.avg_job_us = if is_opening {
@@ -3024,7 +3020,7 @@ impl View {
 
     pub fn resume(&mut self) {
         if self.state == ViewState::Throttled {
-            self.state = ViewState::Running { hot_frames: 0 };
+            self.state = ViewState::Running { hot_frames: None };
         }
     }
 
@@ -3058,7 +3054,8 @@ impl View {
         let text = match &self.state {
             ViewState::Running { .. } | ViewState::Loading { .. } => return None,
             ViewState::Throttled => format!(
-                "the app is unresponsive, {HOT_FRAMES_BEFORE_THROTTLE} frames in a row used over 90 % of its instruction budget"
+                "the app is unresponsive, {HOT_FRAMES_BEFORE_THROTTLE} frames in a row ran at least {:.1} million instructions each",
+                f64::from(HOT_FRAME_INSTRUCTIONS) / 1e6
             ),
             ViewState::Failed(ViewError::Guest(fault)) => {
                 format!("{}, at {}", fault.trap, self.format_location(fault.pc))
@@ -3095,7 +3092,7 @@ impl View {
             source,
             serial: NEXT_VIEW_SERIAL.fetch_add(1, Ordering::Relaxed),
             frame_serial: 0,
-            state: ViewState::Running { hot_frames: 0 },
+            state: ViewState::Running { hot_frames: None },
             history,
             pending_load: None,
             load_banner: None,
@@ -3580,7 +3577,9 @@ impl View {
     fn start_adopted_job(&mut self, job: &mut RenderJob) -> bool {
         self.mark_route_change_told(job.route_count);
         let is_route_stale = self.find_untold_route_change().is_some();
-        self.state = update_after_render(&self.state, job.result);
+        let is_opening = self.is_opening();
+        let [sent_at_us, ended_at_us] = [job.context.timestamp_us, job.ended_at_us];
+        self.state = update_after_render(&self.state, job.result, is_opening, sent_at_us, ended_at_us);
         if job.result.is_err() {
             for entry in job.sqes.iter_mut() {
                 if let Some(kind) = LineKind::from_log_op(entry.sqe.op) {
@@ -4404,11 +4403,13 @@ impl Guest {
             ticket,
             instance,
             context,
+            sent_at: Instant::now(),
+            ended_at_us: 0,
             input: Vec::new(),
             completion_writes: Vec::new(),
             is_hidden,
             is_immediate: false,
-            result: Ok(RenderFuel::default()),
+            result: Ok(0),
             frame: spare_frame,
             images,
             pass0: Ok(()),
@@ -4438,13 +4439,16 @@ pub struct RenderJob {
     ticket              : u64,
     instance            : Box<NakInstance>,
     context             : FrameContext,
+    sent_at             : Instant,
+    /// The time on the clock of `context.timestamp_us` when the job ended, its wait for a worker included.
+    ended_at_us         : u64,
     input               : Vec<u8>,
     /// Drained completions with non-empty bodies to copy into the guest heap before `render()`.
     completion_writes   : Vec<Completion>,
     is_hidden           : bool,
     is_immediate        : bool,
 
-    result              : Result<RenderFuel, GuestFault>,
+    result              : Result<u32, GuestFault>,
     frame               : CapturedFrame,
     images              : EncodedImages,
     pass0               : Result<(), LayoutError>,
@@ -4477,18 +4481,15 @@ impl RenderJob {
         self.cost_us
     }
 
-    /// The instructions the guest ran, the whole limit for a frame that ran out of them.
-    pub fn calculate_fuel(&self) -> RenderFuel {
+    /// Instructions the guest ran, `instruction_limit` on `OutOfFuel`, or 0 on other faults.
+    pub fn guest_instructions(&self) -> u32 {
         match self.result {
-            Ok(fuel) => fuel,
+            Ok(instructions) => instructions,
             Err(GuestFault {
                 trap: SandboxTrap::OutOfFuel { instruction_limit },
                 ..
-            }) => RenderFuel {
-                instructions: instruction_limit,
-                instruction_limit,
-            },
-            Err(_) => RenderFuel::default(),
+            }) => instruction_limit,
+            Err(_) => 0,
         }
     }
 
@@ -4546,6 +4547,7 @@ impl RenderJob {
         let thread_spent_us =
             thread_started_at_us.and_then(|started_at_us| Some(read_thread_cpu_us()? - started_at_us));
         self.cost_us = thread_spent_us.unwrap_or(self.guest_us + self.pass0_us);
+        self.ended_at_us = (self.context.timestamp_us).saturating_add(self.sent_at.elapsed().as_micros() as u64);
     }
 
     // Drain each `Completion` buffer immediately after copying to avoid holding duplicate copies across `render()`
@@ -4847,7 +4849,7 @@ enum InstanceState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ViewState {
     Running {
-        hot_frames: u32,
+        hot_frames: Option<HotFrames>,
     },
     Throttled,
     Loading {
@@ -4855,6 +4857,14 @@ enum ViewState {
         previous_pubkey: Option<[u8; 32]>,
     },
     Failed(ViewError),
+}
+
+/// The frames in a row that ran at least `HOT_FRAME_INSTRUCTIONS`, each sent within `HOT_FRAME_GAP_US` of the end of the
+/// one before it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct HotFrames {
+    count: u32,
+    ended_at_us: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -4994,7 +5004,7 @@ fn strip_image_extension(name: Cow<'_, str>) -> Cow<'_, str> {
 
 fn record_host_frame(timings: &mut FrameTimings, started: Instant) {
     timings.guest_us = calculate_elapsed_us(started);
-    timings.guest_fuel = RenderFuel::default();
+    timings.guest_instructions = 0;
     timings.pass0_us = 0.0;
 }
 
@@ -5050,18 +5060,30 @@ fn build_text_splice(field: &mut FieldEdit, solver: &LayoutSolver, max_inserted:
     })
 }
 
-fn update_after_render(state: &ViewState, result: Result<RenderFuel, GuestFault>) -> ViewState {
+// The gap runs from the end of a hot frame, since on the interpreter one frame that uses its whole budget can take longer
+// than the gap, and an app that hangs would then restart the count with every frame
+// @INVARIANT The throttle counts only frames driven by an event, so the opening frame of a load, a Reload or an engine
+// switch clears the count, however hot it is
+fn update_after_render(
+    state: &ViewState,
+    result: Result<u32, GuestFault>,
+    is_opening: bool,
+    sent_at_us: u64,
+    ended_at_us: u64,
+) -> ViewState {
     match (state, result) {
         (_, Err(fault)) => ViewState::Failed(ViewError::Guest(fault)),
-        (ViewState::Running { hot_frames }, Ok(fuel)) => {
-            if fuel.instructions < calculate_hot_frame_instructions(fuel.instruction_limit) {
-                ViewState::Running { hot_frames: 0 }
-            } else if hot_frames + 1 >= HOT_FRAMES_BEFORE_THROTTLE {
-                ViewState::Throttled
-            } else {
-                ViewState::Running {
-                    hot_frames: hot_frames + 1,
-                }
+        (ViewState::Running { .. }, Ok(instructions)) if is_opening || instructions < HOT_FRAME_INSTRUCTIONS => {
+            ViewState::Running { hot_frames: None }
+        }
+        (ViewState::Running { hot_frames }, Ok(_)) => {
+            let before = hot_frames.filter(|hot| sent_at_us.saturating_sub(hot.ended_at_us) <= HOT_FRAME_GAP_US);
+            let count = before.map_or(0, |hot| hot.count) + 1;
+            if count >= HOT_FRAMES_BEFORE_THROTTLE {
+                return ViewState::Throttled;
+            }
+            ViewState::Running {
+                hot_frames: Some(HotFrames { count, ended_at_us }),
             }
         }
         (state, Ok(_)) => state.clone(),

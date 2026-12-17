@@ -87,7 +87,7 @@ Two practical rules follow from this layout:
 
 | Resource | Default | Hard Limit | Notes |
 | :--- | :--- | :--- | :--- |
-| Instruction fuel | 35,000,000 / frame | 160,000,000 (frame 0) | Exceeding fuel stops the app cleanly with a banner. |
+| Instruction fuel | as used | 160,000,000 / frame | Exceeding fuel stops the app cleanly with a banner. Three frames in a row of at least 31,500,000, each within a second of the one before it, pause the app behind a banner with a Resume button. |
 | Frame Arena | 1 MiB | 64 KiB to 16 MiB | Check `ui.has_overflowed()` to break early in large loops. |
 | Persistent `.heap` | 1 MiB | up to 64 MiB | Bump-allocated, persists across frames. |
 | Call stack | 256 KiB | up to 4 MiB | Guard-paged at both ends. |

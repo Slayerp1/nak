@@ -13,31 +13,40 @@ const ARENA_ALIGN: u32 = 16;
 pub static ARENA: Arena = Arena {
     start: AtomicUsize::new(0),
     end: AtomicUsize::new(0),
+    limit: AtomicUsize::new(0),
 };
 
 pub struct Arena {
     start: AtomicUsize,
     end: AtomicUsize,
+    limit: AtomicUsize,
 }
 
 impl Arena {
-    /// Allocates the backing block from the App Heap on first call and resets the bump pointer to the start.
+    /// Allocates the backing block from the App Heap on first call and resets the bump pointer to the end of the kept
+    /// allocations.
     ///
     /// # Safety
     ///
-    /// All live allocations from the previous page must already be dropped.
+    /// Every allocation made after the last `keep` must already be dropped.
     pub unsafe fn reset(&self) {
-        if self.start.load(Ordering::Relaxed) == 0
+        if self.limit.load(Ordering::Relaxed) == 0
             && let Some(block) = heap_alloc(ARENA_BYTES, ARENA_ALIGN)
         {
-            self.start.store(block.expose_provenance(), Ordering::Relaxed);
+            let start = block.expose_provenance();
+            self.start.store(start, Ordering::Relaxed);
+            self.limit.store(start + ARENA_BYTES as usize, Ordering::Relaxed);
         }
         self.end.store(self.start.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
+    /// Keeps every allocation so far through later resets.
+    pub fn keep(&self) {
+        self.start.store(self.end.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     fn move_end(&self, end: usize) -> bool {
-        let start = self.start.load(Ordering::Relaxed);
-        let fits = start != 0 && end <= start + ARENA_BYTES as usize;
+        let fits = end <= self.limit.load(Ordering::Relaxed);
         if fits {
             self.end.store(end, Ordering::Relaxed);
         }

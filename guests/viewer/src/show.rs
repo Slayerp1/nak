@@ -13,7 +13,7 @@ use crate::page::{
 use crate::toggles::Toggles;
 
 pub const BLOCK_GAP: u16 = 12;
-const TEXT_SIZE: u16 = 16;
+pub const TEXT_SIZE: u16 = 16;
 const CODE_SIZE: u16 = 14;
 const CODE_LINE_GAP: u16 = 4;
 const ITEM_GAP: u16 = 8;
@@ -44,8 +44,11 @@ const PLAIN: RunStyle = RunStyle {
     picture_radius: 0,
 };
 
-pub fn show_page(ui: &mut Ui, page: &Page, source: &str, toggles: &Toggles) {
-    PageElements::new(ui, page, source, toggles).show_blocks(ui, 0..page.nodes.len() as u32, 0);
+/// `bar_height` is the height of the bar at the top of the window, where the head of a table stops.
+pub fn show_page(ui: &mut Ui, page: &Page, source: &str, toggles: &Toggles, bar_height: u32) {
+    let mut elements = PageElements::new(ui, page, source, toggles);
+    elements.bar_height = bar_height;
+    elements.show_blocks(ui, 0..page.nodes.len() as u32, 0);
 }
 
 pub fn show_plain_text(ui: &mut Ui, text: &str) {
@@ -96,16 +99,17 @@ struct RunStyle {
 }
 
 #[rustfmt::skip]
-struct PageElements<'a> {
-    page    : &'a Page,
-    source  : &'a str,
-    toggles : &'a Toggles,
-    theme   : &'static Theme,
-    link    : Style,
+pub struct PageElements<'a> {
+    page       : &'a Page,
+    source     : &'a str,
+    toggles    : &'a Toggles,
+    theme      : &'static Theme,
+    link       : Style,
+    bar_height : u32,
 }
 
 impl<'a> PageElements<'a> {
-    fn new(ui: &mut Ui, page: &'a Page, source: &'a str, toggles: &'a Toggles) -> Self {
+    pub fn new(ui: &mut Ui, page: &'a Page, source: &'a str, toggles: &'a Toggles) -> Self {
         let theme = ui.theme;
         let link = Style::new()
             .text_color(theme.primary)
@@ -116,7 +120,18 @@ impl<'a> PageElements<'a> {
             toggles,
             theme,
             link: ui.bake(link),
+            bar_height: 0,
         }
+    }
+
+    pub fn show_label(&self, ui: &mut Ui, size: u16, marks: u8, color: u32, range: Range<u32>) {
+        let run_style = RunStyle {
+            size,
+            marks,
+            base: Style::new().text_color(color),
+            ..PLAIN
+        };
+        self.show_text(ui, Style::new().font_size(size).gap(4), run_style, range);
     }
 
     // Tight list items place inline runs alongside blocks, so group adjacent inline runs into one paragraph.
@@ -324,6 +339,7 @@ impl<'a> PageElements<'a> {
             .border_left(border, 1)
             .border_top(border, 1);
         let head = Style::new().bg(self.theme.bg).takes_pointer().sticky_y();
+        let head = head.offset(0, self.bar_height as i32);
         let frame = Style::new().expand_w().scroll_x().id(item_id("/table", at));
         ui.container(align_lines(frame, 0, align), |ui| {
             ui.table(table, |ui| {

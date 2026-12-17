@@ -11,6 +11,7 @@ pub mod bundle_slot;
 #[doc(hidden)]
 pub mod header_walk;
 pub mod one_file;
+pub mod pages;
 pub mod site;
 pub mod viewer;
 

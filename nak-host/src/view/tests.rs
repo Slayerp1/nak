@@ -27,10 +27,10 @@ use crate::net::test_support::{
     LocalServer, SentCommands, build_idle_client, build_recording_client, connect_client, wait_for_event,
 };
 use crate::net::{
-    CatalogApp, Fetched, FetchedApp, FetchedCatalog, KeySource, LoadTimings, NetEvent, NetEventKind, PublisherChain,
+    CatalogLink, Fetched, FetchedApp, FetchedCatalog, KeySource, LoadTimings, NetEvent, NetEventKind, PublisherChain,
     RemoteLoad, Transports, WakeProxy,
 };
-use crate::pages::{HostPage, PinFailureAction, find_pin_failure_action, pick_key_colors};
+use crate::pages::{CatalogRow, HostPage, PinFailureAction, find_pin_failure_action, pick_key_colors};
 use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, open_store, record};
 use crate::pins::{PINS_FILE_NAME, PinStoreError};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
@@ -214,17 +214,17 @@ pub(crate) fn parse_public_remote_with_key(key: &[u8; 32]) -> RemoteAddress {
     RemoteAddress::parse(&format!("{PUBLIC_ADDRESS}?nak-key={hex}")).unwrap()
 }
 
-pub(crate) fn build_catalog_apps(count: usize) -> Vec<CatalogApp> {
+pub(crate) fn build_catalog_apps(count: usize) -> Vec<CatalogLink> {
     (0..count)
         .map(|at| {
             let slug = format!("app{at:05}");
             let description = format!("The description of app {at}");
-            CatalogApp::new(slug, format!("App {at}"), description, 2048)
+            CatalogLink::new(slug, format!("App {at}"), description, 2048)
         })
         .collect()
 }
 
-pub(crate) fn open_catalog_view(address: &str, apps: Vec<CatalogApp>, pins: &mut PinStore) -> View {
+pub(crate) fn open_catalog_view(address: &str, apps: Vec<CatalogLink>, pins: &mut PinStore) -> View {
     let remote = RemoteAddress::parse(address).unwrap();
     let mut view = View::open_remote(remote, &build_idle_client(), pins);
     let publisher = nak_pack::derive_pubkey(&TEST_KEY);
@@ -3554,9 +3554,11 @@ fn a_file_opens_as_typed_with_its_suffix_tried_once_and_a_named_folder_opens_as_
     fs::write(dir.join("source.nak"), &packed.image).unwrap();
     let net = build_idle_client();
     let folder = View::open_local(&dir.join("source"), ROOT_ROUTE, &net).expect("the folder opens");
-    let catalog = folder.catalog().expect("a folder without index.nak lists its apps");
-    assert_eq!(catalog.to_address(), GuestAddress::folder(dir.join("source")));
-    assert!(catalog.matches().is_empty());
+    let address = folder
+        .guest()
+        .expect("a folder without apps opens in the viewer")
+        .address();
+    assert_eq!(address, &GuestAddress::folder(dir.join("source")));
     let beside = View::open_local(&dir.join("source.nak"), ROOT_ROUTE, &net).expect("the file opens");
     let address = beside.guest().expect("a guest View").address();
     assert_eq!(address, &GuestAddress::file(dir.join("source.nak")));
@@ -5404,7 +5406,7 @@ fn a_change_of_the_filter_finds_its_matches_once_and_shows_them_from_the_top() {
     solve_catalog(&mut view, &mut fonts);
     let matches = view.catalog().unwrap().matches();
     let first_matches = matches.as_ptr();
-    assert_eq!((matches.len(), matches[0]), (1_000, 1_000));
+    assert_eq!((matches.len(), matches[0]), (1_000, CatalogRow::Link(1_000)));
     let bar = view.find_root_bar(VERTICAL).unwrap();
     view.scroll_page_to(bar, view.calculate_max_scroll(bar) / 2, false);
     solve_catalog(&mut view, &mut fonts);

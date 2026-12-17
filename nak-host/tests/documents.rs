@@ -111,6 +111,38 @@ fn the_readme_of_the_repository_draws_without_its_tags() {
     assert!((75 * 75..=80 * 80).contains(&count), "{count}");
 }
 
+// Catches a folder of pages opening as an app catalog, opening the wrong first page or missing its menu, and pages
+// overriding apps when no `SUMMARY.md` or `index.md` is present.
+#[test]
+fn a_folder_opens_its_book_its_pages_or_its_apps() {
+    let folder = TestFolder::create("documents-folder");
+    let book = folder.path.join("book").join("src");
+    let notes = folder.path.join("notes");
+    let apps = folder.path.join("apps");
+    for path in [&book, &notes.join("guide"), &apps] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let summary = "# Summary\n\n[Title](title-page.md)\n\n- [One](ch01-00.md)\n  - [Inner](ch01-01.md)\n";
+    fs::write(book.join("SUMMARY.md"), summary).unwrap();
+    fs::write(book.join("title-page.md"), "the title page").unwrap();
+    fs::write(notes.join("README.md"), "# Notes\n\nthe notes").unwrap();
+    fs::write(notes.join("guide").join("my steps.md"), "# Steps").unwrap();
+    fs::write(apps.join("hello.nak"), pack_guest("hello", &PUBLISHER_SEED)).unwrap();
+    fs::write(apps.join("notes.md"), "# Notes").unwrap();
+    for (name, texts) in [
+        ("book/src", ["Title", "the title page"]),
+        ("notes", ["Steps", "the notes"]),
+    ] {
+        let Some(page) = folder.draw(name) else {
+            return;
+        };
+        let page = page.unwrap().text;
+        assert!(texts.iter().all(|text| page.contains(text)), "{page}");
+    }
+    let list = folder.draw("apps").unwrap().unwrap().text;
+    assert!(list.contains("Hello") && list.contains("Notes"), "{list}");
+}
+
 // Catches a file that does not show and gives no reason or another one, and one that does not show after it is put right
 #[test]
 fn a_file_that_does_not_show_names_its_reason_and_shows_once_it_is_put_right() {

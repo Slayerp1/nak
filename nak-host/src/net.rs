@@ -180,7 +180,7 @@ pub struct FetchedApp {
 
 #[derive(Debug)]
 pub struct FetchedCatalog {
-    pub apps: Vec<CatalogApp>,
+    pub apps: Vec<CatalogLink>,
     pub hidden_apps: u32,
     pub publisher: PublisherChain,
 }
@@ -228,21 +228,23 @@ impl PublisherChain {
 
 #[rustfmt::skip]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CatalogApp {
-    pub slug        : String,
-    /// The title of the app, or its slug when the app does not declare one.
+pub struct CatalogLink {
+    /// App slug, or percent-encoded file name of a document.
+    pub path        : String,
+    /// App title (or slug if unset), or a document's first heading (or file stem).
     pub title       : String,
+    /// App description, or a document's decoded file name.
     pub description : String,
     pub size        : u32,
-    /// The title, the slug and the description in lowercase, joined by a line break, which the filter of the page searches.
+    /// Lowercase title, slug or decoded file name, and description joined by newlines for catalog filtering.
     pub search_key  : String,
 }
 
-impl CatalogApp {
-    pub fn new(slug: String, title: String, description: String, size: u32) -> Self {
-        let search_key = [&title, &slug, &description].map(|text| text.to_lowercase()).join("\n");
+impl CatalogLink {
+    pub fn new(path: String, title: String, description: String, size: u32) -> Self {
+        let search_key = [&title, &path, &description].map(|text| text.to_lowercase()).join("\n");
         Self {
-            slug,
+            path,
             title,
             description,
             size,

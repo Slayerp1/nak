@@ -5,6 +5,7 @@
 )]
 
 use super::*;
+use crate::site::tests::link_folder;
 
 const PHOTO: AssetEntry<'static> = AssetEntry {
     path: "/photos/1.webp",
@@ -212,11 +213,33 @@ fn a_jpeg_with_32_mib_of_metadata_ahead_of_its_scan_gets_its_size_from_the_walk_
     let _ = fs::remove_dir_all(&folder);
 }
 
-// Catches a walk that follows a link out of the folder or into a dot folder, follows a link back to a folder above it
-// without end, or leaves out a file a link inside the folder serves.
+// Catches a walk that follows a link of a folder out of `root` or into a dot folder, skips a linked folder inside `root`,
+// or runs without end through links that lead back up or to each other
+#[test]
+fn the_walk_lists_a_folder_behind_a_link_and_ends_at_links_that_leave_the_root_or_come_back() {
+    let base = std::env::temp_dir().join(format!("nak-pack-asset-folder-links-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let folder = base.join("dist");
+    for path in ["dist/a/b", "dist/.private", "outside"] {
+        fs::create_dir_all(base.join(path)).unwrap();
+        fs::write(base.join(path).join("note.txt"), path).unwrap();
+    }
+    link_folder(&base.join("outside"), &folder.join("away"));
+    link_folder(&folder.join(".private"), &folder.join("hidden"));
+    link_folder(&folder, &folder.join("a/root"));
+    link_folder(&folder.join("a/b"), &folder.join("linked"));
+    link_folder(&folder.join("a"), &folder.join("a/b/up"));
+    let bytes = build_folder_index(&folder).unwrap();
+    let index = AssetIndex::parse(&bytes).unwrap();
+    let paths: Vec<_> = index.entries().map(|entry| entry.path).collect();
+    assert_eq!(paths, ["/a/b/note.txt", "/linked/note.txt"]);
+    let _ = fs::remove_dir_all(&base);
+}
+
+// Catches a walk that follows a link of a file out of `root` or into a dot folder, or skips one inside `root`
 #[cfg(unix)]
 #[test]
-fn the_walk_of_a_folder_follows_links_inside_it_and_stops_at_links_out_of_it_or_back_up() {
+fn the_walk_follows_a_link_of_a_file_inside_the_folder_and_leaves_out_the_others() {
     use std::os::unix::fs::symlink;
 
     let base = std::env::temp_dir().join(format!("nak-pack-asset-links-{}", std::process::id()));
@@ -230,7 +253,6 @@ fn the_walk_of_a_folder_follows_links_inside_it_and_stops_at_links_out_of_it_or_
     symlink(folder.join("photos/1.txt"), folder.join("linked.txt")).unwrap();
     symlink(base.join("outside.txt"), folder.join("escape.txt")).unwrap();
     symlink(folder.join(".private/secret.txt"), folder.join("hidden.txt")).unwrap();
-    symlink(&folder, folder.join("photos/loop")).unwrap();
     let bytes = build_folder_index(&folder).unwrap();
     let index = AssetIndex::parse(&bytes).unwrap();
     let paths: Vec<_> = index.entries().map(|entry| entry.path).collect();

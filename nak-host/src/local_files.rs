@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
@@ -22,6 +22,7 @@ use nak_abi::wire::{
 };
 use nak_pack::asset_index::read_asset_index_file;
 use nak_pack::one_file::{NakFile, NakFileError, OneFileAssets, read_nak_file};
+use nak_pack::pages::{FolderPage, MENU_FILE_NAME, build_menu, list_documents};
 use nak_pack::site::{
     ROOT_STEM, SiteRoute, decode_file_path, find_app_slug, find_site_route, is_static_path, open_regular_file,
     resolve_site_file,
@@ -29,12 +30,16 @@ use nak_pack::site::{
 
 use crate::bundle::BundleApp;
 use crate::console::ConsoleLog;
-use crate::net::{CallRequest, CallResult, CatalogApp, LoadError, NetEvent, NetEventKind, WakeProxy, notify};
+use crate::net::{CallRequest, CallResult, CatalogLink, LoadError, NetEvent, NetEventKind, WakeProxy, notify};
 use crate::sandbox::{NakVerifyError, verify_nak};
 
-/// The apps of a folder without a root app in the order of their slugs, and the count of apps that need a newer nak.
+const HOME_PAGE_NAME: &str = "index.md";
+
+/// Apps in a folder without `index.nak` (ordered by slug), top-level Markdown documents beside them, and the count of
+/// apps requiring a newer nak.
 pub struct FolderCatalog {
-    pub apps: Vec<CatalogApp>,
+    pub apps: Vec<CatalogLink>,
+    pub documents: Vec<CatalogLink>,
     pub hidden_apps: u32,
 }
 
@@ -42,8 +47,12 @@ pub struct FolderCatalog {
 #[derive(Clone, Debug)]
 pub enum LocalSource {
     Folder(Arc<Path>),
-    /// Files of a folder served to the Markdown viewer, with percent-encoded route paths.
-    Pages(Arc<Path>),
+    /// Files of a folder served to the Markdown viewer, with percent-encoded route paths. When `/SUMMARY.md` is absent
+    /// on disk, it returns a generated menu if `generates_menu` is set, or an empty body otherwise.
+    Pages {
+        folder: Arc<Path>,
+        generates_menu: bool,
+    },
     OneFile(Arc<OneFileAssets>),
 }
 
@@ -136,7 +145,27 @@ pub fn has_folder_app(folder: &Path, slug: &str) -> bool {
 /// the route.
 pub fn opens_same_app(folder: &Path, route: &str, slug: &str) -> bool {
     let path = split_route(route).path;
-    find_site_route(path, |app| has_folder_app(folder, app)) == SiteRoute::App(slug)
+    match find_site_route(path, |app| has_folder_app(folder, app)) {
+        SiteRoute::App(found) => found == slug,
+        SiteRoute::Catalog | SiteRoute::NotFound => slug.is_empty() && opens_in_viewer(folder),
+    }
+}
+
+/// Returns whether a route in `folder` that does not match an app opens the Markdown viewer: true when `folder` has a
+/// `SUMMARY.md` or `index.md`, or contains no `.nak` file at its root.
+pub fn opens_in_viewer(folder: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    let mut has_app = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == MENU_FILE_NAME || name == HOME_PAGE_NAME {
+            return true;
+        }
+        has_app |= name.as_encoded_bytes().ends_with(NAK_FILE_SUFFIX.as_bytes());
+    }
+    !has_app
 }
 
 /// The path of the app file of `slug` in `folder`, `index.nak` for an empty slug.
@@ -145,8 +174,8 @@ pub fn build_app_image_path(folder: &Path, slug: &str) -> PathBuf {
     folder.join(format!("{stem}{NAK_FILE_SUFFIX}"))
 }
 
-/// Reads and verifies every app file of `folder` other than `index.nak`, in the order of their stems. A file that
-/// `nakd` serving the folder skips stays out of the list with the line `nakd` writes for it in `console`.
+/// Reads and verifies every `.nak` app in `folder` other than `index.nak` (ordered by stem) and lists its top-level
+/// Markdown documents. Files that `nakd` would skip are omitted and logged to `console` with the same message.
 pub fn read_folder_catalog(folder: &Path, console: &mut ConsoleLog) -> Result<FolderCatalog, LoadError> {
     let entries = fs::read_dir(folder).map_err(|error| LoadError::Folder(error.to_string()))?;
     let mut files: Vec<(String, PathBuf)> = (entries.flatten())
@@ -185,7 +214,7 @@ pub fn read_folder_catalog(folder: &Path, console: &mut ConsoleLog) -> Result<Fo
             {
                 console.push_host(&format!("Skipped {stem}{NAK_FILE_SUFFIX} ({reason})"));
             }
-            Ok(verified) => apps.push(CatalogApp::new(
+            Ok(verified) => apps.push(CatalogLink::new(
                 slug.to_owned(),
                 verified.title().unwrap_or(slug).to_owned(),
                 verified.description().unwrap_or_default().to_owned(),
@@ -200,7 +229,11 @@ pub fn read_folder_catalog(folder: &Path, console: &mut ConsoleLog) -> Result<Fo
             }
         }
     }
-    Ok(FolderCatalog { apps, hidden_apps })
+    Ok(FolderCatalog {
+        apps,
+        documents: list_documents(folder).into_iter().map(build_document_link).collect(),
+        hidden_apps,
+    })
 }
 
 /// Reads the image of the `.nak` file at `path`, and for a one file its asset index, with the reader of `nak-pack` that
@@ -211,6 +244,15 @@ pub(crate) fn read_app_file(path: &Path) -> Result<NakFile, LoadError> {
         NakFileError::Envelope(error) => LoadError::Verify(NakVerifyError::Envelope(error)),
         error => LoadError::File(error.to_string()),
     })
+}
+
+fn build_document_link(page: FolderPage) -> CatalogLink {
+    let name = decode_file_path(&page.path).unwrap_or_default();
+    let size = u32::try_from(page.size).unwrap_or(u32::MAX);
+    CatalogLink {
+        path: page.path,
+        ..CatalogLink::new(name.clone(), page.title, name, size)
+    }
 }
 
 enum LocalCommand {
@@ -437,9 +479,20 @@ fn open_asset(source: &LocalSource, request: &CallRequest) -> Result<(AssetReade
     };
     let (reader, len) = match source {
         LocalSource::Folder(folder) => open_file(folder, raw_path)?,
-        LocalSource::Pages(folder) => {
+        LocalSource::Pages { folder, generates_menu } => {
             let path = decode_file_path(raw_path).ok_or_else(not_found)?;
-            open_file(folder, &path)?
+            match open_file(folder, &path) {
+                Err(_) if path.strip_prefix('/') == Some(MENU_FILE_NAME) => {
+                    let menu = if *generates_menu {
+                        build_menu(folder)
+                    } else {
+                        String::new()
+                    };
+                    let len = menu.len() as u64;
+                    (AssetReader::Menu(Cursor::new(menu.into_bytes())), len)
+                }
+                opened => opened?,
+            }
         }
         LocalSource::OneFile(assets) => {
             let asset = (assets.find(raw_path))
@@ -460,13 +513,14 @@ fn open_asset(source: &LocalSource, request: &CallRequest) -> Result<(AssetReade
     }
 }
 
-// A file of a folder reads from its cursor and hashes its bytes for a request that takes a digest. An asset of a one file
-// reads at its offset and hashes every byte it hands out, which its last read checks against the index
+// A folder file reads from disk and optionally hashes its bytes for digest checks, a generated menu reads from memory,
+// and a one-file asset reads at its offset and verifies its SHA-256 against the index on the final read.
 enum AssetReader {
     File {
         file: File,
         digest: Option<Sha256>,
     },
+    Menu(Cursor<Vec<u8>>),
     OneFile {
         assets: Arc<OneFileAssets>,
         offset: u64,
@@ -479,6 +533,7 @@ impl AssetReader {
     fn read(&mut self, len: u64) -> Option<Vec<u8>> {
         let (bytes, hasher) = match self {
             Self::File { file, digest } => (read_bytes(file, len)?, digest.as_mut()),
+            Self::Menu(menu) => (read_bytes(menu, len)?, None),
             Self::OneFile {
                 assets, offset, hasher, ..
             } => {
@@ -500,6 +555,7 @@ impl AssetReader {
     fn finish_answer(self, answer: CallResult) -> CallResult {
         let (digest, signed) = match self {
             Self::File { digest, .. } => (digest, None),
+            Self::Menu(_) => (None, None),
             Self::OneFile { sha256, hasher, .. } => (Some(hasher), Some(sha256)),
         };
         let sha256: Option<[u8; 32]> = digest.map(|digest| digest.finalize().into());
@@ -510,7 +566,7 @@ impl AssetReader {
     }
 }
 
-fn read_bytes(file: &mut File, len: u64) -> Option<Vec<u8>> {
+fn read_bytes(file: &mut impl Read, len: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(len).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 == len).then_some(bytes)

@@ -4,11 +4,14 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::indexing_slicing)]
 
-use nak_abi::nak_file::is_forbidden_metadata_char;
+use std::path::Path;
+
+use nak_abi::nak_file::{NAK_FILE_SUFFIX, is_forbidden_metadata_char};
 use nak_abi::route::{LinkKind, RouteParts, classify_link_target, split_route};
+use nak_pack::site::{decode_file_path, find_relative_path};
 
 use crate::net::RemoteAddress;
-use crate::view::GuestAddress;
+use crate::view::{GuestAddress, is_document_path};
 use external::parse_external_target;
 
 pub mod address_preview;
@@ -31,16 +34,17 @@ pub fn resolve_target(base: Option<(&GuestAddress, &str)>, target: &str) -> Resu
         (LinkKind::Route(parts), Some(base)) => resolve_route(base, parts)
             .map(ResolvedTarget::Nak)
             .ok_or_else(|| refused("is not a valid route")),
-        (LinkKind::App(_), Some((GuestAddress::File { .. } | GuestAddress::Document { .. }, _))) => {
+        (LinkKind::App(_), Some((GuestAddress::File { .. }, _))) => {
             Err(refused("names a path of a server, and a local file does not have one"))
         }
         (LinkKind::App(_), Some((GuestAddress::Bundle { .. }, _))) => {
             Err(refused("names a path of a server, and a bundled app does not have one"))
         }
-        (LinkKind::App(parts), Some((folder @ GuestAddress::Folder { .. }, _))) => folder
-            .with_folder_route("", &parts.to_string())
-            .map(ResolvedTarget::Nak)
-            .ok_or_else(|| refused("is not a valid route")),
+        (LinkKind::App(parts), Some((base @ (GuestAddress::Folder { .. } | GuestAddress::Document { .. }), _))) => {
+            resolve_folder_path(base, parts)
+                .map(ResolvedTarget::Nak)
+                .ok_or_else(|| refused("is not a valid route"))
+        }
         (LinkKind::App(parts), Some((GuestAddress::Remote(remote), _))) => {
             let address = remote
                 .with_guest_route("", &parts.to_string())
@@ -101,6 +105,30 @@ pub fn escape_target(target: &str) -> String {
             }
         })
         .collect()
+}
+
+// Top-level document paths open as `Document`. Other paths resolve to an app in the folder, or to a `.nak` file beside
+// a single document.
+fn resolve_folder_path(base: &GuestAddress, parts: RouteParts<'_>) -> Option<GuestAddress> {
+    parts.validate().ok()?;
+    match base {
+        GuestAddress::Folder { folder, .. } => {
+            let (folder, route) = (folder.clone(), parts.to_string());
+            let is_document = parts.path.rfind('/') == Some(0) && is_document_path(Path::new(parts.path));
+            Some(if is_document {
+                GuestAddress::Document { folder, route }
+            } else {
+                GuestAddress::Folder { folder, route }
+            })
+        }
+        GuestAddress::Document { folder, .. } => {
+            let mut path = folder.join(find_relative_path(&decode_file_path(parts.path)?)?);
+            path.as_mut_os_string().push(NAK_FILE_SUFFIX);
+            let route = RouteParts { path: "/", ..parts }.to_string();
+            Some(GuestAddress::File { path, route })
+        }
+        _ => None,
+    }
 }
 
 fn join_route(current: &str, target: RouteParts<'_>) -> String {

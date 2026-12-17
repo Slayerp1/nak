@@ -46,6 +46,14 @@ fn a_target_resolves_against_the_address_of_its_view() {
     assert_eq!(resolved(&local, "", "?q"), Ok(file("/list?q")));
     assert_eq!(resolved(&local, "", "nak://h/x"), Ok(remote("nak://h/x")));
 
+    let path = PathBuf::from("site");
+    let folder = GuestAddress::folder(path.clone());
+    let in_folder = folder.with_folder_route("", "/demo/readme.md").unwrap();
+    assert_eq!(resolved(&folder, "", "nak:/demo/readme.md"), Ok(in_folder));
+    let route = "/notes.md".to_owned();
+    let document = GuestAddress::Document { folder: path, route };
+    assert_eq!(resolved(&folder, "", "nak:/notes.md"), Ok(document));
+
     let carried_key = format!("?{KEY}");
     let in_app = Some((&app, "showcase"));
     let in_file = Some((&local, ""));

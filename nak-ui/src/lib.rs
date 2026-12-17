@@ -815,7 +815,7 @@ impl<S: ElementSink> Ui<S> {
             .gap(TAB_GAP)
             .with_role(ROLE_TAB);
         let tab = if active {
-            tab.bg(theme.surface).a11y(A11Y_SELECTED)
+            tab.bg(theme.surface).selected(true)
         } else {
             self.bake(tab.hover(Paint::new().bg(theme.surface_hover)))
         };
@@ -1129,7 +1129,7 @@ impl<S: ElementSink> Ui<S> {
                         .style_menu_item(option_id(id, index as u32))
                         .with_role(ROLE_OPTION)
                         .tooltip_when_cut()
-                        .when(is_selected, |style| style.bg(theme.surface_active).a11y(A11Y_SELECTED));
+                        .when(is_selected, |style| style.bg(theme.surface_active).selected(true));
                     ui.text(style, option);
                 }
             });
@@ -3156,6 +3156,14 @@ impl<E: Copy> Style<E> {
     pub const fn expanded(mut self, is_open: bool) -> Self {
         self.element.a11y_flags &= !A11Y_EXPANDED;
         self.element.a11y_flags |= A11Y_EXPANDABLE | (A11Y_EXPANDED * is_open as u16);
+        self
+    }
+
+    /// Marks the chosen element of a group for assistive technology (`A11Y_SELECTED`), such as the link to the current
+    /// page in a menu. Pass `false` to clear it. `Ui::select` sets it on the active option.
+    pub const fn selected(mut self, is_selected: bool) -> Self {
+        self.element.a11y_flags &= !A11Y_SELECTED;
+        self.element.a11y_flags |= A11Y_SELECTED * is_selected as u16;
         self
     }
 

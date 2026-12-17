@@ -27,7 +27,7 @@ use crate::layout::{
 };
 use crate::link::{escape_target, resolve_route};
 use crate::local_files::{
-    FolderCatalog, LocalSource, build_app_image_path, has_folder_app, opens_same_app, read_app_file,
+    FolderCatalog, LocalSource, build_app_image_path, has_folder_app, opens_in_viewer, opens_same_app, read_app_file,
     read_folder_catalog,
 };
 use crate::net::{
@@ -67,6 +67,7 @@ use nak_abi::route::{
 };
 use nak_pack::asset_index::{VerifiedAssetIndex, read_asset_index_file};
 use nak_pack::one_file::{NakFile, OneFileAssets};
+use nak_pack::pages::DOCUMENT_EXTENSIONS;
 use nak_pack::site::{
     SiteRoute, decode_file_path, find_relative_path, find_site_route, open_regular_file, resolve_site_file,
 };
@@ -107,7 +108,6 @@ const HOLD_MARGIN_US: u64 = 40_000;
 const WINDOW_APP_ID_PREFIX: &str = "nak.app.";
 const BUNDLE_TASKBAR_TAG: &[u8] = b"bundle\0";
 const WINDOW_APP_ID_BYTES: usize = 16;
-const DOCUMENT_EXTENSIONS: [&str; 2] = ["md", "markdown"];
 const REFUSED_DOCUMENT_NAME: &str = r"nak does not open a name that starts with a dot, contains ~, :, \ or a broken % escape, includes .key or .pem, is not UTF-8, or names a Windows device";
 const UNRESOLVED_DOCUMENT_PATH: &str =
     "its name on disk differs in case, or it is a link that nak does not follow from this folder";
@@ -352,15 +352,19 @@ impl AppLock {
         }
     }
 
-    // The id from the genesis key and the `app_id` of the app, with the folder of a document, since every document runs
-    // the one viewer, or from the host and the port of a remote app until its first app lands
+    // Derived from the genesis key and `app_id` (plus the folder path for the shared Markdown viewer), or from the
+    // remote host and port until the first app loads.
     fn format_taskbar_id(&self) -> Option<String> {
         // The exe of a bundle is a separate program, so its windows group apart from `nak --app` of the same app
         let identity = match (&self.genesis, &self.app_id, &self.address) {
             (Some(genesis), Some(app_id), GuestAddress::Bundle { .. }) => {
                 [BUNDLE_TASKBAR_TAG, &genesis[..], &app_id[..]].concat()
             }
-            (Some(genesis), Some(app_id), GuestAddress::Document { folder, .. }) => {
+            (
+                Some(genesis),
+                Some(app_id),
+                GuestAddress::Document { folder, .. } | GuestAddress::Folder { folder, .. },
+            ) if *genesis == LOCAL_VIEWER_KEY => {
                 [&genesis[..], &app_id[..], folder.as_os_str().as_encoded_bytes()].concat()
             }
             (Some(genesis), Some(app_id), _) => [&genesis[..], &app_id[..]].concat(),
@@ -630,7 +634,7 @@ impl View {
         })
     }
 
-    /// The app or the list of apps that `route` opens in `folder`, whose requests read the files of the folder.
+    /// Opens the app, Markdown viewer, or app catalog that `route` resolves to in `folder`.
     pub fn open_folder(folder: &Path, route: &str, net: &NetClient) -> Result<Self, String> {
         let mut console = ConsoleLog::new(&format_file_title(folder));
         let mut view = Self::load_folder(folder, route, net, &mut console)
@@ -726,8 +730,8 @@ impl View {
         self.guest().is_some_and(|guest| guest.prefers_app_mode)
     }
 
-    /// The taskbar button of a View in app mode, whose id comes from the genesis key and the `app_id` of the locked app,
-    /// with the folder of a document, or from the host and the port of a remote app until its first app lands.
+    /// Taskbar identity for an app-mode View, derived from the locked app's genesis key and `app_id` (plus the folder
+    /// path for the shared Markdown viewer), or from the remote host and port until the first app loads.
     pub fn find_taskbar_app(&self) -> Option<TaskbarApp> {
         let lock = self.app_lock.as_ref()?;
         let relaunch_address = match &lock.address {
@@ -3214,20 +3218,34 @@ impl View {
             folder: folder.to_path_buf(),
             route: route.to_owned(),
         };
+        let mut view = Self::create_viewer(address, folder, false, net)?;
+        view.set_fragment_scroll();
+        Ok(view)
+    }
+
+    fn create_viewer(
+        address: GuestAddress,
+        folder: &Path,
+        generates_menu: bool,
+        net: &NetClient,
+    ) -> Result<Self, LoadError> {
         let image = read_viewer_image();
         let verify_started = Instant::now();
         let verified = verify_viewer(&image).map_err(LoadError::Verify)?;
         let created = build_created_instance(&verified, calculate_elapsed_us(verify_started))?;
         let mut view = Self::new(address, image, created, None, KeyStatus::File);
         if let ViewSource::Guest(guest) = &mut view.source {
-            let source = LocalSource::Pages(Arc::from(folder));
+            let source = LocalSource::Pages {
+                folder: Arc::from(folder),
+                generates_menu,
+            };
+            guest.route = guest.address.format_guest_route("");
             guest.net = Some(GuestNet::new(Some(CallOrigin::local(
                 net.clone(),
                 source,
                 String::new(),
             ))));
         }
-        view.set_fragment_scroll();
         Ok(view)
     }
 
@@ -3263,14 +3281,22 @@ impl View {
             let has_app = |slug: &str| !skipped.contains(&slug) && has_folder_app(folder, slug);
             let slug = match find_site_route(path, has_app) {
                 SiteRoute::App(slug) => slug,
+                SiteRoute::Catalog | SiteRoute::NotFound if opens_in_viewer(folder) => {
+                    break Self::create_viewer(address, folder, true, net)?;
+                }
                 SiteRoute::Catalog => {
-                    let FolderCatalog { apps, hidden_apps } = read_folder_catalog(folder, console)?;
+                    let FolderCatalog {
+                        apps,
+                        documents,
+                        hidden_apps,
+                    } = read_folder_catalog(folder, console)?;
                     let origin = CatalogOrigin::Folder {
                         folder: folder.to_path_buf(),
                         route: route.to_owned(),
                     };
                     let hidden_apps = hidden_apps + u32::from(hides_root);
-                    break Self::from_source(ViewSource::Catalog(CatalogPage::new(origin, apps, hidden_apps)));
+                    let page = CatalogPage::new(origin, apps, documents, hidden_apps);
+                    break Self::from_source(ViewSource::Catalog(page));
                 }
                 SiteRoute::NotFound => return Err(LoadError::NotFound),
             };
@@ -3433,6 +3459,7 @@ impl View {
         Ok(Self::from_source(ViewSource::Catalog(CatalogPage::new(
             origin,
             apps,
+            Vec::new(),
             hidden_apps,
         ))))
     }

@@ -53,17 +53,18 @@ fn an_escaped_path_decodes_once_and_every_check_runs_on_the_decoded_names() {
 }
 
 #[cfg(unix)]
-fn link_folder(target: &Path, link: &Path) {
+pub(crate) fn link_folder(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
 }
 
-// A junction needs no privilege, where a symbolic link on Windows needs one
+// A junction does not need a privilege on Windows, where a symbolic link does. `components` writes the paths with
+// backslashes, since `mklink` reads a name after a `/` as a switch
 #[cfg(windows)]
-fn link_folder(target: &Path, link: &Path) {
+pub(crate) fn link_folder(target: &Path, link: &Path) {
     let output = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
+        .arg(link.components().collect::<PathBuf>())
+        .arg(target.components().collect::<PathBuf>())
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

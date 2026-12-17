@@ -62,6 +62,7 @@ For page structure:
 - `ui.heading(style, 2, "Install")` marks text as a heading (levels 1 to 6), and `ui.paragraph(style.heading(2), ...)` marks a heading that contains inline links or code. The level does not change the font, so `style` still controls size and weight. Adding an `id` makes the heading a target for `#fragment` links.
 - `Style::role` takes a `Role` for tables, rows, lists, list items, quotes, and code. Interactive controls such as links and buttons keep their own role if `heading` or `role` is also applied, so clicks and `Tab` focus keep working. For a linked heading, place the link inside `ui.paragraph(style.heading(2), ...)`.
 - `Style::expanded(is_open)` marks a custom disclosure control that toggles another part of the page. `ui.select` and `ui.disclosure` set it automatically.
+- `Style::selected(is_selected)` marks the active item of a custom group, such as the link to the current page in a menu. `ui.select` sets it automatically.
 - The last argument of every image call describes the image (`alt`), with `""` marking a decorative image.
 
 ---

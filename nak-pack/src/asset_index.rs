@@ -5,16 +5,16 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use nak_abi::nak_file::{AssetIndexRecord, MAX_ASSET_INDEX_BYTES, MIN_ASSET_INDEX_BYTES};
-use nak_abi::route::split_route;
+use nak_abi::route::{split_route, write_encoded_file_path};
 use nak_abi::wire::MAX_ROUTE_BYTES;
 
 use crate::header_walk::{PrefixSize, parse_prefix_size};
-use crate::site::{is_forbidden_file_name, is_safe_segment, is_static_path};
+use crate::site::{is_forbidden_file_name, is_inside_canonical, is_safe_segment, is_static_path};
 
 /// Suffix of the asset index beside an image.
 pub const ASSET_INDEX_FILE_SUFFIX: &str = ".nakidx";
@@ -380,22 +380,21 @@ struct FileSummary {
 // The count of files is checked against `max_entries` before the first file is read, so a folder past the cap fails
 // without hashing its files
 fn index_folder(folder: &Path, max_entries: usize) -> Result<Vec<u8>, AssetFolderError> {
-    let to_read_error = |path: &Path, error| AssetFolderError::Read {
-        path: path.to_owned(),
-        error,
+    let mut walk = FolderWalk {
+        max_entries: usize::MAX,
+        ..FolderWalk::default()
     };
-    let root = fs::canonicalize(folder).map_err(|error| to_read_error(folder, error))?;
-    let mut files = Vec::new();
-    collect_folder_files(&root, &mut vec![root.clone()], "", &mut files)?;
+    walk.collect_files(folder)?;
+    let files = walk.files;
     if files.len() > max_entries {
         return Err(AssetFolderError::Index(AssetIndexError::TooManyEntries(files.len())));
     }
     let mut chunk = vec![0; READ_CHUNK_BYTES];
     let mut entries = Vec::with_capacity(files.len());
-    for (path, file) in &files {
-        let summary = summarize_file(file, &mut chunk).map_err(|error| to_read_error(file, error))?;
+    for FolderFile { route, path } in &files {
+        let summary = summarize_file(path, &mut chunk).map_err(|error| to_read_error(path, error))?;
         entries.push(AssetEntry {
-            path,
+            path: route,
             len: summary.len,
             sha256: summary.sha256,
             size: summary.size,
@@ -404,68 +403,117 @@ fn index_folder(folder: &Path, max_entries: usize) -> Result<Vec<u8>, AssetFolde
     encode_asset_index(&entries).map_err(AssetFolderError::Index)
 }
 
-// A link is followed when its canonical path lies inside `root` with safe segments, as `nakd` checks the canonical path
-// of a request. `folders` holds the canonical folders from `root` down to the one walked, and a link to one of them is
-// left out so the walk ends
-fn collect_folder_files(
-    root: &Path,
-    folders: &mut Vec<PathBuf>,
-    route: &str,
-    files: &mut Vec<(String, PathBuf)>,
-) -> Result<(), AssetFolderError> {
-    let Some(folder) = folders.last().cloned() else {
-        return Ok(());
-    };
-    let to_read_error = |error| AssetFolderError::Read {
-        path: folder.clone(),
-        error,
-    };
-    let mut children: Vec<_> = fs::read_dir(&folder)
-        .map_err(to_read_error)?
-        .collect::<Result<_, _>>()
-        .map_err(to_read_error)?;
-    children.sort_by_key(|child| child.file_name());
-    for child in children {
-        let Some(name) = child.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let child_route = format!("{route}/{name}");
-        if !is_safe_segment(&name) || child_route.len() > MAX_ROUTE_BYTES || !is_route_path(&child_route) {
-            continue;
-        }
-        let Ok(target) = fs::canonicalize(child.path()) else {
-            continue;
-        };
-        let Ok(meta) = fs::metadata(&target) else {
-            continue;
-        };
-        if !is_inside(root, &target) {
-            continue;
-        }
-        if meta.is_dir() && !folders.contains(&target) {
-            folders.push(target);
-            collect_folder_files(root, folders, &child_route, files)?;
-            folders.pop();
-        } else if meta.is_file()
-            && target
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| !is_forbidden_file_name(name))
-            && is_static_path(&child_route)
-        {
-            files.push((child_route, target));
-        }
-    }
-    Ok(())
+pub(crate) struct FolderFile {
+    pub route: String,
+    pub path: PathBuf,
 }
 
-fn is_inside(root: &Path, target: &Path) -> bool {
-    let Ok(relative) = target.strip_prefix(root) else {
-        return false;
-    };
-    relative
-        .components()
-        .all(|component| matches!(component, Component::Normal(name) if name.to_str().is_some_and(is_safe_segment)))
+#[rustfmt::skip]
+#[derive(Default)]
+pub(crate) struct FolderWalk {
+    pub skipped_folders : &'static [&'static str],
+    /// Maximum directory entries scanned across all folders. Excess entries are skipped with `is_truncated` set.
+    pub max_entries     : usize,
+    /// Percent-encodes route-forbidden filenames, skips unreadable folders, and caps recursion at `max_depth`,
+    /// whereas asset indexing skips unencodable names and fails on unreadable folders.
+    pub for_menu        : bool,
+    pub max_depth       : usize,
+    pub files           : Vec<FolderFile>,
+    pub is_truncated    : bool,
+    folders             : Vec<PathBuf>,
+    entries             : usize,
+}
+
+impl FolderWalk {
+    pub fn collect_files(&mut self, folder: &Path) -> Result<(), AssetFolderError> {
+        let root = fs::canonicalize(folder).map_err(|error| to_read_error(folder, error))?;
+        self.folders.push(root);
+        self.walk_last_folder("")
+    }
+
+    // Follows a symlink or junction only when its canonical target stays inside `root` via safe segments, matching
+    // `nakd` request checks. Ancestor folders already on `self.folders` are skipped to break cycles.
+    // @PERF Only symlinks and junctions call `fs::canonicalize`, which opens the file and makes walking 10x slower on
+    // Windows. Regular entries of a canonical directory already have canonical paths.
+    fn walk_last_folder(&mut self, route: &str) -> Result<(), AssetFolderError> {
+        let Some(folder) = self.folders.last().cloned() else {
+            return Ok(());
+        };
+        let left = self.max_entries - self.entries;
+        let read = fs::read_dir(&folder).and_then(|entries| entries.take(left).collect::<Result<Vec<_>, _>>());
+        let mut children = match read {
+            Ok(children) => children,
+            Err(_) if self.for_menu => return Ok(()),
+            Err(error) => return Err(to_read_error(&folder, error)),
+        };
+        self.entries += children.len();
+        self.is_truncated |= self.entries == self.max_entries;
+        children.sort_by_key(|child| child.file_name());
+        for child in children {
+            let Some(name) = child.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let mut child_route = format!("{route}/");
+            if self.for_menu {
+                let _ = write_encoded_file_path(&mut child_route, &name);
+            } else {
+                child_route.push_str(&name);
+            }
+            if !is_safe_segment(&name) || child_route.len() > MAX_ROUTE_BYTES || !is_route_path(&child_route) {
+                continue;
+            }
+            let Ok(mut file_type) = child.file_type() else {
+                continue;
+            };
+            let mut target = child.path();
+            if file_type.is_symlink() {
+                let Ok(followed) = fs::canonicalize(&target) else {
+                    continue;
+                };
+                if !self
+                    .folders
+                    .first()
+                    .is_some_and(|root| is_inside_canonical(&followed, root))
+                {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&followed) else {
+                    continue;
+                };
+                file_type = meta.file_type();
+                target = followed;
+            }
+            if file_type.is_dir() && !self.folders.contains(&target) && !self.skipped_folders.contains(&name.as_str()) {
+                let is_too_deep = self.for_menu && self.folders.len() > self.max_depth;
+                self.is_truncated |= is_too_deep;
+                if is_too_deep || self.entries == self.max_entries {
+                    continue;
+                }
+                self.folders.push(target);
+                self.walk_last_folder(&child_route)?;
+                self.folders.pop();
+            } else if file_type.is_file()
+                && target
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| !is_forbidden_file_name(name))
+                && is_static_path(&child_route)
+            {
+                self.files.push(FolderFile {
+                    route: child_route,
+                    path: target,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn to_read_error(path: &Path, error: io::Error) -> AssetFolderError {
+    AssetFolderError::Read {
+        path: path.to_owned(),
+        error,
+    }
 }
 
 // The first read is walked as it is. A file that needs more bytes keeps a prefix of at most `MAX_SIZED_PREFIX_BYTES`,

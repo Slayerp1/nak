@@ -301,4 +301,4 @@ fn resolve_exact_names(canon_folder: &Path, canon_app_root: &Path, relative: &Pa
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

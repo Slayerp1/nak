@@ -9,7 +9,7 @@ use nak_abi::wire::{CatalogEntry, CatalogItem, parse_catalog};
 use nak_transport::verify_signed_manifest;
 
 use super::{
-    CatalogApp, Fetched, FetchedCatalog, LoadError, NetEvent, NetEventKind, PublisherChain, WakeProxy, notify,
+    CatalogLink, Fetched, FetchedCatalog, LoadError, NetEvent, NetEventKind, PublisherChain, WakeProxy, notify,
 };
 
 const THREAD_NAME: &str = "nak-catalog";
@@ -68,8 +68,8 @@ fn verify_catalog(body: &[u8], publisher: PublisherChain) -> Result<FetchedCatal
     })
 }
 
-fn build_app(entry: &CatalogEntry<'_>) -> CatalogApp {
-    CatalogApp::new(
+fn build_app(entry: &CatalogEntry<'_>) -> CatalogLink {
+    CatalogLink::new(
         entry.slug.to_owned(),
         entry.title.unwrap_or(entry.slug).to_owned(),
         entry.description.unwrap_or_default().to_owned(),

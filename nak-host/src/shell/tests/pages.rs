@@ -14,7 +14,7 @@ use super::*;
 mod weights;
 
 const FILE_BLOCK_BYTES: usize = 16 << 20;
-const PAGE_ARENA_BYTES: usize = 46 << 20;
+pub(super) const PAGE_ARENA_BYTES: usize = 46 << 20;
 const LETTERS: &str = "<p>a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d\n\n";
 const WIDE_TABLE: &str = "\
     |a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|\n\
@@ -748,10 +748,10 @@ struct PageCost {
     arena_bytes: usize,
 }
 
-// Appends trailing text so the harness can detect completion once more than the two wrapper boxes are emitted.
-fn build_largest_page(unit: &str) -> String {
+// Appends trailing text so the harness can detect completion once more than the three wrapper boxes are emitted.
+pub(super) fn build_largest_page(unit: &str) -> String {
     let build = |count: usize| format!("{}\n\nend", unit.repeat(count));
-    let fits = |count: usize| weights::fits_fuel(&build(count));
+    let fits = |count: usize| weights::fits_fuel(&build(count), weights::LIMIT);
     let mut count = 1;
     while count * unit.len() < FILE_BLOCK_BYTES / 8 && fits(count * 2) {
         count *= 2;
@@ -804,7 +804,7 @@ fn measure_page(source: &str) -> PageCost {
 
 // The page arena sits first in the App Heap. Since fresh heap memory is zeroed, its highest non-zero byte marks the
 // high-water usage.
-fn measure_arena(shell: &Shell) -> usize {
+pub(super) fn measure_arena(shell: &Shell) -> usize {
     let heap = shell.view(0).read_guest_heap();
     let arena = &heap[..PAGE_ARENA_BYTES];
     arena.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1)

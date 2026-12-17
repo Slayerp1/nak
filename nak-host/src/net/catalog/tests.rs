@@ -19,7 +19,7 @@ fn a_catalog_gives_a_row_per_app_in_slug_order_with_its_texts_and_size() {
     let rows: Vec<_> = (apps.iter())
         .map(|app| {
             (
-                app.slug.as_str(),
+                app.path.as_str(),
                 app.title.as_str(),
                 app.description.as_str(),
                 app.size,
@@ -78,7 +78,7 @@ fn a_catalog_counts_the_apps_of_a_newer_abi_and_refuses_one_at_the_root() {
     newer[abi_at..abi_at + 2].copy_from_slice(&(ABI_VERSION + 1).to_le_bytes());
     let body = build_catalog_body(&[("chat", &good), ("next", &newer)]);
     let catalog = verify_catalog(&body, build_publisher()).unwrap();
-    let slugs: Vec<_> = catalog.apps.iter().map(|app| app.slug.as_str()).collect();
+    let slugs: Vec<_> = catalog.apps.iter().map(|app| app.path.as_str()).collect();
     assert_eq!((slugs, catalog.hidden_apps), (vec!["chat"], 1));
     let body = build_catalog_body(&[("", &newer), ("chat", &good)]);
     assert!(matches!(

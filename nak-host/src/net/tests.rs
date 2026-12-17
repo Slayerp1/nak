@@ -127,7 +127,7 @@ fn a_folder_without_index_answers_the_root_with_its_catalog_and_a_missing_app_wi
         panic!("the root of a folder without index.nak gives its catalog");
     };
     assert_eq!(catalog.publisher.id.genesis, derive_pubkey(&TEST_KEY));
-    let slugs: Vec<_> = catalog.apps.iter().map(|app| app.slug.as_str()).collect();
+    let slugs: Vec<_> = catalog.apps.iter().map(|app| app.path.as_str()).collect();
     assert_eq!(slugs, ["hello"]);
     assert_eq!(catalog.apps[0].size, image.len() as u32);
     net.load(&server.parse_link("/absent"), None, 2);

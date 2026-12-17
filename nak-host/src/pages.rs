@@ -12,7 +12,7 @@ use crate::data_dir::{DataDirSignals, DownloadPlace};
 use crate::format_app_version;
 use crate::glyphs::{DISCORD_ICON_TEXT, UPDATE_ICON_TEXT};
 use crate::layout::{ClipRect, LayoutSolver};
-use crate::net::{AppAddressEnds, CatalogApp, KeySource, LoadError, RemoteAddress};
+use crate::net::{AppAddressEnds, CatalogLink, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::files::FolderOwner;
 use crate::os::install::{Installation, read_exe_path};
@@ -28,7 +28,7 @@ use crate::view::GuestAddress;
 use nak_abi::element::DISABLED_ID;
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
-use nak_abi::route::{decode_percent, split_route};
+use nak_abi::route::split_route;
 use nak_abi::update::{ChangelogLine, ReleaseVersion, parse_changelog_line};
 use nak_abi::{encode_pubkey_hex, icon};
 use nak_ui::{
@@ -397,20 +397,29 @@ pub struct CopyBanner {
     pub offers_replace: bool,
 }
 
-/// The apps of a server without a root app, or of a folder opened from the disk without `index.nak`. A build writes only
-/// the rows near the view.
+/// Lists the apps of a server without a root app, or the apps and top-level documents of a local folder without
+/// `index.nak`. Builds only the rows near the viewport.
 #[rustfmt::skip]
 pub struct CatalogPage {
     pub origin  : CatalogOrigin,
-    apps        : Vec<CatalogApp>,
+    /// Apps first (`0..app_count`), followed by documents.
+    links       : Vec<CatalogLink>,
+    app_count   : usize,
     hidden_apps : u32,
     filter      : String,
-    /// The indices of the apps the filter matches, found once per change of the filter.
-    matches     : Vec<u32>,
+    /// Rows matching `filter`, rebuilt whenever the filter changes.
+    matches     : Vec<CatalogRow>,
     rows        : VirtualRows,
 }
 
-/// The place whose apps a `CatalogPage` lists.
+/// A virtual-list row in `CatalogPage`, either a section heading or an index into `links`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CatalogRow {
+    Title(&'static str),
+    Link(u32),
+}
+
+/// The server or local folder listed by a `CatalogPage`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogOrigin {
     /// A server and the key of its publisher.
@@ -420,16 +429,20 @@ pub enum CatalogOrigin {
 }
 
 impl CatalogPage {
-    pub fn new(origin: CatalogOrigin, apps: Vec<CatalogApp>, hidden_apps: u32) -> Self {
+    pub fn new(origin: CatalogOrigin, apps: Vec<CatalogLink>, documents: Vec<CatalogLink>, hidden_apps: u32) -> Self {
+        let app_count = apps.len();
+        let mut links = apps;
+        links.extend(documents);
         let mut page = Self {
             origin,
-            matches: (0..apps.len() as u32).collect(),
-            apps,
+            links,
+            app_count,
             hidden_apps,
             filter: String::new(),
+            matches: Vec::new(),
             rows: VirtualRows::new(),
         };
-        page.restart_rows();
+        page.set_filter("");
         page.seed_rows_at_fragment();
         page
     }
@@ -469,11 +482,20 @@ impl CatalogPage {
     pub fn set_filter(&mut self, text: &str) {
         self.filter.replace_range(.., text);
         let needle = text.to_lowercase();
-        let found = (self.apps.iter().enumerate())
-            .filter(|(_, app)| app.search_key.contains(&needle))
-            .map(|(at, _)| at as u32);
-        self.matches = found.collect();
-        self.restart_rows();
+        self.matches.clear();
+        for (title, range) in [
+            ("Apps", 0..self.app_count),
+            ("Documents", self.app_count..self.links.len()),
+        ] {
+            let found = range.filter(|&at| self.links[at].search_key.contains(&needle));
+            let mut rows = found.map(|at| CatalogRow::Link(at as u32)).peekable();
+            if self.has_documents() && rows.peek().is_some() {
+                self.matches.push(CatalogRow::Title(title));
+            }
+            self.matches.extend(rows);
+        }
+        self.rows = VirtualRows::new();
+        self.rows.update(None, &self.list());
     }
 
     pub fn update_rows(&mut self, entry: &WatchEntry) -> bool {
@@ -501,9 +523,8 @@ impl CatalogPage {
                         }
                     };
                     ui.text(title, heading.as_str());
-                    let count = self.apps.len();
                     let hidden = self.hidden_apps;
-                    if count == 0 && hidden > 0 {
+                    if self.links.is_empty() && hidden > 0 {
                         let verb = if hidden == 1 { "requires" } else { "require" };
                         let noun = if hidden == 1 { "app" } else { "apps" };
                         ui.text(
@@ -511,18 +532,26 @@ impl CatalogPage {
                             format_args!("{hidden} {noun} {place} {verb} a newer version of nak"),
                         );
                     } else {
-                        let noun = if count == 1 { "app" } else { "apps" };
-                        ui.text(Style::new(), format_args!("{count} {noun} {place}"));
+                        let format_count = |n: usize, noun| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+                        let apps = format_count(self.app_count, "app");
+                        let documents = format_count(self.links.len() - self.app_count, "document");
+                        let listed = match (self.app_count, self.has_documents()) {
+                            (_, false) => apps,
+                            (0, true) => documents,
+                            _ => format!("{apps} and {documents}"),
+                        };
+                        ui.text(Style::new().wrap(), format_args!("{listed} {place}"));
                         if hidden > 0 {
+                            let more = if self.app_count == 0 { "" } else { " more" };
                             let noun = if hidden == 1 { "app requires" } else { "apps require" };
-                            let text = format_args!("{hidden} more {noun} a newer version of nak");
+                            let text = format_args!("{hidden}{more} {noun} a newer version of nak");
                             ui.text(Style::new().wrap(), text);
                         }
                     }
                 });
                 let field = ui.style_text_field(CATALOG_FILTER);
                 ui.host_text_field(field, &self.filter, CATALOG_FILTER_CAPACITY, FILTER_PLACEHOLDER);
-                if self.apps.is_empty() {
+                if self.links.is_empty() {
                     if self.hidden_apps == 0 && self.remote().is_some() {
                         ui.text(Style::new().wrap(), "This server does not list any apps");
                     } else if self.hidden_apps == 0 {
@@ -532,9 +561,10 @@ impl CatalogPage {
                         );
                     }
                 } else if self.matches.is_empty() {
+                    let kind = if self.has_documents() { "app or document" } else { "app" };
                     ui.text(
                         Style::new().wrap(),
-                        format_args!("\"{}\" does not match any app", self.filter),
+                        format_args!("\"{}\" does not match any {kind}", self.filter),
                     );
                 } else {
                     self.write_rows(ui);
@@ -545,7 +575,7 @@ impl CatalogPage {
 
     fn write_rows(&self, ui: &mut Ui<&mut LayoutSolver>) {
         let theme = ui.theme;
-        let row = ui.bake(
+        let card = ui.bake(
             Style::new()
                 .row()
                 .center_cross()
@@ -562,10 +592,11 @@ impl CatalogPage {
         // The gap under a card lies inside the row height, so every row of the list takes `CATALOG_ROW_HEIGHT`
         let slot = Style::new().expand_w().h(CATALOG_ROW_HEIGHT).pad_bottom(ROW_GAP);
         let texts = Style::new().expand_w().gap(CATALOG_TEXT_GAP);
+        let section = Style::new().bold().font_size(LABEL_FONT_PX);
         let title = (Style::new().font_size(LABEL_FONT_PX).ellipsis()).text_color(theme.primary);
         let chevron = Style::new().font_size(LABEL_FONT_PX).text_color(theme.text_muted);
         let description = Style::new().expand_w().tooltip_when_cut();
-        // An app of a folder is a path from the root of the folder, which the link resolves against the address
+        // Folder entries use `nak:/` paths resolved against the folder address.
         let ends = match &self.origin {
             CatalogOrigin::Remote { remote, .. } => remote.format_app_address_ends(),
             CatalogOrigin::Folder { .. } => AppAddressEnds {
@@ -577,17 +608,23 @@ impl CatalogPage {
             .expand_w()
             .virtual_list(self.rows.above_height, self.rows.below_height);
         ui.container(list, |ui| {
-            for &at in &self.matches[self.rows.first as usize..self.rows.end as usize] {
-                let app = &self.apps[at as usize];
-                let target = (ends.origin.as_str(), app.slug.as_str(), ends.key_query.as_str());
-                let linked = ui.with_link(id(&app.slug), row, target);
+            for &row in &self.matches[self.rows.first as usize..self.rows.end as usize] {
+                let link = match row {
+                    CatalogRow::Title(text) => {
+                        ui.container(slot.end_main(), |ui| ui.heading(section, 2, text));
+                        continue;
+                    }
+                    CatalogRow::Link(at) => &self.links[at as usize],
+                };
+                let target = (ends.origin.as_str(), link.path.as_str(), ends.key_query.as_str());
+                let linked = ui.with_link(id(&link.path), card, target);
                 ui.container(slot, |ui| {
                     ui.container(linked, |ui| {
                         ui.container(texts, |ui| {
-                            ui.text(title, app.title.as_str());
-                            ui.text(description, app.description.as_str());
+                            ui.text(title, link.title.as_str());
+                            ui.text(description, link.description.as_str());
                         });
-                        ui.text(Style::new(), format_size(app.size).as_str());
+                        ui.text(Style::new(), format_size(link.size).as_str());
                         ui.text(chevron, icon_text(icon::CHEVRON_RIGHT));
                     });
                 });
@@ -604,19 +641,17 @@ impl CatalogPage {
         }
     }
 
-    fn restart_rows(&mut self) {
-        self.rows = VirtualRows::new();
-        self.rows.update(None, &self.list());
+    fn has_documents(&self) -> bool {
+        self.links.len() > self.app_count
     }
 
-    // The filter is empty at open, so the row of an app is its index
     fn seed_rows_at_fragment(&mut self) {
         let Some(fragment) = self.fragment() else {
             return;
         };
-        let mut decoded = vec![0; fragment.len()];
-        let slug = decode_percent(fragment, &mut decoded).unwrap_or_default();
-        let Ok(row) = (self.apps).binary_search_by(|app| app.slug.as_bytes().cmp(slug)) else {
+        let is_named =
+            |row: &CatalogRow| matches!(row, CatalogRow::Link(at) if self.links[*at as usize].path == fragment);
+        let Some(row) = self.matches.iter().position(is_named) else {
             return;
         };
         let entry = WatchEntry {
@@ -2333,7 +2368,7 @@ mod tests {
     const PANE_HEIGHT: i32 = 4000;
 
     impl CatalogPage {
-        pub(crate) fn matches(&self) -> &[u32] {
+        pub(crate) fn matches(&self) -> &[CatalogRow] {
             &self.matches
         }
 

@@ -382,7 +382,7 @@ pub const DIR_LEVEL_SIDE_RESERVED_BITS: u8 = 1 << 7;
 pub const A11Y_DISABLED: u16 = 1 << 0;
 /// Marks a checkbox, switch, radio button, or toggle button as checked, selected, or pressed (`1 << 1`).
 pub const A11Y_TOGGLED: u16 = 1 << 1;
-/// Marks a tab or listbox option as selected (`1 << 2`).
+/// Marks a tab or listbox option as selected, or a link as the current page like `aria-current="page"` (`1 << 2`).
 pub const A11Y_SELECTED: u16 = 1 << 2;
 /// Marks a disclosure, dropdown trigger, or collapsible section with `A11Y_EXPANDABLE` as expanded (`1 << 3`).
 pub const A11Y_EXPANDED: u16 = 1 << 3;

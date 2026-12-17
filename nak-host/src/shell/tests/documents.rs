@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::MAIN_SEPARATOR;
 
 use nak_abi::rotation::LOCAL_VIEWER_KEY;
+use nak_abi::wire::TRANSPORT_ERR_NO_NETWORK_ORIGIN;
 
 use super::*;
 
@@ -246,6 +247,32 @@ fn a_link_to_a_document_opens_the_file_it_points_to_in_the_folder_of_that_file()
         assert!(!opened.to_string_lossy().starts_with(r"\\?\"), "{}", opened.display());
         assert_eq!(opened_route, route);
     }
+}
+
+// Catches a `.nak` link from a single document failing to open, losing its subfolder, dotted stem, or query, or gaining
+// a network origin.
+#[test]
+fn single_document_link_opens_sibling_app_without_origin() {
+    build_guests();
+    let dir = TempDir::create("shell-document-app");
+    let app = nak_pack::pack(&read_guest_elf("requests"), &TEST_KEY).unwrap();
+    let path = dir.path.join("games").join("chess.v2.nak");
+    fs::create_dir(dir.path.join("games")).unwrap();
+    fs::write(&path, &app.image).unwrap();
+    fs::write(dir.path.join("a.md"), "[play](games/chess.v2.nak?level=2)").unwrap();
+    let mut shell = open_document(&dir.path.join("a.md"));
+    let mut buffers = FrameBuffers::new();
+    wait_for_text(&mut shell, &mut buffers, "play");
+    let solver = shell.view(0).solver();
+    let link = (0..solver.elements().len()).find_map(|index| solver.find_link(index));
+    let target = link.unwrap().map(str::to_owned);
+    shell.follow_link_target(0, target, false, 1280, 800);
+    let guest = shell.view(0).guest().unwrap();
+    let route = "/?level=2".to_owned();
+    assert_eq!(guest.address(), &GuestAddress::File { path, route });
+    wait_for_text(&mut shell, &mut buffers, "loading");
+    let rows = shell.view(0).guest().unwrap().requests().rows();
+    assert!(rows.iter().any(|row| row.code == TRANSPORT_ERR_NO_NETWORK_ORIGIN));
 }
 
 // Catches a file of many short lines that starts in the middle of the window or is blank, as the pieces of its lines pass

@@ -1,6 +1,6 @@
 //! Byte-level instruction cost estimator run before parsing a Markdown page.
 
-const LIMIT: u32 = 140_000_000;
+pub const LIMIT: u32 = 140_000_000;
 const PLAIN_WEIGHT: u32 = 30;
 const LINE_WEIGHT: u32 = 3720;
 /// Estimated instruction weight per byte: the larger of the first-frame cost and 4.7x the steady-state per-frame cost,
@@ -30,12 +30,12 @@ const WEIGHTS: [u16; 256] = build_weights(&[
     (b'-', 40),
 ]);
 
-/// Returns whether parsing and rendering `text` is expected to fit within frame fuel limits. This holds for real documents
-/// and repeated single-mark patterns. Adversarial inputs designed to cost far more than their byte weights (such as deeply
-/// nested list lines, or short rows under a wide table head) can still exceed fuel, in which case the Host stops the viewer
-/// with the standard throttle banner.
-pub fn fits_fuel(text: &str) -> bool {
-    if text.len() as u64 * u64::from(PLAIN_WEIGHT) > u64::from(LIMIT) {
+/// Returns whether parsing and rendering `text` is expected to stay within `limit` instructions. This holds for real
+/// documents and repeated single-mark patterns. Adversarial inputs designed to cost far more than their byte weights (such
+/// as deeply nested list lines, or short rows under a wide table head) can still exceed fuel, in which case the Host stops
+/// the viewer with the standard throttle banner.
+pub fn fits_fuel(text: &str, limit: u32) -> bool {
+    if text.len() as u64 * u64::from(PLAIN_WEIGHT) > u64::from(limit) {
         return false;
     }
     // `WEIGHTS` counts both `\r` and `\n` as line endings, so credit back one `LINE_WEIGHT` per `\r\n` pair.
@@ -45,7 +45,7 @@ pub fn fits_fuel(text: &str) -> bool {
     } else {
         0
     };
-    let limit = u64::from(LIMIT) + pairs as u64 * u64::from(LINE_WEIGHT);
+    let limit = u64::from(limit) + pairs as u64 * u64::from(LINE_WEIGHT);
     let mut weight = 0;
     text.as_bytes().chunks(4096).all(|chunk| {
         let weights = chunk.iter().map(|&byte| u32::from(WEIGHTS[usize::from(byte)]));

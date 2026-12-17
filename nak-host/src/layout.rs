@@ -33,30 +33,30 @@ pub(crate) use deterministic_fonts::DeterministicAtlas;
 pub(crate) use deterministic_fonts::DeterministicFonts;
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER, A11Y_TOGGLED,
-    A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, ANCHOR_BLOCK_END,
-    ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK,
-    CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
-    CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS,
-    CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK,
-    CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID,
-    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP,
-    EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT,
-    EXT_IMAGE, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
-    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
-    FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE,
-    HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
-    IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
-    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK,
-    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT,
-    LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR,
-    MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
-    PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO,
-    ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement,
-    WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words, count_ext_words_before, count_first_mask_words,
-    read_link_block,
+    A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT,
+    ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END,
+    CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_WRAP_COLUMNS,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
+    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AUTO,
+    DIR_LEVEL_SIDE_RESERVED_BITS, DIR_MASK, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
+    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
+    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
+    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
+    EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
+    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
+    IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS,
+    IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT,
+    LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X,
+    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
+    LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_HEADING_LEVEL,
+    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX,
+    ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
+    ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words,
+    count_ext_words_before, count_first_mask_words, read_link_block,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
@@ -128,9 +128,6 @@ const REFUSED_OPTIONAL_BITS: u32 = PLACEMENT_MASK | LAYOUT_EXPAND_W | LAYOUT_WID
 // The bits of a node whose width a compaction of its children does not change, where the marks of an optional element stop
 const COMPACT_BOUNDARY_BITS: u32 =
     LAYOUT_WIDTH_PERMILLE | LAYOUT_EXPAND_W | LAYOUT_SCROLL_X | LAYOUT_HOST_VIRTUAL | LEAF_KIND_MASK | OVERLAY;
-// The bits of `dir_and_level` this Host refuses, the high bit of the direction for `DIR_RTL` and `DIR_AUTO` and the
-// reserved bits
-const UNSUPPORTED_DIR_AND_LEVEL_BITS: u8 = DIR_RTL | DIR_AND_LEVEL_RESERVED_BITS;
 // The bits of `a11y_flags` this Host refuses, the reserved bits and `A11Y_READ_ONLY`, since a text input of this Host
 // takes edits
 const UNSUPPORTED_A11Y_BITS: u16 = !A11Y_KNOWN_BITS | A11Y_READ_ONLY;
@@ -144,33 +141,36 @@ const MARKED_ELEMENT_BITS: u32 = LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_
 // highest value is the highest of its two bits, so it refuses nothing and Pass 0 reads from the registers of the check
 // whether a row of the frame aligns its children on their baselines. The `WATCH` field is the ordered field of the one
 // byte of `layout_flags` that had none, so Pass 0 reads the largest watch of a frame the same way, and the bit of a tooltip
-// of a cut text is the ordered field of the high byte of `a11y_flags`, so Pass 0 reads whether a frame holds one
+// of a cut text is the ordered field of the high byte of `a11y_flags`, so Pass 0 reads whether a frame holds one.
+// `dir_level_side` is checked as one ordered byte whose max lets `DIR_RTL` and level 7 through, so
+// `check_dir_level_side` rejects them whenever any element sets a direction past `DIR_LTR`, a heading level, or a side
 static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
     element_bytes(
         UNSUPPORTED_LAYOUT_BITS,
         0,
         0,
-        UNSUPPORTED_DIR_AND_LEVEL_BITS,
+        DIR_LEVEL_SIDE_RESERVED_BITS,
         UNSUPPORTED_A11Y_BITS,
     ),
     element_bytes(
         CONTAINER_MODE_MASK | CROSS_ALIGN_MASK | WATCH_MASK | LEAF_KIND_MASK,
         0,
         u8::MAX,
-        HEADING_LEVEL_MASK,
+        DIR_MASK | HEADING_LEVEL_MASK | ALIGN_SIDE_MASK,
         A11Y_TOOLTIP_WHEN_CUT,
     ),
     element_bytes(
         CONTAINER_PARAGRAPH | BASELINE_CROSS | WATCH_SCROLL << WATCH_SHIFT | LEAF_PIXELS << LEAF_KIND_SHIFT,
         0,
         MAX_ROLE,
-        MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT,
+        DIR_AUTO | MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT | ALIGN_SIDE_RIGHT,
         A11Y_TOOLTIP_WHEN_CUT,
     ),
 );
 const CONTAINER_MODE_BYTE: usize = mem::offset_of!(UiElement, layout_flags);
 const WATCH_BYTE: usize = mem::offset_of!(UiElement, layout_flags) + (WATCH_SHIFT / 8) as usize;
 const CROSS_ALIGN_BYTE: usize = mem::offset_of!(UiElement, layout_flags) + (CROSS_ALIGN_SHIFT / 8) as usize;
+const DIR_LEVEL_SIDE_BYTE: usize = mem::offset_of!(UiElement, dir_level_side);
 const TOOLTIP_WHEN_CUT_BYTE: usize =
     mem::offset_of!(UiElement, a11y_flags) + (A11Y_TOOLTIP_WHEN_CUT.trailing_zeros() / 8) as usize;
 const MAX_MASONRY_COLS: usize = 16;
@@ -314,6 +314,15 @@ impl ClipRect {
         }
     }
 
+    fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.min_x >= self.max_x || self.min_y >= self.max_y
@@ -447,7 +456,7 @@ pub enum LayoutError {
     UnsupportedSemantics {
         index: usize,
         role: u8,
-        dir_and_level: u8,
+        dir_level_side: u8,
         a11y_flags: u16,
     },
     TextSliceOutOfBounds {
@@ -460,7 +469,15 @@ pub enum LayoutError {
         offset: u32,
         len: u32,
     },
+    AltSliceOutOfBounds {
+        index: usize,
+        offset: u32,
+        len: u32,
+    },
     InvalidUtf8 {
+        index: usize,
+    },
+    InvalidAltUtf8 {
         index: usize,
     },
     TextScratchOverflow,
@@ -565,11 +582,11 @@ impl fmt::Display for LayoutError {
             Self::UnsupportedSemantics {
                 index,
                 role,
-                dir_and_level,
+                dir_level_side,
                 a11y_flags,
             } => write!(
                 f,
-                "element {index} has role {role}, direction and level {dir_and_level:#04x}, and accessibility flags {a11y_flags:#06x}, with a value this Host does not support"
+                "element {index} has role {role}, direction/level/side {dir_level_side:#04x}, and accessibility flags {a11y_flags:#06x}, with a value this Host does not support"
             ),
             Self::TextSliceOutOfBounds { index, offset, len } => write!(
                 f,
@@ -579,8 +596,15 @@ impl fmt::Display for LayoutError {
                 f,
                 "the {len} bytes of the link target of element {index} at {offset:#010x} lie outside the readable memory of the guest"
             ),
+            Self::AltSliceOutOfBounds { index, offset, len } => write!(
+                f,
+                "the {len} bytes of the alt text of element {index} at {offset:#010x} lie outside the readable memory of the guest"
+            ),
             Self::InvalidUtf8 { index } => {
                 write!(f, "the text of element {index} is no valid UTF-8")
+            }
+            Self::InvalidAltUtf8 { index } => {
+                write!(f, "the alt text of element {index} is not valid UTF-8")
             }
             Self::TextScratchOverflow => write!(f, "the texts of the frame pass the limit of {MAX_TEXT_BYTES} bytes"),
             Self::InvalidPixels {
@@ -705,7 +729,7 @@ impl LayoutError {
             return Self::UnsupportedSemantics {
                 index,
                 role: element.role,
-                dir_and_level: element.dir_and_level,
+                dir_level_side: element.dir_level_side,
                 a11y_flags: element.a11y_flags,
             };
         }
@@ -815,7 +839,6 @@ pub enum ExtRefusal {
     ImageFit(u32),
     ImageSource(u32),
     ImagePathSize(u32),
-    ImageReservedWord { word: u32, value: u32 },
     PermilleWithoutOffset { is_y: bool },
     OffsetRange { is_y: bool, is_permille: bool, value: i32 },
     RootOffset,
@@ -932,10 +955,6 @@ impl ExtRefusal {
             Self::ImagePathSize(size_word) => write!(
                 f,
                 "the EXT_IMAGE block of element {index} reads a path and has the size word {size_word:#010x}, with one side 0 and the other above 0"
-            ),
-            Self::ImageReservedWord { word, value } => write!(
-                f,
-                "the EXT_IMAGE block of element {index} has word {word} {value:#010x}, a reserved word that stays 0"
             ),
             Self::PermilleWithoutOffset { is_y } => {
                 let flag = if is_y {
@@ -1417,33 +1436,16 @@ impl CapturedFrame {
         }
         let element = &self.elements()[index];
         (element.layout_flags & (PLACEMENT_MASK | HOST_HIDDEN)) == 0
-            && element.ext_index != 0
-            && (self.ext_words[element.ext_index as usize - 1] & EXT_OFFSET) != 0
+            && (read_ext_mask(&self.ext_words, element.ext_index) & EXT_OFFSET) != 0
     }
 
     fn clear(&mut self) {
+        self.clear_pass_state();
         self.elements.clear();
-        self.logical_elements.clear();
-        self.logical_ext_words.clear();
-        self.device_px_elements.clear();
-        self.scale_permille = DEFAULT_SCALE_PERMILLE;
         self.snap_text_offsets.clear();
         self.text_scratch.clear();
-        self.rgba_scratch.clear();
-        self.encoded_pictures.clear();
-        self.encoded_leaves.clear();
-        self.path_pictures.clear();
-        self.text_inputs.clear();
         self.ext_words.clear();
         self.ext_index.clear();
-        self.watched.clear();
-        self.scroll_containers.clear();
-        self.scroll_anchors.clear();
-        self.virtual_lists.clear();
-        self.stickies.clear();
-        self.top_layers.clear();
-        self.hover_anchors.clear();
-        self.view_sized.clear();
         self.title.clear();
         self.frame_bytes_used = 0;
         self.output_flags = 0;
@@ -1452,13 +1454,33 @@ impl CapturedFrame {
         self.wake_at_us = 0;
         self.requested_focus = 0;
         self.aligns_baselines = false;
-        self.cq_nodes.clear();
-        self.holds_cq_lengths = false;
-        self.awaits_cq_nodes = false;
         self.has_cursor_hints = false;
         self.has_fit_content = false;
         self.has_flow_offsets = false;
         self.has_cut_tooltips = false;
+    }
+
+    fn clear_pass_state(&mut self) {
+        self.scale_permille = DEFAULT_SCALE_PERMILLE;
+        self.logical_elements.clear();
+        self.logical_ext_words.clear();
+        self.device_px_elements.clear();
+        self.rgba_scratch.clear();
+        self.encoded_pictures.clear();
+        self.encoded_leaves.clear();
+        self.path_pictures.clear();
+        self.text_inputs.clear();
+        self.watched.clear();
+        self.scroll_containers.clear();
+        self.scroll_anchors.clear();
+        self.virtual_lists.clear();
+        self.stickies.clear();
+        self.top_layers.clear();
+        self.hover_anchors.clear();
+        self.view_sized.clear();
+        self.cq_nodes.clear();
+        self.holds_cq_lengths = false;
+        self.awaits_cq_nodes = false;
         self.optionals.clear();
         self.links.clear();
         self.inline_kinds.clear();
@@ -1494,25 +1516,7 @@ impl CapturedFrame {
         text_bytes: &mut Vec<u8>,
     ) -> Result<(), LayoutError> {
         // @INVARIANT Pass 0 writes the elements as the guest wrote them, so the frame is at the default scale until a conversion
-        self.scale_permille = DEFAULT_SCALE_PERMILLE;
-        self.logical_elements.clear();
-        self.logical_ext_words.clear();
-        self.device_px_elements.clear();
-        self.text_inputs.clear();
-        self.cq_nodes.clear();
-        self.scroll_containers.clear();
-        self.scroll_anchors.clear();
-        self.virtual_lists.clear();
-        self.stickies.clear();
-        self.top_layers.clear();
-        self.hover_anchors.clear();
-        self.view_sized.clear();
-        self.optionals.clear();
-        self.links.clear();
-        self.inline_kinds.clear();
-        self.awaits_paragraphs = false;
-        self.holds_cq_lengths = false;
-        self.awaits_cq_nodes = false;
+        self.clear_pass_state();
         let context = arena.read_frame_context();
         validate_frame_output(&context, viewport)?;
         let frame_bytes_used = context.frame_bytes_used;
@@ -1524,10 +1528,6 @@ impl CapturedFrame {
         self.wake_at_us = context.wake_at_us;
 
         text_bytes.clear();
-        self.rgba_scratch.clear();
-        self.encoded_pictures.clear();
-        self.encoded_leaves.clear();
-        self.path_pictures.clear();
         // @SECURITY The ext table is copied once, so a guest sharing the Frame Arena cannot change a record between this check
         // and the paint. A table that is unaligned, too long or outside the readable sections fails the frame
         let has_ext_table = if context.ext_count == 0 {
@@ -1616,7 +1616,10 @@ impl CapturedFrame {
                         ),
                     );
                 }
-                self.watched.clear();
+                let max_dir_level_side = largest[DIR_LEVEL_SIDE_BYTE];
+                if max_dir_level_side >= DIR_RTL {
+                    self.check_dir_level_side()?;
+                }
                 if largest[WATCH_BYTE] != 0 {
                     self.collect_watched(calculate_max_watch_entries(arena.frame_arena_size()) as usize)?;
                 }
@@ -1635,6 +1638,11 @@ impl CapturedFrame {
                 self.has_cut_tooltips = largest[TOOLTIP_WHEN_CUT_BYTE] != 0;
                 if u32::from(largest[CONTAINER_MODE_BYTE]) == CONTAINER_PARAGRAPH {
                     self.mark_paragraphs()?;
+                }
+                // @INVARIANT A side overrides `ALIGN_SPACE_BETWEEN`, so paragraphs must be validated against the
+                // alignment the guest actually wrote
+                if max_dir_level_side >= ALIGN_SIDE_LEFT {
+                    self.resolve_sides();
                 }
             }
         }
@@ -1671,6 +1679,25 @@ impl CapturedFrame {
                     index: self.find_invalid_text(text_bytes),
                 })
             }
+        }
+    }
+
+    // @PERF Rejects `DIR_RTL` and heading level 7 (which `ELEMENT_CHECK` allows through) outside the Pass 0 hot loop,
+    // so a frame with no direction, heading, or side pays only one check on the gathered maximum
+    #[cold]
+    #[inline(never)]
+    fn check_dir_level_side(&self) -> Result<(), LayoutError> {
+        let refused = (self.elements().iter()).position(has_unsupported_semantics);
+        refused.map_or(Ok(()), |index| {
+            Err(LayoutError::from_unsupported_element(index, &self.elements()[index]))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_sides(&mut self) {
+        for CacheAlignedElement(element) in &mut self.elements {
+            resolve_side(element);
         }
     }
 
@@ -1719,7 +1746,7 @@ impl CapturedFrame {
         self.awaits_cq_nodes = false;
         let elements: &[UiElement] = bytemuck::cast_slice(&self.elements);
         for (index, element) in elements.iter().enumerate() {
-            if element.ext_index != 0 && (self.ext_words[element.ext_index as usize - 1] & EXT_CQ_LERP) != 0 {
+            if (read_ext_mask(&self.ext_words, element.ext_index) & EXT_CQ_LERP) != 0 {
                 self.cq_nodes.push(CqNode::new(index, element.parent_index));
             }
         }
@@ -1806,7 +1833,8 @@ impl CapturedFrame {
     fn find_unsupported_element(&self, range: Range<usize>, visited_end: usize) -> Option<LayoutError> {
         range.into_iter().find_map(|index| {
             let written = self.restore_guest_element(index, index < visited_end);
-            (!ELEMENT_CHECK.passes(&written)).then(|| LayoutError::from_unsupported_element(index, &written))
+            (!ELEMENT_CHECK.passes(&written) || has_unsupported_semantics(&written))
+                .then(|| LayoutError::from_unsupported_element(index, &written))
         })
     }
 
@@ -1876,7 +1904,7 @@ impl CapturedFrame {
     // without a record reads the size word 0 of an encoded picture
     fn read_image_block(&self, index: usize) -> [u32; 2] {
         let ext_words = self.logical_ext_words();
-        let ext_index = self.logical_elements()[index].ext_index as usize;
+        let ext_index = self.logical_elements()[index].ext_index;
         find_layout_block(ext_words, ext_index, EXT_IMAGE)
             .map_or([0; 2], |block| [ext_words[block], ext_words[block + 1]])
     }
@@ -2193,65 +2221,31 @@ impl LayoutSolver {
         stops
     }
 
-    /// The focus ring around the element `index` of the last solve, outside its box with a gap and following its corners, or
-    /// `None` when the element was not solved or is clipped out of sight.
-    pub fn build_focus_ring(&self, index: usize, view_rect: ClipRect) -> Option<GpuPrimitive> {
+    /// Visits the focus rings around element `index` from the last solve, drawn outside its box with a gap and matching
+    /// corner radius. An inline run or group emits one ring per visible line around its painted box and inline contents.
+    /// Unsolved or fully clipped elements emit none.
+    pub fn for_each_focus_ring(&self, index: usize, view_rect: ClipRect, on_ring: &mut dyn FnMut(GpuPrimitive)) {
         if index >= self.solved_node_count {
-            return None;
+            return;
+        }
+        let corner_radius = self.frame.elements()[index].corner_radius;
+        if self.frame.has_inline_kind(index, PARAGRAPH_RUN) {
+            self.for_each_fragment_box(index, view_rect, 0, &mut |shown| {
+                let rect = self.measure_line_contents(index, &shown);
+                if let Some(ring) = self.build_focus_ring(rect, rect.intersect(shown.clip), corner_radius, view_rect) {
+                    on_ring(ring);
+                }
+                ControlFlow::Continue(())
+            });
+            return;
         }
         let LayoutNodeScratch {
             x, y, w, h, clip_rect, ..
         } = self.scratch[index];
-        let scale_permille = self.frame.scale_permille();
-        let ring_width = to_device_size(FOCUS_RING_WIDTH_PX, scale_permille).min(u8::MAX.into()) as u8;
-        let reach = to_device_size(FOCUS_RING_GAP_PX, scale_permille) as i32 + i32::from(ring_width);
-        let [ring_x, ring_y, ring_w, ring_h] = [x - reach, y - reach, w + 2 * reach, h + 2 * reach];
-        let ring_rect = ClipRect::from_rect(ring_x, ring_y, ring_w, ring_h);
-        // @INVARIANT An edge of the box an ancestor cut clips the ring there, and every other edge lets the ring reach past
-        // the box, so a button in a row as tall as itself keeps all four sides and a card under the edge of a scroll keeps none
-        // past that edge
-        let ring_clip = ClipRect {
-            min_x: if clip_rect.min_x > x {
-                clip_rect.min_x
-            } else {
-                ring_rect.min_x
-            },
-            min_y: if clip_rect.min_y > y {
-                clip_rect.min_y
-            } else {
-                ring_rect.min_y
-            },
-            max_x: if clip_rect.max_x < x + w {
-                clip_rect.max_x
-            } else {
-                ring_rect.max_x
-            },
-            max_y: if clip_rect.max_y < y + h {
-                clip_rect.max_y
-            } else {
-                ring_rect.max_y
-            },
+        if let Some(ring) = self.build_focus_ring(ClipRect::from_rect(x, y, w, h), clip_rect, corner_radius, view_rect)
+        {
+            on_ring(ring);
         }
-        .intersect(SHADER_CLIP_RANGE.intersect(view_rect));
-        if clip_rect.is_empty() || ring_rect.intersect(ring_clip).is_empty() {
-            return None;
-        }
-        let ring = UiElement {
-            border_color: FOCUS_RING_COLOR,
-            border_width: ring_width,
-            corner_radius: (self.frame.elements()[index].corner_radius).saturating_add(reach as u16),
-            ..UiElement::default()
-        };
-        Some(build_box_primitive(
-            ring,
-            0,
-            ring_x,
-            ring_y,
-            ring_w,
-            ring_h,
-            ring_clip,
-            PRIM_KIND_BOX,
-        ))
     }
 
     /// Returns whether an entry runs the guest against `sent`, the entries of its last `render()`.
@@ -2563,6 +2557,7 @@ impl LayoutSolver {
             view_rect,
             scroll_epoch: scrolls.epoch(),
             shown_anchor: self.shown_anchor,
+            shown_line: self.shown_tooltip.map_or(0, |trigger| trigger.line),
         };
         let mut applied = None;
         if self.place_key != Some(place_key) {
@@ -2754,7 +2749,7 @@ impl LayoutSolver {
     // slower at 64 bytes per element than at 56
     pub fn find_hot_index(&self, pointer_x: i32, pointer_y: i32) -> Option<usize> {
         self.find_topmost_visible(|index, node| {
-            node.clip_rect.contains(pointer_x, pointer_y) && takes_pointer(&self.frame.elements()[index])
+            self.is_node_hit(index, node, pointer_x, pointer_y) && takes_pointer(&self.frame.elements()[index])
         })
     }
 
@@ -2805,7 +2800,7 @@ impl LayoutSolver {
     }
 
     pub fn find_topmost_index_at(&self, pointer_x: i32, pointer_y: i32) -> Option<usize> {
-        self.find_topmost_visible(|_, node| node.clip_rect.contains(pointer_x, pointer_y))
+        self.find_topmost_visible(|index, node| self.is_node_hit(index, node, pointer_x, pointer_y))
     }
 
     pub fn is_text_input_at(&self, pointer_x: i32, pointer_y: i32) -> bool {
@@ -2825,12 +2820,10 @@ impl LayoutSolver {
         let elements = self.frame.elements();
         loop {
             let element = &elements[index];
-            if element.ext_index != 0 {
-                let mask = self.frame.ext_words[element.ext_index as usize - 1];
-                let cursor = ((mask & EXT_CURSOR_MASK) >> EXT_CURSOR_SHIFT) as u8;
-                if cursor != CURSOR_AUTO {
-                    return cursor;
-                }
+            let mask = read_ext_mask(&self.frame.ext_words, element.ext_index);
+            let cursor = ((mask & EXT_CURSOR_MASK) >> EXT_CURSOR_SHIFT) as u8;
+            if cursor != CURSOR_AUTO {
+                return cursor;
             }
             // A top layer takes no hint of its anchor
             if element.id == DISABLED_ID || index == 0 || is_top_layer(element.layout_flags) {
@@ -2845,8 +2838,7 @@ impl LayoutSolver {
         self.find_hot_index(pointer_x, pointer_y).is_some_and(|index| {
             let element = &self.frame.elements()[index];
             element.id != DISABLED_ID
-                && element.ext_index != 0
-                && (self.frame.ext_words[element.ext_index as usize - 1] & EXT_DRAG_CAPTURE) != 0
+                && (read_ext_mask(&self.frame.ext_words, element.ext_index) & EXT_DRAG_CAPTURE) != 0
         })
     }
 
@@ -2861,7 +2853,7 @@ impl LayoutSolver {
         if !extends_selection && self.is_no_select_at(pointer_x, pointer_y) {
             return None;
         }
-        let index = self.find_selectable_text_at(pointer_x, pointer_y, metrics)?;
+        let SelectableText { index, is_on_line } = self.find_selectable_text_at(pointer_x, pointer_y, metrics)?;
         let text = self.element_text(index);
         let pointer_x = i64::from(pointer_x);
         let pointer_y = i64::from(pointer_y);
@@ -2870,12 +2862,13 @@ impl LayoutSolver {
         let mut first_line_start = None;
         self.for_each_visible_element_line(index, metrics, |size, line| {
             first_line_start.get_or_insert(line.byte_offset);
-            let bottom_y = line.top_y + line.line_h;
-            if pointer_y >= line.top_y && pointer_y < bottom_y {
+            let is_below = pointer_y >= line.top_y + line.line_h;
+            let is_held = is_on_line && (is_below || hit_on_line.is_none());
+            if is_held || (pointer_y >= line.top_y && !is_below) {
                 let line_x = pointer_x - line.start_x;
                 let byte = line.find_byte_at(size, text, line_x, picks_glyph_cell);
                 hit_on_line = Some(byte);
-            } else if pointer_y >= bottom_y {
+            } else if is_below {
                 last_line_end = Some(line.end_byte());
             }
         });
@@ -2926,18 +2919,26 @@ impl LayoutSolver {
     pub fn collect_selected_text(&self, selection: TextSelection) -> Option<String> {
         let range = selection.to_range(self.count_solved_nodes())?;
         let mut selected = String::new();
-        let mut previous_rect: Option<NodeRect> = None;
+        let mut previous: Option<usize> = None;
         for i in range.start.element_index..=range.end.element_index {
             let Some(bytes) = self.find_selected_bytes(i, &range) else {
                 continue;
             };
-            let rect = self.node_rect(i);
-            if let Some(previous) = previous_rect {
+            if let Some(previous) = previous.filter(|&previous| !self.shares_paragraph_flow(previous, i)) {
+                // The rect of a run holds its padding, which can reach over the paragraph below
+                let [previous, rect] = [previous, i].map(|index| {
+                    let is_run = self.frame.has_inline_kind(index, PARAGRAPH_RUN);
+                    self.node_rect(if is_run {
+                        self.frame.find_paragraph(index)
+                    } else {
+                        index
+                    })
+                });
                 let shares_line = previous.y < rect.y + rect.h && rect.y < previous.y + previous.h;
                 selected.push(if shares_line { ' ' } else { '\n' });
             }
             selected.push_str(&self.element_text(i)[bytes]);
-            previous_rect = Some(rect);
+            previous = Some(i);
         }
         (!selected.is_empty()).then_some(selected)
     }
@@ -3020,7 +3021,7 @@ impl LayoutSolver {
             let caret = text.floor_char_boundary(caret).clamp(own.start, own.end);
             measure_unwrapped_text(size, &text[own.start..caret], true).w
         });
-        let nearest = line.start + find_nearest_char_boundary(size, &text[line.clone()], x, false);
+        let nearest = line.start + find_nearest_char_boundary(size, &text[line.clone()], i64::from(x) * 64, false);
         let byte = if nearest == line.end {
             find_trailing_spaces_end(text, line.end)
         } else {
@@ -3062,6 +3063,65 @@ impl LayoutSolver {
             .map(|(at, _)| start + at)
     }
 
+    // Builds a focus ring around `rect`, clipped to the visible portion `clip_rect`.
+    fn build_focus_ring(
+        &self,
+        rect: ClipRect,
+        clip_rect: ClipRect,
+        corner_radius: u16,
+        view_rect: ClipRect,
+    ) -> Option<GpuPrimitive> {
+        let scale_permille = self.frame.scale_permille();
+        let ring_width = to_device_size(FOCUS_RING_WIDTH_PX, scale_permille).min(u8::MAX.into()) as u8;
+        let reach = to_device_size(FOCUS_RING_GAP_PX, scale_permille) as i32 + i32::from(ring_width);
+        let ring_rect = rect.grow(reach);
+        // @INVARIANT An edge of the box an ancestor cut clips the ring there, and every other edge lets the ring reach past
+        // the box, so a button in a row as tall as itself keeps all four sides and a card under the edge of a scroll keeps none
+        // past that edge
+        let ring_clip = ClipRect {
+            min_x: if clip_rect.min_x > rect.min_x {
+                clip_rect.min_x
+            } else {
+                ring_rect.min_x
+            },
+            min_y: if clip_rect.min_y > rect.min_y {
+                clip_rect.min_y
+            } else {
+                ring_rect.min_y
+            },
+            max_x: if clip_rect.max_x < rect.max_x {
+                clip_rect.max_x
+            } else {
+                ring_rect.max_x
+            },
+            max_y: if clip_rect.max_y < rect.max_y {
+                clip_rect.max_y
+            } else {
+                ring_rect.max_y
+            },
+        }
+        .intersect(SHADER_CLIP_RANGE.intersect(view_rect));
+        if clip_rect.is_empty() || ring_rect.intersect(ring_clip).is_empty() {
+            return None;
+        }
+        let ring = UiElement {
+            border_color: FOCUS_RING_COLOR,
+            border_width: ring_width,
+            corner_radius: corner_radius.saturating_add(reach as u16),
+            ..UiElement::default()
+        };
+        Some(build_box_primitive(
+            ring,
+            0,
+            ring_rect.min_x,
+            ring_rect.min_y,
+            ring_rect.max_x - ring_rect.min_x,
+            ring_rect.max_y - ring_rect.min_y,
+            ring_clip,
+            PRIM_KIND_BOX,
+        ))
+    }
+
     // @INVARIANT A new frame zeroes the count of solved nodes and the scratch keeps the geometry of earlier frames, so
     // every reader outside a solve indexes the scratch through this slice and an index on a frame that
     // was not solved fails
@@ -3089,9 +3149,22 @@ impl LayoutSolver {
     fn is_no_select_at(&self, pointer_x: i32, pointer_y: i32) -> bool {
         self.find_topmost_visible(|index, node| {
             (takes_pointer(&self.frame.elements()[index]) || node.no_select)
-                && node.clip_rect.contains(pointer_x, pointer_y)
+                && self.is_node_hit(index, node, pointer_x, pointer_y)
         })
         .is_some_and(|index| self.solved_nodes()[index].no_select)
+    }
+
+    // Returns whether `(x, y)` hits the visible part of `node`. Inline runs and groups hit-test per line against their
+    // painted box and inline contents.
+    // @PERF Only runs and groups whose horizontal span contains `x` take the out-of-line path. Checking upfront for frames
+    // without paragraphs saved 0.05 us per move on hit tests while adding 0.2 us to a dashboard solve with the pointer on a
+    // card.
+    #[inline(always)]
+    fn is_node_hit(&self, index: usize, node: &LayoutNodeScratch, x: i32, y: i32) -> bool {
+        if self.frame.has_inline_kind(index, PARAGRAPH_RUN) {
+            return (node.x..node.x + node.w).contains(&x) && self.find_run_line_at(index, x, y).is_some();
+        }
+        node.clip_rect.contains(x, y)
     }
 
     fn find_topmost_visible(&self, is_hit: impl Fn(usize, &LayoutNodeScratch) -> bool) -> Option<usize> {
@@ -3103,7 +3176,12 @@ impl LayoutSolver {
             .find(|&index| is_hit(index, &solved_nodes[index]))
     }
 
-    fn find_selectable_text_at(&self, pointer_x: i32, pointer_y: i32, metrics: &mut impl FontMetrics) -> Option<usize> {
+    fn find_selectable_text_at(
+        &self,
+        pointer_x: i32,
+        pointer_y: i32,
+        metrics: &mut impl FontMetrics,
+    ) -> Option<SelectableText> {
         let visible = &self.visible_indices;
         let empty = HitTreeNode {
             is_text: false,
@@ -3134,7 +3212,7 @@ impl LayoutSolver {
             let element = &self.frame.elements()[index];
             let is_filled = is_pixels(element.layout_flags) || (element.bg_color & 0xFF) != 0;
             (takes_pointer(element) || element.text_len > 0 || is_filled)
-                && node.clip_rect.contains(pointer_x, pointer_y)
+                && self.is_node_hit(index, node, pointer_x, pointer_y)
         });
         let mut position = start
             .and_then(|index| visible.binary_search(&(index as u32)).ok())
@@ -3142,10 +3220,35 @@ impl LayoutSolver {
         while !nodes.get(position)?.holds_text() {
             position = self.find_parent_position(position)?;
         }
-        while !nodes[position].is_text {
+        let mut is_on_line = false;
+        loop {
+            let index = visible[position] as usize;
+            if self.frame.has_inline_kind(index, PARAGRAPH_FLOW) {
+                let root = self.frame.find_paragraph(index);
+                let is_box = |node: usize| node != root && self.frame.has_inline_kind(node, PARAGRAPH_BOX);
+                let nearest = self.find_nearest_text_fragment(root, pointer_x, pointer_y, is_on_line, &|node| {
+                    (visible.binary_search(&(node as u32)))
+                        .is_ok_and(|at| nodes[at].is_text || (is_box(node) && nodes[at].holds_text()))
+                });
+                if let Some(nearest) = nearest {
+                    is_on_line |= nearest.is_on_line;
+                    if !is_box(nearest.index) {
+                        return Some(SelectableText { is_on_line, ..nearest });
+                    }
+                    position = visible.binary_search(&(nearest.index as u32)).ok()?;
+                    if self.frame.has_inline_kind(nearest.index, PARAGRAPH_ROOT) {
+                        continue;
+                    }
+                }
+            }
+            if nodes[position].is_text {
+                return Some(SelectableText {
+                    index: visible[position] as usize,
+                    is_on_line,
+                });
+            }
             position = self.find_child_for_pointer(&nodes, position, pointer_x, pointer_y)?;
         }
-        Some(visible[position] as usize)
     }
 
     fn find_child_for_pointer(
@@ -3902,7 +4005,7 @@ impl LayoutSolver {
             if !is_overlay(flags) && !(is_row && is_expand_w) {
                 grown_w += pref_w - i64::from(node.full_pref_w);
             }
-            let min_w = if keeps_preferred_width(&element) {
+            let min_w = if keeps_preferred_width(&element) || self.frame.keeps_whole_lines(index) {
                 pref_w
             } else {
                 let row_gaps = if container_mode(flags) == CONTAINER_ROW {
@@ -5060,7 +5163,7 @@ impl LayoutSolver {
     // minimum widths. Written into Pass 1 they left a fresh frame of the 100,006 element dashboard 8 to 10 % slower
     // @INVARIANT The reverse order hands every node the minimum of its children before its own visit. A node with a text
     // that does not wrap and is not cut with `…`, or with a pixel buffer, keeps its preferred width, which for a leaf is its
-    // text, its caret and its padding
+    // text, its caret, and its padding, as does a direct paragraph child of a `LAYOUT_SCROLL_X` container
     #[cold]
     #[inline(never)]
     fn measure_min_widths(&mut self) {
@@ -5070,7 +5173,7 @@ impl LayoutSolver {
             let element = self.frame.elements()[i];
             let flags = element.layout_flags;
             let pref_w = i64::from(self.intrinsic[i].pref_w);
-            let keeps_pref_w = keeps_preferred_width(&element);
+            let keeps_pref_w = keeps_preferred_width(&element) || self.frame.keeps_whole_lines(i);
             let mut min_w = if (flags & LAYOUT_WIDTH_PERMILLE) != 0 {
                 0
             } else if element.width > 0 {
@@ -5130,10 +5233,7 @@ impl LayoutSolver {
         // The blocks are read from the table Pass 0 checked, since a sizing block of another record converted over their
         // words leaves device pixels there
         let ext_words = frame.logical_ext_words();
-        let read_mask = |index: usize| match elements[index].ext_index {
-            0 => 0,
-            ext_index => ext_words[ext_index as usize - 1],
-        };
+        let read_mask = |index: usize| read_ext_mask(ext_words, elements[index].ext_index);
         let read_block = |index: usize, component: u32| {
             let at = elements[index].ext_index as usize - 1;
             &ext_words[at + count_ext_words_before(ext_words[at], component)..]
@@ -5250,6 +5350,9 @@ impl LayoutSolver {
         self.visible_indices.clear();
         self.paint_order.clear();
         self.shown_layer_count = 0;
+        if !self.frame.top_layers.is_empty() {
+            self.paragraphs.clear_anchor_rects();
+        }
         // @PERF The loop places the elements between the top layers and each top layer goes out of it, so a frame with no top
         // layer runs one loop over all its elements. A test of a top layer inside the loop made the place and emit row of the
         // dashboard 15 % slower
@@ -5523,7 +5626,6 @@ impl LayoutSolver {
                         i,
                         &element,
                         view_rect,
-                        &mut fonts.metrics,
                         out_primitives,
                         &mut written,
                         &mut dropped,
@@ -5614,10 +5716,6 @@ impl LayoutSolver {
                         (written == text_primitives.len(), drawn)
                     };
                     let line_end = line.byte_offset + line.text.len();
-                    let measure_to = |size: &mut M::Size, byte: usize| {
-                        let prefix = &line.text[..byte - line.byte_offset];
-                        i64::from(measure_unwrapped_text(size, prefix, true).w)
-                    };
                     let measure_span = |size: &mut M::Size, bytes: &Range<usize>| {
                         let start = bytes.start.max(line.byte_offset);
                         let end = bytes.end.min(line.end_byte());
@@ -5627,15 +5725,11 @@ impl LayoutSolver {
                                     let start_x = if start >= line_end {
                                         ellipsis.x
                                     } else {
-                                        measure_to(size, start)
+                                        line.measure_to(size, start)
                                     };
                                     [start_x, ellipsis.end_x]
                                 }
-                                _ => {
-                                    let end_x = (line.fragment_w.filter(|_| end == line_end))
-                                        .unwrap_or_else(|| measure_to(size, end));
-                                    [measure_to(size, start), end_x]
-                                }
+                                _ => [line.measure_to(size, start), line.measure_to(size, end)],
                             };
                             (line.start_x + start_x, end_x - start_x)
                         })
@@ -5712,7 +5806,7 @@ impl LayoutSolver {
                     if let Some(byte) = caret
                         && line.byte_offset == caret_line_start
                     {
-                        let mut caret_x = line.start_x + measure_to(size, byte.min(line_end));
+                        let mut caret_x = line.start_x + line.measure_to(size, byte.min(line_end));
                         if (flags & LAYOUT_TEXT_WRAP) != 0 {
                             let edge = self.calculate_caret_edge(i, caret_w);
                             let is_past_edge = byte > line_end && find_trailing_spaces_end(text, line_end) > line_end;
@@ -6012,20 +6106,30 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     fn apply_flow_offset(&mut self, index: usize) {
-        let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[index];
+        let LayoutNodeScratch { x, y, .. } = self.scratch[index];
+        let place = self.add_flow_offset(index, [x, y]);
+        let node = &mut self.scratch[index];
+        [node.x, node.y] = place;
+    }
+
+    fn add_flow_offset(&self, index: usize, [x, y]: [i32; 2]) -> [i32; 2] {
+        if !self.frame.has_flow_offset(index) {
+            return [x, y];
+        }
+        let LayoutNodeScratch { w, h, .. } = self.scratch[index];
         let offset = self.read_offset_block(index, [w, h]);
-        self.scratch[index].x = (i64::from(x) + offset[0]).clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
-        self.scratch[index].y = (i64::from(y) + offset[1]).clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
+        [i64::from(x) + offset[0], i64::from(y) + offset[1]]
+            .map(|at| at.clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32)
     }
 
     fn read_offset_block(&self, index: usize, base: [i32; 2]) -> [i64; 2] {
         let ext_words = &self.frame.ext_words;
-        let ext_index = self.frame.elements()[index].ext_index as usize;
-        if ext_index == 0 || (ext_words[ext_index - 1] & EXT_OFFSET) == 0 {
+        let ext_index = self.frame.elements()[index].ext_index;
+        let mask = read_ext_mask(ext_words, ext_index);
+        if (mask & EXT_OFFSET) == 0 {
             return [0; 2];
         }
-        let mask = ext_words[ext_index - 1];
-        let block = ext_index - 1 + count_ext_words_before(mask, EXT_OFFSET);
+        let block = ext_index as usize - 1 + count_ext_words_before(mask, EXT_OFFSET);
         let permille_bits = [EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE];
         let scale_permille = i64::from(self.frame.calculate_block_scale(index));
         [HORIZONTAL, VERTICAL].map(|axis| {
@@ -6263,7 +6367,7 @@ impl LayoutSolver {
         let read_clips_above = |clips: &[MarginClip], index: usize| match index {
             0 => [view_rect; 2],
             _ if is_top_layer(elements[index].layout_flags) => {
-                if self.is_layer_shown(index, view_rect) {
+                if self.frame.find_top_layer(index).is_some_and(|layer| layer.is_shown) {
                     [view_rect; 2]
                 } else {
                     [ClipRect::default(); 2]
@@ -6660,19 +6764,14 @@ impl ElementSink for &mut LayoutSolver {
         if self.frame.elements.is_empty() {
             element.parent_index = u32::MAX;
         }
-        let ext_index = element.ext_index as usize;
-        let mask = if ext_index == 0 {
-            0
-        } else {
-            self.frame.ext_words[ext_index - 1]
-        };
+        let mask = read_ext_mask(&self.frame.ext_words, element.ext_index);
         if (mask & (EXT_SIZING | EXT_IMAGE)) != 0
             || (element.layout_flags & LEAF_KIND_MASK) == PIXELS_LEAF
             || is_top_layer(element.layout_flags)
         {
             element.layout_flags |= LAYOUT_HOST_SIZED;
         }
-        if let Some(block) = find_layout_block(&self.frame.ext_words, ext_index, EXT_SIZING) {
+        if let Some(block) = find_layout_block(&self.frame.ext_words, element.ext_index, EXT_SIZING) {
             let view = self.frame.ext_words[block + 3];
             let index = self.frame.elements.len();
             if view != 0
@@ -6683,7 +6782,8 @@ impl ElementSink for &mut LayoutSolver {
         }
         if (mask & EXT_VIRTUAL_LIST) != 0 {
             element.layout_flags |= LAYOUT_HOST_VIRTUAL;
-            self.frame.record_virtual_list(element.parent_index, ext_index);
+            self.frame
+                .record_virtual_list(element.parent_index, element.ext_index as usize);
         }
         if (mask & EXT_MORE) != 0 {
             let index = self.frame.elements.len();
@@ -6692,6 +6792,7 @@ impl ElementSink for &mut LayoutSolver {
         if (element.layout_flags & (SCROLL_BITS | STICKY_BITS | LAYOUT_OPTIONAL)) != 0 {
             self.frame.record_marked_element(&mut element);
         }
+        resolve_side(&mut element);
         self.frame.aligns_baselines |= (element.layout_flags & CROSS_ALIGN_MASK) == BASELINE_CROSS;
         self.frame.has_cut_tooltips |= (element.a11y_flags & A11Y_TOOLTIP_WHEN_CUT) != 0;
         self.frame.awaits_paragraphs |= container_mode(element.layout_flags) == CONTAINER_PARAGRAPH;
@@ -6835,8 +6936,12 @@ pub(crate) const fn takes_pointer(element: &UiElement) -> bool {
     element.id == DISABLED_ID || is_text_input(flags) || (flags & PLACEMENT_MASK) == TOP_LAYER
 }
 
-fn find_nearest_char_boundary(size: &mut impl SizeMetrics, text: &str, x: i32, picks_glyph_cell: bool) -> usize {
-    let target_26_6 = i64::from(x) * 64;
+fn find_nearest_char_boundary(
+    size: &mut impl SizeMetrics,
+    text: &str,
+    target_26_6: i64,
+    picks_glyph_cell: bool,
+) -> usize {
     let mut pen_x_26_6 = 0i64;
     for (index, ch) in text.char_indices() {
         let next_pen = pen_x_26_6 + i64::from(size.measure_advance_26_6(ch));
@@ -6928,9 +7033,24 @@ impl ElementLine<'_> {
             }
             Some(ellipsis) if x >= ellipsis.x => ellipsis.hidden_end,
             _ => {
-                let offset = find_nearest_char_boundary(size, self.text, clamp_to_i32(x), picks_glyph_cell);
+                let x_26_6 = i64::from(clamp_to_i32(x)) * 64 - i64::from(self.phase);
+                let offset = find_nearest_char_boundary(size, self.text, x_26_6, picks_glyph_cell);
                 self.byte_offset + offset
             }
+        }
+    }
+
+    // Horizontal distance from `start_x` to `byte` on this line. Paragraph fragments round down to match the next fragment's
+    // start edge without gaps or overlap, while other lines round up.
+    fn measure_to(&self, size: &mut impl SizeMetrics, byte: usize) -> i64 {
+        let prefix = &self.text[..byte - self.byte_offset];
+        match self.fragment_w {
+            Some(w) if prefix.len() == self.text.len() => w,
+            Some(_) => {
+                let advances = prefix.chars().map(|ch| i64::from(size.measure_advance_26_6(ch)));
+                (i64::from(self.phase) + advances.sum::<i64>()) >> 6
+            }
+            None => measure_unwrapped_text(size, prefix, true).w.into(),
         }
     }
 
@@ -6945,6 +7065,13 @@ struct LineEllipsis {
     x: i64,
     end_x: i64,
     hidden_end: usize,
+}
+
+// Target text element for a press or drag. `is_on_line` is true when the pointer falls on its paragraph line, allowing
+// text inside an inline box to match above and below the text's own vertical bounds.
+struct SelectableText {
+    index: usize,
+    is_on_line: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -7032,6 +7159,7 @@ struct PlaceKey {
     view_rect: ClipRect,
     scroll_epoch: u64,
     shown_anchor: Option<u32>,
+    shown_line: u32,
 }
 
 // @INVARIANT Pass 0 bounds elements to the Frame Arena and copied text to `MAX_TEXT_BYTES`, so child counts, indices,
@@ -7339,7 +7467,7 @@ struct SizeBounds {
 }
 
 impl SizeBounds {
-    fn read_sizing_block(ext_words: &[u32], ext_index: usize) -> Self {
+    fn read_sizing_block(ext_words: &[u32], ext_index: u32) -> Self {
         let Some(block) = find_layout_block(ext_words, ext_index, EXT_SIZING) else {
             return NO_SIZE_BOUNDS;
         };
@@ -7550,7 +7678,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
                 // @PERF The image block is checked out of the loop with the virtual block. Its check inside the loop made
                 // Pass 0 of 10,000 cards 4.2 % slower and of 200 lists of 50 rows 8.0 %, frames that hold neither block
                 if (mask & (EXT_VIRTUAL_LIST | EXT_IMAGE)) != 0 {
-                    self.capture_image_and_virtual_blocks(index, element, record)?;
+                    self.capture_image_and_virtual_blocks(arena, index, element, record)?;
                 }
             }
         }
@@ -7640,6 +7768,7 @@ impl Pass0Visitor<'_> {
     #[inline(never)]
     fn capture_image_and_virtual_blocks(
         &mut self,
+        arena: &GuestArena,
         index: usize,
         element: &mut UiElement,
         checked: CheckedRecord,
@@ -7652,6 +7781,8 @@ impl Pass0Visitor<'_> {
             if (flags & LEAF_KIND_MASK) != PIXELS_LEAF {
                 return Err(LayoutError::from_ext_record(self.ext_words, index, element));
             }
+            let block = element.ext_index as usize - 1 + count_ext_words_before(mask, EXT_IMAGE);
+            self.check_alt(arena, index, [self.ext_words[block + 2], self.ext_words[block + 3]])?;
             if (mask & EXT_VIRTUAL_LIST) == 0 {
                 return Ok(());
             }
@@ -7685,6 +7816,26 @@ impl Pass0Visitor<'_> {
             below_h: self.ext_words[block + 1],
             ..VirtualList::default()
         });
+        Ok(())
+    }
+
+    // @SECURITY The frame does not retain `alt` text, and its bytes still count against `MAX_TEXT_BYTES` so many images
+    // sharing one long slice cannot force Pass 0 to read gigabytes
+    fn check_alt(&mut self, arena: &GuestArena, index: usize, [offset, len]: [u32; 2]) -> Result<(), LayoutError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let start = self.text_bytes.len();
+        copy_target(
+            arena,
+            [offset, len],
+            self.readable_tail,
+            self.text_bytes,
+            &mut self.dropped_text_bytes,
+            LayoutError::AltSliceOutOfBounds { index, offset, len },
+        )?
+        .map_err(|_| LayoutError::InvalidAltUtf8 { index })?;
+        drop_text_copy(self.text_bytes, &mut self.dropped_text_bytes, start);
         Ok(())
     }
 
@@ -7729,11 +7880,7 @@ impl Pass0Visitor<'_> {
         let layer_bit = if is_top_layer(flags) { LAYOUT_HOST_SIZED } else { 0 };
         let leaf_kind = flags & LEAF_KIND_MASK;
         if (leaf_kind == PIXELS_LEAF || layer_bit != 0) && (flags & LAYOUT_HOST_SIZED) != 0 {
-            let mask = if ext_index == 0 {
-                0
-            } else {
-                self.ext_words[ext_index as usize - 1]
-            };
+            let mask = read_ext_mask(self.ext_words, ext_index);
             // @SECURITY The visit sets the bit of a picture or a top layer without a sizing or an image block here, so a
             // guest bit there fails now, as the branch of the ext record fails it for a record with one of the two
             if (mask & (EXT_SIZING | EXT_IMAGE)) == 0 {
@@ -7774,7 +7921,7 @@ impl Pass0Visitor<'_> {
             }));
         }
         if leaf_kind == PIXELS_LEAF {
-            let block = find_layout_block(self.ext_words, ext_index as usize, EXT_IMAGE);
+            let block = find_layout_block(self.ext_words, ext_index, EXT_IMAGE);
             let [size_word, mode] = block.map_or([0; 2], |block| [self.ext_words[block], self.ext_words[block + 1]]);
             if is_raw_pixels(size_word, mode) {
                 self.copy_rgba_pixels(arena, index, size_word, offset, len)?;
@@ -8274,14 +8421,6 @@ fn check_layout_record(
         if source == IMAGE_SOURCE_PATH && ((size_word & 0xFFFF) == 0) != ((size_word >> 16) == 0) {
             return Err(ExtRefusal::ImagePathSize(record[block]));
         }
-        for word in [2, 3] {
-            if record[block + word] != 0 {
-                return Err(ExtRefusal::ImageReservedWord {
-                    word: word as u32,
-                    value: record[block + word],
-                });
-            }
-        }
     }
     let axes = [(false, EXT_OFFSET_X_PERMILLE), (true, EXT_OFFSET_Y_PERMILLE)];
     if (mask & EXT_OFFSET) == 0 {
@@ -8412,7 +8551,8 @@ fn find_target_len_error(len: u32) -> Option<TargetError> {
     }
 }
 
-// A link target and a path count against `MAX_TEXT_BYTES` with the copies that left the text again
+// Link targets, paths, and `alt` text all count against `MAX_TEXT_BYTES`, including copies later dropped from
+// `text_bytes`
 fn copy_target(
     arena: &GuestArena,
     [offset, len]: [u32; 2],
@@ -8466,11 +8606,19 @@ fn hash_path(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+#[inline(always)]
+fn read_ext_mask(ext_words: &[u32], ext_index: u32) -> u32 {
+    match ext_index {
+        0 => 0,
+        ext_index => ext_words[ext_index as usize - 1],
+    }
+}
+
 // @SECURITY Pass 0 refuses a `LAYOUT_HOST_SIZED` the guest wrote and sets it on a picture and on a record with a sizing
 // block. A block is found behind the mask of a record Pass 0 checked whole, and a picture without a record finds none
-fn find_layout_block(ext_words: &[u32], ext_index: usize, component: u32) -> Option<usize> {
-    let mask = if ext_index == 0 { 0 } else { ext_words[ext_index - 1] };
-    ((mask & component) != 0).then(|| ext_index - 1 + count_ext_words_before(mask, component))
+fn find_layout_block(ext_words: &[u32], ext_index: u32, component: u32) -> Option<usize> {
+    let mask = read_ext_mask(ext_words, ext_index);
+    ((mask & component) != 0).then(|| ext_index as usize - 1 + count_ext_words_before(mask, component))
 }
 
 // @INVARIANT Pass 0 and the host sink set `LAYOUT_HOST_SIZED` on every element whose record holds a sizing or an image
@@ -8480,7 +8628,7 @@ fn read_size_bounds(ext_words: &[u32], element: &UiElement) -> SizeBounds {
     if (element.layout_flags & LAYOUT_HOST_SIZED) == 0 {
         return NO_SIZE_BOUNDS;
     }
-    SizeBounds::read_sizing_block(ext_words, element.ext_index as usize)
+    SizeBounds::read_sizing_block(ext_words, element.ext_index)
 }
 
 // The bounds and the width and the height weight of an element from one search of its sizing block, a weight byte of 0
@@ -8490,7 +8638,7 @@ fn read_bounds_and_weights(ext_words: &[u32], element: &UiElement) -> (SizeBound
     if (element.layout_flags & LAYOUT_HOST_SIZED) == 0 {
         return (NO_SIZE_BOUNDS, [1, 1]);
     }
-    find_layout_block(ext_words, element.ext_index as usize, EXT_SIZING).map_or((NO_SIZE_BOUNDS, [1, 1]), |block| {
+    find_layout_block(ext_words, element.ext_index, EXT_SIZING).map_or((NO_SIZE_BOUNDS, [1, 1]), |block| {
         let weights = [EXT_SIZING_W_WEIGHT_SHIFT, EXT_SIZING_H_WEIGHT_SHIFT]
             .map(|shift| i64::from((ext_words[block + 2] >> shift) & 0xFF).max(1));
         (SizeBounds::read_block(ext_words, block), weights)
@@ -8500,7 +8648,7 @@ fn read_bounds_and_weights(ext_words: &[u32], element: &UiElement) -> (SizeBound
 // Every write reads the logical words, so a record that many elements share takes the same device words from each of
 // them. A bound stops at `u16::MAX` device pixels like a width
 fn write_scaled_sizing_block(logical_ext_words: &[u32], ext_words: &mut [u32], ext_index: u32, scale_permille: u16) {
-    let Some(block) = find_layout_block(logical_ext_words, ext_index as usize, EXT_SIZING) else {
+    let Some(block) = find_layout_block(logical_ext_words, ext_index, EXT_SIZING) else {
         return;
     };
     let to_bound = |px: u32| to_device_size(px, scale_permille).min(u16::MAX.into());
@@ -8759,7 +8907,7 @@ fn read_line_gap(ext_words: &[u32], element: &UiElement) -> i64 {
 #[inline(never)]
 fn read_sized_line_gap(ext_words: &[u32], ext_index: u32, gap: u16) -> i64 {
     let line_gap_plus_one =
-        find_layout_block(ext_words, ext_index as usize, EXT_SIZING).map_or(0, |block| ext_words[block + 2] & 0xFFFF);
+        find_layout_block(ext_words, ext_index, EXT_SIZING).map_or(0, |block| ext_words[block + 2] & 0xFFFF);
     match line_gap_plus_one {
         0 => gap.into(),
         plus_one => (plus_one - 1).into(),
@@ -8769,9 +8917,27 @@ fn read_sized_line_gap(ext_words: &[u32], ext_index: u32, gap: u16) -> i64 {
 #[inline(always)]
 fn has_unsupported_semantics(element: &UiElement) -> bool {
     (element.role > MAX_ROLE)
-        | ((element.dir_and_level & UNSUPPORTED_DIR_AND_LEVEL_BITS) != 0)
-        | ((element.dir_and_level & HEADING_LEVEL_MASK) > MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT)
+        | ((element.dir_level_side & DIR_LEVEL_SIDE_RESERVED_BITS) != 0)
+        | ((element.dir_level_side & DIR_MASK) == DIR_RTL)
+        | ((element.dir_level_side & ALIGN_SIDE_MASK) == ALIGN_SIDE_MASK)
+        | ((element.dir_level_side & HEADING_LEVEL_MASK) > MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT)
         | ((element.a11y_flags & UNSUPPORTED_A11Y_BITS) != 0)
+}
+
+// Maps the physical side of `element` onto its horizontal alignment axis. All elements currently lay out
+// left-to-right, so left is start.
+fn resolve_side(element: &mut UiElement) {
+    let align = match element.dir_level_side & ALIGN_SIDE_MASK {
+        ALIGN_SIDE_LEFT => ALIGN_START,
+        ALIGN_SIDE_RIGHT => ALIGN_END,
+        _ => return,
+    };
+    let [mask, shift] = if is_row_axis(element.layout_flags) {
+        [MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT]
+    } else {
+        [CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT]
+    };
+    element.layout_flags = (element.layout_flags & !mask) | align << shift;
 }
 
 // @INVARIANT No field has `DISABLED_ID`, so the focused field never has the id that every disabled control answers for
@@ -8834,7 +9000,7 @@ fn is_continuation_byte_at(text_bytes: &[u8], start: usize) -> bool {
 }
 
 // The 64 bytes of a `UiElement` with these fields and every other byte 0
-const fn element_bytes(layout_flags: u32, font_size: u16, role: u8, dir_and_level: u8, a11y_flags: u16) -> [u8; 64] {
+const fn element_bytes(layout_flags: u32, font_size: u16, role: u8, dir_level_side: u8, a11y_flags: u16) -> [u8; 64] {
     let mut bytes = [0; 64];
     let flags = layout_flags.to_le_bytes();
     let at = mem::offset_of!(UiElement, layout_flags);
@@ -8848,7 +9014,7 @@ const fn element_bytes(layout_flags: u32, font_size: u16, role: u8, dir_and_leve
     bytes[at] = font[0];
     bytes[at + 1] = font[1];
     bytes[mem::offset_of!(UiElement, role)] = role;
-    bytes[mem::offset_of!(UiElement, dir_and_level)] = dir_and_level;
+    bytes[mem::offset_of!(UiElement, dir_level_side)] = dir_level_side;
     let a11y = a11y_flags.to_le_bytes();
     let at = mem::offset_of!(UiElement, a11y_flags);
     bytes[at] = a11y[0];
@@ -8943,10 +9109,10 @@ fn build_box_primitive(
 
 #[inline]
 fn read_border_sides(ext_words: &[u32], element: &UiElement) -> u8 {
-    if element.border_width == 0 || element.ext_index == 0 {
+    if element.border_width == 0 {
         return 0;
     }
-    ((ext_words[element.ext_index as usize - 1] & EXT_BORDER_SIDES_MASK) >> EXT_BORDER_SIDES_SHIFT) as u8
+    ((read_ext_mask(ext_words, element.ext_index) & EXT_BORDER_SIDES_MASK) >> EXT_BORDER_SIDES_SHIFT) as u8
 }
 
 #[inline]

@@ -3,14 +3,15 @@
 //! the trigger of a tooltip.
 
 use super::{
-    CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, LayoutSolver, MAX_PX, calculate_permille_width,
-    find_nearest_ancestor_role, is_focusable, is_hover_layer, is_top_layer, read_size_bounds, resolve_font_size,
-    takes_pointer,
+    CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, LayoutNodeScratch, LayoutSolver, MAX_PX,
+    calculate_permille_width, find_nearest_ancestor_role, is_focusable, is_hover_layer, is_top_layer, read_size_bounds,
+    resolve_font_size, takes_pointer,
 };
 use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::layout::anchor::find_subtree_end;
+use crate::layout::paragraph::PARAGRAPH_RUN;
 use crate::scale::to_device_size;
 use crate::scroll::{HORIZONTAL, VERTICAL};
 use nak_abi::element::{
@@ -25,13 +26,15 @@ const LAYER_MARGIN_PX: u32 = 4;
 /// The room between a tooltip and its anchor, in logical pixels.
 const TOOLTIP_GAP_PX: u32 = 4;
 
-/// The trigger of a tooltip, the anchor of a hover layer or a text cut by `FONT_ELLIPSIS` with `A11Y_TOOLTIP_WHEN_CUT`,
-/// by its index in the frame of the last solve and its id.
+/// Trigger of a tooltip (either a hover-layer anchor or truncated text with `FONT_ELLIPSIS` and `A11Y_TOOLTIP_WHEN_CUT`),
+/// identified by its index in the last solved frame and its id. For an inline run or group, `line` is the 0-based line
+/// offset from its first line where the tooltip anchors.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TooltipTrigger {
     pub index: u32,
     pub id: u64,
     pub is_cut_text: bool,
+    pub line: u32,
 }
 
 impl TooltipTrigger {
@@ -41,6 +44,7 @@ impl TooltipTrigger {
             index: index as u32,
             id: to_tooltip_id(id),
             is_cut_text: false,
+            line: 0,
         }
     }
 
@@ -91,14 +95,16 @@ pub struct CutText<'a> {
     pub text: &'a str,
 }
 
-/// A top layer of a frame, its index and the index of its anchor, whether it shows on hover, and the width and the height
-/// Passes 2 and 3 gave it, which every place starts from.
+/// A top layer of a frame, its index and the index of its anchor, whether it shows on hover, whether the last place pass
+/// showed it outside its anchor, and the width and the height Passes 2 and 3 gave it, which every place starts from.
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TopLayer {
-    pub(super) index: u32,
-    pub(super) anchor: u32,
-    pub(super) is_hover: bool,
-    pub(super) measured: [i32; 2],
+    pub(super) index    : u32,
+    pub(super) anchor   : u32,
+    pub(super) is_hover : bool,
+    pub(super) is_shown : bool,
+    pub(super) measured : [i32; 2],
 }
 
 impl TopLayer {
@@ -107,6 +113,7 @@ impl TopLayer {
             index: index as u32,
             anchor,
             is_hover,
+            is_shown: false,
             measured: [0; 2],
         }
     }
@@ -285,6 +292,7 @@ impl LayoutSolver {
                     index: index as u32,
                     id: to_tooltip_id(element.id),
                     is_cut_text,
+                    line: self.find_run_line_at(index, pointer_x, pointer_y).unwrap_or(0),
                 });
             }
             // A menu or a popover ends the walk, so its items take no tooltip of the element it opened from, and a tooltip
@@ -422,23 +430,37 @@ impl LayoutSolver {
     #[cold]
     #[inline(never)]
     pub(super) fn place_top_layer(&mut self, index: usize, parent: usize, view_rect: ClipRect) -> ClipRect {
-        let Some(layer) = self.frame.find_top_layer(index) else {
+        let Some(at) = self.frame.find_top_layer_position(index) else {
             return ClipRect::default();
         };
+        let layer = self.frame.top_layers[at];
         let element = self.frame.elements()[index];
         let flags = element.layout_flags;
-        if (flags & HOST_HIDDEN) != 0 {
+        let is_removed = (flags & HOST_HIDDEN) != 0;
+        let shown_at = if is_removed {
+            None
+        } else {
+            self.find_anchor_rect(layer, view_rect)
+        };
+        let is_shown = shown_at.is_some();
+        self.frame.top_layers[at].is_shown = is_shown;
+        if is_removed {
             self.place_hidden_node(index, parent);
             return ClipRect::default();
         }
-        let anchor = self.scratch[parent];
-        let is_shown = self.is_layer_shown(index, view_rect);
+        // A hidden layer sits on the whole box of its anchor
+        let anchor = shown_at.unwrap_or_else(|| self.read_node_rect(parent));
         let size = layer.measured.map(i64::from);
-        let mut position = [anchor.x, anchor.y].map(i64::from);
+        let mut position = [anchor.min_x, anchor.min_y].map(i64::from);
         let mut cut = size;
         if is_shown {
-            let offset = self.read_offset_block(index, [anchor.inner_w, anchor.inner_h]);
-            let spans = [[anchor.x, anchor.w], [anchor.y, anchor.h]].map(|span| span.map(i64::from));
+            let [anchor_w, anchor_h] = [anchor.max_x - anchor.min_x, anchor.max_y - anchor.min_y];
+            let [top, right, bottom, left] = self.frame.elements()[parent].padding.map(i32::from);
+            let offset = self.read_offset_block(
+                index,
+                [(anchor_w - left - right).max(0), (anchor_h - top - bottom).max(0)],
+            );
+            let spans = [[anchor.min_x, anchor_w], [anchor.min_y, anchor_h]].map(|span| span.map(i64::from));
             let view = [[view_rect.min_x, view_rect.max_x], [view_rect.min_y, view_rect.max_y]]
                 .map(|span| span.map(i64::from));
             if (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE {
@@ -538,14 +560,6 @@ impl LayoutSolver {
         index < self.solved_node_count && self.scratch[index].clip_rect.is_empty()
     }
 
-    /// Whether the top layer `index` takes its place outside its anchor, a hover layer while its anchor shows its tooltip
-    /// and any layer while its anchor is in sight.
-    pub(super) fn is_layer_shown(&self, index: usize, view_rect: ClipRect) -> bool {
-        let element = &self.frame.elements()[index];
-        (!is_hover_layer(element.layout_flags) || self.shown_anchor == Some(element.parent_index))
-            && self.is_anchor_in_sight(element.parent_index as usize, view_rect)
-    }
-
     /// The subtrees of the top layers the last solve hid, in the order of the frame and apart from each other.
     pub(super) fn collect_hidden_spans(&self) -> Vec<Range<usize>> {
         let hidden = (self.frame.top_layers.iter())
@@ -554,12 +568,27 @@ impl LayoutSolver {
         self.collect_layer_spans(hidden)
     }
 
+    // The rect that `layer` is placed against, or `None` while it hides, as a hover layer does whose anchor shows no tooltip
+    // and any layer whose anchor is out of sight. An inline run or group gives one of its lines, the one of the trigger for a
+    // tooltip and the first one for any other layer, or else the first line in sight
+    fn find_anchor_rect(&mut self, layer: TopLayer, view_rect: ClipRect) -> Option<ClipRect> {
+        let anchor = layer.anchor as usize;
+        if (layer.is_hover && self.shown_anchor != Some(layer.anchor))
+            || (self.frame.elements()[anchor].layout_flags & HOST_HIDDEN) != 0
+        {
+            return None;
+        }
+        if self.frame.has_inline_kind(anchor, PARAGRAPH_RUN) {
+            let trigger = self.shown_tooltip.filter(|_| layer.is_hover);
+            return self.find_anchor_line_rect(anchor, trigger.map_or(0, |trigger| trigger.line), view_rect);
+        }
+        self.is_box_in_sight(anchor, view_rect)
+            .then(|| self.read_node_rect(anchor))
+    }
+
     // An anchor with a box shows while its clip holds a part of it, and an anchor of no width or no height while its point
     // lies inside the clip of its parent, edges included, so a context menu on a point inside the View shows
-    fn is_anchor_in_sight(&self, anchor: usize, view_rect: ClipRect) -> bool {
-        if (self.frame.elements()[anchor].layout_flags & HOST_HIDDEN) != 0 {
-            return false;
-        }
+    fn is_box_in_sight(&self, anchor: usize, view_rect: ClipRect) -> bool {
         let node = &self.scratch[anchor];
         if node.w > 0 && node.h > 0 {
             return !node.clip_rect.is_empty();
@@ -570,6 +599,11 @@ impl LayoutSolver {
             self.calculate_content_clip(self.frame.elements()[anchor].parent_index as usize)
         };
         !clip.is_empty() && (clip.min_x..=clip.max_x).contains(&node.x) && (clip.min_y..=clip.max_y).contains(&node.y)
+    }
+
+    fn read_node_rect(&self, index: usize) -> ClipRect {
+        let LayoutNodeScratch { x, y, w, h, .. } = self.scratch[index];
+        ClipRect::from_rect(x, y, w, h)
     }
 
     // The subtrees of the top layers `indices`, which come in the order of the frame, each apart from the ones before it, so
@@ -667,10 +701,13 @@ impl CapturedFrame {
     }
 
     pub(super) fn find_top_layer(&self, index: usize) -> Option<TopLayer> {
-        let at = (self.top_layers)
+        Some(self.top_layers[self.find_top_layer_position(index)?])
+    }
+
+    fn find_top_layer_position(&self, index: usize) -> Option<usize> {
+        (self.top_layers)
             .binary_search_by_key(&(index as u32), |layer| layer.index)
-            .ok()?;
-        Some(self.top_layers[at])
+            .ok()
     }
 }
 

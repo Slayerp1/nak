@@ -178,9 +178,11 @@ fn build_constant_table() -> BTreeMap<String, Value> {
         FONT_UNDERLINE, FONT_STRIKETHROUGH, FONT_ELLIPSIS, ROLE_NONE, ROLE_BUTTON, ROLE_LINK, ROLE_TEXT_INPUT,
         ROLE_CHECKBOX, ROLE_SWITCH, ROLE_TAB, ROLE_HEADING, ROLE_DIALOG, ROLE_BANNER, ROLE_PROGRESS, ROLE_IMAGE,
         ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_MENU, ROLE_MENU_ITEM, ROLE_LISTBOX, ROLE_OPTION, ROLE_TOOLTIP,
+        ROLE_TABLE, ROLE_ROW, ROLE_COLUMN_HEADER, ROLE_CELL, ROLE_LIST, ROLE_LIST_ITEM, ROLE_QUOTE, ROLE_CODE,
         MAX_ROLE, DIR_MASK, DIR_INHERIT, DIR_LTR, DIR_RTL, DIR_AUTO, HEADING_LEVEL_SHIFT, HEADING_LEVEL_MASK,
-        MAX_HEADING_LEVEL, DIR_AND_LEVEL_RESERVED_BITS, A11Y_DISABLED, A11Y_TOGGLED, A11Y_SELECTED, A11Y_EXPANDED,
-        A11Y_INVALID, A11Y_READ_ONLY, A11Y_PASSWORD, A11Y_MODAL, A11Y_LIVE, A11Y_BUSY, A11Y_TOOLTIP_WHEN_CUT,
+        MAX_HEADING_LEVEL, ALIGN_SIDE_MASK, ALIGN_SIDE_LEFT, ALIGN_SIDE_RIGHT, DIR_LEVEL_SIDE_RESERVED_BITS,
+        A11Y_DISABLED, A11Y_TOGGLED, A11Y_SELECTED, A11Y_EXPANDED, A11Y_INVALID, A11Y_READ_ONLY, A11Y_PASSWORD,
+        A11Y_MODAL, A11Y_LIVE, A11Y_BUSY, A11Y_TOOLTIP_WHEN_CUT,
         A11Y_TAKES_POINTER, A11Y_KNOWN_BITS, MAX_EXT_WORDS, EXT_HOVER_PAINT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
         EXT_ACTIVE_FIELDS_SHIFT, EXT_PAINT_BG, EXT_PAINT_BORDER_COLOR, EXT_PAINT_TEXT_COLOR, EXT_PAINT_RADIUS,
         EXT_PAINT_BORDER_WIDTH, EXT_PAINT_SHADOW, EXT_SIZING, EXT_CQ_LERP, CQ_LERP_LINEAR, CQ_LERP_PADDING,
@@ -247,7 +249,7 @@ fn build_layout_table() -> BTreeMap<String, usize> {
         cqe_offset, cqe_count, watch_offset, watch_count, wall_clock_ms, host_input_bytes, reserved_in);
     layout!(table, UiElement: id, parent_index, layout_flags, text_offset, text_len, width, height, padding,
         font_size, gap, bg_color, border_color, text_color, corner_radius, border_width, shadow_blur, ext_index, role,
-        dir_and_level, a11y_flags);
+        dir_level_side, a11y_flags);
     layout!(table, TextSplice: field_id, base_len, start, removed, inserted_len);
     layout!(table, WatchEntry: id, anchor_id, x, y, width, height, content_width, content_height, scroll_x,
         scroll_y, anchor_offset, rendered_height, dev_inner_width, dev_inner_height, flags);

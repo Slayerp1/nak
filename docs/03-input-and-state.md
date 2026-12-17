@@ -55,7 +55,13 @@ What works today:
 - **Keyboard and zoom:** The Host handles focus and activation of controls (see [Controls, Focus, and `TextBuffer`](#controls-focus-and-textbuffer)). Users can zoom each pane, and set a default zoom from 50% to 200% in `about:settings`.
 - **System preferences:** `EVENT_ENVIRONMENT` reports `ENV_HIGH_CONTRAST`, `ENV_REDUCED_MOTION`, and `ENV_DARK`, so an app can adapt its contrast, animations, and theme.
 
-To prepare an app for screen readers, use the built-in widgets such as `ui.button`, `ui.link_to`, `ui.checkbox`, `ui.select`, and `ui.modal`. They write the semantic role and state of each control. A plain box with only `Style::takes_pointer()` has no role, and `Tab` skips it. `nak-ui` does not offer heading levels or custom roles yet.
+To prepare an app for screen readers, use the built-in widgets such as `ui.button`, `ui.link_to`, `ui.checkbox`, `ui.select`, and `ui.modal`. They write the semantic role and state of each control. A plain box with only `Style::takes_pointer()` has no role, and `Tab` skips it.
+
+For page structure:
+
+- `ui.heading(style, 2, "Install")` marks text as a heading (levels 1 to 6), and `ui.paragraph(style.heading(2), ...)` marks a heading that contains inline links or code. The level does not change the font, so `style` still controls size and weight. Adding an `id` makes the heading a target for `#fragment` links.
+- `Style::role` takes a `Role` for tables, rows, column headers, cells, lists, list items, quotes, and code. Interactive controls such as links and buttons keep their own role if `heading` or `role` is also applied, so clicks and `Tab` focus keep working. For a linked heading, place the link inside `ui.paragraph(style.heading(2), ...)`.
+- `Style::dir_auto()` lets text determine its writing direction, and `Style::dir_ltr()` keeps code left-to-right. The Host currently lays out all text left-to-right.
 
 ---
 

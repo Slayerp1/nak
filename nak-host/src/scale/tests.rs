@@ -41,7 +41,7 @@ fn an_element_converts_to_the_same_device_pixels_as_field_by_field() {
                 shadow_blur: (px >> 8) as u8,
                 ext_index: 0xDEAD_BEEF,
                 role: 3,
-                dir_and_level: 5,
+                dir_level_side: 5,
                 a11y_flags: 0xF00F,
             };
             assert_eq!(

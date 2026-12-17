@@ -137,7 +137,7 @@ impl LayoutSolver {
         let mut hot_index = None;
         for &index in self.paint_indices().iter().rev() {
             let index = index as usize;
-            if solved_nodes[index].clip_rect.contains(pointer_x, pointer_y) {
+            if self.is_node_hit(index, &solved_nodes[index], pointer_x, pointer_y) {
                 top = top.or(Some(index));
                 if takes_pointer(&elements[index]) {
                     hot_index = Some(index);
@@ -388,9 +388,9 @@ impl LayoutSolver {
 
     // @PERF Stays cold and out of line, so the Pass 2 loop tests the width of a fit child against its parent where it cut it
     // before, and only a child wider than its parent comes here
-    // @INVARIANT A fit flow child of a container that scrolls on x and is no row takes the fit-content of CSS, its preferred
-    // width cut at the inner width of the parent and at least its minimum width, so a row of fixed cells keeps its width
-    // and a wrapping text wraps at the inner width. Every other child is cut at the inner width of its parent
+    // @INVARIANT A fit flow child of a non-row `LAYOUT_SCROLL_X` container uses CSS fit-content (preferred width clamped to
+    // parent inner width, floored by minimum width), so fixed-cell rows and paragraphs keep their width while wrapping text
+    // wraps to the inner width. Every other child clamps to the parent's inner width.
     #[cold]
     #[inline(never)]
     pub(super) fn calculate_overflowing_width(&self, index: usize, p_inner_w: i64) -> i64 {

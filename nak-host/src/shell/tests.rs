@@ -74,11 +74,13 @@ use crate::view::{
 };
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, CONTAINER_COL, CONTAINER_ROW,
-    EXT_LINK, EXT_MORE, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H,
-    LAYOUT_EXPAND_W, LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_RADIO, ROLE_RADIO_GROUP,
-    ROLE_SLIDER, ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_SIDE_LEFT,
+    ALIGN_SIDE_RIGHT, CONTAINER_COL, CONTAINER_ROW, DIR_AUTO, EXT_LINK, EXT_MORE, FONT_BOLD, FONT_ELLIPSIS,
+    FONT_ITALIC, FONT_MONO, HEADING_LEVEL_SHIFT, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CELL, ROLE_COLUMN_HEADER, ROLE_DIALOG, ROLE_HEADING,
+    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, UiElement, WATCH_SHIFT,
+    WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
     ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
@@ -4785,6 +4787,165 @@ fn spaces_typed_past_the_edge_of_a_showcase_text_area_stay_on_their_line() {
     assert!(next_y > line_y);
     assert_eq!(caret, line_end + 1);
     assert_eq!(read_view_text(&shell, NOTES), format!("{full_line}     n"));
+}
+
+// Catches a multi-line link opening only on its first line or across its whole bounding box, a missing address preview on
+// later lines, a single focus ring spanning all lines, and a copied paragraph inserting separators between runs.
+#[test]
+fn a_wrapped_link_opens_on_each_of_its_lines_and_its_paragraph_copies_as_one_sentence() {
+    const LINK: u64 = id("link");
+    const SENTENCE: &str = "The second paragraph mixes bold words, italic words and a link with bold and code spanning several \
+         words that wraps across two lines. It continues with let x = 1;, followed by a comma.";
+    let files = GuestFiles::write("wrapped_link", 1);
+    let mut shell = open_workspace_guest(&files, "paragraph");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let view_rect = shell.calculate_view_rects()[0];
+    let solver = shell.view(0).solver();
+    let link = find_view_element(shell.view(0), LINK);
+    let paragraph = solver.node_rect(solver.elements()[link].parent_index as usize);
+    let link_rect = solver.node_rect(link);
+    let mut rings = Vec::new();
+    solver.for_each_focus_ring(link, view_rect, &mut |ring| rings.push(ring));
+    assert!(rings.len() > 1);
+    let centers: Vec<[i32; 2]> = (rings.iter())
+        .map(|ring| [0, 1].map(|axis| (ring.pos[axis] + ring.size[axis] / 2.0) as i32))
+        .collect();
+    let move_to = |shell: &mut Shell, [x, y]: [i32; 2]| {
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)))
+    };
+
+    move_to(&mut shell, [paragraph.x, paragraph.y + 4]);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    move_to(&mut shell, [paragraph.x + 40, paragraph.y + 30]);
+    move_to(&mut shell, [paragraph.x + paragraph.w, paragraph.y + paragraph.h - 2]);
+    buffers.draw(&mut shell);
+    release_left(&mut shell);
+    assert_eq!(shell.collect_text_to_copy().as_deref(), Some(SENTENCE));
+
+    // Words before the link lie on its first line inside the link's overall bounding box.
+    let beside = [link_rect.x + 2, centers[0][1]];
+    assert!(beside[0] < rings[0].pos[0] as i32);
+    move_to(&mut shell, beside);
+    buffers.draw(&mut shell);
+    assert!(shell.shown_address_preview.is_none());
+    click_at(&mut shell, &mut buffers, beside[0], beside[1]);
+    assert_eq!(read_file_route(&shell), "/");
+
+    while shell.view(0).input.keyboard_focus != LINK {
+        assert!(shell.move_keyboard_focus(false));
+    }
+    let frame = buffers.draw(&mut shell);
+    let drawn = (buffers.primitives[..frame.primitive_count].iter())
+        .filter(|prim| {
+            rings
+                .iter()
+                .any(|ring| ring.pos == prim.pos && ring.border_color == prim.border_color)
+        })
+        .count();
+    assert_eq!(drawn, rings.len());
+
+    for &[x, y] in centers.iter().rev() {
+        move_to(&mut shell, [x, y]);
+        buffers.draw(&mut shell);
+        let preview = shell.shown_address_preview.as_ref().expect("an address preview");
+        assert!(preview.text.ends_with("/guide"), "{}", preview.text);
+    }
+    // Last pixel row of padding below the inline code inside the link (its focus ring sits 4 px outside the box).
+    let solver = shell.view(0).solver();
+    let is_code = |element: &UiElement| (element.font_size & FONT_MONO) != 0;
+    let code = link + solver.elements()[link..].iter().position(is_code).unwrap();
+    let mut code_rings = Vec::new();
+    solver.for_each_focus_ring(code, view_rect, &mut |ring| code_rings.push(ring));
+    let ring = code_rings[0];
+    let under_code = [
+        (ring.pos[0] + ring.size[0] / 2.0) as i32,
+        (ring.pos[1] + ring.size[1] - 5.0) as i32,
+    ];
+    move_to(&mut shell, under_code);
+    buffers.draw(&mut shell);
+    assert!(shell.shown_address_preview.is_some());
+    click_at(&mut shell, &mut buffers, under_code[0], under_code[1]);
+    assert_eq!(read_file_route(&shell), "/guide");
+}
+
+// Catches a guest code block wrapping a long line at its box edge, or horizontal wheel scrolling failing to reach its end.
+#[test]
+fn the_wheel_reaches_the_end_of_a_long_code_line_in_a_sideways_box() {
+    const CODE_BOX: u64 = id("code_box");
+    let files = GuestFiles::write("sideways_code", 1);
+    let mut shell = open_workspace_guest(&files, "paragraph");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let code_box = find_view_element(shell.view(0), CODE_BOX);
+    let read_rects = |shell: &Shell| {
+        let solver = shell.view(0).solver();
+        [code_box, code_box + 1].map(|index| solver.node_rect(index))
+    };
+    let [block, code] = read_rects(&shell);
+    let pad = i32::from(shell.view(0).solver().elements()[code_box].padding[1]);
+    assert!(code.w > block.w);
+    let pointer = [block.x + block.w - pad - 1, block.y + block.h / 2];
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(pointer[0]), f64::from(pointer[1])));
+    buffers.draw(&mut shell);
+    for _ in 0..40 {
+        shell.scroll(MouseScrollDelta::LineDelta(-1.0, 0.0), Instant::now());
+    }
+    buffers.draw(&mut shell);
+    let [block, code] = read_rects(&shell);
+    assert_eq!(code.x + code.w, block.x + block.w - pad);
+
+    let mut fonts = HostFonts::with_empty_system();
+    let solver = shell.view(0).solver();
+    let hit = solver.find_text_pos_at(pointer[0], pointer[1], false, true, &mut fonts.metrics);
+    let hit = hit.expect("the end of the long line under the pointer");
+    let text = solver.element_text(hit.pos.element_index);
+    assert_eq!(Some(hit.pos.byte_offset + 1), text.find('\n'), "{text}");
+}
+
+// Catches a guest heading, table role, or direction being rejected or misread by the Host, an `alt` text being
+// rejected, a row side failing to align its child, or a `#fragment` failing to scroll to a heading.
+#[test]
+fn a_guest_shows_its_headings_table_roles_and_sides_and_opens_at_a_heading() {
+    const WINDOW: [u32; 2] = [1280, 300];
+    let files = GuestFiles::write("headings", 1);
+    let mut shell = open_guest_at(&files, "paragraph", "/#table_title", WINDOW);
+    let mut buffers = FrameBuffers::new();
+    for _ in 0..2 {
+        buffers.draw_at(&mut shell, WINDOW[0], WINDOW[1]);
+    }
+    let view_rect = shell.calculate_view_rects()[0];
+    let view = shell.view(0);
+    let solver = view.solver();
+    let find = |name: &str| find_view_element(view, id(name));
+    let read = |index: usize| {
+        let UiElement {
+            role, dir_level_side, ..
+        } = solver.elements()[index];
+        (role, dir_level_side)
+    };
+    assert_eq!(read(find("title")), (ROLE_HEADING, DIR_AUTO | 1 << HEADING_LEVEL_SHIFT));
+    let heading = find("table_title");
+    assert_eq!(read(heading), (ROLE_HEADING, 2 << HEADING_LEVEL_SHIFT));
+    let shown = solver.node_clip(heading);
+    assert!(!shown.is_empty() && shown.max_y <= view_rect.max_y);
+    assert!(view.read_root_scroll() > 0);
+
+    let table = find("table");
+    let [left, right] = [ALIGN_SIDE_LEFT, ALIGN_SIDE_RIGHT].map(|side| DIR_AUTO | side);
+    let row = |cell| [(ROLE_ROW, 0), (cell, left), (cell, right)];
+    let rows = [ROLE_COLUMN_HEADER, ROLE_CELL, ROLE_CELL].map(row).concat();
+    assert_eq!(read(table), (ROLE_TABLE, 0));
+    assert_eq!((table + 1..table + 10).map(read).collect::<Vec<_>>(), rows);
+
+    let tools = find("tools");
+    let [row, badge] = [tools, tools + 1].map(|index| solver.node_rect(index));
+    assert_eq!(badge.x + badge.w, row.x + row.w);
+    assert_eq!(badge.y - row.y, (row.h - badge.h) / 2);
+    let icon = solver.node_rect(find("picture"));
+    assert!(icon.w > 0 && icon.h > 0);
 }
 
 // Catches a drag past an edge of a field that scrolls nothing once the pointer rests, jumps to the caret on a
@@ -12433,10 +12594,14 @@ fn collect_addresses(shell: &Shell) -> Vec<String> {
 }
 
 fn open_workspace_guest(files: &GuestFiles, name: &str) -> Shell {
+    open_guest_at(files, name, ROOT_ROUTE, [1280, 800])
+}
+
+fn open_guest_at(files: &GuestFiles, name: &str, route: &str, [window_w, window_h]: [u32; 2]) -> Shell {
     fs::write(&files.paths[0], pack_guest(name, &TEST_KEY)).unwrap();
-    let mut shell = Shell::new(View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client()).unwrap());
+    let mut shell = Shell::new(View::open_file(&files.paths[0], route, &build_idle_client()).unwrap());
     shell.fonts = HostFonts::with_empty_system();
-    shell.render_opening_frame(1280, 800);
+    shell.render_opening_frame(window_w, window_h);
     shell
 }
 

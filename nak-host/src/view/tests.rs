@@ -3436,6 +3436,30 @@ fn a_page_built_again_keeps_the_ring_on_its_element() {
     assert!(view.focus_ring_index.is_some());
 }
 
+// Catches a later line's focus ring overflowing the primitive buffer or failing to increment `dropped_primitives`.
+#[test]
+fn rings_past_a_full_slot_count_as_dropped() {
+    let mut view = open_guest("full-slot-rings", "paragraph");
+    view.render(FrameContext::default(), &mut FrameTimings::default());
+    let link = view.solver().find_next_focus(0, false).unwrap();
+    let view_rect = ClipRect::from_viewport(0, 0, 450, 520);
+    let mut fonts = HostFonts::with_empty_system();
+    let mut solve_into = |view: &mut View, capacity: usize| {
+        let mut primitives = vec![GpuPrimitive::default(); capacity];
+        let solved = view.solve(view_rect, -1, -1, &mut fonts, &mut primitives);
+        (solved.emitted_primitives, solved.dropped_primitives)
+    };
+    let without_rings = solve_into(&mut view, 4_096).0;
+    view.show_keyboard_focus(link);
+    let (emitted, dropped) = solve_into(&mut view, 4_096);
+    assert_eq!(dropped, 0);
+    assert!(emitted > without_rings + 1);
+    assert_eq!(
+        solve_into(&mut view, without_rings + 1),
+        (without_rings + 1, emitted - without_rings - 1)
+    );
+}
+
 // Catches a guest that stops running and keeps the keyboard focus and the ring of a control in its frozen frame, and a
 // failed reload that keeps drawing the ring around an element of the guest it dropped.
 #[test]
@@ -4696,8 +4720,12 @@ fn build_picture_context() -> FrameContext {
 }
 
 fn open_showcase(name: &str) -> View {
+    open_guest(name, "showcase")
+}
+
+fn open_guest(name: &str, guest: &str) -> View {
     build_guests();
-    let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+    let packed = nak_pack::pack(&read_guest_elf(guest), &TEST_KEY).unwrap();
     let path = env::temp_dir().join(format!("{name}-{}.nak", process::id()));
     fs::write(&path, &packed.image).unwrap();
     let view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();

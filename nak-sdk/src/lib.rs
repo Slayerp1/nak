@@ -102,10 +102,10 @@ pub use nak_abi::route::decode_percent;
 pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
-    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, ResizeHandle, SLIDER_HEIGHT,
-    SLIDER_THUMB_SIZE, ScrollAlign, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer, TextSource,
-    Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, icon_text, id, item_id, item_index,
-    oklch, oklcha, option_id, premultiply, rgb, rgba, select_list_id, slider_permille_from_key,
+    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, ResizeHandle, Role,
+    SLIDER_HEIGHT, SLIDER_THUMB_SIZE, ScrollAlign, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer,
+    TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, icon_text, id, item_id,
+    item_index, oklch, oklcha, option_id, premultiply, rgb, rgba, select_list_id, slider_permille_from_key,
     slider_permille_from_pointer, slider_step_from_key, slider_step_from_pointer, to_pixel, with_alpha,
 };
 pub use net::{navigate, replace_route};
@@ -189,7 +189,7 @@ impl ElementSink for ArenaSink {
             | u32::from(element.border_width) << 16
             | u32::from(element.shadow_blur) << 24;
         let tail_a11y =
-            u32::from(element.role) | u32::from(element.dir_and_level) << 8 | u32::from(element.a11y_flags) << 16;
+            u32::from(element.role) | u32::from(element.dir_level_side) << 8 | u32::from(element.a11y_flags) << 16;
         // @SAFETY low plus 64 is at most high inside the committed Frame Arena, and low stays
         // 8-byte aligned from frame_arena_offset plus FRAME_ELEMENTS_OFFSET
         // @PERF Packed 32-bit tail writes let LLVM emit word stores with no byte-store tail

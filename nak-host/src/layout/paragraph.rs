@@ -1,20 +1,25 @@
 //! Inline paragraph layout. Pass 0 classifies inline elements, Pass 1 measures unwrapped content width, Pass 3 breaks
 //! lines into fragments, and placement and Pass 4 consume those fragments.
 
-use std::ops::Range;
+#[cfg(test)]
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ops::{ControlFlow, Range};
 use std::{fmt, iter, mem};
 
 use super::{
     CapturedFrame, ClipRect, ElementLine, FontMetrics, IntrinsicNode, LayoutError, LayoutNodeScratch, LayoutSolver,
-    MAX_PX, SizeMetrics, build_box_primitive, calculate_permille_width, calculate_text_halves_hv, clamp_to_px,
-    container_mode, find_layout_block, is_main_spread, is_overlay, is_sticky, is_top_layer, read_border_sides,
-    read_line_gap, read_size_bounds, resolve_font_size,
+    MAX_PX, SelectableText, SizeMetrics, TextPos, build_box_primitive, calculate_permille_width,
+    calculate_text_halves_hv, clamp_to_px, container_mode, find_layout_block, is_main_spread, is_overlay, is_sticky,
+    is_top_layer, read_border_sides, read_ext_mask, read_line_gap, read_size_bounds, resolve_font_size,
 };
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX};
 use crate::scroll::SCROLL_BITS;
+use crate::text_edit::{TextUnit, find_unit_range};
 use nak_abi::element::{
     CONTAINER_PARAGRAPH, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, EXT_CQ_LERP, EXT_OFFSET, EXT_SIZING, FONT_ELLIPSIS,
-    FONT_PX_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, UiElement,
+    FONT_PX_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_SCROLL_X, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, UiElement,
 };
 
 // Per-element inline flags (0 outside paragraphs). Inline groups carry `PARAGRAPH_RUN`, and a sized nested paragraph
@@ -32,9 +37,13 @@ const ADDED_EXPAND_W: u8 = 1 << 5;
 // in element and text count.
 const MAX_GROUP_DEPTH: usize = 16;
 // @SECURITY Caps fragments per frame so 16 MiB of text at 1 px width cannot allocate a fragment per character. Text past
-// the cap produces no fragments (a 1 MB page uses roughly 60,000 fragments).
+// the cap produces no fragments (a 1 MB page uses roughly 60,000 fragments). Longer text belongs in `ui.text` with
+// `wrap()`, which keeps no fragment list.
 const MAX_FRAGMENTS: usize = 1 << 20;
 const UNPLACED: i32 = i32::MIN;
+// @SECURITY Caps the climb of `shares_paragraph_flow` for a pair of texts. Two chains of 50,000 containers with texts that
+// alternate between their ends would otherwise make a copy take billions of steps.
+const MAX_FLOW_CLIMB: usize = 256;
 
 /// Reason Pass 0 rejected a paragraph element.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -70,13 +79,18 @@ impl ParagraphRefusal {
     }
 }
 
-/// Solved line boxes and fragments for all paragraphs in the latest layout pass.
+/// Solved line boxes and fragments for all paragraphs in the latest layout pass. `anchor_rects` keeps, for one place pass,
+/// the rect that the top layers of an inline run or group attach to, by `[anchor, line]`, and `None` while it is out of sight.
+#[rustfmt::skip]
 #[derive(Default)]
 pub(super) struct ParagraphLines {
-    spans: Vec<InlineSpan>,
-    fragments: Vec<Fragment>,
-    lines: Vec<InlineLine>,
-    pieces: Vec<Piece>,
+    spans         : Vec<InlineSpan>,
+    fragments     : Vec<Fragment>,
+    lines         : Vec<InlineLine>,
+    pieces        : Vec<Piece>,
+    anchor_rects  : HashMap<[u32; 2], Option<ClipRect>>,
+    #[cfg(test)]
+    visited_boxes : Cell<usize>,
 }
 
 impl ParagraphLines {
@@ -84,15 +98,43 @@ impl ParagraphLines {
         self.fragments.clear();
         self.lines.clear();
     }
+
+    pub(super) fn clear_anchor_rects(&mut self) {
+        self.anchor_rects.clear();
+    }
 }
 
-// Fragment range of a paragraph, run, or group, plus its offset relative to the paragraph content box.
+/// Painted box of an inline run or group on a single line, before split-edge overhangs for corners, borders, or shadows.
+/// `clip` is the external clip rect, `line` is the 0-based line offset from the node's first line, `fragments` is the
+/// fragment range on that line, and `cuts` marks whether the left and right edges are split by a line break.
+#[rustfmt::skip]
+pub(super) struct FragmentBox {
+    pub(super) rect      : ClipRect,
+    pub(super) clip      : ClipRect,
+    pub(super) line      : u32,
+    pub(super) fragments : Range<usize>,
+    cuts                 : [bool; 2],
+}
+
+// Byte range of a selectable run within a paragraph's concatenated text.
+struct JoinedRun {
+    element_index: usize,
+    start: usize,
+    end: usize,
+}
+
+// Fragment range of a paragraph, run, or group, plus its offset relative to the paragraph content box. `extent` caches
+// the font `[ascent, descent]` stored by `add_own_text` so paint, hit tests, and top layers compute matching boxes
+// without font metrics. `reach` tracks the maximum vertical padding `[above, below]` of this node and its descendants.
+#[rustfmt::skip]
 #[derive(Copy, Clone, Default)]
 struct InlineSpan {
-    first: u32,
-    end: u32,
-    x: i32,
-    y: i32,
+    first  : u32,
+    end    : u32,
+    x      : i32,
+    y      : i32,
+    extent : [u16; 2],
+    reach  : [u16; 2],
 }
 
 impl InlineSpan {
@@ -139,19 +181,11 @@ impl CapturedFrame {
     pub(super) fn mark_paragraphs(&mut self) -> Result<(), LayoutError> {
         let mut refusal = None;
         self.awaits_paragraphs = false;
-        // Clear prior Host-injected flags so re-marking starts from the app's original flags and stays idempotent.
-        for index in 0..self.inline_kinds.len().min(self.elements.len()) {
-            self.elements[index].0.layout_flags &= !self.added_paragraph_flags(index);
-        }
-        self.inline_kinds.clear();
         self.inline_kinds.reserve(self.elements.len());
         for index in 0..self.elements.len() {
             let element = self.elements[index].0;
             let flags = element.layout_flags;
-            let mask = match element.ext_index {
-                0 => 0,
-                ext_index => self.ext_words[ext_index as usize - 1],
-            };
+            let mask = read_ext_mask(&self.ext_words, element.ext_index);
             let parent = if index == 0 || is_overlay(flags) {
                 0
             } else {
@@ -181,7 +215,7 @@ impl CapturedFrame {
                     (self.find_paragraph_refusal(index, &element, mask, kind)).map(|reason| (index, reason))
                 };
             }
-            let has_fluid_font = find_layout_block(&self.ext_words, element.ext_index as usize, EXT_CQ_LERP)
+            let has_fluid_font = find_layout_block(&self.ext_words, element.ext_index, EXT_CQ_LERP)
                 .is_some_and(|block| (self.ext_words[block + 3] >> CQ_LERP_FLAGS_SHIFT) as u8 & CQ_LERP_FONT_SIZE != 0);
             let mut bits = kind;
             if (element.font_size & FONT_PX_MASK) != 0 || has_fluid_font {
@@ -212,12 +246,21 @@ impl CapturedFrame {
         added(ADDED_WRAP, LAYOUT_TEXT_WRAP) | added(ADDED_EXPAND_W, LAYOUT_EXPAND_W)
     }
 
-    fn find_paragraph(&self, index: usize) -> usize {
+    pub(super) fn find_paragraph(&self, index: usize) -> usize {
         let mut at = index;
         while !self.has_inline_kind(at, PARAGRAPH_ROOT) {
             at = self.elements()[at].parent_index as usize;
         }
         at
+    }
+
+    // Returns whether paragraph `index` keeps the width of its longest line because its direct parent has `LAYOUT_SCROLL_X`.
+    // Indirect descendants (such as table cells inside a horizontally scrolling box) continue to wrap.
+    pub(super) fn keeps_whole_lines(&self, index: usize) -> bool {
+        index > 0 && self.has_inline_kind(index, PARAGRAPH_ROOT) && {
+            let parent = self.elements()[index].parent_index as usize;
+            (self.elements()[parent].layout_flags & LAYOUT_SCROLL_X) != 0
+        }
     }
 
     fn find_paragraph_refusal(
@@ -292,6 +335,55 @@ impl CapturedFrame {
 }
 
 impl LayoutSolver {
+    /// Returns the start and end positions of the word or line containing `pos`, spanning across runs of the same paragraph.
+    /// Inline boxes and non-selectable runs break words, and a `\n` in a non-selectable run ends the line.
+    pub fn find_unit_positions(&self, pos: TextPos, unit: TextUnit) -> [TextPos; 2] {
+        let index = pos.element_index;
+        if unit == TextUnit::Char || !self.frame.has_inline_kind(index, PARAGRAPH_FLOW) {
+            let range = find_unit_range(self.element_text(index), pos.byte_offset, unit);
+            return [range.start, range.end].map(|byte_offset| TextPos { byte_offset, ..pos });
+        }
+        let root = self.frame.find_paragraph(index);
+        let mut text = String::new();
+        let mut runs = Vec::new();
+        let mut byte = 0;
+        let mut step = InlineStep::Open(root);
+        loop {
+            match step {
+                InlineStep::Open(run) if run == root || !self.solved_nodes()[run].no_select => {
+                    if run == index {
+                        byte = text.len() + pos.byte_offset;
+                    }
+                    runs.push(JoinedRun {
+                        element_index: run,
+                        start: text.len(),
+                        end: text.len() + self.element_text(run).len(),
+                    });
+                    text.push_str(self.element_text(run));
+                }
+                InlineStep::Open(run) if self.element_text(run).contains('\n') => text.push('\n'),
+                InlineStep::Open(_) | InlineStep::Box(_) => text.push(char::REPLACEMENT_CHARACTER),
+                InlineStep::Close(run) if run == root => break,
+                InlineStep::Close(_) => {}
+            }
+            step = next_inline_step(&self.frame, &self.intrinsic, step);
+        }
+        let range = find_unit_range(&text, byte, unit);
+        if range.is_empty() {
+            return [pos; 2];
+        }
+        // Both ends stay in the runs, so an inline box at the start or at the end of a line stays out of it
+        let mut in_range = (runs.iter()).filter(|run| run.start < range.end && run.end > range.start);
+        let Some(first) = in_range.next() else {
+            return [pos; 2];
+        };
+        let last = in_range.next_back().unwrap_or(first);
+        [(first, range.start.max(first.start)), (last, range.end.min(last.end))].map(|(run, byte)| TextPos {
+            element_index: run.element_index,
+            byte_offset: byte - run.start,
+        })
+    }
+
     // @INVARIANT Treat a paragraph with children like a single-child row of its longest unwrapped line so Pass 1 and fluid
     // tracks size it normally (using full unscaled sizes on a track). Expanding paragraphs report 0 content width and fill
     // their parent, matching wrapped expanding text.
@@ -435,7 +527,8 @@ impl LayoutSolver {
         self.calculate_content_clip(index)
     }
 
-    // @INVARIANT An element's own text precedes its children, so its own text fragments sit at the start of its span.
+    // @INVARIANT An element's own text precedes its children, so its own text fragments sit at the start of its span. A run
+    // listed only for its padding or its shadow has an empty clip and paints no text, so it shows no line.
     #[cold]
     #[inline(never)]
     pub(super) fn for_each_visible_fragment<M: FontMetrics>(
@@ -444,13 +537,14 @@ impl LayoutSolver {
         metrics: &mut M,
         on_line: &mut dyn FnMut(&mut M::Size, ElementLine<'_>),
     ) {
+        let root = self.frame.find_paragraph(index);
         let LayoutNodeScratch {
             cursor_x: origin_x,
             cursor_y: origin_y,
             clip_rect: clip,
             ..
-        } = self.solved_nodes()[self.frame.find_paragraph(index)];
-        if clip.is_empty() {
+        } = self.solved_nodes()[root];
+        if clip.is_empty() || self.solved_nodes()[index].clip_rect.is_empty() {
             return;
         }
         let text = self.frame_text(index);
@@ -483,9 +577,6 @@ impl LayoutSolver {
 
     // Paints one background box per line for a run or group. Split edges extend by the corner, border, or shadow
     // overhang and clip at the break so they render square without a border (matching CSS slice decoration breaking).
-    // Horizontal clipping uses the paragraph box. Vertical clipping uses the outer clip, clamped to the paragraph
-    // bottom when a fixed height cuts the line. Lines starting at or below the paragraph bottom are skipped along with
-    // their padding.
     #[cold]
     #[inline(never)]
     pub(super) fn emit_fragment_boxes(
@@ -493,89 +584,35 @@ impl LayoutSolver {
         index: usize,
         element: &UiElement,
         view_rect: ClipRect,
-        metrics: &mut impl FontMetrics,
         out_primitives: &mut [GpuPrimitive],
         written: &mut usize,
         dropped: &mut usize,
         remaining_pixels: &mut u64,
     ) {
-        let root = self.frame.find_paragraph(index);
-        let outer_clip = self.find_outer_clip(root, view_rect);
-        let LayoutNodeScratch {
-            y: root_y,
-            h: root_h,
-            cursor_x: origin_x,
-            cursor_y: origin_y,
-            clip_rect: clip,
-            ..
-        } = self.scratch[root];
-        let root_bottom = root_y + root_h;
-        let named_extent =
-            (self.frame.has_inline_kind(index, NAMED_FONT)).then(|| self.measure_font_extent(index, metrics));
-        let [pad_top, _, pad_bottom, _] = element.padding.map(i32::from);
         let border_sides = read_border_sides(&self.frame.ext_words, element);
         let blur = i32::from(element.shadow_blur);
         let overhang = i32::from(element.corner_radius.max(element.border_width.into())).max(blur);
-        let ParagraphLines {
-            spans,
-            fragments,
-            lines,
-            ..
-        } = &*self.paragraphs;
-        let shown = self.find_visible_fragments(index, origin_y, outer_clip.min_y, pad_bottom + blur);
-        let is_first_shown = shown.start == spans[index].first as usize;
-        let edge_padding =
-            |at: usize| (self.frame).sum_edge_padding(spans, at, fragments[at].node as usize, root, index);
-        let mut first = shown.start;
-        while first < shown.end {
-            let line_index = fragments[first].line;
-            let line = lines[line_index as usize];
-            let top = origin_y + line.top;
-            if top >= root_bottom || top - pad_top - blur >= outer_clip.max_y {
-                return;
-            }
-            let on_line = fragments[first..shown.end].iter();
-            let next = first + on_line.take_while(|fragment| fragment.line == line_index).count();
-            let [left, right] = [&fragments[first], &fragments[next - 1]];
-            // Inline groups without an explicit font size wrap the max ascent and descent of their own fragments on the
-            // line. Intermediate group fonts do not contribute.
-            let [ascent, descent] = named_extent.unwrap_or_else(|| {
-                (fragments[first..next].iter()).fold([i32::MIN; 2], |[ascent, descent], fragment| {
-                    let own = self.measure_font_or_box_extent(fragment.node as usize, root, metrics);
-                    [ascent.max(own[0]), descent.max(own[1])]
-                })
-            });
-            let baseline = origin_y + line.baseline;
-            let mut rect = ClipRect {
-                min_x: origin_x + left.x - edge_padding(first)[0],
-                min_y: baseline - ascent - pad_top,
-                max_x: origin_x + right.x + right.w + edge_padding(next - 1)[1],
-                max_y: baseline + descent + pad_bottom,
-            };
-            let is_flat = rect.is_empty();
-            let mut box_clip = ClipRect {
-                min_x: clip.min_x,
-                max_x: clip.max_x,
-                ..outer_clip
-            };
-            if top + line.h > root_bottom {
-                box_clip.max_y = box_clip.max_y.min(root_bottom);
-            }
-            if first > shown.start || !is_first_shown {
-                box_clip.min_x = box_clip.min_x.max(rect.min_x);
+        self.for_each_fragment_box(index, view_rect, blur, &mut |shown| {
+            let FragmentBox {
+                mut rect,
+                mut clip,
+                cuts: [cuts_left, cuts_right],
+                ..
+            } = shown;
+            if cuts_left {
+                clip.min_x = clip.min_x.max(rect.min_x);
                 rect.min_x -= overhang;
             }
-            if next < shown.end {
-                box_clip.max_x = box_clip.max_x.min(rect.max_x);
+            if cuts_right {
+                clip.max_x = clip.max_x.min(rect.max_x);
                 rect.max_x += overhang;
             }
-            first = next;
-            if is_flat || box_clip.intersect(rect.grow(blur)).is_empty() {
-                continue;
+            if clip.intersect(rect.grow(blur)).is_empty() {
+                return ControlFlow::Continue(());
             }
             if *written == out_primitives.len() || *remaining_pixels == 0 {
                 *dropped += 1;
-                continue;
+                return ControlFlow::Continue(());
             }
             let [w, h] = [rect.max_x - rect.min_x, rect.max_y - rect.min_y];
             let primitive = build_box_primitive(
@@ -585,13 +622,245 @@ impl LayoutSolver {
                 rect.min_y,
                 w,
                 h,
-                box_clip,
+                clip,
                 PRIM_KIND_BOX,
             );
             *remaining_pixels = remaining_pixels.saturating_sub(primitive.calculate_drawn_area());
             out_primitives[*written] = primitive;
             *written += 1;
+            ControlFlow::Continue(())
+        });
+    }
+
+    // Visits the painted box of a run or group on each line intersecting `area` (expanded vertically by `blur` plus
+    // descendant vertical padding `reach`), top to bottom, until `on_box` breaks. Horizontal clipping uses the paragraph
+    // box, and vertical clipping uses the outer clip clamped to the paragraph bottom when a fixed height cuts the line.
+    // Lines starting at or below the paragraph bottom are skipped along with their padding.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn for_each_fragment_box(
+        &self,
+        index: usize,
+        area: ClipRect,
+        blur: i32,
+        on_box: &mut dyn FnMut(FragmentBox) -> ControlFlow<()>,
+    ) {
+        let root = self.frame.find_paragraph(index);
+        let outer_clip = self.find_outer_clip(root, area).intersect(area);
+        let LayoutNodeScratch {
+            y: root_y,
+            h: root_h,
+            cursor_y: origin_y,
+            clip_rect: clip,
+            ..
+        } = self.scratch[root];
+        let root_bottom = root_y + root_h;
+        let ParagraphLines {
+            spans,
+            fragments,
+            lines,
+            ..
+        } = &*self.paragraphs;
+        let span = spans[index];
+        let [above, below] = span.reach.map(|pad| i32::from(pad) + blur);
+        let shown = self.find_visible_fragments(index, origin_y, outer_clip.min_y, below);
+        let mut first = shown.start;
+        while first < shown.end {
+            let line_index = fragments[first].line;
+            let line = lines[line_index as usize];
+            let top = origin_y + line.top;
+            if top >= root_bottom || top - above >= outer_clip.max_y {
+                return;
+            }
+            let on_line = fragments[first..shown.end].iter();
+            let next = first + on_line.take_while(|fragment| fragment.line == line_index).count();
+            let rect = self.build_fragments_rect(index, root, first..next);
+            let mut box_clip = ClipRect {
+                min_x: clip.min_x,
+                max_x: clip.max_x,
+                ..outer_clip
+            };
+            if top + line.h > root_bottom {
+                box_clip.max_y = box_clip.max_y.min(root_bottom);
+            }
+            if !rect.is_empty() {
+                #[cfg(test)]
+                self.paragraphs.visited_boxes.update(|count| count + 1);
+                let visited = on_box(FragmentBox {
+                    rect,
+                    clip: box_clip,
+                    line: line_index - fragments[span.first as usize].line,
+                    fragments: first..next,
+                    cuts: [first > span.first as usize, next < shown.end],
+                });
+                if visited.is_break() {
+                    return;
+                }
+            }
+            first = next;
         }
+    }
+
+    /// Returns the painted box `shown` of run or group `index` joined with the boxes of everything it holds on that line.
+    /// The focus ring surrounds it and top layers attach to it.
+    pub(super) fn measure_line_contents(&self, index: usize, shown: &FragmentBox) -> ClipRect {
+        let mut rect = shown.rect;
+        self.for_each_inner_box(index, shown.fragments.clone(), &mut |inner| rect = rect.union(inner));
+        rect
+    }
+
+    // Visits the boxes of inline boxes, runs, and nested groups inside `index` on the line slice `on_line`.
+    fn for_each_inner_box(&self, index: usize, on_line: Range<usize>, on_box: &mut dyn FnMut(ClipRect)) {
+        let root = self.frame.find_paragraph(index);
+        let ParagraphLines { spans, fragments, .. } = &*self.paragraphs;
+        for at in on_line.clone() {
+            let node = fragments[at].node as usize;
+            if self.frame.has_inline_kind(node, PARAGRAPH_BOX) {
+                on_box(self.build_fragments_rect(node, root, at..at + 1));
+            }
+            // A group containing an earlier fragment on this line was already visited there, along with its enclosing groups.
+            let starts_here = |holder: usize| at == on_line.start || spans[holder].first as usize == at;
+            let holders =
+                (self.frame.inline_ancestors(root, node)).take_while(|&holder| holder != index && starts_here(holder));
+            for holder in holders {
+                let end = on_line.end.min(spans[holder].end as usize);
+                on_box(self.build_fragments_rect(holder, root, at..end));
+            }
+        }
+    }
+
+    /// Returns the 0-based line offset of run or group `index` at `(x, y)` (hitting its painted box or any inner box on that
+    /// line), or `None` for non-run elements, misses, and points outside the View, which a drag can ask for.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn find_run_line_at(&self, index: usize, x: i32, y: i32) -> Option<u32> {
+        if !self.frame.has_inline_kind(index, PARAGRAPH_RUN) {
+            return None;
+        }
+        let LayoutNodeScratch {
+            y: node_y, h: node_h, ..
+        } = self.scratch[index];
+        let [pad_top, _, pad_bottom, _] = self.frame.elements()[index].padding.map(i32::from);
+        let [above, below] = self.paragraphs.spans[index].reach.map(i32::from);
+        let rows = node_y + pad_top - above..node_y + node_h - pad_bottom + below;
+        if !rows.contains(&y) || !self.solved_view_rect().contains(x, y) {
+            return None;
+        }
+        let mut found = None;
+        self.for_each_fragment_box(index, ClipRect::from_rect(x, y, 1, 1), 0, &mut |shown| {
+            if !shown.clip.contains(x, y) {
+                return ControlFlow::Continue(());
+            }
+            let mut is_hit = shown.rect.contains(x, y);
+            if !is_hit {
+                self.for_each_inner_box(index, shown.fragments, &mut |rect| is_hit |= rect.contains(x, y));
+            }
+            if !is_hit {
+                return ControlFlow::Continue(());
+            }
+            found = Some(shown.line);
+            ControlFlow::Break(())
+        });
+        found
+    }
+
+    /// Returns the anchor rect for a top layer attached to run or group `anchor`: the contents of the last visible line at
+    /// or before `line`, or otherwise of the first visible line. Returns `None` when no line is visible. Stops walking once
+    /// that line is settled.
+    // @SECURITY A place pass walks the lines of an anchor once for each line asked, since an app can hang 100,000 menus on
+    // one link
+    pub(super) fn find_anchor_line_rect(&mut self, anchor: usize, line: u32, view_rect: ClipRect) -> Option<ClipRect> {
+        let key = [anchor as u32, line];
+        if let Some(&rect) = self.paragraphs.anchor_rects.get(&key) {
+            return rect;
+        }
+        let mut found = None;
+        self.for_each_fragment_box(anchor, view_rect, 0, &mut |shown| {
+            let rect = self.measure_line_contents(anchor, &shown);
+            if !rect.intersect(shown.clip).is_empty() && (found.is_none() || shown.line <= line) {
+                found = Some(rect);
+            }
+            if found.is_some() && shown.line >= line {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        self.paragraphs.anchor_rects.insert(key, found);
+        found
+    }
+
+    /// Returns the run, inline box, or root with text nearest to `(x, y)` among visible fragments of `root` accepted by
+    /// `holds_text`. Ranks by vertical distance to the line first, then horizontal distance on that line. Above or below all
+    /// lines, picks the first fragment below or the last fragment above, matching plain-text drag clamping. With
+    /// `is_on_line`, the pointer lies on the line around `root`, so horizontal distance picks the fragment at any height.
+    pub(super) fn find_nearest_text_fragment(
+        &self,
+        root: usize,
+        x: i32,
+        y: i32,
+        is_on_line: bool,
+        holds_text: &dyn Fn(usize) -> bool,
+    ) -> Option<SelectableText> {
+        let LayoutNodeScratch {
+            cursor_x: origin_x,
+            cursor_y: origin_y,
+            clip_rect: clip,
+            ..
+        } = self.solved_nodes()[root];
+        let ParagraphLines { fragments, lines, .. } = &*self.paragraphs;
+        // The gap under the last line in sight ends at the edge that cuts the paragraph
+        let find_bottom = |line: u32| {
+            let InlineLine { top, h, .. } = lines[line as usize];
+            (origin_y + self.find_line_hit_bottom(root, line)).min(clip.max_y.max(origin_y + top + h))
+        };
+        self.find_visible_fragments(root, origin_y, clip.min_y, 0)
+            .take_while(|&at| origin_y + lines[fragments[at].line as usize].top < clip.max_y)
+            .filter(|&at| holds_text(fragments[at].node as usize))
+            .min_by_key(|&at| {
+                let Fragment { line, x: left, w, .. } = fragments[at];
+                let top = origin_y + lines[line as usize].top;
+                let bottom = find_bottom(line);
+                let left = origin_x + left;
+                let distance = (top - y).max(y - bottom + 1).max(0);
+                if is_on_line || distance == 0 {
+                    (distance, i64::from((left - x).max(x - left - w + 1).max(0)))
+                } else if y < top {
+                    (distance, at as i64)
+                } else {
+                    (distance, -(at as i64))
+                }
+            })
+            .map(|at| {
+                let Fragment { node, line, .. } = fragments[at];
+                SelectableText {
+                    index: node as usize,
+                    is_on_line: (origin_y + lines[line as usize].top..find_bottom(line)).contains(&y),
+                }
+            })
+    }
+
+    /// Returns whether `index` continues the inline flow of `previous` in the same paragraph so copy concatenates them
+    /// without inserting a separator. Texts inside the same inline box or separated by an overlay return `false`, as do
+    /// texts nested deeper than `MAX_FLOW_CLIMB` containers between them.
+    pub(super) fn shares_paragraph_flow(&self, previous: usize, index: usize) -> bool {
+        let elements = self.frame.elements();
+        let [mut left, mut right] = [previous, index];
+        if self.frame.inline_kinds.is_empty() {
+            return false;
+        }
+        for _ in 0..MAX_FLOW_CLIMB {
+            if left == right {
+                return self.frame.has_inline_kind(left, PARAGRAPH_FLOW);
+            }
+            let deeper = if left > right { &mut left } else { &mut right };
+            let element = &elements[*deeper];
+            if is_overlay(element.layout_flags) {
+                return false;
+            }
+            *deeper = element.parent_index as usize;
+        }
+        false
     }
 
     fn find_outer_clip(&self, root: usize, view_rect: ClipRect) -> ClipRect {
@@ -643,17 +912,68 @@ impl LayoutSolver {
         }
     }
 
-    fn measure_font_extent(&self, index: usize, metrics: &mut impl FontMetrics) -> [i32; 2] {
-        let size = self.find_text_size(index, metrics);
-        [size.ascent(), size.line_height() - size.ascent()]
+    // Returns the painted box of a run or group across `on_line`, or of the inline box named by `on_line`.
+    fn build_fragments_rect(&self, index: usize, root: usize, on_line: Range<usize>) -> ClipRect {
+        let ParagraphLines {
+            spans,
+            fragments,
+            lines,
+            ..
+        } = &*self.paragraphs;
+        let LayoutNodeScratch { cursor_x, cursor_y, .. } = self.scratch[root];
+        let [first, last] = [on_line.start, on_line.end - 1];
+        let [left, right] = [&fragments[first], &fragments[last]];
+        let baseline = cursor_y + lines[left.line as usize].baseline;
+        if self.frame.has_inline_kind(index, PARAGRAPH_BOX) {
+            // A top layer is placed before the boxes after it, so the rect comes from the line and the offset of the box
+            let h = self.scratch[index].h;
+            let place = [cursor_x + left.x, baseline - self.baselines[index]];
+            let [x, y] = self.add_flow_offset(index, place);
+            return ClipRect::from_rect(x, y, left.w, h);
+        }
+        // Inline groups without an explicit font size wrap the max ascent and descent of their own fragments on the line.
+        // Intermediate group fonts do not contribute.
+        let [ascent, descent] = if self.frame.has_inline_kind(index, NAMED_FONT) {
+            spans[index].extent.map(i32::from)
+        } else {
+            (fragments[on_line].iter()).fold([i32::MIN; 2], |[ascent, descent], fragment| {
+                let own = self.find_fragment_extent(fragment.node as usize, root);
+                [ascent.max(own[0]), descent.max(own[1])]
+            })
+        };
+        let edge_padding =
+            |at: usize| (self.frame).sum_edge_padding(spans, at, fragments[at].node as usize, root, index);
+        let [pad_top, _, pad_bottom, _] = self.frame.elements()[index].padding.map(i32::from);
+        ClipRect {
+            min_x: cursor_x + left.x - edge_padding(first)[0],
+            min_y: baseline - ascent - pad_top,
+            max_x: cursor_x + right.x + right.w + edge_padding(last)[1],
+            max_y: baseline + descent + pad_bottom,
+        }
     }
 
-    fn measure_font_or_box_extent(&self, node: usize, root: usize, metrics: &mut impl FontMetrics) -> [i32; 2] {
+    fn find_fragment_extent(&self, node: usize, root: usize) -> [i32; 2] {
         if node != root && self.frame.has_inline_kind(node, PARAGRAPH_BOX) {
             let baseline = self.baselines[node];
             return [baseline, self.scratch[node].h - baseline];
         }
-        self.measure_font_extent(node, metrics)
+        self.paragraphs.spans[node].extent.map(i32::from)
+    }
+
+    // Hit-test bottom of `line` relative to `root`'s content box. The gap between consecutive lines belongs to the upper
+    // line.
+    fn find_line_hit_bottom(&self, root: usize, line: u32) -> i32 {
+        let ParagraphLines {
+            spans,
+            fragments,
+            lines,
+            ..
+        } = &*self.paragraphs;
+        if line < fragments[spans[root].end as usize - 1].line {
+            lines[line as usize + 1].top
+        } else {
+            lines[line as usize].top + lines[line as usize].h
+        }
     }
 
     // Pass 3 visits the root after its children, so all inline box sizes and baselines are already final.
@@ -694,9 +1014,7 @@ impl LayoutSolver {
             extent_parent: usize::MAX,
             parent_extent: [i32::MIN; 2],
         };
-        if element.text_len > 0 {
-            breaker.add_run(root, metrics);
-        }
+        breaker.add_own_text(root, element.text_len > 0, metrics);
         let mut step = InlineStep::Open(root);
         loop {
             step = next_inline_step(&self.frame, &self.intrinsic, step);
@@ -704,7 +1022,7 @@ impl LayoutSolver {
                 InlineStep::Close(index) if index == root => break,
                 InlineStep::Open(index) => breaker.open_inline(index, &self.intrinsic[index], metrics),
                 InlineStep::Close(index) => breaker.close_inline(index),
-                InlineStep::Box(index) => breaker.add_box(index, metrics),
+                InlineStep::Box(index) => breaker.add_box(index),
             }
         }
         if !breaker.pieces.is_empty() {
@@ -748,7 +1066,6 @@ struct Piece {
     ascent  : i32,
     descent : i32,
     pen     : i64,
-    end_pen : i64,
 }
 
 // Cursor within a paragraph's piece list, with cumulative 26.6 pens excluding inline padding.
@@ -847,19 +1164,25 @@ impl LineBreaker<'_> {
         let element = &self.frame.elements()[index];
         self.spans[index] = InlineSpan {
             x: UNPLACED,
+            reach: [element.padding[0], element.padding[2]],
             ..InlineSpan::default()
         };
         self.pending_pad += i64::from(element.padding[3]) << 6;
         self.pending_count += 1;
-        if element.text_len > 0 || node.first_child == 0 {
-            self.add_run(index, metrics);
-        }
+        self.add_own_text(index, element.text_len > 0 || node.first_child == 0, metrics);
     }
 
     // Right padding attaches to the preceding character and can push that word onto the next line. Empty nodes drop
     // their padding, and nodes ending on an earlier line receive their right padding in `place_line`.
     fn close_inline(&mut self, index: usize) {
-        let [_, right, _, left] = self.frame.elements()[index].padding.map(|pad| i64::from(pad) << 6);
+        let element = &self.frame.elements()[index];
+        let holder = element.parent_index as usize;
+        let [above, below] = self.spans[index].reach;
+        if (above | below) != 0 && holder != self.root {
+            let reach = &mut self.spans[holder].reach;
+            *reach = [reach[0].max(above), reach[1].max(below)];
+        }
+        let [_, right, _, left] = element.padding.map(|pad| i64::from(pad) << 6);
         if self.pending_count > 0 {
             self.pending_count -= 1;
             self.pending_pad -= left;
@@ -875,11 +1198,11 @@ impl LineBreaker<'_> {
         }
     }
 
-    fn add_box(&mut self, index: usize, metrics: &mut impl FontMetrics) {
+    fn add_box(&mut self, index: usize) {
         self.spans[index].x = UNPLACED;
         let LayoutNodeScratch { w, h, .. } = self.nodes[index];
         let baseline = self.baselines[index];
-        self.read_parent_fonts(index, metrics);
+        self.read_parent_fonts(index);
         self.start_piece(index, [baseline, h - baseline]);
         let advance = i64::from(w) << 6;
         self.break_if_overflows(0, advance);
@@ -887,11 +1210,23 @@ impl LineBreaker<'_> {
         self.end_piece(0);
     }
 
-    fn add_run(&mut self, index: usize, metrics: &mut impl FontMetrics) {
+    // Records font extent for runs and groups with an explicit font size, then breaks `index`'s own text when `is_run`.
+    // Groups without an explicit font size derive their height from their fragments.
+    // @PERF Inlined into both callers. Keeping it out of line slowed the 1 MB page solve by 1 %.
+    #[inline(always)]
+    fn add_own_text(&mut self, index: usize, is_run: bool, metrics: &mut impl FontMetrics) {
+        if !is_run && !self.frame.has_inline_kind(index, NAMED_FONT) {
+            return;
+        }
         let frame = self.frame;
-        self.read_parent_fonts(index, metrics);
         let size = frame.find_text_size(index, metrics);
-        self.start_piece(index, [size.ascent(), size.line_height() - size.ascent()]);
+        let extent = [size.ascent(), size.line_height() - size.ascent()];
+        self.spans[index].extent = extent.map(|px| px as u16);
+        if !is_run {
+            return;
+        }
+        self.read_parent_fonts(index);
+        self.start_piece(index, extent);
         let start = frame.snap_text_offsets[index] as usize;
         let text = &frame.text_scratch[start..start + frame.elements()[index].text_len as usize];
         self.scan_run(text, size);
@@ -915,20 +1250,19 @@ impl LineBreaker<'_> {
             ascent: ascent.max(self.parent_extent[0]),
             descent: descent.max(self.parent_extent[1]),
             pen: self.pen,
-            end_pen: self.pen,
         });
     }
 
     fn end_piece(&mut self, end: usize) {
         if let Some(piece) = self.pieces.last_mut() {
             piece.end = end as u32;
-            piece.end_pen = self.pen;
         }
     }
 
     // Stores in `parent_extent` the ascent and descent that the groups around `node` and the paragraph root carrying
     // `NAMED_FONT` ask of its line. Siblings share them, so a paragraph reads them again only for another parent.
-    fn read_parent_fonts(&mut self, node: usize, metrics: &mut impl FontMetrics) {
+    #[inline(always)]
+    fn read_parent_fonts(&mut self, node: usize) {
         if node == self.root {
             return;
         }
@@ -941,12 +1275,9 @@ impl LineBreaker<'_> {
         let mut at = parent;
         loop {
             if self.frame.has_inline_kind(at, NAMED_FONT) {
-                let size = self.frame.find_text_size(at, metrics);
                 let [ascent, descent] = self.parent_extent;
-                self.parent_extent = [
-                    ascent.max(size.ascent()),
-                    descent.max(size.line_height() - size.ascent()),
-                ];
+                let named = self.spans[at].extent.map(i32::from);
+                self.parent_extent = [ascent.max(named[0]), descent.max(named[1])];
             }
             if at == self.root {
                 return;
@@ -955,6 +1286,9 @@ impl LineBreaker<'_> {
         }
     }
 
+    // @PERF Kept out of line so the per-character loop in `scan_fitting` avoids extra stack spills. Inlining into
+    // `add_own_text` slowed the 1 MB page solve by 10 %.
+    #[inline(never)]
     fn scan_run(&mut self, text: &str, size: &mut impl SizeMetrics) {
         let bytes = text.as_bytes();
         let mut cur = 0;
@@ -1095,7 +1429,9 @@ impl LineBreaker<'_> {
             let [to, end_pen] = if at == end.piece {
                 [end.byte.into(), end.pen]
             } else {
-                [piece.end.into(), piece.end_pen]
+                // The pen moves only inside a piece, so a piece ends where the next one starts
+                let end_pen = self.pieces.get(at + 1).map_or(end.pen, |next| next.pen);
+                [piece.end.into(), end_pen]
             };
             let is_box = self.is_box(piece.node as usize);
             let is_drawn = to > from || (at < end.piece && is_box);
@@ -1235,12 +1571,7 @@ impl LineBreaker<'_> {
                     max_y: line.top + line.h + pad_bottom,
                 };
                 if span.x != UNPLACED {
-                    rect = ClipRect {
-                        min_x: rect.min_x.min(span.x),
-                        min_y: span.y,
-                        max_x: rect.max_x.max(span.x + holder_node.w),
-                        max_y: rect.max_y,
-                    };
+                    rect = rect.union(ClipRect::from_rect(span.x, span.y, holder_node.w, holder_node.h));
                 }
                 [span.x, span.y] = [rect.min_x, rect.min_y];
                 holder_node.w = (rect.max_x - rect.min_x).min(MAX_PX);

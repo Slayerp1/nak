@@ -51,7 +51,7 @@ use crate::scale::{
 };
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
 use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState};
-use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection, find_unit_range};
+use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection};
 use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
 use crate::update::{TrustedKeys, UpdatePolicy, Updater, build_release_source, read_unix_secs};
@@ -3279,6 +3279,7 @@ impl Shell {
             index: anchor,
             id: 0,
             is_cut_text: false,
+            line: 0,
         }));
         let solved = self.cut_tooltip_solver.solve(
             view_rects[view_index],
@@ -5162,6 +5163,7 @@ impl Shell {
                 index: tooltip.index,
                 id: tooltip.id,
                 is_cut_text: false,
+                line: 0,
             })
         });
         let pointer_view = if has_pointer && shell_trigger.is_none() {
@@ -5417,9 +5419,7 @@ impl Shell {
             return false;
         };
         let target = if hit.is_on_line {
-            let text = solver.element_text(hit.pos.element_index);
-            let range = find_unit_range(text, hit.pos.byte_offset, unit);
-            [range.start, range.end].map(|byte_offset| TextPos { byte_offset, ..hit.pos })
+            solver.find_unit_positions(hit.pos, unit)
         } else {
             [hit.pos; 2]
         };

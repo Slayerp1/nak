@@ -23,12 +23,16 @@ pub struct TooltipState {
 }
 
 impl TooltipState {
-    /// Takes the trigger under the pointer or the keyboard focus at `now`.
+    /// Updates the active trigger under the pointer or keyboard focus at `now`. Once shown, a tooltip stays anchored to its
+    /// line while the pointer moves across other lines of the same trigger.
     pub fn track(&mut self, trigger: Option<TooltipTrigger>, now: Instant) -> bool {
         if is_same(trigger, self.hovered) {
             // The same trigger at another index of a new frame keeps the index fresh
             if is_same(trigger, self.shown) {
-                self.shown = trigger;
+                self.shown = (self.shown.zip(trigger)).map(|(shown, trigger)| TooltipTrigger {
+                    line: shown.line,
+                    ..trigger
+                });
             }
             self.hovered = trigger;
             return false;
@@ -110,11 +114,13 @@ mod tests {
         index: 3,
         id: 30,
         is_cut_text: false,
+        line: 0,
     };
     const OPEN: TooltipTrigger = TooltipTrigger {
         index: 5,
         id: 50,
         is_cut_text: false,
+        line: 0,
     };
 
     #[test]
@@ -178,9 +184,24 @@ mod tests {
             index: 4,
             id: 0,
             is_cut_text: true,
+            line: 0,
         };
         tooltips.track(Some(text), start + TOOLTIP_DELAY * 3);
         assert!(!tooltips.track(Some(text), start + TOOLTIP_DELAY * 4));
         assert!(tooltips.track(Some(TooltipTrigger { index: 7, ..text }), start + TOOLTIP_DELAY * 4));
+    }
+
+    // Catches a tooltip showing on the entry line after moving during its delay, or jumping to a new line once shown.
+    #[test]
+    fn a_tooltip_shows_on_the_line_the_pointer_rests_on_and_stays_there() {
+        let start = Instant::now();
+        let on_line = |line: u32| Some(TooltipTrigger { line, ..SAVE });
+        let mut tooltips = TooltipState::default();
+        tooltips.track(on_line(0), start);
+        assert!(!tooltips.track(on_line(1), start + TOOLTIP_DELAY / 2));
+        assert!(tooltips.advance(start + TOOLTIP_DELAY));
+        assert_eq!(tooltips.shown(), on_line(1));
+        assert!(!tooltips.track(on_line(0), start + TOOLTIP_DELAY * 2));
+        assert_eq!(tooltips.shown(), on_line(1));
     }
 }

@@ -3974,15 +3974,16 @@ impl View {
         );
         // @PERF The View writes the ring after the solve, so the solver and the emit of every element keep their body
         // and their state as they were before the focus of the keyboard
-        let ring = (self.focus_ring_index).and_then(|index| self.solver.build_focus_ring(index, key.view_rect));
-        if let Some(ring) = ring.filter(|_| !out_primitives.is_empty()) {
-            match (out_primitives.get_mut(solved.emitted_primitives)).filter(|_| !solved.is_past_pixel_budget) {
-                Some(slot) => {
+        if let Some(index) = self.focus_ring_index.filter(|_| !out_primitives.is_empty()) {
+            self.solver.for_each_focus_ring(index, key.view_rect, &mut |ring| {
+                let slot = out_primitives.get_mut(solved.emitted_primitives);
+                if let Some(slot) = slot.filter(|_| !solved.is_past_pixel_budget) {
                     *slot = ring;
                     solved.emitted_primitives += 1;
+                } else {
+                    solved.dropped_primitives += 1;
                 }
-                None => solved.dropped_primitives += 1,
-            }
+            });
         }
         if solved.is_past_pixel_budget && !self.has_passed_pixel_budget {
             self.has_passed_pixel_budget = true;

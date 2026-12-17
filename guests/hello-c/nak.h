@@ -121,7 +121,15 @@
 #define NAK_ROLE_LISTBOX                 17u
 #define NAK_ROLE_OPTION                  18u
 #define NAK_ROLE_TOOLTIP                 19u
-#define NAK_MAX_ROLE                     19u
+#define NAK_ROLE_TABLE                   20u
+#define NAK_ROLE_ROW                     21u
+#define NAK_ROLE_COLUMN_HEADER           22u
+#define NAK_ROLE_CELL                    23u
+#define NAK_ROLE_LIST                    24u
+#define NAK_ROLE_LIST_ITEM               25u
+#define NAK_ROLE_QUOTE                   26u
+#define NAK_ROLE_CODE                    27u
+#define NAK_MAX_ROLE                     27u
 #define NAK_DIR_MASK                     3u
 #define NAK_DIR_INHERIT                  0u
 #define NAK_DIR_LTR                      1u
@@ -130,7 +138,10 @@
 #define NAK_HEADING_LEVEL_SHIFT          2u
 #define NAK_HEADING_LEVEL_MASK           28u
 #define NAK_MAX_HEADING_LEVEL            6u
-#define NAK_DIR_AND_LEVEL_RESERVED_BITS  224u
+#define NAK_ALIGN_SIDE_MASK              96u
+#define NAK_ALIGN_SIDE_LEFT              32u
+#define NAK_ALIGN_SIDE_RIGHT             64u
+#define NAK_DIR_LEVEL_SIDE_RESERVED_BITS 128u
 #define NAK_A11Y_DISABLED                1u
 #define NAK_A11Y_TOGGLED                 2u
 #define NAK_A11Y_SELECTED                4u
@@ -558,7 +569,7 @@ typedef struct __attribute__((aligned(8))) NakUiElement {
     uint8_t shadow_blur;
     uint32_t ext_index;
     uint8_t role;
-    uint8_t dir_and_level;
+    uint8_t dir_level_side;
     uint16_t a11y_flags;
 } NakUiElement;
 
@@ -748,28 +759,28 @@ NAK_CHECK(FrameContext_wall_clock_ms,      offsetof(NakFrameContext, wall_clock_
 NAK_CHECK(FrameContext_host_input_bytes,   offsetof(NakFrameContext, host_input_bytes)   == 248);
 NAK_CHECK(FrameContext_reserved_in,        offsetof(NakFrameContext, reserved_in)        == 252);
 
-NAK_CHECK(UiElement_size,          sizeof(NakUiElement)                  == 64);
-NAK_CHECK(UiElement_align,         __alignof__(NakUiElement)             == 8);
-NAK_CHECK(UiElement_id,            offsetof(NakUiElement, id)            == 0);
-NAK_CHECK(UiElement_parent_index,  offsetof(NakUiElement, parent_index)  == 8);
-NAK_CHECK(UiElement_layout_flags,  offsetof(NakUiElement, layout_flags)  == 12);
-NAK_CHECK(UiElement_text_offset,   offsetof(NakUiElement, text_offset)   == 16);
-NAK_CHECK(UiElement_text_len,      offsetof(NakUiElement, text_len)      == 20);
-NAK_CHECK(UiElement_width,         offsetof(NakUiElement, width)         == 24);
-NAK_CHECK(UiElement_height,        offsetof(NakUiElement, height)        == 26);
-NAK_CHECK(UiElement_padding,       offsetof(NakUiElement, padding)       == 28);
-NAK_CHECK(UiElement_font_size,     offsetof(NakUiElement, font_size)     == 36);
-NAK_CHECK(UiElement_gap,           offsetof(NakUiElement, gap)           == 38);
-NAK_CHECK(UiElement_bg_color,      offsetof(NakUiElement, bg_color)      == 40);
-NAK_CHECK(UiElement_border_color,  offsetof(NakUiElement, border_color)  == 44);
-NAK_CHECK(UiElement_text_color,    offsetof(NakUiElement, text_color)    == 48);
-NAK_CHECK(UiElement_corner_radius, offsetof(NakUiElement, corner_radius) == 52);
-NAK_CHECK(UiElement_border_width,  offsetof(NakUiElement, border_width)  == 54);
-NAK_CHECK(UiElement_shadow_blur,   offsetof(NakUiElement, shadow_blur)   == 55);
-NAK_CHECK(UiElement_ext_index,     offsetof(NakUiElement, ext_index)     == 56);
-NAK_CHECK(UiElement_role,          offsetof(NakUiElement, role)          == 60);
-NAK_CHECK(UiElement_dir_and_level, offsetof(NakUiElement, dir_and_level) == 61);
-NAK_CHECK(UiElement_a11y_flags,    offsetof(NakUiElement, a11y_flags)    == 62);
+NAK_CHECK(UiElement_size,           sizeof(NakUiElement)                   == 64);
+NAK_CHECK(UiElement_align,          __alignof__(NakUiElement)              == 8);
+NAK_CHECK(UiElement_id,             offsetof(NakUiElement, id)             == 0);
+NAK_CHECK(UiElement_parent_index,   offsetof(NakUiElement, parent_index)   == 8);
+NAK_CHECK(UiElement_layout_flags,   offsetof(NakUiElement, layout_flags)   == 12);
+NAK_CHECK(UiElement_text_offset,    offsetof(NakUiElement, text_offset)    == 16);
+NAK_CHECK(UiElement_text_len,       offsetof(NakUiElement, text_len)       == 20);
+NAK_CHECK(UiElement_width,          offsetof(NakUiElement, width)          == 24);
+NAK_CHECK(UiElement_height,         offsetof(NakUiElement, height)         == 26);
+NAK_CHECK(UiElement_padding,        offsetof(NakUiElement, padding)        == 28);
+NAK_CHECK(UiElement_font_size,      offsetof(NakUiElement, font_size)      == 36);
+NAK_CHECK(UiElement_gap,            offsetof(NakUiElement, gap)            == 38);
+NAK_CHECK(UiElement_bg_color,       offsetof(NakUiElement, bg_color)       == 40);
+NAK_CHECK(UiElement_border_color,   offsetof(NakUiElement, border_color)   == 44);
+NAK_CHECK(UiElement_text_color,     offsetof(NakUiElement, text_color)     == 48);
+NAK_CHECK(UiElement_corner_radius,  offsetof(NakUiElement, corner_radius)  == 52);
+NAK_CHECK(UiElement_border_width,   offsetof(NakUiElement, border_width)   == 54);
+NAK_CHECK(UiElement_shadow_blur,    offsetof(NakUiElement, shadow_blur)    == 55);
+NAK_CHECK(UiElement_ext_index,      offsetof(NakUiElement, ext_index)      == 56);
+NAK_CHECK(UiElement_role,           offsetof(NakUiElement, role)           == 60);
+NAK_CHECK(UiElement_dir_level_side, offsetof(NakUiElement, dir_level_side) == 61);
+NAK_CHECK(UiElement_a11y_flags,     offsetof(NakUiElement, a11y_flags)     == 62);
 
 NAK_CHECK(TextSplice_size,         sizeof(NakTextSplice)                 == 24);
 NAK_CHECK(TextSplice_align,        __alignof__(NakTextSplice)            == 8);

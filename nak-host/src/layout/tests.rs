@@ -25,10 +25,11 @@ use crate::text_edit::TextEdit;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
     A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
-    BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, EXT_IMAGE_BLOCK_WORDS, EXT_LINK,
-    EXT_LINK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS,
-    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
-    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, TEXT_INPUT_HEADER_BYTES, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
+    BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, DIR_LTR, EXT_IMAGE_BLOCK_WORDS,
+    EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN,
+    MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_HEADING, ROLE_IMAGE,
+    ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, TEXT_INPUT_HEADER_BYTES,
+    WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, calculate_max_watch_entries};
 use nak_abi::icon;
@@ -1184,6 +1185,18 @@ fn calculate_center(solver: &LayoutSolver, index: usize) -> [i32; 2] {
     [rect.x + rect.w / 2, rect.y + rect.h / 2]
 }
 
+fn collect_focus_rings(solver: &LayoutSolver, index: usize, view_rect: ClipRect) -> Vec<GpuPrimitive> {
+    let mut rings = Vec::new();
+    solver.for_each_focus_ring(index, view_rect, &mut |ring| rings.push(ring));
+    rings
+}
+
+fn find_focus_ring(solver: &LayoutSolver, index: usize, view_rect: ClipRect) -> Option<GpuPrimitive> {
+    let rings = collect_focus_rings(solver, index, view_rect);
+    assert!(rings.len() <= 1, "element {index} has {} rings", rings.len());
+    rings.first().copied()
+}
+
 pub(crate) fn find_element(solver: &LayoutSolver, id: u64) -> usize {
     let elements = solver.elements();
     elements.iter().position(|element| element.id == id).unwrap()
@@ -2228,10 +2241,6 @@ fn each_refusal_of_a_request_a_field_or_an_ext_record_names_its_one_cause() {
             "the EXT_IMAGE block of element 4 reads a path and has the size word 0x00010000, with one side 0 and the other above 0",
         ),
         (
-            ext(ExtRefusal::ImageReservedWord { word: 2, value: 1 }),
-            "the EXT_IMAGE block of element 4 has word 2 0x00000001, a reserved word that stays 0",
-        ),
-        (
             ext(ExtRefusal::PermilleWithoutOffset { is_y: false }),
             "the ext record of element 4 sets EXT_OFFSET_X_PERMILLE without an EXT_OFFSET block",
         ),
@@ -2784,7 +2793,7 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     arena.capture(&mut solver, &page, 0).unwrap();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     let viewport = ClipRect::from_viewport(0, 0, 800, 600);
-    assert_eq!(solver.build_focus_ring(4, viewport), None);
+    assert_eq!(find_focus_ring(&solver, 4, viewport), None);
     let solved = solver.solve(
         viewport,
         &ScrollStates::default(),
@@ -2798,12 +2807,12 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     );
     assert_eq!(solved.emitted_primitives, 0);
     let link = solver.node_rect(4);
-    let ring = solver.build_focus_ring(4, viewport).unwrap();
+    let ring = find_focus_ring(&solver, 4, viewport).unwrap();
     assert_eq!(ring.pos, [link.x as f32 - 4.0, link.y as f32 - 4.0]);
     assert_eq!(ring.size, [link.w as f32 + 8.0, link.h as f32 + 8.0]);
     assert_eq!([ring.bg_color, ring.border_color], [0, Theme::MOCHA.primary]);
     let outside = ClipRect::from_viewport(0, 600, 800, 600);
-    assert_eq!(solver.build_focus_ring(4, outside), None);
+    assert_eq!(find_focus_ring(&solver, 4, outside), None);
 }
 
 // Catches a radio group that gets more than one Tab stop, drops a focused-but-not-yet-toggled radio back to the start of
@@ -2981,14 +2990,14 @@ fn the_focus_ring_keeps_to_the_edges_an_ancestor_cuts() {
         ClipRect::from_rect(rect.x - 4, rect.y - 4, rect.w + 8, rect.h + 8)
     };
 
-    let in_row = solver.build_focus_ring(2, viewport).unwrap();
+    let in_row = find_focus_ring(&solver, 2, viewport).unwrap();
     let bounds = ring_bounds(2);
     assert_eq!(
         [in_row.clip_min_xy, in_row.clip_max_xy],
         [bounds.pack_min(), bounds.pack_max()]
     );
 
-    let cut = solver.build_focus_ring(4, viewport).unwrap();
+    let cut = find_focus_ring(&solver, 4, viewport).unwrap();
     let parent = solver.node_rect(3);
     let bounds = ring_bounds(4);
     let expected = ClipRect {
@@ -3001,7 +3010,7 @@ fn the_focus_ring_keeps_to_the_edges_an_ancestor_cuts() {
         [expected.pack_min(), expected.pack_max()]
     );
 
-    assert_eq!(solver.build_focus_ring(5, viewport), None);
+    assert_eq!(find_focus_ring(&solver, 5, viewport), None);
 }
 
 // Catches a Pass 0 that accepts a frame whose last text ends inside a character, that drops the line breaks of a
@@ -6727,6 +6736,7 @@ fn a_pending_path_slot_in_a_hover_layer_is_wanted_only_while_its_tooltip_shows()
         index: 1,
         id: CARD,
         is_cut_text: false,
+        line: 0,
     }));
     assert_eq!(read_wanted_paths(&mut solver), [0]);
 }
@@ -7508,7 +7518,7 @@ fn a_clip_past_the_range_of_the_shader_stops_at_its_ends() {
     for prim in &prims[..solved.emitted_primitives] {
         assert_eq!([prim.clip_min_xy, prim.clip_max_xy], ends);
     }
-    let ring = solver.build_focus_ring(1, view).expect("the text draws a focus ring");
+    let ring = find_focus_ring(&solver, 1, view).expect("the text draws a focus ring");
     assert_eq!([ring.clip_min_xy, ring.clip_max_xy], ends);
 }
 
@@ -8303,6 +8313,7 @@ fn a_text_input_and_a_top_layer_take_the_pointer_by_their_kind_and_a_hover_layer
         index: 1,
         id: CARD,
         is_cut_text: false,
+        line: 0,
     }));
     solve_in_view_at(&mut solver, &ScrollStates::default());
     let on_tooltip = calculate_center(&solver, 2);
@@ -9000,7 +9011,7 @@ fn pass0_reports_the_first_refused_element_after_a_sized_one() {
         Err(LayoutError::UnsupportedSemantics {
             index: 2,
             role: MAX_ROLE + 1,
-            dir_and_level: 0,
+            dir_level_side: 0,
             a11y_flags: 0,
         }),
         "a role past the last one after a sized element"
@@ -10829,7 +10840,7 @@ fn the_caret_the_preedit_line_and_the_focus_ring_widen_with_the_scale() {
         let pad_w = i32::from(element.padding[1]) + i32::from(element.padding[3]);
         assert_eq!(solver.node_rect(field).w, text_w + line_px + pad_w, "{scale_permille}");
         let rect = solver.node_rect(button);
-        let ring = solver.build_focus_ring(button, viewport).unwrap();
+        let ring = find_focus_ring(&solver, button, viewport).unwrap();
         assert_eq!(ring.border_width_and_sides, ring_w as u32, "{scale_permille}");
         assert_eq!(ring.pos, [(rect.x - reach) as f32, (rect.y - reach) as f32]);
     }
@@ -12909,6 +12920,18 @@ fn each_refusal_prints_its_sentence_and_a_valid_frame_keeps_its_scroll_records_i
                 len: 7,
             },
             "the 7 bytes of the link target of element 4 at 0x00003000 lie outside the readable memory of the guest",
+        ),
+        (
+            LayoutError::AltSliceOutOfBounds {
+                index: 5,
+                offset: 0x4000,
+                len: 9,
+            },
+            "the 9 bytes of the alt text of element 5 at 0x00004000 lie outside the readable memory of the guest",
+        ),
+        (
+            LayoutError::InvalidAltUtf8 { index: 5 },
+            "the alt text of element 5 is not valid UTF-8",
         ),
     ];
     for (error, sentence) in sentences {
@@ -16005,3 +16028,207 @@ fn flow_offset_subtree_is_skipped_by_scroll_anchoring_even_after_starting_to_mov
 }
 
 mod widgets;
+
+// Solves `elements` in a 400 by 300 px View and returns every element rect and emitted primitive.
+fn solve_captured(arena: &mut TestArena, elements: &[UiElement]) -> (Vec<[i32; 4]>, Vec<GpuPrimitive>) {
+    let mut solver = LayoutSolver::new();
+    arena.capture(&mut solver, elements, 0).unwrap();
+    let (solved, mut prims) = solve_in_view_at(&mut solver, &ScrollStates::default());
+    prims.truncate(solved.emitted_primitives);
+    let rects = (0..elements.len()).map(|index| {
+        let NodeRect { x, y, w, h } = solver.node_rect(index);
+        [x, y, w, h]
+    });
+    (rects.collect(), prims)
+}
+
+// Catches a side writing to the vertical axis, losing to horizontal alignment, or being ignored by children, text, or
+// paragraph lines in any container mode.
+#[test]
+fn a_side_takes_the_place_of_the_horizontal_alignment_in_every_container_mode() {
+    const TEXT: &[u8] = b"some words that wrap over a few lines of their box";
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, TEXT);
+    for mode in CONTAINER_COL..=CONTAINER_PARAGRAPH {
+        let [horizontal, vertical] = if mode == CONTAINER_COL {
+            [CROSS_ALIGN_SHIFT, MAIN_ALIGN_SHIFT]
+        } else {
+            [MAIN_ALIGN_SHIFT, CROSS_ALIGN_SHIFT]
+        };
+        for has_text in [false, true] {
+            let mut solve = |align: u32, side: u8| {
+                let holder = UiElement {
+                    parent_index: 0,
+                    layout_flags: mode | align << horizontal | ALIGN_CENTER << vertical | LAYOUT_TEXT_WRAP,
+                    width: 200,
+                    height: 200,
+                    text_offset: rodata,
+                    text_len: if has_text { TEXT.len() as u32 } else { 0 },
+                    text_color: HOST_TEXT_COLOR,
+                    dir_level_side: side,
+                    ..UiElement::default()
+                };
+                let child = |width: u16| UiElement {
+                    parent_index: 1,
+                    width,
+                    height: 20,
+                    bg_color: HOST_ROOT_BG,
+                    ..UiElement::default()
+                };
+                let children = if has_text && mode != CONTAINER_PARAGRAPH { 0 } else { 2 };
+                let mut elements = vec![build_column_root(), holder];
+                elements.extend([30, 50].into_iter().take(children).map(child));
+                solve_captured(&mut arena, &elements)
+            };
+            let [left, right] = [ALIGN_START, ALIGN_END].map(|align| solve(align, 0));
+            for align in [ALIGN_START, ALIGN_CENTER, ALIGN_END] {
+                assert!(
+                    solve(align, ALIGN_SIDE_LEFT) == left,
+                    "mode {mode}, text {has_text}, {align}"
+                );
+                assert!(
+                    solve(align, ALIGN_SIDE_RIGHT) == right,
+                    "mode {mode}, text {has_text}, {align}"
+                );
+            }
+            assert!(left != right, "mode {mode}, text {has_text}");
+        }
+    }
+}
+
+// Catches a direction, heading level, or new structural role changing element layout or emitted primitives, and Pass 0
+// rejecting the highest direction, level and side together.
+#[test]
+fn directions_levels_and_roles_draw_the_frame_without_them() {
+    const TEXT: &[u8] = b"words of a page";
+    let mut arena = TestArena::new();
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, TEXT);
+    let mut build = |dir_level_side: u8, role: u8| {
+        let mark = UiElement {
+            dir_level_side,
+            role,
+            ..UiElement::default()
+        };
+        let mut elements = vec![UiElement {
+            parent_index: u32::MAX,
+            ..mark
+        }];
+        for mode in [CONTAINER_COL, CONTAINER_ROW, CONTAINER_PARAGRAPH] {
+            elements.push(UiElement {
+                parent_index: 0,
+                layout_flags: mode | CENTER_MAIN,
+                width: 300,
+                text_offset: rodata,
+                text_len: TEXT.len() as u32,
+                text_color: HOST_TEXT_COLOR,
+                ..mark
+            });
+        }
+        solve_captured(&mut arena, &elements)
+    };
+    let plain = build(0, 0);
+    assert!(!plain.1.is_empty());
+    for direction in [DIR_LTR, DIR_AUTO] {
+        for level in 0..=MAX_HEADING_LEVEL {
+            assert!(build(direction | level << HEADING_LEVEL_SHIFT, ROLE_HEADING) == plain);
+        }
+    }
+    for role in ROLE_TABLE..=MAX_ROLE {
+        assert!(build(0, role) == plain);
+    }
+    let right = build(ALIGN_SIDE_RIGHT, 0);
+    assert!(right != plain);
+    let highest = DIR_AUTO | MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT | ALIGN_SIDE_RIGHT;
+    assert!(build(highest, ROLE_HEADING) == right);
+}
+
+// Catches `alt` text leaking into retained frame text, or repeated images sharing one long `alt` slice bypassing
+// `MAX_TEXT_BYTES`.
+#[test]
+fn alt_texts_leave_the_frame_text_and_count_against_its_limit() {
+    const LEN: u32 = 64 * 1024;
+    let mut arena = TestArena::new();
+    let record_bytes = arena.write_ext_table(&[EXT_IMAGE, 1 | 1 << 16, 0, 0, 0]);
+    let frame_bytes = record_bytes + LEN;
+    let start = arena.layout.frame_arena_offset + arena.layout.frame_arena_size - frame_bytes;
+    arena.write_bytes(start, &vec![b'a'; LEN as usize]);
+    arena.write_ext_table(&[EXT_IMAGE, 1 | 1 << 16, 0, start, LEN]);
+    let pixel = arena.layout.rodata_offset;
+    let build_frame = |count: usize| -> Vec<_> {
+        let picture = UiElement {
+            ext_index: 1,
+            ..build_encoded_picture(pixel, &[0; 4])
+        };
+        iter::once(build_column_root())
+            .chain(iter::repeat_n(picture, count))
+            .collect()
+    };
+    let mut solver = LayoutSolver::new();
+    let most = MAX_TEXT_BYTES / LEN as usize;
+    arena.capture(&mut solver, &build_frame(most), frame_bytes).unwrap();
+    assert_eq!(solver.frame.text_scratch, "");
+    assert_eq!(
+        arena.capture(&mut solver, &build_frame(most + 1), frame_bytes),
+        Err(LayoutError::TextScratchOverflow)
+    );
+}
+
+// Catches picture emitters, fit modifiers, or links overwriting an ext record and dropping `alt` text or links, and an
+// empty `alt` text writing an ext record. Catches a picture taking the role of its link, and a second `alt` text losing
+// to the first.
+#[test]
+fn every_picture_keeps_the_alt_text_and_the_link_of_its_style() {
+    const ALT: &str = "A lighthouse at dusk";
+    const PIXELS: [[u8; 4]; 4] = [[0xFF; 4]; 4];
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let mut links = Vec::new();
+    ui.container(Style::new(), |ui| {
+        let described = ui.style_alt(Style::new().w(40), ALT);
+        let bounded = ui.style_alt(Style::new().max_w(40).hover(Paint::new().bg(HOST_ROOT_BG)), ALT);
+        let fitted = ui.style_alt(Style::new().fit_cover(), ALT);
+        let linked_last = ui.style_link_to(PICTURE, described, "/photo");
+        let linked_first = ui.style_link_to(CARD, Style::new(), "/photo");
+        let linked_first = ui.style_alt(linked_first, ALT);
+        let first = ui.style_alt(Style::new(), "Another text");
+        let twice = ui.style_alt(first, ALT);
+        let first = ui.style_link_to(CARD, first, "/photo");
+        let linked_twice = ui.style_alt(first, ALT);
+        for (style, is_link) in [
+            (described, false),
+            (bounded, false),
+            (fitted, false),
+            (linked_last, true),
+            (linked_first, true),
+            (twice, false),
+            (linked_twice, true),
+        ] {
+            ui.pixels(style, &PIXELS, 2, 2);
+            ui.image_bytes(style, PNG);
+            ui.image_path(style, "/photo.webp");
+            ui.image_path_sized(style, "/photo.webp", 20, 10);
+            ui.image_path(style.fit_fill(), "/photo.webp");
+            links.extend([is_link; 5]);
+        }
+    });
+    let written = ui.sink_mut(()).frame.ext_words.len();
+    let empty = ui.style_alt(Style::new().w(40), "");
+    assert_eq!(ui.sink_mut(()).frame.ext_words.len(), written);
+    ui.image_path(empty, "/photo.webp");
+    let frame = &solver.frame;
+    for (index, is_link) in (1..).zip(&links) {
+        let element = &frame.elements()[index];
+        let record = &frame.ext_words[element.ext_index as usize - 1..];
+        let block = count_ext_words_before(record[0], EXT_IMAGE);
+        let [offset, len] = [2, 3].map(|word| record[block + word] as usize);
+        assert_eq!(&frame.text_scratch[offset..offset + len], ALT);
+        let target =
+            read_link_block(record).map(|[offset, len]| &frame.text_scratch[offset as usize..][..len as usize]);
+        assert_eq!(target, is_link.then_some("/photo"));
+        assert_eq!(solver.find_link(index), is_link.then_some(Ok("/photo")));
+        assert_eq!(element.role, if *is_link { ROLE_LINK } else { ROLE_IMAGE });
+    }
+    assert_eq!(links.len() + 2, frame.elements().len());
+}

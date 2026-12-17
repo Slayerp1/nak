@@ -29,12 +29,12 @@ use crate::text_edit::TextEdit;
 use crate::view::tests::create_test_instance;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::element::{
-    CONTAINER_COL, CONTAINER_ROW, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, PLACEMENT_SHIFT, PLACEMENT_STICKY_X,
-    PLACEMENT_STICKY_Y, UiElement,
+    CONTAINER_COL, CONTAINER_ROW, DIR_AUTO, HEADING_LEVEL_SHIFT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, ROLE_LINK, UiElement,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice};
 use nak_abi::nak_file::{NakHeader, SectionLayout};
-use nak_ui::{Style, TextSpliceInput, Ui, id, item_id};
+use nak_ui::{ElementSink, Style, TextSpliceInput, Ui, id, item_id};
 
 const SAMPLES_VARIABLE: &str = "NAK_MEASURE_SAMPLES";
 const PASTED_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789\n";
@@ -60,6 +60,11 @@ const MEASURED_DASHBOARD_FRAMES: u64 = 10;
 const MEASURED_SHOWCASE_FRAMES: u64 = 1000;
 const PARAGRAPH_PAGE_BYTES: usize = 1 << 20;
 const PARAGRAPH_FONT_PX: u16 = 16;
+const CODE_BLOCKS: u32 = 200;
+const CODE_BLOCK_LINES: usize = 40;
+const CODE_BLOCK_W: u16 = 600;
+const HIT_TEST_POINTS: u64 = 1000;
+const MEASURED_DRAG_MOVES: u64 = 100;
 const PARAGRAPH_SENTENCE: &str =
     "A page of words wraps into lines at the window width, and every line gets measured again on resize. ";
 const SCROLL_LISTS: u32 = 200;
@@ -421,11 +426,9 @@ fn build_paragraph_page() -> LayoutSolver {
     solver
 }
 
-fn find_open_button_centers() -> [[i32; 2]; 2] {
-    let CapturedDashboard { mut solver, .. } = capture_dashboard();
-    let view_rect = ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H);
+fn solve_at_the_top(solver: &mut LayoutSolver) {
     solver.solve(
-        view_rect,
+        ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H),
         &ScrollStates::default(),
         -1,
         -1,
@@ -435,6 +438,27 @@ fn find_open_button_centers() -> [[i32; 2]; 2] {
         &mut HostFonts::new(),
         &mut [],
     );
+}
+
+// Measures the solver hit tests performed on a single pointer move across points spread over the View.
+fn measure_hit_tests(name: &str, mut solver: LayoutSolver) {
+    solve_at_the_top(&mut solver);
+    let points: Vec<[i32; 2]> = (0..HIT_TEST_POINTS as i32)
+        .map(|at| [at * 379 % VIEW_W, at * 211 % VIEW_H])
+        .collect();
+    measure(name, "point", || {
+        for &[x, y] in &points {
+            black_box(solver.find_hot_index(x, y));
+            black_box(solver.find_topmost_index_at(x, y));
+            black_box(solver.find_cursor_at(x, y));
+        }
+        HIT_TEST_POINTS
+    });
+}
+
+fn find_open_button_centers() -> [[i32; 2]; 2] {
+    let CapturedDashboard { mut solver, .. } = capture_dashboard();
+    solve_at_the_top(&mut solver);
     [0, 1].map(|card| {
         let open = item_id(OPEN_ID_NAME, card);
         let index = solver.elements().iter().position(|element| element.id == open);
@@ -1065,6 +1089,82 @@ fn measure_paragraph_page_solve_at_the_top() {
 
 #[test]
 #[ignore]
+fn measure_paragraph_page_pass0() {
+    let mut solver = build_paragraph_page();
+    let ext_words = ElementSink::ext_table(&&mut solver).to_vec();
+    let mut page = solver.elements().to_vec();
+    let mut text = Vec::new();
+    for (index, element) in page.iter_mut().enumerate() {
+        element.text_offset = text.len() as u32;
+        text.extend_from_slice(solver.element_text(index).as_bytes());
+    }
+    let mut arena = TestArena::with_rodata_size(text.len() as u32);
+    let rodata = arena.layout.rodata_offset;
+    arena.write_bytes(rodata, &text);
+    let frame_bytes = arena.write_ext_table(&ext_words);
+    let names = [
+        "no heading",
+        "a heading for every 20 blocks",
+        "DIR_AUTO on every element",
+    ];
+    for (at, name) in names.into_iter().enumerate() {
+        let mut blocks = 0;
+        let elements: Vec<UiElement> = (page.iter())
+            .map(|&element| {
+                blocks += usize::from(element.parent_index == 0);
+                UiElement {
+                    text_offset: element.text_offset + rodata,
+                    dir_level_side: match at {
+                        0 => 0,
+                        1 => u8::from(blocks % 20 == 0) << HEADING_LEVEL_SHIFT,
+                        _ => DIR_AUTO,
+                    },
+                    ..element
+                }
+            })
+            .collect();
+        arena.capture(&mut solver, &elements, frame_bytes).unwrap();
+        measure(&format!("1 MB of paragraphs with {name}, Pass 0"), "element", || {
+            for _ in 0..MEASURED_DASHBOARD_FRAMES {
+                (solver.capture_and_validate_pass0(&arena.view(), [0, 0], &mut EncodedImages::default())).unwrap();
+            }
+            MEASURED_DASHBOARD_FRAMES * elements.len() as u64
+        });
+    }
+}
+
+#[test]
+#[ignore]
+fn measure_code_blocks_solve_at_the_top() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let code = Style::new().font_size(14).mono();
+    ui.container(ui.style_page().pad(24).gap(12), |ui| {
+        for block in 0..CODE_BLOCKS {
+            let sideways = Style::new().w(CODE_BLOCK_W).scroll_x().id(item_id(LIST_ID_NAME, block));
+            ui.container(sideways.pad(12).bg(LIST_ROW_BG), |ui| {
+                ui.paragraph(code, |ui| {
+                    for _ in 0..CODE_BLOCK_LINES {
+                        ui.span(code.bold(), &PARAGRAPH_SENTENCE[..40]);
+                        ui.span(code, &PARAGRAPH_SENTENCE[40..]);
+                        ui.span(code, "\n");
+                    }
+                });
+            });
+        }
+    });
+    measure_fresh_solve(
+        &format!("{CODE_BLOCKS} code blocks of {CODE_BLOCK_LINES} lines under scroll_x, Passes 1..4, {VIEW_W} px, top"),
+        solver,
+        VIEW_W,
+        0,
+        POINTER_OUTSIDE,
+        MEASURED_DASHBOARD_FRAMES,
+    );
+}
+
+#[test]
+#[ignore]
 fn measure_paragraph_page_solve_again_one_pixel_narrower() {
     measure_solve_again(
         "1 MB of paragraphs, Passes 2..4, 1280 and 1279 px, top",
@@ -1085,6 +1185,58 @@ fn measure_paragraph_page_solve_again_at_another_scroll() {
         [0, DASHBOARD_SCROLLED_SHARE],
         POINTERS_OUTSIDE,
     );
+}
+
+#[test]
+#[ignore]
+fn measure_paragraph_page_solve_again_between_two_links() {
+    let mut solver = build_paragraph_page();
+    solve_at_the_top(&mut solver);
+    // Single-line links so their bounding-box centers lie on their text.
+    let mut centers = (0..solver.elements().len()).filter_map(|index| {
+        let rect = solver.node_rect(index);
+        let is_one_line = solver.elements()[index].role == ROLE_LINK && rect.h < 2 * i32::from(PARAGRAPH_FONT_PX);
+        is_one_line.then_some([rect.x + rect.w / 2, rect.y + rect.h / 2])
+    });
+    let pointers = [(); 2].map(|()| centers.next().expect("the page shows a link on one line"));
+    drop(centers);
+    measure_solve_again(
+        "1 MB of paragraphs, hit test and emit, 1280 px, top, two links",
+        solver,
+        [VIEW_W, VIEW_W],
+        [0, 0],
+        pointers,
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_paragraph_page_hit_tests() {
+    measure_hit_tests(
+        "1 MB of paragraphs, hit tests of one pointer move",
+        build_paragraph_page(),
+    );
+}
+
+#[test]
+#[ignore]
+fn measure_paragraph_page_moves_of_a_text_drag() {
+    let mut solver = build_paragraph_page();
+    solve_at_the_top(&mut solver);
+    let mut fonts = HostFonts::new();
+    measure("1 MB of paragraphs, text position of one drag move", "move", || {
+        for at in 0..MEASURED_DRAG_MOVES as i32 {
+            let [x, y] = [at * 379 % VIEW_W, at * 211 % VIEW_H];
+            black_box(solver.find_text_pos_at(x, y, true, false, &mut fonts.metrics));
+        }
+        MEASURED_DRAG_MOVES
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_hit_tests() {
+    measure_hit_tests("dashboard hit tests of one pointer move", capture_dashboard().solver);
 }
 
 #[test]

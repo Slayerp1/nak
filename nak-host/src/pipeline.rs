@@ -64,19 +64,20 @@ use crate::view::{
     calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::element::{
-    A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TOGGLED, ALIGN_CENTER, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM,
-    BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING,
-    CQ_LERP_WIDTH, DIR_AND_LEVEL_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK,
-    EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_LINK, EXT_MORE, EXT_MORE_BITS,
-    EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING, EXT_SIZING_W_WEIGHT_SHIFT,
-    EXT_VIRTUAL_LIST, FONT_PX_MASK, HEADING_LEVEL_MASK, IMAGE_FIT_FILL, IMAGE_FIT_NONE, IMAGE_PIXELATED,
-    IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_SIDE_BLOCK_START,
-    LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT,
-    MAX_CURSOR, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER,
-    TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_first_mask_words,
+    A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TOGGLED, ALIGN_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK,
+    ALIGN_SIDE_RIGHT, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM, BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH,
+    CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH, DIR_LEVEL_SIDE_RESERVED_BITS, DIR_RTL, DISABLED_ID,
+    EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE,
+    EXT_LINK, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_SIZING, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_PX_MASK, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
+    IMAGE_FIT_FILL, IMAGE_FIT_NONE, IMAGE_PIXELATED, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT,
+    LAYER_ALIGN_INSIDE, LAYER_SIDE_BLOCK_START, LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
+    LAYOUT_HOST_VIRTUAL, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_OFFSET_PX,
+    MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK,
+    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_first_mask_words,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
@@ -1163,17 +1164,17 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         row(name, &[element], 0, error)
     };
     let flags = |name: &str, layout_flags: u32| refused_element(name, UiElement { layout_flags, ..root });
-    let semantics = |name: &str, role: u8, dir_and_level: u8, a11y_flags: u16| {
+    let semantics = |name: &str, role: u8, dir_level_side: u8, a11y_flags: u16| {
         let element = UiElement {
             role,
-            dir_and_level,
+            dir_level_side,
             a11y_flags,
             ..root
         };
         let error = LayoutError::UnsupportedSemantics {
             index: 0,
             role,
-            dir_and_level,
+            dir_level_side,
             a11y_flags,
         };
         row(name, &[element], 0, error)
@@ -1432,8 +1433,68 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         ),
         semantics("role past the last", MAX_ROLE + 1, 0, 0),
         semantics("text read right to left", 0, DIR_RTL, 0),
+        semantics(
+            "right to left heading on the right",
+            0,
+            DIR_RTL | 1 << HEADING_LEVEL_SHIFT | ALIGN_SIDE_RIGHT,
+            0,
+        ),
         semantics("heading level 7", 0, HEADING_LEVEL_MASK, 0),
-        semantics("reserved bit of the direction", 0, DIR_AND_LEVEL_RESERVED_BITS, 0),
+        semantics(
+            "heading level 7 on the left",
+            0,
+            HEADING_LEVEL_MASK | ALIGN_SIDE_LEFT,
+            0,
+        ),
+        semantics(
+            "heading level 7 on the right",
+            0,
+            HEADING_LEVEL_MASK | ALIGN_SIDE_RIGHT,
+            0,
+        ),
+        semantics("side 3", 0, ALIGN_SIDE_MASK, 0),
+        row(
+            "right to left element before a text outside the memory",
+            &[
+                UiElement {
+                    dir_level_side: DIR_RTL,
+                    ..root
+                },
+                UiElement {
+                    text_offset: l.stack_offset,
+                    text_len: 4,
+                    ..child
+                },
+            ],
+            0,
+            LayoutError::UnsupportedSemantics {
+                index: 0,
+                role: 0,
+                dir_level_side: DIR_RTL,
+                a11y_flags: 0,
+            },
+        ),
+        row(
+            "right to left element before an unsupported role",
+            &[
+                UiElement {
+                    dir_level_side: DIR_RTL,
+                    ..root
+                },
+                UiElement {
+                    role: MAX_ROLE + 1,
+                    ..child
+                },
+            ],
+            0,
+            LayoutError::UnsupportedSemantics {
+                index: 0,
+                role: 0,
+                dir_level_side: DIR_RTL,
+                a11y_flags: 0,
+            },
+        ),
+        semantics("reserved bit of the direction", 0, DIR_LEVEL_SIDE_RESERVED_BITS, 0),
         semantics("unknown accessibility bit", 0, 0, A11Y_KNOWN_BITS + 1),
         semantics("read only", 0, 0, A11Y_READ_ONLY),
         row(
@@ -1610,7 +1671,7 @@ fn build_pass0_rows() -> Vec<HostileImage> {
     ];
     let ext_bytes = (MAX_EXT_RECORD_WORDS * size_of::<u32>()) as u32;
     let table = frame_end - ext_bytes;
-    let ext_image = |ext_offset: u32, ext_count: u32, record: &[u32], elements: &[UiElement]| {
+    let ext_image_with = |ext_offset: u32, ext_count: u32, record: &[u32], elements: &[UiElement], data| {
         let context = FrameContext {
             element_count: elements.len() as u32,
             frame_bytes_used: ext_bytes,
@@ -1622,7 +1683,10 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         let start = (table - l.frame_arena_offset) as usize;
         let record: &[u8] = bytemuck::cast_slice(record);
         frame[start..start + record.len()].copy_from_slice(record);
-        image(&frame, [0; PASS0_DATA_BYTES])
+        image(&frame, data)
+    };
+    let ext_image = |ext_offset: u32, ext_count: u32, record: &[u32], elements: &[UiElement]| {
+        ext_image_with(ext_offset, ext_count, record, elements, [0; PASS0_DATA_BYTES])
     };
     let ext = |name: &str, ext_offset: u32, ext_count: u32, record: &[u32], ext_index: u32, reason| {
         let error = LayoutError::InvalidElementExt { index: 2, reason };
@@ -1707,6 +1771,15 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         let error = LayoutError::InvalidElementExt { index: 0, reason };
         HostileImage::new(name, image, ViewError::Layout(error))
     };
+    let alt = |name: &str, [offset, len]: [u32; 2], data, error| {
+        let record = [EXT_IMAGE, 1 | 1 << 16, 0, offset, len];
+        let element = UiElement {
+            ext_index: 1,
+            ..rgba(l.rodata_offset, 4)
+        };
+        let image = ext_image_with(table, record.len() as u32, &record, &[element], data);
+        HostileImage::new(name, image, ViewError::Layout(error))
+    };
     let stack = l.stack_offset;
     let ext_table = |name: &str, ext_offset: u32, ext_count: u32| {
         let error = LayoutError::InvalidExtTable { ext_offset, ext_count };
@@ -1774,15 +1847,31 @@ fn build_pass0_rows() -> Vec<HostileImage> {
                 len: 4,
             }),
         ),
-        picture_ext(
-            "picture with a first alt word other than 0",
-            &[EXT_IMAGE, 1 | 1 << 16, 0, 1, 0],
-            ExtRefusal::ImageReservedWord { word: 2, value: 1 },
+        alt(
+            "picture with an alt text in the Call Stack",
+            [l.stack_offset, 4],
+            [0; PASS0_DATA_BYTES],
+            LayoutError::AltSliceOutOfBounds {
+                index: 0,
+                offset: l.stack_offset,
+                len: 4,
+            },
         ),
-        picture_ext(
-            "picture with a second alt word other than 0",
-            &[EXT_IMAGE, 1 | 1 << 16, 0, 0, 1],
-            ExtRefusal::ImageReservedWord { word: 3, value: 1 },
+        alt(
+            "picture with an alt text of a length that wraps u32",
+            [l.rodata_offset, u32::MAX],
+            [0; PASS0_DATA_BYTES],
+            LayoutError::AltSliceOutOfBounds {
+                index: 0,
+                offset: l.rodata_offset,
+                len: u32::MAX,
+            },
+        ),
+        alt(
+            "picture with an alt text that is no UTF-8",
+            [l.data_offset, 4],
+            [0xFF; PASS0_DATA_BYTES],
+            LayoutError::InvalidAltUtf8 { index: 0 },
         ),
         ext(
             "image block on an element that is no picture",

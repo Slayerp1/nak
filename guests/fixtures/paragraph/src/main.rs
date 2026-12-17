@@ -1,10 +1,16 @@
 #![no_std]
 #![no_main]
 
-use nak_sdk::{Frame, Style, Tone, Ui, id, nak_main};
+use nak_sdk::{Frame, Role, Style, Tone, Ui, id, nak_main};
 
 const LINK: u64 = id("link");
 const PLAIN_LINK: u64 = id("plain_link");
+const CODE_BOX: u64 = id("code_box");
+const TITLE: u64 = id("title");
+const PICTURE: u64 = id("picture");
+const TOOLS: u64 = id("tools");
+const TABLE: u64 = id("table");
+const TABLE_TITLE: u64 = id("table_title");
 const PAGE_W: u16 = 400;
 const BODY_PX: u16 = 16;
 const CODE_PX: u16 = 14;
@@ -18,13 +24,14 @@ const PARAGRAPH: Style = BODY.expand_w().gap(4);
 const CODE: Style = Style::new().font_size(CODE_PX).mono().pad_xy(5, 2).radius(5);
 const CODE_BG: u32 = 0x4557_5AFF;
 const LINK_CODE_BG: u32 = 0x2A4E_6EFF;
+const TABLE_ROWS: [[&str; 2]; 3] = [["File", "Size"], ["nak.exe", "9 MB"], ["notes.md", "2 KB"]];
 
 fn render(_frame: &Frame, ui: &mut Ui) {
     let theme = ui.theme;
     let code = CODE.bg(CODE_BG);
     ui.container(ui.style_page().pad(24), |ui| {
         ui.container(Style::new().w(PAGE_W).gap(14), |ui| {
-            ui.paragraph(HEADING.expand_w(), |ui| {
+            ui.paragraph(HEADING.heading(1).dir_auto().expand_w().id(TITLE), |ui| {
                 ui.span(HEADING, "The ");
                 ui.span(HEADING.mono().pad_xy(6, 2).radius(6).bg(CODE_BG), "nak-pack");
                 ui.span(HEADING, " command");
@@ -40,6 +47,7 @@ fn render(_frame: &Frame, ui: &mut Ui) {
                 ui.span(BODY.italic(), "italic words");
                 ui.span(BODY, " and ");
                 let link = ui.style_link(LINK);
+                let link = ui.style_link_to(LINK, link, "/guide");
                 ui.paragraph(link, |ui| {
                     let text = BODY.underline().text_color(theme.primary);
                     ui.span(text, "a link with ");
@@ -55,9 +63,10 @@ fn render(_frame: &Frame, ui: &mut Ui) {
                 ui.span(code, "let x = 1;");
                 ui.span(BODY, ", followed by a comma.");
             });
+            let icon = ui.style_alt(Style::new().id(PICTURE), "An orange rectangle");
             ui.paragraph(PARAGRAPH, |ui| {
                 ui.span(BODY, "An inline picture ");
-                ui.pixels(Style::new(), &ICON, ICON_W, ICON_H);
+                ui.pixels(icon, &ICON, ICON_W, ICON_H);
                 ui.span(BODY, " sits on the baseline beside ");
                 ui.badge("a badge", Tone::Success);
                 ui.span(BODY, ".");
@@ -71,6 +80,30 @@ fn render(_frame: &Frame, ui: &mut Ui) {
                 ui.span(BODY, "This paragraph aligns to the right, with ");
                 ui.link(PLAIN_LINK, "a short link");
                 ui.span(BODY, " and enough words for a second line.");
+            });
+            let code_box = Style::new().expand_w().scroll_x().id(CODE_BOX);
+            ui.container(code_box.pad(12).radius(6).bg(CODE_BG), |ui| {
+                let line = Style::new().font_size(CODE_PX).mono();
+                ui.paragraph(line.gap(4), |ui| {
+                    ui.span(line.bold(), "fn ");
+                    ui.span(line, "render(_frame: &Frame, ui: &mut Ui) {\n");
+                    ui.span(line, "    ui.text(Style::new().font_size(20), ");
+                    ui.span(line.text_color(theme.primary), "\"a line wider than its box\"");
+                    ui.span(line, ");\n}");
+                });
+            });
+            let tools = Style::new().expand_w().h(40).center_cross().align_right();
+            ui.row(tools.id(TOOLS), |ui| ui.badge("on the right", Tone::Success));
+            ui.heading(PARAGRAPH.bold().id(TABLE_TITLE), 2, "A table by roles");
+            ui.container(Style::new().expand_w().role(Role::Table).id(TABLE), |ui| {
+                for (index, [name, size]) in TABLE_ROWS.into_iter().enumerate() {
+                    let role = if index == 0 { Role::ColumnHeader } else { Role::Cell };
+                    let cell = BODY.w(PAGE_W / 2).role(role).dir_auto();
+                    ui.row(Style::new().role(Role::Row), |ui| {
+                        ui.span(cell.align_left(), name);
+                        ui.span(cell.align_right(), size);
+                    });
+                }
             });
         });
     });

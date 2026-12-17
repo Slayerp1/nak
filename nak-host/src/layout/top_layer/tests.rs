@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use super::*;
 use crate::layout::DeterministicFonts;
 use crate::layout::tests::{PRIMITIVE_CAPACITY, TestArena, find_element};
@@ -91,6 +93,7 @@ fn show_tooltip_of(solver: &mut LayoutSolver, id: u64) {
         index,
         id,
         is_cut_text: false,
+        line: 0,
     }));
 }
 
@@ -528,6 +531,7 @@ fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_an
         index: cut as u32,
         id: 0,
         is_cut_text: true,
+        line: 0,
     };
     let metrics = &mut DeterministicFonts::default().metrics;
     let whole = (solver.find_cut_text(cut_trigger, metrics)).map(|cut_text| cut_text.text);
@@ -556,6 +560,7 @@ fn the_trigger_of_a_tooltip_is_its_anchor_under_the_pointer_or_on_the_tooltip_an
         index: disabled[1] as u32,
         id: 0,
         is_cut_text: false,
+        line: 0,
     }));
     solve(&mut solver, NO_POINTER);
     let is_shown = |index: usize| !solver.node_clip(index).is_empty();
@@ -635,6 +640,7 @@ fn a_cut_menu_item_centers_its_label_and_its_tooltip_starts_at_its_first_line() 
         index: index as u32,
         id: item,
         is_cut_text: true,
+        line: 0,
     };
     let metrics = &mut DeterministicFonts::default().metrics;
     let cut = solver.find_cut_text(trigger, metrics).expect("the label is cut");
@@ -694,4 +700,192 @@ fn layer_builders_attach_to_the_last_widget_written_at_their_level() {
     let [tab, menu, list, inner] = [ANCHOR, MODAL_BUTTON, LIST, INNER_LAYER].map(|id| find_element(&solver, id));
     assert_eq!(tooltip_parents, [tab, menu, inner]);
     assert_eq!(parent_of(list), menu);
+}
+
+// Line boxes of the inline run or group `id`, joined with everything it holds on each line.
+fn collect_line_boxes(solver: &LayoutSolver, id: u64) -> Vec<ClipRect> {
+    let mut boxes = Vec::new();
+    let index = find_element(solver, id);
+    solver.for_each_fragment_box(index, VIEW, 0, &mut |shown| {
+        boxes.push(solver.measure_line_contents(index, &shown));
+        ControlFlow::Continue(())
+    });
+    boxes
+}
+
+// Catches a tooltip anchored to the link's bounding box or always its first line, a tooltip staying at its previous line
+// when re-shown on another line, a tooltip disappearing after a resize reduces line count, and a tooltip on a tall inline
+// picture anchoring to the first line instead of the picture's line.
+#[test]
+fn tooltip_of_a_wrapped_link_shows_on_the_line_under_the_pointer() {
+    let mut solver = LayoutSolver::new();
+    let write = |solver: &mut LayoutSolver, width: u16| {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().pad(60), |ui| {
+            ui.paragraph(Style::new().w(width).gap(20), |ui| {
+                ui.span(Style::new(), "before ");
+                ui.paragraph(Style::new().id(ANCHOR).font_size(14), |ui| {
+                    ui.span(Style::new().font_size(14), "a link of several words ");
+                    ui.element(Style::new().w(20).h(60).id(PAGE_BOX));
+                });
+                ui.tooltip("Opens");
+            });
+        });
+    };
+    write(&mut solver, 110);
+    solve(&mut solver, NO_POINTER);
+    let boxes = collect_line_boxes(&solver, ANCHOR);
+    assert!(boxes.len() > 2);
+    let find_line = |solver: &LayoutSolver, [x, y]: [i32; 2]| {
+        let metrics = &mut DeterministicFonts::default().metrics;
+        solver.find_tooltip_trigger(x, y, metrics).map(|trigger| trigger.line)
+    };
+    let is_tooltip = |element: &UiElement| is_hover_layer(element.layout_flags);
+    let tooltip = solver.elements().iter().position(is_tooltip).unwrap();
+    let assert_beside = |solver: &LayoutSolver, shown: &ClipRect| {
+        let placed = solver.node_rect(tooltip);
+        let is_after = placed.y == shown.max_y + TOOLTIP_GAP_PX as i32;
+        let is_before = placed.y + placed.h == shown.min_y - TOOLTIP_GAP_PX as i32;
+        assert!(is_after || is_before, "line at {shown:?}, the tooltip at {placed:?}");
+    };
+    for (line, shown) in boxes.iter().enumerate().rev() {
+        let pointer = [shown.min_x + 1, shown.max_y - 1];
+        assert_eq!(find_line(&solver, pointer), Some(line as u32));
+        solver.set_shown_tooltip(Some(TooltipTrigger {
+            line: line as u32,
+            ..TooltipTrigger::of_anchor(0, ANCHOR)
+        }));
+        solve(&mut solver, NO_POINTER);
+        assert_beside(&solver, shown);
+    }
+    let picture = rect_of(&solver, PAGE_BOX);
+    let last = boxes.len() as u32 - 1;
+    assert_eq!(picture.y, boxes[last as usize].min_y);
+    assert_eq!(find_line(&solver, [picture.x + 2, picture.y + 2]), Some(last));
+
+    write(&mut solver, 400);
+    solver.set_shown_tooltip(Some(TooltipTrigger {
+        line: last,
+        ..TooltipTrigger::of_anchor(0, ANCHOR)
+    }));
+    solve(&mut solver, NO_POINTER);
+    let boxes = collect_line_boxes(&solver, ANCHOR);
+    assert_eq!(boxes.len(), 1);
+    assert!(!solver.node_clip(tooltip).is_empty());
+    assert_beside(&solver, &boxes[0]);
+}
+
+// Catches a menu anchored to the link's bounding box, staying on a line scrolled out of view, or remaining visible after
+// all lines scroll out of view.
+#[test]
+fn menu_of_a_wrapped_link_sits_at_its_first_line_in_sight() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().scroll_y().id(LIST), |ui| {
+        ui.paragraph(Style::new().w(110).gap(20), |ui| {
+            ui.span(Style::new(), "before ");
+            ui.paragraph(Style::new().id(ANCHOR), |ui| {
+                ui.span(Style::new(), "a link of several words");
+                ui.element(Style::new().top_layer().w(100).h(30).id(LAYER));
+            });
+        });
+        ui.element(Style::new().h(600));
+    });
+    let mut solve_scrolled = |scroll_y: i32| {
+        solver.solve(
+            VIEW,
+            &ScrollStates::with_offset(LIST, VERTICAL, scroll_y),
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut DeterministicFonts::default(),
+            &mut vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY],
+        );
+        let layer = find_element(&solver, LAYER);
+        let is_shown = !solver.node_clip(layer).is_empty();
+        (
+            collect_line_boxes(&solver, ANCHOR),
+            is_shown.then(|| solver.node_rect(layer)),
+        )
+    };
+    let (boxes, layer) = solve_scrolled(0);
+    assert!(boxes.len() > 1);
+    let layer = layer.unwrap();
+    assert_eq!([layer.x, layer.y], [boxes[0].min_x.max(4), boxes[0].max_y]);
+    let first_line_out = boxes[0].max_y;
+    let last_line_out = boxes[boxes.len() - 1].max_y;
+    let (boxes, layer) = solve_scrolled(first_line_out);
+    let layer = layer.unwrap();
+    assert_eq!([layer.x, layer.y], [boxes[0].min_x.max(4), boxes[0].max_y.max(4)]);
+    assert!(boxes[0].min_y >= 0);
+    assert_eq!(solve_scrolled(last_line_out).1.map(as_xywh), None);
+}
+
+// Catches a link whose text is out of the window and whose tooltip and menu do not show while the top of its picture is in
+// view under the pointer.
+#[test]
+fn layers_of_a_link_show_while_only_the_top_of_its_picture_is_in_view() {
+    const PICTURE_TOP: i32 = 280;
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.element(Style::new().h(PICTURE_TOP as u16));
+        ui.paragraph(Style::new(), |ui| {
+            ui.paragraph(Style::new().id(ANCHOR).font_size(14), |ui| {
+                ui.span(Style::new().font_size(14), "a link ");
+                ui.element(Style::new().w(20).h(60).id(PAGE_BOX));
+                ui.element(Style::new().top_layer().w(100).h(30).id(LAYER));
+            });
+            ui.tooltip("Opens");
+        });
+    });
+    solve(&mut solver, NO_POINTER);
+    let picture = rect_of(&solver, PAGE_BOX);
+    assert_eq!(picture.y, PICTURE_TOP);
+    let metrics = &mut DeterministicFonts::default().metrics;
+    let trigger = solver.find_tooltip_trigger(picture.x + 2, picture.y + 5, metrics);
+    assert!(trigger.is_some());
+    solver.set_shown_tooltip(trigger);
+    solve(&mut solver, NO_POINTER);
+    let is_tooltip = |element: &UiElement| is_hover_layer(element.layout_flags);
+    let tooltip = solver.elements().iter().position(is_tooltip).unwrap();
+    for (layer, gap) in [(tooltip, TOOLTIP_GAP_PX as i32), (find_element(&solver, LAYER), 0)] {
+        assert!(!solver.node_clip(layer).is_empty());
+        let placed = solver.node_rect(layer);
+        assert_eq!(placed.y + placed.h, PICTURE_TOP - gap);
+    }
+}
+
+// Catches a menu of a wrapped link that moves to the line of the tooltip of the same link, or the tooltip to the line of the
+// menu.
+#[test]
+fn menu_and_tooltip_of_a_wrapped_link_sit_at_different_lines() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.paragraph(Style::new().w(110).gap(40), |ui| {
+            ui.paragraph(Style::new().id(ANCHOR), |ui| {
+                ui.span(Style::new(), "a link of several words");
+                ui.element(Style::new().top_layer().w(100).h(30).id(LAYER));
+            });
+            ui.tooltip("Opens");
+        });
+    });
+    solve(&mut solver, NO_POINTER);
+    let boxes = collect_line_boxes(&solver, ANCHOR);
+    let last = boxes.len() - 1;
+    assert!(last > 0);
+    solver.set_shown_tooltip(Some(TooltipTrigger {
+        line: last as u32,
+        ..TooltipTrigger::of_anchor(0, ANCHOR)
+    }));
+    solve(&mut solver, NO_POINTER);
+    let is_tooltip = |element: &UiElement| is_hover_layer(element.layout_flags);
+    let tooltip = solver.elements().iter().position(is_tooltip).unwrap();
+    assert_eq!(rect_of(&solver, LAYER).y, boxes[0].max_y);
+    let placed = solver.node_rect(tooltip);
+    let gap = TOOLTIP_GAP_PX as i32;
+    assert!([boxes[last].max_y + gap, boxes[last].min_y - gap - placed.h].contains(&placed.y));
 }

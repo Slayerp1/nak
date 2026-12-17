@@ -25,8 +25,13 @@ ui.paragraph(Style::new().expand_w().gap(4), |ui| {
 
 - Runs wrap across lines and continue inline on the same baseline. Line breaks occur at spaces and `\n`, and a run boundary does not force a break. Spaces at a break, and trailing spaces that do not fit at the end of a line, do not take up width.
 - `center_main()` and `end_main()` align each line horizontally, and `gap` (overridden by `line_gap`) sets the vertical spacing between lines.
+- A paragraph directly inside a `scroll_x()` box (such as a code block) keeps the width of its longest line and breaks only at `\n` so the box scrolls. Set `expand_w()`, `w()`, `w_permille()`, or `max_w()` to wrap it instead.
+- `align_left()` and `align_right()` pin a paragraph's lines, an element's text, or a container's children to one side. They override `center_main()` and other horizontal alignments regardless of call order, while leaving vertical alignment unchanged.
+- A frame holds up to 1,048,576 inline fragments across its paragraphs. Emit longer text with `ui.text` and `wrap()`.
 - Runs do not inherit font size, color, or decoration from enclosing paragraphs, so each `span` sets its own style.
 - A nested `paragraph` groups runs under one shared style, such as a link containing bold words or code. Backgrounds and padding on runs and groups split cleanly across line breaks.
+- A multi-line link is clickable on every line it spans, across its text and any inline children, with one focus ring per line. Its tooltip anchors to the hovered line, and menus anchor to its first visible line.
+- Text selection, double-clicking, triple-clicking, and copying flow continuously across the runs and inline boxes of a paragraph.
 - Any other child (a picture, a badge, a `ui.text`, or a child with an explicit size) becomes an inline box aligned to the line baseline. Inline pictures clamp to their parent's inner width.
 - Pass 0 rejects `scroll_y`, `scroll_x`, `space_between`, and `ellipsis` on paragraphs, runs, and groups, and `optional`, `sticky_y`, `sticky_x`, and `expand_h` on inline children. It also rejects `offset` on a run or a group, and inline group nesting deeper than 16 levels.
 
@@ -82,6 +87,7 @@ Each comparison narrows the viewport interval for which the emitted frame stays 
 - **Embedded PNG, JPEG, or WebP:** pass `include_bytes!` to `ui.image_bytes(style, bytes)`. The Host parses dimensions and EXIF orientation from the header during Pass 0 of the frame that first emits the image so layout stays stable, then decodes pixels asynchronously on background threads.
 - **Origin images:** call `ui.image_path(style, ("/photos/", id, ".webp"))` to fetch an image from the app's origin (see [Chapter 4](04-networking-and-nakd.md)). Packing with `--assets` records static image sizes in a signed index so layout stays stable while images load. Unindexed images start at 0 by 0 until their header arrives. Set explicit box dimensions on `Style` or pass dynamic sizes with `ui.image_path_sized(style, path, width, height)`.
 - **Raw RGBA pixel buffer:** allocate `pixels: &'static mut [[u8; 4]]` via `heap_alloc_slice` and emit `ui.pixels(style, pixels, w, h)` with `fit_fill().pixelated()` for 1:1 canvas or game output.
+- **Description:** `let photo = ui.style_alt(style, "A lighthouse at dusk")` attaches `alt` text for assistive technology to any of these images.
 
 ---
 

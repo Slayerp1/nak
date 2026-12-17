@@ -3,14 +3,15 @@ use std::ops::{ControlFlow, Range};
 use super::*;
 use crate::layout::tests::{PRIMITIVE_CAPACITY, TestArena, build_column_root, find_element};
 use crate::layout::{
-    DeterministicAtlas, DeterministicFonts, LAYOUT_HOST_SIZED, NodeRect, PIXELS_LEAF, TextPos, TextSelection,
+    DeterministicAtlas, DeterministicFonts, FOCUS_RING_COLOR, FOCUS_RING_GAP_PX, FOCUS_RING_WIDTH_PX,
+    LAYOUT_HOST_SIZED, NodeRect, PIXELS_LEAF, SELECTION_COLOR, TextPos, TextSelection, TooltipTrigger,
     for_each_text_line,
 };
-use crate::scroll::{ScrollStates, VERTICAL};
+use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::sim_world::SplitMix64;
 use nak_abi::element::{
-    ALIGN_CENTER, ALIGN_END, ALIGN_SPACE_BETWEEN, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, MAIN_ALIGN_SHIFT,
-    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER,
+    ALIGN_SIDE_LEFT, ALIGN_SPACE_BETWEEN, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, MAIN_ALIGN_SHIFT,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER,
 };
 use nak_ui::{Ext, Style, Ui, id};
 
@@ -20,12 +21,14 @@ const LINK: u64 = id("link");
 const BADGE: u64 = id("badge");
 const PICTURE: u64 = id("picture");
 const LABEL: u64 = id("label");
+const CODE_BOX: u64 = id("code_box");
 const PARAGRAPH_INDEX: usize = 1;
 const RANDOM_PARAGRAPHS: usize = 4_000;
 const RANDOM_TREES: usize = 2_000;
 const RANDOM_WINDOWS: usize = 2_000;
 const RANDOM_GUEST_FRAMES: usize = 500;
 const HOSTILE_FRAMES: usize = 3_000;
+const POINTS: usize = 12;
 const VIEW_H: i32 = 300;
 const WHOLE_VIEW: i32 = 60_000;
 const CODE_BG: u32 = 0x3132_44FF;
@@ -85,7 +88,8 @@ struct Item {
 }
 
 // Node metadata for the reference model (root at 0). `extent` is the ascent and descent contributed to lines,
-// `own_extent` is the node's own font or box extent, and `overhang` is the split-edge paint overhang.
+// `own_extent` is the node's own font or box extent, `own_text` and `advance` are those of its text, and `overhang` is the
+// split-edge paint overhang.
 #[rustfmt::skip]
 #[derive(Clone, Debug)]
 struct PlainNode {
@@ -97,6 +101,8 @@ struct PlainNode {
     blur       : i32,
     extent     : [i32; 2],
     own_extent : [i32; 2],
+    own_text   : [i32; 2],
+    advance    : i64,
     items      : Range<usize>,
 }
 
@@ -116,6 +122,15 @@ struct PlainLine {
     h: i32,
     baseline: i32,
     fragments: Vec<PlainFragment>,
+}
+
+// The box of a run or group on one line before it reaches past a break, its clip, and whether a break cuts its left and
+// right side. Both rects go left, top, right and bottom.
+struct PlainBox {
+    node: usize,
+    rect: [i32; 4],
+    clip: [i32; 4],
+    cuts: [bool; 2],
 }
 
 fn font_metrics(font_px: u16) -> [i32; 2] {
@@ -221,7 +236,11 @@ fn flow_style(flow: &Flow) -> Style {
 fn write_parts(ui: &mut HostUi<'_>, parts: &[Part]) {
     for part in parts {
         match part {
-            Part::Flow(flow) => write_flow(ui, flow_style(flow).into(), flow),
+            Part::Flow(flow) => {
+                // `wrap` and `expand_w` have no effect on a run and must round-trip through `restore_written_element` unchanged.
+                let style = flow_style(flow).when(flow.radius > 0, Style::wrap);
+                write_flow(ui, style.when(flow.border > 0, Style::expand_w).into(), flow);
+            }
             Part::Box { w, h, text: None } => ui.element(Style::new().w(*w).h(*h)),
             Part::Box {
                 w,
@@ -263,6 +282,15 @@ fn count_part_elements(part: &Part) -> usize {
     match part {
         Part::Flow(flow) => 1 + count_elements(&flow.parts),
         Part::Box { .. } => 1,
+    }
+}
+
+// Generates an unsized paragraph that takes the width of its longest line.
+fn generate_fit_paragraph(random: &mut SplitMix64) -> RandomParagraph {
+    RandomParagraph {
+        width: 0,
+        height: 0,
+        ..generate_paragraph(random)
     }
 }
 
@@ -366,6 +394,8 @@ impl Reference {
             blur: flow.shadow.into(),
             extent: merge_extents(named, own_extent),
             own_extent,
+            own_text: own_extent,
+            advance: advance_of(flow.font_px),
             items: 0..0,
         });
         let mut push = |byte: usize, len: usize, kind: ItemKind, advance: i64| {
@@ -413,6 +443,8 @@ impl Reference {
                         blur: 0,
                         extent: merge_extents(named, own_extent),
                         own_extent,
+                        own_text: text.map_or([0; 2], |[font_px, _]| font_metrics(font_px)),
+                        advance: text.map_or(0, |[font_px, _]| advance_of(font_px)),
                         items: self.items.len() - 1..self.items.len(),
                     });
                 }
@@ -643,18 +675,15 @@ impl Reference {
     }
 }
 
-// The painted box and the clip of every run and group on every line, each as its left, top, right and bottom side, for a
-// paragraph whose box is `shown` in a View that cuts none of it. `content_top` is the top of its first line.
-fn find_painted_boxes(reference: &Reference, shown: [i32; 4], content_top: i32, view: [i32; 2]) -> Vec<[[i32; 4]; 2]> {
+// The box of every run, group and inline box on every line with its clip, each as its left, top, right and bottom side, for a
+// paragraph whose box is `shown` in a View of the size `view`. `content_top` is the top of its first line.
+fn find_line_boxes(reference: &Reference, shown: [i32; 4], content_top: i32, view: [i32; 2]) -> Vec<PlainBox> {
     let [root_x, root_y, root_w, root_h] = shown;
     let edges: Vec<[usize; 2]> = (0..reference.nodes.len())
         .map(|node| reference.find_edges(node))
         .collect();
     let mut boxes = Vec::new();
-    for (index, node) in reference.nodes.iter().enumerate() {
-        let Some(overhang) = node.overhang else {
-            continue;
-        };
+    for (index, node) in reference.nodes.iter().enumerate().skip(1) {
         let [first, last] = edges[index];
         let mut at = 0;
         for line in &reference.lines {
@@ -682,33 +711,147 @@ fn find_painted_boxes(reference: &Reference, shown: [i32; 4], content_top: i32, 
                 .unwrap()
             };
             let baseline = content_top + line.baseline;
-            let [is_first, is_last] = [*start == first, *end == last];
             let is_cut = top + line.h > root_y + root_h;
-            let rect = [
-                if is_first { min_x } else { min_x - overhang },
-                baseline - ascent - node.pads[0],
-                if is_last { max_x } else { max_x + overhang },
-                baseline + descent + node.pads[2],
-            ];
-            let clip = [
-                if is_first { root_x } else { root_x.max(min_x) },
-                0,
-                if is_last {
-                    root_x + root_w
-                } else {
-                    (root_x + root_w).min(max_x)
-                },
-                if is_cut { root_y + root_h } else { view[1] },
-            ];
-            let is_shown = (0..2).all(|axis| {
-                (rect[axis] - node.blur).max(clip[axis]) < (rect[axis + 2] + node.blur).min(clip[axis + 2])
-            });
-            if is_shown && min_x < max_x {
-                boxes.push([rect, clip]);
+            if min_x < max_x {
+                boxes.push(PlainBox {
+                    node: index,
+                    rect: [
+                        min_x,
+                        baseline - ascent - node.pads[0],
+                        max_x,
+                        baseline + descent + node.pads[2],
+                    ],
+                    clip: [
+                        root_x,
+                        0,
+                        root_x + root_w,
+                        if is_cut { root_y + root_h } else { view[1] },
+                    ],
+                    cuts: [*start != first, *end != last],
+                });
             }
         }
     }
     boxes
+}
+
+// Whether the point hits each node, a run or group on its own boxes and on the boxes of everything inside it.
+fn find_hit_nodes(reference: &Reference, boxes: &[PlainBox], [x, y]: [i32; 2]) -> Vec<bool> {
+    let mut hits = vec![false; reference.nodes.len()];
+    for PlainBox { node, rect, clip, .. } in boxes {
+        let is_inside =
+            |axis: usize, at: i32| at >= rect[axis].max(clip[axis]) && at < rect[axis + 2].min(clip[axis + 2]);
+        if is_inside(0, x) && is_inside(1, y) {
+            for holder in reference.around(*node) {
+                hits[holder] = true;
+            }
+        }
+    }
+    hits
+}
+
+// The boxes of `find_line_boxes` that paint, each with its overhang past a break, and their clips.
+fn find_painted_boxes(reference: &Reference, shown: [i32; 4], content_top: i32, view: [i32; 2]) -> Vec<[[i32; 4]; 2]> {
+    (find_line_boxes(reference, shown, content_top, view).into_iter())
+        .filter_map(|line_box| {
+            let node = &reference.nodes[line_box.node];
+            let overhang = node.overhang?;
+            let PlainBox {
+                mut rect,
+                mut clip,
+                cuts: [cuts_left, cuts_right],
+                ..
+            } = line_box;
+            if cuts_left {
+                clip[0] = clip[0].max(rect[0]);
+                rect[0] -= overhang;
+            }
+            if cuts_right {
+                clip[2] = clip[2].min(rect[2]);
+                rect[2] += overhang;
+            }
+            let is_shown = (0..2).all(|axis| {
+                (rect[axis] - node.blur).max(clip[axis]) < (rect[axis + 2] + node.blur).min(clip[axis + 2])
+            });
+            is_shown.then_some([rect, clip])
+        })
+        .collect()
+}
+
+// The byte a drag to the point selects to and whether a line of text lies under it, for a paragraph at the left edge of the
+// View with its first line at `content_top`. `texts` holds the text of every node and `shows_text` whether a line of it is in
+// sight. `clip` is the top and the bottom edge that cut the paragraph, `pressed` the node the pointer lies on, and
+// `picks_cell` takes the character under the pointer.
+#[rustfmt::skip]
+struct Press<'a> {
+    texts       : &'a [&'a str],
+    shows_text  : &'a [bool],
+    content_top : i32,
+    clip        : [i32; 2],
+    pressed     : Option<usize>,
+    picks_cell  : bool,
+    point       : [i32; 2],
+}
+
+impl Press<'_> {
+    fn find_text_pos(&self, reference: &Reference) -> Option<(usize, usize, bool)> {
+        let [x, y] = self.point;
+        let last = (reference.lines.iter()).rposition(|line| !line.fragments.is_empty())?;
+        let mut nearest: Option<([i32; 2], &PlainLine, &PlainFragment, bool)> = None;
+        for (at, line) in reference.lines[..=last].iter().enumerate() {
+            let top = self.content_top + line.top;
+            if top + line.h <= self.clip[0] || top >= self.clip[1] {
+                continue;
+            }
+            let bottom = if at == last {
+                top + line.h
+            } else {
+                (self.content_top + reference.lines[at + 1].top).min(self.clip[1].max(top + line.h))
+            };
+            for fragment in line.fragments.iter().filter(|fragment| self.shows_text[fragment.node]) {
+                let left = fragment.x;
+                let is_on_line = (top..bottom).contains(&y);
+                let distance = if is_on_line {
+                    [0, (left - x).max(x - (left + fragment.w - 1)).max(0)]
+                } else {
+                    [(top - y).max(y - bottom + 1), 0]
+                };
+                // The last of the equal ones above the point, and the first one on its line and below it
+                let is_nearer =
+                    nearest.is_none_or(|(least, ..)| distance < least || (distance == least && y >= bottom));
+                if is_nearer {
+                    nearest = Some((distance, line, fragment, is_on_line));
+                }
+            }
+        }
+        let (_, line, fragment, is_on_line) = nearest?;
+        let node = &reference.nodes[fragment.node];
+        // The text of a box is one line as tall as its font from the padding of the box on, even past the line around it. A
+        // pointer beside the box on the line of the paragraph takes it at any height
+        let (bytes, phase, top, h, is_beside) = if node.size.is_some() {
+            let top = self.content_top + line.baseline - node.own_text[0];
+            let is_beside = is_on_line && self.pressed != Some(fragment.node);
+            (0..1, 0, top, node.own_text.iter().sum(), is_beside)
+        } else {
+            let top = self.content_top + line.top;
+            (fragment.bytes.clone(), fragment.phase, top, line.h, is_on_line)
+        };
+        if !is_beside && !(top..top + h).contains(&y) {
+            let byte = if y < top { bytes.start } else { bytes.end };
+            return Some((fragment.node, byte, false));
+        }
+        let text = &self.texts[fragment.node][bytes.clone()];
+        let pen = i64::from(x - fragment.x) * 64 - i64::from(phase);
+        let count = text.chars().count() as i64;
+        let passed = if self.picks_cell {
+            let cells = (0..count).filter(|at| pen >= (at + 1) * node.advance).count();
+            cells.min((count - 1).max(0) as usize)
+        } else {
+            (0..count).filter(|at| pen * 2 >= (2 * at + 1) * node.advance).count()
+        };
+        let byte = bytes.start + text.chars().take(passed).map(char::len_utf8).sum::<usize>();
+        Some((fragment.node, byte, true))
+    }
 }
 
 fn unpack_clip(prim: &GpuPrimitive) -> [i32; 4] {
@@ -846,6 +989,231 @@ fn random_paragraphs_match_reference_line_breaker() {
     }
 }
 
+// Catches a paragraph wrapping at the edge of a `scroll_x` box, or the box scrolling short of or past the longest line.
+#[test]
+fn paragraph_in_a_sideways_box_breaks_only_where_the_reference_does_in_a_wide_one() {
+    let mut random = SplitMix64::new(0x51A7_0000_000B);
+    let mut solver = LayoutSolver::new();
+    for case in 0..RANDOM_PARAGRAPHS {
+        let mut paragraph = generate_fit_paragraph(&mut random);
+        let view_w = 1 + random.below(200) as i32;
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().scroll_x().scroll_y().id(PAGE), |ui| {
+            write_flow(ui, paragraph_style(&paragraph), &paragraph.flow)
+        });
+        solve_at(&mut solver, view_w, 0);
+        let in_a_wide_box = RandomParagraph {
+            width: WHOLE_VIEW as u16,
+            align: 0,
+            ..paragraph.clone()
+        };
+        paragraph.width = Reference::new(&in_a_wide_box).measure_widest_line();
+        let reference = Reference::new(&paragraph);
+        let difference = find_difference(&solver, &paragraph, &reference);
+        assert!(
+            difference.is_none(),
+            "case {case} in {view_w} px, {}\n{paragraph:?}",
+            difference.unwrap_or_default()
+        );
+        let scrolled = solver.calculate_max_scroll(&solver.scroll_containers()[0])[HORIZONTAL];
+        assert_eq!(scrolled, (i32::from(paragraph.width) - view_w).max(0), "case {case}");
+    }
+}
+
+// Catches an explicitly sized or expanding paragraph keeping its longest line in a `scroll_x` box, wrapping text stopping
+// wrapping there, or any container mode or display scale cutting an unsized paragraph.
+#[test]
+fn sideways_box_changes_only_the_paragraphs_directly_inside_that_take_no_width() {
+    let mut random = SplitMix64::new(0x51A7_0000_000C);
+    let mut solver = LayoutSolver::new();
+    let modes = [
+        Style::new().col(),
+        Style::new().row(),
+        Style::new().row().wrap(),
+        Style::new().row_or_col(),
+        Style::new().wrap_columns(),
+        Style::new().masonry(),
+    ];
+    for case in 0..RANDOM_WINDOWS {
+        let paragraph = generate_fit_paragraph(&mut random);
+        let words = generate_text(&mut random, 60);
+        let mode = random.below(modes.len() as u64) as usize;
+        let scale = [1000, 1250, 1500][random.below(3) as usize];
+        let length = 1 + random.below(200) as u16;
+        let view_w = 1 + random.below(200) as i32;
+        let wide = i32::from(u16::MAX);
+        let style = paragraph_style(&paragraph);
+        for (kind, plain_w) in [
+            ("fit", wide),
+            ("w", wide),
+            ("max_w", wide),
+            ("expand_w", view_w),
+            ("w_permille", view_w),
+            ("wrapping text", view_w),
+        ] {
+            let [sideways, plain] = [true, false].map(|scrolls| {
+                let mut ui = solver.begin_host_frame(0);
+                let page = modes[mode].id(PAGE).when(scrolls, Style::scroll_x);
+                ui.container(page, |ui| match kind {
+                    "w" => write_flow(ui, style.w(length), &paragraph.flow),
+                    "max_w" => write_flow(ui, style.max_w(length), &paragraph.flow),
+                    "expand_w" => write_flow(ui, style.expand_w(), &paragraph.flow),
+                    "w_permille" => write_flow(ui, style.w_permille(600), &paragraph.flow),
+                    "wrapping text" => ui.text(Style::new().wrap(), &words),
+                    _ => write_flow(ui, style, &paragraph.flow),
+                });
+                solver.set_scale(scale);
+                solve_at(&mut solver, if scrolls { view_w } else { plain_w }, 0);
+                (1..solver.elements().len())
+                    .map(|node| as_xywh(solver.node_rect(node)))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                sideways, plain,
+                "case {case}, {kind} in mode {mode} at {scale} in {view_w} px\n{paragraph:?}"
+            );
+        }
+    }
+}
+
+// Catches a `scroll_x` row shrinking a paragraph when a wrapping text sibling can shrink instead, a paragraph in a plain
+// row stopping shrinking, or a column or row inside a `scroll_x` box stopping wrapping.
+#[test]
+fn paragraph_keeps_its_line_in_a_sideways_row_and_wraps_in_rows_and_cells_inside_one() {
+    const LINE: &str = "a line of code that is wider than its box";
+    let line_w = {
+        let metrics = &mut DeterministicFonts::default().metrics;
+        crate::layout::measure_text_width(metrics, LINE, 14)
+    };
+    let mut solver = LayoutSolver::new();
+    let mut solve_widths = |page: Style, holder: Option<Style>| {
+        let mut ui = solver.begin_host_frame(0);
+        let line = Style::new().font_size(14);
+        let write_row = |ui: &mut HostUi<'_>| {
+            ui.paragraph(line.id(PARAGRAPH), |ui| ui.span(line, LINE));
+            ui.text(line.wrap().id(LABEL), LINE);
+        };
+        ui.container(page.id(PAGE), |ui| match holder {
+            Some(holder) => ui.container(holder.expand_w(), write_row),
+            None => write_row(ui),
+        });
+        solve_at(&mut solver, 120, 0);
+        [PARAGRAPH, LABEL].map(|id| rect_of(&solver, id)[2])
+    };
+    assert!(line_w > 120);
+    let [row, col] = [Style::new().row(), Style::new().col()];
+    assert_eq!(solve_widths(row.scroll_x(), None), [line_w, 0]);
+    assert_eq!(solve_widths(row.scroll_x(), Some(col)), [120; 2]);
+    for (page, holder) in [(row, None), (row.scroll_y(), None), (row.scroll_x(), Some(row))] {
+        let [paragraph, text] = solve_widths(page, holder);
+        assert!(paragraph < line_w && paragraph + text == 120);
+    }
+}
+
+// Catches a line past the 65,535 px of a `u16` width that breaks in a sideways box, or a box that stops short of its end.
+#[test]
+fn line_wider_than_a_u16_stays_whole_and_the_sideways_box_scrolls_to_its_end() {
+    const VIEW_W: i32 = 400;
+    let line = "minified;".repeat(1_500);
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().scroll_x().id(CODE_BOX), |ui| {
+        ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
+            ui.span(Style::new().text_color(TEXT_COLOR), &line)
+        });
+    });
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H),
+        &ScrollStates::with_offset(CODE_BOX, HORIZONTAL, i32::MAX),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
+    let [x, _, w, _] = rect_of(&solver, PARAGRAPH);
+    assert!(w > i32::from(u16::MAX));
+    assert_eq!(x + w, VIEW_W);
+    assert_eq!(collect_solved_lines(&solver, PARAGRAPH_INDEX).len(), 1);
+    assert!(solved.emitted_primitives > 0);
+    let metrics = &mut DeterministicFonts::default().metrics;
+    let hit = solver.find_text_pos_at(VIEW_W - 1, 5, false, true, metrics).unwrap();
+    assert_eq!(hit.pos.byte_offset, line.len() - 1);
+}
+
+// Catches a sideways box in a row that grows with the longest line of the paragraph inside it and pushes its neighbor out.
+#[test]
+fn sideways_box_in_a_row_keeps_its_share_beside_a_neighbor() {
+    let mut solver = LayoutSolver::new();
+    for style in [Style::new(), Style::new().expand_w()] {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().row(), |ui| {
+            ui.container(style.scroll_x().id(CODE_BOX), |ui| {
+                ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
+                    ui.span(Style::new(), &"a long line ".repeat(10))
+                });
+            });
+            ui.element(Style::new().w(100).h(20).id(LABEL));
+        });
+        solve_at(&mut solver, 300, 0);
+        let [code_box, paragraph, neighbor] = [CODE_BOX, PARAGRAPH, LABEL].map(|id| rect_of(&solver, id));
+        assert_eq!([code_box[2], neighbor[0], neighbor[2]], [200, 200, 100]);
+        assert!(paragraph[2] > 300);
+    }
+}
+
+// Catches a root paragraph (which has no parent) reading a parent's scroll flags when a `scroll_x` box sits inside it.
+#[test]
+fn root_paragraph_wraps_around_a_sideways_box_inside_it() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.paragraph(Style::new(), |ui| {
+        ui.container(Style::new().scroll_x().w(50).id(CODE_BOX), |ui| {
+            ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
+                ui.span(Style::new(), "a long line of code")
+            });
+        });
+        ui.span(Style::new().id(LABEL), "words that wrap around the box");
+    });
+    solve_at(&mut solver, 100, 0);
+    assert!(rect_of(&solver, PARAGRAPH)[2] > 100);
+    assert!(collect_solved_lines(&solver, 0).len() > 1);
+}
+
+// Catches a paragraph on a fluid track wrapping inside a `scroll_x` box because its minimum width lags behind the current
+// track progress.
+#[test]
+fn paragraph_on_a_track_keeps_its_line_in_a_sideways_box() {
+    const LINE: &str = "one line of words that is wider than every view";
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let fluid = Style::new().cq_font_size(14, 28).cq_linear();
+    ui.container(Style::new().cq_track(100, 500), |ui| {
+        ui.container(Style::new().scroll_x().expand_w().id(CODE_BOX), |ui| {
+            ui.span(fluid.id(LABEL), LINE);
+            ui.paragraph(fluid.id(PARAGRAPH), |ui| {
+                ui.span(fluid, &LINE[..9]);
+                ui.span(fluid, &LINE[9..]);
+            });
+        });
+    });
+    let mut widths = Vec::new();
+    for view_w in [100, 200, 150, 130] {
+        solve_at(&mut solver, view_w, 0);
+        let [span, paragraph] = [LABEL, PARAGRAPH].map(|id| rect_of(&solver, id));
+        assert!(span[2] > view_w && paragraph[2] > view_w, "{view_w} px");
+        for id in [LABEL, PARAGRAPH] {
+            let index = find_element(&solver, id);
+            assert_eq!(collect_solved_lines(&solver, index).len(), 1, "{view_w} px");
+        }
+        widths.push(span[2]);
+    }
+    assert!(widths[0] < widths[3] && widths[3] < widths[2] && widths[2] < widths[1]);
+}
+
 // Catches a paragraph without a set width that is wider or narrower than its longest line, from the padding of an empty
 // run, a run of only `\n`, or a group that closes after one.
 #[test]
@@ -970,6 +1338,150 @@ fn paragraphs_paint_the_same_pixels_in_a_short_window() {
     assert!(compared > RANDOM_WINDOWS / 2, "{compared}");
 }
 
+// Catches a hit on the box around all lines of a run, a hit on the height of the line where the box of the run is smaller,
+// vertical padding that misses the pointer between two lines or past its group, a line below a set height that takes it, and
+// a group that misses the pointer on a box or on the padding of a run inside it.
+#[test]
+fn random_points_hit_the_boxes_of_runs_and_of_what_groups_hold() {
+    let mut random = SplitMix64::new(0x51A7_0000_0009);
+    let mut solver = LayoutSolver::new();
+    let mut hits_past_clip = 0;
+    let mut hits_past_own_box = 0;
+    for case in 0..RANDOM_PARAGRAPHS {
+        let paragraph = generate_paragraph(&mut random);
+        write_random_paragraph(&mut solver, &paragraph);
+        solve_at(&mut solver, 400, 0);
+        let h = rect_of(&solver, PARAGRAPH)[3];
+        solve_at(&mut solver, 400, random.below(1 + (h - VIEW_H).max(0) as u64) as i32);
+        let shown = rect_of(&solver, PARAGRAPH);
+        let reference = Reference::new(&paragraph);
+        let content_top = shown[1] + i32::from(paragraph.flow.pads[0]);
+        let boxes = find_line_boxes(&reference, shown, content_top, [400, VIEW_H]);
+        for _ in 0..POINTS {
+            let [x, y] = [
+                random.below(u64::from(paragraph.width) + 10) as i32,
+                random.below(VIEW_H.min(h + 10) as u64) as i32,
+            ];
+            let hits = find_hit_nodes(&reference, &boxes, [x, y]);
+            let is_run = |index: usize| {
+                let node = index.checked_sub(PARAGRAPH_INDEX).filter(|&node| node > 0);
+                node.is_some_and(|node| reference.nodes[node].size.is_none())
+            };
+            let is_hit = |index: usize| {
+                if is_run(index) {
+                    hits[index - PARAGRAPH_INDEX]
+                } else {
+                    solver.node_clip(index).contains(x, y)
+                }
+            };
+            let count = solver.elements().len();
+            let found = solver.find_topmost_index_at(x, y);
+            let expected = (0..count).rev().find(|&index| is_hit(index));
+            assert_eq!(found, expected, "case {case} at {x}, {y} of {shown:?}\n{paragraph:?}");
+            for run in (0..count).filter(|&index| is_run(index)) {
+                let found =
+                    solver.find_topmost_visible(|index, node| index == run && solver.is_node_hit(run, node, x, y));
+                assert_eq!(
+                    found.is_some(),
+                    is_hit(run),
+                    "case {case}, run {run} at {x}, {y} of {shown:?}\n{paragraph:?}"
+                );
+                let own = boxes.iter().filter(|line_box| line_box.node == run - PARAGRAPH_INDEX);
+                let is_on_own = own
+                    .map(|line_box| line_box.rect)
+                    .any(|[left, top, right, bottom]| (left..right).contains(&x) && (top..bottom).contains(&y));
+                hits_past_own_box += usize::from(found.is_some() && !is_on_own);
+            }
+            hits_past_clip += usize::from(found.is_some_and(|index| !solver.node_clip(index).contains(x, y)));
+        }
+    }
+    assert!(hits_past_clip > 0);
+    assert!(hits_past_own_box > 0);
+}
+
+// Catches a press or drag picking a run other than the nearest one, a press beside an inline box finding no text above or
+// below the box's text, a byte offset off by the run's subpixel phase, a line gap assigning clicks to the line below, a
+// press in the gap under the edge that cuts a paragraph, a drag that takes a line out of sight or loses its end outside a
+// paragraph, and a copied paragraph inserting separators between runs or boxes.
+#[test]
+fn random_presses_and_drags_select_the_nearest_byte() {
+    let mut random = SplitMix64::new(0x51A7_0000_000A);
+    let mut solver = LayoutSolver::new();
+    for case in 0..RANDOM_PARAGRAPHS {
+        let paragraph = generate_paragraph(&mut random);
+        write_random_paragraph(&mut solver, &paragraph);
+        solve_at(&mut solver, 400, 0);
+        let h = rect_of(&solver, PARAGRAPH)[3];
+        let scroll_y = if random.chance(50) {
+            random.below(1 + (h - VIEW_H).max(0) as u64) as i32
+        } else {
+            0
+        };
+        solve_at(&mut solver, 400, scroll_y);
+        let shown = rect_of(&solver, PARAGRAPH);
+        let content_top = shown[1] + i32::from(paragraph.flow.pads[0]);
+        let reference = Reference::new(&paragraph);
+        let boxes = find_line_boxes(&reference, shown, content_top, [400, VIEW_H]);
+        let count = solver.elements().len();
+        let metrics = &mut DeterministicFonts::default().metrics;
+        let texts: Vec<&str> = (PARAGRAPH_INDEX..count)
+            .map(|index| solver.element_text(index))
+            .collect();
+        let shows_text: Vec<bool> = (PARAGRAPH_INDEX..count)
+            .map(|index| solver.is_element_selectable(index) && solver.has_visible_line(index, metrics))
+            .collect();
+        for _ in 0..POINTS {
+            let point = [
+                random.below(u64::from(paragraph.width) + 30) as i32,
+                random.below((h.min(VIEW_H) + 60) as u64) as i32 - 30,
+            ];
+            let hits = find_hit_nodes(&reference, &boxes, point);
+            let is_filled = |node: usize| solver.elements()[PARAGRAPH_INDEX + node].bg_color != 0;
+            let pressed = (0..hits.len())
+                .rev()
+                .find(|&node| hits[node] && (!texts[node].is_empty() || is_filled(node)));
+            for [extends, picks_cell] in [[true, false], [true, true], [false, false], [false, true]] {
+                let press = Press {
+                    texts: &texts,
+                    shows_text: &shows_text,
+                    content_top,
+                    clip: [shown[1].max(0), (shown[1] + shown[3]).min(VIEW_H)],
+                    pressed,
+                    picks_cell,
+                    point,
+                };
+                let found = (solver.find_text_pos_at(point[0], point[1], extends, picks_cell, metrics)).map(|hit| {
+                    let TextPos {
+                        element_index,
+                        byte_offset,
+                    } = hit.pos;
+                    (element_index - PARAGRAPH_INDEX, byte_offset, hit.is_on_line)
+                });
+                let expected = press
+                    .find_text_pos(&reference)
+                    .filter(|&(_, _, is_on_line)| extends || is_on_line);
+                assert_eq!(
+                    found, expected,
+                    "case {case} at {point:?} of {shown:?}, drag {extends}, cell {picks_cell}\n{paragraph:?}"
+                );
+            }
+        }
+        let [anchor, focus] =
+            [(PARAGRAPH_INDEX, 0), (count - 1, texts[texts.len() - 1].len())].map(|(element_index, byte_offset)| {
+                TextPos {
+                    element_index,
+                    byte_offset,
+                }
+            });
+        let copied = solver.collect_selected_text(TextSelection {
+            anchor,
+            focus,
+            element_count: count,
+        });
+        assert_eq!(copied.unwrap_or_default(), texts.concat(), "case {case}\n{paragraph:?}");
+    }
+}
+
 // Catches a run whose paragraph lies just outside the window losing the edge of its padding or shadow that still shows.
 #[test]
 fn edge_of_a_run_shows_while_its_paragraph_is_outside_the_window() {
@@ -1012,35 +1524,6 @@ fn runs_below_a_set_height_stay_out_of_the_visible_list() {
         });
         solve_at(&mut solver, 400, 0);
         assert_eq!(solver.visible_indices, [0, 1, 2, 3], "{padding} px");
-    }
-}
-
-// Catches a space that does not fit and ends the line of a word that does, which leaves an empty line before the next word.
-#[test]
-fn word_that_fits_keeps_its_line_when_its_space_does_not() {
-    let mut solver = LayoutSolver::new();
-    for width in 30..40 {
-        let mut ui = solver.begin_host_frame(0);
-        let style = Style::new().font_size(13);
-        ui.container(Style::new(), |ui| {
-            ui.paragraph(Style::new().w(width), |ui| {
-                ui.span(style, "aa");
-                ui.span(style, "aa bbbb");
-            });
-            ui.text(style.w(width).wrap(), "aaaa bbbb");
-        });
-        solve_at(&mut solver, 400, 0);
-        let metrics = &mut DeterministicFonts::default().metrics;
-        let line_h = metrics.find_size(13).line_height();
-        // A word of 4 letters is 30.9 px wide and its space 7.7 px
-        let line_count = if width == 30 { 4 } else { 2 };
-        assert_eq!(
-            collect_solved_lines(&solver, PARAGRAPH_INDEX).len(),
-            line_count,
-            "{width} px"
-        );
-        let heights = [PARAGRAPH_INDEX, PARAGRAPH_INDEX + 3].map(|index| solver.node_rect(index).h);
-        assert_eq!(heights, [line_count as i32 * line_h; 2], "{width} px");
     }
 }
 
@@ -1136,6 +1619,10 @@ fn pass0_rejects_invalid_paragraph_flags_at_offending_element() {
         font_size: FONT_ELLIPSIS,
         ..paragraph(0, 0)
     };
+    let spread_with_a_side = UiElement {
+        dir_level_side: ALIGN_SIDE_LEFT,
+        ..paragraph(0, spread)
+    };
     let cut_group = UiElement {
         font_size: FONT_ELLIPSIS,
         ..paragraph(1, 0)
@@ -1144,7 +1631,7 @@ fn pass0_rejects_invalid_paragraph_flags_at_offending_element() {
         ext_index: 1,
         ..paragraph(1, 0)
     };
-    let rows: [(Vec<UiElement>, usize, ParagraphRefusal); 14] = [
+    let rows: [(Vec<UiElement>, usize, ParagraphRefusal); 15] = [
         (vec![paragraph(0, PIXELS_LEAF)], 1, ParagraphRefusal::Leaf),
         (vec![paragraph(0, LAYOUT_SCROLL_Y)], 1, ParagraphRefusal::Scrolls),
         (
@@ -1158,6 +1645,7 @@ fn pass0_rejects_invalid_paragraph_flags_at_offending_element() {
             2,
             ParagraphRefusal::SpaceBetween,
         ),
+        (vec![spread_with_a_side], 1, ParagraphRefusal::SpaceBetween),
         (vec![cut], 1, ParagraphRefusal::Ellipsis),
         (vec![paragraph(0, 0), cut_group], 2, ParagraphRefusal::Ellipsis),
         (
@@ -1410,29 +1898,6 @@ fn random_trees_with_paragraphs_produce_same_layout_after_resize() {
     }
 }
 
-// Catches DevTools hiding app-authored `wrap` or `expand_w`, exposing Host-injected flags, or re-marking changing
-// recorded bits.
-#[test]
-fn paragraph_marks_keep_written_flags_and_repeat() {
-    let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0);
-    ui.paragraph(Style::new().wrap(), |ui| {
-        for style in [Style::new(), Style::new().wrap(), Style::new().expand_w()] {
-            ui.span(style.font_size(10), "run");
-        }
-    });
-    let written: Vec<u32> = solver.elements().iter().map(|element| element.layout_flags).collect();
-    solver.frame.mark_paragraphs().unwrap();
-    let marked = (solver.elements().to_vec(), solver.frame.inline_kinds.clone());
-    solver.frame.mark_paragraphs().unwrap();
-    assert!(marked == (solver.elements().to_vec(), solver.frame.inline_kinds.clone()));
-    solve_at(&mut solver, 400, 0);
-    let shown: Vec<u32> = (0..written.len())
-        .map(|index| solver.restore_written_element(index).layout_flags)
-        .collect();
-    assert_eq!(shown, written);
-}
-
 // Catches scaled or fluid default fonts overriding `font_size == 0` and inflating smaller runs.
 #[test]
 fn paragraph_without_font_size_keeps_lines_of_small_text_small() {
@@ -1510,6 +1975,7 @@ fn generate_hostile_frame(random: &mut SplitMix64) -> (Vec<UiElement>, String, [
         (PLACEMENT_OVERLAY << PLACEMENT_SHIFT, 50),
         (PLACEMENT_STICKY_Y << PLACEMENT_SHIFT, 2),
         (PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT, 10),
+        (PLACEMENT_TOP_LAYER_HOVER << PLACEMENT_SHIFT, 10),
     ];
     let mut texts = String::new();
     let mut elements = vec![build_column_root()];
@@ -1604,11 +2070,25 @@ fn hostile_paragraph_frames_solve_and_hit_test_without_panicking() {
         }
         solved += 1;
         for width in [1, 1 + random.below(1_200) as i32, 32_000] {
+            solver.set_shown_tooltip(Some(TooltipTrigger {
+                line: random.below(5) as u32,
+                ..TooltipTrigger::of_anchor(random.pick(elements.len()), 0)
+            }));
             solve_at(&mut solver, width, random.below(5_000) as i32);
             let [x, y] = [width, VIEW_H].map(|side| random.below(side as u64) as i32);
             solver.find_hot_index(x, y);
             let metrics = &mut DeterministicFonts::default().metrics;
-            solver.find_text_pos_at(x, y, random.chance(50), random.chance(50), metrics);
+            if let Some(hit) = solver.find_text_pos_at(x, y, random.chance(50), random.chance(50), metrics) {
+                for unit in [TextUnit::Word, TextUnit::Line] {
+                    for pos in solver.find_unit_positions(hit.pos, unit) {
+                        assert!(solver.element_text(pos.element_index).is_char_boundary(pos.byte_offset));
+                    }
+                }
+            }
+            let target = random.pick(elements.len());
+            solver.find_run_line_at(target, x, y);
+            let view = ClipRect::from_viewport(0, 0, width, VIEW_H);
+            solver.for_each_focus_ring(target, view, &mut |ring| assert!(ring.size[0] > 0.0));
             let [first, last] = [0, elements.len() - 1].map(|element_index| TextPos {
                 element_index,
                 byte_offset: 0,
@@ -1621,54 +2101,6 @@ fn hostile_paragraph_frames_solve_and_hit_test_without_panicking() {
         }
     }
     assert!(solved > HOSTILE_FRAMES / 2, "{solved}");
-}
-
-// Catches `expand_w` turning a run or inline group into a full-width inline box when copied from the paragraph style.
-#[test]
-fn expand_w_on_run_or_group_has_no_effect() {
-    let lines = [false, true].map(|expands| {
-        let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0);
-        ui.container(Style::new(), |ui| {
-            ui.paragraph(Style::new().w(90), |ui| {
-                let style = Style::new().when(expands, Style::expand_w);
-                ui.span(style, "some words ");
-                ui.paragraph(style, |ui| ui.span(style, "in a group of runs"));
-            });
-        });
-        solve_at(&mut solver, 400, 0);
-        collect_solved_lines(&solver, PARAGRAPH_INDEX)
-    });
-    assert!(lines[0].len() > 1);
-    assert_eq!(lines[0], lines[1]);
-}
-
-// Catches runs with explicit `h`, `w_permille`, or sizing bounds flowing inline as text runs.
-#[test]
-fn sized_run_becomes_an_inline_box() {
-    let sizes: [Style<Ext>; 3] = [
-        Style::new().h(30).into(),
-        Style::new().w_permille(500).into(),
-        Style::new().max_w(40),
-    ];
-    for style in sizes {
-        let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0);
-        ui.container(Style::new(), |ui| {
-            ui.paragraph(Style::new().w(100), |ui| {
-                ui.span(Style::new(), "ab ");
-                ui.span(style.id(BADGE), "one two three four");
-            });
-        });
-        solve_at(&mut solver, 400, 0);
-        let badge = find_element(&solver, BADGE);
-        let fragments: Vec<PlainFragment> = (collect_solved_lines(&solver, PARAGRAPH_INDEX).into_iter())
-            .flat_map(|line| line.fragments)
-            .filter(|fragment| fragment.node == badge)
-            .collect();
-        assert_eq!(fragments.len(), 1);
-        assert_eq!(fragments[0].w, rect_of(&solver, BADGE)[2]);
-    }
 }
 
 // Catches an `offset` on an inline box shifting its line or following text.
@@ -1690,56 +2122,6 @@ fn offset_on_inline_box_moves_only_the_box() {
     });
     let [paragraph, [x, y, w, h], link] = rects[0];
     assert_eq!(rects[1], [paragraph, [x + 5, y + 7, w, h], link]);
-}
-
-// Catches a run starting with `\n` leaving its left padding on the preceding line.
-#[test]
-fn padding_of_a_run_waits_for_its_first_character() {
-    let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0);
-    ui.container(Style::new(), |ui| {
-        ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
-            ui.span(Style::new(), "abc");
-            ui.span(Style::new().pad_left(9).id(LINK), "\ndef");
-        });
-    });
-    solve_at(&mut solver, 400, 0);
-    let lines = collect_solved_lines(&solver, PARAGRAPH_INDEX);
-    let text_w = ((advance_of(0) * 3 + 63) >> 6) as i32;
-    assert_eq!(
-        lines.iter().map(|line| line.fragments.len()).collect::<Vec<_>>(),
-        [1, 1]
-    );
-    assert_eq!(lines[1].fragments[0].x, 9);
-    assert_eq!(rect_of(&solver, LINK), [0, lines[1].top, 9 + text_w, lines[1].h]);
-    assert_eq!(rect_of(&solver, PARAGRAPH)[2], 9 + text_w);
-}
-
-// Catches an overlay child inside an inline group altering line breaking or reserving inline space.
-#[test]
-fn overlay_child_of_run_does_not_affect_line_layout() {
-    let lines = [false, true].map(|has_overlay| {
-        let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0);
-        ui.container(Style::new(), |ui| {
-            ui.paragraph(Style::new().w(90), |ui| {
-                ui.span(Style::new(), "some words ");
-                ui.paragraph(Style::new(), |ui| {
-                    ui.span(Style::new(), "and a link ");
-                    ui.span(Style::new(), "in it");
-                    if has_overlay {
-                        ui.element(Style::new().overlay().id(BADGE).w(30).h(20));
-                    }
-                });
-            });
-        });
-        solve_at(&mut solver, 400, 0);
-        if has_overlay {
-            assert_eq!(rect_of(&solver, BADGE)[2..], [30, 20]);
-        }
-        collect_solved_lines(&solver, PARAGRAPH_INDEX)
-    });
-    assert_eq!(lines[0], lines[1]);
 }
 
 // Catches gaps or overlaps between underlines of adjacent runs on the same line.
@@ -1875,86 +2257,6 @@ fn scroll_into_view_includes_all_lines_of_wrapped_link() {
     assert_eq!(offsets[0].offset[VERTICAL], y + h - VIEW_H);
 }
 
-// Catches a wrapped run background rounding split edges, leaving gaps at breaks, clipping vertical padding at the
-// paragraph, or inflating line height.
-#[test]
-fn wrapped_run_background_paints_per_line_with_square_break_edges() {
-    const RADIUS: u16 = 6;
-    let code = Style::new()
-        .font_size(16)
-        .pad_xy(5, 3)
-        .bg(CODE_BG)
-        .radius(RADIUS)
-        .text_color(TEXT_COLOR);
-    let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0);
-    ui.container(Style::new().pad(20), |ui| {
-        ui.paragraph(Style::new().font_size(16).w(120).id(PARAGRAPH), |ui| {
-            ui.span(code.id(LINK), "code of more words than one line holds");
-        });
-    });
-    let prims = solve_at(&mut solver, 400, 0);
-    let boxes: Vec<&GpuPrimitive> = prims.iter().filter(|prim| prim.bg_color == CODE_BG).collect();
-    let lines = collect_solved_lines(&solver, PARAGRAPH_INDEX);
-    assert!(lines.len() > 2);
-    assert_eq!(boxes.len(), lines.len());
-    let [ascent, descent] = font_metrics(16);
-    let overhang = f32::from(RADIUS);
-    for (at, (painted, line)) in boxes.iter().zip(&lines).enumerate() {
-        assert_eq!(line.h, ascent + descent);
-        let [left, right] = [20 + line.fragments[0].x, 20 + line.fragments[0].x + line.fragments[0].w];
-        let [is_first, is_last] = [at == 0, at + 1 == lines.len()];
-        let min_x = if is_first {
-            left as f32 - 5.0
-        } else {
-            left as f32 - overhang
-        };
-        let max_x = if is_last {
-            right as f32 + 5.0
-        } else {
-            right as f32 + overhang
-        };
-        assert_eq!(painted.pos, [min_x, (20 + line.top - 3) as f32], "line {at}");
-        assert_eq!(painted.size, [max_x - min_x, (line.h + 6) as f32], "line {at}");
-        let [clip_min, clip_max] = [painted.clip_min_xy, painted.clip_max_xy].map(|xy| [xy & 0xFFFF, xy >> 16]);
-        let cut_left = if is_first { 20 } else { left as u32 };
-        let cut_right = if is_last { 140 } else { right as u32 };
-        assert_eq!(
-            [clip_min, clip_max],
-            [[cut_left, 0], [cut_right, VIEW_H as u32]],
-            "line {at}"
-        );
-    }
-}
-
-// Catches an inline group background excluding child horizontal padding or inline boxes inside it.
-#[test]
-fn group_background_wraps_child_padding_and_inline_boxes() {
-    let mut solver = LayoutSolver::new();
-    let mut ui = solver.begin_host_frame(0);
-    ui.container(Style::new(), |ui| {
-        ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
-            ui.span(Style::new(), "ab");
-            ui.paragraph(Style::new().pad_left(3).bg(CODE_BG).id(LINK), |ui| {
-                ui.span(Style::new().pad_xy(4, 0), "code");
-                ui.element(Style::new().w(30).h(10).id(BADGE));
-            });
-        });
-    });
-    let prims = solve_at(&mut solver, 400, 0);
-    let painted = prims.iter().find(|prim| prim.bg_color == CODE_BG).unwrap();
-    let [x, _, w, _] = rect_of(&solver, LINK);
-    let [badge_x, badge_y, badge_w, badge_h] = rect_of(&solver, BADGE);
-    let before_w = advance_of(0) * 2;
-    let code_w = before_w + (3 + 4) * 64 + advance_of(0) * 4 + 4 * 64;
-    assert_eq!(i64::from(x), before_w >> 6);
-    assert_eq!(i64::from(badge_x), code_w >> 6);
-    assert_eq!(x + w, badge_x + badge_w);
-    assert_eq!([painted.pos[0], painted.size[0]], [x as f32, w as f32]);
-    // Textless inline boxes align their bottom edge to the line baseline.
-    assert_eq!(badge_y + badge_h, font_metrics(0)[0]);
-}
-
 // Catches adjacent runs snapping to integer pixels between runs or drifting off the shared line baseline.
 #[test]
 fn adjacent_run_glyphs_continue_pen_on_shared_baseline() {
@@ -2003,54 +2305,598 @@ fn paragraph_in_baseline_row_aligns_on_first_line_baseline() {
     assert_eq!(paragraph_y + 7 + first.baseline, label_y + font_metrics(40)[0]);
 }
 
-// Catches a nested paragraph with an explicit width flowing into its parent's lines.
+// Catches a press that the box around all lines of a later run takes, from the text of an overlay under it, or from the
+// text before a run without selection.
 #[test]
-fn sized_nested_paragraph_lays_out_as_inline_box() {
+fn press_beside_the_lines_of_a_run_reaches_what_is_painted_there() {
+    let press = |has_overlay: bool| {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new(), |ui| {
+            ui.paragraph(Style::new().w(100), |ui| {
+                ui.span(Style::new(), "aaaa ");
+                if has_overlay {
+                    ui.text(Style::new().overlay(), "over");
+                }
+                let run = Style::new().when(!has_overlay, |style| style.no_select());
+                ui.span(run, "cc dddd eeee ffff gggg");
+            });
+        });
+        solve_at(&mut solver, 400, 0);
+        let last = solver.elements().len() - 1;
+        assert!(solver.node_clip(last).contains(10, 5));
+        let metrics = &mut DeterministicFonts::default().metrics;
+        (solver.find_text_pos_at(10, 5, false, false, metrics)).map(|hit| hit.pos.element_index)
+    };
+    let before = PARAGRAPH_INDEX + 1;
+    assert_eq!([press(true), press(false)], [Some(before + 1), Some(before)]);
+}
+
+// Catches a press inside a nested paragraph, or a drag beside it, that lands on its own text or on the run whose box
+// reaches over the pointer.
+#[test]
+fn press_and_drag_over_a_nested_paragraph_land_on_the_run_at_the_pointer() {
+    let run = |text: &str, parts: Vec<Part>| Flow {
+        font_px: 14,
+        pads: [0; 4],
+        radius: 0,
+        border: 0,
+        shadow: 0,
+        text: text.to_owned(),
+        parts,
+    };
+    let nested = run(
+        "one two three ",
+        vec![
+            Part::Flow(run("four five six seven ", Vec::new())),
+            Part::Flow(run("eight nine", Vec::new())),
+        ],
+    );
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
-        ui.paragraph(Style::new().w(200).id(PARAGRAPH), |ui| {
-            ui.span(Style::new(), "ab ");
-            ui.paragraph(Style::new().w(50).id(BADGE), |ui| {
-                ui.span(Style::new(), "one two three")
+        ui.paragraph(Style::new(), |ui| {
+            ui.span(Style::new(), "before ");
+            write_flow(ui, Style::new().w(100).into(), &nested);
+        });
+    });
+    solve_at(&mut solver, 400, 0);
+    let root = PARAGRAPH_INDEX + 2;
+    let [x, y, _, _] = as_xywh(solver.node_rect(root));
+    let lines = collect_solved_lines(&solver, root);
+    let outer_baseline = collect_solved_lines(&solver, PARAGRAPH_INDEX)[0].baseline;
+    assert_eq!(
+        y + lines[0].baseline,
+        solver.node_rect(PARAGRAPH_INDEX).y + outer_baseline
+    );
+    assert!(lines.iter().any(|line| line.fragments.len() > 1));
+    for line in &lines {
+        for fragment in &line.fragments {
+            let point = [x + fragment.x + fragment.w / 2, y + line.top + line.h / 2];
+            let metrics = &mut DeterministicFonts::default().metrics;
+            let hit = solver
+                .find_text_pos_at(point[0], point[1], false, false, metrics)
+                .unwrap();
+            assert_eq!(hit.pos.element_index, fragment.node, "at {point:?}");
+            assert!(fragment.bytes.contains(&hit.pos.byte_offset));
+        }
+        let last = &line.fragments[line.fragments.len() - 1];
+        let metrics = &mut DeterministicFonts::default().metrics;
+        let hit = (solver.find_text_pos_at(390, y + line.top + line.h / 2, true, false, metrics)).unwrap();
+        assert_eq!(
+            [hit.pos.element_index, hit.pos.byte_offset],
+            [last.node, last.bytes.end]
+        );
+    }
+}
+
+// Catches a press beside a wrapped text in an inline box, or beside a nested paragraph, that finds no text above its first
+// line or below its last one, or that takes the wrong one of its lines or of its runs.
+#[test]
+fn press_beside_an_inline_box_takes_its_nearest_line() {
+    const WORDS: &str = "one two three";
+    let mut solver = LayoutSolver::new();
+    for is_nested in [false, true] {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new(), |ui| {
+            ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
+                ui.span(Style::new(), "before ");
+                ui.element(Style::new().w(20).h(60));
+                let held = Style::new().w(50).h(80).pad_top(6).id(LABEL);
+                if is_nested {
+                    ui.paragraph(held, |ui| {
+                        ui.span(Style::new(), &WORDS[..2]);
+                        ui.span(Style::new(), &WORDS[2..]);
+                    });
+                } else {
+                    ui.text(held.wrap(), WORDS);
+                }
+            });
+        });
+        solve_at(&mut solver, 400, 0);
+        let label = find_element(&solver, LABEL);
+        let [x, y, w, h] = rect_of(&solver, LABEL);
+        let line_top = rect_of(&solver, PARAGRAPH)[1];
+        assert!(line_top + 1 < y + 6);
+        for (press_y, byte) in [
+            (line_top + 1, "one".len()),
+            (y + 1, "one".len()),
+            (y + h - 1, WORDS.len()),
+        ] {
+            let metrics = &mut DeterministicFonts::default().metrics;
+            let hit = solver.find_text_pos_at(x + w + 30, press_y, false, false, metrics);
+            let found = hit.map(|hit| (hit.pos.element_index, hit.pos.byte_offset));
+            let expected = if is_nested {
+                (label + 2, byte - 2)
+            } else {
+                (label, byte)
+            };
+            assert_eq!(found, Some(expected), "nested {is_nested} at {press_y}");
+        }
+    }
+}
+
+// Catches a gap or an overlap between the highlights of neighbor runs, a highlight that starts past the fraction of a
+// pixel its run starts at, and the highlight of a whole line that stops before the last pixel of the line.
+#[test]
+fn highlight_of_every_range_meets_its_neighbors_on_whole_pixels() {
+    const RUNS: [(u16, &str); 3] = [(13, "abcd"), (17, "efg"), (11, "hijk")];
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.paragraph(Style::new(), |ui| {
+            for (font_px, text) in RUNS {
+                ui.span(Style::new().font_size(font_px).text_color(TEXT_COLOR), text);
+            }
+        });
+    });
+    // Each position of a character with the pen it starts at, the end of a run and the start of the next one both
+    let mut positions = Vec::new();
+    let mut pen = 0;
+    for (run, (font_px, text)) in RUNS.into_iter().enumerate() {
+        for byte in 0..=text.len() {
+            let pos = TextPos {
+                element_index: PARAGRAPH_INDEX + 1 + run,
+                byte_offset: byte,
+            };
+            positions.push((pos, pen + byte as i64 * advance_of(font_px)));
+        }
+        pen += text.len() as i64 * advance_of(font_px);
+    }
+    let line_w = (pen + 63) >> 6;
+    let left_of = |at: i64| if at == pen { line_w } else { at >> 6 };
+    for (first, &(anchor, start)) in positions.iter().enumerate() {
+        for &(focus, end) in positions[first + 1..].iter().filter(|(_, end)| *end > start) {
+            let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+            let solved = solver.solve(
+                ClipRect::from_viewport(0, 0, 400, VIEW_H),
+                &ScrollStates::default(),
+                -1,
+                -1,
+                0,
+                Some(TextSelection {
+                    anchor,
+                    focus,
+                    element_count: PARAGRAPH_INDEX + 1 + RUNS.len(),
+                }),
+                None,
+                &mut DeterministicFonts::default(),
+                &mut prims,
+            );
+            let boxes: Vec<[f32; 2]> = (prims[..solved.emitted_primitives].iter())
+                .filter(|prim| prim.bg_color == SELECTION_COLOR)
+                .map(|prim| [prim.pos[0], prim.pos[0] + prim.size[0]])
+                .collect();
+            assert!(boxes.windows(2).all(|pair| pair[0][1] == pair[1][0]), "{boxes:?}");
+            let covered = [boxes[0][0], boxes[boxes.len() - 1][1]];
+            assert_eq!(
+                covered,
+                [left_of(start) as f32, left_of(end) as f32],
+                "range {start} to {end}"
+            );
+        }
+    }
+}
+
+// Catches a double click that stops at the end of a run inside a word, that passes a box or a run without selection, that
+// takes one of two runs of spaces, and a triple click that stops at a run, passes a manual break or one in a run without
+// selection, or takes the inline box its line starts with.
+#[test]
+fn words_and_lines_go_on_through_the_runs_of_a_paragraph() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.paragraph(Style::new(), |ui| {
+            ui.span(Style::new(), "say un");
+            ui.span(Style::new(), "believ");
+            ui.span(Style::new(), "able things ");
+            ui.text(Style::new().w(40).h(16), "badge");
+            ui.span(Style::new(), "x  ");
+            ui.span(Style::new(), "  y");
+            ui.span(Style::new().no_select(), "skip");
+            ui.span(Style::new(), "word\nnext line");
+        });
+        ui.paragraph(Style::new(), |ui| {
+            ui.text(Style::new().w(40).h(16), "badge");
+            ui.span(Style::new(), " tail");
+            ui.span(Style::new(), " end");
+        });
+        ui.paragraph(Style::new(), |ui| {
+            ui.span(Style::new(), "kept");
+            ui.span(Style::new().no_select(), "1\n2");
+            ui.span(Style::new(), "after");
+        });
+        ui.paragraph(Style::new(), |ui| {
+            ui.span(Style::new(), "μια κα");
+            ui.span(Style::new(), "λημέρα 👋🏽");
+            ui.span(Style::new(), "🏽 τέλος");
+        });
+    });
+    solve_at(&mut solver, 400, 0);
+    let find_units = |element_index: usize, byte_offset: usize, unit: TextUnit| {
+        let pos = TextPos {
+            element_index,
+            byte_offset,
+        };
+        (solver.find_unit_positions(pos, unit)).map(|pos| (pos.element_index, pos.byte_offset))
+    };
+    let words = [
+        ((2, 1), [(2, 0), (2, 3)]),
+        ((2, 5), [(2, 4), (4, 4)]),
+        ((3, 2), [(2, 4), (4, 4)]),
+        ((4, 0), [(2, 4), (4, 4)]),
+        ((4, 11), [(4, 11), (4, 12)]),
+        ((5, 1), [(5, 0), (5, 5)]),
+        ((6, 0), [(6, 0), (6, 1)]),
+        ((6, 2), [(6, 1), (7, 2)]),
+        ((7, 0), [(6, 1), (7, 2)]),
+        ((7, 2), [(7, 2), (7, 3)]),
+        ((9, 2), [(9, 0), (9, 4)]),
+        ((12, 2), [(12, 1), (12, 5)]),
+        ((15, 1), [(15, 0), (15, 4)]),
+        ((19, 9), [(19, 7), (20, 12)]),
+        ((20, 4), [(19, 7), (20, 12)]),
+        ((20, 13), [(20, 13), (20, 17)]),
+        ((21, 5), [(21, 5), (21, 15)]),
+    ];
+    for ((index, byte), expected) in words {
+        assert_eq!(find_units(index, byte, TextUnit::Word), expected, "{index} at {byte}");
+    }
+    assert_eq!(find_units(3, 2, TextUnit::Char), [(3, 2); 2]);
+    assert_eq!(find_units(9, 2, TextUnit::Line), [(2, 0), (9, 4)]);
+    assert_eq!(find_units(9, 7, TextUnit::Line), [(9, 5), (9, 14)]);
+    assert_eq!(find_units(12, 2, TextUnit::Line), [(12, 0), (13, 4)]);
+    assert_eq!(find_units(15, 2, TextUnit::Line), [(15, 0), (15, 4)]);
+    assert_eq!(find_units(17, 2, TextUnit::Line), [(17, 0), (17, 5)]);
+    assert_eq!(find_units(20, 4, TextUnit::Line), [(19, 0), (21, 15)]);
+    let [anchor, focus] = solver.find_unit_positions(
+        TextPos {
+            element_index: 9,
+            byte_offset: 2,
+        },
+        TextUnit::Line,
+    );
+    let copied = solver.collect_selected_text(TextSelection {
+        anchor,
+        focus,
+        element_count: solver.elements().len(),
+    });
+    assert_eq!(copied.as_deref(), Some("say unbelievable things badgex    yword"));
+}
+
+// Catches separators inserted between a run and an inline box, or dropped between texts inside a box, around an overlay,
+// or between two paragraphs whose run padding overlaps. Also catches nested paragraphs breaking copied sentences and
+// distant texts causing unbounded tree climbs.
+#[test]
+fn copy_joins_the_runs_and_boxes_of_a_paragraph() {
+    fn nest(ui: &mut HostUi<'_>, depth: usize) {
+        if depth == 0 {
+            ui.text(Style::new(), "deep");
+        } else {
+            ui.container(Style::new(), |ui| nest(ui, depth - 1));
+        }
+    }
+    let copy = |solver: &mut LayoutSolver| {
+        solve_at(solver, 400, 0);
+        let element_count = solver.elements().len();
+        let last = element_count - 1;
+        let [anchor, focus] =
+            [(0, 0), (last, solver.element_text(last).len())].map(|(element_index, byte_offset)| TextPos {
+                element_index,
+                byte_offset,
+            });
+        let selection = TextSelection {
+            anchor,
+            focus,
+            element_count,
+        };
+        solver.collect_selected_text(selection).unwrap()
+    };
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.paragraph(Style::new(), |ui| {
+            ui.span(Style::new(), "beside ");
+            ui.text(Style::new().w(60).h(16), "a badge");
+            ui.text(Style::new().w(60).h(16), "two");
+            ui.span(Style::new().pad_xy(5, 4), ".");
+        });
+        ui.paragraph(Style::new(), |ui| {
+            ui.span(Style::new(), "a ");
+            ui.paragraph(Style::new().w(90), |ui| {
+                ui.span(Style::new(), "nested ");
+                ui.span(Style::new(), "one");
+            });
+            ui.container(Style::new().w(50).h(50), |ui| {
+                ui.text(Style::new(), "top");
+                ui.text(Style::new(), "end");
+            });
+            ui.span(Style::new(), "last");
+            ui.paragraph(Style::new(), |ui| {
+                ui.text(Style::new().overlay(), "over");
+                ui.span(Style::new(), "after");
+            });
+        });
+    });
+    let copied = copy(&mut solver);
+    let (first, second) = copied.split_once('\n').unwrap();
+    assert_eq!(first, "beside a badgetwo.");
+    let (before, overlay) = second.split_once("last").unwrap();
+    assert_eq!(before, "a nested onetop\nend");
+    assert_eq!(overlay.split_whitespace().collect::<Vec<_>>(), ["over", "after"]);
+
+    for (depth, joined) in [(100, true), (MAX_FLOW_CLIMB + 1, false)] {
+        let mut ui = solver.begin_host_frame(0);
+        ui.paragraph(Style::new(), |ui| {
+            ui.span(Style::new(), "near");
+            nest(ui, depth);
+        });
+        assert_eq!(copy(&mut solver) == "neardeep", joined, "depth {depth}");
+    }
+}
+
+// Catches one focus ring around all lines of a link, a ring that leaves out its padding, a ring of a line out of sight and
+// a ring past the edge of the View that cuts its line.
+#[test]
+fn focus_rings_of_a_wrapped_link_follow_its_line_boxes() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().scroll_y().id(PAGE), |ui| {
+        ui.paragraph(Style::new().w(120).gap(6).pad_top(20), |ui| {
+            ui.span(Style::new(), "before ");
+            ui.paragraph(Style::new().id(LINK).pad_xy(5, 2).bg(CODE_BG), |ui| {
+                ui.span(Style::new(), "a link of some words ");
+                ui.span(Style::new().bold(), "that take three lines");
+            });
+        });
+        ui.element(Style::new().h(600));
+    });
+    let reach = (FOCUS_RING_WIDTH_PX + FOCUS_RING_GAP_PX) as f32;
+    let read_boxes = |solver: &mut LayoutSolver, scroll_y: i32| {
+        let boxes: Vec<GpuPrimitive> = (solve_at(solver, 400, scroll_y).into_iter())
+            .filter(|prim| prim.bg_color == CODE_BG)
+            .collect();
+        let mut rings = Vec::new();
+        let view = ClipRect::from_viewport(0, 0, 400, VIEW_H);
+        solver.for_each_focus_ring(find_element(solver, LINK), view, &mut |ring| rings.push(ring));
+        (boxes, rings)
+    };
+    let (boxes, rings) = read_boxes(&mut solver, 0);
+    assert!(boxes.len() > 2);
+    assert_eq!(rings.len(), boxes.len());
+    for (ring, painted) in rings.iter().zip(&boxes) {
+        assert_eq!(ring.border_color, FOCUS_RING_COLOR);
+        assert_eq!(ring.pos, painted.pos.map(|side| side - reach));
+        assert_eq!(ring.size, painted.size.map(|side| side + 2.0 * reach));
+    }
+    // The first line is out of sight and the top edge of the View cuts the second one
+    let scroll_y = boxes[1].pos[1] as i32 + 4;
+    let (_, rings) = read_boxes(&mut solver, scroll_y);
+    assert_eq!(rings.len(), boxes.len() - 1);
+    assert_eq!(rings[0].pos[1], -4.0 - reach);
+    assert_eq!(unpack_clip(&rings[0])[1], 0);
+    assert_eq!(rings[1].pos[1], boxes[2].pos[1] - reach - scroll_y as f32);
+
+    // A set height cuts the second line
+    const CUT_H: u16 = 30;
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.paragraph(Style::new().w(120).gap(6).h(CUT_H), |ui| {
+            ui.link(LINK, "a link of some words that take three lines");
+        });
+    });
+    let (_, rings) = read_boxes(&mut solver, 0);
+    assert_eq!(rings.len(), 2);
+    let bottom_of = |ring: &GpuPrimitive| ring.pos[1] + ring.size[1];
+    assert!(bottom_of(&rings[1]) > f32::from(CUT_H));
+    assert_eq!(
+        [unpack_clip(&rings[0])[3] as f32, unpack_clip(&rings[1])[3] as f32],
+        [bottom_of(&rings[0]), f32::from(CUT_H)]
+    );
+}
+
+// Catches a link that opens on the height of its font only, so the top of a taller picture or the padding of a code run
+// inside it shows the hand and does not open it, a background as tall as what the link holds, and a focus ring that cuts
+// through the picture.
+#[test]
+fn link_is_hit_on_the_picture_and_the_padded_code_it_holds() {
+    for font_px in [0, 14] {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().pad_top(60), |ui| {
+            ui.paragraph(Style::new(), |ui| {
+                ui.span(Style::new(), "before ");
+                let link = Style::new().font_size(font_px).bg(CODE_BG);
+                let link = ui.style_link_to(LINK, link, "/guide");
+                ui.paragraph(link, |ui| {
+                    ui.span(Style::new(), "a link ");
+                    ui.element(Style::new().w(20).h(40).id(PICTURE));
+                    ui.paragraph(Style::new().pad_xy(0, 9), |ui| {
+                        ui.span(Style::new().pad_xy(5, 6).id(LABEL), "code");
+                    });
+                });
+            });
+        });
+        let prims = solve_at(&mut solver, 400, 0);
+        let link = find_element(&solver, LINK);
+        let [picture_x, picture_y, _, picture_h] = rect_of(&solver, PICTURE);
+        let [code_x, _, code_w, _] = rect_of(&solver, LABEL);
+        let baseline = picture_y + picture_h;
+        let [ascent, descent] = font_metrics(14);
+        let code = [code_x + code_w / 2, baseline - ascent];
+        let points = [
+            ([picture_x + 2, picture_y], true),
+            ([picture_x + 2, picture_y - 1], false),
+            ([code[0], code[1] - 6], true),
+            ([code[0], code[1] - 9], true),
+            ([code[0], code[1] - 10], font_px == 0),
+            ([code[0], baseline + descent + 8], true),
+            ([code[0], baseline + descent + 9], false),
+            ([picture_x - 4, picture_y + 2], font_px == 0),
+        ];
+        for ([x, y], is_hit) in points {
+            let found = solver.find_link_at(x, y);
+            assert_eq!(
+                found,
+                is_hit.then_some((link, Ok("/guide"))),
+                "font {font_px} at {x}, {y}"
+            );
+        }
+
+        let painted = prims.iter().find(|prim| prim.bg_color == CODE_BG).unwrap();
+        let painted_ascent = if font_px == 0 { picture_h } else { ascent };
+        assert_eq!(painted.pos[1], (baseline - painted_ascent) as f32);
+        assert_eq!(painted.size[1], (painted_ascent + descent) as f32);
+        let mut rings = Vec::new();
+        let view = ClipRect::from_viewport(0, 0, 400, VIEW_H);
+        solver.for_each_focus_ring(link, view, &mut |ring| rings.push(ring));
+        let reach = (FOCUS_RING_WIDTH_PX + FOCUS_RING_GAP_PX) as f32;
+        let [ring] = rings[..] else {
+            panic!("{} rings", rings.len());
+        };
+        assert_eq!(ring.pos, [painted.pos[0], picture_y as f32].map(|side| side - reach));
+        assert_eq!(
+            ring.size,
+            [painted.size[0], (picture_h + descent + 9) as f32].map(|side| side + 2.0 * reach)
+        );
+    }
+}
+
+// Catches a layer that walks the lines of its anchor again after another layer did, also when none of them is in sight, and
+// a hidden tooltip that looks for a line at all.
+#[test]
+fn layers_of_a_wrapped_group_walk_its_lines_once() {
+    const LAYERS: usize = 50;
+    const SHOWN_LINE: u32 = 3;
+    let mut solver = LayoutSolver::new();
+    let mut count_visits = |layer: Style, shown_line: Option<u32>, clip_w: u16| {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new(), |ui| {
+            ui.container(Style::new().w(clip_w), |ui| {
+                ui.paragraph(Style::new().w(60).end_main(), |ui| {
+                    ui.paragraph(Style::new().id(LINK), |ui| {
+                        ui.span(Style::new(), &"word ".repeat(10));
+                        for _ in 0..LAYERS {
+                            ui.element(layer.w(10).h(10));
+                        }
+                    });
+                });
+            });
+        });
+        let trigger = TooltipTrigger::of_anchor(0, LINK);
+        solver.set_shown_tooltip(shown_line.map(|line| TooltipTrigger { line, ..trigger }));
+        solve_at(&mut solver, 400, 0);
+        solver.paragraphs.visited_boxes.set(0);
+        solve_at(&mut solver, 400, 1);
+        let last = solver.elements().len() - 1;
+        (
+            solver.paragraphs.visited_boxes.get(),
+            !solver.node_clip(last).is_empty(),
+        )
+    };
+    let [menu, tooltip] = [Style::new().top_layer(), Style::new().hover_layer()];
+    assert_eq!(count_visits(tooltip, None, 60), (0, false));
+    assert_eq!(count_visits(menu, None, 60), (1, true));
+    let shown = SHOWN_LINE as usize + 1;
+    assert_eq!(count_visits(tooltip, Some(SHOWN_LINE), 60), (shown, true));
+    // The edge of the box around the paragraph cuts every line out sideways
+    assert_eq!(count_visits(menu, None, 4), (10, false));
+}
+
+// Catches a link pressed and framed where its picture was before an offset moved it, and a menu written before the picture
+// that is placed against the old place.
+#[test]
+fn picture_moved_by_an_offset_takes_its_link_along() {
+    const MENU: u64 = id("menu");
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().pad_top(60), |ui| {
+        ui.paragraph(Style::new(), |ui| {
+            let link = ui.style_link_to(LINK, Style::new().font_size(14), "/guide");
+            ui.paragraph(link, |ui| {
+                ui.element(Style::new().top_layer().w(60).h(20).id(MENU));
+                ui.span(Style::new(), "a link ");
+                ui.element(Style::new().w(20).h(40).offset(-30, 12).id(PICTURE));
             });
         });
     });
     solve_at(&mut solver, 400, 0);
-    let badge = find_element(&solver, BADGE);
-    assert!(collect_solved_lines(&solver, badge).len() > 1);
-    let outer = collect_solved_lines(&solver, PARAGRAPH_INDEX);
-    assert_eq!(outer.len(), 1);
-    assert_eq!(outer[0].fragments[1].node, badge);
-    assert_eq!(rect_of(&solver, BADGE)[2], 50);
-    assert_eq!(rect_of(&solver, PARAGRAPH)[3], outer[0].h);
-    let inner_baseline = collect_solved_lines(&solver, badge)[0].baseline;
-    assert_eq!(rect_of(&solver, BADGE)[1] + inner_baseline, outer[0].baseline);
+    let [x, y, w, h] = rect_of(&solver, PICTURE);
+    let is_hit = |x: i32, y: i32| solver.find_link_at(x, y).is_some();
+    assert!(is_hit(x, y) && is_hit(x + w - 1, y));
+    assert!(!is_hit(x - 1, y) && !is_hit(x + w, y) && !is_hit(x, y - 1));
+    let link = find_element(&solver, LINK);
+    let mut rings = Vec::new();
+    let view = ClipRect::from_viewport(0, 0, 400, VIEW_H);
+    solver.for_each_focus_ring(link, view, &mut |ring| rings.push(ring));
+    let reach = (FOCUS_RING_WIDTH_PX + FOCUS_RING_GAP_PX) as f32;
+    assert_eq!(rings[0].pos[1] + reach, y as f32);
+    assert_eq!(rings[0].pos[1] + rings[0].size[1] - reach, (y + h) as f32);
+    assert_eq!(rect_of(&solver, MENU)[1], y + h);
 }
 
+// Catches a run cut out sideways, listed for the shadow that reaches into view, that a drag selects without a highlight.
 #[test]
-fn fit_paragraph_matches_longest_line_and_expanding_fills_parent() {
-    for (align, halves) in [(ALIGN_CENTER, 1), (ALIGN_END, 2)] {
-        let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0);
-        ui.container(Style::new(), |ui| {
-            let runs = |ui: &mut HostUi<'_>| {
-                ui.span(Style::new().pad_xy(2, 0), "ab\nabc");
-                ui.element(Style::new().w(11).h(4));
-            };
-            let aligned = match align {
-                ALIGN_CENTER => Style::new().center_main(),
-                _ => Style::new().end_main(),
-            };
-            ui.paragraph(Style::new().id(PARAGRAPH), runs);
-            ui.paragraph(aligned.expand_w().id(LABEL), runs);
+fn run_out_of_sight_with_a_shadow_in_view_takes_no_drag() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.container(Style::new().w(40), |ui| {
+            ui.paragraph(Style::new().w(300), |ui| {
+                ui.span(Style::new(), "word   ");
+                ui.span(Style::new().shadow(40).bg(CODE_BG), "hidden");
+            });
         });
-        solve_at(&mut solver, 400, 0);
-        let widest = (advance_of(0) * 3 + (2 + 11) * 64 + 63) >> 6;
-        assert_eq!(i64::from(rect_of(&solver, PARAGRAPH)[2]), widest);
-        assert_eq!(rect_of(&solver, LABEL)[2], 400);
-        let last = &collect_solved_lines(&solver, find_element(&solver, LABEL))[1];
-        let last_w = ((advance_of(0) * 3) >> 6) + 2 + 11;
-        assert_eq!(i64::from(last.fragments[0].x), (400 - last_w) * halves / 2);
-    }
+    });
+    let prims = solve_at(&mut solver, 400, 0);
+    assert!(prims.iter().any(|prim| prim.bg_color == CODE_BG));
+    let hidden = solver.elements().len() - 1;
+    assert!(solver.node_clip(hidden).is_empty());
+    let metrics = &mut DeterministicFonts::default().metrics;
+    let hit = solver.find_text_pos_at(200, 5, true, false, metrics).unwrap();
+    assert_eq!(hit.pos.element_index, hidden - 1);
+}
+
+// Catches a root paragraph whose link is pressed above the View, where its padding reaches.
+#[test]
+fn link_of_a_root_paragraph_ends_at_the_edge_of_the_view() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.paragraph(Style::new(), |ui| {
+        ui.span(Style::new().pad_xy(0, 10).id(LINK).takes_pointer(), "link");
+    });
+    let view = ClipRect::from_viewport(0, 50, 400, VIEW_H);
+    solver.solve(
+        view,
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY],
+    );
+    let found = [45, 50].map(|y| solver.find_hot_id(2, y));
+    assert_eq!(found, [0, LINK]);
 }

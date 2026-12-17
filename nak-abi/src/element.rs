@@ -39,12 +39,27 @@ pub const CONTAINER_WRAP_COLUMNS: u32 = 5;
 /// parent width. Inside a fluid track, that intrinsic width uses the full unscaled child sizes like any other
 /// container.
 ///
+/// A flow paragraph directly inside a `LAYOUT_SCROLL_X` container (such as a code block) keeps its widest line's width
+/// past the container's inner edge so the container scrolls and lines break only at `\n`. Setting `width`,
+/// `LAYOUT_WIDTH_PERMILLE`, `LAYOUT_EXPAND_W`, or `max_w` wraps it at that width instead. With an intermediate container
+/// (such as a table cell), it wraps to that container. Inline boxes with `LAYOUT_WIDTH_PERMILLE` or `LAYOUT_EXPAND_W`
+/// take a share of the paragraph's width, so lines containing them can still wrap.
+///
 /// Lines break at spaces and `\n`, and run boundaries do not introduce breaks. Spaces at a break, and those that do not
 /// fit at the end of a line, do not take up width. Each line box is as tall as its tallest font or inline box. A
 /// paragraph's own font contributes to every line when its font size is nonzero, and an inline group's font contributes
 /// to the lines it spans. Main alignment aligns each line, `gap` sets the vertical spacing between lines, and cross
 /// alignment has no effect. Horizontal padding on a run or group reserves space before its start and after its end.
 /// Vertical padding expands its painted background box without increasing line height.
+///
+/// A run or group receives pointer input on its painted line boxes, and a group also over any runs and inline boxes it
+/// contains (such as an image taller than its font). Keyboard focus draws one focus ring per visible line around the run
+/// or group and its contents. Tooltips anchor to the hovered line, while other top layers anchor to the first visible
+/// line. Text selection, double-click, triple-click, and copy flow continuously across the runs and inline boxes of a
+/// paragraph.
+///
+/// A frame holds up to 1,048,576 inline fragments across its paragraphs. Longer text belongs in an element with
+/// `LAYOUT_TEXT_WRAP`.
 ///
 /// A run or group appears on a line only when it draws a character there or closes a blank line. A run contributing
 /// only trimmed spaces or a `\n` on a non-empty line starts on the following line along with its left padding.
@@ -63,7 +78,8 @@ pub const MAIN_ALIGN_MASK: u32 = 3 << MAIN_ALIGN_SHIFT;
 pub const LAYOUT_SCROLL_Y: u32 = 1 << 6;
 /// Scrolls the children of the container horizontally inside its box, the root included, with the wheel, Shift with the
 /// wheel, the arrow keys, the overlay scrollbar and the focus. A container other than the root needs an `id` other than 0
-/// and `DISABLED_ID` that no other scroll container of the frame has, and a leaf with it fails Pass 0.
+/// and `DISABLED_ID` that no other scroll container of the frame has, and a leaf with it fails Pass 0. A direct flow
+/// paragraph child keeps its longest line width without wrapping (see `CONTAINER_PARAGRAPH`).
 pub const LAYOUT_SCROLL_X: u32 = 1 << 7;
 // @PERF The cross alignment shares its byte with the placement. Pass 0 checks one field with a highest value per byte
 // with one `vpmaxub`, and a second one per byte made Pass 0 of the dashboard 6 % slower. The cross alignment is that
@@ -123,7 +139,8 @@ pub const PLACEMENT_STICKY_XY: u32 = 6;
 /// side fits, or picks whichever side has more room. The box then shifts along the anchor edge to stay inside the View
 /// and clamps to the remaining space if still too large (scrollable top layers scroll the overflow). Without an explicit
 /// width, it shrinks to content width up to the inset View width. `LAYOUT_EXPAND_W` and `LAYOUT_EXPAND_H` match the
-/// anchor's border box size. `EXT_OFFSET` shifts the box in `x` and `y`, negating the axis perpendicular to the anchor
+/// anchor's border box size, except on an inline run or group inside a paragraph where `LAYOUT_EXPAND_W` matches the
+/// paragraph's content box width. `EXT_OFFSET` shifts the box in `x` and `y`, negating the axis perpendicular to the anchor
 /// edge when flipped. Top layers hide automatically when their anchor scrolls out of view.
 ///
 /// Requires an `id` other than 0 and `DISABLED_ID`, reported in `EVENT_DISMISSED` on an outside press or `Esc`. It takes
@@ -264,7 +281,7 @@ pub const ROLE_CHECKBOX: u8 = 4;
 pub const ROLE_SWITCH: u8 = 5;
 /// Tab selector role (`6`), reporting active tab via `A11Y_SELECTED`.
 pub const ROLE_TAB: u8 = 6;
-/// Section heading role (`7`), paired with a heading level `1..=6` in `dir_and_level`.
+/// Section heading role (`7`), paired with a heading level `1..=6` in `dir_level_side`.
 pub const ROLE_HEADING: u8 = 7;
 /// Dialog container role (`8`), optionally marked modal via `A11Y_MODAL`.
 pub const ROLE_DIALOG: u8 = 8;
@@ -292,9 +309,25 @@ pub const ROLE_LISTBOX: u8 = 17;
 pub const ROLE_OPTION: u8 = 18;
 /// Advisory tooltip role (`19`), paired with `PLACEMENT_TOP_LAYER_HOVER`.
 pub const ROLE_TOOLTIP: u8 = 19;
+/// Table role (`20`), holding `ROLE_ROW` elements.
+pub const ROLE_TABLE: u8 = 20;
+/// Table row role (`21`), holding `ROLE_COLUMN_HEADER` or `ROLE_CELL` elements.
+pub const ROLE_ROW: u8 = 21;
+/// Header cell of a table column (`22`).
+pub const ROLE_COLUMN_HEADER: u8 = 22;
+/// Table cell role (`23`).
+pub const ROLE_CELL: u8 = 23;
+/// List role (`24`), holding `ROLE_LIST_ITEM` elements.
+pub const ROLE_LIST: u8 = 24;
+/// Item of a `ROLE_LIST` (`25`).
+pub const ROLE_LIST_ITEM: u8 = 25;
+/// Quoted block role (`26`).
+pub const ROLE_QUOTE: u8 = 26;
+/// Code block or inline code role (`27`).
+pub const ROLE_CODE: u8 = 27;
 /// Highest valid `ROLE_*` value accepted by Pass 0.
-pub const MAX_ROLE: u8 = ROLE_TOOLTIP;
-/// Low 2-bit mask extracting text direction (`DIR_*`) from `dir_and_level` of `UiElement`.
+pub const MAX_ROLE: u8 = ROLE_CODE;
+/// Low 2-bit mask extracting text direction (`DIR_*`) from `dir_level_side` of `UiElement`.
 pub const DIR_MASK: u8 = 0b11;
 /// Inherits writing direction from the parent element (`0`).
 pub const DIR_INHERIT: u8 = 0;
@@ -302,16 +335,24 @@ pub const DIR_INHERIT: u8 = 0;
 pub const DIR_LTR: u8 = 1;
 /// Forces right-to-left writing direction (`2`). Pass 0 of this version refuses it.
 pub const DIR_RTL: u8 = 2;
-/// Derives writing direction from the element text content (`3`). Pass 0 of this version refuses it.
+/// Derives writing direction from the element text content (`3`). This version lays it out left to right.
 pub const DIR_AUTO: u8 = 3;
-/// Shift of the three bits of the heading level in `UiElement::dir_and_level`, 0 for none and 1 to 6 for the levels.
+/// Shift of the three bits of the heading level in `UiElement::dir_level_side`, 0 for none and 1 to 6 for the levels.
 pub const HEADING_LEVEL_SHIFT: u8 = 2;
-/// Bit mask covering the 3-bit heading level (`0..=6`) in `dir_and_level` of `UiElement`.
+/// Bit mask covering the 3-bit heading level (`0..=6`) in `dir_level_side` of `UiElement`.
 pub const HEADING_LEVEL_MASK: u8 = 0b111 << HEADING_LEVEL_SHIFT;
-/// Highest heading level allowed in `dir_and_level` (matches HTML `h1` through `h6`).
+/// Highest heading level allowed in `dir_level_side` (matches HTML `h1` through `h6`).
 pub const MAX_HEADING_LEVEL: u8 = 6;
-/// The bits 5 to 7 of `UiElement::dir_and_level`, 0 in every element.
-pub const DIR_AND_LEVEL_RESERVED_BITS: u8 = 0b111 << 5;
+/// Bit mask covering the 2-bit physical side (`ALIGN_SIDE_*`) in `UiElement::dir_level_side`. When set, it overrides
+/// horizontal alignment (the main axis of every container mode except `CONTAINER_COL`) for the element's children and
+/// text lines in every writing direction, leaving vertical alignment unchanged. Pass 0 rejects value `3`.
+pub const ALIGN_SIDE_MASK: u8 = 0b11 << 5;
+/// Aligns to the left (`1` in the side field).
+pub const ALIGN_SIDE_LEFT: u8 = 1 << 5;
+/// Aligns to the right (`2` in the side field).
+pub const ALIGN_SIDE_RIGHT: u8 = 2 << 5;
+/// Reserved bit 7 of `UiElement::dir_level_side`, which must be `0` in every element.
+pub const DIR_LEVEL_SIDE_RESERVED_BITS: u8 = 1 << 7;
 /// Marks the control as disabled in accessibility metadata (`1 << 0`).
 pub const A11Y_DISABLED: u16 = 1 << 0;
 /// Marks a checkbox, switch, radio button, or toggle button as checked, selected, or pressed (`1 << 1`).
@@ -458,10 +499,11 @@ pub const EXT_VIRTUAL_LIST: u32 = 1 << 18;
 /// while the file is loading, or 0 when omitted. Word 1 holds an `IMAGE_FIT_*` value in bits 0 to 2, `IMAGE_PIXELATED`,
 /// the source in `IMAGE_SOURCE_MASK` and the transparency `255 - opacity` from `IMAGE_TRANSPARENCY_SHIFT`, with every
 /// other bit 0. A source of 0 reads the slice of the element as pixels or as the bytes of a file, and
-/// `IMAGE_SOURCE_PATH` reads it as a path. Words 2 and 3 are reserved for the `alt` text and 0. With one of `width` and
-/// `height` set and the other 0, the other follows the aspect of the picture. A fit past `IMAGE_FIT_NONE`, a source of
-/// 2 or 3, a word 0 with one side 0 and the other non-zero, another bit in word 1, a reserved word other than 0, and
-/// the block on an element that is not a `LEAF_PIXELS` fail Pass 0.
+/// `IMAGE_SOURCE_PATH` reads it as a path. Word 2 is the guest address and word 3 is the byte length of the `alt`
+/// description for assistive technology (`0` means none). Pass 0 checks that it lies in readable memory and is valid
+/// UTF-8, though this version does not expose it yet. With one of `width` and `height` set and the other 0, the other
+/// follows the aspect of the picture. A fit past `IMAGE_FIT_NONE`, a source of 2 or 3, a word 0 with one side 0 and
+/// the other non-zero, another bit in word 1, and the block on an element that is not a `LEAF_PIXELS` fail Pass 0.
 pub const EXT_IMAGE: u32 = 1 << 19;
 /// Scales the picture to the largest size of its aspect inside the content box, as the `contain` of CSS `object-fit`
 /// does. A word 1 of 0 draws it this way, linear and opaque.
@@ -661,47 +703,47 @@ static EXT_LAYOUT_WORDS: [u8; EXT_LAYOUT_SETS] = {
 pub struct UiElement {
     /// Element name for events, focus, scroll state, watches, and `#fragment` targets (`0` unnamed, `DISABLED_ID` disabled).
     /// An `id` other than `DISABLED_ID` does not take the pointer without `A11Y_TAKES_POINTER`.
-    pub id            : u64,
+    pub id             : u64,
     /// Index of the parent `UiElement` (`< self_index`), or `0xFFFF_FFFF` on the root element `0`.
-    pub parent_index  : u32,
+    pub parent_index   : u32,
     /// Packed container mode, alignments, placement, scroll, watch, leaf kind, and layout bit flags.
-    pub layout_flags  : u32,
+    pub layout_flags   : u32,
     /// Guest address of UTF-8 text, `LEAF_TEXT_INPUT` header+buffer, or `LEAF_PIXELS` image bytes (`0` when empty).
-    pub text_offset   : u32,
+    pub text_offset    : u32,
     /// Byte length of text or image payload, or buffer capacity in bytes for `LEAF_TEXT_INPUT`.
-    pub text_len      : u32,
+    pub text_len       : u32,
     /// Explicit width in logical pixels (or permille with `LAYOUT_WIDTH_PERMILLE`), `0` for auto sizing.
-    pub width         : u16,
+    pub width          : u16,
     /// Explicit height in logical pixels (`0` for auto sizing). `LAYOUT_HEIGHT_PERMILLE` is reserved and refused by Pass 0
     /// of this version.
-    pub height        : u16,
+    pub height         : u16,
     /// `[top, right, bottom, left]` in LTR (block start, inline end, block end, inline start).
-    pub padding       : [u16; 4],
+    pub padding        : [u16; 4],
     /// Packed font pixel size in bits `0..10` (`0` uses `DEFAULT_FONT_PX`) and `FONT_*` style bits in `10..16`.
-    pub font_size     : u16,
+    pub font_size      : u16,
     /// Spacing in logical pixels between consecutive flow children (and default line gap for wrapping containers).
-    pub gap           : u16,
+    pub gap            : u16,
     /// Straight-alpha `0xRRGGBBAA` background color.
-    pub bg_color      : u32,
+    pub bg_color       : u32,
     /// Straight-alpha `0xRRGGBBAA` inner border color.
-    pub border_color  : u32,
+    pub border_color   : u32,
     /// Straight-alpha `0xRRGGBBAA` text and icon tint color.
-    pub text_color    : u32,
+    pub text_color     : u32,
     /// Uniform corner radius in logical pixels.
-    pub corner_radius : u16,
+    pub corner_radius  : u16,
     /// Uniform inner border thickness in logical pixels.
-    pub border_width  : u8,
+    pub border_width   : u8,
     /// Drop shadow blur radius in logical pixels (`0` disables the shadow).
-    pub shadow_blur   : u8,
+    pub shadow_blur    : u8,
     /// 0 names no ext record, and `1..=MAX_EXT_WORDS` names the record that starts at word `ext_index - 1` of the ext
     /// table.
-    pub ext_index     : u32,
+    pub ext_index      : u32,
     /// Semantic accessibility role (`ROLE_NONE..=MAX_ROLE`).
-    pub role          : u8,
-    /// The `DIR_*` direction in bits 0 and 1 and the heading level from `HEADING_LEVEL_SHIFT`.
-    pub dir_and_level : u8,
+    pub role           : u8,
+    /// Packed `DIR_*` direction (bits `0..2`), heading level (`HEADING_LEVEL_SHIFT`), and `ALIGN_SIDE_*` side.
+    pub dir_level_side : u8,
     /// Packed accessibility state bitmask (`A11Y_*`, restricted to `A11Y_KNOWN_BITS`).
-    pub a11y_flags    : u16,
+    pub a11y_flags     : u16,
 }
 
 /// The words of the ext record at the start of `record`, the mask word, the blocks it names and with `EXT_MORE` the
@@ -865,7 +907,7 @@ const _: () = {
     assert!(offset_of!(UiElement, shadow_blur) == 55);
     assert!(offset_of!(UiElement, ext_index) == 56);
     assert!(offset_of!(UiElement, role) == 60);
-    assert!(offset_of!(UiElement, dir_and_level) == 61);
+    assert!(offset_of!(UiElement, dir_level_side) == 61);
     assert!(offset_of!(UiElement, a11y_flags) == 62);
     let layout_fields = [
         CONTAINER_MODE_MASK,
@@ -908,6 +950,7 @@ const _: () = {
         i += 1;
     }
     assert!(covered == u16::MAX);
-    assert!(DIR_MASK & HEADING_LEVEL_MASK == 0 && (DIR_MASK | HEADING_LEVEL_MASK) & DIR_AND_LEVEL_RESERVED_BITS == 0);
-    assert!(DIR_MASK | HEADING_LEVEL_MASK | DIR_AND_LEVEL_RESERVED_BITS == u8::MAX);
+    assert!(DIR_MASK & HEADING_LEVEL_MASK == 0 && (DIR_MASK | HEADING_LEVEL_MASK) & ALIGN_SIDE_MASK == 0);
+    assert!((DIR_MASK | HEADING_LEVEL_MASK | ALIGN_SIDE_MASK) & DIR_LEVEL_SIDE_RESERVED_BITS == 0);
+    assert!(DIR_MASK | HEADING_LEVEL_MASK | ALIGN_SIDE_MASK | DIR_LEVEL_SIDE_RESERVED_BITS == u8::MAX);
 };

@@ -26,7 +26,7 @@ use nak_abi::nak_file::{
     BUILD_ID_BYTES, MAX_ASSET_INDEX_BYTES, MAX_DESCRIPTION_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES, MetadataTextError,
     NAK_FILE_SUFFIX, NakEnvelope, SYM_FILE_SUFFIX, find_symbols, validate_metadata_str,
 };
-use nak_abi::rotation::has_chain_key;
+use nak_abi::rotation::{has_chain_key, holds_local_viewer_key};
 use nak_abi::update::{
     ENDORSEMENT_BYTES, MAX_CHANGELOG_BYTES, MAX_UPDATE_FILE_BYTES, MAX_UPDATE_TARGETS, ReleaseVersion,
     UpdateEndorsement, UpdateError,
@@ -422,7 +422,7 @@ fn find_asset_file(folder: &Path, entry_path: &str) -> Result<AssetFile, String>
 
 fn verify_nak(nak_path: &Path, sym_path: Option<&Path>) -> Result<String, String> {
     let NakFile { image, assets } = read_nak(nak_path)?;
-    let VerifiedImage { envelope, identity } = verify_image(&image).map_err(|e| format_verify_error(nak_path, e))?;
+    let VerifiedImage { envelope, identity } = verify_app_image(nak_path, &image)?;
     let mut report = format!(
         "{}: signed by {}",
         nak_path.display(),
@@ -584,6 +584,18 @@ fn refuse_folder(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Verifies the image of the app at `nak_path` and refuses the public key of the viewer, which `nak` and `nakd` refuse.
+fn verify_app_image<'a>(nak_path: &Path, image: &'a [u8]) -> Result<VerifiedImage<'a>, String> {
+    let verified = verify_image(image).map_err(|e| format_verify_error(nak_path, e))?;
+    if holds_local_viewer_key(verified.envelope.key_chain, &verified.identity.active) {
+        return Err(format!(
+            "{}: its key is the public key of the viewer inside nak, so create a key with 'nak-pack keygen'",
+            nak_path.display()
+        ));
+    }
+    Ok(verified)
 }
 
 fn format_verify_error(nak_path: &Path, error: VerifyError) -> String {
@@ -1891,6 +1903,20 @@ mod tests {
         );
     }
 
+    // Catches `verify` that names a publisher for an app that no nak opens, and one that misses the key after a rotation
+    #[test]
+    fn verify_refuses_the_public_key_of_the_viewer_with_the_command_that_creates_a_key() {
+        let nak = TempFile::new("viewer_key.nak");
+        let viewer = parse_publisher_key_file(include_bytes!("../viewer/viewer.seed")).unwrap();
+        let rotated = parse_publisher_key_file(&build_rotated_key_file(&viewer, &[0x40; 32]).unwrap()).unwrap();
+        for key in [viewer, rotated] {
+            fs::write(&nak.0, build_image_signed_by(&key, None)).unwrap();
+            let refusal = verify_nak(&nak.0, None).unwrap_err();
+            assert!(refusal.contains("the public key of the viewer"), "{refusal}");
+            assert!(refusal.contains("nak-pack keygen"), "{refusal}");
+        }
+    }
+
     #[test]
     fn verify_refuses_a_table_and_an_image_past_their_limits() {
         let nak = TempFile::new("limits.nak");
@@ -2669,6 +2695,9 @@ mod tests {
         let app = AssetApp::write(&root.0);
         let bare_image = root.0.join("plain.nak");
         fs::write(&bare_image, build_image(None)).unwrap();
+        let viewer_key = parse_publisher_key_file(include_bytes!("../viewer/viewer.seed")).unwrap();
+        let viewer_image = root.0.join("viewer.nak");
+        fs::write(&viewer_image, build_image_signed_by(&viewer_key, None)).unwrap();
         let out = root.0.join("app.exe");
         let mut filled = build_plain_slot();
         write_payload_range(&mut filled, 1, 1);
@@ -2767,6 +2796,7 @@ mod tests {
             ),
             (&app.one_file, Some(&app.dist), "is a one file that holds its assets"),
             (&bare_image, Some(&app.dist), "does not sign one"),
+            (&viewer_image, None, "the public key of the viewer inside nak"),
         ];
         for (nak, assets, reason) in apps {
             assert_refused(&bundle_of(nak, &out, assets.map(PathBuf::as_path), &runtime), reason);

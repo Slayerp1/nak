@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.ttf binary
+*.zlib binary
+*.seed binary

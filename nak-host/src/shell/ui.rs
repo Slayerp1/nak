@@ -174,7 +174,7 @@ pub(super) fn write_window_bar(
             for (index, tab) in tabs.iter().enumerate() {
                 let width = strip.tab_width(index);
                 let is_active = index == active;
-                let dot_colors = (tab.active_view().publisher_key())
+                let dot_colors = (tab.active_view().shown_key())
                     .filter(|_| shows_tab_dots)
                     .map(|key| pick_key_colors(&key.genesis));
                 let title = format_tab_title(tab);
@@ -742,7 +742,7 @@ fn write_view_bar(
         if let Some(step) = spinner_step {
             write_spinner(ui, item_id(SPINNER_ID_NAME, index as u32), step);
         }
-        if let Some(key) = view.publisher_key() {
+        if let Some(key) = view.shown_key() {
             let target = (ui.style_button(item_id(KEY_ID_NAME, index as u32), Variant::Ghost))
                 .row()
                 .center_cross()

@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.files.outputs.code }}
+      viewer: ${{ steps.files.outputs.viewer }}
     steps:
       - id: files
         name: Find whether code changed
@@ -40,6 +41,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PULL: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
         run: |
           files=""
           if [ "$EVENT" = pull_request ]; then
@@ -52,8 +54,19 @@ jobs:
               code=false
             fi
           fi
-          echo "$count changed files, code $code"
+          if [ "$EVENT" = push ]; then
+            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" --jq '.files[].filename') || files=""
+            count=$(printf '%s\n' "$files" | grep -c . || true)
+          fi
+          viewer=true
+          if [ "$count" -gt 0 ] && [ "$count" -lt 300 ]; then
+            if ! printf '%s\n' "$files" | grep -qE '^guests/(viewer/|Cargo\.(toml|lock)$)|^nak-pack/viewer/|^scripts/viewer(\.py|_rustc\.rs)$'; then
+              viewer=false
+            fi
+          fi
+          echo "$count changed files, code $code, viewer $viewer"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "viewer=$viewer" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: changes
@@ -109,6 +122,10 @@ jobs:
       - name: Clippy for the guests on rv32im
         working-directory: guests
         run: cargo clippy --locked --offline --workspace -- -D warnings
+
+      - name: The committed viewer matches guests/viewer
+        if: needs.changes.outputs.viewer == 'true'
+        run: python3 scripts/viewer.py --check
 
       - name: Rustdoc of the guest crates
         env:

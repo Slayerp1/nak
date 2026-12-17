@@ -23,7 +23,8 @@ use nak_abi::wire::{
 use nak_pack::asset_index::read_asset_index_file;
 use nak_pack::one_file::{NakFile, NakFileError, OneFileAssets, read_nak_file};
 use nak_pack::site::{
-    ROOT_STEM, SiteRoute, find_app_slug, find_site_route, is_static_path, open_regular_file, resolve_site_file,
+    ROOT_STEM, SiteRoute, decode_file_path, find_app_slug, find_site_route, is_static_path, open_regular_file,
+    resolve_site_file,
 };
 
 use crate::bundle::BundleApp;
@@ -41,6 +42,8 @@ pub struct FolderCatalog {
 #[derive(Clone, Debug)]
 pub enum LocalSource {
     Folder(Arc<Path>),
+    /// Files of a folder served to the Markdown viewer, with percent-encoded route paths.
+    Pages(Arc<Path>),
     OneFile(Arc<OneFileAssets>),
 }
 
@@ -426,12 +429,17 @@ fn open_asset(source: &LocalSource, request: &CallRequest) -> Result<(AssetReade
     let not_found = || build_gateway_error(TRANSPORT_ERR_NOT_FOUND);
     let route = str::from_utf8(&request.path).map_err(|_| not_found())?;
     let raw_path = route.split_once('?').map_or(route, |(path, _)| path);
+    let open_file = |folder: &Path, path: &str| {
+        let site_file = resolve_site_file(folder, &request.slug, path).ok_or_else(not_found)?;
+        let (file, metadata) = open_regular_file(&site_file.canon_file).map_err(|_| not_found())?;
+        let digest = request.takes_digest.then(Sha256::new);
+        Ok((AssetReader::File { file, digest }, metadata.len()))
+    };
     let (reader, len) = match source {
-        LocalSource::Folder(folder) => {
-            let site_file = resolve_site_file(folder, &request.slug, raw_path).ok_or_else(not_found)?;
-            let (file, metadata) = open_regular_file(&site_file.canon_file).map_err(|_| not_found())?;
-            let digest = request.takes_digest.then(Sha256::new);
-            (AssetReader::File { file, digest }, metadata.len())
+        LocalSource::Folder(folder) => open_file(folder, raw_path)?,
+        LocalSource::Pages(folder) => {
+            let path = decode_file_path(raw_path).ok_or_else(not_found)?;
+            open_file(folder, &path)?
         }
         LocalSource::OneFile(assets) => {
             let asset = (assets.find(raw_path))

@@ -15,6 +15,16 @@ Exact method signatures, flags, and ABI structs live in the Rust API documentati
 4. [Networking, Keys, and `nakd`](04-networking-and-nakd.md): `Query`, `Action`, `Stream`, links and routes, publisher keys and delegation, `nakd` backends, and VPS deployment.
 5. [C and Other Languages](05-c-and-other-languages.md): targeting the `rv32im` ABI outside Rust, with side-by-side `nak-sdk` and C99 (`nak.h`) examples.
 
+## Markdown Files
+
+`nak notes.md` opens a Markdown file in the built-in viewer, a sandboxed `.nak` app embedded in `nak`. Dropping a file on the window or typing a path such as `./notes.md` in the address bar works the same way. Typing a bare `notes.md` in the address bar shows a hint for both `./notes.md` and `nak://notes.md`, since `.md` is also a top-level domain. Reload re-reads the file from disk.
+
+- **Formatting:** headings, lists, task lists, quotes, code blocks, tables, links, and local PNG, JPEG, and WebP images.
+- **HTML tags:** `<details>`, aligned blocks (`align` with `left`, `center`, or `right`), headings, links, images with `width` or `height`, `<br>`, `<hr>`, `<pre>`, `<sup>`, `<sub>`, and inline bold, italic, and code tags. HTML lists and tables flatten to lines of text. Unknown tags are stripped while keeping their text, and `<script>` and `<style>` are omitted with their content.
+- **Links:** a link to another `.md` file opens in the same view, `#section` links follow GitHub heading anchors and open any closed `<details>` enclosing the target, and a link to any other UTF-8 file opens as code. Links cannot leave the opened folder.
+- **Remote pictures:** nak does not fetch them, so their alt text shows as a link.
+- **Limits:** files up to 16 MB open. A page too large to format within one frame (about 1 MB of typical documentation) shows as plain text.
+
 ## Reference
 
 - [`nak://` URI Scheme Specification](uri-scheme.md): syntax, normalization, `?nak-key=`, and security rules.

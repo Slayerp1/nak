@@ -7,8 +7,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "THIRD_PARTY_LICENSES"
-PACKAGES = ("nak-host", "nakd", "nak-pack")
-TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
+# Each workspace manifest with the shipped release packages and their target triples (nak embeds the viewer).
+WORKSPACES = (
+    ("Cargo.toml", ("nak-host", "nakd", "nak-pack"), ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")),
+    ("guests/Cargo.toml", ("viewer",), ("riscv32im-unknown-none-elf",)),
+)
 COPYRIGHT_LINE = re.compile(r"^\W*(Copyright\s+(\([cC]\)|©|\[?\d)|©\s*\d|\([cC]\)\s*\d)")
 TEMPLATE_COPYRIGHT = re.compile(r"\[yyyy\]|\{yyyy\}|<year>|\[year\]", re.IGNORECASE)
 TITLE_LINE = re.compile(r"^\s*(the\s+)?(mit|isc)\s+licen[cs]e(\s*\((mit|isc)\))?\s*$", re.IGNORECASE)
@@ -34,23 +37,28 @@ def main():
 
 def collect_linked_crates():
     linked = set()
-    for target in TARGETS:
-        command = ["cargo", "tree", "--frozen", "-e", "normal,no-proc-macro", "--target", target, "--prefix", "none"]
-        command += [argument for package in PACKAGES for argument in ("-p", package)]
-        command += ["-f", "{p}"]
-        for line in run(command).splitlines():
-            fields = line.split()
-            if len(fields) >= 2 and fields[1].startswith("v"):
-                linked.add((fields[0], fields[1][1:]))
+    for manifest, packages, targets in WORKSPACES:
+        for target in targets:
+            command = ["cargo", "tree", "--manifest-path", manifest, "--frozen", "-e", "normal,no-proc-macro"]
+            command += ["--target", target, "--prefix", "none", "-f", "{p}"]
+            command += [argument for package in packages for argument in ("-p", package)]
+            for line in run(command).splitlines():
+                fields = line.split()
+                if len(fields) >= 2 and fields[1].startswith("v"):
+                    linked.add((fields[0], fields[1][1:]))
     members = {(package, version) for package, version in linked if is_workspace_path(package)}
     return linked - members
 
 
+def read_licenses(manifest):
+    command = ["cargo", "about", "generate", "--manifest-path", manifest, "--config", "about.toml"]
+    return json.loads(run([*command, "--workspace", "--frozen", "--fail", "--format", "json"]))["licenses"]
+
+
 def collect_licenses(linked):
-    about = json.loads(run(["cargo", "about", "generate", "--workspace", "--frozen", "--fail", "--format", "json"]))
     groups = {}
     covered = set()
-    for license in about["licenses"]:
+    for license in (license for manifest, _, _ in WORKSPACES for license in read_licenses(manifest)):
         users = {(user["crate"]["name"], user["crate"]["version"]) for user in license["used_by"]}
         users &= linked
         if not users:
@@ -96,7 +104,7 @@ def is_copyright(line):
 
 
 def is_workspace_path(package):
-    return (ROOT / package / "Cargo.toml").is_file()
+    return any((ROOT / folder / package / "Cargo.toml").is_file() for folder in ("", "guests"))
 
 
 def run(command):

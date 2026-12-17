@@ -30,4 +30,8 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/quinn-rs/quinn", "https://github.com/rust-windowing/winit"]
+allow-git = [
+    "https://github.com/pulldown-cmark/pulldown-cmark",
+    "https://github.com/quinn-rs/quinn",
+    "https://github.com/rust-windowing/winit",
+]

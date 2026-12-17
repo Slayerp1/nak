@@ -14,16 +14,16 @@ use editpe::{DataDirectoryType, Image, ImageWriteError, ResourceDirectory, Resou
 use memchr::memmem;
 use sha2::{Digest, Sha256};
 
+use nak_pack::VerifiedImage;
 use nak_pack::asset_index::{ASSET_INDEX_FILE_SUFFIX, VerifiedAssetIndex, read_asset_index_file};
 use nak_pack::bundle_slot::{
     BUNDLE_MAGIC_MASK, BUNDLE_SLOT_BYTES, BUNDLE_SLOT_VERSION, BundleSlot, format_exe_name, unmask_bundle_magic,
     write_payload_range,
 };
 use nak_pack::one_file::{NakFile, OneFileAssets};
-use nak_pack::{VerifiedImage, verify_image};
 
 use crate::{
-    COPY_CHUNK_BYTES, build_partial_path, find_asset_file, format_verify_error, read_file, read_nak,
+    COPY_CHUNK_BYTES, build_partial_path, find_asset_file, read_file, read_nak, verify_app_image,
     write_one_file_payload,
 };
 
@@ -225,7 +225,7 @@ fn read_payload(app: &Path, assets: Option<&Path>) -> Result<Payload, String> {
         image,
         assets: one_file,
     } = read_nak(app)?;
-    let VerifiedImage { envelope, .. } = verify_image(&image).map_err(|e| format_verify_error(app, e))?;
+    let VerifiedImage { envelope, .. } = verify_app_image(app, &image)?;
     let abi_version = envelope.header.abi_version;
     let title = envelope.title.filter(|title| !title.is_empty()).map(str::to_owned);
     let record = envelope.asset_index;

@@ -1326,7 +1326,9 @@ mod tests {
         for (address, remote_load) in guests {
             let image = counted_loop_image(1);
             let key_status = match &address {
-                GuestAddress::File { .. } | GuestAddress::Bundle { .. } => KeyStatus::File,
+                GuestAddress::File { .. } | GuestAddress::Document { .. } | GuestAddress::Bundle { .. } => {
+                    KeyStatus::File
+                }
                 GuestAddress::Folder { .. } => KeyStatus::Folder,
                 GuestAddress::Remote(_) => KeyStatus::Unsaved,
             };

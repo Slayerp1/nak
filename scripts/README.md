@@ -2,12 +2,21 @@
 
 ## Licenses
 
-`licenses.py` writes `THIRD_PARTY_LICENSES` from `Cargo.lock` with `cargo-about` 0.9.3. It lists the crates linked into `nak`, `nakd` and `nak-pack` on Windows and Linux, grouped by license text. `--check` fails when the file differs, as the `dependencies` job of CI does.
+`licenses.py` writes `THIRD_PARTY_LICENSES` from `Cargo.lock` and `guests/Cargo.lock` with `cargo-about` 0.9.3. It lists the crates linked into `nak`, `nakd`, and `nak-pack` on Windows and Linux, plus the embedded Markdown viewer inside `nak`, grouped by license text. `--check` fails when the file differs, as in the `dependencies` CI job.
 
 ```bash
 cargo install --locked cargo-about@0.9.3 --features cli
 python scripts/licenses.py
 python scripts/licenses.py --check
+```
+
+## Markdown viewer
+
+`viewer.py` builds `guests/viewer` and writes the compressed `.nak` image to `nak-pack/viewer/viewer.nak.zlib`, which every `nak` embeds. Builds are byte-identical across checkout paths and host platforms. Run it after changing `guests/viewer`. It signs with the public seed `nak-pack/viewer/viewer.seed`: `nak` accepts that key only for its embedded viewer, and `nakd` refuses to start with it. `--check` fails if the committed copy differs from a fresh build, and runs in CI and release workflows.
+
+```bash
+python scripts/viewer.py
+python scripts/viewer.py --check
 ```
 
 ## Release builds

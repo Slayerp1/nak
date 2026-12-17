@@ -216,6 +216,21 @@ pub fn write_percent_encoded(out: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Re
     Ok(())
 }
 
+/// Encodes a `/`-separated file path as a route path, escaping route-forbidden characters along with `%`, `?`, and `#`
+/// as `%XX` so the route round-trips back to the same file.
+pub fn write_encoded_file_path(out: &mut impl fmt::Write, path: &str) -> fmt::Result {
+    for ch in path.chars() {
+        if ch.is_whitespace() || is_forbidden_metadata_char(ch) || matches!(ch, '%' | '?' | '#') {
+            for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                write!(out, "%{byte:02X}")?;
+            }
+        } else {
+            out.write_char(ch)?;
+        }
+    }
+    Ok(())
+}
+
 fn is_dot_segment(segment: &str) -> bool {
     let is_dot = |part: &str| part == "." || part.eq_ignore_ascii_case("%2e");
     is_dot(segment)

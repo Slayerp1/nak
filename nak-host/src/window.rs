@@ -393,7 +393,8 @@ impl App {
             self.timer.mark("guest_first_frame");
             self.shell.bake_opening_glyphs(size.width, size.height);
             self.timer.mark("opening_glyphs");
-            // An app that gets a large local file renders on a worker, so the first awaited job gets a whole refresh
+            // A large local file reaches its viewer in the second frame and renders on a worker, so the first awaited job
+            // gets a whole refresh
             let refresh_period = read_refresh_period(window.current_monitor().as_ref());
             self.shell.set_render_deadlines(Some(refresh_period));
 

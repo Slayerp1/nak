@@ -242,6 +242,8 @@ const CARD_LABEL: u64 = id("card_label");
 const LINK_TARGET: &str = "/gallery";
 const WEB_TARGET: &str = "HTTPS://www.Rust-Lang.org";
 const WEB_ADDRESS: &str = "https://www.rust-lang.org/";
+const HTTP_TARGET: &str = "http://www.rust-lang.org:80";
+const HTTP_ADDRESS: &str = "http://www.rust-lang.org/";
 const CATALOG_ROOT: &str = "nak://example.org/";
 const CATALOG_FILTER: u64 = id("catalog.filter");
 const SEARCH_URL_FIELD: u64 = id("settings_default_search_url");
@@ -2322,22 +2324,28 @@ fn a_focus_request_on_a_link_is_refused_and_tab_and_enter_reach_each_link() {
 // a click that opens the address twice or unescaped.
 #[test]
 fn a_click_a_middle_click_and_ctrl_enter_on_a_web_link_each_open_its_address_once() {
+    for (target, address) in [(WEB_TARGET, WEB_ADDRESS), (HTTP_TARGET, HTTP_ADDRESS)] {
+        check_web_link(target, address);
+    }
+}
+
+fn check_web_link(target: &'static str, address: &str) {
     let files = GuestFiles::write("web_links", 1);
-    let mut shell = open_link_guest_to(&files, WEB_TARGET, WEB_TARGET.len(), 0, &[]);
+    let mut shell = open_link_guest_to(&files, target, target.len(), 0, &[]);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     for button in [MouseButton::Left, MouseButton::Middle] {
         press_link_element(&mut shell, &mut buffers, HOST_LINK, button);
         shell.apply_mouse_button(button, false, Instant::now(), 1280, 800);
         open_asked_external(&mut shell);
-        assert_eq!(take_opened_urls(), [WEB_ADDRESS]);
+        assert_eq!(take_opened_urls(), [address]);
     }
     shell.view_mut(0).set_keyboard_focus(0);
     assert!(shell.move_keyboard_focus(false));
     shell.record_modifiers(ModifiersState::CONTROL);
     assert!(shell.press_focused_link(1280, 800));
     open_asked_external(&mut shell);
-    assert_eq!(take_opened_urls(), [WEB_ADDRESS]);
+    assert_eq!(take_opened_urls(), [address]);
     assert_eq!(shell.tabs.len(), 1);
     assert_eq!(read_file_route(&shell), "/");
 }
@@ -14636,9 +14644,7 @@ fn read_folder_route(shell: &Shell) -> &str {
 fn read_file_route(shell: &Shell) -> &str {
     match shell.view(0).guest().unwrap().address() {
         GuestAddress::File { route, .. } => route,
-        GuestAddress::Folder { .. } | GuestAddress::Remote(_) | GuestAddress::Bundle { .. } => {
-            panic!("the guest is a local file")
-        }
+        address => panic!("the guest is a local file, and its address is {address:?}"),
     }
 }
 
@@ -14859,6 +14865,9 @@ fn a_link_to_an_app_file_of_a_folder_loads_by_its_name_and_the_load_skips_a_file
 }
 
 mod bundle_app;
+mod documents;
+mod pages;
 mod publisher_lifecycle;
 mod route_prefetch;
+mod tags;
 mod update_lifecycle;

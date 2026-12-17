@@ -175,6 +175,9 @@ jobs:
           cargo fetch --locked
           cargo fetch --locked --manifest-path guests/Cargo.toml
 
+      - name: The committed viewer matches guests/viewer
+        run: python3 scripts/viewer.py --check
+
       - name: Build and sign the guests
         run: python3 scripts/release.py guests --label "$LABEL" --out dist
 

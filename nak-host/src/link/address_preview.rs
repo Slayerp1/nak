@@ -2,11 +2,11 @@
 
 use std::net::Ipv4Addr;
 
-use nak_abi::route::split_route;
+use nak_abi::route::{RouteParts, split_route};
 
 use super::ResolvedTarget;
-use super::external::{MAIL_SCHEME, WEB_SCHEME};
-use crate::view::GuestAddress;
+use super::external::{MAIL_SCHEME, WEB_SCHEMES};
+use crate::view::{GuestAddress, format_document_path};
 
 const ELISION: &str = "...";
 const NAK_SCHEME: &str = "nak://";
@@ -43,28 +43,17 @@ impl AddressParts {
             }
             ResolvedTarget::Nak(GuestAddress::File { path, route } | GuestAddress::Folder { folder: path, route }) => {
                 let route = if route == "/" { "" } else { route };
-                let parts = split_route(route);
-                Self {
-                    scheme: "",
-                    head: path.display().to_string(),
-                    units: HeadUnits::Folders,
-                    port: String::new(),
-                    path: parts.path.to_owned(),
-                    query: parts.query.map(str::to_owned),
-                    fragment: parts.fragment.map(str::to_owned),
-                }
+                Self::from_local_address(path.display().to_string(), split_route(route))
+            }
+            ResolvedTarget::Nak(GuestAddress::Document { folder, route }) => {
+                let parts = RouteParts {
+                    path: "",
+                    ..split_route(route)
+                };
+                Self::from_local_address(format_document_path(folder, route), parts)
             }
             ResolvedTarget::Nak(GuestAddress::Bundle { route }) => {
-                let parts = split_route(route);
-                Self {
-                    scheme: "",
-                    head: String::new(),
-                    units: HeadUnits::Folders,
-                    port: String::new(),
-                    path: parts.path.to_owned(),
-                    query: parts.query.map(str::to_owned),
-                    fragment: parts.fragment.map(str::to_owned),
-                }
+                Self::from_local_address(String::new(), split_route(route))
             }
             ResolvedTarget::External(url) => match url.strip_prefix(MAIL_SCHEME) {
                 Some(rest) => {
@@ -82,7 +71,12 @@ impl AddressParts {
                         fragment: None,
                     }
                 }
-                None => Self::from_web_address(WEB_SCHEME, url.get(WEB_SCHEME.len()..).unwrap_or_default()),
+                None => {
+                    let (scheme, rest) = (WEB_SCHEMES.iter())
+                        .find_map(|(scheme, _)| Some((*scheme, url.strip_prefix(scheme)?)))
+                        .unwrap_or_default();
+                    Self::from_web_address(scheme, rest)
+                }
             },
         }
     }
@@ -132,6 +126,18 @@ impl AddressParts {
             return self.format(step.apply(cut, high));
         }
         self.format(cut)
+    }
+
+    fn from_local_address(head: String, parts: RouteParts<'_>) -> Self {
+        Self {
+            scheme: "",
+            head,
+            units: HeadUnits::Folders,
+            port: String::new(),
+            path: parts.path.to_owned(),
+            query: parts.query.map(str::to_owned),
+            fragment: parts.fragment.map(str::to_owned),
+        }
     }
 
     // The address after its scheme, which `RemoteAddress` and the web parser both write with a path that starts with /

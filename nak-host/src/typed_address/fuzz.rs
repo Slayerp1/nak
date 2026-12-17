@@ -1,4 +1,8 @@
-#![expect(clippy::expect_used, reason = "a fuzz harness reports a finding by panicking")]
+#![expect(
+    clippy::expect_used,
+    clippy::unreachable,
+    reason = "a fuzz harness reports a finding by panicking"
+)]
 
 use super::*;
 
@@ -12,7 +16,10 @@ pub(crate) fn check_bar_text(text: &str) {
                 assert!(!has_delimiter, "{text:?}");
             }
             match address {
-                ViewAddress::Page(_) | ViewAddress::Guest(GuestAddress::Bundle { .. }) => {}
+                ViewAddress::Page(_) => {}
+                ViewAddress::Guest(address @ (GuestAddress::Bundle { .. } | GuestAddress::Document { .. })) => {
+                    unreachable!("the bar reads {address:?} from {text:?}")
+                }
                 ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. }) => {
                     let path = path.to_str().expect("the bar reads UTF-8");
                     assert!(!is_shared_or_device_path(path), "{text:?}");

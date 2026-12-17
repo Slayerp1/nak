@@ -12,6 +12,7 @@ pub mod bundle_slot;
 pub mod header_walk;
 pub mod one_file;
 pub mod site;
+pub mod viewer;
 
 use std::ffi::CStr;
 use std::fmt;

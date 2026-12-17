@@ -16,6 +16,14 @@ pub const MAX_KEY_CHAIN_BYTES: usize = 32 + MAX_KEY_ROTATIONS * ROTATION_LINK_BY
 pub const ROTATION_DOMAIN: &[u8] = b"nak-rotate-v1\0";
 /// The bytes of the message of one link, the domain, the genesis key, the index and the new public key.
 pub const ROTATION_MESSAGE_BYTES: usize = ROTATION_DOMAIN.len() + 32 + 4 + 32;
+/// Public key of the embedded Markdown viewer. Its seed is public, so it does not identify a publisher.
+// @SECURITY Anyone can sign with this key. `holds_local_viewer_key` refuses it on every external image and delegation,
+// and any future per-publisher storage or permissions must exclude it.
+#[rustfmt::skip]
+pub const LOCAL_VIEWER_KEY: [u8; 32] = [
+    0x9b, 0x45, 0xc8, 0x87, 0x1f, 0xcc, 0x5c, 0x31, 0x5a, 0xf9, 0x01, 0x11, 0x3e, 0xa3, 0xd9, 0x48,
+    0x61, 0x5c, 0x88, 0xc6, 0xa8, 0x6f, 0x18, 0xba, 0x53, 0x12, 0x47, 0xd8, 0x9a, 0xb6, 0x0e, 0x86,
+];
 
 /// The keys that name a publisher, its genesis key, the key that signs today and the count of handovers between them.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -150,6 +158,11 @@ pub fn has_chain_key(chain: &[u8], key: &[u8; 32]) -> bool {
     (0..)
         .map_while(|index| read_chain_key(chain, index))
         .any(|chain_key| chain_key == *key)
+}
+
+/// Returns `true` if `active` or any key in `chain` (genesis, active, or intermediate) equals [`LOCAL_VIEWER_KEY`].
+pub fn holds_local_viewer_key(chain: Option<&[u8]>, active: &[u8; 32]) -> bool {
+    *active == LOCAL_VIEWER_KEY || chain.is_some_and(|chain| has_chain_key(chain, &LOCAL_VIEWER_KEY))
 }
 
 /// Reads key `index` of `chain`, the genesis key at `0` and the new key of link `index` after it.

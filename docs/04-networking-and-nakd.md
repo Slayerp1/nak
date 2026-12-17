@@ -26,7 +26,7 @@ Key behaviors:
 
 ## Links and Routes
 
-- `ui.link_to(ID, style, label, target)` writes a Host-followed link, and `ui.with_link(ID, style, target)` turns a card, row, or image style into a link. Targets accept any `TextSource`, such as `("?tag=", tag)`. `/path`, `?query`, and `#fragment` navigate within the running app, `nak:/slug/path` opens another app on the same server, `nak://host/path` opens another server, and `https://` or `mailto:` opens in the OS default handler.
+- `ui.link_to(ID, style, label, target)` writes a Host-followed link, and `ui.with_link(ID, style, target)` turns a card, row, or image style into a link. Targets accept any `TextSource`, such as `("?tag=", tag)`. `/path`, `?query`, and `#fragment` navigate within the running app, `nak:/slug/path` opens another app on the same server, `nak://host/path` opens another server, and `https://`, `http://` or `mailto:` opens in the OS default handler.
 - Call `nak_sdk::navigate(target)` or `nak_sdk::replace_route(target)` for programmatic navigation using any `TextSource` target.
 - Read the app's route (the path after `/<slug>`) with `frame.route()`, `frame.route_path()`, `frame.route_fragment()`, and `frame.query_params()` (plus `decode_percent`). Check `frame.is_first_frame() || frame.is_route_changed()` to sync `App` state from the route.
 - `#name` fragments automatically scroll to `id("name")` (and `#name-42` matches `item_id("name", 42)`).

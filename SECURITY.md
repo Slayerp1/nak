@@ -23,7 +23,7 @@ NAK runs untrusted `.nak` applications fetched over `nak://` inside a native hos
 - **Sandbox escape or out-of-bounds memory access:** any guest `.nak` binary reading or writing host memory outside its 4 GB MMU arena, on either the `x86_64` JIT or the `rv32im` interpreter.
 - **Signature, delegation, pin, or self-update bypass:** accepting a forged `.nak` signature, an invalid server delegation certificate, a broken key-rotation chain, a downgraded `app_version`, a mismatched publisher key for a pinned origin, or an unsigned, mis-signed, or downgraded `nak` self-update (`nak-host/src/update.rs`).
 - **Client or server crash, panic, or unbounded resource consumption:** a malformed `.nak` binary, `UiElement` stream, encoded image, or `nak/1` network message causing a host panic, hang, or `nakd` memory/connection exhaustion past configured `--max-memory` and connection limits.
-- **External handler or filesystem escape:** command/argument injection through `https:` or `mailto:` links, or path traversal outside served directories in `nakd`.
+- **External handler or filesystem escape:** command/argument injection through `https:`, `http:` or `mailto:` links, or path traversal outside served directories in `nakd`.
 
 ### Known `v0.1` Boundaries
 
@@ -56,8 +56,9 @@ Every production file outside the table below uses zero `unsafe` (with `#![forbi
 ### Untrusted Input Validators
 
 - **`.nak` & ELF verifier (`nak-host/src/sandbox.rs`, `nak-pack`):** checks Ed25519 signatures, key-rotation chains, and section bounds before loading. Indirect jump targets are checked at run time by both the interpreter and the JIT.
+- **Markdown viewer (`guests/viewer`, `nak-pack/src/viewer.rs`):** runs in the same sandbox as every app and reads only from the opened file's folder. Because its signing seed is public, `nak` and `nakd` refuse that key on every external image and delegation.
 - **Guest Arena copy & Pass 0 validator (`nak-host/src/sandbox.rs`, `nak-host/src/layout.rs`):** `GuestArena` performs a one-shot volatile copy from guest memory, and Pass 0 validates `parent_index < i` tree ordering and buffer bounds.
 - **`nak/1` transport (`nak-transport`):** `#![forbid(unsafe_code)]` TLS 1.3 / QUIC / TCP framing and server delegation verification.
 - **Image decoders (`nak-host/src/encoded_images.rs`):** validates header dimensions and memory caps before decoding, and wraps third-party decoders (`png`, `zune-jpeg`, `image-webp`) in panic isolation so a decoder fault breaks one image cleanly.
-- **External link opener (`nak-host/src/link/external.rs`):** rebuilds `https:` and `mailto:` URLs from checked components and refuses every other scheme.
+- **External link opener (`nak-host/src/link/external.rs`):** rebuilds `https:`, `http:` and `mailto:` URLs from checked components and refuses every other scheme.
 - **`nakd` static file server (`nakd/src/static_files.rs`):** blocks `..` and symlink traversal outside the configured root and isolates per-app subdirectories.

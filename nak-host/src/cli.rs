@@ -43,8 +43,8 @@ use crate::view::{GuestAddress, ROOT_ROUTE, View};
 use crate::window::{App, VulkanStartup};
 
 const USAGE_EXIT_CODE: u8 = 2;
-const DESCRIPTION: &str = "Runs .nak apps from a file, a folder or a nak:// address.";
-const ADDRESS_USAGE: &str = "nak [options] [<file.nak> | <folder> | nak://host[:port]/path[?nak-key=<key>]]";
+const DESCRIPTION: &str = "Runs .nak apps from a file, a folder or a nak:// address, and shows .md files.";
+const ADDRESS_USAGE: &str = "nak [options] [<file> | <folder> | nak://host[:port]/path[?nak-key=<key>]]";
 const ERROR_LABEL: &str = "error:";
 const EXPERIMENTAL_LABEL: &str = "[Experimental]";
 const HEADING_STYLE: &str = "1";
@@ -226,6 +226,9 @@ fn open_address(
                 Ok(view)
             })?
         }
+        Some(ViewAddress::Guest(GuestAddress::Document { folder, route })) => {
+            Shell::open_local(|net| Ok(View::open_document_or_failure(&folder, &route, net)))?
+        }
         Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => {
             let window_dir = resolve_window_data_dir(options.data_dir.as_deref());
             let shell = if window_dir.held.is_some() && !is_app_mode {
@@ -362,6 +365,9 @@ fn run_screenshot(
         Some(ViewAddress::Page(page)) => View::from_page(page),
         Some(ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. })) => {
             open_guest(&path, &net, &mut timer)?
+        }
+        Some(ViewAddress::Guest(GuestAddress::Document { folder, route })) => {
+            View::open_document(&folder, &route, &net)?
         }
         Some(ViewAddress::Guest(GuestAddress::Remote(remote))) => View::open_remote(remote, &net, &mut pins),
         Some(ViewAddress::Guest(GuestAddress::Bundle { route })) => View::open_bundle(&route, &net)?,

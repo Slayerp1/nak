@@ -1962,11 +1962,13 @@ impl CapturedFrame {
     fn measure_image_content_w(&self, index: usize) -> i64 {
         let element = &self.elements()[index];
         let size = self.read_image_size(index);
-        if element.height == 0 {
-            return size.natural[0];
-        }
         let pad_v = i64::from(element.padding[0]) + i64::from(element.padding[2]);
-        size.calculate_side((i64::from(element.height) - pad_v).max(0), 1)
+        let h = match element.height {
+            0 => size.natural[1] + pad_v,
+            height => height.into(),
+        };
+        let h = read_size_bounds(&self.ext_words, element).cut_height(h);
+        size.calculate_side((h - pad_v).max(0), 1)
     }
 
     fn find_text_size<'m, M: FontMetrics>(&self, index: usize, metrics: &'m mut M) -> &'m mut M::Size {

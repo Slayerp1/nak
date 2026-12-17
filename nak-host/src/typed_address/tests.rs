@@ -2,7 +2,7 @@ use super::fuzz::check_bar_text;
 use super::*;
 
 const KEY_HEX: &str = "abababababababababababababababababababababababababababababababab";
-const TEXT_PIECES: [&str; 31] = [
+const TEXT_PIECES: [&str; 32] = [
     "",
     " ",
     "?",
@@ -30,6 +30,7 @@ const TEXT_PIECES: [&str; 31] = [
     "x",
     "wiki.org",
     ".nak",
+    ".md",
     "9000",
     "\u{e9}",
     "..",
@@ -59,7 +60,7 @@ fn read_bar_text(text: &str) -> Read {
             ViewAddress::Guest(GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. }) => {
                 Read::Path(path)
             }
-            ViewAddress::Guest(GuestAddress::Bundle { .. }) => panic!("the bar opened a bundled app from {text:?}"),
+            ViewAddress::Guest(address) => panic!("the bar read {address:?} from {text:?}"),
         },
         Err(_) => Read::Refused,
     }
@@ -151,6 +152,14 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
         ("Wiki.Org.", remote("nak://wiki.org/", Some("Wiki.Org."))),
         ("main.rs", remote("nak://main.rs/", Some("main.rs"))),
         ("wiki.org/docs", remote("nak://wiki.org/docs", None)),
+        ("example.com/notes.md", remote("nak://example.com/notes.md", None)),
+        (
+            "notes.md/docs/a.markdown",
+            remote("nak://notes.md/docs/a.markdown", None),
+        ),
+        ("localhost:9000/a.md", remote("nak://localhost:9000/a.md", None)),
+        ("notes.md:4433", remote("nak://notes.md:4433/", None)),
+        ("nak://notes.md", remote("nak://notes.md/", None)),
         ("wiki.org#sec", remote("nak://wiki.org/#sec", None)),
         ("host.example:9000", remote("nak://host.example:9000/", None)),
         (
@@ -184,6 +193,10 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
         "my_script.py",
         "test_utils.rs",
         "me@example.com",
+        "me@example.md",
+        "docs/notes.md/",
+        "my notes.md",
+        "std::notes.md",
         "foo..com",
         "-x.com",
         "localhost.",
@@ -224,7 +237,20 @@ fn a_refused_link_form_a_bare_file_name_and_another_scheme_name_the_form_the_bar
         let expected = format!("write {typed} for a file in this folder");
         assert_eq!(read_hint(text), expected, "{text}");
     }
-    for text in ["https://x", "mailto:25", "data:80"] {
+    for (text, typed, server) in [
+        ("notes.md", "./notes.md", Some("nak://notes.md")),
+        ("README.MD", "./README.MD", Some("nak://README.MD")),
+        ("notes.md?x=1#top", "./notes.md", Some("nak://notes.md?x=1#top")),
+        ("notes.markdown", "./notes.markdown", None),
+        ("my_notes.md#top", "./my_notes.md", None),
+        ("docs/notes.md", "./docs/notes.md", None),
+        ("a.b/c.markdown", "./a.b/c.markdown", None),
+    ] {
+        let server = server.map_or_else(String::new, |address| format!(", or {address} for a server"));
+        let expected = format!("write {typed} for a file in this folder{server}");
+        assert_eq!(read_hint(text), expected, "{text}");
+    }
+    for text in ["https://x", "mailto:25", "data:80", "mailto:a@notes.md"] {
         assert_eq!(read_hint(text), SCHEME_HINT, "{text}");
     }
     if !cfg!(windows) {

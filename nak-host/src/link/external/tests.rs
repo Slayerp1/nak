@@ -1,15 +1,19 @@
 use super::*;
 
 // Catches a web address that reaches the handler of the system with a user name, a quote, a space, an angle bracket, a
-// byte past ASCII or a stray % unescaped, a port of 443 kept, a port out of range or a zone accepted, an IPv6 literal
-// without its brackets, an uppercase host that a handler compares as another host, a target that passes the route limit
-// once escaped, and https without its two slashes refused with the reason of another scheme.
+// byte past ASCII or a stray % unescaped, the default port of its scheme kept or the one of the other scheme dropped, a
+// port out of range or a zone accepted, an IPv6 literal without its brackets, an uppercase host that a handler compares
+// as another host, an http address that turns into https, a target that passes the route limit once escaped, and a web
+// scheme without its two slashes refused with the reason of another scheme.
 #[test]
 fn a_web_target_is_rebuilt_with_its_unsafe_bytes_escaped_and_its_bad_hosts_refused() {
     let rows = [
         ("https://Example.ORG", "https://example.org/"),
         ("HTTPS://example.org:443/a", "https://example.org/a"),
         ("https://example.org:8443?q=1#top", "https://example.org:8443/?q=1#top"),
+        ("https://example.org:80/", "https://example.org:80/"),
+        ("HTTP://Example.org:80/a b", "http://example.org/a%20b"),
+        ("http://example.org:443", "http://example.org:443/"),
         (
             "https://example.org/a b\"c'd<e>\u{e9}",
             "https://example.org/a%20b%22c%27d%3Ce%3E%C3%A9",
@@ -27,6 +31,7 @@ fn a_web_target_is_rebuilt_with_its_unsafe_bytes_escaped_and_its_bad_hosts_refus
     let refused = [
         "https://user@example.org/",
         "https://user:secret@example.org/",
+        "http://user@example.org/",
         "https://example.org:0/",
         "https://example.org:65536/",
         "https://[fe80::1%25eth0]/",
@@ -38,10 +43,12 @@ fn a_web_target_is_rebuilt_with_its_unsafe_bytes_escaped_and_its_bad_hosts_refus
     }
     let spaced = format!("https://example.org/{}", " ".repeat(MAX_ROUTE_BYTES / 2));
     assert!(parse_external_target(&spaced).is_err());
-    assert_eq!(
-        parse_external_target("https:example.org"),
-        Err(MISSING_WEB_SLASHES.to_owned())
-    );
+    for (target, scheme) in [("https:example.org", "https:"), ("http:/example.org", "http:")] {
+        assert_eq!(
+            parse_external_target(target),
+            Err(format!("does not hold the two slashes after {scheme}"))
+        );
+    }
 }
 
 // Catches a mail address that passes an attachment, a second subject or an unknown field to the mail client, a

@@ -11,9 +11,10 @@ accepted = [
     "Unlicense",
     "MPL-2.0",
 ]
-targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "riscv32im-unknown-none-elf"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+private = { ignore = true }
 
 [ring.clarify]
 license = "Apache-2.0 AND ISC"
@@ -37,3 +38,13 @@ license = "MIT"
 path = "../LICENSE-MIT"
 license = "MIT"
 checksum = "4b2d0aca6789fa39e03d6738e869ea0988cceba210ca34ebb59c15c463e93a04"
+
+# @WORKAROUND pulldown-cmark comes from git with a LICENSE that is a symlink too. Remove once guests/viewer takes it from
+# crates.io.
+[pulldown-cmark.clarify]
+license = "MIT"
+
+[[pulldown-cmark.clarify.files]]
+path = "../LICENSE"
+license = "MIT"
+checksum = "c4f10f55904bdb9f27d3fbf94c354926d6cfe8b982276e556238c258941b243b"

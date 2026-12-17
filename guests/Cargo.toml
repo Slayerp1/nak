@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["animation", "clock", "counter", "dashboard", "fixtures/*", "fluid", "form", "hello", "keys", "responsive", "showcase"]
+members = ["animation", "clock", "counter", "dashboard", "fixtures/*", "fluid", "form", "hello", "keys", "responsive", "showcase", "viewer"]
 
 [profile.release]
 opt-level = 3

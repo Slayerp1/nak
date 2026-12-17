@@ -29,6 +29,8 @@ const SIZE_SEPARATOR: char = 'x';
 const RING_SLOT: usize = 0;
 const BGRA_BYTES: usize = 4;
 const SETTLE_WAIT: Duration = Duration::from_secs(10);
+#[cfg(debug_assertions)]
+const PAGE_TEXT_VARIABLE: &str = "NAK_E2E_PAGE_TEXT";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageSize {
@@ -153,9 +155,25 @@ pub fn write_screenshot(
             Settle::Done => break,
         }
     }
+    #[cfg(debug_assertions)]
+    write_page_text(view)?;
     let png =
         encode_png(size, &convert_bgra_to_rgb(&pixels)).map_err(|error| format!("cannot encode the PNG, {error}"))?;
     fs::write(path, png).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+// Debug-only end-to-end test seam (absent from release builds): writes each non-empty frame text on its own line.
+#[cfg(debug_assertions)]
+fn write_page_text(view: &View) -> Result<(), String> {
+    let Some(path) = std::env::var_os(PAGE_TEXT_VARIABLE) else {
+        return Ok(());
+    };
+    let solver = view.solver();
+    let texts: Vec<&str> = (0..solver.elements().len())
+        .map(|index| solver.element_text(index))
+        .filter(|text| !text.is_empty())
+        .collect();
+    fs::write(path, texts.join("\n")).map_err(|error| format!("cannot write the text of the page, {error}"))
 }
 
 #[derive(Debug, PartialEq, Eq)]

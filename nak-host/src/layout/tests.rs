@@ -5807,8 +5807,8 @@ fn each_fit_draws_its_picture_at_the_size_css_gives_it_and_a_natural_size_follow
 }
 
 // Catches a picture with one side set that keeps the other side of its pixels, a width from a set height that Pass 1 leaves
-// at the width of the pixels, a padding counted in the aspect on either axis, and a picture with no size whose sides do not
-// each convert like a length at a fractional scale.
+// at the width of the pixels, a padding counted in the aspect on either axis, a picture with no size whose sides do not
+// each convert like a length at a fractional scale, and a height bound that leaves the width behind.
 #[test]
 fn a_picture_with_one_side_set_takes_the_other_from_the_aspect_of_its_pixels() {
     let mut solver = LayoutSolver::new();
@@ -5826,11 +5826,18 @@ fn a_picture_with_one_side_set_takes_the_other_from_the_aspect_of_its_pixels() {
             ui.pixels(style, &[], 320, 200, "");
         }
         ui.pixels(Style::new(), &[], 3, 7, "");
+        for style in [
+            Style::new().max_h(50),
+            Style::new().h(20).min_h(50).pad(10),
+            Style::new().max_h(300),
+        ] {
+            ui.pixels(style, &[], 320, 200, "");
+        }
     });
     let mut solve_sizes = |scale_permille: u16| {
         solver.set_scale(scale_permille);
         solve_at(&mut solver, 2000, 0);
-        (1..=7)
+        (1..=10)
             .map(|index| {
                 let rect = solver.node_rect(index);
                 [rect.w, rect.h]
@@ -5845,6 +5852,9 @@ fn a_picture_with_one_side_set_takes_the_other_from_the_aspect_of_its_pixels() {
         [160, 108],
         [68, 50],
         [3, 7],
+        [80, 50],
+        [68, 50],
+        [320, 200],
     ];
     assert_eq!(solve_sizes(1000), at_one);
     let at_1250 = [
@@ -5855,6 +5865,9 @@ fn a_picture_with_one_side_set_takes_the_other_from_the_aspect_of_its_pixels() {
         [200, 134],
         [85, 62],
         [3, 8],
+        [99, 62],
+        [85, 62],
+        [400, 250],
     ];
     assert_eq!(solve_sizes(1250), at_1250);
 }
@@ -16223,6 +16236,15 @@ fn alt_texts_leave_the_frame_text_and_count_against_its_limit() {
     );
 }
 
+impl LayoutSolver {
+    /// Byte offset and length of a picture's alt text in guest memory or the host text buffer.
+    pub(crate) fn find_alt(&self, index: usize) -> [u32; 2] {
+        let record = &self.frame.ext_words[self.frame.elements()[index].ext_index as usize - 1..];
+        let block = count_ext_words_before(record[0], EXT_IMAGE);
+        [2, 3].map(|word| record[block + word])
+    }
+}
+
 // Catches picture emitters, fit modifiers, or links overwriting an ext record and dropping `alt` text or links, and an
 // empty `alt` text writing an ext record. Catches a picture taking the role of its link, and a second `alt` text losing
 // to the first.
@@ -16249,8 +16271,7 @@ fn every_picture_keeps_the_alt_text_and_the_link_of_its_style() {
     for (index, is_link) in (1..).zip(&links) {
         let element = &frame.elements()[index];
         let record = &frame.ext_words[element.ext_index as usize - 1..];
-        let block = count_ext_words_before(record[0], EXT_IMAGE);
-        let [offset, len] = [2, 3].map(|word| record[block + word] as usize);
+        let [offset, len] = solver.find_alt(index).map(|word| word as usize);
         assert_eq!(&frame.text_scratch[offset..offset + len], ALT);
         let target =
             read_link_block(record).map(|[offset, len]| &frame.text_scratch[offset as usize..][..len as usize]);

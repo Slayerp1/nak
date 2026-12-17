@@ -406,6 +406,7 @@ fn map_check_error(error: DelegationCheckError) -> CertificateError {
         | DelegationCheckError::InvalidPublisherKey
         | DelegationCheckError::InvalidKeyChain(ChainError::InvalidKey) => CertificateError::BadEncoding,
         DelegationCheckError::BadSignature | DelegationCheckError::InvalidKeyChain(_) => CertificateError::BadSignature,
+        DelegationCheckError::LocalViewerKey => CertificateError::ApplicationVerificationFailure,
         DelegationCheckError::NotYetValid { .. } => CertificateError::NotValidYet,
         DelegationCheckError::Expired { .. } => CertificateError::Expired,
     }

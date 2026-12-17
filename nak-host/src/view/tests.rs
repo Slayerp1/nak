@@ -423,6 +423,18 @@ impl View {
         self.guest_instance().view().read_frame_context()
     }
 
+    pub(crate) fn read_guest_heap(&self) -> Vec<u8> {
+        let arena = self.guest_instance().view();
+        let context = arena.read_frame_context();
+        let heap = arena.slice(context.heap_offset, context.heap_size, 0);
+        heap.unwrap_or_default().to_vec()
+    }
+
+    pub(crate) fn read_guest_alt(&self, index: usize) -> String {
+        let [offset, len] = self.solver().find_alt(index);
+        String::from_utf8(self.read_guest_array(offset, len)).unwrap()
+    }
+
     /// The splice the last frame of the guest received, read back from the start of its input region.
     pub(crate) fn read_guest_splice(&self) -> Option<SentSplice> {
         let arena = self.guest_instance().view();
@@ -1832,6 +1844,50 @@ fn a_bundle_groups_apart_from_the_same_app_in_nak_on_the_taskbar_and_keeps_its_i
     assert!(first.id.starts_with(WINDOW_APP_ID_PREFIX), "{}", first.id);
     assert_eq!(first.relaunch_address, None);
     assert_eq!(file.relaunch_address, Some(path.to_string_lossy().into_owned()));
+}
+
+// Catches two documents of two folders that share a taskbar button, since the one viewer runs them both, whose pin then
+// opens the other one, two windows on one folder that do not share it, and a pin with the escaped name that the bar shows
+#[test]
+fn documents_group_on_the_taskbar_by_their_folder() {
+    let dir = TempDir::create("view-document-taskbar");
+    let find_app = |[folder, name]: [&str; 2]| {
+        let path = dir.path.join(folder).join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "text").unwrap();
+        let mut view = View::open_local(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
+        view.lock_to_app();
+        let app = view.find_taskbar_app().unwrap();
+        assert_eq!(app.relaunch_address, Some(path.to_string_lossy().into_owned()));
+        app.id
+    };
+    let [first, beside, other, _] = [
+        ["a", "todo.md"],
+        ["a", "notes.md"],
+        ["b", "todo.md"],
+        ["b", "a\u{202E}b.md"],
+    ]
+    .map(find_app);
+    assert_eq!(first, beside);
+    assert_ne!(first, other);
+}
+
+// Catches the path of a document with two separators at the root of a drive or with the ones of a route on Windows, and
+// one whose name drops the folder
+#[test]
+fn the_path_of_a_document_has_the_separators_of_the_system_and_stays_under_its_folder() {
+    let [root, folder, nested, drive] = if cfg!(windows) {
+        [r"D:\", r"D:\.notes.md", r"D:\.a\b c.md", r"D:\C:x.md"]
+    } else {
+        ["/", "/.notes.md", "/.a/b c.md", "/C:x.md"]
+    };
+    for (route, shown) in [("/.notes.md", folder), ("/.a/b%20c.md#top", nested), ("/C:x.md", drive)] {
+        assert_eq!(find_document_path(Path::new(root), route).to_str(), Some(shown));
+    }
+    let share = r"\\?\UNC\server\notes";
+    for (canonical, shown) in [(r"\\?\D:\notes", r"D:\notes"), (share, share), ("/notes", "/notes")] {
+        assert_eq!(strip_verbatim_prefix(Path::new(canonical)).to_str(), Some(shown));
+    }
 }
 
 // Catches a taskbar id of a remote app that differs between two of its routes, stays on the host once the app lands,
@@ -3469,7 +3525,7 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     assert!(view.focus_ring_index.is_some());
     let path = env::temp_dir().join(format!("failed-reload-ring-{}.nak", process::id()));
     fs::write(&path, b"not a nak").unwrap();
-    assert!(!view.reload_file(&path, "/", &build_idle_client()));
+    assert!(!view.apply_reload(View::load_file(&path, "/", &build_idle_client())));
     fs::remove_file(&path).unwrap();
     assert_eq!(view.focus_ring_index, None);
 }

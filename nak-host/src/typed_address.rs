@@ -14,8 +14,8 @@ use nak_abi::route::{decode_percent, split_route};
 
 use crate::net::{RemoteAddress, is_nak_address};
 use crate::pages::{ABOUT_SCHEME, HostPage};
-use crate::view::GuestAddress;
 use crate::view::history::ViewAddress;
+use crate::view::{GuestAddress, is_document_path};
 use tlds::TLDS;
 
 mod tlds;
@@ -29,7 +29,7 @@ const LOCALHOST: &str = "localhost";
 const ESCAPED_SEPARATORS: [&str; 2] = ["%2f", "%5c"];
 const DEVICE_NAMESPACE: &str = "\\\\.\\";
 const NAK_LINK_HINT: &str = "nak:/ works in links only, write nak://host/chat";
-const SCHEME_HINT: &str = "nak opens nak:// addresses, .nak files and folders";
+const SCHEME_HINT: &str = "nak opens nak:// addresses, .nak files, .md files and folders";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedAddress {
@@ -86,6 +86,9 @@ pub fn parse_bar_text(text: &str) -> Result<Option<BarTarget>, String> {
     }
     if has_nak_suffix(text.as_bytes()) && !has_colon_before_path(text) {
         return Err(format!("write ./{text} for a file in this folder"));
+    }
+    if let Some(hint) = find_document_hint(text) {
+        return Err(hint);
     }
     if let Some(hint) = find_drive_or_scheme_hint(text) {
         return Err(hint);
@@ -267,6 +270,22 @@ fn find_drive_root_hint(text: &str) -> Option<String> {
         Ok(root) => format!("{in_folder}, or {} for the root of the drive", root.display()),
         Err(_) => in_folder,
     })
+}
+
+// `.md` is an IANA top-level domain, so a bare `notes.md` is ambiguous between a local file and a remote host.
+fn find_document_hint(text: &str) -> Option<String> {
+    let path = split_route(text).path;
+    let (authority, rest) = path.split_at(path.find('/').unwrap_or(path.len()));
+    if !is_document_path(Path::new(path)) || path.ends_with('/') || authority.contains([':', '@']) {
+        return None;
+    }
+    let is_host = find_host_form(authority).is_some();
+    let in_folder = format!("write ./{path} for a file in this folder");
+    match (is_host, rest.is_empty()) {
+        (true, true) => Some(format!("{in_folder}, or nak://{text} for a server")),
+        (true, false) => None,
+        (false, _) => Some(in_folder),
+    }
 }
 
 fn find_scheme_refusal(text: &str) -> Option<&'static str> {

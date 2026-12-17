@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use nak_abi::route::split_route;
+use nak_abi::route::{decode_percent, split_route};
 use nak_abi::wire::is_valid_slug;
 
 /// File stem ("index") of the root app in a site folder.
@@ -110,6 +110,29 @@ pub fn resolve_site_file(folder: &Path, slug: &str, raw_path: &str) -> Option<Si
         canon_folder,
         canon_file,
     })
+}
+
+/// Percent-decodes a route path (`raw_path`) into a `/`-separated file path for [`resolve_site_file`] and
+/// [`find_relative_path`], returning `None` on malformed `%XX` escapes, non-UTF-8 bytes, or encoded path separators.
+// @SECURITY Split on `/` before decoding each segment once, and refuse decoded `/` or `\`, so every segment check
+// runs on the exact text that reaches the filesystem
+pub fn decode_file_path(raw_path: &str) -> Option<String> {
+    let mut path = String::with_capacity(raw_path.len());
+    for (index, segment) in raw_path.split('/').enumerate() {
+        let has_whole_escapes = (segment.split('%').skip(1)).all(|rest| {
+            (rest.as_bytes().first_chunk::<2>()).is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+        });
+        let mut bytes = vec![0; segment.len()];
+        let decoded = str::from_utf8(decode_percent(segment, &mut bytes)?).ok()?;
+        if !has_whole_escapes || decoded.contains(['/', '\\']) {
+            return None;
+        }
+        if index > 0 {
+            path.push('/');
+        }
+        path.push_str(decoded);
+    }
+    Some(path)
 }
 
 /// Returns true when `path` (such as `/photos/1.webp`) is a route without a query or fragment whose segments pass

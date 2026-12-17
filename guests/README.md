@@ -52,6 +52,10 @@ cargo run --release -p nak-host -- showcase.nak
 - **DOOM (`doom`):** see [`guests/doom/README.md`](doom/README.md) (requires `zig cc` and `DOOM_DIR`).
 - **Offline screenshots:** run `nak --screenshot out.png --size 800x500 showcase.nak`.
 
+## Markdown Viewer
+
+[`viewer/`](viewer) is the app that `nak` opens for `.md` files. Every `nak` embeds a packed copy rebuilt by `python scripts/viewer.py`, and it is excluded from release guest archives.
+
 ## Internal Fixtures
 
 [`fixtures/`](fixtures) holds internal test, gate, and benchmark guests (`app_mode`, `crash`, `hang`, `menu`, `paragraph`, `pictures`, `plain_rust`, `requests`, `stress`). They are part of this Cargo workspace for `nak-host` and `nak-pack` tests, and are excluded from release guest archives.

@@ -15,13 +15,18 @@ fn the_opener_takes_only_an_address_of_the_web_or_of_mail_in_printable_ascii() {
         "https://example.org/\u{e9}",
         "file:///C:/x.nak",
         "HTTPS://example.org/",
+        "http:example.org",
         "",
     ];
     for url in refused {
         assert!(open_and_collect(url).is_err(), "{url}");
     }
     assert!(take_opened_urls().is_empty());
-    let addresses = ["https://example.org/a%20b", "mailto:a@b.org?subject=x"];
+    let addresses = [
+        "https://example.org/a%20b",
+        "http://example.org/a",
+        "mailto:a@b.org?subject=x",
+    ];
     for url in addresses {
         assert_eq!(open_and_collect(url), Ok(()));
     }

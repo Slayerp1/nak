@@ -50,6 +50,14 @@ fn the_query_goes_first_and_a_short_one_stays() {
     );
 }
 
+// Catches an http address whose preview shows https or loses the start of its host
+#[test]
+fn an_http_address_shows_its_scheme_and_its_whole_host() {
+    let parts = parts_of("http://example.org:8080/a?long-query");
+    assert_eq!(format_in_chars(&parts, 80), "http://example.org:8080/a?long-query");
+    assert_eq!(format_in_chars(&parts, 29), "http://example.org:8080/a?...");
+}
+
 // Catches a step that makes the text wider, a short tail of /b turned into /..., whose wider text the steps after it
 // measure, so the host loses more labels than the width needs.
 #[test]
@@ -120,6 +128,18 @@ fn a_local_file_loses_its_folders_before_its_name() {
     });
     let parts = AddressParts::from_target(&percent_file);
     assert_eq!(format_in_chars(&parts, 11), "...pure.nak");
+}
+
+// Catches a document whose preview shows a character that turns the text around, a line end or a NUL, so it reads as
+// another file
+#[test]
+fn a_document_with_hidden_characters_in_its_name_shows_them_escaped() {
+    let target = ResolvedTarget::Nak(GuestAddress::Document {
+        folder: "notes".into(),
+        route: "/a%E2%80%AEdm.exe%0Ab%00%20c.md#top".to_owned(),
+    });
+    let shown = format!("notes{}a%E2%80%AEdm.exe%0Ab%00 c.md#top", std::path::MAIN_SEPARATOR);
+    assert_eq!(format_in_chars(&AddressParts::from_target(&target), 200), shown);
 }
 
 // Catches a bundle whose preview shows a file or server head it does not have, and an empty preview for its root

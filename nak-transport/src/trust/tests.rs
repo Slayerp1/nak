@@ -178,6 +178,36 @@ fn a_leaf_and_an_app_name_the_publisher_of_their_chain_and_refuse_a_chain_that_f
     }
 }
 
+// Catches a delegation of the public key of the viewer that passes because the key is the first of a chain or one between
+// two keys that sign today and before
+#[test]
+fn a_delegation_whose_chain_holds_the_key_of_the_viewer_at_any_place_is_refused() {
+    let viewer = *include_bytes!("../../../nak-pack/viewer/viewer.seed");
+    let [first, second] = [[0x51; 32], [0x52; 32]];
+    for seeds in [
+        vec![viewer],
+        vec![viewer, first],
+        vec![first, viewer, second],
+        vec![first, viewer],
+    ] {
+        let chain = (seeds.len() > 1).then(|| build_chain(&seeds));
+        let leaf = build_delegation_with_chain(
+            seeds.last().unwrap(),
+            0x1515,
+            NOT_BEFORE,
+            NOT_AFTER,
+            derive_pubkey(&SERVER_KEY),
+            &SANS,
+            chain.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_delegation(&leaf, NOW).err(),
+            Some(DelegationCheckError::LocalViewerKey)
+        );
+    }
+}
+
 fn build_chain(seeds: &[[u8; 32]]) -> Vec<u8> {
     let genesis = derive_pubkey(&seeds[0]);
     let mut chain = genesis.to_vec();

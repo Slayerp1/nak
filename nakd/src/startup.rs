@@ -801,6 +801,9 @@ fn describe_delegation_error(error: DelegationCheckError, keys: &KeyFiles) -> St
         DelegationCheckError::InvalidKeyChain(error) => {
             format!("{name} holds a key chain that {error}")
         }
+        DelegationCheckError::LocalViewerKey => format!(
+            "{name} is signed with the public key of the viewer inside nak, so create a key with 'nak-pack keygen'"
+        ),
     }
 }
 

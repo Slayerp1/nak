@@ -5,7 +5,7 @@
 
 use std::thread;
 
-use crate::link::external::{MAIL_SCHEME, WEB_SCHEME, is_printable_ascii};
+use crate::link::external::{MAIL_SCHEME, WEB_SCHEMES, is_printable_ascii};
 
 pub use os::{
     find_data_home, find_downloads_dir, find_marked_files, is_sharing_violation, open_in_shell, read_dir_owner,
@@ -38,10 +38,11 @@ pub fn open_external_url(
     activation_token: Option<&str>,
     done: impl FnOnce(Result<(), String>) + Send + 'static,
 ) -> Result<(), String> {
-    // @SECURITY The verb open of the shell also runs programs and opens paths, so only an address of the two schemes in
+    // @SECURITY The verb open of the shell also runs programs and opens paths, so only an address of the three schemes in
     // printable ASCII reaches it
-    let is_address =
-        [WEB_SCHEME, MAIL_SCHEME].iter().any(|scheme| url.starts_with(scheme)) && url.bytes().all(is_printable_ascii);
+    let has_known_scheme =
+        url.starts_with(MAIL_SCHEME) || WEB_SCHEMES.iter().any(|(scheme, _)| url.starts_with(scheme));
+    let is_address = has_known_scheme && url.bytes().all(is_printable_ascii);
     if !is_address {
         return Err(format!(
             "cannot open {url:?}, which is not an address of the web or of mail"

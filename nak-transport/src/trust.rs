@@ -12,7 +12,7 @@ use nak_abi::nak_file::{
     MAX_DESCRIPTION_BYTES, MAX_TITLE_BYTES, NakHeader, PAYLOAD_HASH_BYTES, SIGNED_PREFIX_BYTES, SYM_HASH_BYTES,
     TLV_HEADER_BYTES, write_signed_message,
 };
-use nak_abi::rotation::{ChainError, PublisherIdentity, verify_key_chain};
+use nak_abi::rotation::{ChainError, PublisherIdentity, holds_local_viewer_key, verify_key_chain};
 use nak_abi::update::{
     ParsedUpdate, UPDATE_DOMAIN, UpdateEndorsement, UpdateError, build_endorsement_message, parse_update,
     write_update_message,
@@ -36,6 +36,7 @@ pub enum DelegationCheckError {
     NotYetValid { not_before: u64 },
     Expired { not_after: u64 },
     InvalidKeyChain(ChainError),
+    LocalViewerKey,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -116,6 +117,9 @@ pub fn verify_delegation(der: &[u8], unix_secs: u64) -> Result<VerifiedDelegatio
     }
     let identity = verify_publisher_identity(delegation.key_chain, &delegation.publisher_pubkey)
         .map_err(DelegationCheckError::InvalidKeyChain)?;
+    if holds_local_viewer_key(delegation.key_chain, &delegation.publisher_pubkey) {
+        return Err(DelegationCheckError::LocalViewerKey);
+    }
     Ok(VerifiedDelegation { delegation, identity })
 }
 

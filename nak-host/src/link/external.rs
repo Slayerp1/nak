@@ -12,10 +12,9 @@ use nak_abi::wire::MAX_ROUTE_BYTES;
 
 use crate::net::parse_authority;
 
-pub const WEB_SCHEME: &str = "https://";
+/// The schemes of the web, each with the port that its rebuilt address leaves out.
+pub const WEB_SCHEMES: [(&str, u16); 2] = [("https://", 443), ("http://", 80)];
 pub const MAIL_SCHEME: &str = "mailto:";
-const HTTPS_PORT: u16 = 443;
-const MISSING_WEB_SLASHES: &str = "does not hold the two slashes after https:";
 const MAIL_FIELDS: [&str; 4] = ["subject", "body", "cc", "bcc"];
 const RECIPIENT_FIELDS: [&str; 2] = ["cc", "bcc"];
 // @SECURITY A handler of the system can read the address through a command line or a shell script, so every byte that
@@ -27,12 +26,16 @@ const KEPT_LOCAL_BYTES: &[u8] = b"._+-";
 /// The address that a target of the web or of mail opens in the handler of the system, rebuilt from its parts with every
 /// byte outside the printable ASCII written as `%XX`, or the reason the target is refused.
 pub fn parse_external_target(target: &str) -> Result<String, String> {
-    let url = if let Some(rest) = strip_scheme(target, WEB_SCHEME) {
-        parse_web_address(rest, target)?
+    let web_scheme =
+        (WEB_SCHEMES.iter()).find(|(scheme, _)| strip_scheme(target, scheme.trim_end_matches('/')).is_some());
+    let url = if let Some(&(scheme, default_port)) = web_scheme {
+        let Some(rest) = strip_scheme(target, scheme) else {
+            let name = scheme.trim_end_matches('/');
+            return Err(format!("does not hold the two slashes after {name}"));
+        };
+        parse_web_address(rest, target, scheme, default_port)?
     } else if let Some(rest) = strip_scheme(target, MAIL_SCHEME) {
         parse_mail_address(rest)?
-    } else if strip_scheme(target, WEB_SCHEME.trim_end_matches('/')).is_some() {
-        return Err(MISSING_WEB_SLASHES.to_owned());
     } else {
         return Err("has a scheme this Host does not open".to_owned());
     };
@@ -55,15 +58,15 @@ fn strip_scheme<'a>(target: &'a str, scheme: &str) -> Option<&'a str> {
         .map(|_| &target[scheme.len()..])
 }
 
-fn parse_web_address(rest: &str, target: &str) -> Result<String, String> {
+fn parse_web_address(rest: &str, target: &str, scheme: &str, default_port: u16) -> Result<String, String> {
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_end);
     if authority.contains('@') {
         return Err("holds a user name before its host".to_owned());
     }
     let (host, port) = parse_authority(authority, target)?;
-    let mut url = format!("{WEB_SCHEME}{host}");
-    if let Some(port) = port.filter(|&port| port != HTTPS_PORT) {
+    let mut url = format!("{scheme}{host}");
+    if let Some(port) = port.filter(|&port| port != default_port) {
         let _ = write!(url, ":{port}");
     }
     if !tail.starts_with('/') {

@@ -29,6 +29,29 @@ fn a_link_inside_the_folder_is_followed_and_the_names_below_it_keep_their_case()
     let _ = fs::remove_dir_all(&base);
 }
 
+// Catches an escape that puts a separator, a parent folder or a drive past the checks of a segment, one decoded twice, and
+// a broken escape that names a file by its raw text
+#[test]
+fn an_escaped_path_decodes_once_and_every_check_runs_on_the_decoded_names() {
+    let find = |raw: &str| decode_file_path(raw).and_then(|path| find_relative_path(&path));
+    assert_eq!(find("/docs/my%20notes.md"), Some(Path::new("docs").join("my notes.md")));
+    assert_eq!(find("/100%2525.md"), Some(Path::new("100%25.md").to_path_buf()));
+    for raw in ["/a%2Fb.md", "/a%5cb.md", "/100%.md", "/%4.md", "/%zz.md", "/%FF.md"] {
+        assert_eq!(decode_file_path(raw), None, "{raw}");
+    }
+    for raw in [
+        "/%2e%2e/a.md",
+        "/%2E./a.md",
+        "/C%3A/a.md",
+        "/%2Egit/a.md",
+        "/a%00.md",
+        "/app%2Enak",
+        "//a.md",
+    ] {
+        assert!(decode_file_path(raw).is_some() && find(raw).is_none(), "{raw}");
+    }
+}
+
 #[cfg(unix)]
 fn link_folder(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();

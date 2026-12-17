@@ -21,7 +21,13 @@ NAK keeps a small, strict core. Changes to the workspace must preserve these inv
 - **Strict `unsafe` boundaries:** keep `unsafe` inside the modules listed in [SECURITY.md](SECURITY.md), and document every `unsafe` block with a `// @SAFETY` comment stating its preconditions.
 - **Rendering and idle budgets:** keep the single Vulkan 1.3 draw call (`1 vkCmdDraw`), zero frames drawn while idle, and zero guest instructions on window resize inside valid viewport intervals.
 - **Isolated OS FFI:** keep OS calls and FFI in dedicated modules under `nak-host/src/os/` (alongside the VM and Vulkan boundaries in `sandbox.rs` and `renderer.rs`), separate from core logic. Small per-platform constants or paths may still be gated where used.
-- **Lean core repository:** keep `nak-labs/nak` focused on the core platform (client, server, protocol, packer, ABI, and base SDK/UI). App-level libraries (charts, markdown, tables, canvas) belong in separate crates or repositories built on top of `nak-sdk`.
+- **Lean core repository:** keep `nak-labs/nak` focused on the core platform (client, server, protocol, packer, ABI, and base SDK/UI). App-level libraries (charts, tables, canvas) belong in separate crates or repositories built on top of `nak-sdk`. The Markdown viewer lives here in `guests/viewer`, since every `nak` embeds it.
+
+## Markdown Viewer
+
+`nak` embeds a packed copy of `guests/viewer`, committed as `nak-pack/viewer/viewer.nak.zlib`. After changing the viewer, run `python scripts/viewer.py` and commit the new file. CI rebuilds it on such a change and before every release, and fails if the bytes differ.
+
+The byte weights in `guests/viewer/src/weights.rs` keep a page within the instruction limit of a frame. A change to the parser or to the emitted elements needs them checked with the ignored `measure_viewer_pages` test of `nak-host`.
 
 ## Verification Gate
 

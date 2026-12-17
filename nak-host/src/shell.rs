@@ -58,7 +58,7 @@ use crate::update::{TrustedKeys, UpdatePolicy, Updater, build_release_source, re
 use crate::view::history::{HistoryWrite, Navigation, ViewAddress};
 use crate::view::{
     APP_MODE_REFUSAL_LINE, BarReveal, FrameTimings, Guest, GuestAddress, LoadRequest, NO_POINTER, ROOT_ROUTE,
-    RenderDeadlines, RenderJob, TaskbarApp, View, calculate_elapsed_us, limit_path_copies,
+    RenderDeadlines, RenderJob, TaskbarApp, View, calculate_elapsed_us, find_document_path, limit_path_copies,
 };
 use decode_threads::{DecodeReply, DecodeResult, DecodeThreads, order_decode_requests};
 use devtools::{
@@ -140,7 +140,7 @@ const MIN_RENDER_DEADLINE: Duration = Duration::from_micros(1500);
 const RENDER_DEADLINE_MARGIN: Duration = Duration::from_millis(1);
 const INLINE_REPLACE_RATIO: f64 = 1.5;
 /// Maximum completion writeback bytes of an awaited job on the main thread. Larger answers go to a worker because the
-/// guest also processes the bytes it receives.
+/// guest also processes the bytes it receives (the Markdown viewer takes 5 ms for 300 KB on a Ryzen 5 5600).
 const MAX_INLINE_WRITEBACK_BYTES: usize = 256 * 1024;
 const HIDDEN_BUDGET_US: i64 = 1_000_000;
 const HIDDEN_BUDGET_REFILL_US: u64 = 60_000_000;
@@ -4043,15 +4043,16 @@ impl Shell {
         }
     }
 
-    /// The text the bar opened with on a View of a local file opens that file at its root, and on a View of a folder
-    /// opens the root of the app it runs, so a path the command line took and the rules of the bar refuse, a share or a
-    /// name outside UTF-8, restarts its app.
+    /// The text the bar opened with on a View of a local file opens that file at its root, on a View of a document opens
+    /// it again, and on a View of a folder opens the root of the app it runs, so a path the command line took and the
+    /// rules of the bar refuse, a share or a name outside UTF-8, restarts its app.
     fn resolve_bar_text(&mut self, text: &str) -> Result<Option<TypedAddress>, OpenError> {
         let view = self.active_view();
         if text.trim() == view.format_address().trim() {
             let entry = view.to_entry();
             let restarted = match entry.address {
                 ViewAddress::Guest(GuestAddress::File { path, .. }) => Some(GuestAddress::file(path)),
+                ViewAddress::Guest(document @ GuestAddress::Document { .. }) => Some(document),
                 ViewAddress::Guest(GuestAddress::Folder { folder, .. }) => {
                     let slug = entry.slug.unwrap_or_default();
                     GuestAddress::folder(folder).with_folder_route(&slug, ROOT_ROUTE)
@@ -4167,6 +4168,11 @@ impl Shell {
                 Some(HistoryWrite::Push)
             }
             (GuestAddress::Bundle { .. }, GuestAddress::Bundle { .. }) => Some(HistoryWrite::Push),
+            (GuestAddress::Document { folder, .. }, GuestAddress::Document { folder: target, .. })
+                if folder == target =>
+            {
+                Some(HistoryWrite::Push)
+            }
             (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: target, route })
                 if folder == target && opens_same_app(target, route, guest.slug()) =>
             {
@@ -4353,6 +4359,9 @@ impl Shell {
             }
             (ViewAddress::Guest(GuestAddress::File { path, route }), HistoryWrite::Step(_)) => {
                 Ok(View::open_local_or_failure(&path, &route, &self.net))
+            }
+            (ViewAddress::Guest(GuestAddress::Document { folder, route }), HistoryWrite::Step(_)) => {
+                Ok(View::open_document_or_failure(&folder, &route, &self.net))
             }
             (ViewAddress::Guest(GuestAddress::Folder { folder, route }), HistoryWrite::Step(_)) => {
                 Ok(View::open_folder_or_failure(&folder, &route, &self.net))
@@ -5598,12 +5607,12 @@ impl Shell {
         let Some(ShellPopover::Key { serial, .. }) = &self.open_popover else {
             return None;
         };
-        (self.tab().views.iter()).position(|view| view.serial() == *serial && view.publisher_key().is_some())
+        (self.tab().views.iter()).position(|view| view.serial() == *serial && view.shown_key().is_some())
     }
 
     fn open_key_popover(&mut self, index: usize) {
         let view = self.view(index);
-        let Some(key) = view.publisher_key() else {
+        let Some(key) = view.shown_key() else {
             return;
         };
         let serial = view.serial();
@@ -5621,7 +5630,7 @@ impl Shell {
 
     fn copy_open_key(&mut self) -> Option<String> {
         let index = self.find_key_popover_view()?;
-        let hex = format_hex(&self.view(index).publisher_key()?.genesis);
+        let hex = format_hex(&self.view(index).shown_key()?.genesis);
         if let Some(ShellPopover::Key { is_copied, .. }) = &mut self.open_popover {
             *is_copied = true;
         }
@@ -6542,6 +6551,10 @@ fn names_same_entry(typed: &ViewAddress, current: &ViewAddress) -> bool {
                 route: current_route,
             }),
         ) => path == folder && route == current_route,
+        (
+            ViewAddress::Guest(GuestAddress::File { path, .. }),
+            ViewAddress::Guest(GuestAddress::Document { folder, route }),
+        ) => *path == find_document_path(folder, route),
         _ => typed == current,
     }
 }

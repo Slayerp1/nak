@@ -153,3 +153,25 @@ fn a_percent_encoded_text_keeps_the_unreserved_bytes_and_decodes_back_to_its_byt
         assert_eq!(decode_percent(&encoded, &mut out), Some(text.as_bytes()), "{text}");
     }
 }
+
+// Catches a name of a file whose route fails its checks or names another file, through a space, a `%`, a `?`, a `#` or a
+// character that changes the direction of a text, and Greek letters that turn into escapes
+#[test]
+fn the_path_of_a_file_passes_as_a_route_and_decodes_back_to_itself() {
+    let rows = [
+        ("/docs/my notes.md", "/docs/my%20notes.md"),
+        ("/100%25.md", "/100%2525.md"),
+        ("/what?#1.md", "/what%3F%231.md"),
+        ("/a\u{202E}b\u{A0}.md", "/a%E2%80%AEb%C2%A0.md"),
+        ("/\u{3b5}.md", "/\u{3b5}.md"),
+    ];
+    for (path, expected) in rows {
+        let mut route = String::new();
+        write_encoded_file_path(&mut route, path).unwrap();
+        assert_eq!(route, expected, "{path}");
+        let parts = split_route(&route);
+        assert!(parts.validate().is_ok() && parts.path == route, "{path}");
+        let mut out = vec![0; route.len()];
+        assert_eq!(decode_percent(&route, &mut out), Some(path.as_bytes()), "{path}");
+    }
+}

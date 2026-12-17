@@ -24,7 +24,7 @@ use nak_abi::nak_file::{
     parse_nak_envelope,
 };
 use nak_abi::queue::{MAX_SQES, Sqe};
-use nak_abi::rotation::{ChainError, PublisherIdentity};
+use nak_abi::rotation::{ChainError, LOCAL_VIEWER_KEY, PublisherIdentity, holds_local_viewer_key};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
 #[cfg(any(test, fuzzing))]
@@ -82,6 +82,7 @@ pub enum NakVerifyError {
     InvalidPubkey,
     BadSignature,
     InvalidKeyChain(ChainError),
+    LocalViewerKey,
 }
 
 impl NakVerifyError {
@@ -105,12 +106,13 @@ impl fmt::Display for NakVerifyError {
             Self::InvalidPubkey => f.write_str("its publisher key is not a valid Ed25519 key"),
             Self::BadSignature => f.write_str("its signature does not match its contents"),
             Self::InvalidKeyChain(error) => write!(f, "its key chain {error}"),
+            Self::LocalViewerKey => f.write_str("its key is the public key of the viewer inside nak"),
         }
     }
 }
 
 /// A `.nak` image whose envelope, header caps, TLV records and Ed25519 signature were verified.
-// @SECURITY The fields are private, so `verify_nak` is the only constructor of this type.
+// @SECURITY The fields are private, so `verify_nak` and `verify_viewer` are the only constructors of this type.
 pub struct VerifiedNak<'a> {
     envelope: NakEnvelope<'a>,
     identity: PublisherIdentity,
@@ -149,21 +151,24 @@ impl VerifiedNak<'_> {
 }
 
 /// Parses and verifies an untrusted `.nak` image straight from a network buffer of any alignment.
+// @SECURITY Anyone can sign with the viewer's public key, so external images holding it anywhere in their key chain
+// are refused rather than accepted as the viewer or sharing any viewer-keyed state
 pub fn verify_nak(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
-    let envelope = parse_nak_envelope(bytes).map_err(NakVerifyError::Envelope)?;
-    let payload_hash: [u8; 32] = Sha256::digest(envelope.payload).into();
-    let identity = verify_signed_manifest(
-        &envelope.header,
-        &payload_hash,
-        envelope.trailing_tlv,
-        envelope.key_chain,
-    )
-    .map_err(|error| match error {
-        ManifestCheckError::InvalidPublisherKey => NakVerifyError::InvalidPubkey,
-        ManifestCheckError::BadSignature => NakVerifyError::BadSignature,
-        ManifestCheckError::InvalidKeyChain(error) => NakVerifyError::InvalidKeyChain(error),
-    })?;
-    Ok(VerifiedNak { envelope, identity })
+    let verified = verify_signature(bytes)?;
+    let VerifiedNak { envelope, identity } = &verified;
+    if holds_local_viewer_key(envelope.key_chain, &identity.active) {
+        return Err(NakVerifyError::LocalViewerKey);
+    }
+    Ok(verified)
+}
+
+/// Verifies the embedded Markdown viewer image and requires an unrotated [`LOCAL_VIEWER_KEY`] signature.
+pub fn verify_viewer(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
+    let verified = verify_signature(bytes)?;
+    if verified.identity != PublisherIdentity::unrotated(LOCAL_VIEWER_KEY) {
+        return Err(NakVerifyError::BadSignature);
+    }
+    Ok(verified)
 }
 
 pub fn request_interpreter() {
@@ -1033,6 +1038,23 @@ pub enum ElementsRead<E> {
     Failed { index: usize, error: E },
     /// Every element went through `ElementVisitor::visit` into the snapshot, with the largest value of each ordered field.
     Visited { is_supported: bool, largest: [u8; 64] },
+}
+
+fn verify_signature(bytes: &[u8]) -> Result<VerifiedNak<'_>, NakVerifyError> {
+    let envelope = parse_nak_envelope(bytes).map_err(NakVerifyError::Envelope)?;
+    let payload_hash: [u8; 32] = Sha256::digest(envelope.payload).into();
+    let identity = verify_signed_manifest(
+        &envelope.header,
+        &payload_hash,
+        envelope.trailing_tlv,
+        envelope.key_chain,
+    )
+    .map_err(|error| match error {
+        ManifestCheckError::InvalidPublisherKey => NakVerifyError::InvalidPubkey,
+        ManifestCheckError::BadSignature => NakVerifyError::BadSignature,
+        ManifestCheckError::InvalidKeyChain(error) => NakVerifyError::InvalidKeyChain(error),
+    })?;
+    Ok(VerifiedNak { envelope, identity })
 }
 
 /// Appends the `len` guest bytes at `src` to `out` unless that takes `out` past `max_out` bytes.
@@ -2397,8 +2419,35 @@ mod tests {
     use nak_abi::element::CONTAINER_COL;
     use nak_abi::frame::FRAME_HOVER_IDS;
     use nak_abi::nak_file::ARENA_CODE_OFFSET;
+    use nak_pack::viewer::read_viewer_image;
+    use nak_pack::{build_rotated_key_file, parse_publisher_key_file};
 
     const MEASURED_SANDBOXES: u64 = 1_000;
+
+    // Catches an image of another file that passes with the public key of the viewer as its only key, the first of its chain,
+    // the one that signs today or one between them, and an image of another key that passes as the viewer
+    #[test]
+    fn only_the_image_inside_the_program_passes_with_the_key_of_the_viewer() {
+        let viewer = *include_bytes!("../../nak-pack/viewer/viewer.seed");
+        let plain = sign_code(&[NOP]);
+        for seeds in [
+            vec![viewer],
+            vec![viewer, TEST_KEY],
+            vec![TEST_KEY, viewer, [0x52; 32]],
+            vec![TEST_KEY, viewer],
+        ] {
+            let mut key = parse_publisher_key_file(&seeds[0]).unwrap();
+            for seed in &seeds[1..] {
+                key = parse_publisher_key_file(&build_rotated_key_file(&key, seed).unwrap()).unwrap();
+            }
+            let image = rotate_image(&plain, &key);
+            assert_eq!(verify_nak(&image).err(), Some(NakVerifyError::LocalViewerKey));
+            assert_eq!(verify_viewer(&image).is_ok(), seeds == [viewer]);
+        }
+        assert!(verify_nak(&plain).is_ok());
+        assert!(verify_viewer(&plain).is_err());
+        assert!(verify_viewer(&read_viewer_image()).is_ok());
+    }
 
     /// Layer 2: protection the OS MMU enforces at `arena_base + offset` (negative = Lower Guard).
     #[cfg(not(miri))]

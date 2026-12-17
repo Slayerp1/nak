@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::iter;
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{CatalogOrigin, CatalogPage, HostPage, build_pin_failure_page, build_status_page};
 use crate::pins::{HostPin, KeyStatus, PinExpectation, PinStore, PublisherKey, parse_app_identity};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
-use crate::sandbox::{FaultCallers, GuestFault, NakInstance, SandboxTrap, verify_nak};
+use crate::sandbox::{FaultCallers, GuestFault, NakInstance, SandboxTrap, VerifiedNak, verify_nak, verify_viewer};
 use crate::scale::resolve_scale_permille;
 use crate::scroll::{
     HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SavedScroll, ScrollStates, ScrollTarget, ScrollThumb, Scrollbar,
@@ -61,11 +61,16 @@ use nak_abi::nak_file::{
     AssetIndexRecord, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char,
 };
 use nak_abi::queue::{OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, SQE_SCROLL_START, Sqe};
-use nak_abi::rotation::PublisherIdentity;
-use nak_abi::route::{RouteParts, split_route, strip_slug, write_app_route};
+use nak_abi::rotation::{LOCAL_VIEWER_KEY, PublisherIdentity};
+use nak_abi::route::{
+    RouteParts, split_route, strip_slug, write_app_route, write_encoded_file_path, write_percent_encoded,
+};
 use nak_pack::asset_index::{VerifiedAssetIndex, read_asset_index_file};
 use nak_pack::one_file::{NakFile, OneFileAssets};
-use nak_pack::site::{SiteRoute, find_site_route};
+use nak_pack::site::{
+    SiteRoute, decode_file_path, find_relative_path, find_site_route, open_regular_file, resolve_site_file,
+};
+use nak_pack::viewer::read_viewer_image;
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 use path_images::{CopyHeader, CopyTier, HeaderJob, PathImages, is_path_id};
 
@@ -102,6 +107,11 @@ const HOLD_MARGIN_US: u64 = 40_000;
 const WINDOW_APP_ID_PREFIX: &str = "nak.app.";
 const BUNDLE_TASKBAR_TAG: &[u8] = b"bundle\0";
 const WINDOW_APP_ID_BYTES: usize = 16;
+const DOCUMENT_EXTENSIONS: [&str; 2] = ["md", "markdown"];
+const REFUSED_DOCUMENT_NAME: &str = r"nak does not open a name that starts with a dot, contains ~, :, \ or a broken % escape, includes .key or .pem, is not UTF-8, or names a Windows device";
+const UNRESOLVED_DOCUMENT_PATH: &str =
+    "its name on disk differs in case, or it is a link that nak does not follow from this folder";
+const VERBATIM_PREFIX: &str = r"\\?\";
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 static NEXT_VIEW_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -287,6 +297,7 @@ impl AppLock {
         match (&self.address, target) {
             (GuestAddress::File { path, .. }, GuestAddress::File { path: target, .. }) => path == target,
             (GuestAddress::Bundle { .. }, GuestAddress::Bundle { .. }) => true,
+            (GuestAddress::Document { folder, .. }, GuestAddress::Document { folder: target, .. }) => folder == target,
             (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: target, route }) => {
                 folder == target
                     && self.slug.as_deref().is_none_or(|locked| {
@@ -316,16 +327,9 @@ impl AppLock {
     }
 
     fn holds_guest(&self, guest: &Guest) -> bool {
-        match (&self.address, &guest.address) {
-            (GuestAddress::File { path, .. }, GuestAddress::File { path: running, .. }) => path == running,
-            (GuestAddress::Bundle { .. }, GuestAddress::Bundle { .. }) => true,
-            (GuestAddress::Folder { folder, .. }, GuestAddress::Folder { folder: running, .. }) => {
-                folder == running && self.slug.as_deref().is_none_or(|locked| locked == guest.slug)
-            }
-            (GuestAddress::Remote(_), GuestAddress::Remote(running)) => {
-                self.holds_answer(running, &guest.slug, guest.key.genesis)
-            }
-            _ => false,
+        match &guest.address {
+            GuestAddress::Remote(running) => self.holds_answer(running, &guest.slug, guest.key.genesis),
+            running => self.holds_target(running, Some(&guest.slug)),
         }
     }
 
@@ -348,13 +352,16 @@ impl AppLock {
         }
     }
 
-    // The id from the genesis key and the `app_id` of the app, or from the host and the port of a remote app until its
-    // first app lands
+    // The id from the genesis key and the `app_id` of the app, with the folder of a document, since every document runs
+    // the one viewer, or from the host and the port of a remote app until its first app lands
     fn format_taskbar_id(&self) -> Option<String> {
         // The exe of a bundle is a separate program, so its windows group apart from `nak --app` of the same app
         let identity = match (&self.genesis, &self.app_id, &self.address) {
             (Some(genesis), Some(app_id), GuestAddress::Bundle { .. }) => {
                 [BUNDLE_TASKBAR_TAG, &genesis[..], &app_id[..]].concat()
+            }
+            (Some(genesis), Some(app_id), GuestAddress::Document { folder, .. }) => {
+                [&genesis[..], &app_id[..], folder.as_os_str().as_encoded_bytes()].concat()
             }
             (Some(genesis), Some(app_id), _) => [&genesis[..], &app_id[..]].concat(),
             (_, _, GuestAddress::Remote(remote)) => remote.format_host_with_port().into_bytes(),
@@ -491,7 +498,9 @@ impl View {
         };
         let slug = (remote_load.as_ref()).map_or_else(String::new, |load| load.slug.clone());
         let route = match &address {
-            GuestAddress::File { route, .. } | GuestAddress::Bundle { route } => route.clone(),
+            GuestAddress::File { route, .. }
+            | GuestAddress::Document { route, .. }
+            | GuestAddress::Bundle { route } => route.clone(),
             GuestAddress::Folder { .. } | GuestAddress::Remote(_) => ROOT_ROUTE.to_owned(),
         };
         let uses_jit = instance.uses_jit();
@@ -542,6 +551,7 @@ impl View {
         match &typed.address {
             ViewAddress::Page(page) => Ok(Self::from_page(*page)),
             ViewAddress::Guest(GuestAddress::File { path, route }) => Self::open_local(path, route, net),
+            ViewAddress::Guest(GuestAddress::Document { folder, route }) => Self::open_document(folder, route, net),
             ViewAddress::Guest(GuestAddress::Folder { folder, route }) => Self::open_folder(folder, route, net),
             ViewAddress::Guest(GuestAddress::Remote(remote)) => {
                 let typed_host = typed.typed_host.clone();
@@ -564,11 +574,14 @@ impl View {
         })
     }
 
-    /// The folder at `path` as the origin of its files, and any other path as a `.nak` file whose assets, when it holds
-    /// them, are its origin.
+    /// The folder at `path` as the origin of its files, a Markdown file in the viewer, and any other path as a `.nak` file
+    /// whose assets, when it holds them, are its origin.
     pub fn open_local(path: &Path, route: &str, net: &NetClient) -> Result<Self, String> {
         if path.is_dir() {
             return Self::open_folder(path, route, net);
+        }
+        if let Some((folder, route)) = split_document_path(path) {
+            return Self::open_document(&folder, &route, net);
         }
         Self::open_file(path, route, net)
     }
@@ -578,7 +591,25 @@ impl View {
         if path.is_dir() {
             return Self::open_folder_or_failure(path, route, net);
         }
+        if let Some((folder, route)) = split_document_path(path) {
+            return Self::open_document_or_failure(&folder, &route, net);
+        }
         Self::open_file_or_failure(path, route, net)
+    }
+
+    pub fn open_document(folder: &Path, route: &str, net: &NetClient) -> Result<Self, String> {
+        Self::load_document(folder, route, net)
+            .map_err(|error| format!("{}: {error}", format_document_path(folder, route)))
+    }
+
+    pub fn open_document_or_failure(folder: &Path, route: &str, net: &NetClient) -> Self {
+        Self::load_document(folder, route, net).unwrap_or_else(|error| {
+            let address = GuestAddress::Document {
+                folder: folder.to_path_buf(),
+                route: route.to_owned(),
+            };
+            Self::from_failed_load(address, error)
+        })
     }
 
     /// The guest of the `.nak` file at `path`, whose requests the assets of a one file answer through `net`.
@@ -638,6 +669,7 @@ impl View {
         match &*address {
             GuestAddress::Remote(remote) => Ok(Self::open_typed_remote(remote.clone(), typed_host, net, pins)),
             GuestAddress::File { path, .. } => Self::open_file(path, ROOT_ROUTE, net),
+            GuestAddress::Document { folder, route } => Self::open_document(folder, route, net),
             GuestAddress::Folder { folder, route } => Self::open_folder(folder, route, net),
             GuestAddress::Bundle { .. } => Self::open_bundle(ROOT_ROUTE, net),
         }
@@ -654,7 +686,10 @@ impl View {
         };
         let genesis = match &address {
             GuestAddress::Remote(remote) => remote.key().copied(),
-            GuestAddress::File { .. } | GuestAddress::Folder { .. } | GuestAddress::Bundle { .. } => None,
+            GuestAddress::File { .. }
+            | GuestAddress::Document { .. }
+            | GuestAddress::Folder { .. }
+            | GuestAddress::Bundle { .. } => None,
         };
         let mut lock = AppLock {
             address,
@@ -692,11 +727,14 @@ impl View {
     }
 
     /// The taskbar button of a View in app mode, whose id comes from the genesis key and the `app_id` of the locked app,
-    /// or from the host and the port of a remote app until its first app lands.
+    /// with the folder of a document, or from the host and the port of a remote app until its first app lands.
     pub fn find_taskbar_app(&self) -> Option<TaskbarApp> {
         let lock = self.app_lock.as_ref()?;
         let relaunch_address = match &lock.address {
             GuestAddress::Bundle { .. } => None,
+            GuestAddress::Document { folder, route } => {
+                Some(find_document_path(folder, route).to_string_lossy().into_owned())
+            }
             address => Some(address.format().into_owned()),
         };
         Some(TaskbarApp {
@@ -999,6 +1037,11 @@ impl View {
         }
     }
 
+    /// Publisher key shown in the window chrome, returning `None` for the embedded viewer (`LOCAL_VIEWER_KEY`).
+    pub fn shown_key(&self) -> Option<&PublisherKey> {
+        self.publisher_key().filter(|key| key.genesis != LOCAL_VIEWER_KEY)
+    }
+
     pub fn remote(&self) -> Option<&RemoteAddress> {
         match &self.source {
             ViewSource::Guest(guest) => guest.remote(),
@@ -1053,6 +1096,11 @@ impl View {
                 path == running
             }
             (ViewAddress::Guest(GuestAddress::Bundle { .. }), _, GuestAddress::Bundle { .. }) => true,
+            (
+                ViewAddress::Guest(GuestAddress::Document { folder, .. }),
+                _,
+                GuestAddress::Document { folder: running, .. },
+            ) => folder == running,
             (
                 ViewAddress::Guest(GuestAddress::Folder { folder, .. }),
                 Some(slug),
@@ -1621,11 +1669,7 @@ impl View {
                         } else {
                             NOT_LOADED_STATUS
                         };
-                        let shown = match address {
-                            GuestAddress::Remote(remote) => Cow::Owned(remote.format_without_key()),
-                            file => file.format(),
-                        };
-                        build_status_page(&mut ui, &shown, status);
+                        build_status_page(&mut ui, &address.format_without_key(), status);
                     }
                 }
                 record_host_frame(timings, started);
@@ -2462,7 +2506,7 @@ impl View {
             } => (address.clone(), typed_host.clone()),
             ViewSource::Guest(guest) => (guest.address.clone(), None),
         };
-        match address {
+        let loaded = match address {
             GuestAddress::Remote(remote) => {
                 let request = LoadRequest {
                     remote,
@@ -2470,21 +2514,14 @@ impl View {
                     keeps_same_app: false,
                     typed_host,
                 };
-                self.start_load(request, net, pins)
+                return self.start_load(request, net, pins);
             }
-            GuestAddress::File { path, route } => self.reload_file(&path, &route, net),
-            GuestAddress::Bundle { route } => {
-                self.input = InputState::default();
-                self.focus_ring_index = None;
-                self.apply_reload(Self::load_bundle(&route, net))
-            }
-            GuestAddress::Folder { folder, route } => {
-                self.input = InputState::default();
-                self.focus_ring_index = None;
-                let loaded = Self::load_folder(&folder, &route, net, &mut self.console);
-                self.apply_reload(loaded)
-            }
-        }
+            GuestAddress::File { path, route } => Self::load_file(&path, &route, net),
+            GuestAddress::Document { folder, route } => Self::load_document(&folder, &route, net),
+            GuestAddress::Bundle { route } => Self::load_bundle(&route, net),
+            GuestAddress::Folder { folder, route } => Self::load_folder(&folder, &route, net, &mut self.console),
+        };
+        self.apply_reload(loaded)
     }
 
     /// Starts the load of `remote`, and returns whether the View was replaced. A View with a guest or a page keeps it on
@@ -3150,6 +3187,45 @@ impl View {
         let mut view = Self::new(address, image, created, None, KeyStatus::File);
         if let ViewSource::Guest(guest) = &mut view.source {
             guest.net = Some(build_local_net(net, assets.map(Arc::new), None, "", None));
+        }
+        view.set_fragment_scroll();
+        Ok(view)
+    }
+
+    // The file is tested here, so one that is missing gives the failure page of every address with its Reload, and the
+    // viewer runs only over a file that opens
+    fn load_document(folder: &Path, route: &str, net: &NetClient) -> Result<Self, LoadError> {
+        let path = split_route(route).path;
+        let file = decode_file_path(path.strip_suffix('/').unwrap_or(path))
+            .filter(|file| find_relative_path(file).is_some())
+            .ok_or_else(|| LoadError::File(REFUSED_DOCUMENT_NAME.to_owned()))?;
+        let site_file = resolve_site_file(folder, "", &file).map(|site_file| site_file.canon_file);
+        let is_resolved = site_file.is_some();
+        let path = (site_file.map_or_else(|| fs::canonicalize(find_document_path(folder, route)), Ok))
+            .map_err(|error| LoadError::File(error.to_string()))?;
+        // A link to a folder lets the viewer resolve `index.md` or `README.md` inside it.
+        if !path.is_dir() || is_document_path(&path) {
+            open_regular_file(&path).map_err(|error| LoadError::File(error.to_string()))?;
+        }
+        if !is_resolved {
+            return Err(LoadError::File(UNRESOLVED_DOCUMENT_PATH.to_owned()));
+        }
+        let address = GuestAddress::Document {
+            folder: folder.to_path_buf(),
+            route: route.to_owned(),
+        };
+        let image = read_viewer_image();
+        let verify_started = Instant::now();
+        let verified = verify_viewer(&image).map_err(LoadError::Verify)?;
+        let created = build_created_instance(&verified, calculate_elapsed_us(verify_started))?;
+        let mut view = Self::new(address, image, created, None, KeyStatus::File);
+        if let ViewSource::Guest(guest) = &mut view.source {
+            let source = LocalSource::Pages(Arc::from(folder));
+            guest.net = Some(GuestNet::new(Some(CallOrigin::local(
+                net.clone(),
+                source,
+                String::new(),
+            ))));
         }
         view.set_fragment_scroll();
         Ok(view)
@@ -3907,13 +3983,9 @@ impl View {
         Some(saved)
     }
 
-    fn reload_file(&mut self, path: &Path, route: &str, net: &NetClient) -> bool {
+    fn apply_reload(&mut self, loaded: Result<Self, LoadError>) -> bool {
         self.input = InputState::default();
         self.focus_ring_index = None;
-        self.apply_reload(Self::load_file(path, route, net))
-    }
-
-    fn apply_reload(&mut self, loaded: Result<Self, LoadError>) -> bool {
         match loaded {
             Ok(view) => {
                 self.replace(view, HistoryWrite::Replace);
@@ -4210,12 +4282,14 @@ impl View {
 }
 
 /// The address of a guest. The route of a file is the route of its guest, and the route of a folder is the path in the
-/// folder as a server of that folder receives it, with the query and the fragment. A bundle has one app, the one in the
-/// file of the program, held in memory by `LocalFiles`, so its address is the route of that app.
+/// folder as a server of that folder receives it, with the query and the fragment. A document runs the embedded viewer
+/// over `folder`, with a percent-encoded route naming the file inside it. A bundle has one app, the one in the file of
+/// the program, held in memory by `LocalFiles`, so its address is the route of that app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuestAddress {
     File { path: PathBuf, route: String },
     Folder { folder: PathBuf, route: String },
+    Document { folder: PathBuf, route: String },
     Remote(RemoteAddress),
     Bundle { route: String },
 }
@@ -4252,7 +4326,7 @@ impl GuestAddress {
 
     pub(crate) fn format_guest_route(&self, slug: &str) -> String {
         match self {
-            Self::File { route, .. } | Self::Bundle { route } => route.clone(),
+            Self::File { route, .. } | Self::Document { route, .. } | Self::Bundle { route } => route.clone(),
             Self::Folder { route, .. } => {
                 let parts = split_route(route);
                 let path = strip_slug(parts.path, slug).unwrap_or(ROOT_ROUTE);
@@ -4265,6 +4339,7 @@ impl GuestAddress {
     fn format(&self) -> Cow<'_, str> {
         match self {
             Self::File { path, .. } | Self::Folder { folder: path, .. } => path.to_string_lossy(),
+            Self::Document { folder, route } => Cow::Owned(format_document_path(folder, route)),
             Self::Remote(remote) => Cow::Owned(remote.to_string()),
             Self::Bundle { route } => Cow::Borrowed(route),
         }
@@ -4272,9 +4347,8 @@ impl GuestAddress {
 
     fn format_without_key(&self) -> Cow<'_, str> {
         match self {
-            Self::File { path, .. } | Self::Folder { folder: path, .. } => path.to_string_lossy(),
             Self::Remote(remote) => Cow::Owned(remote.format_without_key()),
-            Self::Bundle { route } => Cow::Borrowed(route),
+            _ => self.format(),
         }
     }
 }
@@ -4338,7 +4412,10 @@ impl Guest {
 
     pub fn remote(&self) -> Option<&RemoteAddress> {
         match &self.address {
-            GuestAddress::File { .. } | GuestAddress::Folder { .. } | GuestAddress::Bundle { .. } => None,
+            GuestAddress::File { .. }
+            | GuestAddress::Document { .. }
+            | GuestAddress::Folder { .. }
+            | GuestAddress::Bundle { .. } => None,
             GuestAddress::Remote(remote) => Some(remote),
         }
     }
@@ -4362,6 +4439,7 @@ impl Guest {
     pub fn format_fallback_title(&self) -> Cow<'_, str> {
         match (&self.address, &self.remote_load) {
             (GuestAddress::File { path, .. }, _) => format_file_title(path),
+            (GuestAddress::Document { folder, route }, _) => Cow::Owned(format_document_title(folder, route)),
             (GuestAddress::Bundle { .. }, _) => read_exe_stem(),
             (GuestAddress::Folder { .. }, _) if !self.slug.is_empty() => Cow::Borrowed(&self.slug),
             (GuestAddress::Folder { folder, .. }, _) => format_file_title(folder),
@@ -4589,15 +4667,50 @@ pub(crate) fn create_instance(
     if publisher.is_some_and(|publisher| verified.identity() != *publisher) {
         return Err(LoadError::PublisherMismatch);
     }
-    let instance = NakInstance::new(&verified).map_err(|error| LoadError::Sandbox(error.to_string()))?;
-    Ok(CreatedInstance {
-        instance,
-        static_title: verified.title().map(str::to_owned),
-        sym_hash: verified.sym_hash(),
-        verify_us,
-        prefetches_route: verified.prefetches_route(),
-        prefers_app_mode: verified.prefers_app_mode(),
-        asset_index: verified.asset_index(),
+    build_created_instance(&verified, verify_us)
+}
+
+/// Reconstructs the on-disk path of the file named by `route` inside `folder`. A route that does not decode keeps its
+/// segments as they are written.
+// Append segments as text because `Path::join` on a name like `C:x.md` replaces `folder` on Windows.
+pub(crate) fn find_document_path(folder: &Path, route: &str) -> PathBuf {
+    let raw_path = split_route(route).path;
+    let path = decode_file_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
+    let mut shown = folder.as_os_str().to_owned();
+    for segment in path.split('/').skip(1) {
+        let ends_in_separator = shown
+            .as_encoded_bytes()
+            .last()
+            .is_some_and(|&byte| is_separator(char::from(byte)));
+        if !ends_in_separator {
+            shown.push(MAIN_SEPARATOR_STR);
+        }
+        shown.push(segment);
+    }
+    PathBuf::from(shown)
+}
+
+/// [`find_document_path`] as the address bar, the link preview and the failure page show it.
+// @SECURITY A link of a page picks the name, so a character that turns the text around or breaks the line stays as `%XX`,
+// or the link would look like another file
+pub(crate) fn format_document_path(folder: &Path, route: &str) -> String {
+    let path = find_document_path(folder, route);
+    let mut shown = String::new();
+    for ch in path.to_string_lossy().chars() {
+        if is_forbidden_metadata_char(ch) {
+            let _ = write_percent_encoded(&mut shown, ch.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            shown.push(ch);
+        }
+    }
+    shown
+}
+
+pub(crate) fn is_document_path(path: &Path) -> bool {
+    (path.extension()).is_some_and(|suffix| {
+        DOCUMENT_EXTENSIONS
+            .iter()
+            .any(|known| suffix.eq_ignore_ascii_case(known))
     })
 }
 
@@ -4634,6 +4747,19 @@ pub(crate) fn limit_path_copies(views: &mut [&mut View], limit: usize) -> bool {
         }
     }
     may_start
+}
+
+fn build_created_instance(verified: &VerifiedNak<'_>, verify_us: f64) -> Result<CreatedInstance, LoadError> {
+    let instance = NakInstance::new(verified).map_err(|error| LoadError::Sandbox(error.to_string()))?;
+    Ok(CreatedInstance {
+        instance,
+        static_title: verified.title().map(str::to_owned),
+        sym_hash: verified.sym_hash(),
+        verify_us,
+        prefetches_route: verified.prefetches_route(),
+        prefers_app_mode: verified.prefers_app_mode(),
+        asset_index: verified.asset_index(),
+    })
 }
 
 fn calculate_hold_us(rtt_us: u64) -> u64 {
@@ -4789,7 +4915,7 @@ impl ViewSource {
             Self::Address { address, .. } => (ViewAddress::Guest(address.clone()), None),
             Self::Guest(guest) => {
                 let slug = match &guest.address {
-                    GuestAddress::File { .. } | GuestAddress::Bundle { .. } => None,
+                    GuestAddress::File { .. } | GuestAddress::Document { .. } | GuestAddress::Bundle { .. } => None,
                     GuestAddress::Folder { .. } | GuestAddress::Remote(_) => Some(guest.slug.clone()),
                 };
                 (ViewAddress::Guest(guest.address.clone()), slug)
@@ -4819,6 +4945,10 @@ impl ViewSource {
                 address: GuestAddress::File { path, .. } | GuestAddress::Folder { folder: path, .. },
                 ..
             } => format_file_title(path),
+            Self::Address {
+                address: GuestAddress::Document { folder, route },
+                ..
+            } => Cow::Owned(format_document_title(folder, route)),
             Self::Address {
                 address: GuestAddress::Bundle { .. },
                 ..
@@ -4888,6 +5018,48 @@ impl FaultFrame {
             None => format_address(self.pc),
         }
     }
+}
+
+fn format_document_title(folder: &Path, route: &str) -> String {
+    format_file_title(Path::new(&format_document_path(folder, route))).into_owned()
+}
+
+// Splits a Markdown file path into its base folder and encoded route, returning `None` for non-Markdown paths. The
+// bytes of a non-UTF-8 name go into the route as `%XX`, which `load_document` refuses with its reason. Reads the
+// on-disk casing so Windows `NOTES.MD` matches `resolve_site_file` byte for byte. Symlinks pointing into another folder
+// resolve to the target file and folder so relative links resolve beside it, while symlinks inside the same folder keep
+// the link's own name.
+fn split_document_path(path: &Path) -> Option<(PathBuf, String)> {
+    if !is_document_path(path) {
+        return None;
+    }
+    let typed_folder = path.parent()?;
+    let on_disk = fs::canonicalize(path).ok();
+    let is_link = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink());
+    let typed_folder_on_disk = fs::canonicalize(typed_folder).ok();
+    let (folder, name) = match &on_disk {
+        Some(target) if is_link && target.parent() != typed_folder_on_disk.as_deref() => {
+            (strip_verbatim_prefix(target.parent()?), target.file_name()?)
+        }
+        Some(target) if !is_link => (typed_folder.to_path_buf(), target.file_name()?),
+        _ => (typed_folder.to_path_buf(), path.file_name()?),
+    };
+    let mut route = ROOT_ROUTE.to_owned();
+    match name.to_str() {
+        Some(name) => write_encoded_file_path(&mut route, name),
+        None => write_percent_encoded(&mut route, name.as_encoded_bytes()),
+    }
+    .ok()?;
+    Some((folder, route))
+}
+
+// Strips Windows' `\\?\` prefix from canonicalized drive paths so the address bar stays readable, while keeping
+// `\\?\UNC\...` share prefixes intact.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let drive_path = (path.to_str())
+        .and_then(|text| text.strip_prefix(VERBATIM_PREFIX))
+        .filter(|rest| matches!(rest.as_bytes(), [_, b':', ..]));
+    drive_path.map_or_else(|| path.to_path_buf(), PathBuf::from)
 }
 
 // A folder opens through `View::open_local`, so the `.nak` beside it is tried only for a path that is not found

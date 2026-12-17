@@ -228,11 +228,11 @@ def write_guests(label, out):
     nak_pack = read_target_dir() / "release" / f"nak-pack{suffix}"
     metadata = read_metadata(guests)
     elf_dir = Path(metadata["target_directory"]) / "riscv32im-unknown-none-elf" / "release"
-    fixtures_dir = (guests / "fixtures").resolve()
+    left_out = [(guests / name).resolve() for name in ("fixtures", "viewer")]
     names = sorted(
         target["name"]
         for package in metadata["packages"]
-        if not Path(package["manifest_path"]).resolve().is_relative_to(fixtures_dir)
+        if not any(Path(package["manifest_path"]).resolve().is_relative_to(folder) for folder in left_out)
         for target in package["targets"]
         if "bin" in target["kind"]
     )

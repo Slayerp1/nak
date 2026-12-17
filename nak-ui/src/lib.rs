@@ -87,38 +87,38 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_abi::element::{
-    A11Y_BUSY, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TAKES_POINTER, A11Y_TOGGLED,
-    A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT,
-    ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END,
-    BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH,
-    CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY,
-    CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS,
-    CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK,
-    CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING,
-    CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE,
-    CURSOR_TEXT, DEFAULT_FONT_PX, DIR_AUTO, DIR_LTR, DIR_MASK, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
-    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK,
-    EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT,
-    EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET,
-    EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR,
-    EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
-    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH,
-    FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL,
-    IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK,
-    IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END,
-    LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START,
-    LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
-    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
-    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_VIEW_PERMILLE,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
-    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_CODE, ROLE_DIALOG,
-    ROLE_HEADER_ROW, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX, ROLE_MENU,
-    ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION, ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW,
-    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, ROLE_TEXT_INPUT, ROLE_TOOLTIP, UiElement, WATCH_MASK, WATCH_SCROLL,
-    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before, count_first_mask_words,
-    read_link_block,
+    A11Y_BUSY, A11Y_EXPANDABLE, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TAKES_POINTER,
+    A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT,
+    ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
+    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL,
+    CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
+    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR,
+    CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED,
+    CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID,
+    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP,
+    EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
+    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL,
+    EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE,
+    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH,
+    EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS,
+    EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD,
+    FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK,
+    HEADING_LEVEL_SHIFT, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
+    IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
+    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK,
+    LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START,
+    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
+    MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_VIEW_PERMILLE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER,
+    ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_CODE, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_IMAGE,
+    ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION,
+    ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE,
+    ROLE_TEXT_INPUT, ROLE_TOOLTIP, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    count_ext_record_words, count_ext_words_before, count_first_mask_words, read_link_block, read_mask2,
 };
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::{FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry};
@@ -148,15 +148,19 @@ pub const DISABLED_ALPHA: u8 = 0x60;
 pub const ICON_FONT_SIZE: u16 = 18;
 /// The records an `ExtIndex` holds in one frame, half of its slots, so a search reaches an empty slot within a few
 /// steps. A record written after them is written again for each element that uses it.
+#[doc(hidden)]
 pub const MAX_EXT_INDEX_RECORDS: usize = 512;
 /// The font size of the label of `Ui::tab`, in pixels.
+#[doc(hidden)]
 pub const TAB_FONT_SIZE: u16 = 14;
 /// The padding of `Ui::style_choice_group` and the room between two of its choices, in pixels.
 pub const CHOICE_GROUP_SPACING: u16 = 3;
 /// The minimum width in pixels the Host window bar gives an inactive `Ui::tab`. Beside the dots, its label holds
 /// any capital letter at `TAB_FONT_SIZE` in the Host font.
+#[doc(hidden)]
 pub const INACTIVE_TAB_MIN_WIDTH: u16 = 44;
 /// The width in pixels from which `Ui::tab` gives a tab a close button whether it is `active` or not.
+#[doc(hidden)]
 pub const CLOSABLE_TAB_MIN_WIDTH: u16 = 80;
 /// The color the Host paints behind selected text, `0xRRGGBBAA`.
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
@@ -169,6 +173,7 @@ pub const TOGGLE_HEIGHT: u16 = 22;
 /// The width of the switch of `Ui::toggle`, in pixels.
 pub const TOGGLE_WIDTH: u16 = 40;
 /// The most decimal digits of a `u32`, the room a sink needs for a number.
+#[doc(hidden)]
 pub const U32_DIGITS: usize = 10;
 const FNV32_OFFSET_BASIS: u32 = 0x811c_9dc5;
 const FNV32_PRIME: u32 = 0x0100_0193;
@@ -333,6 +338,7 @@ pub struct Ui<S> {
 impl<S: ElementSink> Ui<S> {
     /// Starts a frame that writes into `sink` and answers from the input of `frame`. `nak_sdk` calls it before
     /// `render`, so a guest never does.
+    #[doc(hidden)]
     pub fn new(sink: S, frame: &FrameContext) -> Self {
         let clear_disabled = |id| if id == DISABLED_ID { 0 } else { id };
         let theme = &Theme::MOCHA;
@@ -469,6 +475,9 @@ impl<S: ElementSink> Ui<S> {
     ///
     /// Text renders with embedded Inter and Cascadia Mono plus built-in `icon::*` glyphs, falling back to OS system
     /// fonts for unsupported codepoints (missing glyphs render as empty boxes).
+    ///
+    /// Directly inside `paragraph`, a text flows with the lines around it. Outside one it is a single line, and
+    /// `Style::wrap` breaks it at the width of its parent.
     #[inline]
     pub fn text(&mut self, style: impl IntoStyle, text: impl TextSource) {
         let mut element = self.build_text_element(style);
@@ -485,9 +494,19 @@ impl<S: ElementSink> Ui<S> {
         self.text(Style::new(), text);
     }
 
-    /// Emits a paragraph whose children flow inline across wrapped lines. `span` emits a text run, `link` and `link_to`
-    /// flow as runs, and a nested `paragraph` groups runs under one style, such as a link containing bold words or code.
-    /// Any other child (a picture, a badge, or a `text`) becomes an inline box aligned to the line baseline.
+    /// Emits a paragraph whose direct children flow inline across wrapped lines. `text`, `text_copy`, `label`, `link`,
+    /// and `link_to` flow as runs, and a nested `paragraph` groups runs under one style, such as a link containing bold
+    /// words or code. Any other child becomes an inline box aligned to the line baseline, such as an image, badge, or
+    /// container. A text whose style sets a size, size bound, offset, `ellipsis`, scroll flag, or container mode also
+    /// stays an inline box. A pill whose words stay on one line is a `row` around its text.
+    ///
+    /// Lines break at spaces and `\n`, and run boundaries do not introduce breaks. Spaces at a break, and those that do
+    /// not fit at the end of a line, do not take up width. `center_main` and `end_main` align each line, and `gap`
+    /// (overridden by `line_gap`) sets the vertical spacing between lines. Each line box is as tall as its tallest run
+    /// or inline box, and at least as tall as the paragraph's `font_size` when nonzero. Horizontal padding on a run
+    /// reserves space before its first character and after its last character. Vertical padding expands its painted `bg`
+    /// box without changing line height, so inline code chips match surrounding line heights. Inline pictures clamp to
+    /// the inner width of the paragraph, and `expand_w` has no effect on a run.
     ///
     /// A multi-line link receives pointer input only where it or its inline contents are painted, with one focus ring per
     /// line. Text selection, double-clicking, triple-clicking, and copy flow across its runs and inline boxes.
@@ -498,22 +517,22 @@ impl<S: ElementSink> Ui<S> {
     /// let body = Style::new().font_size(16);
     /// let link = body.text_color(ui.theme.primary).underline();
     /// ui.paragraph(body, |ui| {
-    ///     ui.span(body, "Read ");
-    ///     let docs = ui.style_link(id("docs"));
+    ///     ui.text(body, "Read ");
+    ///     let docs = ui.with_link(id("docs"), body, "/docs");
     ///     ui.paragraph(docs, |ui| {
-    ///         ui.span(link, "the ");
-    ///         ui.span(link.bold(), "guide");
+    ///         ui.text(link, "the ");
+    ///         ui.text(link.bold(), "guide");
     ///     });
-    ///     ui.span(body, " first.");
+    ///     ui.text(body, " first.");
     /// });
     /// # }
     /// ```
     ///
-    /// Runs and groups do not inherit font, color, or decoration from enclosing paragraphs, so each `span` sets its own
-    /// style. See `Style::paragraph` for line-breaking and validation rules.
+    /// Runs and groups do not inherit font, color, or decoration from enclosing paragraphs, so each text sets its own
+    /// style.
     ///
-    /// A code block is a paragraph placed directly inside a `scroll_x` container: lines break only at `\n` and the box
-    /// scrolls.
+    /// A code block is a paragraph placed directly inside a `scroll_x` container. Its lines break only at `\n` and the
+    /// box scrolls.
     ///
     /// ```
     /// # use nak_ui::{ElementSink, Style, Ui, id};
@@ -521,33 +540,31 @@ impl<S: ElementSink> Ui<S> {
     /// let code = Style::new().font_size(14).mono();
     /// ui.container(Style::new().expand_w().scroll_x().id(id("code")), |ui| {
     ///     ui.paragraph(code, |ui| {
-    ///         ui.span(code.bold(), "fn ");
-    ///         ui.span(code, "main() {\n    run();\n}");
+    ///         ui.text(code.bold(), "fn ");
+    ///         ui.text(code, "main() {\n    run();\n}");
     ///     });
     /// });
     /// # }
     /// ```
+    ///
+    /// Pass 0 rejects `scroll_y`, `scroll_x`, `space_between`, or `ellipsis` on a paragraph or group, and `optional`,
+    /// `sticky_y`, `sticky_x`, `expand_h`, or `grow_h` on a flow child. It also rejects `offset` on a group, and inline
+    /// group nesting deeper than 16 levels (`InvalidParagraph`).
     #[inline]
     pub fn paragraph(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self)) {
         let style = style.into_style(self).paragraph();
         self.container(style, children);
     }
 
-    /// Emits `text` as an inline run inside a paragraph, or as a standalone single-run paragraph outside one. `text`
-    /// follows the same lifetime rules as in `Ui::text`.
-    #[inline]
-    pub fn span(&mut self, style: impl IntoStyle, text: impl TextSource) {
-        let style = style.into_style(self).paragraph();
-        self.text(style, text);
-    }
-
     /// Emits `text` as a heading of `level` 1 to 6 by applying `Style::heading` to `style`. Font and size still come
-    /// from `style`. For a wrapping heading, a heading containing inline links or code, or a linked heading, use
+    /// from `style`. The heading breaks into lines at the width of its parent, and `Style::ellipsis` keeps it on one
+    /// line. For a heading containing inline links or code, or a linked heading, use
     /// `ui.paragraph(style.heading(level), ...)` (interactive controls like links keep their own role).
     #[inline]
     pub fn heading(&mut self, style: impl IntoStyle, level: u8, text: impl TextSource) {
         let style = style.into_style(self).heading(level);
-        self.text(style, text);
+        let is_one_line = (style.element.font_size & FONT_ELLIPSIS) != 0;
+        self.text(if is_one_line { style } else { style.wrap() }, text);
     }
 
     /// Like `text`, with a copy of `text` written into the Frame Arena, so `text` may live on the stack or change
@@ -556,7 +573,7 @@ impl<S: ElementSink> Ui<S> {
     /// reads it after `render()` returns.
     pub fn text_copy(&mut self, style: impl IntoStyle, text: &str) {
         let mut element = self.build_text_element(style);
-        if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
+        if !self.overflow && !self.sink.write_text_copy(&mut element, text) {
             self.overflow = true;
         }
         self.emit(element);
@@ -583,9 +600,12 @@ impl<S: ElementSink> Ui<S> {
     /// painted in device pixels sets a size or an expand on its box, `Style::fit_fill` and `Style::pixelated`, and
     /// takes its buffer size from the `dev_inner_w` and `dev_inner_h` of its `WatchEntry`, because a box sized by its
     /// buffer would grow with each frame.
-    pub fn pixels(&mut self, style: impl Into<Style<Ext>>, pixels: &[[u8; 4]], width: u16, height: u16) {
+    /// `alt` describes the picture, as in `image_bytes`.
+    pub fn pixels(&mut self, style: impl IntoStyle, pixels: &[[u8; 4]], width: u16, height: u16, alt: impl TextSource) {
+        let alt = self.write_label(alt);
         let mut style = style.into();
         style.ext.image_size = u32::from(width) | u32::from(height) << 16;
+        style.ext.image_alt = [alt.offset, alt.len];
         let image_size = style.ext.image_size;
         let mut element = self.build_picture_element(style);
         // A paint or a bound with no room leaves its element in the frame, and a picture with no record fails Pass 0, so a
@@ -608,7 +628,23 @@ impl<S: ElementSink> Ui<S> {
     /// `bg` of the style, and a file in `.rodata` of 64 KB or less can decode in the frame that brings it. A slice outside
     /// those sections fails the frame with `EncodedImageOutOfBounds`. The Host keeps a copy of the files outside
     /// `.rodata` to compare them, at most 16 MiB for one pane, past which the frame fails with `EncodedImageOverflow`.
-    pub fn image_bytes(&mut self, style: impl IntoStyle, bytes: &[u8]) {
+    ///
+    /// `alt` describes the picture for assistive technology, and `""` marks a decoration. It takes any `TextSource`,
+    /// under the lifetime rules of `text`. This version does not display it.
+    ///
+    /// ```
+    /// # use nak_ui::{ElementSink, Style, Ui};
+    /// # fn render<S: ElementSink>(ui: &mut Ui<S>, photo: &'static [u8]) {
+    /// ui.image_bytes(Style::new().w(320), photo, "A lighthouse at dusk");
+    /// # }
+    /// ```
+    pub fn image_bytes(&mut self, style: impl IntoStyle, bytes: &[u8], alt: impl TextSource) {
+        let alt = self.write_label(alt);
+        let style = if alt.len == 0 {
+            style.into_style(self)
+        } else {
+            self.bake_with_alt(style.into(), alt)
+        };
         let mut element = self.build_picture_element(style);
         if !self.overflow && !self.sink.borrow_picture(&mut element, bytes) {
             self.overflow = true;
@@ -616,8 +652,8 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    /// Emits a picture fetched from the View's origin at `path` (a PNG, JPEG, or WebP file). The same fit modes,
-    /// `Style::pixelated`, and `Style::opacity` as `pixels` apply.
+    /// Emits a picture fetched from the View's origin at `path` (a PNG, JPEG, or WebP file), with the description `alt`
+    /// of `image_bytes`. The same fit modes, `Style::pixelated`, and `Style::opacity` as `pixels` apply.
     ///
     /// `path` accepts any `TextSource`, as in `text` (such as a literal, `format_args!`, or a tuple like
     /// `("/photos/", id, ".webp")`), and must start with `/`. A `?query` stays part of the path, while a `#fragment`
@@ -641,9 +677,8 @@ impl<S: ElementSink> Ui<S> {
     /// draws the broken image (the style's `bg` in the box, natural size 0 by 0) with a row in the Network tab of
     /// DevTools, without failing the frame. The same applies when the View has no origin, the file cannot be fetched or
     /// decoded, or its bytes differ from the length or SHA-256 in the app's signed asset index.
-    pub fn image_path(&mut self, style: impl IntoStyle, path: impl TextSource) {
-        let style = style.into_path_style(self);
-        self.emit_path_picture(style, path);
+    pub fn image_path(&mut self, style: impl IntoStyle, path: impl TextSource, alt: impl TextSource) {
+        self.image_path_sized(style, path, 0, 0, alt);
     }
 
     /// Emits a picture fetched from the View's origin at `path`, as `image_path` does, using `width` by `height` in
@@ -654,12 +689,33 @@ impl<S: ElementSink> Ui<S> {
     /// of 0 by 0. If either `width` or `height` is 0, the picture starts at 0 by 0 as in `image_path`.
     ///
     /// Each size other than the last one writes a new extension record, as `pixels` does.
-    pub fn image_path_sized(&mut self, style: impl IntoStyle, path: impl TextSource, width: u16, height: u16) {
-        let style = style.into_path_style(self);
-        let style = if width != 0 && height != 0 {
-            self.find_sized_path_record(style, u32::from(width) | u32::from(height) << 16)
+    #[inline]
+    pub fn image_path_sized(
+        &mut self,
+        style: impl IntoStyle,
+        path: impl TextSource,
+        width: u16,
+        height: u16,
+        alt: impl TextSource,
+    ) {
+        let size_word = if width != 0 && height != 0 {
+            u32::from(width) | u32::from(height) << 16
         } else {
-            style
+            0
+        };
+        let alt = self.write_label(alt);
+        let style = if alt.len != 0 {
+            let source = IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT;
+            let mut style = style.into().with_image_mode(source, IMAGE_SOURCE_MASK);
+            style.ext.image_size = size_word;
+            self.bake_with_alt(style, alt)
+        } else {
+            let style = style.into_path_style(self);
+            if size_word == 0 {
+                style
+            } else {
+                self.find_sized_path_record(style, size_word)
+            }
         };
         self.emit_path_picture(style, path);
     }
@@ -678,8 +734,9 @@ impl<S: ElementSink> Ui<S> {
             || (ext.cq_track | ext.cq_lengths[3] | ext.offset_mask) != 0
             || (ext.cursor | ext.border_sides | ext.cq_name | ext.cq_of) != 0
             || ext.drag_capture
+            || ext.keeps_scroll
             || ext.has_virtual_list
-            || (ext.image_size | ext.image_mode) != 0;
+            || (ext.image_size | ext.image_mode | ext.image_alt[1]) != 0;
         if !has_more_than_paints && ext.hover.is_none() && ext.active.is_none() {
             return Style { element, ext: () };
         }
@@ -744,7 +801,10 @@ impl<S: ElementSink> Ui<S> {
     /// a triangle before `label` from 31 pixels wide, or from 55 when `active`. Draws `label` in the width
     /// `calculate_tab_label_width` leaves when above 0, cut with `…` when wider. Adds a close button with `close_id`
     /// when `active` is `true` or `width` is 80 pixels or more.
-    pub fn tab(&mut self, id: u64, close_id: u64, label: &str, width: u16, active: bool, dot_colors: Option<[u32; 3]>) {
+    pub fn tab(&mut self, id: u64, close_id: u64, label: &str, width: u16, active: bool, dot_colors: Option<[u32; 3]>)
+    where
+        S: HostSink,
+    {
         let theme = self.theme;
         let tab = BUTTON_STYLE
             .control_id(id)
@@ -912,9 +972,8 @@ impl<S: ElementSink> Ui<S> {
     /// earlier top layers. A panel taller or wider than the View starts at the top left of the backdrop, which then
     /// scrolls.
     ///
-    /// Clicking the backdrop triggers `clicked_id() == backdrop_id`, and pressing `Esc` emits `EVENT_DISMISSED` for
-    /// `backdrop_id` (checked with `Frame::is_dismissed`). The panel uses `child_id(backdrop_id, 1)`, so clicks inside it
-    /// do not trigger `backdrop_id`.
+    /// A press on the backdrop and `Esc` emit `EVENT_DISMISSED` for `backdrop_id`, so `frame.is_dismissed(backdrop_id)`
+    /// covers both. A press in the panel or on a scrollbar of the backdrop does not.
     pub fn modal(&mut self, backdrop_id: u64, width: u16, children: impl FnOnce(&mut Self)) {
         let backdrop = Style::new()
             .top_layer()
@@ -1025,12 +1084,12 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Emits a select button (`id`) showing the truncated `labels[selected]` and a chevron. When `is_open` is `true`,
-    /// also emits a matching-width `ROLE_LISTBOX` dropdown (`select_list_id(id)`) below it containing one `ROLE_OPTION`
-    /// per label (`option_id(id, index)`, with `A11Y_SELECTED` on the active option).
+    /// also emits a matching-width `ROLE_LISTBOX` dropdown below it containing one `ROLE_OPTION` per label, with
+    /// `A11Y_SELECTED` on the active option.
     ///
-    /// Open the list on `frame.clicked_id() == id`, update selection when an `option_id` is clicked, and close it on
-    /// `frame.is_dismissed(select_list_id(id))`. Label slices follow `text` lifetime rules (must outlive `render()`). A
-    /// select with `DISABLED_ID` never opens.
+    /// `frame.update_select` in `nak-sdk` opens and closes the dropdown and updates the selection at the top of
+    /// `render()`. Label slices follow `text` lifetime rules (must outlive `render()`). A select with `DISABLED_ID`
+    /// does not open.
     pub fn select(&mut self, id: u64, labels: &[&str], selected: usize, is_open: bool) {
         let theme = self.theme;
         let label = labels.get(selected).copied().unwrap_or("");
@@ -1044,7 +1103,7 @@ impl<S: ElementSink> Ui<S> {
             .style_button(id, Variant::Secondary)
             .row()
             .gap(SELECT_GAP)
-            .when(is_open, |style| style.a11y(A11Y_EXPANDED));
+            .expanded(is_open);
         self.container(trigger, |ui| {
             let label_style = Style::new()
                 .expand_w()
@@ -1125,8 +1184,8 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Emits a slider `SLIDER_HEIGHT` pixels tall as wide as its parent, its thumb at `permille` thousandths, 1000 at
-    /// most. With the focus its keys reach the guest, and `slider_permille_from_key` and `slider_permille_from_pointer`
-    /// turn the keys and a drag into the new `permille`.
+    /// most. With the focus its keys reach the guest. `frame.update_slider` of `nak-sdk` turns the keys and a drag into
+    /// the new `permille`.
     pub fn slider(&mut self, id: u64, permille: u16) {
         let permille = if permille > PERMILLE_MAX {
             PERMILLE_MAX
@@ -1141,8 +1200,7 @@ impl<S: ElementSink> Ui<S> {
     /// the same line. Each step sits at the place of its value between the smallest and the largest, with a mark across
     /// the track, and the chosen value is written right of the track in a box as wide as the widest label of the list.
     /// With the focus its keys reach the guest. `frame.update_slider_steps` of `nak-sdk` turns the keys and a drag into
-    /// the new `index`, over `slider_step_from_key` and `slider_step_from_pointer`. An empty `values` emits an empty
-    /// slider.
+    /// the new `index`. An empty `values` emits an empty slider.
     pub fn slider_steps<'a, T: Copy + Into<i32>>(
         &'a mut self,
         id: u64,
@@ -1165,10 +1223,10 @@ impl<S: ElementSink> Ui<S> {
     /// `expanded`, in one column, as `<details>` holds `<summary>` and its content.
     pub fn disclosure(&mut self, id: u64, label: impl TextSource, expanded: bool, body: impl FnOnce(&mut Self)) {
         let label = self.write_label(label);
-        let (chevron, a11y_flags) = if expanded {
-            (icon::CHEVRON_DOWN, A11Y_EXPANDED)
+        let chevron = if expanded {
+            icon::CHEVRON_DOWN
         } else {
-            (icon::CHEVRON_RIGHT, 0)
+            icon::CHEVRON_RIGHT
         };
         let header = self
             .style_button(id, Variant::Ghost)
@@ -1176,7 +1234,7 @@ impl<S: ElementSink> Ui<S> {
             .start_main()
             .expand_w()
             .gap(DISCLOSURE_GAP)
-            .a11y(a11y_flags);
+            .expanded(expanded);
         let text_color = header.element.text_color;
         self.container(Style::new().expand_w(), |ui| {
             ui.container(header, |ui| {
@@ -1195,19 +1253,19 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    /// Emits `label` underlined in `Theme::primary` as a link that clicks `id`, with the `Pointer` under the pointer.
-    /// Inside a `paragraph`, it flows as an inline run.
-    pub fn link(&mut self, id: u64, label: impl TextSource) {
-        let style = self.style_link(id);
-        self.emit_link(style, label);
+    /// Emits `label` as a link that clicks `id`, underlined over `style`. A style without a text color takes
+    /// `theme.primary` with its hover and active colors. Inside a `paragraph`, it flows as an inline run.
+    pub fn link(&mut self, id: u64, style: impl IntoStyle, label: impl TextSource) {
+        let style = self.merge_link_style(id, style);
+        self.text(style, label);
     }
 
-    /// Emits `label` as `link` does, as a link that opens `target` the way `style_link_to` describes. Two links to one
+    /// Emits `label` as `link` does, as a link that opens `target` the way `with_link` describes. Two links to one
     /// target take two ids, so each is a Tab stop with its own hover.
-    pub fn link_to(&mut self, id: u64, label: impl TextSource, target: &str) {
-        let style = self.style_link(id);
-        let style = self.style_link_to(id, style, target);
-        self.emit_link(style, label);
+    pub fn link_to(&mut self, id: u64, style: impl IntoStyle, label: impl TextSource, target: impl TextSource) {
+        let style = self.merge_link_style(id, style);
+        let style = self.with_link(id, style, target);
+        self.text(style, label);
     }
 
     /// Emits a bar 8 pixels tall filled in the color of `tone`.
@@ -1362,84 +1420,34 @@ impl<S: ElementSink> Ui<S> {
             .a11y(a11y_flags)
     }
 
-    /// The `Style` of `link`. A selection that crosses the link takes its text.
+    /// Returns the `Style` of `link`, underlined in `theme.primary` with its hover and active colors, `ROLE_LINK`, and a
+    /// pointer cursor. Text selection across the link includes its text.
     pub fn style_link(&mut self, id: u64) -> Style {
-        let theme = self.theme;
-        let style = Style::new().underline().control_id(id).with_role(ROLE_LINK);
-        if id == DISABLED_ID {
-            let color = with_alpha(theme.primary, DISABLED_ALPHA);
-            return style.text_color(color).ext(self.declare_disabled_cursor());
-        }
-        let hover = Paint::new().text_color(theme.primary_hover);
-        let active = Paint::new().text_color(theme.primary_active);
-        let ext_index = self.declare_component_paint(LINK_PAINT, hover, active);
-        style.text_color(theme.primary).ext(ext_index)
+        self.merge_link_style(id, Style::new())
     }
 
-    /// Gives `style` the id, the role and the pointer of a link that opens `target`, for a card or a row. A target that
-    /// starts with `/`, `?` or `#` names a route of this app. The `nak` scheme with one slash names a path from the root
-    /// of the same server, and with two slashes any server. A press and a release over the element open the target,
-    /// and the app does not get a `clicked_id` for it. On `DISABLED_ID` the style keeps neither a target nor a pointer.
-    /// A picture with the style is a link.
-    pub fn style_link_to(&mut self, id: u64, style: impl IntoStyle, target: &str) -> Style {
+    /// Gives `style` the ID, `ROLE_LINK`, and pointer cursor of a link that opens `target`, for a card, row, or image.
+    /// It preserves the rest of the style (use `link_to` for styled text links). `target` accepts any `TextSource` and
+    /// is copied, so it may live on the stack. A target starting with `/`, `?`, or `#` navigates within this app,
+    /// `nak:/path` targets another app on the same server, and `nak://host/path` targets another server. A press and
+    /// release over the element open `target` directly on the Host without setting `clicked_id`. On `DISABLED_ID`, the
+    /// style carries neither a target nor a pointer cursor.
+    ///
+    /// ```
+    /// # use nak_ui::{ElementSink, Style, Ui, item_id};
+    /// # fn render<S: ElementSink>(ui: &mut Ui<S>, tag: &str) {
+    /// let row = ui.with_link(item_id("tag", 0), Style::new().expand_w(), ("?tag=", tag));
+    /// ui.row(row, |ui| ui.text_copy(Style::new(), tag));
+    /// # }
+    /// ```
+    pub fn with_link(&mut self, id: u64, style: impl IntoStyle, target: impl TextSource) -> Style {
         let style = style.into_style(self).control_id(id).with_role(ROLE_LINK);
         if id == DISABLED_ID {
             return style;
         }
-        let link = if target.is_empty() {
-            [0, 0]
-        } else if target.len() > MAX_ROUTE_BYTES {
-            [0, MAX_ROUTE_BYTES as u32 + 1]
-        } else {
-            let mut copy = UiElement::default();
-            if !self.sink.write_text_copy(&mut copy, target) {
-                self.overflow = true;
-                return style;
-            }
-            [copy.text_offset, copy.text_len]
-        };
-        // @PERF The record of the style is copied whole up to its `mask2` and the link goes after it, since a merge of
-        // every component cost about 500 instructions more for each link of the showcase
-        let mut words = [0; MAX_EXT_RECORD_WORDS];
-        let base = read_ext_record(self.sink.ext_table(), style).unwrap_or_default();
-        let len = copy_first_blocks(base, &mut words);
-        let pointer = u32::from(CURSOR_POINTER) << EXT_CURSOR_SHIFT;
-        words[0] = (words[0] & !EXT_CURSOR_MASK) | pointer;
-        let len = append_link_block(&mut words, len, link);
-        self.write_style_record(style, &words, len)
-    }
-
-    /// Attaches an assistive-technology description (`alt` text) to `style` for `pixels`, `image_bytes`, `image_path`,
-    /// or `image_path_sized`. Copies `text` into the frame, returning `style` unchanged when `text` is empty. Works
-    /// before or after `style_link_to`. This version does not display the text, and Pass 0 rejects it on non-image
-    /// elements.
-    ///
-    /// ```
-    /// # use nak_ui::{ElementSink, Style, Ui};
-    /// # fn render<S: ElementSink>(ui: &mut Ui<S>) {
-    /// let photo = ui.style_alt(Style::new().w(320), "A lighthouse at dusk");
-    /// ui.image_path(photo, "/photos/lighthouse.webp");
-    /// # }
-    /// ```
-    pub fn style_alt(&mut self, style: impl IntoStyle, text: &str) -> Style {
-        let style = style.into_style(self);
-        if text.is_empty() {
-            return style;
-        }
-        let mut copy = UiElement::default();
-        if !self.sink.write_text_copy(&mut copy, text) {
-            self.overflow = true;
-            return style;
-        }
-        let base = read_ext_record(self.sink.ext_table(), style).unwrap_or_default();
-        let link = read_link_block(base);
-        let mut words = [0; MAX_EXT_RECORD_WORDS];
-        let mut len = copy_first_blocks(base, &mut words);
-        len = set_alt(&mut words, len, [copy.text_offset, copy.text_len]);
-        if let Some(link) = link {
-            len = append_link_block(&mut words, len, link);
-        }
-        self.write_style_record(style, &words, len)
+        let target = self.copy_text(target);
+        // A length past 16 bits fails the frame, while the Host refuses one past `MAX_ROUTE_BYTES` for that link
+        self.write_link_record(style, [target.offset, target.len.min(MAX_ROUTE_BYTES as u32 + 1)])
     }
 
     /// A field fills the width of its row and takes no width from its text, and its text sits on one line centered in its height.
@@ -1497,11 +1505,13 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Whether this frame called `is_hovered`. `nak_sdk` reads it when `render` returns.
+    #[doc(hidden)]
     pub fn has_requested_hover_wake(&self) -> bool {
         self.hover_wake_requested
     }
 
     /// The elements written so far in this frame.
+    #[doc(hidden)]
     pub fn element_count(&self) -> u32 {
         self.count
     }
@@ -1520,6 +1530,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Whether this frame called `request_redraw`.
+    #[doc(hidden)]
     pub fn has_requested_redraw(&self) -> bool {
         self.redraw_requested
     }
@@ -1531,6 +1542,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// The earliest time this frame passed to `request_redraw_at`, or 0.
+    #[doc(hidden)]
     pub fn requested_redraw_at(&self) -> u64 {
         self.redraw_at_us
     }
@@ -1543,6 +1555,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// The earliest time this frame passed to `request_wake_at`, or 0.
+    #[doc(hidden)]
     pub fn requested_wake_at(&self) -> u64 {
         self.wake_at_us
     }
@@ -1557,6 +1570,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Whether this frame called `request_capture`.
+    #[doc(hidden)]
     pub fn has_requested_capture(&self) -> bool {
         self.capture_requested
     }
@@ -1594,33 +1608,24 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// The id this frame passed to `request_focus`, or 0.
+    #[doc(hidden)]
     pub fn requested_focus(&self) -> u64 {
         self.requested_focus
     }
 
     /// Names the View in the tab and the window. A frame names it every time, the last call wins, and with no call the View
-    /// shows the title of the manifest. A `&str` on the stack fails the frame, and `title_copy` takes that text.
+    /// shows the title of the manifest. `text` is copied, so it may live on the stack, and the Host shows the first 128
+    /// bytes. A borrowed `&str` past 4096 bytes counts as no title.
     pub fn title(&mut self, text: impl TextSource) {
-        self.title = self.write_label(text);
-    }
-
-    /// Like `title`, with a copy of `text` in the Frame Arena.
-    pub fn title_copy(&mut self, text: &str) {
-        let mut element = UiElement::default();
-        if !text.is_empty() && !self.overflow && !self.sink.write_text_copy(&mut element, text) {
-            self.overflow = true;
-        }
-        self.title = WrittenText {
-            offset: element.text_offset,
-            len: element.text_len,
-        };
+        self.title = self.copy_text(text);
     }
 
     /// The guest address and the bytes of the title of this frame, or `[0, 0]`.
+    #[doc(hidden)]
     pub fn requested_title(&self) -> [u32; 2] {
-        match self.title.len {
-            0 => [0, 0],
-            len => [self.title.offset, len],
+        match self.title {
+            WrittenText { offset: 0, .. } | WrittenText { len: 0, .. } => [0, 0],
+            WrittenText { offset, len } => [offset, len],
         }
     }
 
@@ -1638,6 +1643,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Ends the frame, marks element 0 as root when non-empty, and hands the sink back.
+    #[doc(hidden)]
     pub fn into_sink(mut self) -> S {
         if self.count > 0 {
             self.sink.mark_root(self.count);
@@ -1687,13 +1693,6 @@ impl<S: ElementSink> Ui<S> {
         parent
     }
 
-    fn emit_link(&mut self, style: Style, label: impl TextSource) {
-        // If the frame arena ran out of room, `current_parent` was dropped and is absent from the sink
-        let is_in_paragraph = self.current_parent < self.count
-            && is_paragraph(self.sink.read_element_link(self.current_parent, self.count).1);
-        self.text(if is_in_paragraph { style.paragraph() } else { style }, label);
-    }
-
     fn pick_handle_color(&self, id: u64, rest: u32) -> u32 {
         if id != 0 && self.pressed_id == id {
             self.theme.primary
@@ -1707,6 +1706,17 @@ impl<S: ElementSink> Ui<S> {
     fn write_label(&mut self, label: impl TextSource) -> WrittenText {
         let mut element = Style::new().element;
         if !self.overflow && !label.write_into(&mut self.sink, &mut element) {
+            self.overflow = true;
+        }
+        WrittenText {
+            offset: element.text_offset,
+            len: element.text_len,
+        }
+    }
+
+    fn copy_text(&mut self, text: impl TextSource) -> WrittenText {
+        let mut element = UiElement::default();
+        if !self.overflow && !text.write_copy(&mut self.sink, &mut element) {
             self.overflow = true;
         }
         WrittenText {
@@ -2113,7 +2123,51 @@ impl<S: ElementSink> Ui<S> {
         if self.overflow { 0 } else { self.sink.write_ext(record) }
     }
 
-    fn write_style_record(&mut self, style: Style, words: &[u32; MAX_EXT_RECORD_WORDS], len: usize) -> Style {
+    fn bake_with_alt(&mut self, mut style: Style<Ext>, alt: WrittenText) -> Style {
+        style.ext.image_alt = [alt.offset, alt.len];
+        let style = self.bake(style);
+        self.overflow |= style.element.ext_index == 0;
+        style
+    }
+
+    fn merge_link_style(&mut self, id: u64, style: impl IntoStyle) -> Style {
+        let theme = self.theme;
+        let style = style.into_style(self).underline().control_id(id).with_role(ROLE_LINK);
+        let has_color = style.has_text_color();
+        let color = if has_color {
+            style.element.text_color
+        } else {
+            theme.primary
+        };
+        if id == DISABLED_ID {
+            let disabled = style.text_color(with_alpha(color, DISABLED_ALPHA));
+            return self.bake(disabled.cursor(Cursor::NotAllowed));
+        }
+        if has_color {
+            return self.bake(style.cursor(Cursor::Pointer));
+        }
+        let style = style.text_color(color);
+        let hover = Paint::new().text_color(theme.primary_hover);
+        let active = Paint::new().text_color(theme.primary_active);
+        if style.element.ext_index != 0 {
+            return self.bake(style.hover(hover).active(active));
+        }
+        let ext_index = self.declare_component_paint(LINK_PAINT, hover, active);
+        style.ext(ext_index)
+    }
+
+    // @PERF The record of the style is copied whole up to its `mask2` and the link goes after it, since a merge of
+    // every component cost about 500 instructions more for each link of the showcase
+    fn write_link_record(&mut self, style: Style, link: [u32; 2]) -> Style {
+        let mut words = [0; MAX_EXT_RECORD_WORDS];
+        let base = read_ext_record(self.sink.ext_table(), style).unwrap_or_default();
+        let len = base.first().map_or(1, |&mask| count_first_mask_words(mask));
+        if let (Some(copied), Some(blocks)) = (words.get_mut(..len), base.get(..len)) {
+            copied.copy_from_slice(blocks);
+        }
+        let pointer = u32::from(CURSOR_POINTER) << EXT_CURSOR_SHIFT;
+        words[0] = (words[0] & !EXT_CURSOR_MASK) | pointer;
+        let len = append_more_blocks(&mut words, len, read_mask2(base), Some(link));
         #[expect(clippy::indexing_slicing, reason = "len counts the words of the record inside words")]
         let record = &words[..len];
         let ext_index = if self.overflow { 0 } else { self.sink.write_ext(record) };
@@ -2194,20 +2248,8 @@ impl<S: ElementSink> Ui<S> {
     }
 }
 
-/// Where `Ui` writes the elements, the text, the pixels and the ext records of a frame. `nak_sdk::ArenaSink` writes
-/// into the Frame Arena of a guest and the Host shell has a sink of the Host, so a guest never implements it.
-/// Every write returns false when the sink has no room, and `Ui` then drops the rest of the frame.
-pub trait ElementSink {
-    /// The token `Ui::sink_mut` takes. The sink of a guest names a type that only its own crate can build, so app code
-    /// cannot reach the sink through a `Ui`.
-    type Key;
-
-    /// Writes `element` after the elements written before it.
-    fn write_element(&mut self, element: UiElement) -> bool;
-
-    /// Returns `(parent_index, layout_flags)` for element `index` among the `count` elements emitted so far.
-    fn read_element_link(&self, index: u32, count: u32) -> (u32, u32);
-
+/// Where a `TextSource` writes its text. `nak_sdk` writes a route through one that holds no elements.
+pub trait TextSink {
     /// Points `element` at `text` where it lies.
     fn borrow_text(&mut self, element: &mut UiElement, text: &str) -> bool;
 
@@ -2231,6 +2273,21 @@ pub trait ElementSink {
     fn write_text_u32(&mut self, element: &mut UiElement, value: u32) -> bool {
         self.write_text_parts(element, &[TextPart::U32(value)])
     }
+}
+
+/// Where `Ui` writes the elements, the text, the pixels and the ext records of a frame. `nak_sdk::ArenaSink` writes
+/// into the Frame Arena of a guest and the Host shell has a sink of the Host, so a guest never implements it.
+/// Every write returns false when the sink has no room, and `Ui` then drops the rest of the frame.
+pub trait ElementSink: TextSink {
+    /// The token `Ui::sink_mut` takes. The sink of a guest names a type that only its own crate can build, so app code
+    /// cannot reach the sink through a `Ui`.
+    type Key;
+
+    /// Writes `element` after the elements written before it.
+    fn write_element(&mut self, element: UiElement) -> bool;
+
+    /// Returns `(parent_index, layout_flags)` for element `index` among the `count` elements emitted so far.
+    fn read_element_link(&self, index: u32, count: u32) -> (u32, u32);
 
     /// Points `element` at the bytes of a picture where they lie, its pixels or the file of an encoded image.
     fn borrow_picture(&mut self, element: &mut UiElement, bytes: &[u8]) -> bool;
@@ -2261,6 +2318,7 @@ pub trait ElementSink {
 }
 
 /// A `TextSplice` and the text it inserts, as `ElementSink::read_text_splice` reads it.
+#[doc(hidden)]
 pub struct TextSpliceInput<'a> {
     /// The field, the length the edit starts from and the bytes it replaces.
     pub splice: TextSplice,
@@ -2300,72 +2358,90 @@ pub trait HostSink: ElementSink {
 /// types (excluding `fmt::Arguments`). The trait is sealed, so only `nak_ui` implements it.
 pub trait TextSource: sealed::TextSource {
     /// Writes the text into `sink` for `element`, and returns false when the sink has no room.
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool;
+
+    /// Like `write_into`, with a copy of a borrowed text. A borrowed text past `MAX_ROUTE_BYTES` is not copied and leaves
+    /// its length in `element`, which makes a dead link and no title.
+    #[doc(hidden)]
+    fn write_copy<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool
+    where
+        Self: Sized,
+    {
+        self.write_into(sink, element)
+    }
 }
 
 impl<T: AsRef<str> + ?Sized> TextSource for &T {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+        sink.borrow_text(element, self.as_ref())
+    }
+
+    fn write_copy<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         let text = self.as_ref();
-        text.is_empty() || sink.borrow_text(element, text)
+        if text.len() > MAX_ROUTE_BYTES {
+            element.text_len = text.len() as u32;
+            return true;
+        }
+        text.is_empty() || sink.write_text_copy(element, text)
     }
 }
 
 impl TextSource for char {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_char(element, self)
     }
 }
 
 impl TextSource for u32 {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_u32(element, self)
     }
 }
 
 impl TextSource for i32 {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_parts(element, &[TextPart::I32(self)])
     }
 }
 
 impl TextSource for u8 {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_u32(element, self.into())
     }
 }
 
 impl TextSource for u16 {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_u32(element, self.into())
     }
 }
 
 impl TextSource for i8 {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_parts(element, &[TextPart::I32(self.into())])
     }
 }
 
 impl TextSource for i16 {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_parts(element, &[TextPart::I32(self.into())])
     }
 }
 
 impl TextSource for fmt::Arguments<'_> {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_fmt(element, self)
     }
 }
 
 impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>> TextSource for (A, B) {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_parts(element, &[self.0.into(), self.1.into()])
     }
 }
 
 impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>, C: Into<TextPart<'a>>> TextSource for (A, B, C) {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         sink.write_text_parts(element, &[self.0.into(), self.1.into(), self.2.into()])
     }
 }
@@ -2373,7 +2449,7 @@ impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>, C: Into<TextPart<'a>>> Te
 impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>, C: Into<TextPart<'a>>, D: Into<TextPart<'a>>> TextSource
     for (A, B, C, D)
 {
-    fn write_into<S: ElementSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
+    fn write_into<S: TextSink>(self, sink: &mut S, element: &mut UiElement) -> bool {
         let parts = [self.0.into(), self.1.into(), self.2.into(), self.3.into()];
         sink.write_text_parts(element, &parts)
     }
@@ -2544,27 +2620,6 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Flows the element's text and children as one paragraph, as `Ui::paragraph` and `Ui::span` do.
-    ///
-    /// Lines break at spaces and `\n`, and run boundaries do not introduce breaks. Spaces at a break, and those that do
-    /// not fit at the end of a line, do not take up width. `center_main` and `end_main` align each line, and `gap`
-    /// (overridden by `line_gap`) sets the vertical spacing between lines. Each line box is as tall as its tallest run
-    /// or inline box, and at least as tall as the paragraph's `font_size` when nonzero. Horizontal padding on a run
-    /// reserves space before its first character and after its last character. Vertical padding expands its painted `bg`
-    /// box without changing line height, so inline code chips match surrounding line heights.
-    ///
-    /// A child with `w`, `h`, `w_permille`, `w_view_permille`, `h_view_permille`, `line_gap`, a `grow_w` above 1, or
-    /// sizing bounds such as `max_w` becomes an inline box. Inline pictures clamp to their parent's inner width.
-    /// `expand_w` has no effect on a run.
-    ///
-    /// Pass 0 rejects `scroll_y`, `scroll_x`, `space_between`, or `ellipsis` on a paragraph, run, or group, and
-    /// `optional`, `sticky_y`, `sticky_x`, `expand_h`, or `grow_h` on a flow child. It also rejects `offset` on a run
-    /// or group, and inline group nesting deeper than 16 levels (`InvalidParagraph`).
-    pub const fn paragraph(mut self) -> Self {
-        self.element.layout_flags = with_container_mode(self.element.layout_flags, CONTAINER_PARAGRAPH);
-        self
-    }
-
     /// Marks the element as a heading of `level` 1 to 6 for assistive technology (like HTML `h1` through `h6`),
     /// clamping `0` to `1` and values above `6` to `6`. Does not change font or size. Use `Ui::heading` for a single
     /// text heading.
@@ -2589,17 +2644,6 @@ impl<E: Copy> Style<E> {
     pub const fn role(mut self, role: Role) -> Self {
         self.element.dir_level_side &= !HEADING_LEVEL_MASK;
         self.with_page_role(role as u8)
-    }
-
-    /// Derives writing direction from the element's text content. This version lays out all text left-to-right. Once
-    /// BiDi support lands, text of a right-to-left script reads right-to-left with no change to the app.
-    pub const fn dir_auto(self) -> Self {
-        self.with_direction(DIR_AUTO)
-    }
-
-    /// Forces left-to-right writing direction regardless of text content, such as for code inside RTL text.
-    pub const fn dir_ltr(self) -> Self {
-        self.with_direction(DIR_LTR)
     }
 
     /// Keeps the text of the element and of everything inside it out of a selection made with the pointer.
@@ -2709,6 +2753,13 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Aligns children to the start of the cross axis, overriding `center_cross` on styles such as `Ui::style_button`.
+    pub const fn start_cross(mut self) -> Self {
+        let flags = self.element.layout_flags & !CROSS_ALIGN_MASK;
+        self.element.layout_flags = flags | ALIGN_START << CROSS_ALIGN_SHIFT;
+        self
+    }
+
     /// Centers each child across the main axis. In a wrapping row the child is centered in the height of its line.
     pub const fn center_cross(mut self) -> Self {
         let flags = self.element.layout_flags & !CROSS_ALIGN_MASK;
@@ -2737,10 +2788,15 @@ impl<E: Copy> Style<E> {
     /// Aligns the element's children and text lines to the physical left in every container mode and writing direction.
     /// Overrides horizontal alignment (`start_main`, `center_main`, `end_main`, and `space_between` in rows and
     /// paragraphs, or `center_cross` and `end_cross` in columns) regardless of call order, leaving vertical alignment
-    /// unchanged. Between `align_left` and `align_right`, the last call wins. Pass 0 still rejects `space_between` on a
-    /// paragraph even when a side is set.
+    /// unchanged. Among `align_left`, `align_center` and `align_right`, the last call wins. Pass 0 still rejects
+    /// `space_between` on a paragraph even when a side is set.
     pub const fn align_left(self) -> Self {
         self.with_side(ALIGN_SIDE_LEFT)
+    }
+
+    /// Centers the element's children and text lines horizontally, following the same rules as `align_left`.
+    pub const fn align_center(self) -> Self {
+        self.with_side(ALIGN_SIDE_CENTER)
     }
 
     /// Aligns the element's children and text lines to the physical right, following the same rules as `align_left`.
@@ -2841,22 +2897,22 @@ impl<E: Copy> Style<E> {
     }
 
     /// Anchors a top layer below its anchor (the default side).
-    pub const fn side_block_end(self) -> Self {
+    pub const fn side_below(self) -> Self {
         self.with_layer_side(LAYER_SIDE_BLOCK_END)
     }
 
     /// Anchors a top layer above its anchor.
-    pub const fn side_block_start(self) -> Self {
+    pub const fn side_above(self) -> Self {
         self.with_layer_side(LAYER_SIDE_BLOCK_START)
     }
 
     /// Anchors a top layer after its anchor along the inline axis (to its right in LTR text, e.g. for submenus).
-    pub const fn side_inline_end(self) -> Self {
+    pub const fn side_after(self) -> Self {
         self.with_layer_side(LAYER_SIDE_INLINE_END)
     }
 
     /// Anchors a top layer before its anchor along the inline axis (to its left in LTR text).
-    pub const fn side_inline_start(self) -> Self {
+    pub const fn side_before(self) -> Self {
         self.with_layer_side(LAYER_SIDE_INLINE_START)
     }
 
@@ -3094,6 +3150,14 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Tells assistive technology that the control shows and hides another part of the page (`A11Y_EXPANDABLE`), with
+    /// `is_open` for whether that part is on the page now. `Ui::select` and `Ui::disclosure` set it.
+    pub const fn expanded(mut self, is_open: bool) -> Self {
+        self.element.a11y_flags &= !A11Y_EXPANDED;
+        self.element.a11y_flags |= A11Y_EXPANDABLE | (A11Y_EXPANDED * is_open as u16);
+        self
+    }
+
     /// Applies `f` to `self` when `cond` is `true`, otherwise returns `self` unchanged, letting conditional modifiers
     /// stay inline in a builder chain. If `f` upgrades a `Style` to `Style<Ext>`, both branches return `Style<Ext>`.
     #[inline]
@@ -3103,6 +3167,11 @@ impl<E: Copy> Style<E> {
 
     const fn table(mut self) -> Self {
         self.element.layout_flags = with_container_mode(self.element.layout_flags, CONTAINER_TABLE);
+        self
+    }
+
+    const fn paragraph(mut self) -> Self {
+        self.element.layout_flags = with_container_mode(self.element.layout_flags, CONTAINER_PARAGRAPH);
         self
     }
 
@@ -3122,11 +3191,6 @@ impl<E: Copy> Style<E> {
 
     const fn with_side(mut self, side: u8) -> Self {
         self.element.dir_level_side = (self.element.dir_level_side & !ALIGN_SIDE_MASK) | side;
-        self
-    }
-
-    const fn with_direction(mut self, direction: u8) -> Self {
-        self.element.dir_level_side = (self.element.dir_level_side & !DIR_MASK) | direction;
         self
     }
 
@@ -3211,8 +3275,9 @@ impl Style {
     }
 
     /// Sets vertical spacing in logical pixels between lines (in `wrap`, `wrap_columns`, and `row_or_col`) or between
-    /// stacked cards in each `masonry` column, leaving `gap` to control horizontal spacing only. Bake once with
-    /// `Ui::bake` before reusing in a loop.
+    /// stacked cards in each `masonry` column, leaving `gap` to control horizontal spacing only. In a paragraph it is
+    /// the space between the lines, so a long text with room between its lines is
+    /// `ui.paragraph(body.line_gap(4), |ui| ui.text(body, text))`. Bake once with `Ui::bake` before reusing in a loop.
     pub const fn line_gap(self, px: u16) -> Style<Ext> {
         self.to_ext().line_gap(px)
     }
@@ -3364,6 +3429,15 @@ impl Style {
         self.to_ext().draggable()
     }
 
+    /// Preserves a scroll container's offset across route changes in the same app, such as a sidebar menu. Other
+    /// containers reset to the top on a new path. The container stays in place while it remains on screen, and Back
+    /// restores it if a route omitted it or switched apps. Keep the same `id` across pages and keep the container in
+    /// the frame while the next page loads. `#fragment` links and `Ui::scroll_into_view` targeting an element inside
+    /// still scroll it. Pass 0 rejects this on the root and on elements without `scroll_y` or `scroll_x`.
+    pub const fn keeps_scroll(self) -> Style<Ext> {
+        self.to_ext().keeps_scroll()
+    }
+
     /// Sets the color and the width of the border as `border` does, and draws it on the top side and on the sides that
     /// `border_right`, `border_bottom` or `border_left` pick. The sides share one color and one width, which the last call
     /// sets. A style with sides for the elements of a loop is baked once before the loop with `Ui::bake`.
@@ -3451,11 +3525,13 @@ impl Style {
                 offset: [0; 2],
                 cursor: CURSOR_AUTO,
                 drag_capture: false,
+                keeps_scroll: false,
                 border_sides: 0,
                 has_virtual_list: false,
                 virtual_list: [0; 2],
                 image_size: 0,
                 image_mode: 0,
+                image_alt: [0; 2],
             },
         }
     }
@@ -3694,6 +3770,12 @@ impl Style<Ext> {
         self
     }
 
+    /// Like the `keeps_scroll` of `Style` above, on a style that already carries a record.
+    pub const fn keeps_scroll(mut self) -> Self {
+        self.ext.keeps_scroll = true;
+        self
+    }
+
     /// Like the `border_top` of `Style` above, on a style that already carries a record.
     pub const fn border_top(self, rgba: u32, px: u8) -> Self {
         self.border(rgba, px).with_border_side(BORDER_TOP)
@@ -3862,11 +3944,13 @@ pub struct Ext {
     offset            : [u32; 2],
     cursor            : u8,
     drag_capture      : bool,
+    keeps_scroll      : bool,
     border_sides      : u8,
     has_virtual_list  : bool,
     virtual_list      : [u32; 2],
     image_size        : u32,
     image_mode        : u32,
+    image_alt         : [u32; 2],
 }
 
 /// Visual overrides applied during hover or active states. Any field left unset inherits from the element's `Style`.
@@ -3931,7 +4015,7 @@ impl Paint {
 
 /// What the builders of `Ui` build an element from, a `Style` as it is or a `Style<Ext>` whose record is written first.
 /// The trait is sealed, so only `nak_ui` implements it.
-pub trait IntoStyle: sealed::IntoStyle {
+pub trait IntoStyle: sealed::IntoStyle + Into<Style<Ext>> {
     /// Turns `self` into a `Style`, after writing its ext record into the frame of `ui`.
     fn into_style<S: ElementSink>(self, ui: &mut Ui<S>) -> Style;
 }
@@ -4472,11 +4556,13 @@ pub const fn item_index(id: u64, name: &str) -> Option<u32> {
 }
 
 /// Returns the top-layer listbox id for `Ui::select(select_id, ...)` (reported in `EVENT_DISMISSED` on close).
+#[doc(hidden)]
 pub const fn select_list_id(select_id: u64) -> u64 {
     child_id(select_id, SELECT_LIST)
 }
 
 /// Returns the `ROLE_OPTION` id for option `index` inside `Ui::select(select_id, ...)`.
+#[doc(hidden)]
 pub const fn option_id(select_id: u64, index: u32) -> u64 {
     child_id(select_list_id(select_id), index as u64 + 1)
 }
@@ -4522,6 +4608,7 @@ pub const fn to_pixel(rgba: u32) -> [u8; 4] {
 /// The width in pixels that `tab` on `Ui` leaves for its label at `width` pixels wide. Subtracts the padding, and also the close
 /// button when `active` is `true` or `width` reaches 80. When `has_dots` is `true` and at least 1 pixel remains past the dots and
 /// their gap, subtracts them too.
+#[doc(hidden)]
 pub const fn calculate_tab_label_width(width: u16, active: bool, has_dots: bool) -> u16 {
     let room = calculate_tab_room(width, active);
     if has_dots && has_tab_dots(width, active) {
@@ -4531,6 +4618,7 @@ pub const fn calculate_tab_label_width(width: u16, active: bool, has_dots: bool)
 }
 
 /// The single-character string that `Ui::text` draws as `ch`, or `""` if `ch` is not an `icon::*` constant.
+#[doc(hidden)]
 #[expect(
     clippy::indexing_slicing,
     reason = "ICON_TEXTS holds icon::COUNT texts and index is below icon::COUNT"
@@ -4546,6 +4634,7 @@ pub const fn icon_text(ch: char) -> &'static str {
 
 /// The thousandths of a `Ui::slider` under the pointer at `pointer_x` logical pixels, from the `WatchEntry` of the
 /// slider, whose box runs from the center of the thumb at 0 to its center at 1000.
+#[doc(hidden)]
 pub const fn slider_permille_from_pointer(pointer_x: i32, watch: &WatchEntry) -> u16 {
     let offset = pointer_x as i64 - watch.x as i64;
     if watch.width == 0 || offset <= 0 {
@@ -4560,6 +4649,7 @@ pub const fn slider_permille_from_pointer(pointer_x: i32, watch: &WatchEntry) ->
 /// The index in `values` of the step of a `slider_steps` nearest the pointer at `pointer_x` logical pixels, from the
 /// `WatchEntry` of the slider, the first of two steps at the same distance. `evenly` is `true` for a slider written with
 /// `.evenly()`.
+#[doc(hidden)]
 pub fn slider_step_from_pointer<T: Copy + Into<i32>>(
     pointer_x: i32,
     watch: &WatchEntry,
@@ -4575,6 +4665,7 @@ pub fn slider_step_from_pointer<T: Copy + Into<i32>>(
 /// The index in a list of `count` steps that a `slider_steps` at `index` moves to on the `EVENT_KEY_DOWN` of `event`, the
 /// step before or after for an arrow and the first or the last for `Home` and `End`, or `None` for a key it does not
 /// take. It reads `logical_key`, as `slider_permille_from_key` does.
+#[doc(hidden)]
 pub const fn slider_step_from_key(index: usize, count: usize, event: &KeyEvent) -> Option<usize> {
     if count == 0 || (event.logical_key & key::NAMED_BIT) == 0 || (event.logical_key & !key::NAMED_BIT) > 0xFF {
         return None;
@@ -4592,6 +4683,7 @@ pub const fn slider_step_from_key(index: usize, count: usize, event: &KeyEvent) 
 
 /// The thousandths a `Ui::slider` at `current` moves to on the `EVENT_KEY_DOWN` of `event`, by 10 for an arrow and 100 for a page
 /// key, or `None` for a key it does not take. It reads `logical_key`, as the Host does, so the keypad arrows move it too.
+#[doc(hidden)]
 pub const fn slider_permille_from_key(current: u16, event: &KeyEvent) -> Option<u16> {
     if (event.logical_key & key::NAMED_BIT) == 0 || (event.logical_key & !key::NAMED_BIT) > 0xFF {
         return None;
@@ -4613,6 +4705,7 @@ pub const fn slider_permille_from_key(current: u16, event: &KeyEvent) -> Option<
 /// frame starts. A record with `EXT_OFFSET` moves one element or holds one sticky element, a record with
 /// `EXT_VIRTUAL_LIST` holds a window that changes in every frame that moves it, and a record with `EXT_MORE` holds the
 /// copied target of one link, so the index skips each of them and a sink writes them again for every element.
+#[doc(hidden)]
 pub struct ExtIndex {
     slots: [AtomicU32; EXT_INDEX_SLOTS],
     previous_frame: AtomicU32,
@@ -4911,7 +5004,7 @@ fn merge_ext_record(table: &[u32], base_ext_index: u32, ext: Ext) -> MergedRecor
         words[len..len + EXT_VIRTUAL_LIST_BLOCK_WORDS].copy_from_slice(&window);
         len += EXT_VIRTUAL_LIST_BLOCK_WORDS;
     }
-    if (base_mask & EXT_IMAGE) != 0 || (ext.image_size | ext.image_mode) != 0 {
+    if (base_mask & EXT_IMAGE) != 0 || (ext.image_size | ext.image_mode | ext.image_alt[1]) != 0 {
         let set_bits = ext.image_mode >> IMAGE_SET_BITS_SHIFT;
         words[0] |= EXT_IMAGE;
         words[len] = match ext.image_size {
@@ -4919,8 +5012,7 @@ fn merge_ext_record(table: &[u32], base_ext_index: u32, ext: Ext) -> MergedRecor
             size => size,
         };
         words[len + 1] = (read_base(EXT_IMAGE, 1) & !set_bits) | (ext.image_mode & set_bits);
-        words[len + 2] = read_base(EXT_IMAGE, 2);
-        words[len + 3] = read_base(EXT_IMAGE, 3);
+        words[len + 2..len + EXT_IMAGE_BLOCK_WORDS].copy_from_slice(&ext.image_alt);
         len += EXT_IMAGE_BLOCK_WORDS;
     }
     let cursor = if ext.cursor != 0 {
@@ -4937,9 +5029,8 @@ fn merge_ext_record(table: &[u32], base_ext_index: u32, ext: Ext) -> MergedRecor
     } else {
         base_mask & EXT_BORDER_SIDES_MASK
     };
-    if let Some(link) = read_link_block(base) {
-        len = append_link_block(&mut words, len, link);
-    }
+    let mask2 = read_mask2(base) | (EXT_KEEPS_SCROLL * u32::from(ext.keeps_scroll));
+    len = append_more_blocks(&mut words, len, mask2, read_link_block(base));
 
     if words[0] == 0 {
         len = 0;
@@ -4953,45 +5044,25 @@ fn read_ext_record(table: &[u32], style: Style) -> Option<&[u32]> {
     table.get(start..)
 }
 
-// Copies the first mask word of `base` and its blocks up to `mask2` into zeroed `words`, returning the word count (1 if
-// `base` is empty)
-fn copy_first_blocks(base: &[u32], words: &mut [u32; MAX_EXT_RECORD_WORDS]) -> usize {
-    let Some(first) = base.first().map(|&mask| count_first_mask_words(mask)) else {
-        return 1;
-    };
-    let Some(blocks) = base.get(..first) else {
-        return 1;
-    };
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "count_first_mask_words is at most MAX_EXT_RECORD_WORDS"
-    )]
-    words[..first].copy_from_slice(blocks);
-    first
-}
-
-// The image block sits immediately before `mask2`, so a record without one appends it at the end
-#[expect(
-    clippy::indexing_slicing,
-    reason = "len ends the first mask words, and MAX_EXT_RECORD_WORDS counts an image block"
-)]
-fn set_alt(words: &mut [u32; MAX_EXT_RECORD_WORDS], len: usize, text: [u32; 2]) -> usize {
-    let len = match words[0] & EXT_IMAGE {
-        0 => len + EXT_IMAGE_BLOCK_WORDS,
-        _ => len,
-    };
-    words[0] |= EXT_IMAGE;
-    words[len - 2..len].copy_from_slice(&text);
-    len
-}
-
 #[expect(
     clippy::indexing_slicing,
     reason = "len ends the first mask words, which leave room for mask2 and the link block"
 )]
-fn append_link_block(words: &mut [u32; MAX_EXT_RECORD_WORDS], len: usize, link: [u32; 2]) -> usize {
+fn append_more_blocks(
+    words: &mut [u32; MAX_EXT_RECORD_WORDS],
+    len: usize,
+    mask2: u32,
+    link: Option<[u32; 2]>,
+) -> usize {
+    let mask2 = mask2 | (EXT_LINK * u32::from(link.is_some()));
+    if mask2 == 0 {
+        return len;
+    }
     words[0] |= EXT_MORE;
-    words[len] = EXT_LINK;
+    words[len] = mask2;
+    let Some(link) = link else {
+        return len + 1;
+    };
     words[len + 1..len + 1 + EXT_LINK_BLOCK_WORDS].copy_from_slice(&link);
     len + 1 + EXT_LINK_BLOCK_WORDS
 }
@@ -5144,10 +5215,6 @@ const fn has_tab_dots(width: u16, active: bool) -> bool {
     calculate_tab_room(width, active) > TAB_DOTS_WIDTH + TAB_GAP
 }
 
-const fn is_paragraph(flags: u32) -> bool {
-    (flags & CONTAINER_MODE_MASK) == CONTAINER_PARAGRAPH
-}
-
 // The two placement bits that `PLACEMENT_TOP_LAYER` and `PLACEMENT_TOP_LAYER_HOVER` set together
 const fn is_top_layer(flags: u32) -> bool {
     let bits = (PLACEMENT_OVERLAY | PLACEMENT_STICKY_X) << PLACEMENT_SHIFT;
@@ -5230,17 +5297,7 @@ mod tests {
 
     struct NullSink;
 
-    impl ElementSink for NullSink {
-        type Key = ();
-
-        fn write_element(&mut self, _: UiElement) -> bool {
-            true
-        }
-
-        fn read_element_link(&self, _: u32, _: u32) -> (u32, u32) {
-            (u32::MAX, 0)
-        }
-
+    impl TextSink for NullSink {
         fn borrow_text(&mut self, _: &mut UiElement, _: &str) -> bool {
             true
         }
@@ -5251,6 +5308,18 @@ mod tests {
 
         fn write_text_parts(&mut self, _: &mut UiElement, _: &[TextPart<'_>]) -> bool {
             true
+        }
+    }
+
+    impl ElementSink for NullSink {
+        type Key = ();
+
+        fn write_element(&mut self, _: UiElement) -> bool {
+            true
+        }
+
+        fn read_element_link(&self, _: u32, _: u32) -> (u32, u32) {
+            (u32::MAX, 0)
         }
 
         fn borrow_picture(&mut self, _: &mut UiElement, _: &[u8]) -> bool {
@@ -5297,6 +5366,21 @@ mod tests {
         }
     }
 
+    impl TextSink for TableSink {
+        fn borrow_text(&mut self, element: &mut UiElement, text: &str) -> bool {
+            element.text_len = text.len() as u32;
+            !self.refuses_text
+        }
+
+        fn write_text_fmt(&mut self, _: &mut UiElement, _: fmt::Arguments<'_>) -> bool {
+            true
+        }
+
+        fn write_text_parts(&mut self, _: &mut UiElement, _: &[TextPart<'_>]) -> bool {
+            true
+        }
+    }
+
     impl ElementSink for TableSink {
         type Key = ();
 
@@ -5313,23 +5397,6 @@ mod tests {
                 .get(index as usize)
                 .filter(|_| (index as usize) < self.element_count)
                 .map_or((u32::MAX, 0), |element| (element.parent_index, element.layout_flags))
-        }
-
-        fn borrow_text(&mut self, _: &mut UiElement, _: &str) -> bool {
-            true
-        }
-
-        fn write_text_copy(&mut self, element: &mut UiElement, text: &str) -> bool {
-            element.text_len = text.len() as u32;
-            !self.refuses_text
-        }
-
-        fn write_text_fmt(&mut self, _: &mut UiElement, _: fmt::Arguments<'_>) -> bool {
-            true
-        }
-
-        fn write_text_parts(&mut self, _: &mut UiElement, _: &[TextPart<'_>]) -> bool {
-            true
         }
 
         fn borrow_picture(&mut self, _: &mut UiElement, _: &[u8]) -> bool {
@@ -5388,7 +5455,7 @@ mod tests {
         let style = Style::new().expand_w().scroll_x();
         ui.table(style, |ui| {
             ui.header_row(Style::new().expand_w(), |_| {});
-            let link = ui.style_link_to(1, Style::new(), "/a");
+            let link = ui.with_link(1, Style::new(), "/a");
             ui.row(link, |_| {});
         });
         ui.aligned_rows(style, |_| {});
@@ -5400,21 +5467,16 @@ mod tests {
         assert_eq!(read(3), (table, ROLE_NONE));
     }
 
-    // Catches a side cleared by a later alignment, mode, or heading call, and a heading clearing an earlier direction
-    // or side.
+    // Catches a side cleared by a later alignment, mode, or heading call, and a heading clearing an earlier side.
     #[test]
-    fn sides_directions_and_headings_hold_in_every_order_of_the_calls() {
-        let calls: [fn(Style) -> Style; 5] = [
-            Style::row,
-            Style::center_cross,
-            Style::align_right,
-            Style::dir_auto,
-            |style| style.heading(3),
-        ];
-        let expected = ALIGN_SIDE_RIGHT | DIR_AUTO | 3 << HEADING_LEVEL_SHIFT;
+    fn sides_and_headings_hold_in_every_order_of_the_calls() {
+        let calls: [fn(Style) -> Style; 4] = [Style::row, Style::center_cross, Style::align_right, |style| {
+            style.heading(3)
+        }];
+        let expected = ALIGN_SIDE_RIGHT | 3 << HEADING_LEVEL_SHIFT;
         let center = ALIGN_CENTER << CROSS_ALIGN_SHIFT;
-        for order in 0..calls.len().pow(5) {
-            let order: [usize; 5] = core::array::from_fn(|at| order / calls.len().pow(at as u32) % calls.len());
+        for order in 0..calls.len().pow(4) {
+            let order: [usize; 4] = core::array::from_fn(|at| order / calls.len().pow(at as u32) % calls.len());
             if (0..calls.len()).any(|call| !order.contains(&call)) {
                 continue;
             }
@@ -5429,8 +5491,8 @@ mod tests {
                 (CONTAINER_ROW | center, ROLE_HEADING, expected)
             );
         }
-        let last = Style::new().align_right().align_left().dir_auto().dir_ltr();
-        assert_eq!(last.element.dir_level_side, ALIGN_SIDE_LEFT | DIR_LTR);
+        let last = Style::new().align_right().align_left().align_center();
+        assert_eq!(last.element.dir_level_side, ALIGN_SIDE_CENTER);
         for (level, kept) in [(0, 1), (1, 1), (6, 6), (9, 6), (u8::MAX, 6)] {
             let element = Style::new().heading(5).heading(level).element;
             assert_eq!(element.dir_level_side, kept << HEADING_LEVEL_SHIFT);
@@ -5597,7 +5659,7 @@ mod tests {
         let frame = FrameContext::default();
         let mut ui = Ui::new(NullSink, &frame);
         ui.element(Style::new());
-        ui.pixels(Style::new(), &[[0; 4]; 2], 2, 1);
+        ui.pixels(Style::new(), &[[0; 4]; 2], 2, 1, "");
         assert_eq!((ui.has_overflowed(), ui.element_count()), (true, 1));
         let mut ui = Ui::new(NullSink, &frame);
         ui.element(Style::new());
@@ -5903,35 +5965,58 @@ mod tests {
         assert_eq!([index.find(&table[..len], &paint(7)), again], [first; 2]);
     }
 
+    // Catches `keeps_scroll` being dropped by a later style or link, or dropping an existing link.
+    #[test]
+    fn a_kept_scroll_stays_under_a_later_style_and_a_link() {
+        let frame = FrameContext::default();
+        let mut ui = Ui::new(TableSink::new(), &frame);
+        let read = |ui: &Ui<TableSink>, style: Style| {
+            let record = &ui.sink.table[style.element.ext_index as usize - 1..];
+            (read_mask2(record), read_link_block(record).is_some())
+        };
+        let menu = ui.bake(Style::new().scroll_y().keeps_scroll());
+        assert_eq!(read(&ui, menu), (EXT_KEEPS_SCROLL, false));
+        let bounded = ui.bake(menu.max_w(40));
+        assert_eq!(read(&ui, bounded), (EXT_KEEPS_SCROLL, false));
+        let linked = ui.with_link(LINK, menu, "/a");
+        assert_eq!(read(&ui, linked), (EXT_KEEPS_SCROLL | EXT_LINK, true));
+
+        let mut ui = Ui::new(TableSink::new(), &frame);
+        let linked = ui.with_link(LINK, Style::new().scroll_y(), "/a");
+        let kept = ui.bake(linked.keeps_scroll());
+        assert_eq!(read(&ui, kept), (EXT_KEEPS_SCROLL | EXT_LINK, true));
+    }
+
     // Catches a link whose target or record does not find room that the frame keeps as a link of the guest without an
     // overflow, and a style laid over a link that loses its record the same way
     #[test]
     fn a_link_without_room_for_its_record_ends_the_frame() {
         let frame = FrameContext::default();
         let mut ui = Ui::new(NullSink, &frame);
-        ui.link_to(id("null"), "Null", "/null");
+        ui.link_to(id("null"), Style::new(), "Null", "/null");
         assert!(ui.has_overflowed());
         let mut ui = Ui::new(TableSink::new(), &frame);
         let link = ui.style_link(id("table"));
-        let link = ui.style_link_to(id("table"), link, "/table");
+        let link = ui.with_link(id("table"), link, "/table");
         ui.element(link);
         assert!(!ui.has_overflowed());
         ui.element(link.hover(Paint::new().bg(2)));
         assert!(ui.has_overflowed());
     }
 
-    // Catches `link_to` failing to flow inline inside a paragraph, or `link` flowing inline inside a nested container
-    // box.
+    // Catches a link that takes neither the font nor the color of its style
     #[test]
-    fn links_flow_only_directly_inside_a_paragraph() {
-        let frame = FrameContext::default();
-        let mut ui = Ui::new(TableSink::new(), &frame);
-        ui.paragraph(Style::new(), |ui| {
-            ui.link_to(id("target"), "Target", "/target");
-            ui.container(Style::new(), |ui| ui.link(id("boxed"), "Boxed"));
-        });
-        let flows = [1, 3].map(|index: usize| is_paragraph(ui.sink.elements[index].layout_flags));
-        assert_eq!(flows, [true, false]);
+    fn a_link_keeps_the_font_and_the_color_of_its_style_under_its_underline() {
+        let mut ui = Ui::new(TableSink::new(), &FrameContext::default());
+        let body = Style::new().font_size(16);
+        ui.link_to(id("target"), body.text_color(7), "Target", "/target");
+        ui.link(id("plain"), body, "Plain");
+        let [target, plain, ..] = ui.sink.elements;
+        assert_eq!((target.font_size, target.text_color), (16 | FONT_UNDERLINE, 7));
+        assert_eq!(
+            (plain.font_size, plain.text_color),
+            (16 | FONT_UNDERLINE, ui.theme.primary)
+        );
     }
 
     // Catches a picture by path whose record does not find room, which Pass 0 would read as an encoded file made of the
@@ -5942,12 +6027,12 @@ mod tests {
         let mut sink = TableSink::new();
         sink.len = sink.table.len() - PATH_RECORD_WORDS;
         let mut ui = Ui::new(sink, &frame);
-        ui.image_path(Style::new(), "/a.png");
+        ui.image_path(Style::new(), "/a.png", "");
         assert!(!ui.has_overflowed());
-        ui.image_path(Style::new().fit_cover().opacity(128), "/b.png");
+        ui.image_path(Style::new().fit_cover().opacity(128), "/b.png", "");
         assert!(ui.has_overflowed());
         let mut ui = Ui::new(NullSink, &frame);
-        ui.image_path(Style::new(), "/a.png");
+        ui.image_path(Style::new(), "/a.png", "");
         assert!(ui.has_overflowed());
     }
 
@@ -5957,21 +6042,29 @@ mod tests {
     fn an_alt_text_without_room_ends_the_frame() {
         let frame = FrameContext::default();
         let mut ui = Ui::new(TableSink::new(), &frame);
-        ui.style_alt(Style::new(), "A lighthouse");
-        assert_eq!((ui.has_overflowed(), ui.sink.len), (false, PATH_RECORD_WORDS));
+        ui.image_bytes(Style::new(), &[], "A lighthouse");
+        assert!(!ui.has_overflowed());
         ui.sink.refuses_text = true;
-        ui.style_alt(Style::new(), "A lighthouse");
-        assert_eq!((ui.has_overflowed(), ui.sink.len), (true, PATH_RECORD_WORDS));
-        let mut ui = Ui::new(NullSink, &frame);
-        ui.style_alt(Style::new(), "A lighthouse");
+        ui.image_bytes(Style::new(), &[], "A lighthouse");
+        assert!(ui.has_overflowed());
+        let mut sink = TableSink::new();
+        sink.len = sink.table.len();
+        let mut ui = Ui::new(sink, &frame);
+        ui.image_bytes(Style::new(), &[], "A lighthouse");
         assert!(ui.has_overflowed());
     }
 
-    // Catches an `alt` text that drops the fit, the bound or the hover paint of the style it goes on.
+    // Catches an `alt` text that drops the fit, the bound or the hover paint of the style it goes on, and a described
+    // picture that writes more than one record or loses its size or its source.
     #[test]
-    fn an_alt_text_keeps_the_record_of_its_style() {
+    fn an_alt_text_joins_the_one_record_of_its_picture() {
         const ALT: &str = "A lighthouse";
+        type WritePicture = fn(&mut Ui<TableSink>);
         let frame = FrameContext::default();
+        let read_record = |sink: &TableSink, ext_index: u32| {
+            let record = &sink.table[ext_index as usize - 1..];
+            record[..count_ext_record_words(record).unwrap()].to_vec()
+        };
         for (style, has_image_block) in [
             (Style::new().max_w(40), false),
             (Style::new().hover(Paint::new().bg(2)), false),
@@ -5979,18 +6072,37 @@ mod tests {
         ] {
             let mut ui = Ui::new(TableSink::new(), &frame);
             let baked = ui.bake(style);
-            let described = ui.style_alt(baked, ALT);
+            ui.image_bytes(baked, &[], ALT);
             assert!(!ui.has_overflowed());
-            let [mut expected, record] = [baked, described].map(|style| {
-                let record = &ui.sink.table[style.element.ext_index as usize - 1..];
-                record[..count_ext_record_words(record).unwrap()].to_vec()
-            });
+            let mut expected = read_record(&ui.sink, baked.element.ext_index);
+            let described = read_record(&ui.sink, ui.sink.elements[0].ext_index);
             if !has_image_block {
                 expected[0] |= EXT_IMAGE;
                 expected.extend([0; EXT_IMAGE_BLOCK_WORDS]);
             }
             *expected.last_mut().unwrap() = ALT.len() as u32;
-            assert_eq!(record, expected);
+            assert_eq!(described, expected);
+        }
+        let path = IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT;
+        let alt = ALT.len() as u32;
+        let pictures: [(WritePicture, [u32; PATH_RECORD_WORDS]); 3] = [
+            (
+                |ui| ui.image_path(Style::new(), "/a.png", ALT),
+                [EXT_IMAGE, 0, path, 0, alt],
+            ),
+            (
+                |ui| ui.image_path_sized(Style::new().pixelated(), "/a.png", 120, 80, ALT),
+                [EXT_IMAGE, 120 | 80 << 16, path | IMAGE_PIXELATED, 0, alt],
+            ),
+            (
+                |ui| ui.pixels(Style::new().fit_cover(), &[], 4, 2, ALT),
+                [EXT_IMAGE, 4 | 2 << 16, IMAGE_FIT_COVER, 0, alt],
+            ),
+        ];
+        for (write, record) in pictures {
+            let mut ui = Ui::new(TableSink::new(), &frame);
+            write(&mut ui);
+            assert_eq!(ui.sink.table[..ui.sink.len], record);
         }
     }
 
@@ -6008,14 +6120,14 @@ mod tests {
             |style| style.heading(2).role(Role::Code),
         ];
         for (mark, level) in marks.into_iter().zip([level, 0, 0]) {
-            let link = ui.style_link_to(LINK, Style::new(), "/a");
+            let link = ui.with_link(LINK, Style::new(), "/a");
             assert_eq!(read(mark(link)), (ROLE_LINK, level));
-            let linked = ui.style_link_to(LINK, mark(Style::new()), "/a");
+            let linked = ui.with_link(LINK, mark(Style::new()), "/a");
             assert_eq!(read(linked), (ROLE_LINK, level));
             let button = ui.style_button(LINK, Variant::Primary);
             assert_eq!(read(mark(button)), (ROLE_BUTTON, level));
         }
-        let linked = ui.style_link_to(LINK, Style::new().heading(2), "/a");
+        let linked = ui.with_link(LINK, Style::new().heading(2), "/a");
         assert_eq!(read(linked.role(Role::Code)), (ROLE_LINK, 0));
         let quote = Style::new().heading(2).align_right().role(Role::Quote);
         assert_eq!(read(quote), (ROLE_QUOTE, ALIGN_SIDE_RIGHT));
@@ -6029,10 +6141,10 @@ mod tests {
     fn pictures_by_path_write_one_record_per_style() {
         let frame = FrameContext::default();
         let mut ui = Ui::new(TableSink::new(), &frame);
-        ui.image_path(Style::new(), "/a.png");
-        ui.image_path(Style::new(), "/b.png");
+        ui.image_path(Style::new(), "/a.png", "");
+        ui.image_path(Style::new(), "/b.png", "");
         assert_eq!(ui.sink.len, PATH_RECORD_WORDS);
-        ui.image_path(Style::new().fit_cover(), "/c.png");
+        ui.image_path(Style::new().fit_cover(), "/c.png", "");
         assert_eq!(ui.sink.len, 2 * PATH_RECORD_WORDS);
         assert!(!ui.has_overflowed());
     }
@@ -6043,16 +6155,16 @@ mod tests {
         let frame = FrameContext::default();
         let mut ui = Ui::new(TableSink::new(), &frame);
         let style = ui.bake(Style::new().fit_cover());
-        ui.image_path_sized(style, "/a.png", 120, 80);
-        ui.image_path_sized(style, "/b.png", 120, 80);
+        ui.image_path_sized(style, "/a.png", 120, 80, "");
+        ui.image_path_sized(style, "/b.png", 120, 80, "");
         assert_eq!(ui.sink.len, 3 * PATH_RECORD_WORDS);
-        ui.image_path_sized(style, "/c.png", 120, 81);
+        ui.image_path_sized(style, "/c.png", 120, 81, "");
         assert_eq!(ui.sink.len, 4 * PATH_RECORD_WORDS);
         assert!(!ui.has_overflowed());
         let mut baked = Ui::new(TableSink::new(), &frame);
         let mut with_size = Style::new().fit_cover();
         with_size.ext.image_size = 120 | 81 << 16;
-        baked.image_path(with_size, "/c.png");
+        baked.image_path(with_size, "/c.png", "");
         let read_record = |sink: &TableSink| {
             let start = sink.elements[sink.element_count - 1].ext_index as usize - 1;
             sink.table[start..start + PATH_RECORD_WORDS].to_vec()

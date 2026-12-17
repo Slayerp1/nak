@@ -7,7 +7,9 @@ mod filter;
 use core::fmt::{self, Write};
 
 use nak_sdk::net::{Action, CONTENT_UTF8, NetError, Query, Stream, req};
-use nak_sdk::{Frame, Style, TextBuffer, Tone, Ui, Variant, decode_percent, id, item_id, item_index, nak_main};
+use nak_sdk::{
+    Frame, Style, TextBuffer, TextSource, Tone, Ui, Variant, decode_percent, id, item_id, item_index, nak_main,
+};
 
 use crate::filter::{WORD_LIST, judge, write_reason};
 
@@ -20,7 +22,6 @@ const REACTIONS: [Reaction; 3] = [
 const COMMENTS_ICON: char = '💬';
 const SNAPSHOT_BYTES: usize = 16 * 1024;
 const NAME_BYTES: usize = 48;
-const TARGET_BYTES: usize = 128;
 const REASON_BYTES: usize = 384;
 const COMMENT_BYTES: usize = 512;
 const RETRY_US: u64 = 2_000_000;
@@ -281,11 +282,10 @@ fn send_comment(ui: &mut Ui, app: &mut App, photo: &str) {
         return;
     }
     let body = text.as_bytes();
-    if app.post.send(
-        ui,
-        req(format_args!("/comment/{photo}")).content_type(CONTENT_UTF8),
-        body,
-    ) {
+    if app
+        .post
+        .send(ui, req(("/comment/", photo)).content_type(CONTENT_UTF8), body)
+    {
         app.refusal.clear();
     }
 }
@@ -298,7 +298,7 @@ fn send_reaction(ui: &mut Ui, app: &mut App, photo: &str) {
         app.pending_reaction = None;
         return;
     };
-    if app.react.send(ui, format_args!("/react/{photo}/{}", reaction.key), b"") {
+    if app.react.send(ui, ("/react/", photo, "/", reaction.key), b"") {
         app.pending_reaction = None;
     }
 }
@@ -330,7 +330,7 @@ fn follow_live(frame: &Frame, ui: &mut Ui, app: &mut App, photo: &str) {
         app.live.reconnect();
         app.retry_at_us = 0;
     }
-    app.live.open(ui, format_args!("/live/{photo}"));
+    app.live.open(ui, ("/live/", photo));
     while let Some(message) = app.live.next_message(ui) {
         let Ok(message) = message else { break };
         let bytes = message.bytes();
@@ -386,17 +386,15 @@ fn write_header(ui: &mut Ui, page: &str, route: &Route) {
         write_chip(ui, ALL_TAGS, "all", "/", tag.is_empty());
         for (index, line) in (0..).zip(read_lines(page, "T")) {
             let [_, name, ..] = split_fields(line);
-            let mut target = Line::<TARGET_BYTES>::new();
-            let _ = write!(target, "?tag={name}");
-            write_chip(ui, item_id(TAG_ID_NAME, index), name, target.as_str(), name == tag);
+            write_chip(ui, item_id(TAG_ID_NAME, index), name, ("?tag=", name), name == tag);
         }
     });
 }
 
-fn write_chip(ui: &mut Ui, id: u64, label: &str, target: &str, is_selected: bool) {
+fn write_chip(ui: &mut Ui, id: u64, label: &str, target: impl TextSource, is_selected: bool) {
     let tone = if is_selected { Tone::Info } else { Tone::Neutral };
     let badge = ui.style_badge(tone).font_size(15).pad_xy(12, 4);
-    let chip = ui.style_link_to(id, badge, target);
+    let chip = ui.with_link(id, badge, target);
     ui.text_copy(chip, label);
 }
 
@@ -417,14 +415,9 @@ fn write_detail(ui: &mut Ui, selected: &str, detail: &str, route: &Route, parts:
                 ui.text(Style::new().font_size(22).bold(), title);
                 ui.text(ui.style_text_muted(), tags);
             });
-            let mut target = Line::<TARGET_BYTES>::new();
             let tag = route.tag.as_str();
-            let _ = if tag.is_empty() {
-                target.write_str("/")
-            } else {
-                write!(target, "?tag={tag}")
-            };
-            ui.link_to(CLOSE, "Close", target.as_str());
+            let list = if tag.is_empty() { "/" } else { "?tag=" };
+            ui.link_to(CLOSE, Style::new(), "Close", (list, tag));
         });
         let max_h = if ui.viewport_height().at_least(TALL_WINDOW_MIN_H) {
             TALL_VIEWER_MAX_H
@@ -434,7 +427,7 @@ fn write_detail(ui: &mut Ui, selected: &str, detail: &str, route: &Route, parts:
         let viewer = Style::new().expand_w().radius(8).bg(theme.bg).fit_contain();
         let viewer = viewer.min_h(VIEWER_MIN_H).max_h(max_h);
         let [width, height] = [width, height].map(|side| parse_count(side).min(u32::from(u16::MAX)) as u16);
-        ui.image_path_sized(viewer, path, width, height);
+        ui.image_path_sized(viewer, path, width, height, title);
         ui.row(Style::new().wrap().gap(8), |ui| {
             for (index, reaction) in (0..).zip(&REACTIONS) {
                 let count = read_lines(detail, "R")
@@ -547,12 +540,11 @@ fn write_card(
         Some(text) => read_lines(text, "C").count() as u32,
         None => parse_count(count),
     };
-    let mut target = Line::<TARGET_BYTES>::new();
     let tag = route.tag.as_str();
-    let _ = if tag.is_empty() {
-        write!(target, "?photo={photo}#hero")
+    let [tag_key, photo_key] = if tag.is_empty() {
+        ["", "?photo="]
     } else {
-        write!(target, "?tag={tag}&photo={photo}#hero")
+        ["?tag=", "&photo="]
     };
     let border = if photo == route.photo.as_str() {
         theme.primary
@@ -565,14 +557,18 @@ fn write_card(
     } else {
         card.w(sizes.card_w)
     };
-    let card = ui.style_link_to(item_id(CARD_ID_NAME, index), card, target.as_str());
+    let card = ui.with_link(
+        item_id(CARD_ID_NAME, index),
+        card,
+        format_args!("{tag_key}{tag}{photo_key}{photo}#hero"),
+    );
     let [picture_floor, picture_h] = sizes.picture_h;
     ui.container(card, |ui| {
         let picture = Style::new().expand_w().radius(CARD_RADIUS - 1).bg(theme.bg).fit_cover();
         if sizes.columns == 0 {
-            ui.image_path(picture.h(picture_h), path);
+            ui.image_path(picture.h(picture_h), path, title);
         } else {
-            ui.image_path(picture.cq_h(picture_floor, picture_h).cq_linear(), path);
+            ui.image_path(picture.cq_h(picture_floor, picture_h).cq_linear(), path, title);
         }
         ui.row(styles.caption, |ui| {
             ui.container(Style::new().expand_w().gap(2), |ui| {

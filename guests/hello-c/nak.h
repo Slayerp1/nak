@@ -141,6 +141,7 @@
 #define NAK_ALIGN_SIDE_MASK              96u
 #define NAK_ALIGN_SIDE_LEFT              32u
 #define NAK_ALIGN_SIDE_RIGHT             64u
+#define NAK_ALIGN_SIDE_CENTER            96u
 #define NAK_DIR_LEVEL_SIDE_RESERVED_BITS 128u
 #define NAK_A11Y_DISABLED                1u
 #define NAK_A11Y_TOGGLED                 2u
@@ -154,7 +155,8 @@
 #define NAK_A11Y_BUSY                    512u
 #define NAK_A11Y_TOOLTIP_WHEN_CUT        1024u
 #define NAK_A11Y_TAKES_POINTER           2048u
-#define NAK_A11Y_KNOWN_BITS              4095u
+#define NAK_A11Y_EXPANDABLE              4096u
+#define NAK_A11Y_KNOWN_BITS              8191u
 #define NAK_MAX_EXT_WORDS                0x400000u
 #define NAK_EXT_HOVER_PAINT              1u
 #define NAK_EXT_ACTIVE_PAINT             2u
@@ -217,7 +219,8 @@
 #define NAK_EXT_OFFSET_Y_PERMILLE        0x40000000u
 #define NAK_EXT_MORE                     0x80000000u
 #define NAK_EXT_LINK                     1u
-#define NAK_EXT_MORE_BITS                1u
+#define NAK_EXT_KEEPS_SCROLL             2u
+#define NAK_EXT_MORE_BITS                3u
 #define NAK_BORDER_TOP                   1u
 #define NAK_BORDER_RIGHT                 2u
 #define NAK_BORDER_BOTTOM                4u
@@ -1165,7 +1168,7 @@ static inline uint32_t nak_ui_write_down(NakUi *ui, const void *bytes, uint32_t 
 }
 
 static inline void nak_ui_text_static_n(NakUi *ui, NakUiElement element, const char *text, uint32_t len) {
-    element.text_offset = len == 0 ? 0 : nak_address(text);
+    element.text_offset = nak_address(text);
     element.text_len = len;
     nak_ui_add(ui, element);
 }

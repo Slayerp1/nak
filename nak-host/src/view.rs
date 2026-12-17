@@ -1825,7 +1825,7 @@ impl View {
             return;
         };
         catalog.set_filter(text);
-        self.input.scrolls.clear_offsets();
+        self.input.scrolls.clear_offsets(&[]);
         self.write_catalog_frame();
     }
 
@@ -3535,10 +3535,18 @@ impl View {
     }
 
     fn apply_navigation_scroll(&mut self, pending: PendingScroll) {
+        let records = self.solver.scroll_containers();
         if pending.resets {
-            self.input.scrolls.clear_offsets();
+            self.input.scrolls.clear_offsets(records);
         }
-        if let Some(target) = pending.target {
+        if let Some(mut target) = pending.target {
+            // An empty set of offsets would hold the place of a scroll the guest asks for in the same frame
+            if let ScrollTarget::Offsets(saved) = &mut target {
+                self.input.scrolls.drop_kept_offsets(saved, records);
+                if saved.offsets.is_empty() {
+                    return;
+                }
+            }
             self.input.scrolls.arm_target(target, pending.allows_glide);
         }
     }

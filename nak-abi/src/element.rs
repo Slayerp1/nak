@@ -30,10 +30,12 @@ pub const CONTAINER_WRAP_COLUMNS: u32 = 5;
 /// Flows the element's text followed by its children as one paragraph wrapping at the inner width.
 ///
 /// Flow children with `CONTAINER_PARAGRAPH` join the same inline layout as text runs or inline groups, and may carry
-/// both text and children. Any other flow child (another container mode, a picture, a text input, or a child with
-/// `width`, `height`, `LAYOUT_WIDTH_PERMILLE`, or `EXT_SIZING`) becomes an inline box aligned on the line baseline by
-/// its first text baseline, or by its bottom edge when it has no text. Inline pictures clamp to the parent's inner
-/// width. `LAYOUT_EXPAND_W` has no effect on runs or inline groups.
+/// both text and children. A flow child in `CONTAINER_COL` that carries text (including empty text) also joins as a
+/// text run unless it sets scroll flags, `FONT_ELLIPSIS`, `EXT_OFFSET`, or explicit sizing. Any other flow child
+/// (another container mode, a picture, a text input, or a child with `width`, `height`, `LAYOUT_WIDTH_PERMILLE`, or a
+/// bound or View length of `EXT_SIZING`) becomes an inline box aligned on the line baseline by its first text baseline,
+/// or by its bottom edge when it has no text. The line gap and the weights of `EXT_SIZING` leave a run in its line.
+/// Inline pictures clamp to the parent's inner width. `LAYOUT_EXPAND_W` has no effect on runs or inline groups.
 ///
 /// Without `width` or `LAYOUT_EXPAND_W`, a paragraph shrinks to its widest segment between `\n` breaks, clamped to its
 /// parent width. Inside a fluid track, that intrinsic width uses the full unscaled child sizes like any other
@@ -365,13 +367,14 @@ pub const HEADING_LEVEL_MASK: u8 = 0b111 << HEADING_LEVEL_SHIFT;
 pub const MAX_HEADING_LEVEL: u8 = 6;
 /// Bit mask covering the 2-bit physical side (`ALIGN_SIDE_*`) in `UiElement::dir_level_side`. When set, it overrides
 /// horizontal alignment (the main axis of every container mode except `CONTAINER_COL` and `CONTAINER_TABLE`) for the
-/// element's children and text lines in every writing direction, leaving vertical alignment unchanged. Pass 0 rejects
-/// value `3`.
+/// element's children and text lines in every writing direction, leaving vertical alignment unchanged.
 pub const ALIGN_SIDE_MASK: u8 = 0b11 << 5;
 /// Aligns to the left (`1` in the side field).
 pub const ALIGN_SIDE_LEFT: u8 = 1 << 5;
 /// Aligns to the right (`2` in the side field).
 pub const ALIGN_SIDE_RIGHT: u8 = 2 << 5;
+/// Centers horizontally (`3` in the side field).
+pub const ALIGN_SIDE_CENTER: u8 = 3 << 5;
 /// Reserved bit 7 of `UiElement::dir_level_side`, which must be `0` in every element.
 pub const DIR_LEVEL_SIDE_RESERVED_BITS: u8 = 1 << 7;
 /// Marks the control as disabled in accessibility metadata (`1 << 0`).
@@ -380,7 +383,7 @@ pub const A11Y_DISABLED: u16 = 1 << 0;
 pub const A11Y_TOGGLED: u16 = 1 << 1;
 /// Marks a tab or listbox option as selected (`1 << 2`).
 pub const A11Y_SELECTED: u16 = 1 << 2;
-/// Marks a disclosure, dropdown trigger, or collapsible section as expanded (`1 << 3`).
+/// Marks a disclosure, dropdown trigger, or collapsible section with `A11Y_EXPANDABLE` as expanded (`1 << 3`).
 pub const A11Y_EXPANDED: u16 = 1 << 3;
 /// Marks an input or form control as failing validation (`1 << 4`).
 pub const A11Y_INVALID: u16 = 1 << 4;
@@ -391,7 +394,8 @@ pub const A11Y_READ_ONLY: u16 = 1 << 5;
 /// or selects across the value as one word. Pass 0 rejects this flag on a `LAYOUT_TEXT_WRAP` text input. Other elements
 /// ignore it.
 pub const A11Y_PASSWORD: u16 = 1 << 6;
-/// Marks a top-layer dialog as modal, trapping keyboard focus and blocking underlying interaction (`1 << 7`).
+/// Marks a top-layer dialog as modal, trapping keyboard focus and blocking underlying interaction (`1 << 7`). The
+/// element takes the pointer without `A11Y_TAKES_POINTER`, and a press on the top layer around it dismisses that layer.
 pub const A11Y_MODAL: u16 = 1 << 7;
 /// Marks a region whose text updates announce dynamically to assistive technology (`1 << 8`). The Host of this version
 /// exposes no accessibility tree.
@@ -402,11 +406,14 @@ pub const A11Y_BUSY: u16 = 1 << 9;
 /// text fits.
 pub const A11Y_TOOLTIP_WHEN_CUT: u16 = 1 << 10;
 /// Marks the element as a target of the pointer (`1 << 11`). It takes hover and presses and hides the elements painted
-/// beneath it from the pointer, with or without an `id`. `LEAF_TEXT_INPUT` and `PLACEMENT_TOP_LAYER` take the pointer by
-/// their kind without this bit.
+/// beneath it from the pointer, with or without an `id`. `LEAF_TEXT_INPUT`, `PLACEMENT_TOP_LAYER` and
+/// `A11Y_MODAL` take the pointer without this bit.
 pub const A11Y_TAKES_POINTER: u16 = 1 << 11;
+/// Marks a control that shows and hides another part of the page (`1 << 12`), open with `A11Y_EXPANDED` and closed
+/// without it.
+pub const A11Y_EXPANDABLE: u16 = 1 << 12;
 /// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
-pub const A11Y_KNOWN_BITS: u16 = (1 << 12) - 1;
+pub const A11Y_KNOWN_BITS: u16 = (1 << 13) - 1;
 /// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest
 /// `UiElement::ext_index`.
 pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_BYTES / 4;
@@ -612,8 +619,12 @@ pub const EXT_MORE: u32 = 1 << 31;
 /// the Host follows. A target outside guest memory or a reserved bit fails Pass 0, and a target that is empty, past
 /// `MAX_ROUTE_BYTES` or invalid UTF-8 keeps the View and marks the link invalid.
 pub const EXT_LINK: u32 = 1 << 0;
+/// Set in `mask2` of an ext record on a scroll container whose offset persists across route changes in the same app,
+/// such as a sidebar menu. Carries no block words. Pass 0 rejects it on the root and on elements without
+/// `LAYOUT_SCROLL_X` or `LAYOUT_SCROLL_Y`.
+pub const EXT_KEEPS_SCROLL: u32 = 1 << 1;
 /// The bits of `mask2` the Host knows.
-pub const EXT_MORE_BITS: u32 = EXT_LINK;
+pub const EXT_MORE_BITS: u32 = EXT_LINK | EXT_KEEPS_SCROLL;
 /// Draws the top border edge (block start, `1 << 0`), matching `padding` order in `UiElement`.
 pub const BORDER_TOP: u8 = 1;
 /// Draws the right border edge (inline end in LTR, `1 << 1`).
@@ -729,7 +740,8 @@ pub struct UiElement {
     pub parent_index   : u32,
     /// Packed container mode, alignments, placement, scroll, watch, leaf kind, and layout bit flags.
     pub layout_flags   : u32,
-    /// Guest address of UTF-8 text, `LEAF_TEXT_INPUT` header+buffer, or `LEAF_PIXELS` image bytes (`0` when empty).
+    /// Guest address of UTF-8 text, `LEAF_TEXT_INPUT` header+buffer, or `LEAF_PIXELS` image bytes. Empty text keeps a
+    /// nonzero address, while `0` in both `text_offset` and `text_len` marks an element without text.
     pub text_offset    : u32,
     /// Byte length of text or image payload, or buffer capacity in bytes for `LEAF_TEXT_INPUT`.
     pub text_len       : u32,
@@ -795,6 +807,22 @@ pub const fn count_ext_record_words(record: &[u32]) -> Option<usize> {
         return None;
     }
     Some(first + count_more_words(record[first]))
+}
+
+/// Returns `mask2` from the ext record at the start of `record`, or `0` if the record has none or is truncated.
+#[expect(clippy::indexing_slicing, reason = "the index follows its test against record.len()")]
+pub const fn read_mask2(record: &[u32]) -> u32 {
+    let Some(&mask) = record.first() else {
+        return 0;
+    };
+    if mask & EXT_MORE == 0 {
+        return 0;
+    }
+    let mask2_at = count_first_mask_words(mask);
+    if mask2_at >= record.len() {
+        return 0;
+    }
+    record[mask2_at]
 }
 
 /// The two words of the `EXT_LINK` block of the ext record at the start of `record`, the offset and the length of its

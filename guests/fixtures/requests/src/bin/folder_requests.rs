@@ -37,7 +37,7 @@ fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
     let hello = app.queries[0].data().and_then(|data| data.text()).unwrap_or("loading");
     ui.text_copy(Style::new(), hello);
     ui.text(Style::new(), ("fed ", app.fed));
-    ui.image_path(Style::new(), "/mark.png");
+    ui.image_path(Style::new(), "/mark.png", "");
 }
 
 nak_main!(

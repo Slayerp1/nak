@@ -24,12 +24,12 @@ use crate::sim_world::SplitMix64;
 use crate::text_edit::TextEdit;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
-    A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, BORDER_BOTTOM, BORDER_LEFT,
-    BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, DIR_LTR, EXT_IMAGE_BLOCK_WORDS,
-    EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN,
-    MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_HEADING, ROLE_IMAGE,
-    ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, TEXT_INPUT_HEADER_BYTES,
-    WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
+    A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDABLE, A11Y_EXPANDED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED,
+    BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, DIR_LTR,
+    EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS,
+    FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX,
+    ROLE_DIALOG, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
+    ROLE_TABLE, TEXT_INPUT_HEADER_BYTES, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, calculate_max_watch_entries};
 use nak_abi::icon;
@@ -885,7 +885,7 @@ fn build_layout_tour(solver: &mut LayoutSolver) {
             ui.text_field_copy(field, "a field of one line");
         });
         ui.text_field_copy(area, &words);
-        ui.pixels(Style::new(), &[], 64, 32);
+        ui.pixels(Style::new(), &[], 64, 32, "");
         ui.container(Style::new().row().expand_w().gap(8), |ui| {
             for permille in [333, 250] {
                 ui.element(Style::new().w_permille(permille).h(12).bg(HOST_ROOT_BG));
@@ -1852,6 +1852,7 @@ fn every_ext_record_pass0_refuses_has_a_named_cause() {
         MAX_VIRTUAL_PX + 1,
         (MAX_OFFSET_PX + 1) as u32,
         EXT_LINK,
+        EXT_KEEPS_SCROLL,
         layout.rodata_offset,
         4 | 1 << 16,
         IMAGE_FIT_NONE + 1,
@@ -2147,8 +2148,8 @@ fn each_refusal_of_a_request_a_field_or_an_ext_record_names_its_one_cause() {
             "the ext record of element 4 sets EXT_MORE with a mask2 of 0",
         ),
         (
-            ext(ExtRefusal::UnknownMask2(2)),
-            "the ext record of element 4 has the mask2 0x00000002, with a bit this Host does not know",
+            ext(ExtRefusal::UnknownMask2(4)),
+            "the ext record of element 4 has the mask2 0x00000004, with a bit this Host does not know",
         ),
         (
             ext(ExtRefusal::Cursor(13)),
@@ -2270,6 +2271,14 @@ fn each_refusal_of_a_request_a_field_or_an_ext_record_names_its_one_cause() {
                 reason: ExtRefusal::RootOffset,
             },
             "the root holds an EXT_OFFSET block, and the root does not move by an offset",
+        ),
+        (
+            ext(ExtRefusal::KeepsScrollOnRoot),
+            "the ext record of element 4 sets EXT_KEEPS_SCROLL on the root, whose scroll follows the route",
+        ),
+        (
+            ext(ExtRefusal::KeepsScrollOnOtherElement),
+            "the ext record of element 4 sets EXT_KEEPS_SCROLL without LAYOUT_SCROLL_X or LAYOUT_SCROLL_Y",
         ),
         (
             ext(ExtRefusal::LinkFlags(1)),
@@ -4022,7 +4031,13 @@ fn stacked_pictures_stop_at_the_pixel_budget() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().expand_w().expand_h(), |ui| {
         for _ in 0..200 {
-            ui.pixels(Style::new().overlay().expand_w().expand_h().shadow(8), &[], 640, 480);
+            ui.pixels(
+                Style::new().overlay().expand_w().expand_h().shadow(8),
+                &[],
+                640,
+                480,
+                "",
+            );
         }
     });
     let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
@@ -4359,7 +4374,7 @@ fn a_child_wider_than_its_parent_stops_at_the_parent_unless_it_sets_a_width_or_h
         });
         ui.container(Style::new().col().w(100), |ui| {
             ui.container(Style::new().col(), |ui| {
-                ui.pixels(Style::new(), &[], 160, 10);
+                ui.pixels(Style::new(), &[], 160, 10, "");
             });
         });
     });
@@ -4650,7 +4665,7 @@ fn a_row_in_deficit_shrinks_each_fit_child_in_proportion_to_its_room_above_its_m
         ui.container(Style::new().row().w(200).gap(8), |ui| {
             ui.element(Style::new().w_permille(500).h(10));
             ui.text(wrap, &long);
-            ui.pixels(Style::new(), &[], 30, 10);
+            ui.pixels(Style::new(), &[], 30, 10, "");
         });
     });
     let viewport = ClipRect::from_viewport(0, 0, 1000, 800);
@@ -5808,9 +5823,9 @@ fn a_picture_with_one_side_set_takes_the_other_from_the_aspect_of_its_pixels() {
             Style::new().h(50).pad(10),
         ];
         for style in sized {
-            ui.pixels(style, &[], 320, 200);
+            ui.pixels(style, &[], 320, 200, "");
         }
-        ui.pixels(Style::new(), &[], 3, 7);
+        ui.pixels(Style::new(), &[], 3, 7, "");
     });
     let mut solve_sizes = |scale_permille: u16| {
         solver.set_scale(scale_permille);
@@ -5857,8 +5872,8 @@ fn a_picture_with_one_side_set_draws_its_contain_and_its_cover_at_the_size_of_it
     ];
     ui.container(Style::new().col(), |ui| {
         for (style, [width, height]) in pictures {
-            ui.pixels(style, &[], width, height);
-            ui.pixels(style.fit_cover(), &[], width, height);
+            ui.pixels(style, &[], width, height, "");
+            ui.pixels(style.fit_cover(), &[], width, height, "");
         }
     });
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
@@ -5957,7 +5972,7 @@ fn a_picture_whose_height_follows_a_track_takes_its_width_from_the_aspect_at_eve
     ui.container(Style::new().col(), |ui| {
         for track_w in [100, 300] {
             ui.container(Style::new().col().w(track_w).cq_track(100, 500), |ui| {
-                ui.pixels(Style::new().cq_h(20, 100).cq_linear(), &[], 320, 200);
+                ui.pixels(Style::new().cq_h(20, 100).cq_linear(), &[], 320, 200, "");
             });
         }
     });
@@ -6473,7 +6488,7 @@ fn a_picture_without_a_record_takes_the_host_sizing_bit_and_a_guest_one_fails_th
     arena.capture(&mut solver, &[build_column_root(), picture], 0).unwrap();
     assert_ne!(solver.elements()[1].layout_flags & LAYOUT_HOST_SIZED, 0);
     let mut ui = solver.begin_host_frame(0);
-    ui.container(Style::new(), |ui| ui.image_bytes(Style::new(), PNG));
+    ui.container(Style::new(), |ui| ui.image_bytes(Style::new(), PNG, ""));
     let host_picture = solver.elements()[1];
     assert_eq!(host_picture.ext_index, 0);
     assert_ne!(host_picture.layout_flags & LAYOUT_HOST_SIZED, 0);
@@ -6941,10 +6956,10 @@ fn image_bytes_does_not_write_a_record_for_a_plain_style_and_writes_one_for_a_ba
     let mut ui = solver.begin_host_frame(0);
     let covered = ui.bake(Style::new().fit_cover());
     ui.container(Style::new(), |ui| {
-        ui.image_bytes(Style::new(), PNG);
-        ui.image_bytes(Style::new().w(40), PNG);
-        ui.image_bytes(covered, PNG);
-        ui.image_bytes(covered.h(8), PNG);
+        ui.image_bytes(Style::new(), PNG, "");
+        ui.image_bytes(Style::new().w(40), PNG, "");
+        ui.image_bytes(covered, PNG, "");
+        ui.image_bytes(covered.h(8), PNG, "");
     });
     let elements = solver.elements();
     assert_eq!([1, 2].map(|index| elements[index].ext_index), [0, 0]);
@@ -6963,11 +6978,11 @@ fn image_path_writes_its_source_into_the_image_block_and_points_the_leaf_at_the_
     let mut ui = solver.begin_host_frame(0);
     let covered = ui.bake(Style::new().fit_cover());
     ui.container(Style::new(), |ui| {
-        ui.image_path(Style::new(), "/a.png");
-        ui.image_path(covered, ("/photos/", 7, ".webp"));
-        ui.image_path(covered, "/c.png");
-        ui.image_path(Style::new().w(40), "/a.png");
-        ui.image_path(Style::new().fit_cover(), "/b.png");
+        ui.image_path(Style::new(), "/a.png", "");
+        ui.image_path(covered, ("/photos/", 7, ".webp"), "");
+        ui.image_path(covered, "/c.png", "");
+        ui.image_path(Style::new().w(40), "/a.png", "");
+        ui.image_path(Style::new().fit_cover(), "/b.png", "");
     });
     let source = IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT;
     let plain = [EXT_IMAGE, 0, source, 0, 0];
@@ -6995,9 +7010,9 @@ fn image_path_sized_writes_its_size_and_the_path_source_into_the_image_block() {
     let mut ui = solver.begin_host_frame(0);
     let covered = ui.bake(Style::new().fit_cover());
     ui.container(Style::new(), |ui| {
-        ui.image_path_sized(Style::new(), "/a.png", 120, 80);
-        ui.image_path_sized(covered, "/b.png", 30, 20);
-        ui.image_path_sized(Style::new(), "/c.png", 120, 0);
+        ui.image_path_sized(Style::new(), "/a.png", 120, 80, "");
+        ui.image_path_sized(covered, "/b.png", 30, 20, "");
+        ui.image_path_sized(Style::new(), "/c.png", 120, 0, "");
     });
     let source = IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT;
     let plain = [EXT_IMAGE, 120 | 80 << 16, source, 0, 0];
@@ -7387,9 +7402,9 @@ fn a_shadow_passes_the_containers_that_hold_its_box_whole_and_stops_at_its_scrol
                 ui.container(Style::new().col().w(100), |ui| ui.element(card.id(DEEP_CUT_CARD)))
             });
             ui.container(Style::new().col(), |ui| {
-                ui.pixels(card.id(WRAPPED_PICTURE), &[[0; 4]], 1, 1)
+                ui.pixels(card.id(WRAPPED_PICTURE), &[[0; 4]], 1, 1, "")
             });
-            ui.container(narrow, |ui| ui.pixels(card.id(CUT_PICTURE), &[[0; 4]], 1, 1));
+            ui.container(narrow, |ui| ui.pixels(card.id(CUT_PICTURE), &[[0; 4]], 1, 1, ""));
             ui.container(Style::new().col(), |ui| {
                 let list = Style::new().col().w(300).h(200).scroll_y().shadow(8);
                 ui.container(list.id(SHADOW_LIST), |ui| {
@@ -7777,7 +7792,7 @@ fn disabled_controls_show_not_allowed_and_busy_buttons_and_sliders_show_the_arro
             ui.radio(DISABLED_ID, "off", true);
             ui.slider(DISABLED_ID, 500);
             ui.disclosure(DISABLED_ID, "off", false, |_| {});
-            ui.link(DISABLED_ID, "off");
+            ui.link(DISABLED_ID, Style::new(), "off");
             ui.button_with_state(CARD_BUTTON, "busy", Variant::Primary, ButtonState::Busy);
             ui.button_with_state(CARD_BUTTON, "done", Variant::Primary, ButtonState::Success);
         });
@@ -7840,13 +7855,17 @@ fn a_disclosure_holds_its_body_under_its_header_while_open_and_a_link_takes_the_
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().row().w(400), |ui| {
             ui.disclosure(CARD, "More", expanded, |ui| ui.text(Style::new(), "body"));
-            ui.link(CARD_BUTTON, "link");
+            ui.link(CARD_BUTTON, Style::new(), "link");
         });
         solve_painted(&mut solver, NO_POINTER, 0);
         let elements = solver.elements();
         let header = find_element(&solver, CARD);
-        let is_open = (elements[header].a11y_flags & A11Y_EXPANDED) != 0;
-        assert_eq!(is_open, expanded);
+        let a11y_flags = elements[header].a11y_flags;
+        let open_flag = if expanded { A11Y_EXPANDED } else { 0 };
+        assert_eq!(
+            a11y_flags & (A11Y_EXPANDABLE | A11Y_EXPANDED),
+            A11Y_EXPANDABLE | open_flag
+        );
         let body = (0..elements.len()).find(|&index| solver.element_text(index) == "body");
         assert_eq!(body.is_some(), expanded);
         if let Some(body) = body {
@@ -8493,11 +8512,11 @@ fn a_bound_after_a_link_finds_its_record_and_a_style_over_a_link_keeps_its_targe
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
-        ui.link_to(id("first"), "First", "/a");
-        ui.link_to(id("second"), "Second", "/a");
+        ui.link_to(id("first"), Style::new(), "First", "/a");
+        ui.link_to(id("second"), Style::new(), "Second", "/a");
         ui.element(Style::new().min_w(7).id(id("bound")));
         ui.element(Style::new().min_w(7).id(id("same_bound")));
-        let card = ui.style_link_to(id("card"), Style::new().pad(4), "/b");
+        let card = ui.with_link(id("card"), Style::new().pad(4), "/b");
         ui.element(card.min_w(10));
     });
     let [first, second, bound, same_bound, card] =
@@ -8518,9 +8537,9 @@ fn a_selection_across_links_copies_their_text() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row(), |ui| {
         ui.text(Style::new(), "Read ");
-        ui.link_to(id("host"), "the guide", "/guide");
+        ui.link_to(id("host"), Style::new(), "the guide", "/guide");
         ui.text(Style::new(), " or ");
-        ui.link(id("guest"), "the notes");
+        ui.link(id("guest"), Style::new(), "the notes");
     });
     solve_at(&mut solver, 800, 0);
     let count = solver.elements().len();
@@ -8596,9 +8615,19 @@ fn pass0_copies_the_target_of_a_host_link_and_marks_an_invalid_one_without_faili
     );
 
     let mut ui = solver.begin_host_frame(0);
-    ui.link_to(id("long"), "Long", &"a".repeat(MAX_ROUTE_BYTES + 1));
-    let long = find_element(&solver, id("long"));
-    assert_eq!(solver.find_link(long), invalid(TargetError::TooLong));
+    ui.link_to(id("long"), Style::new(), "Long", &"a".repeat(MAX_ROUTE_BYTES + 1));
+    ui.link_to(
+        id("formatted"),
+        Style::new(),
+        "Formatted",
+        format_args!("/{}", "a".repeat(1 << 16)),
+    );
+    for name in ["long", "formatted"] {
+        let link = find_element(&solver, id(name));
+        assert_eq!(solver.find_link(link), invalid(TargetError::TooLong));
+        let record = &solver.frame.ext_words[solver.elements()[link].ext_index as usize - 1..];
+        assert_eq!(read_link_block(record).unwrap()[1], MAX_ROUTE_BYTES as u32 + 1);
+    }
 }
 
 // Catches Pass 0 that copies the target of an element other than a link of the Host, and a target that fails UTF-8 whose
@@ -8666,7 +8695,7 @@ fn a_scale_keeps_the_mask2_pass0_checked_and_a_device_box_copies_its_whole_recor
 
     let mut ui = solver.begin_host_frame(0);
     let bounded = ui.bake(Style::new().max_w(32));
-    let linked = ui.style_link_to(id("link"), bounded, "/a");
+    let linked = ui.with_link(id("link"), bounded, "/a");
     ui.device_px_container(linked, |_| {});
     solver.set_scale(1250);
     solve_at(&mut solver, 400, 0);
@@ -9589,11 +9618,11 @@ fn a_picture_writes_its_image_block_last_and_its_style_wins_over_its_base_one_fi
     let base = ui.bake(Style::new().min_w(30).hover(hover).pixelated().opacity(100));
     let covered_base = ui.bake(base.fit_cover());
     ui.container(Style::new(), |ui| {
-        ui.pixels(base.fit_cover(), &[], 4, 2);
-        ui.pixels(base.opacity(u8::MAX), &[], 4, 2);
-        ui.pixels(covered_base.fit_contain(), &[], 4, 2);
-        ui.pixels(Style::new(), &[], 4, 2);
-        ui.pixels(Style::new(), &[], 4, 2);
+        ui.pixels(base.fit_cover(), &[], 4, 2, "");
+        ui.pixels(base.opacity(u8::MAX), &[], 4, 2, "");
+        ui.pixels(covered_base.fit_contain(), &[], 4, 2, "");
+        ui.pixels(Style::new(), &[], 4, 2, "");
+        ui.pixels(Style::new(), &[], 4, 2, "");
     });
     let mask = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT | EXT_SIZING | EXT_IMAGE;
     let size = 4 | 2 << 16;
@@ -10682,7 +10711,7 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
         ui.container(Style::new().w(1).h(1), |_| {});
         ui.container(Style::new().w_permille(500).h(4), |_| {});
         ui.text(Style::new().text_color(HOST_TEXT_COLOR), "a");
-        ui.pixels(Style::new(), &[[0; 4]; 15], 3, 5);
+        ui.pixels(Style::new(), &[[0; 4]; 15], 3, 5, "");
         let bounded = Style::new().expand_w().max_w(30).min_h(10);
         ui.container(bounded, |_| {});
         ui.container(bounded, |_| {});
@@ -11658,7 +11687,7 @@ fn a_picture_with_a_height_of_the_view_takes_its_width_from_its_aspect_at_every_
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().col(), |ui| {
-        ui.pixels(Style::new().h_view_permille(250), &[], 200, 100);
+        ui.pixels(Style::new().h_view_permille(250), &[], 200, 100, "");
     });
     for view_h in [400, 800] {
         solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, view_h), 0);
@@ -16065,18 +16094,24 @@ fn a_side_takes_the_place_of_the_horizontal_alignment_in_every_container_mode() 
                 elements.extend([30, 50].into_iter().take(children).map(child));
                 solve_captured(&mut arena, &elements)
             };
-            let [left, right] = [ALIGN_START, ALIGN_END].map(|align| solve(align, 0));
+            let sides = [
+                (ALIGN_SIDE_LEFT, solve(ALIGN_START, 0)),
+                (ALIGN_SIDE_CENTER, solve(ALIGN_CENTER, 0)),
+                (ALIGN_SIDE_RIGHT, solve(ALIGN_END, 0)),
+            ];
             for align in [ALIGN_START, ALIGN_CENTER, ALIGN_END] {
-                assert!(
-                    solve(align, ALIGN_SIDE_LEFT) == left,
-                    "mode {mode}, text {has_text}, {align}"
-                );
-                assert!(
-                    solve(align, ALIGN_SIDE_RIGHT) == right,
-                    "mode {mode}, text {has_text}, {align}"
-                );
+                for (side, expected) in &sides {
+                    assert!(
+                        solve(align, *side) == *expected,
+                        "mode {mode}, text {has_text}, {align}, side {side}"
+                    );
+                }
             }
-            assert!(left != right, "mode {mode}, text {has_text}");
+            let [left, center, right] = sides.map(|(_, drawn)| drawn);
+            assert!(
+                left != center && center != right && left != right,
+                "mode {mode}, text {has_text}"
+            );
         }
     }
 }
@@ -16122,10 +16157,23 @@ fn directions_levels_and_roles_draw_the_frame_without_them() {
     for role in ROLE_TABLE..=MAX_ROLE {
         assert!(build(0, role) == plain);
     }
-    let right = build(ALIGN_SIDE_RIGHT, 0);
-    assert!(right != plain);
-    let highest = DIR_AUTO | MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT | ALIGN_SIDE_RIGHT;
-    assert!(build(highest, ROLE_HEADING) == right);
+    let center = build(ALIGN_SIDE_CENTER, 0);
+    assert!(center != plain);
+    let highest = DIR_AUTO | MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT | ALIGN_SIDE_CENTER;
+    assert!(build(highest, ROLE_HEADING) == center);
+}
+
+// Catches a Host page scroll container whose `keeps_scroll` flag fails to reach the scroll record read on navigation.
+#[test]
+fn a_list_of_a_host_page_keeps_its_scroll_by_its_flag() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new().scroll_y(), |ui| {
+        ui.element(Style::new().id(CARD).scroll_y().keeps_scroll());
+        ui.element(Style::new().id(PICTURE).scroll_y());
+    });
+    let flags = solver.scroll_containers().iter().map(|record| record.keeps_scroll);
+    assert_eq!(flags.collect::<Vec<_>>(), [false, true, false]);
 }
 
 // Catches `alt` text leaking into retained frame text, or repeated images sharing one long `alt` slice bypassing
@@ -16170,37 +16218,17 @@ fn every_picture_keeps_the_alt_text_and_the_link_of_its_style() {
     let mut ui = solver.begin_host_frame(0);
     let mut links = Vec::new();
     ui.container(Style::new(), |ui| {
-        let described = ui.style_alt(Style::new().w(40), ALT);
-        let bounded = ui.style_alt(Style::new().max_w(40).hover(Paint::new().bg(HOST_ROOT_BG)), ALT);
-        let fitted = ui.style_alt(Style::new().fit_cover(), ALT);
-        let linked_last = ui.style_link_to(PICTURE, described, "/photo");
-        let linked_first = ui.style_link_to(CARD, Style::new(), "/photo");
-        let linked_first = ui.style_alt(linked_first, ALT);
-        let first = ui.style_alt(Style::new(), "Another text");
-        let twice = ui.style_alt(first, ALT);
-        let first = ui.style_link_to(CARD, first, "/photo");
-        let linked_twice = ui.style_alt(first, ALT);
-        for (style, is_link) in [
-            (described, false),
-            (bounded, false),
-            (fitted, false),
-            (linked_last, true),
-            (linked_first, true),
-            (twice, false),
-            (linked_twice, true),
-        ] {
-            ui.pixels(style, &PIXELS, 2, 2);
-            ui.image_bytes(style, PNG);
-            ui.image_path(style, "/photo.webp");
-            ui.image_path_sized(style, "/photo.webp", 20, 10);
-            ui.image_path(style.fit_fill(), "/photo.webp");
+        let fitted = ui.bake(Style::new().max_w(40).hover(Paint::new().bg(HOST_ROOT_BG)).fit_cover());
+        let linked = ui.with_link(PICTURE, fitted, "/photo");
+        for (style, is_link) in [(Style::new().w(40), false), (fitted, false), (linked, true)] {
+            ui.pixels(style, &PIXELS, 2, 2, ALT);
+            ui.image_bytes(style, PNG, ALT);
+            ui.image_path(style, "/photo.webp", ALT);
+            ui.image_path_sized(style, "/photo.webp", 20, 10, ALT);
+            ui.image_path(style.fit_fill(), "/photo.webp", ALT);
             links.extend([is_link; 5]);
         }
     });
-    let written = ui.sink_mut(()).frame.ext_words.len();
-    let empty = ui.style_alt(Style::new().w(40), "");
-    assert_eq!(ui.sink_mut(()).frame.ext_words.len(), written);
-    ui.image_path(empty, "/photo.webp");
     let frame = &solver.frame;
     for (index, is_link) in (1..).zip(&links) {
         let element = &frame.elements()[index];
@@ -16214,5 +16242,5 @@ fn every_picture_keeps_the_alt_text_and_the_link_of_its_style() {
         assert_eq!(solver.find_link(index), is_link.then_some(Ok("/photo")));
         assert_eq!(element.role, if *is_link { ROLE_LINK } else { ROLE_IMAGE });
     }
-    assert_eq!(links.len() + 2, frame.elements().len());
+    assert_eq!(links.len() + 1, frame.elements().len());
 }

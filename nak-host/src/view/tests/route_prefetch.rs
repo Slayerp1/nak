@@ -199,6 +199,7 @@ fn the_deadline_waits_for_the_opening_frame_of_app2_and_commits_at_its_adoption(
 #[test]
 fn a_back_to_a_staged_app_arms_the_offsets_of_its_entry_at_the_commit() {
     let (mut view, net, _) = load_app1();
+    view.scroll_page_frame_to(300);
     stage_next(&mut view, &net, build_route_image(NEXT_ROUTE, FRAME_OUTPUT_HOLD));
     run_staged_frame(&mut view, FRAME_AT_US);
     assert!(view.commit_staged().is_some());

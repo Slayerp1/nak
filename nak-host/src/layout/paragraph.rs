@@ -8,24 +8,24 @@ use std::ops::{ControlFlow, Range};
 use std::{fmt, iter, mem};
 
 use super::{
-    CapturedFrame, ClipRect, ElementLine, FontMetrics, IntrinsicNode, LayoutError, LayoutNodeScratch, LayoutSolver,
-    MAX_PX, SelectableText, SizeMetrics, TextPos, build_box_primitive, calculate_text_halves_hv, clamp_to_px,
-    container_mode, find_layout_block, is_main_spread, is_overlay, is_pixels, is_sticky, is_top_layer,
-    read_border_sides, read_ext_mask, read_line_gap, resolve_font_size,
+    CapturedFrame, ClipRect, ElementLine, FontMetrics, IntrinsicNode, LAYOUT_HOST_VIRTUAL, LayoutError,
+    LayoutNodeScratch, LayoutSolver, MAX_PX, SelectableText, SizeMetrics, TextPos, build_box_primitive,
+    calculate_text_halves_hv, clamp_to_px, container_mode, find_layout_block, is_main_spread, is_overlay, is_pixels,
+    is_sticky, is_top_layer, read_border_sides, read_ext_mask, read_line_gap, resolve_font_size,
 };
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX};
 use crate::layout::table::INSIDE_TABLE;
 use crate::scroll::SCROLL_BITS;
 use crate::text_edit::{TextUnit, find_unit_range};
 use nak_abi::element::{
-    CONTAINER_PARAGRAPH, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, EXT_CQ_LERP, EXT_OFFSET, EXT_SIZING, FONT_ELLIPSIS,
-    FONT_PX_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_SCROLL_X, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
-    LEAF_KIND_MASK, UiElement,
+    CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, EXT_CQ_LERP, EXT_OFFSET,
+    EXT_SIZING, FONT_ELLIPSIS, FONT_PX_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_SCROLL_X, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, UiElement,
 };
 
 // Per-element inline flags (0 outside paragraphs). Inline groups carry `PARAGRAPH_RUN`, and a sized nested paragraph
 // carries both `PARAGRAPH_ROOT` and `PARAGRAPH_BOX`. `NAMED_FONT` records an explicit app font size before scale
-// conversion or fluid tracks replace 0. `ADDED_WRAP` and `ADDED_EXPAND_W` record flags injected by the Host.
+// conversion or fluid tracks replace 0. `ADDED_WRAP`, `ADDED_EXPAND_W` and `ADDED_MODE` record flags injected by the Host.
 pub(super) const PARAGRAPH_ROOT: u8 = 1;
 pub(super) const PARAGRAPH_RUN: u8 = 1 << 1;
 pub(super) const PARAGRAPH_BOX: u8 = 1 << 2;
@@ -34,6 +34,8 @@ pub(super) const PARAGRAPH_FLOW: u8 = PARAGRAPH_ROOT | PARAGRAPH_RUN;
 const NAMED_FONT: u8 = 1 << 3;
 const ADDED_WRAP: u8 = 1 << 4;
 const ADDED_EXPAND_W: u8 = 1 << 5;
+const ADDED_MODE: u8 = 1 << 6;
+const TEXT_BOX_BITS: u32 = CONTAINER_MODE_MASK | LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_HOST_VIRTUAL;
 // @SECURITY Caps ancestor walks from a fragment to its paragraph root at 16 groups plus 1 run, keeping line layout linear
 // in element and text count.
 const MAX_GROUP_DEPTH: usize = 16;
@@ -193,12 +195,14 @@ impl CapturedFrame {
             } else {
                 self.inline_kinds[element.parent_index as usize]
             };
-            let is_paragraph = container_mode(flags) == CONTAINER_PARAGRAPH;
             let is_in_paragraph = (parent & PARAGRAPH_FLOW) != 0;
-            let has_set_size = element.width != 0
-                || element.height != 0
-                || (flags & LAYOUT_WIDTH_PERMILLE) != 0
-                || (mask & EXT_SIZING) != 0;
+            let has_set_size = is_in_paragraph
+                && (element.width != 0
+                    || element.height != 0
+                    || (flags & LAYOUT_WIDTH_PERMILLE) != 0
+                    || ((mask & EXT_SIZING) != 0 && self.has_bound(&element)));
+            let is_plain_run = is_in_paragraph && !has_set_size && is_plain_text(&element, mask);
+            let is_paragraph = is_plain_run || container_mode(flags) == CONTAINER_PARAGRAPH;
             let kind = match (is_paragraph, is_in_paragraph) {
                 (false, false) => 0,
                 (false, true) => PARAGRAPH_BOX,
@@ -220,7 +224,7 @@ impl CapturedFrame {
             let has_fluid_font = find_layout_block(&self.ext_words, element.ext_index, EXT_CQ_LERP)
                 .is_some_and(|block| (self.ext_words[block + 3] >> CQ_LERP_FLAGS_SHIFT) as u8 & CQ_LERP_FONT_SIZE != 0);
             has_paragraph = true;
-            let mut bits = kind;
+            let mut bits = if is_plain_run { kind | ADDED_MODE } else { kind };
             if (element.font_size & FONT_PX_MASK) != 0 || has_fluid_font {
                 bits |= NAMED_FONT;
             }
@@ -251,7 +255,9 @@ impl CapturedFrame {
     /// Layout flags injected by `mark_paragraphs` that were absent in the app's element.
     pub(super) fn added_paragraph_flags(&self, index: usize) -> u32 {
         let added = |kind: u8, flag: u32| if self.has_inline_kind(index, kind) { flag } else { 0 };
-        added(ADDED_WRAP, LAYOUT_TEXT_WRAP) | added(ADDED_EXPAND_W, LAYOUT_EXPAND_W)
+        added(ADDED_WRAP, LAYOUT_TEXT_WRAP)
+            | added(ADDED_EXPAND_W, LAYOUT_EXPAND_W)
+            | added(ADDED_MODE, CONTAINER_PARAGRAPH)
     }
 
     pub(super) fn find_paragraph(&self, index: usize) -> usize {
@@ -269,6 +275,12 @@ impl CapturedFrame {
             let parent = self.elements()[index].parent_index as usize;
             (self.elements()[parent].layout_flags & LAYOUT_SCROLL_X) != 0
         }
+    }
+
+    // Word 2 of a sizing block holds the line gap and the weights, which leave a run in its line
+    fn has_bound(&self, element: &UiElement) -> bool {
+        find_layout_block(&self.ext_words, element.ext_index, EXT_SIZING)
+            .is_some_and(|block| [0, 1, 3].iter().any(|word| self.ext_words[block + word] != 0))
     }
 
     fn find_paragraph_refusal(
@@ -1608,6 +1620,14 @@ impl LineBreaker<'_> {
     fn is_box(&self, node: usize) -> bool {
         node != self.root && self.frame.has_inline_kind(node, PARAGRAPH_BOX)
     }
+}
+
+// An empty text has an offset, and an element without a text has neither an offset nor a length
+const fn is_plain_text(element: &UiElement, mask: u32) -> bool {
+    (element.text_offset | element.text_len) != 0
+        && (element.layout_flags & TEXT_BOX_BITS) == 0
+        && (element.font_size & FONT_ELLIPSIS) == 0
+        && (mask & EXT_OFFSET) == 0
 }
 
 // Pre-order traversal over Pass 1's flow child lists (which exclude overlays), opening and closing inline groups.

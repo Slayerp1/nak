@@ -1,19 +1,21 @@
-//! Origin server requests (`Query`, `Action`, and `Stream`) and in-app View navigation (`navigate` and `replace_route`).
+//! Origin server requests (`Query`, `Action`, and `Stream`) and in-app View navigation (`navigate` and
+//! `replace_route`).
 //!
 //! [`Query`] reads data from the server the app was loaded from and [`Action`] sends state-changing requests. Both are
 //! 8-byte handles stored in the `App` state of `nak_main!` so responses persist across frames. Requests are built from
-//! a path `&str` or with [`req`] (returning a [`Request`] builder for query parameters, metadata, `content_type`,
-//! `timeout_ms`, `no_0rtt`, and `quic_only`). Responses arrive as borrowed [`Payload`] values, and failures report
-//! [`NetError`] (including [`TransportError::NoNetworkOrigin`] when an app is opened from a local `.nak` file without
-//! `nakd`). Call [`Query::fetch`] in every `render` that displays the data, inspect [`Query::data`],
-//! [`Query::is_loading`], [`Query::error`], and [`Query::error_body`] in the same frame, and the Host runs `render`
-//! again once the response arrives. While [`Query::fetch`] has no `Ok` data on screen, it sets `FRAME_OUTPUT_HOLD` for
-//! up to `clamp(rtt + 40 ms, 100 ms, 250 ms)`, so fast responses skip a loading flash. On an app load after the opening
-//! frame of the window, the Host keeps the loading page or the previous View on screen until the first frame that does
-//! not hold. Inside a running app, it holds the previous frame when a click, key, pointer button, or navigation
-//! triggered it, and the frame right after it. A load ready before the opening frame of the window shows at once, and
-//! refreshes triggered by [`Query::invalidate`] keep existing `Ok` data visible without holding. Set
-//! `prefetch_route = true` in `nak_main!` to let `nakd` send the initial route's `Query` reply alongside the app image.
+//! a path (a `&str` or a tuple such as `("/live/", photo)`) or with [`req`] (returning a [`Request`] builder for query
+//! parameters, metadata, `content_type`, `timeout_ms`, `no_0rtt`, and `quic_only`). Responses arrive as borrowed
+//! [`Payload`] values, and failures report [`NetError`] (including [`TransportError::NoNetworkOrigin`] when an app is
+//! opened from a local `.nak` file without `nakd`). Call [`Query::fetch`] in every `render` that displays the data,
+//! inspect [`Query::data`], [`Query::is_loading`], [`Query::error`], and [`Query::error_body`] in the same frame, and
+//! the Host runs `render` again once the response arrives. While [`Query::fetch`] has no `Ok` data on screen, it sets
+//! `FRAME_OUTPUT_HOLD` for up to `clamp(rtt + 40 ms, 100 ms, 250 ms)`, so fast responses skip a loading flash. On an
+//! app load after the opening frame of the window, the Host keeps the loading page or the previous View on screen until
+//! the first frame that does not hold. Inside a running app, it holds the previous frame when a click, key, pointer
+//! button, or navigation triggered it, and the frame right after it. A load ready before the opening frame of the
+//! window shows at once, and refreshes triggered by [`Query::invalidate`] keep existing `Ok` data visible without
+//! holding. Set `prefetch_route = true` in `nak_main!` to let `nakd` send the initial route's `Query` reply alongside
+//! the app image.
 //!
 //! Reach for [`Query::fetch_swr`] on search boxes, filters, and controls whose request changes frequently. It holds
 //! like [`Query::fetch`] while it has no `Ok` data, then keeps previous `Ok` data interactive on screen without holding
@@ -38,9 +40,11 @@
 use core::mem;
 use core::ptr;
 
+use nak_abi::element::UiElement;
 use nak_abi::frame::{FRAME_OUTPUT_HOLD, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext};
 use nak_abi::queue::{MAX_SQES, OP_NAVIGATE_ROUTE, OP_SCROLL_INTO_VIEW, SQE_REPLACE_ROUTE, Sqe};
 use nak_abi::wire::MAX_ROUTE_BYTES;
+use nak_ui::TextSource;
 
 pub use nak_abi::wire::{CONTENT_BYTES, CONTENT_JSON, CONTENT_POD, CONTENT_POSTCARD, CONTENT_UTF8};
 
@@ -49,6 +53,8 @@ pub use payload::{NetError, Payload, TransportError};
 pub use query::Query;
 pub use request::{IntoRequest, PathSource, Request, encode_percent, req};
 pub use stream::Stream;
+
+use crate::log::LineWriter;
 
 mod action;
 mod blocks;
@@ -85,16 +91,16 @@ static mut ROUTE_BUF: [u8; MAX_ROUTE_BYTES] = [0; MAX_ROUTE_BYTES];
 /// Because `render()` emits the destination UI in the same frame, path changes reset scroll offsets to the top and
 /// `#fragment` targets scroll on this frame's solve, while the next `render()` observes the updated `Frame::route()` with
 /// `Frame::is_route_changed()` set. Navigating to the route already on screen leaves the View unchanged and preserves any
-/// pending push activation. If called multiple times in one frame, the last call wins. `route` is copied immediately and
-/// may live on the stack. Empty, overlong (`> 4096` bytes), or invalid routes leave the current route unchanged and log a
-/// warning to the DevTools Console.
-pub fn navigate(route: &str) {
+/// pending push activation. If called multiple times in one frame, the last call wins. `route` takes any `TextSource`,
+/// such as `("?tag=", tag)`, and is copied immediately, so it may live on the stack. Empty, overlong (`> 4096` bytes),
+/// or invalid routes leave the current route unchanged and log a warning to the DevTools Console.
+pub fn navigate(route: impl TextSource) {
     write_route(route, 0);
 }
 
 /// Updates the current route to `route` (resolved like [`navigate`]) and replaces the active history entry without
 /// pushing. Existing scroll offsets stay untouched, even when the path or `#fragment` changes.
-pub fn replace_route(route: &str) {
+pub fn replace_route(route: impl TextSource) {
     write_route(route, SQE_REPLACE_ROUTE);
 }
 
@@ -140,20 +146,24 @@ pub(crate) fn count_log_places() -> u32 {
     (MAX_SQES - slots::RESERVED_VIEW_SQES).saturating_sub(len)
 }
 
-fn write_route(route: &str, flags: u16) {
-    if route.is_empty() || route.len() > MAX_ROUTE_BYTES {
-        withdraw(OP_NAVIGATE_ROUTE);
-        return crate::log::warn_refused_route(route.len());
-    }
+fn write_route(route: impl TextSource, flags: u16) {
     let buf = (&raw mut ROUTE_BUF).cast::<u8>();
-    // @SAFETY `route` holds at most `MAX_ROUTE_BYTES` bytes, the size of `ROUTE_BUF`, a guest runs on one thread, and
-    // `route` cannot point into `ROUTE_BUF`, which a reference does not reach
-    unsafe { ptr::copy_nonoverlapping(route.as_ptr(), buf, route.len()) };
+    // @SAFETY `ROUTE_BUF` holds `MAX_ROUTE_BYTES` bytes, a guest runs on one thread, and no reference reaches the buffer
+    let mut writer = unsafe { LineWriter::new(buf, MAX_ROUTE_BYTES) };
+    let fits = route.write_into(&mut writer, &mut UiElement::default());
+    submit_route(buf, if fits { writer.len() } else { 0 }, flags);
+}
+
+fn submit_route(buf: *const u8, len: usize, flags: u16) {
+    if len == 0 {
+        withdraw(OP_NAVIGATE_ROUTE);
+        return crate::log::warn_refused_route();
+    }
     submit(Sqe {
         op: OP_NAVIGATE_ROUTE,
         flags,
         path_offset: buf.addr() as u32,
-        path_len: route.len() as u32,
+        path_len: len as u32,
         ..Sqe::default()
     });
 }

@@ -74,13 +74,13 @@ Every `render(frame, ui, app)` call runs top to bottom in three steps:
 
 Two practical rules follow from this layout:
 
-- **Text lifetimes:** `ui.text`, `ui.title`, and `ui.image_path` store only the address of a `&str`, and the Host reads the bytes after `render()` returns. String literals, `static`s, and `&TextBuffer` fields in `App` work directly. Numbers, `char`, `format_args!`, and tuples like `("Clicks: ", app.clicks)` are copied into the Frame Arena automatically. For temporary stack slices, use `ui.text_copy` or `ui.title_copy`.
+- **Text lifetimes:** `ui.text` and `ui.image_path` store only the address of a `&str`, and the Host reads the bytes after `render()` returns. String literals, `static`s, and `&TextBuffer` fields in `App` work directly. Numbers, `char`, `format_args!`, and tuples like `("Clicks: ", app.clicks)` are copied into the Frame Arena automatically. For temporary stack slices, use `ui.text_copy`. `ui.title` and link targets copy their text.
 - **Settings in `nak_main!`:** override `frame_arena_size`, `heap_size`, `stack_size`, `title`, `description`, `app_version`, `prefetch_route`, and `prefers_app_mode` as trailing arguments to `nak_main!`. With `prefers_app_mode = true` a `.nak` file or a local app folder opened from the disk opens as a program without the bars of nak, and a link to it still opens in a tab. `nak --app <address>` opens any app that way.
 
 ## Debugging
 
 - **DevTools (`F12`):** inspect live Frame Arena usage, configured heap size, per-frame instruction counts (`Performance` and `Memory`), layout boxes (`Elements`), network requests (`Network`), and logs (`Console`).
-- **Logging:** call `nak_sdk::log::info` / `warn` / `error` (plain `&str`, avoids pulling `core::fmt`) or the `nak_sdk::info!` / `warn!` / `error!` macros. Pass `nak --log-stderr app.nak` to mirror `Console` lines to stderr.
+- **Logging:** call `nak_sdk::log::info` / `warn` / `error` (a `&str` or a tuple such as `("loaded ", count)`, without pulling `core::fmt`) or the `nak_sdk::info!` / `warn!` / `error!` macros. Pass `nak --log-stderr app.nak` to mirror `Console` lines to stderr.
 - **Crash symbols:** keep `<name>.sym` beside `<name>.nak` so the Host resolves function names on the crash banner. Run `nak-pack verify <name>.nak` to check the signature and `.sym` hash, or `nak-pack symbolize <name>.nak <pc>` against a private `.sym`.
 
 ## Guest Limits

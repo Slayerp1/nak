@@ -74,16 +74,15 @@ use crate::view::{
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_SIDE_LEFT,
-    ALIGN_SIDE_RIGHT, CONTAINER_COL, CONTAINER_ROW, DIR_AUTO, EXT_LINK, EXT_MORE, FONT_BOLD, FONT_ELLIPSIS,
-    FONT_ITALIC, FONT_MONO, HEADING_LEVEL_SHIFT, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_NONE,
-    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, UiElement, WATCH_SHIFT,
-    WATCH_SIZE_AND_VISIBILITY,
+    ALIGN_SIDE_RIGHT, CONTAINER_COL, CONTAINER_ROW, EXT_LINK, EXT_MORE, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
+    FONT_MONO, HEADING_LEVEL_SHIFT, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_NONE, ROLE_RADIO,
+    ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
     ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
-    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
 };
 use nak_abi::frame::{
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE,
@@ -100,6 +99,7 @@ use nak_pack::asset_index::encode_asset_index;
 use nak_transport::Transport;
 use nak_ui::{
     CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width, child_id,
+    option_id, select_list_id,
 };
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
@@ -129,6 +129,8 @@ const SHOWCASE_ACTIONS_MENU: u64 = id("actions_menu");
 const SHOWCASE_ACTION_ID_NAME: &str = "action";
 const SHOWCASE_HELP: u64 = id("help");
 const SHOWCASE_VIEW_SELECT: u64 = id("view_select");
+const SHOWCASE_OPEN_MODAL: u64 = id("open_modal");
+const SHOWCASE_MODAL_BACKDROP: u64 = id("modal_backdrop");
 const SHOWCASE_CONTEXT_AREA: u64 = id("context_area");
 const SHOWCASE_CONTEXT_MENU: u64 = id("context_menu");
 const SHOWCASE_SLIDER: u64 = id("slider");
@@ -1473,6 +1475,117 @@ fn back_and_forward_return_to_the_offsets_each_entry_was_left_at() {
     step(&mut shell, Navigation::Back);
     buffers.draw(&mut shell);
     assert_eq!(read_offsets(&shell), [0, 0]);
+}
+
+// Catches a kept list moving on route changes or Back/Forward, a sticky-bottom kept list being pulled to the end on
+// Back, a page or plain list retaining its offset, or a kept list failing to restore after a route omitted it or
+// switched apps.
+#[test]
+fn a_list_that_keeps_its_scroll_moves_neither_with_its_page_nor_with_back_and_returns_once_it_was_gone() {
+    const LISTS: [&str; 3] = ["menu", "plain", "log"];
+    let files = GuestFiles::write("kept_scroll", 2);
+    let mut shell = open_workspace_guest(&files, "menu");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let read_offsets = |shell: &Shell| {
+        let scrolls = &shell.view(0).input.scrolls;
+        let [menu, plain, log] = LISTS.map(|list| scrolls.find_offset(id(list))[VERTICAL]);
+        [shell.view(0).read_root_scroll(), menu, plain, log]
+    };
+    let scroll_to = |shell: &mut Shell, buffers: &mut FrameBuffers, [page, menu, plain, log]: [i32; 4]| {
+        let scrolls = &mut shell.view_mut(0).input.scrolls;
+        scrolls.scroll_to(Scrollbar::vertical(0), page);
+        for (list, offset) in LISTS.into_iter().zip([menu, plain, log]) {
+            scrolls.scroll_to(Scrollbar::vertical(id(list)), offset);
+        }
+        buffers.draw(shell);
+        assert_eq!(read_offsets(shell), [page, menu, plain, log]);
+    };
+    let step = |shell: &mut Shell, buffers: &mut FrameBuffers, navigation| {
+        shell.navigate(0, navigation, 1280, 800);
+        buffers.draw(shell);
+    };
+    let log_end = read_offsets(&shell)[3];
+    assert!(log_end > 0);
+    scroll_to(&mut shell, &mut buffers, [20, 150, 160, log_end]);
+
+    press_link_element(&mut shell, &mut buffers, item_id("menu_link", 0), MouseButton::Left);
+    shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(read_file_route(&shell), "/second");
+    assert_eq!(read_offsets(&shell), [0, 150, 0, log_end]);
+
+    let second = [80, 250, 260, 70];
+    scroll_to(&mut shell, &mut buffers, second);
+    step(&mut shell, &mut buffers, Navigation::Back);
+    assert_eq!(read_offsets(&shell), [20, 250, 160, 70]);
+    step(&mut shell, &mut buffers, Navigation::Forward);
+    assert_eq!(read_offsets(&shell), second);
+
+    follow_file_route(&mut shell, "/alone");
+    buffers.draw(&mut shell);
+    assert_eq!(read_offsets(&shell), [0; 4]);
+    step(&mut shell, &mut buffers, Navigation::Back);
+    assert_eq!(read_offsets(&shell), second);
+
+    let other = ViewAddress::Guest(GuestAddress::file(files.paths[1].clone()));
+    step(&mut shell, &mut buffers, Navigation::Open(other.into()));
+    assert_eq!(read_offsets(&shell), [0; 4]);
+    step(&mut shell, &mut buffers, Navigation::Back);
+    assert_eq!(read_offsets(&shell), second);
+
+    follow_file_route(&mut shell, "/alone");
+    buffers.draw(&mut shell);
+    follow_file_route(&mut shell, "/second");
+    buffers.draw(&mut shell);
+    assert_eq!(read_offsets(&shell), [0, 0, 0, log_end]);
+}
+
+// Catches the flag being read from the frame of the route before, so a list keeps its offset on a page that does not flag
+// it or loses it on one that does, and saved offsets left with no container that hold the place of a scroll the guest asks
+// for.
+#[test]
+fn a_kept_scroll_follows_the_flag_of_the_new_route_and_leaves_room_for_a_scroll_of_the_guest() {
+    let files = GuestFiles::write("kept_scroll_flag", 1);
+    let mut shell = open_guest_at(&files, "menu", "/second", [1280, 800]);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let menu = Scrollbar::vertical(id("menu"));
+    let read_menu = |shell: &Shell| shell.view(0).input.scrolls.find_offset(menu.id)[VERTICAL];
+    let scroll_to = |shell: &mut Shell, buffers: &mut FrameBuffers, offset| {
+        shell.view_mut(0).input.scrolls.scroll_to(menu, offset);
+        buffers.draw(shell);
+        assert_eq!(read_menu(shell), offset);
+    };
+    let follow = |shell: &mut Shell, buffers: &mut FrameBuffers, route| {
+        follow_file_route(shell, route);
+        buffers.draw(shell);
+    };
+    let step = |shell: &mut Shell, buffers: &mut FrameBuffers, navigation| {
+        shell.navigate(0, navigation, 1280, 800);
+        buffers.draw(shell);
+    };
+
+    scroll_to(&mut shell, &mut buffers, 100);
+    follow(&mut shell, &mut buffers, "/loose");
+    assert_eq!(read_menu(&shell), 0);
+    scroll_to(&mut shell, &mut buffers, 200);
+    follow(&mut shell, &mut buffers, "/second");
+    assert_eq!(read_menu(&shell), 200);
+    scroll_to(&mut shell, &mut buffers, 300);
+    step(&mut shell, &mut buffers, Navigation::Back);
+    assert_eq!(read_menu(&shell), 200);
+    scroll_to(&mut shell, &mut buffers, 250);
+    step(&mut shell, &mut buffers, Navigation::Back);
+    assert_eq!(read_menu(&shell), 250);
+
+    follow(&mut shell, &mut buffers, "/fixed");
+    let end = read_menu(&shell);
+    assert!(end > 300);
+    follow(&mut shell, &mut buffers, "/second");
+    scroll_to(&mut shell, &mut buffers, 100);
+    step(&mut shell, &mut buffers, Navigation::Back);
+    assert_eq!(read_menu(&shell), end);
 }
 
 // Catches a link to the address on screen that moves the page before the guest drew the change, a glide toward the top
@@ -4925,7 +5038,7 @@ fn a_guest_shows_its_headings_table_roles_and_sides_and_opens_at_a_heading() {
         } = solver.elements()[index];
         (role, dir_level_side)
     };
-    assert_eq!(read(find("title")), (ROLE_HEADING, DIR_AUTO | 1 << HEADING_LEVEL_SHIFT));
+    assert_eq!(read(find("title")), (ROLE_HEADING, 1 << HEADING_LEVEL_SHIFT));
     let heading = find("table_title");
     assert_eq!(read(heading), (ROLE_HEADING, 2 << HEADING_LEVEL_SHIFT));
     let shown = solver.node_clip(heading);
@@ -4933,7 +5046,7 @@ fn a_guest_shows_its_headings_table_roles_and_sides_and_opens_at_a_heading() {
     assert!(view.read_root_scroll() > 0);
 
     let table = find("table");
-    let [left, right] = [ALIGN_SIDE_LEFT, ALIGN_SIDE_RIGHT].map(|side| DIR_AUTO | side);
+    let [left, right] = [ALIGN_SIDE_LEFT, ALIGN_SIDE_RIGHT];
     let row = |role| [(role, 0), (ROLE_NONE, left), (ROLE_NONE, right)];
     let rows = [ROLE_HEADER_ROW, ROLE_NONE, ROLE_NONE].map(row).concat();
     assert_eq!(read(table), (ROLE_TABLE, 0));
@@ -4948,9 +5061,10 @@ fn a_guest_shows_its_headings_table_roles_and_sides_and_opens_at_a_heading() {
 }
 
 // Catches a guest table whose columns do not line up, whose first column does not take the rest of a wide window, or
-// whose box does not scroll to the last column once the widest words do not fit.
+// whose box does not scroll to the last column once the widest words do not fit, and a table that a person selects with
+// the mouse and pastes as one column or with a cell that misses its tab.
 #[test]
-fn a_guest_table_fills_a_wide_window_and_scrolls_in_a_narrow_one() {
+fn a_guest_table_fills_a_wide_window_copies_as_tabs_and_lines_and_scrolls_in_a_narrow_one() {
     let files = GuestFiles::write("guest_table", 1);
     let mut shell = open_guest_at(&files, "paragraph", "/#table_title", [1280, 800]);
     let mut buffers = FrameBuffers::new();
@@ -4973,6 +5087,20 @@ fn a_guest_table_fills_a_wide_window_and_scrolls_in_a_narrow_one() {
         assert!(name.w > 1000 && size.w < 100);
         assert_eq!(row.h, rows[0][0].h);
     }
+    let solver = shell.view(0).solver();
+    let table = find_view_element(shell.view(0), id("table"));
+    let [from, to] = [table + 2, table + 9].map(|index| solver.calculate_content_rect(index));
+    let point = |x: i32, rect: ClipRect| PhysicalPosition::new(f64::from(x), f64::from(rect.min_y + 4));
+    shell.apply_pointer_move(point(from.min_x, from));
+    press_left(&mut shell);
+    solve(&mut shell, 1280);
+    shell.apply_pointer_move(point(to.max_x, to));
+    solve(&mut shell, 1280);
+    assert!(release_left(&mut shell));
+    let copied = shell.collect_text_to_copy();
+    let lines = "File\tSize\nnak.exe\t9 MB\nThe notes of every meeting.md\t2 KB";
+    assert_eq!(copied.as_deref(), Some(lines));
+
     let (place, table, rows) = solve(&mut shell, 320);
     assert_eq!(table.w, place.w);
     assert!(rows[2][0].h > rows[0][0].h);
@@ -4988,36 +5116,6 @@ fn a_guest_table_fills_a_wide_window_and_scrolls_in_a_narrow_one() {
     let (place, table, [.., [_, _, size]]) = solve(&mut shell, 120);
     assert_eq!(size.x + size.w, place.x + place.w);
     assert!(table.x < place.x);
-}
-
-// Catches a guest table that a person selects with the mouse and pastes as one column, or with a cell that misses its tab.
-#[test]
-fn a_drag_over_a_guest_table_copies_tabs_and_lines() {
-    let files = GuestFiles::write("guest_table_copy", 1);
-    fs::write(&files.paths[0], pack_guest("paragraph", &TEST_KEY)).unwrap();
-    let view = View::open_file(&files.paths[0], "/#table_title", &build_idle_client()).unwrap();
-    let mut shell = Shell::new(view);
-    shell.fonts = HostFonts::with_empty_system();
-    shell.render_opening_frame(1280, 800);
-    let mut buffers = FrameBuffers::new();
-    for _ in 0..2 {
-        buffers.draw_at(&mut shell, 1280, 800);
-    }
-    let solver = shell.view(0).solver();
-    let table = find_view_element(shell.view(0), id("table"));
-    let [from, to] = [table + 2, table + 9].map(|index| {
-        let rect = solver.calculate_content_rect(index);
-        [rect.min_x, rect.max_x].map(|x| PhysicalPosition::new(f64::from(x), f64::from(rect.min_y + 4)))
-    });
-    shell.apply_pointer_move(from[0]);
-    press_left(&mut shell);
-    buffers.draw_at(&mut shell, 1280, 800);
-    shell.apply_pointer_move(to[1]);
-    buffers.draw_at(&mut shell, 1280, 800);
-    assert!(release_left(&mut shell));
-    let copied = shell.collect_text_to_copy();
-    let rows = "File\tSize\nnak.exe\t9 MB\nThe notes of every meeting.md\t2 KB";
-    assert_eq!(copied.as_deref(), Some(rows));
 }
 
 // Catches a drag past an edge of a field that scrolls nothing once the pointer rests, jumps to the caret on a
@@ -5786,6 +5884,15 @@ fn a_click_gives_the_keys_only_to_a_guest_that_asks_and_every_key_and_button_rea
         read_shown_input(shell.view(0)),
         ShownInput::new_captured(&[key::SPACE, key::ARROW_UP], POINTER_BUTTON_SECONDARY)
     );
+    for is_pressed in [true, false] {
+        shell.apply_mouse_button(MouseButton::Middle, is_pressed, Instant::now(), 1280, 800);
+    }
+    buffers.draw(&mut shell);
+    let buttons: Vec<u8> = (shell.view(0).read_guest_events().iter())
+        .filter_map(|sent| sent.event.pointer())
+        .map(|pointer| pointer.button)
+        .collect();
+    assert_eq!(buttons, [POINTER_BUTTON_MIDDLE; 2]);
     shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
     apply_key(&mut shell, KeyCode::ArrowUp, false);
     assert!(!apply_key(&mut shell, KeyCode::KeyS, false));
@@ -11087,6 +11194,150 @@ fn a_dropdown_of_the_showcase_closes_on_a_press_outside_and_on_esc_and_its_trigg
     buffers.draw(&mut shell);
     assert!(!is_open(&shell));
     assert_eq!(shell.view(0).input.keyboard_focus, SHOWCASE_ACTIONS);
+}
+
+// Catches a press on the backdrop that leaves a modal open, a press in its panel or on a scrollbar of the backdrop that
+// closes it, an Esc that no longer does, and a right press on the backdrop that opens the context menu under it
+#[test]
+fn a_modal_of_the_showcase_closes_on_its_backdrop_and_on_esc_and_stays_under_its_panel_and_its_scrollbar() {
+    const SIZE: [u32; 2] = [1280, 800];
+    // The backdrop scrolls in a window this short
+    const SHORT: [u32; 2] = [1280, 160];
+    let files = GuestFiles::write("modal", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let is_open = |shell: &Shell| has_view_element(shell.view(0), SHOWCASE_MODAL_BACKDROP);
+    let open = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        click_view_element_at(shell, buffers, SHOWCASE_OPEN_MODAL, SIZE);
+        buffers.draw(shell);
+        assert!(is_open(shell));
+    };
+    let press =
+        |shell: &mut Shell, buffers: &mut FrameBuffers, button: MouseButton, [x, y]: [i32; 2], size: [u32; 2]| {
+            shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
+            buffers.draw_at(shell, size[0], size[1]);
+            shell.apply_mouse_button(button, true, Instant::now(), size[0], size[1]);
+            buffers.draw_at(shell, size[0], size[1]);
+            shell.apply_mouse_button(button, false, Instant::now(), size[0], size[1]);
+            buffers.draw_at(shell, size[0], size[1]);
+            is_open(shell)
+        };
+    open(&mut shell, &mut buffers);
+    let view = shell.view(0);
+    let panel = (view.solver()).node_rect(find_view_element(view, child_id(SHOWCASE_MODAL_BACKDROP, 1)));
+    let backdrop = [panel.x - 20, panel.y - 20];
+    for button in [MouseButton::Left, MouseButton::Right] {
+        assert!(press(
+            &mut shell,
+            &mut buffers,
+            button,
+            [panel.x + 3, panel.y + 3],
+            SIZE
+        ));
+    }
+    assert!(!press(&mut shell, &mut buffers, MouseButton::Left, backdrop, SIZE));
+    bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_CONTEXT_AREA, SIZE);
+    open(&mut shell, &mut buffers);
+    let view = shell.view(0);
+    let area = (view.solver()).node_rect(find_view_element(view, SHOWCASE_CONTEXT_AREA));
+    let y = area.y + area.h / 2;
+    let x = (area.x..area.x + area.w)
+        .find(|&x| view.find_hot_id(x, y) == SHOWCASE_MODAL_BACKDROP)
+        .expect("a part of the area lies beside the panel");
+    let over_area = [x, y];
+    assert!(!press(&mut shell, &mut buffers, MouseButton::Right, over_area, SIZE));
+    assert!(!has_view_element(shell.view(0), SHOWCASE_CONTEXT_MENU));
+
+    open(&mut shell, &mut buffers);
+    buffers.draw_at(&mut shell, SHORT[0], SHORT[1]);
+    let view_rect = shell.calculate_view_rects()[0];
+    let y = (view_rect.min_y + view_rect.max_y) / 2;
+    let x = (view_rect.max_x - 20..view_rect.max_x)
+        .find(|&x| shell.view(0).find_scrollbar_at(x, y).is_some())
+        .expect("the backdrop scrolls");
+    for button in [MouseButton::Left, MouseButton::Right] {
+        assert!(press(&mut shell, &mut buffers, button, [x, y], SHORT));
+    }
+    assert!(shell.dismiss_innermost_layer());
+    buffers.draw_at(&mut shell, SHORT[0], SHORT[1]);
+    assert!(!is_open(&shell));
+}
+
+// Catches a field in a modal that keeps the caret and its unsent edit once a press on the backdrop closes the modal
+#[test]
+fn a_press_on_the_backdrop_takes_the_caret_out_of_a_field_in_the_modal() {
+    let files = GuestFiles::write("modal_field", 1);
+    let layers = [
+        UiElement {
+            id: id("backdrop"),
+            parent_index: 0,
+            layout_flags: PLACEMENT_TOP_LAYER << PLACEMENT_SHIFT
+                | LAYER_ALIGN_INSIDE
+                | LAYOUT_EXPAND_W
+                | LAYOUT_EXPAND_H,
+            ..UiElement::default()
+        },
+        UiElement {
+            parent_index: 6,
+            width: 300,
+            height: 100,
+            role: ROLE_DIALOG,
+            a11y_flags: A11Y_MODAL | A11Y_TAKES_POINTER,
+            ..UiElement::default()
+        },
+        UiElement {
+            id: STATIC_FIELD,
+            parent_index: 7,
+            layout_flags: TEXT_INPUT_LEAF,
+            width: 200,
+            height: 32,
+            ..UiElement::default()
+        },
+    ];
+    let mut shell = open_link_guest(&files, 0, &layers);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    for button in [MouseButton::Left, MouseButton::Right] {
+        press_view_element(&mut shell, STATIC_FIELD);
+        shell.apply_ime(&Ime::Commit("x".to_owned()));
+        assert_eq!(read_field_edit_id(&shell), Some(STATIC_FIELD));
+        shell.apply_pointer_move(PhysicalPosition::new(800.0, 600.0));
+        shell.apply_mouse_button(button, true, Instant::now(), 1280, 800);
+        assert_eq!(read_field_edit_id(&shell), None, "{button:?}");
+        shell.apply_mouse_button(button, false, Instant::now(), 1280, 800);
+        buffers.draw(&mut shell);
+    }
+}
+
+// Catches a select that stays open after a pick, an outside press or a press on it, or shows the choice before the pick
+#[test]
+fn a_select_of_the_showcase_opens_picks_and_closes_through_one_call_of_the_guest() {
+    let files = GuestFiles::write("select", 1);
+    let mut shell = open_workspace_guest(&files, "showcase");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let size = [1280, 800];
+    let is_open = |shell: &Shell| has_view_element(shell.view(0), select_list_id(SHOWCASE_VIEW_SELECT));
+    let click = |shell: &mut Shell, buffers: &mut FrameBuffers, id: u64| {
+        click_view_element_at(shell, buffers, id, size);
+        buffers.draw(shell);
+        is_open(shell)
+    };
+    let read_choice = |shell: &Shell| {
+        let view = shell.view(0);
+        let label = find_view_element(view, SHOWCASE_VIEW_SELECT) + 1;
+        view.solver().element_text(label).to_owned()
+    };
+    assert_eq!(read_choice(&shell), "Cards");
+    assert!(click(&mut shell, &mut buffers, SHOWCASE_VIEW_SELECT));
+    assert!(!click(&mut shell, &mut buffers, option_id(SHOWCASE_VIEW_SELECT, 1)));
+    assert_eq!(read_choice(&shell), "List");
+    assert!(click(&mut shell, &mut buffers, SHOWCASE_VIEW_SELECT));
+    assert!(!click(&mut shell, &mut buffers, SHOWCASE_VIEW_SELECT));
+    assert!(click(&mut shell, &mut buffers, SHOWCASE_VIEW_SELECT));
+    assert!(!click(&mut shell, &mut buffers, SHOWCASE_PRIMARY));
+    assert_eq!(read_choice(&shell), "List");
 }
 
 // Catches a pick in a dropdown that leaves the page with no focus or the trigger with no ring after a pick by the keys, and

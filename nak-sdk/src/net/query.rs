@@ -97,6 +97,20 @@ impl Query {
         read_payload(&read_slot(self.find()?), HOLDS_DATA)
     }
 
+    /// Returns `true` once after new `Ok` data arrives or held data is cleared, for apps that parse [`Query::data`]
+    /// into state. Returns `false` before the first reply and after a failed refresh that retains prior data. Changes
+    /// arriving while the View is hidden persist until the next call, so this can follow an early `frame.is_hidden()`
+    /// return.
+    pub fn take_changed(&mut self) -> bool {
+        let Some(index) = self.find() else {
+            return false;
+        };
+        let mut slot = read_slot(index);
+        let is_changed = slot.payload.take_changed();
+        write_slot(index, slot);
+        is_changed
+    }
+
     /// Returns the [`NetError`] of the last completed attempt, or `None` while loading. When all 256 handle slots are
     /// occupied, returns [`TransportError::OutOfMemory`] until [`Query::invalidate`] is called.
     pub fn error(&self) -> Option<NetError> {

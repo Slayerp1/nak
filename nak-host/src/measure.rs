@@ -407,21 +407,23 @@ fn build_paragraph_page() -> LayoutSolver {
                 break;
             }
             if index % 3 == 0 {
-                ui.span(block, &plain);
+                ui.paragraph(block, |ui| ui.text(body, &plain));
                 written += plain.len();
                 continue;
             }
             ui.paragraph(block, |ui| {
                 for part in 0..4 {
-                    ui.span(body, &PARAGRAPH_SENTENCE[..40]);
-                    ui.span(body.bold(), &PARAGRAPH_SENTENCE[40..54]);
-                    let link = ui.style_link(item_id(OPEN_ID_NAME, index * 4 + part));
+                    ui.text(body, &PARAGRAPH_SENTENCE[..40]);
+                    ui.text(body.bold(), &PARAGRAPH_SENTENCE[40..54]);
+                    let link = ui
+                        .style_link(item_id(OPEN_ID_NAME, index * 4 + part))
+                        .font_size(PARAGRAPH_FONT_PX);
                     ui.paragraph(link, |ui| {
-                        ui.span(body.underline(), &PARAGRAPH_SENTENCE[54..70]);
-                        ui.span(body.underline().bold(), &PARAGRAPH_SENTENCE[70..76]);
+                        ui.text(body.underline(), &PARAGRAPH_SENTENCE[54..70]);
+                        ui.text(body.underline().bold(), &PARAGRAPH_SENTENCE[70..76]);
                     });
-                    ui.span(code, &PARAGRAPH_SENTENCE[76..88]);
-                    ui.span(body, &PARAGRAPH_SENTENCE[88..]);
+                    ui.text(code, &PARAGRAPH_SENTENCE[76..88]);
+                    ui.text(body, &PARAGRAPH_SENTENCE[88..]);
                     written += PARAGRAPH_SENTENCE.len();
                 }
             });
@@ -433,15 +435,16 @@ fn build_paragraph_page() -> LayoutSolver {
 fn build_text_table(rows: usize, cells: [&str; LONG_TABLE_COLUMNS]) -> LayoutSolver {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
-    let cell = Style::new().font_size(PARAGRAPH_FONT_PX).pad_xy(13, 6);
+    let body = Style::new().font_size(PARAGRAPH_FONT_PX);
+    let cell = body.pad_xy(13, 6);
     ui.container(ui.style_page(), |ui| {
         ui.container(Style::new().expand_w().scroll_x().id(id(TABLE_ID_NAME)), |ui| {
             ui.table(Style::new().expand_w(), |ui| {
                 for _ in 0..rows {
                     ui.row(Style::new(), |ui| {
-                        ui.span(cell.expand_w(), cells[0]);
+                        ui.paragraph(cell.expand_w(), |ui| ui.text(body, cells[0]));
                         for text in &cells[1..] {
-                            ui.span(cell, *text);
+                            ui.paragraph(cell, |ui| ui.text(body, *text));
                         }
                     });
                 }
@@ -1170,9 +1173,9 @@ fn measure_code_blocks_solve_at_the_top() {
             ui.container(sideways.pad(12).bg(LIST_ROW_BG), |ui| {
                 ui.paragraph(code, |ui| {
                     for _ in 0..CODE_BLOCK_LINES {
-                        ui.span(code.bold(), &PARAGRAPH_SENTENCE[..40]);
-                        ui.span(code, &PARAGRAPH_SENTENCE[40..]);
-                        ui.span(code, "\n");
+                        ui.text(code.bold(), &PARAGRAPH_SENTENCE[..40]);
+                        ui.text(code, &PARAGRAPH_SENTENCE[40..]);
+                        ui.text(code, "\n");
                     }
                 });
             });

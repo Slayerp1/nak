@@ -36,65 +36,66 @@ fn render(_frame: &Frame, ui: &mut Ui) {
     let code = CODE.bg(CODE_BG);
     ui.container(ui.style_page().pad(24), |ui| {
         ui.container(Style::new().w(PAGE_W).gap(14), |ui| {
-            ui.paragraph(HEADING.heading(1).dir_auto().expand_w().id(TITLE), |ui| {
-                ui.span(HEADING, "The ");
-                ui.span(HEADING.mono().pad_xy(6, 2).radius(6).bg(CODE_BG), "nak-pack");
-                ui.span(HEADING, " command");
+            ui.paragraph(HEADING.heading(1).expand_w().id(TITLE), |ui| {
+                ui.text(HEADING, "The ");
+                ui.text(HEADING.mono().pad_xy(6, 2).radius(6).bg(CODE_BG), "nak-pack");
+                ui.text(HEADING, " command");
             });
-            ui.span(
-                PARAGRAPH,
-                "A plain paragraph is one element. Its text wraps at spaces, and every line matches its font height.",
-            );
             ui.paragraph(PARAGRAPH, |ui| {
-                ui.span(BODY, "The second paragraph mixes ");
-                ui.span(BODY.bold(), "bold words");
-                ui.span(BODY, ", ");
-                ui.span(BODY.italic(), "italic words");
-                ui.span(BODY, " and ");
-                let link = ui.style_link(LINK);
-                let link = ui.style_link_to(LINK, link, "/guide");
+                ui.text(
+                    BODY,
+                    "A plain paragraph holds one text. It wraps at spaces, and every line matches its font height.",
+                );
+            });
+            ui.paragraph(PARAGRAPH, |ui| {
+                ui.text(BODY, "The second paragraph mixes ");
+                ui.text(BODY.bold(), "bold words");
+                ui.text(BODY, ", ");
+                ui.text(BODY.italic(), "italic words");
+                ui.text(BODY, " and ");
+                let link = ui.with_link(LINK, BODY, "/guide");
                 ui.paragraph(link, |ui| {
                     let text = BODY.underline().text_color(theme.primary);
-                    ui.span(text, "a link with ");
-                    ui.span(text.bold(), "bold");
-                    ui.span(text, " and ");
-                    ui.span(
+                    ui.text(text, "a link with ");
+                    ui.text(text.bold(), "bold");
+                    ui.text(text, " and ");
+                    ui.text(
                         CODE.bg(LINK_CODE_BG).text_color(theme.primary),
                         "code spanning several words",
                     );
-                    ui.span(text, " that wraps across two lines");
+                    ui.text(text, " that wraps across two lines");
                 });
-                ui.span(BODY, ". It continues with ");
-                ui.span(code, "let x = 1;");
-                ui.span(BODY, ", followed by a comma.");
+                ui.text(BODY, ". It continues with ");
+                ui.text(code, "let x = 1;");
+                ui.text(BODY, ", followed by a comma.");
             });
-            let icon = ui.style_alt(Style::new().id(PICTURE), "An orange rectangle");
             ui.paragraph(PARAGRAPH, |ui| {
-                ui.span(BODY, "An inline picture ");
-                ui.pixels(icon, &ICON, ICON_W, ICON_H);
-                ui.span(BODY, " sits on the baseline beside ");
+                ui.text(BODY, "An inline picture ");
+                let icon = Style::new().id(PICTURE);
+                ui.pixels(icon, &ICON, ICON_W, ICON_H, "An orange rectangle");
+                ui.text(BODY, " sits on the baseline beside ");
                 ui.badge("a badge", Tone::Success);
-                ui.span(BODY, ".");
+                ui.text(BODY, ".");
             });
             ui.paragraph(PARAGRAPH.center_main(), |ui| {
-                ui.span(BODY, "Every line here is centered, including the ");
-                ui.span(code, "code");
-                ui.span(BODY, " inside it.\nA manual line break starts here.");
+                ui.text(BODY, "Every line here is centered, including the ");
+                ui.text(code, "code");
+                ui.text(BODY, " inside it.\nA manual line break starts here.");
             });
             ui.paragraph(PARAGRAPH.end_main(), |ui| {
-                ui.span(BODY, "This paragraph aligns to the right, with ");
-                ui.link(PLAIN_LINK, "a short link");
-                ui.span(BODY, " and enough words for a second line.");
+                ui.text(BODY, "This paragraph aligns to the right, with ");
+                ui.link(PLAIN_LINK, BODY, "a short link");
+                ui.text(BODY, " and enough words for a second line.");
             });
             let code_box = Style::new().expand_w().scroll_x().id(CODE_BOX);
             ui.container(code_box.pad(12).radius(6).bg(CODE_BG), |ui| {
                 let line = Style::new().font_size(CODE_PX).mono();
                 ui.paragraph(line.gap(4), |ui| {
-                    ui.span(line.bold(), "fn ");
-                    ui.span(line, "render(_frame: &Frame, ui: &mut Ui) {\n");
-                    ui.span(line, "    ui.text(Style::new().font_size(20), ");
-                    ui.span(line.text_color(theme.primary), "\"a line wider than its box\"");
-                    ui.span(line, ");\n}");
+                    ui.text(line.bold(), "fn ");
+                    ui.text(line, "render(_frame: &Frame, ui: &mut Ui) {\n");
+                    ui.text(line, "    ui.text(Style::new().font_size(20), ");
+                    ui.text(line.text_color(theme.primary), "\"a line wider than its box\"");
+                    ui.text(line, ");\n}");
                 });
             });
             let tools = Style::new().expand_w().h(40).center_cross().align_right();
@@ -104,7 +105,7 @@ fn render(_frame: &Frame, ui: &mut Ui) {
         ui.container(Style::new().expand_w().scroll_x().id(TABLE_BOX), |ui| {
             ui.table(Style::new().expand_w().id(TABLE), |ui| {
                 let row = Style::new().border_bottom(theme.border, 1);
-                let cell = BODY.pad_xy(13, 6).wrap().dir_auto();
+                let cell = BODY.pad_xy(13, 6).wrap();
                 let write_cells = |ui: &mut Ui, [name, size]: [&str; 2]| {
                     ui.text(cell.expand_w().align_left(), name);
                     ui.text(cell.align_right(), size);

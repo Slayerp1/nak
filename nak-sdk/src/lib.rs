@@ -66,7 +66,7 @@
 #![warn(clippy::indexing_slicing)]
 
 use core::fmt;
-use core::mem::offset_of;
+use core::mem::{self, offset_of};
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -79,7 +79,10 @@ use nak_abi::frame::{
 };
 use nak_abi::queue::Sqe;
 use nak_abi::route::{split_query_params, split_route};
-use nak_ui::{ElementSink, ExtIndex, TextPart, TextSpliceInput, U32_DIGITS};
+use nak_ui::{
+    ElementSink, ExtIndex, TextPart, TextSink, TextSpliceInput, U32_DIGITS, option_id, select_list_id,
+    slider_permille_from_key, slider_permille_from_pointer, slider_step_from_key, slider_step_from_pointer,
+};
 
 pub use nak_abi::element::DISABLED_ID;
 pub use nak_abi::event::{
@@ -104,9 +107,8 @@ pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, ResizeHandle, Role,
     SLIDER_HEIGHT, SLIDER_THUMB_SIZE, ScrollAlign, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer,
-    TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, icon_text, id, item_id,
-    item_index, oklch, oklcha, option_id, premultiply, rgb, rgba, select_list_id, slider_permille_from_key,
-    slider_permille_from_pointer, slider_step_from_key, slider_step_from_pointer, to_pixel, with_alpha,
+    TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, id, item_id, item_index,
+    oklch, oklcha, premultiply, rgb, rgba, to_pixel, with_alpha,
 };
 pub use net::{navigate, replace_route};
 
@@ -124,6 +126,7 @@ pub mod host_sim;
 pub const MIB: u32 = 1024 * 1024;
 const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
 const EXT_WORD_BYTES: u32 = size_of::<u32>() as u32;
+const SIGNED_DIGITS: usize = U32_DIGITS + 1;
 const FIRST_EXT_WORDS: u32 = 32;
 const EXT_GROWTH: u32 = 4;
 const _: () = assert!(MAX_EXT_RECORD_WORDS as u32 <= FIRST_EXT_WORDS);
@@ -134,7 +137,6 @@ const _: () = assert!(
         && offset_of!(UiElement, border_width) == 54
         && offset_of!(UiElement, shadow_blur) == 55
 );
-const PRIMARY_BUTTON: u8 = 1;
 
 static HEAP_OFFSET: AtomicU32 = AtomicU32::new(0);
 static HEAP_SIZE: AtomicU32 = AtomicU32::new(0);
@@ -167,6 +169,7 @@ pub struct SinkKey(());
 #[doc = concat!("```compile_fail,E0277\n", include_str!("../compile_fail/own_into_style_by_ref.rs"), "```")]
 // Elements grow upward from the base and text plus ext records grow downward from the top until
 // the two cursors meet.
+#[doc(hidden)]
 #[rustfmt::skip]
 pub struct ArenaSink {
     low          : u32,
@@ -176,59 +179,7 @@ pub struct ArenaSink {
     ext_capacity : u32,
 }
 
-impl ElementSink for ArenaSink {
-    type Key = SinkKey;
-
-    #[inline]
-    fn write_element(&mut self, element: UiElement) -> bool {
-        if self.high - self.low < ELEMENT_BYTES {
-            return false;
-        }
-        let slot = locate(self.low).cast::<UiElement>();
-        let tail_style = u32::from(element.corner_radius)
-            | u32::from(element.border_width) << 16
-            | u32::from(element.shadow_blur) << 24;
-        let tail_a11y =
-            u32::from(element.role) | u32::from(element.dir_level_side) << 8 | u32::from(element.a11y_flags) << 16;
-        // @SAFETY low plus 64 is at most high inside the committed Frame Arena, and low stays
-        // 8-byte aligned from frame_arena_offset plus FRAME_ELEMENTS_OFFSET
-        // @PERF Packed 32-bit tail writes let LLVM emit word stores with no byte-store tail
-        // alongside the guest `-max-store-memset=16` flag
-        unsafe {
-            (&raw mut (*slot).id).write(element.id);
-            (&raw mut (*slot).parent_index).write(element.parent_index);
-            (&raw mut (*slot).layout_flags).write(element.layout_flags);
-            (&raw mut (*slot).text_offset).write(element.text_offset);
-            (&raw mut (*slot).text_len).write(element.text_len);
-            (&raw mut (*slot).width).write(element.width);
-            (&raw mut (*slot).height).write(element.height);
-            (&raw mut (*slot).padding).write(element.padding);
-            (&raw mut (*slot).font_size).write(element.font_size);
-            (&raw mut (*slot).gap).write(element.gap);
-            (&raw mut (*slot).bg_color).write(element.bg_color);
-            (&raw mut (*slot).border_color).write(element.border_color);
-            (&raw mut (*slot).text_color).write(element.text_color);
-            slot.cast::<u32>().add(STYLE_TAIL_WORD).write(tail_style);
-            (&raw mut (*slot).ext_index).write(element.ext_index);
-            slot.cast::<u32>().add(A11Y_TAIL_WORD).write(tail_a11y);
-        }
-        self.low += ELEMENT_BYTES;
-        true
-    }
-
-    #[inline]
-    fn read_element_link(&self, index: u32, count: u32) -> (u32, u32) {
-        debug_assert!(index < count);
-        let slot = locate(self.low - (count - index) * ELEMENT_BYTES).cast::<UiElement>();
-        // @SAFETY The slot of an element written in this frame lies below `low` inside the committed Frame Arena
-        unsafe {
-            (
-                (&raw const (*slot).parent_index).read(),
-                (&raw const (*slot).layout_flags).read(),
-            )
-        }
-    }
-
+impl TextSink for ArenaSink {
     #[inline]
     fn borrow_text(&mut self, element: &mut UiElement, text: &str) -> bool {
         element.text_offset = text.as_ptr().addr() as u32;
@@ -322,6 +273,60 @@ impl ElementSink for ArenaSink {
         element.text_offset = self.high;
         element.text_len = end - self.high;
         true
+    }
+}
+
+impl ElementSink for ArenaSink {
+    type Key = SinkKey;
+
+    #[inline]
+    fn write_element(&mut self, element: UiElement) -> bool {
+        if self.high - self.low < ELEMENT_BYTES {
+            return false;
+        }
+        let slot = locate(self.low).cast::<UiElement>();
+        let tail_style = u32::from(element.corner_radius)
+            | u32::from(element.border_width) << 16
+            | u32::from(element.shadow_blur) << 24;
+        let tail_a11y =
+            u32::from(element.role) | u32::from(element.dir_level_side) << 8 | u32::from(element.a11y_flags) << 16;
+        // @SAFETY low plus 64 is at most high inside the committed Frame Arena, and low stays
+        // 8-byte aligned from frame_arena_offset plus FRAME_ELEMENTS_OFFSET
+        // @PERF Packed 32-bit tail writes let LLVM emit word stores with no byte-store tail
+        // alongside the guest `-max-store-memset=16` flag
+        unsafe {
+            (&raw mut (*slot).id).write(element.id);
+            (&raw mut (*slot).parent_index).write(element.parent_index);
+            (&raw mut (*slot).layout_flags).write(element.layout_flags);
+            (&raw mut (*slot).text_offset).write(element.text_offset);
+            (&raw mut (*slot).text_len).write(element.text_len);
+            (&raw mut (*slot).width).write(element.width);
+            (&raw mut (*slot).height).write(element.height);
+            (&raw mut (*slot).padding).write(element.padding);
+            (&raw mut (*slot).font_size).write(element.font_size);
+            (&raw mut (*slot).gap).write(element.gap);
+            (&raw mut (*slot).bg_color).write(element.bg_color);
+            (&raw mut (*slot).border_color).write(element.border_color);
+            (&raw mut (*slot).text_color).write(element.text_color);
+            slot.cast::<u32>().add(STYLE_TAIL_WORD).write(tail_style);
+            (&raw mut (*slot).ext_index).write(element.ext_index);
+            slot.cast::<u32>().add(A11Y_TAIL_WORD).write(tail_a11y);
+        }
+        self.low += ELEMENT_BYTES;
+        true
+    }
+
+    #[inline]
+    fn read_element_link(&self, index: u32, count: u32) -> (u32, u32) {
+        debug_assert!(index < count);
+        let slot = locate(self.low - (count - index) * ELEMENT_BYTES).cast::<UiElement>();
+        // @SAFETY The slot of an element written in this frame lies below `low` inside the committed Frame Arena
+        unsafe {
+            (
+                (&raw const (*slot).parent_index).read(),
+                (&raw const (*slot).layout_flags).read(),
+            )
+        }
     }
 
     #[inline]
@@ -664,7 +669,7 @@ impl<const N: usize> Default for TextBuffer<N> {
 /// `WatchEntry::dev_inner_width` and `dev_inner_height`.
 ///
 /// Only `nak_main!` hands one out, borrowed for one call of `render`, so `events`, `watches`, `find_watch`,
-/// `read_input_text`, `submitted_id`, and `sync_text` read the input region the Host wrote for that frame.
+/// `committed_text`, `locale`, `submitted_id`, and `sync_text` read the input region the Host wrote for that frame.
 #[repr(transparent)]
 pub struct Frame(FrameContext);
 
@@ -727,6 +732,32 @@ impl Frame {
     ) -> bool {
         let input = self.read_slider_input(id);
         move_step(&input, id, index, values, evenly, dragged_id)
+    }
+
+    /// Updates `selected` and `is_open` for the `Ui::select` with `id` over `count` labels, returning `true` when the
+    /// selection changes. Clicking the trigger toggles the dropdown, clicking an option selects it and closes the
+    /// dropdown, and an outside press or `Esc` closes it. Call this at the top of `render()`. Returns `false` for `0`
+    /// or `DISABLED_ID`.
+    pub fn update_select(&self, id: u64, count: usize, selected: &mut usize, is_open: &mut bool) -> bool {
+        let clicked_id = self.clicked_id();
+        if id == 0 || id == DISABLED_ID {
+            return false;
+        }
+        if self.is_dismissed(select_list_id(id)) {
+            *is_open = false;
+        }
+        if clicked_id == id {
+            *is_open = !*is_open;
+            return false;
+        }
+        if clicked_id == 0 || !*is_open {
+            return false;
+        }
+        let Some(index) = (0..count).find(|&index| clicked_id == option_id(id, index as u32)) else {
+            return false;
+        };
+        *is_open = false;
+        mem::replace(selected, index) != index
     }
 
     /// The id of the text input where Enter was pressed, or Ctrl+Enter in a text area, since the previous `render()`, or 0.
@@ -814,12 +845,26 @@ impl Frame {
         self.watches().iter().find(|entry| entry.id == id)
     }
 
-    /// Reads a UTF-8 slice from the frame's input region, such as the committed text of a `TextCommittedEvent` or the locale
-    /// of an `EnvironmentEvent`.
+    /// The text of `event` when it is an `EVENT_TEXT_COMMITTED`, valid until `render` returns.
+    #[inline]
+    pub fn committed_text(&self, event: &InputEvent) -> Option<&str> {
+        let text = event.text_committed()?;
+        Some(self.read_input_text(text.text_offset, text.text_len))
+    }
+
+    /// The BCP 47 tag of the language of the computer, such as `en-US`, or `""` when the Host does not know it. It stays
+    /// valid until `render` returns.
+    #[inline]
+    pub fn locale(&self, environment: &EnvironmentEvent) -> &str {
+        self.read_input_text(environment.locale_offset, environment.locale_len)
+    }
+
+    /// Reads a UTF-8 slice from the frame's input region.
     /// Returns an empty string if the range falls outside the input region or holds no whole characters of UTF-8. The slice
     /// stays valid until `render` returns, so `Ui::text` can reference it with no copy.
     // @PERF Out of line, because the check of the UTF-8 inlined into the event loop of DOOM left its Timedemo 0.5 to 7 %
     // slower
+    #[doc(hidden)]
     #[inline(never)]
     pub fn read_input_text(&self, offset: u32, len: u32) -> &str {
         let input_base = self.0.calculate_input_base();
@@ -1107,7 +1152,7 @@ macro_rules! nak_main {
 #[macro_export]
 macro_rules! info {
     ($($arg:tt)*) => {
-        $crate::log::write_args($crate::log::OP_LOG_INFO, format_args!($($arg)*))
+        $crate::log::info(format_args!($($arg)*))
     };
 }
 
@@ -1115,7 +1160,7 @@ macro_rules! info {
 #[macro_export]
 macro_rules! warn {
     ($($arg:tt)*) => {
-        $crate::log::write_args($crate::log::OP_LOG_WARNING, format_args!($($arg)*))
+        $crate::log::warn(format_args!($($arg)*))
     };
 }
 
@@ -1123,7 +1168,7 @@ macro_rules! warn {
 #[macro_export]
 macro_rules! error {
     ($($arg:tt)*) => {
-        $crate::log::write_args($crate::log::OP_LOG_ERROR, format_args!($($arg)*))
+        $crate::log::error(format_args!($($arg)*))
     };
 }
 
@@ -1131,6 +1176,44 @@ struct ArenaWriter {
     start: u32,
     end: u32,
     written: u32,
+}
+
+// Writes `parts` in order without the number formatting of `core::fmt`. One `write_str` takes every kind of part and
+// the digits stay out of line, since the viewer was 0.9 KB larger with a write for each kind
+fn write_parts(out: &mut impl fmt::Write, parts: &[TextPart<'_>]) -> fmt::Result {
+    for part in parts {
+        let mut bytes = [0; SIGNED_DIGITS];
+        out.write_str(match *part {
+            TextPart::Str(text) => text,
+            TextPart::Char(character) => character.encode_utf8(&mut bytes),
+            TextPart::U32(value) => format_number(value, false, &mut bytes),
+            TextPart::I32(value) => format_number(value.unsigned_abs(), value < 0, &mut bytes),
+        })?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "SIGNED_DIGITS holds the ten digits of any u32 and a sign"
+)]
+fn format_number(mut value: u32, is_negative: bool, bytes: &mut [u8; SIGNED_DIGITS]) -> &str {
+    let mut at = SIGNED_DIGITS;
+    loop {
+        at -= 1;
+        bytes[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    if is_negative {
+        at -= 1;
+        bytes[at] = b'-';
+    }
+    // @SAFETY the loop and the sign wrote only ASCII from `at` to the end
+    unsafe { core::str::from_utf8_unchecked(&bytes[at..]) }
 }
 
 impl fmt::Write for ArenaWriter {
@@ -1225,7 +1308,7 @@ fn move_slider<V: Copy + PartialEq>(
     if *dragged_id != 0 && input.pressed_id != *dragged_id {
         let has_release = input.events.iter().filter_map(InputEvent::pointer).any(|pointer| {
             pointer.action == POINTER_ACTION_CANCEL
-                || (pointer.action == POINTER_ACTION_UP && pointer.button == PRIMARY_BUTTON)
+                || (pointer.action == POINTER_ACTION_UP && pointer.button == POINTER_BUTTON_PRIMARY)
         });
         if !has_release {
             *dragged_id = 0;
@@ -1234,11 +1317,11 @@ fn move_slider<V: Copy + PartialEq>(
     for event in input.events {
         if let Some(pointer) = event.pointer() {
             let is_held = (pointer.buttons & POINTER_BUTTON_PRIMARY) != 0;
-            let is_primary_press = pointer.action == POINTER_ACTION_DOWN && pointer.button == PRIMARY_BUTTON;
+            let is_primary_press = pointer.action == POINTER_ACTION_DOWN && pointer.button == POINTER_BUTTON_PRIMARY;
             let ends = match pointer.action {
                 POINTER_ACTION_CANCEL => true,
                 POINTER_ACTION_MOVE => !is_held,
-                POINTER_ACTION_UP => pointer.button == PRIMARY_BUTTON || !is_held,
+                POINTER_ACTION_UP => pointer.button == POINTER_BUTTON_PRIMARY || !is_held,
                 _ => false,
             };
             if is_primary_press && input.clicked_id == id {
@@ -1251,8 +1334,7 @@ fn move_slider<V: Copy + PartialEq>(
                 && *dragged_id == id
                 && let Some(watch) = input.watch
             {
-                let x = pointer.x_subpx.div_euclid(SUBPX_PER_UNIT);
-                *value = read_pointer(x, watch);
+                *value = read_pointer(pointer.x(), watch);
             }
         } else if event.kind == EVENT_KEY_DOWN
             && input.focused_id == id
@@ -1418,6 +1500,34 @@ mod tests {
         });
         assert_eq!(frame.read_input_text(0x3000, 4), "");
     }
+
+    // Catches an option click leaving the list open, selecting the wrong option, or reporting no-op changes, a trigger
+    // click failing to toggle, an out-of-range option click, and `id == 0` matching a frame with no click.
+    #[test]
+    fn update_select_picks_clicked_option_and_reports_only_changes() {
+        const SELECT: u64 = 7;
+        let update = |id: u64, clicked_id: u64, selected: &mut usize, is_open: &mut bool| {
+            let frame = Frame(FrameContext {
+                clicked_id,
+                ..FrameContext::default()
+            });
+            frame.update_select(id, 3, selected, is_open)
+        };
+        let (mut selected, mut is_open) = (0, false);
+        assert!(!update(SELECT, SELECT, &mut selected, &mut is_open) && is_open);
+        assert!(update(SELECT, option_id(SELECT, 2), &mut selected, &mut is_open));
+        assert_eq!((selected, is_open), (2, false));
+        update(SELECT, SELECT, &mut selected, &mut is_open);
+        assert!(!update(SELECT, option_id(SELECT, 2), &mut selected, &mut is_open));
+        assert_eq!((selected, is_open), (2, false));
+        update(SELECT, SELECT, &mut selected, &mut is_open);
+        assert!(!update(SELECT, option_id(SELECT, 3), &mut selected, &mut is_open));
+        assert!(!update(SELECT, 0, &mut selected, &mut is_open) && is_open);
+        assert!(!update(0, 0, &mut selected, &mut is_open) && is_open);
+        update(SELECT, SELECT, &mut selected, &mut is_open);
+        assert_eq!((selected, is_open), (2, false));
+    }
+
     // Catches a slider that loses the last move of its release frame when another slider runs first, a slider hidden
     // during its drag that keeps the drag, a press elsewhere inside one frame that leaves a stale drag moving, and an id
     // of 0 that moves on every pointer event
@@ -1452,7 +1562,7 @@ mod tests {
 
         let release = [
             pointer(POINTER_ACTION_MOVE, 0, held, 750),
-            pointer(POINTER_ACTION_UP, PRIMARY_BUTTON, 0, 750),
+            pointer(POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY, 0, 750),
         ];
         let [mut a, mut b]: [u16; 2] = [500, 100];
         let mut dragged = A;
@@ -1462,7 +1572,7 @@ mod tests {
         assert_eq!(dragged, 0);
 
         let press_on_nothing = [
-            pointer(POINTER_ACTION_DOWN, PRIMARY_BUTTON, held, 200),
+            pointer(POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY, held, 200),
             pointer(POINTER_ACTION_MOVE, 0, held, 300),
         ];
         let mut a: u16 = 500;
@@ -1471,8 +1581,8 @@ mod tests {
         assert_eq!((a, dragged), (500, 0));
 
         let click_elsewhere = [
-            pointer(POINTER_ACTION_DOWN, PRIMARY_BUTTON, held, 200),
-            pointer(POINTER_ACTION_UP, PRIMARY_BUTTON, 0, 200),
+            pointer(POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY, held, 200),
+            pointer(POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY, 0, 200),
         ];
         let mut a: u16 = 500;
         let mut dragged = A;
@@ -1523,7 +1633,7 @@ mod tests {
             focused_id,
             pressed_id: 0,
         };
-        let press_at_110 = [pointer(POINTER_ACTION_DOWN, PRIMARY_BUTTON, held, 110)];
+        let press_at_110 = [pointer(POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY, held, 110)];
         for (evenly, step) in [(false, 2), (true, 1)] {
             let (mut index, mut dragged) = (0, 0);
             let pressed = input(&press_at_110, ZOOM, 0);
@@ -1534,7 +1644,7 @@ mod tests {
         let (mut index, mut dragged) = (0, ZOOM);
         let drag_and_release = [
             pointer(POINTER_ACTION_MOVE, 0, held, 260),
-            pointer(POINTER_ACTION_UP, PRIMARY_BUTTON, 0, 260),
+            pointer(POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY, 0, 260),
             pointer(POINTER_ACTION_MOVE, 0, 0, 10),
         ];
         let released = input(&drag_and_release, 0, 0);

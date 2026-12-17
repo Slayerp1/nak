@@ -525,11 +525,23 @@ impl ScrollStates {
         }
     }
 
-    pub fn clear_offsets(&mut self) {
-        self.by_id.clear();
-        self.kept_ids.clear();
+    /// Drops scroll state for every container except those `records`, the containers of the new frame, flag to keep their
+    /// scroll across route changes, letting their glides continue.
+    pub fn clear_offsets(&mut self, records: &[ScrollContainer]) {
+        let by_id = &mut self.by_id;
+        by_id.retain(|&id, _| has_kept_record(records, id));
+        self.kept_ids.retain(|id| by_id.contains_key(id));
         self.target = None;
         self.advance_epoch();
+    }
+
+    /// Removes from `saved` any container live in `self` that `records`, the containers of the new frame, flag to keep
+    /// its scroll, so Back within the same app leaves it in place while a new View or a route that omitted the container
+    /// still restores it.
+    pub fn drop_kept_offsets(&self, saved: &mut SavedScroll, records: &[ScrollContainer]) {
+        let returns = |id: u64| !(self.by_id.contains_key(&id) && has_kept_record(records, id));
+        saved.offsets.retain(|pair| returns(pair.id));
+        saved.stuck_ids.retain(|&id| returns(id));
     }
 
     /// Arms `target` for the next solve that places, which applies it once its element or its containers are in the frame.
@@ -684,6 +696,10 @@ impl ScrollState {
         }
         has_glide
     }
+}
+
+fn has_kept_record(records: &[ScrollContainer], id: u64) -> bool {
+    records.iter().any(|record| record.id == id && record.keeps_scroll)
 }
 
 fn parse_canonical_u32(digits: &[u8]) -> Option<u32> {

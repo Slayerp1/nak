@@ -3,7 +3,7 @@
 
 use nak_sdk::{
     Frame, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY,
-    Paint, SUBPX_PER_UNIT, Style, Tone, Ui, Variant, child_id, id, nak_main, with_alpha,
+    Paint, Style, Tone, Ui, Variant, child_id, id, nak_main, with_alpha,
 };
 
 const PAGE: u8 = 1;
@@ -193,8 +193,7 @@ fn apply_drag(frame: &Frame, app: &mut App) {
         let Some(pointer) = event.pointer() else {
             continue;
         };
-        let x = pointer.x_subpx / SUBPX_PER_UNIT;
-        let y = pointer.y_subpx / SUBPX_PER_UNIT;
+        let [x, y] = [pointer.x(), pointer.y()];
         match pointer.action {
             POINTER_ACTION_DOWN => {
                 if let Some(start_w) = read_handle_width(app, frame.clicked_id()) {
@@ -459,7 +458,7 @@ fn write_card(ui: &mut Ui) {
             .cq_radius(4, 12)
             .fit_fill()
             .pixelated();
-        ui.pixels(shot, &SHOT_PIXELS, SHOT_WIDTH, SHOT_HEIGHT);
+        ui.pixels(shot, &SHOT_PIXELS, SHOT_WIDTH, SHOT_HEIGHT, "");
         let body = Style::new().expand_w().cq_pad_xy([4, 10], [2, 8]).cq_gap(4, 10);
         ui.container(body, |ui| {
             let head = Style::new().wrap().expand_w().space_between().center_cross().gap(6);

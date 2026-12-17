@@ -3,8 +3,8 @@
 
 use nak_sdk::{
     ButtonState, Cursor, DISABLED_ID, Frame, ICON_FONT_SIZE, POINTER_ACTION_DOWN, POINTER_BUTTON_SECONDARY, Paint,
-    SUBPX_PER_UNIT, ScrollAlign, Style, TextBuffer, Tone, Ui, Variant, VirtualList, VirtualRows, hex, icon, icon_text,
-    id, item_id, item_index, nak_main, oklch, option_id, rgb, select_list_id, to_pixel,
+    ScrollAlign, Style, TextBuffer, Tone, Ui, Variant, VirtualList, VirtualRows, hex, icon, id, item_id, item_index,
+    nak_main, oklch, rgb, to_pixel,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -388,7 +388,7 @@ struct App {
 
     modal_open          : bool,
     menu_open           : bool,
-    view_choice         : u32,
+    view_choice         : usize,
     view_select_open    : bool,
     actions_open        : bool,
     context_point       : Option<[i32; 2]>,
@@ -431,6 +431,12 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     // === Step 1. Read frame input and update app state ===
     let tick = (frame.timestamp_us() / ANIMATION_STEP_US) as u32;
     apply_dismissals(frame, app);
+    frame.update_select(
+        VIEW_SELECT,
+        VIEW_LABELS.len(),
+        &mut app.view_choice,
+        &mut app.view_select_open,
+    );
     apply_click(app, frame.clicked_id(), tick);
     open_context_menu(frame, app);
     frame.update_slider(SLIDER, &mut app.slider_permille, &mut app.dragged_slider);
@@ -523,9 +529,6 @@ fn apply_dismissals(frame: &Frame, app: &mut App) {
     if frame.is_dismissed(MODAL_BACKDROP) {
         app.modal_open = false;
     }
-    if frame.is_dismissed(select_list_id(VIEW_SELECT)) {
-        app.view_select_open = false;
-    }
     if frame.is_dismissed(ACTIONS_MENU) {
         app.actions_open = false;
     }
@@ -543,13 +546,10 @@ fn open_context_menu(frame: &Frame, app: &mut App) {
         return;
     };
     for pointer in frame.events().iter().filter_map(|event| event.pointer()) {
-        let point = [pointer.x_subpx, pointer.y_subpx].map(|subpx| subpx / SUBPX_PER_UNIT);
+        let point = [pointer.x(), pointer.y()];
         let is_inside = (area.x..area.x + area.width as i32).contains(&point[0])
             && (area.y..area.y + area.height as i32).contains(&point[1]);
-        if pointer.action == POINTER_ACTION_DOWN
-            && pointer.button == POINTER_BUTTON_SECONDARY.trailing_zeros() as u8 + 1
-            && is_inside
-        {
+        if pointer.action == POINTER_ACTION_DOWN && pointer.button == POINTER_BUTTON_SECONDARY && is_inside {
             app.context_point = Some(point);
         }
     }
@@ -580,9 +580,8 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
             app.modal_open = true;
             app.menu_open = false;
         }
-        CLOSE_MODAL | MODAL_BACKDROP => app.modal_open = false,
+        CLOSE_MODAL => app.modal_open = false,
         MENU => app.menu_open = !app.menu_open,
-        VIEW_SELECT => app.view_select_open = !app.view_select_open,
         ACTIONS => app.actions_open = !app.actions_open,
         NEW_MESSAGE => app.chat_messages += 1,
         LOAD_OLDER => app.older_messages += OLDER_MESSAGES_STEP,
@@ -615,12 +614,6 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
                 && size < SIZE_LABELS.len() as u32
             {
                 app.size = size;
-            }
-            if let Some(choice) =
-                (0..VIEW_LABELS.len() as u32).find(|&index| clicked_id == option_id(VIEW_SELECT, index))
-            {
-                app.view_choice = choice;
-                app.view_select_open = false;
             }
             if let Some(action) = item_index(clicked_id, ACTION_ID_NAME)
                 && action < ACTION_LABELS.len() as u32
@@ -786,8 +779,7 @@ fn write_widget_cards(ui: &mut Ui, app: &App, route: &str) {
 
 fn write_popups(ui: &mut Ui, app: &App) {
     ui.row(Style::new().center_cross().gap(8), |ui| {
-        let choice = app.view_choice as usize;
-        ui.select(VIEW_SELECT, &VIEW_LABELS, choice, app.view_select_open);
+        ui.select(VIEW_SELECT, &VIEW_LABELS, app.view_choice, app.view_select_open);
         ui.tooltip("List layout");
         ui.button(ACTIONS, "Actions", Variant::Secondary);
         if app.actions_open {
@@ -823,20 +815,28 @@ fn write_links(ui: &mut Ui, route: &str) {
         ui.text(Style::new(), "Route: ");
         ui.text(Style::new().expand_w().tooltip_when_cut(), route);
     });
-    ui.link_to(OPEN_GALLERY, "Open the Gallery tab", "/gallery");
-    ui.link_to(BACK_TO_ALL, "Back to All", "/");
-    ui.link_to(LOAD_FROM_ROOT, "Load this app from the server root", "nak:/showcase");
+    let link = Style::new();
+    ui.link_to(OPEN_GALLERY, link, "Open the Gallery tab", "/gallery");
+    ui.link_to(BACK_TO_ALL, link, "Back to All", "/");
+    ui.link_to(
+        LOAD_FROM_ROOT,
+        link,
+        "Load this app from the server root",
+        "nak:/showcase",
+    );
     ui.link_to(
         OPEN_RUST_LANG,
+        link,
         "Open rust-lang.org in your browser",
         "https://www.rust-lang.org",
     );
     ui.link_to(
         WRITE_EMAIL,
+        link,
         "Write an email to someone@example.org",
         "mailto:someone@example.org?subject=Hello%20from%20NAK",
     );
-    ui.link_to(JUMP_TO_GALLERY, "Jump to the Gallery section", "/#gallery");
+    ui.link_to(JUMP_TO_GALLERY, link, "Jump to the Gallery section", "/#gallery");
 }
 
 fn write_action_items(ui: &mut Ui) {
@@ -883,12 +883,12 @@ fn write_disclosure(ui: &mut Ui, app: &App) {
             note,
             "A press on the header, or Enter or Space on it, opens and closes this part.",
         );
-        ui.link(LINK, "Count a press");
+        ui.link(LINK, Style::new(), "Count a press");
         ui.text(
             Style::new().w(LINK_PRESSES_TEXT_WIDTH),
             ("link presses: ", app.link_presses),
         );
-        ui.link(DISABLED_ID, "Disabled link");
+        ui.link(DISABLED_ID, Style::new(), "Disabled link");
     });
 }
 
@@ -1007,7 +1007,7 @@ fn write_adaptive_toolbar(ui: &mut Ui) {
             let id = item_id(TOOLBAR_ID_NAME, index as u32);
             let button = ui.style_button(id, Variant::Ghost).gap(6);
             ui.row(button, |ui| {
-                ui.text(Style::new().font_size(ICON_FONT_SIZE), icon_text(icon));
+                ui.text(Style::new().font_size(ICON_FONT_SIZE), icon);
                 ui.text(Style::new().optional(), label);
             });
         }
@@ -1102,7 +1102,7 @@ fn write_picture(ui: &mut Ui) {
             .h(PICTURE_HEIGHT * PICTURE_SCALE)
             .fit_fill()
             .pixelated();
-        ui.pixels(picture, &PICTURE_IMAGE, PICTURE_WIDTH, PICTURE_HEIGHT);
+        ui.pixels(picture, &PICTURE_IMAGE, PICTURE_WIDTH, PICTURE_HEIGHT, "");
     });
 }
 
@@ -1117,13 +1117,17 @@ fn write_gallery(ui: &mut Ui, app: &App) {
         ui.container(row, |ui| {
             let mark_id = |index| item_id(MARK_ID_NAME, index);
             let on_card = square.id(mark_id(0));
-            write_captioned(ui, "on the card", |ui| ui.image_bytes(on_card, NAK_MARK));
+            write_captioned(ui, "on the card", |ui| {
+                ui.image_bytes(on_card, NAK_MARK, "The nak mark")
+            });
             let on_primary = square.bg(theme.primary).id(mark_id(1));
-            write_captioned(ui, "bg primary", |ui| ui.image_bytes(on_primary, NAK_MARK));
+            write_captioned(ui, "bg primary", |ui| {
+                ui.image_bytes(on_primary, NAK_MARK, "The nak mark")
+            });
             let faded = square.opacity(MARK_OPACITY).id(mark_id(2));
             write_captioned(ui, "opacity 128 on active", |ui| {
                 let backdrop = Style::new().bg(theme.surface_active);
-                ui.container(backdrop, |ui| ui.image_bytes(faded, NAK_MARK));
+                ui.container(backdrop, |ui| ui.image_bytes(faded, NAK_MARK, "The nak mark"));
             });
         });
         ui.text(title, "Fit");
@@ -1140,7 +1144,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             ];
             let captions = ["contain", "cover", "fill", "scale down", "none"];
             for (index, (fit, caption)) in (0..).zip(fits.into_iter().zip(captions)) {
-                write_captioned(ui, caption, |ui| ui.image_bytes(fit.id(fit_id(index)), photo));
+                write_captioned(ui, caption, |ui| ui.image_bytes(fit.id(fit_id(index)), photo, ""));
             }
         });
         ui.text(Style::new().wrap().expand_w(), FIT_NOTE);
@@ -1150,7 +1154,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             let captions = ["contain", "scale down", "none"];
             for (index, (mark, caption)) in (0..).zip(small_marks.into_iter().zip(captions)) {
                 let mark = mark.id(small_mark_id(index));
-                write_captioned(ui, caption, |ui| ui.image_bytes(mark, SMALL_MARK));
+                write_captioned(ui, caption, |ui| ui.image_bytes(mark, SMALL_MARK, ""));
             }
         });
         ui.container(row, |ui| {
@@ -1160,7 +1164,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             let captions = ["linear", "pixelated"];
             for (index, (sampling, caption)) in (0..).zip(samplings.into_iter().zip(captions)) {
                 let sampling = sampling.id(item_id(SAMPLING_ID_NAME, index));
-                write_captioned(ui, caption, |ui| ui.pixels(sampling, &SAMPLING_PICTURE, w, h));
+                write_captioned(ui, caption, |ui| ui.pixels(sampling, &SAMPLING_PICTURE, w, h, ""));
             }
             let framed = square
                 .bg(theme.bg)
@@ -1168,7 +1172,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
                 .border(theme.primary, FRAME_BORDER);
             let framed = framed.radius(FRAME_RADIUS).fit_cover().id(FRAMED);
             let photo = PHOTOS[FRAMED_PHOTO].bytes;
-            write_captioned(ui, "shadow, border, radius", |ui| ui.image_bytes(framed, photo));
+            write_captioned(ui, "shadow, border, radius", |ui| ui.image_bytes(framed, photo, ""));
         });
         ui.text(title, "Viewer");
         let selected = &PHOTOS[app.photo as usize];
@@ -1178,7 +1182,7 @@ fn write_gallery(ui: &mut Ui, app: &App) {
             .min_h(VIEWER_MIN_HEIGHT)
             .max_h(VIEWER_MAX_HEIGHT);
         let viewer = viewer.border(theme.border, 1).radius(PHOTO_RADIUS).id(VIEWER);
-        ui.image_bytes(viewer.fit_contain(), selected.bytes);
+        ui.image_bytes(viewer.fit_contain(), selected.bytes, ("Photo ", app.photo + 1));
         let controls = Style::new().expand_w().center_main().center_cross();
         ui.row(controls.gap(12), |ui| {
             ui.button(PHOTO_PREVIOUS, "Previous", Variant::Secondary);
@@ -1201,7 +1205,9 @@ fn write_gallery(ui: &mut Ui, app: &App) {
                 } else {
                     thumbnail
                 };
-                write_captioned(ui, photo.format, |ui| ui.image_bytes(thumbnail, photo.bytes));
+                write_captioned(ui, photo.format, |ui| {
+                    ui.image_bytes(thumbnail, photo.bytes, ("Photo ", index + 1))
+                });
             }
         });
     });
@@ -1238,7 +1244,7 @@ fn write_canvas(frame: &Frame, ui: &mut Ui, app: &mut App) {
             .expand_w()
             .h(CANVAS_HEIGHT);
         let canvas = canvas.max_w(MAX_CANVAS_WIDTH).fit_fill().pixelated();
-        ui.pixels(canvas, &app.canvas[..usize::from(w) * usize::from(h)], w, h);
+        ui.pixels(canvas, &app.canvas[..usize::from(w) * usize::from(h)], w, h, "");
     });
 }
 

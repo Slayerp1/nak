@@ -54,4 +54,4 @@ cargo run --release -p nak-host -- showcase.nak
 
 ## Internal Fixtures
 
-[`fixtures/`](fixtures) holds internal test, gate, and benchmark guests (`app_mode`, `crash`, `hang`, `paragraph`, `pictures`, `plain_rust`, `requests`, `stress`). They are part of this Cargo workspace for `nak-host` and `nak-pack` tests, and are excluded from release guest archives.
+[`fixtures/`](fixtures) holds internal test, gate, and benchmark guests (`app_mode`, `crash`, `hang`, `menu`, `paragraph`, `pictures`, `plain_rust`, `requests`, `stress`). They are part of this Cargo workspace for `nak-host` and `nak-pack` tests, and are excluded from release guest archives.

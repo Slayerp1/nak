@@ -39,7 +39,7 @@ fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
 
 // The note is read whole as a `Query` and again as a `Stream` that fits its first chunk
 fn show_assets(ui: &mut Ui, app: &mut App) {
-    ui.image_path(Style::new(), PICTURE_PATH);
+    ui.image_path(Style::new(), PICTURE_PATH, "");
     app.note.fetch(ui, NOTE_PATH);
     match (app.note.data(), app.note.error()) {
         (Some(note), _) => {

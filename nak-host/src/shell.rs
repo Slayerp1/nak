@@ -73,8 +73,9 @@ use nak_abi::element::{
     DISABLED_ID, ROLE_LINK, ROLE_SLIDER,
 };
 use nak_abi::event::{
-    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_KIND_MOUSE,
-    PointerEvent, SUBPX_PER_UNIT,
+    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK,
+    POINTER_BUTTON_FORWARD, POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY,
+    POINTER_KIND_MOUSE, PointerEvent, SUBPX_PER_UNIT,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_TEXT_EDITED,
@@ -5074,7 +5075,8 @@ impl Shell {
         let solver = self.view(index).solver();
         let hot_index = solver.find_hot_index(pointer_x, pointer_y);
         let PressDismissals { layers, delivers } = solver.find_press_dismissals(hot_index);
-        if !layers.is_empty() {
+        // A page of the Host keeps its layers, since only a guest reads the dismissal
+        if !layers.is_empty() && self.view(index).accepts_guest_input() {
             self.leave_closed_layers(index, &layers);
             let ids = layers.iter().map(|layer| layer.id);
             self.view_mut(index).input.queue.push_dismissed(ids);
@@ -5998,7 +6000,7 @@ impl Shell {
 
     // The guest that saw a button go down sees it go up, so a press that began in a View ends there
     fn send_pointer_button(&mut self, index: usize, button: MouseButton, is_pressed: bool) -> bool {
-        let Some((bit, number)) = find_pointer_button(button) else {
+        let Some(bit) = find_pointer_button(button) else {
             return false;
         };
         if is_pressed {
@@ -6009,7 +6011,7 @@ impl Shell {
             }
             self.input.pointer_guest_view = Some(index);
             self.input.pointer_buttons |= bit;
-            self.send_pointer_event(index, POINTER_ACTION_DOWN, number, [0, 0]);
+            self.send_pointer_event(index, POINTER_ACTION_DOWN, bit, [0, 0]);
             self.view_mut(index).input.has_push_activation = true;
             return true;
         }
@@ -6017,7 +6019,7 @@ impl Shell {
     }
 
     fn release_guest_button(&mut self, button: MouseButton) -> bool {
-        let Some((bit, number)) = find_pointer_button(button) else {
+        let Some(bit) = find_pointer_button(button) else {
             return false;
         };
         let Some(index) = self.input.pointer_guest_view else {
@@ -6027,7 +6029,7 @@ impl Shell {
             return false;
         }
         self.input.pointer_buttons &= !bit;
-        self.send_pointer_event(index, POINTER_ACTION_UP, number, [0, 0]);
+        self.send_pointer_event(index, POINTER_ACTION_UP, bit, [0, 0]);
         if self.input.pointer_buttons == 0 {
             self.input.pointer_guest_view = None;
         }
@@ -6398,16 +6400,15 @@ struct ViewDispatch {
     defers_render: bool,
 }
 
-fn find_pointer_button(button: MouseButton) -> Option<(u8, u8)> {
-    let number = match button {
-        MouseButton::Left => 1,
-        MouseButton::Right => 2,
-        MouseButton::Middle => 3,
-        MouseButton::Back => 4,
-        MouseButton::Forward => 5,
-        MouseButton::Other(_) => return None,
-    };
-    Some((1 << (number - 1), number))
+fn find_pointer_button(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(POINTER_BUTTON_PRIMARY),
+        MouseButton::Right => Some(POINTER_BUTTON_SECONDARY),
+        MouseButton::Middle => Some(POINTER_BUTTON_MIDDLE),
+        MouseButton::Back => Some(POINTER_BUTTON_BACK),
+        MouseButton::Forward => Some(POINTER_BUTTON_FORWARD),
+        MouseButton::Other(_) => None,
+    }
 }
 
 // The margin pictures of the Views enter one of each View in turn from `first`, nearest first inside a View, so the

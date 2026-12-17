@@ -1,11 +1,12 @@
 //! Lines an app writes to the `Console` tab of DevTools, where they sit beside the lines of the Host.
 //!
-//! [`info`], [`warn`] and [`error`] take a `&str`, and the [`info!`](crate::info), [`warn!`](crate::warn) and
-//! [`error!`](crate::error) macros take the arguments of `format!`. Each call copies its text, so the text may live on
-//! the stack. A frame holds up to 32 lines and 8 KB of text, a line holds up to `MAX_LOG_BYTES` bytes and is cut at a
-//! character boundary past that, and an empty line is skipped. Lines past those limits are dropped, a log call made
-//! while the arguments of another one are formatted is dropped too, and the frame ends with a warning that counts them.
-//! The Host turns control, BiDi, separator, private-use, and invisible formatting characters into spaces.
+//! [`info`], [`warn`] and [`error`] take any `TextSource`, such as `("loaded ", count)`, and the
+//! [`info!`](crate::info), [`warn!`](crate::warn) and [`error!`](crate::error) macros take the arguments of `format!`.
+//! Each call copies its text, so the text may live on the stack. A frame holds up to 32 lines and 8 KB of text, a line
+//! holds up to `MAX_LOG_BYTES` bytes and is cut at a character boundary past that, and an empty line is skipped. Lines
+//! past those limits are dropped, a log call made while the arguments of another one are formatted is dropped too, and
+//! the frame ends with a warning that counts them. The Host turns control, BiDi, separator, private-use, and invisible
+//! formatting characters into spaces.
 //!
 //! `nak --log-stderr <app>` also writes the lines to the terminal. When the app panics, the lines its last frame wrote
 //! reach the `Console` too, followed by the error line `the app panicked`.
@@ -14,14 +15,13 @@ use core::fmt;
 use core::mem;
 use core::ptr;
 
+use nak_abi::element::UiElement;
 use nak_abi::frame::FrameContext;
-use nak_abi::queue::{MAX_LOG_BYTES, Sqe};
-#[doc(hidden)]
-pub use nak_abi::queue::{OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING};
+use nak_abi::queue::{MAX_LOG_BYTES, OP_LOG_ERROR, OP_LOG_INFO, OP_LOG_WARNING, Sqe};
 use nak_abi::wire::MAX_ROUTE_BYTES;
-use nak_ui::U32_DIGITS;
+use nak_ui::{TextPart, TextSink, TextSource};
 
-use crate::net;
+use crate::{SIGNED_DIGITS, format_number, net, write_parts};
 
 pub(crate) const MAX_LOG_BYTES_PER_FRAME: u32 = (LOG_TEXT_BYTES + DROPPED_NOTE_BYTES) as u32;
 const MAX_LOG_LINES: u32 = 32;
@@ -41,32 +41,18 @@ static mut PANIC_SQE: Sqe = unsafe { mem::zeroed() };
 pub(crate) static mut FRAME_CONTEXT: *mut FrameContext = ptr::null_mut();
 
 /// Writes `text` to the `Console` as information.
-pub fn info(text: &str) {
-    write_line(OP_LOG_INFO, |line| {
-        line.push(text);
-    });
+pub fn info(text: impl TextSource) {
+    write_text(OP_LOG_INFO, text);
 }
 
 /// Writes `text` to the `Console` as a warning.
-pub fn warn(text: &str) {
-    write_line(OP_LOG_WARNING, |line| {
-        line.push(text);
-    });
+pub fn warn(text: impl TextSource) {
+    write_text(OP_LOG_WARNING, text);
 }
 
 /// Writes `text` to the `Console` as an error.
-pub fn error(text: &str) {
-    write_line(OP_LOG_ERROR, |line| {
-        line.push(text);
-    });
-}
-
-/// Writes the line of `args` with the op `op`, for the macros.
-#[doc(hidden)]
-pub fn write_args(op: u16, args: fmt::Arguments<'_>) {
-    write_line(op, |line| {
-        let _ = fmt::write(line, args);
-    });
+pub fn error(text: impl TextSource) {
+    write_text(OP_LOG_ERROR, text);
 }
 
 /// Adds the warning that counts dropped lines and an error line after the lines of the frame, and points the
@@ -115,12 +101,10 @@ pub(crate) fn finish_frame() {
     }
 }
 
-// The line writer keeps `core::fmt` out of a guest that navigates, and the line ends on text so a cut sets `is_cut`
-pub(crate) fn warn_refused_route(len: usize) {
+// The line writer keeps `core::fmt` out of guests that navigate.
+pub(crate) fn warn_refused_route() {
     write_line(OP_LOG_WARNING, |line| {
-        line.push("skipped a route of ");
-        line.push_u32(len as u32);
-        line.push(" bytes, outside 1 to ");
+        line.push("skipped a route outside 1 to ");
         line.push_u32(MAX_ROUTE_BYTES as u32);
         line.push(" bytes");
     });
@@ -138,6 +122,12 @@ pub(crate) fn reset_statics() {
     }
 }
 
+fn write_text(op: u16, text: impl TextSource) {
+    write_line(op, |line| {
+        text.write_into(line, &mut UiElement::default());
+    });
+}
+
 // Once the frame is full, a line runs its writer with a room of 0 bytes, so an empty line stays uncounted and any other
 // line counts as dropped. A call made while the arguments of another call are formatted gets a room of 0 bytes too,
 // since both would write at the same place of `LOG_TEXT`
@@ -153,12 +143,7 @@ fn write_line(op: u16, write: impl FnOnce(&mut LineWriter)) {
         } else {
             0
         };
-        let mut line = LineWriter {
-            start: (&raw mut LOG_TEXT).cast::<u8>().add(used),
-            len: 0,
-            cap,
-            is_cut: false,
-        };
+        let mut line = LineWriter::new((&raw mut LOG_TEXT).cast::<u8>().add(used), cap);
         if has_place {
             (&raw mut IS_WRITING).write(true);
         }
@@ -193,12 +178,7 @@ fn take_dropped_note() -> Option<Sqe> {
             return None;
         }
         (&raw mut LOG_DROPPED).write(0);
-        let mut note = LineWriter {
-            start: (&raw mut DROPPED_NOTE).cast::<u8>(),
-            len: 0,
-            cap: DROPPED_NOTE_BYTES,
-            is_cut: false,
-        };
+        let mut note = LineWriter::new((&raw mut DROPPED_NOTE).cast::<u8>(), DROPPED_NOTE_BYTES);
         note.push_u32(dropped);
         note.push(" more log line");
         if dropped > 1 {
@@ -214,7 +194,7 @@ fn take_dropped_note() -> Option<Sqe> {
     }
 }
 
-struct LineWriter {
+pub(crate) struct LineWriter {
     start: *mut u8,
     len: usize,
     cap: usize,
@@ -222,39 +202,52 @@ struct LineWriter {
 }
 
 impl LineWriter {
+    /// # Safety
+    ///
+    /// The `cap` bytes at `start` lie in a static, and only this writer reaches them while it lives.
+    pub(crate) unsafe fn new(start: *mut u8, cap: usize) -> Self {
+        Self {
+            start,
+            len: 0,
+            cap,
+            is_cut: false,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     fn push(&mut self, text: &str) -> bool {
         let room = self.cap - self.len;
         let mut cut = text.len().min(room);
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
-        #[expect(clippy::indexing_slicing, reason = "cut is at most text.len()")]
-        self.push_bytes(&text.as_bytes()[..cut]);
+        // @SAFETY `cut` bytes fit the `cap - len` free bytes after `start + len`, and `text` lies outside the statics a
+        // writer fills
+        unsafe { ptr::copy_nonoverlapping(text.as_ptr(), self.start.add(self.len), cut) };
+        self.len += cut;
         self.is_cut |= cut < text.len();
         cut == text.len()
     }
 
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        let cut = bytes.len().min(self.cap - self.len);
-        // @SAFETY `cut` bytes fit the `cap - len` free bytes after `start + len`, and `bytes` lies outside the statics
-        // a writer fills
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.start.add(self.len), cut) };
-        self.len += cut;
+    fn push_u32(&mut self, value: u32) {
+        self.push(format_number(value, false, &mut [0; SIGNED_DIGITS]));
+    }
+}
+
+impl TextSink for LineWriter {
+    fn borrow_text(&mut self, _element: &mut UiElement, text: &str) -> bool {
+        self.push(text)
     }
 
-    #[expect(clippy::indexing_slicing, reason = "U32_DIGITS holds the ten digits of any u32")]
-    fn push_u32(&mut self, mut value: u32) {
-        let mut digits = [0; U32_DIGITS];
-        let mut at = U32_DIGITS;
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        self.push_bytes(&digits[at..]);
+    fn write_text_fmt(&mut self, _element: &mut UiElement, args: fmt::Arguments<'_>) -> bool {
+        fmt::write(self, args).is_ok()
+    }
+
+    fn write_text_parts(&mut self, _element: &mut UiElement, parts: &[TextPart<'_>]) -> bool {
+        write_parts(self, parts).is_ok()
     }
 }
 

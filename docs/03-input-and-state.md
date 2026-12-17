@@ -26,11 +26,11 @@ if frame.submitted_id() == NAME || frame.clicked_id() == SUBMIT {
 
 - **Keyboard navigation:** `Tab`, `Enter`, and `Space` move across and activate interactive controls automatically. Inside `ui.style_choice_group()` or `Style::radio_group()`, `Tab` stops once on the selected item and arrow keys cycle choices.
 - **Text fields and areas:** store `TextBuffer<N>` in `App` and pass `&mut app.name` to `ui.text_field` or `ui.text_area` (for password masking or custom styles, use `ui.text_input(ui.style_text_field(ID).password(), &mut buf, "...")`, with built-in `Ctrl+Z`/`Ctrl+Y` undo). The Host sends text splices during typing (delivered before an `Enter` submission), and the SDK applies them when the field is emitted or when you call `frame.sync_text(ID, &mut app.filter)` at the top of `render()` before reading the buffer (such as live filtering).
-- **Tooltips and top-layer popups:** call `ui.tooltip("Save")` right after a widget (or first inside a container) for Host-managed hover/focus tooltips, and `tooltip_when_cut()` (which already enables `ellipsis()`) for truncated text. `ui.popover`, `ui.dropdown`, `ui.select`, `ui.context_menu`, and `ui.modal` render in the top layer with automatic clamping and dismissal via outside click or `Esc` (`frame.is_dismissed(ID)`, using `select_list_id(id)` for `ui.select`). For `ui.modal`, clicking the backdrop arrives as `frame.clicked_id() == backdrop_id` while `Esc` sets `frame.is_dismissed(backdrop_id)`.
+- **Tooltips and top-layer popups:** call `ui.tooltip("Save")` right after a widget (or first inside a container) for Host-managed hover/focus tooltips, and `tooltip_when_cut()` (which already enables `ellipsis()`) for truncated text. `ui.popover`, `ui.dropdown`, `ui.select`, `ui.context_menu`, and `ui.modal` render in the top layer with automatic clamping and dismissal via outside click or `Esc` (`frame.is_dismissed(ID)`, where pressing a `ui.modal` backdrop counts as an outside click). `frame.update_select(ID, LABELS.len(), &mut app.choice, &mut app.is_open)` opens and closes a `ui.select` and updates the selection.
 
 ## Drag Handles
 
-Add `Style::draggable()` (or use `ui.resize_edge_x`, `ui.resize_edge_y`, `ui.resize_corner`) to capture pointer moves, releases, and cancels without triggering text selection. Drain `frame.events()` for `event.pointer()` and read `pointer.x_subpx / SUBPX_PER_UNIT` and `pointer.action` (`POINTER_ACTION_DOWN`, `POINTER_ACTION_MOVE`, `POINTER_ACTION_UP`, `POINTER_ACTION_CANCEL`), as shown in [`guests/fluid`](../guests/fluid/src/main.rs).
+Add `Style::draggable()` (or use `ui.resize_edge_x`, `ui.resize_edge_y`, `ui.resize_corner`) to capture pointer moves, releases, and cancels without triggering text selection. Drain `frame.events()` for `event.pointer()` and read `pointer.x()`, `pointer.y()` and `pointer.action` (`POINTER_ACTION_DOWN`, `POINTER_ACTION_MOVE`, `POINTER_ACTION_UP`, `POINTER_ACTION_CANCEL`), as shown in [`guests/fluid`](../guests/fluid/src/main.rs).
 
 ## Animations and Scheduled Wakes
 
@@ -61,7 +61,8 @@ For page structure:
 
 - `ui.heading(style, 2, "Install")` marks text as a heading (levels 1 to 6), and `ui.paragraph(style.heading(2), ...)` marks a heading that contains inline links or code. The level does not change the font, so `style` still controls size and weight. Adding an `id` makes the heading a target for `#fragment` links.
 - `Style::role` takes a `Role` for tables, rows, lists, list items, quotes, and code. Interactive controls such as links and buttons keep their own role if `heading` or `role` is also applied, so clicks and `Tab` focus keep working. For a linked heading, place the link inside `ui.paragraph(style.heading(2), ...)`.
-- `Style::dir_auto()` lets text determine its writing direction, and `Style::dir_ltr()` keeps code left-to-right. The Host currently lays out all text left-to-right.
+- `Style::expanded(is_open)` marks a custom disclosure control that toggles another part of the page. `ui.select` and `ui.disclosure` set it automatically.
+- The last argument of every image call describes the image (`alt`), with `""` marking a decorative image.
 
 ---
 

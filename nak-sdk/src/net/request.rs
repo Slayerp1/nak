@@ -7,8 +7,9 @@ use nak_abi::route::write_percent_encoded;
 use nak_abi::wire::{
     MAX_ROUTE_BYTES, MAX_SQE_META_BYTES, MAX_SQE_META_PAIRS, TRANSPORT_ERR_INVALID_ARG, TRANSPORT_ERR_OUT_OF_MEMORY,
 };
+use nak_ui::TextPart;
 
-use crate::{ArenaSink, ArenaWriter, locate};
+use crate::{ArenaSink, ArenaWriter, locate, write_parts};
 
 /// Slot hash of a request that broke a rule of length or count, below every hash of a written request.
 pub(super) const INVALID_REQUEST_HASH: u64 = 1;
@@ -20,9 +21,9 @@ const FNV64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Starts building a [`Request`] for `path` (an in-app route starting with `'/'`, up to 4096 bytes with query and
-/// fragment), accepting a `&str` or `format_args!`. When using `format_args!`, pass `req(...)` inline to `fetch`,
-/// `send`, or `open` rather than binding it to a `let` variable (the temporary `Arguments` borrows only for the
-/// statement).
+/// fragment), accepting a `&str`, a tuple of two to four parts such as `("/live/", photo)`, or `format_args!`. The
+/// temporary `Arguments` of `format_args!` borrows only for its statement, so pass that `req(...)` inline to `fetch`,
+/// `send`, or `open`.
 pub fn req<'a>(path: impl PathSource<'a>) -> Request<'a> {
     Request {
         path: path.into_path(),
@@ -179,6 +180,7 @@ impl<'a> Request<'a> {
         match self.path {
             Path::Text(text) => writer.write_str(text)?,
             Path::Format(args) => writer.write_fmt(args)?,
+            Path::Parts(parts) => write_parts(writer, &parts)?,
         }
         if self.param_count == 0 {
             return Ok(());
@@ -227,19 +229,13 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Converts a `&str`, `format_args!`, or [`Request`] into a [`Request`] for `fetch`, `fetch_swr`, `send`, and `open`.
+/// Converts the path that [`req`] takes or a [`Request`] into a [`Request`] for `fetch`, `fetch_swr`, `send`, and `open`.
 pub trait IntoRequest<'a> {
     /// Builds the [`Request`].
     fn into_request(self) -> Request<'a>;
 }
 
-impl<'a> IntoRequest<'a> for &'a str {
-    fn into_request(self) -> Request<'a> {
-        req(self)
-    }
-}
-
-impl<'a> IntoRequest<'a> for fmt::Arguments<'a> {
+impl<'a, P: PathSource<'a>> IntoRequest<'a> for P {
     fn into_request(self) -> Request<'a> {
         req(self)
     }
@@ -251,7 +247,7 @@ impl<'a> IntoRequest<'a> for Request<'a> {
     }
 }
 
-/// Path input accepted by [`req`] (`&str` or `format_args!`).
+/// Path input accepted by [`req`] (`&str`, `format_args!`, or a tuple of two to four parts).
 pub trait PathSource<'a> {
     #[doc(hidden)]
     fn into_path(self) -> Path<'a>;
@@ -269,11 +265,36 @@ impl<'a> PathSource<'a> for fmt::Arguments<'a> {
     }
 }
 
+impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>> PathSource<'a> for (A, B) {
+    fn into_path(self) -> Path<'a> {
+        (self.0, self.1, "", "").into_path()
+    }
+}
+
+impl<'a, A: Into<TextPart<'a>>, B: Into<TextPart<'a>>, C: Into<TextPart<'a>>> PathSource<'a> for (A, B, C) {
+    fn into_path(self) -> Path<'a> {
+        (self.0, self.1, self.2, "").into_path()
+    }
+}
+
+impl<'a, A, B, C, D> PathSource<'a> for (A, B, C, D)
+where
+    A: Into<TextPart<'a>>,
+    B: Into<TextPart<'a>>,
+    C: Into<TextPart<'a>>,
+    D: Into<TextPart<'a>>,
+{
+    fn into_path(self) -> Path<'a> {
+        Path::Parts([self.0.into(), self.1.into(), self.2.into(), self.3.into()])
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub enum Path<'a> {
     Text(&'a str),
     Format(fmt::Arguments<'a>),
+    Parts([TextPart<'a>; 4]),
 }
 
 /// Arena offsets and non-reserved hash (`> 2`) of a serialized request.

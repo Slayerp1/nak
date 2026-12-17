@@ -63,20 +63,20 @@ use crate::view::{
     calculate_hot_frame_instructions, create_instance,
 };
 use nak_abi::element::{
-    A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TOGGLED, ALIGN_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK,
-    ALIGN_SIDE_RIGHT, ANCHOR_CENTER_BLOCK, BORDER_BOTTOM, BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_ROW,
-    CONTAINER_TABLE, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH, DIR_LEVEL_SIDE_RESERVED_BITS, DIR_RTL, DISABLED_ID,
+    A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TOGGLED, ALIGN_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_RIGHT,
+    ANCHOR_CENTER_BLOCK, BORDER_BOTTOM, BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_TABLE,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT,
+    CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH, DIR_LEVEL_SIDE_RESERVED_BITS, DIR_RTL, DISABLED_ID,
     EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE,
-    EXT_LINK, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
-    EXT_SIZING, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_PX_MASK, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
-    IMAGE_FIT_FILL, IMAGE_FIT_NONE, IMAGE_PIXELATED, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT,
-    LAYER_ALIGN_INSIDE, LAYER_SIDE_BLOCK_START, LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED,
-    LAYOUT_HOST_VIRTUAL, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
-    LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_OFFSET_PX,
-    MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK,
-    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_first_mask_words,
+    EXT_KEEPS_SCROLL, EXT_LINK, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE,
+    EXT_PAINT_BG, EXT_SIZING, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_PX_MASK, HEADING_LEVEL_MASK,
+    HEADING_LEVEL_SHIFT, IMAGE_FIT_FILL, IMAGE_FIT_NONE, IMAGE_PIXELATED, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
+    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_INSIDE, LAYER_SIDE_BLOCK_START, LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE,
+    LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
+    LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, LEAF_KIND_SHIFT, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_RECORD_WORDS,
+    MAX_EXT_WORDS, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, TEXT_INPUT_HEADER_BYTES, UiElement,
+    WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_first_mask_words,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
@@ -1451,7 +1451,6 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             HEADING_LEVEL_MASK | ALIGN_SIDE_RIGHT,
             0,
         ),
-        semantics("side 3", 0, ALIGN_SIDE_MASK, 0),
         row(
             "right to left element before a text outside the memory",
             &[
@@ -1897,6 +1896,31 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             ExtRefusal::UnknownMask2(unknown_more),
         ),
         ext("ext mask2 of 0", table, 2, &[EXT_MORE, 0], 1, ExtRefusal::EmptyMask2),
+        ext(
+            "kept scroll on an element that does not scroll",
+            table,
+            2,
+            &[EXT_MORE, EXT_KEEPS_SCROLL],
+            1,
+            ExtRefusal::KeepsScrollOnOtherElement,
+        ),
+        HostileImage::new(
+            "kept scroll on the root",
+            ext_image(
+                table,
+                2,
+                &[EXT_MORE, EXT_KEEPS_SCROLL],
+                &[UiElement {
+                    layout_flags: root.layout_flags | LAYOUT_SCROLL_Y,
+                    ext_index: 1,
+                    ..root
+                }],
+            ),
+            ViewError::Layout(LayoutError::InvalidElementExt {
+                index: 0,
+                reason: ExtRefusal::KeepsScrollOnRoot,
+            }),
+        ),
         ext(
             "link block with a flag bit",
             table,
@@ -4275,7 +4299,7 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
 // Catches a guest that emits the modal anywhere but last under the root, and a solver that scrolls an overlay child of the root,
 // lets a click inside the panel reach the backdrop or paints the stuck bar over the modal
 #[test]
-fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewport_at_any_scroll() {
+fn showcase_modal_keeps_panel_clicks_closes_on_its_button_and_covers_the_viewport_at_any_scroll() {
     let mut instance = create_guest_instance("showcase");
     let mut solver = LayoutSolver::new();
     let viewport = FrameContext {
@@ -4318,13 +4342,13 @@ fn showcase_modal_keeps_panel_clicks_closes_on_the_backdrop_and_covers_the_viewp
     solve_view(&mut solver, view_rect, 0);
     assert_eq!(find_modal_backdrop(&solver), Some(backdrop));
 
-    let backdrop_click = solver.find_hot_id(4, 4);
-    assert_eq!(backdrop_click, backdrop_id);
-    let click_backdrop = FrameContext {
-        clicked_id: backdrop_click,
+    assert_eq!(solver.find_hot_id(4, 4), backdrop_id);
+    let [x, y] = calculate_node_center(&solver, find_element_by_text(&instance, &solver, "Close"));
+    let click_close = FrameContext {
+        clicked_id: solver.find_hot_id(x, y),
         ..viewport
     };
-    render_frame(&mut instance, &mut solver, click_backdrop);
+    render_frame(&mut instance, &mut solver, click_close);
     solve_view(&mut solver, view_rect, 0);
     assert_eq!(find_modal_backdrop(&solver), None);
 

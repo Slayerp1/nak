@@ -33,19 +33,19 @@ pub(crate) use deterministic_fonts::DeterministicAtlas;
 pub(crate) use deterministic_fonts::DeterministicFonts;
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER, A11Y_TOGGLED,
-    A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT,
-    ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END,
-    CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS,
-    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
-    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AUTO,
-    DIR_LEVEL_SIDE_RESERVED_BITS, DIR_MASK, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
-    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
-    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
-    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
-    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
+    A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT,
+    ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
+    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW,
+    CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK,
+    CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR,
+    CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO,
+    DEFAULT_FONT_PX, DIR_AUTO, DIR_LEVEL_SIDE_RESERVED_BITS, DIR_MASK, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT,
+    EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK,
+    EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_KEEPS_SCROLL, EXT_MORE,
+    EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR,
+    EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS,
+    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS,
     IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT,
     LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
@@ -56,7 +56,7 @@ use nak_abi::element::{
     PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX,
     ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
     ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words,
-    count_ext_words_before, count_first_mask_words, read_link_block,
+    count_ext_words_before, count_first_mask_words, read_link_block, read_mask2,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
@@ -66,7 +66,7 @@ use nak_abi::icon;
 use nak_abi::nak_file::{MAX_FRAME_ARENA_BYTES, MAX_TITLE_BYTES, is_forbidden_metadata_char};
 use nak_abi::queue::MAX_SQES;
 use nak_abi::wire::{MAX_ROUTE_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
-use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, Theme, Ui};
+use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, TextSink, Theme, Ui};
 pub use paragraph::ParagraphRefusal;
 use paragraph::{PARAGRAPH_BOX, PARAGRAPH_CHILD, PARAGRAPH_FLOW, PARAGRAPH_ROOT, PARAGRAPH_RUN, ParagraphLines};
 use scroll::{CLOSES_ALL, OpenScroll};
@@ -166,7 +166,7 @@ static ELEMENT_CHECK: ElementCheck = ElementCheck::new(
         CONTAINER_TABLE | BASELINE_CROSS | WATCH_SCROLL << WATCH_SHIFT | LEAF_PIXELS << LEAF_KIND_SHIFT,
         0,
         MAX_ROLE,
-        DIR_AUTO | MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT | ALIGN_SIDE_RIGHT,
+        DIR_AUTO | MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT | ALIGN_SIDE_CENTER,
         A11Y_TOOLTIP_WHEN_CUT,
     ),
 );
@@ -850,6 +850,8 @@ pub enum ExtRefusal {
     PermilleWithoutOffset { is_y: bool },
     OffsetRange { is_y: bool, is_permille: bool, value: i32 },
     RootOffset,
+    KeepsScrollOnRoot,
+    KeepsScrollOnOtherElement,
     LinkFlags(u32),
     ImageOnOtherElement,
     VirtualOnRoot,
@@ -989,6 +991,14 @@ impl ExtRefusal {
                 "the EXT_OFFSET block of element {index} has the {} offset {value} px, outside -{MAX_OFFSET_PX}..={MAX_OFFSET_PX}",
                 axis(is_y)
             ),
+            Self::KeepsScrollOnRoot => write!(
+                f,
+                "the ext record of element {index} sets EXT_KEEPS_SCROLL on the root, whose scroll follows the route"
+            ),
+            Self::KeepsScrollOnOtherElement => write!(
+                f,
+                "the ext record of element {index} sets EXT_KEEPS_SCROLL without LAYOUT_SCROLL_X or LAYOUT_SCROLL_Y"
+            ),
             Self::RootOffset => write!(
                 f,
                 "the root holds an EXT_OFFSET block, and the root does not move by an offset"
@@ -1120,6 +1130,7 @@ pub struct ScrollContainer {
     /// Whether the last solve drew the bar of each axis wide.
     pub active_bars      : [bool; 2],
     pub sticks_to_bottom : bool,
+    pub keeps_scroll     : bool,
 }
 
 /// A column with an `EXT_VIRTUAL_LIST` block, with the element index of its nearest ancestor that scrolls on y, or 0 when
@@ -6855,6 +6866,42 @@ impl LayoutSolver {
     }
 }
 
+impl TextSink for &mut LayoutSolver {
+    fn borrow_text(&mut self, element: &mut UiElement, text: &str) -> bool {
+        element.text_offset = self.frame.text_scratch.len() as u32;
+        element.text_len = text.len() as u32;
+        self.frame.text_scratch.push_str(text);
+        true
+    }
+
+    fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool {
+        let start = self.frame.text_scratch.len();
+        let written = fmt::write(&mut self.frame.text_scratch, args).is_ok();
+        element.text_offset = start as u32;
+        element.text_len = (self.frame.text_scratch.len() - start) as u32;
+        written
+    }
+
+    fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool {
+        let start = self.frame.text_scratch.len();
+        for part in parts {
+            match *part {
+                TextPart::Str(text) => self.frame.text_scratch.push_str(text),
+                TextPart::Char(character) => self.frame.text_scratch.push(character),
+                TextPart::U32(value) => {
+                    let _ = write!(self.frame.text_scratch, "{value}");
+                }
+                TextPart::I32(value) => {
+                    let _ = write!(self.frame.text_scratch, "{value}");
+                }
+            }
+        }
+        element.text_offset = start as u32;
+        element.text_len = (self.frame.text_scratch.len() - start) as u32;
+        true
+    }
+}
+
 impl ElementSink for &mut LayoutSolver {
     type Key = ();
 
@@ -6903,40 +6950,6 @@ impl ElementSink for &mut LayoutSolver {
     fn read_element_link(&self, index: u32, _count: u32) -> (u32, u32) {
         let element = &self.frame.elements()[index as usize];
         (element.parent_index, element.layout_flags)
-    }
-
-    fn borrow_text(&mut self, element: &mut UiElement, text: &str) -> bool {
-        element.text_offset = self.frame.text_scratch.len() as u32;
-        element.text_len = text.len() as u32;
-        self.frame.text_scratch.push_str(text);
-        true
-    }
-
-    fn write_text_fmt(&mut self, element: &mut UiElement, args: fmt::Arguments<'_>) -> bool {
-        let start = self.frame.text_scratch.len();
-        let written = fmt::write(&mut self.frame.text_scratch, args).is_ok();
-        element.text_offset = start as u32;
-        element.text_len = (self.frame.text_scratch.len() - start) as u32;
-        written
-    }
-
-    fn write_text_parts(&mut self, element: &mut UiElement, parts: &[TextPart<'_>]) -> bool {
-        let start = self.frame.text_scratch.len();
-        for part in parts {
-            match *part {
-                TextPart::Str(text) => self.frame.text_scratch.push_str(text),
-                TextPart::Char(character) => self.frame.text_scratch.push(character),
-                TextPart::U32(value) => {
-                    let _ = write!(self.frame.text_scratch, "{value}");
-                }
-                TextPart::I32(value) => {
-                    let _ = write!(self.frame.text_scratch, "{value}");
-                }
-            }
-        }
-        element.text_offset = start as u32;
-        element.text_len = (self.frame.text_scratch.len() - start) as u32;
-        true
     }
 
     fn borrow_picture(&mut self, _element: &mut UiElement, _bytes: &[u8]) -> bool {
@@ -7021,11 +7034,12 @@ pub fn resolve_font_size(font_size: u16) -> u16 {
 }
 
 // @INVARIANT A text input and a top layer of the placement 5 have an id other than 0, which Pass 0 checks for a guest
-// and the shell keeps for its frames, so an element with the id 0 takes the pointer only by its bit. `collect_owners`
-// asks this for every element of the frame, so the two cheap tests come first
+// and the shell keeps for its frames, so an element with the id 0 takes the pointer only by a bit. The panel of a modal
+// takes it, so a press on its text is no press on the backdrop. `collect_owners` asks this for every element of the
+// frame, so the two cheap tests come first
 #[inline(always)]
 pub(crate) const fn takes_pointer(element: &UiElement) -> bool {
-    if (element.a11y_flags & A11Y_TAKES_POINTER) != 0 {
+    if (element.a11y_flags & (A11Y_TAKES_POINTER | A11Y_MODAL)) != 0 {
         return true;
     }
     if element.id == 0 {
@@ -7756,7 +7770,7 @@ impl ElementVisitor for Pass0Visitor<'_> {
             // branch of the sizing block, so a record with paints only passes one test here, as it did before the lengths
             if (mask & (EXT_SIZING | EXT_CQ_LERP | EXT_CURSOR_MASK | EXT_VIRTUAL_LIST | EXT_IMAGE | EXT_MORE)) != 0 {
                 if (mask & EXT_MORE) != 0 {
-                    self.capture_link(arena, index, element)?;
+                    self.capture_more_blocks(arena, index, element)?;
                 }
                 if (mask & (EXT_SIZING | EXT_IMAGE)) != 0 {
                     // @SECURITY The bit the Host sets here would hide the same bit of the guest from the walk that finds
@@ -7829,8 +7843,16 @@ impl Pass0Visitor<'_> {
     // link invalid, since the targets of a chat come from what people post
     #[cold]
     #[inline(never)]
-    fn capture_link(&mut self, arena: &GuestArena, index: usize, element: &UiElement) -> Result<(), LayoutError> {
+    fn capture_more_blocks(
+        &mut self,
+        arena: &GuestArena,
+        index: usize,
+        element: &UiElement,
+    ) -> Result<(), LayoutError> {
         let record = &self.ext_words[element.ext_index as usize - 1..];
+        if (read_mask2(record) & EXT_KEEPS_SCROLL) != 0 && (index == 0 || (element.layout_flags & SCROLL_BITS) == 0) {
+            return Err(LayoutError::from_ext_record(self.ext_words, index, element));
+        }
         let Some([offset, len]) = read_link_block(record) else {
             return Ok(());
         };
@@ -8008,6 +8030,7 @@ impl Pass0Visitor<'_> {
                 index: index as u32,
                 id,
                 sticks_to_bottom,
+                keeps_scroll: has_keeps_scroll(self.ext_words, ext_index),
                 ..ScrollContainer::default()
             });
         }
@@ -8582,6 +8605,14 @@ fn find_ext_refusal(ext_words: &[u32], index: usize, element: &UiElement) -> Ext
     if (mask & EXT_OFFSET) != 0 && (flags & PLACEMENT_MASK) == 0 && index == 0 {
         return ExtRefusal::RootOffset;
     }
+    if (read_mask2(record) & EXT_KEEPS_SCROLL) != 0 {
+        if index == 0 {
+            return ExtRefusal::KeepsScrollOnRoot;
+        }
+        if (flags & SCROLL_BITS) == 0 {
+            return ExtRefusal::KeepsScrollOnOtherElement;
+        }
+    }
     if let Some([_, len]) = read_link_block(record)
         && (len >> 16) != 0
     {
@@ -8633,6 +8664,10 @@ fn find_ext_refusal(ext_words: &[u32], index: usize, element: &UiElement) -> Ext
         }
     }
     ExtRefusal::Unnamed
+}
+
+fn has_keeps_scroll(ext_words: &[u32], ext_index: u32) -> bool {
+    ext_index != 0 && (read_mask2(&ext_words[ext_index as usize - 1..]) & EXT_KEEPS_SCROLL) != 0
 }
 
 fn is_host_link(element: &UiElement) -> bool {
@@ -9018,7 +9053,6 @@ fn has_unsupported_semantics(element: &UiElement) -> bool {
     (element.role > MAX_ROLE)
         | ((element.dir_level_side & DIR_LEVEL_SIDE_RESERVED_BITS) != 0)
         | ((element.dir_level_side & DIR_MASK) == DIR_RTL)
-        | ((element.dir_level_side & ALIGN_SIDE_MASK) == ALIGN_SIDE_MASK)
         | ((element.dir_level_side & HEADING_LEVEL_MASK) > MAX_HEADING_LEVEL << HEADING_LEVEL_SHIFT)
         | ((element.a11y_flags & UNSUPPORTED_A11Y_BITS) != 0)
 }
@@ -9029,6 +9063,7 @@ fn resolve_side(element: &mut UiElement) {
     let align = match element.dir_level_side & ALIGN_SIDE_MASK {
         ALIGN_SIDE_LEFT => ALIGN_START,
         ALIGN_SIDE_RIGHT => ALIGN_END,
+        ALIGN_SIDE_CENTER => ALIGN_CENTER,
         _ => return,
     };
     let is_table = container_mode(element.layout_flags) == CONTAINER_TABLE;

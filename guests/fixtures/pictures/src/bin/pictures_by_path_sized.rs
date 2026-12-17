@@ -10,7 +10,7 @@ fn render(_frame: &Frame, ui: &mut Ui) {
     let thumbnail = ui.bake(Style::new().w(96).h(96).radius(8).fit_cover());
     ui.container(Style::new().wrap().gap(8), |ui| {
         for index in 0..PICTURES {
-            ui.image_path_sized(thumbnail, MARK_PATH, 1280 + index % 13, 960);
+            ui.image_path_sized(thumbnail, MARK_PATH, 1280 + index % 13, 960, "");
         }
     });
 }

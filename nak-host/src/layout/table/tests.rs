@@ -193,7 +193,7 @@ fn write_cell(ui: &mut HostUi<'_>, cell: &Cell) {
         Content::Wrapped(text) => ui.text(bounded.wrap(), text.as_str()),
         Content::Runs(runs) => ui.paragraph(bounded, |ui| {
             for run in runs {
-                ui.span(style, run.as_str());
+                ui.text(style, run.as_str());
             }
         }),
         Content::Box(w) => ui.container(bounded, |ui| ui.element(Style::new().w(*w).h(3))),
@@ -758,7 +758,7 @@ fn write_deep_cell(ui: &mut HostUi<'_>, random: &mut SplitMix64, depth: u32) {
     let kind = if depth > 3 { random.below(2) } else { random.below(5) };
     match kind {
         0 => ui.text(style.wrap(), text.as_str()),
-        1 => ui.paragraph(style, |ui| ui.span(style, text.as_str())),
+        1 => ui.paragraph(style, |ui| ui.text(style, text.as_str())),
         2 => ui.container(style, |ui| write_deep_cells(ui, random, depth + 1)),
         3 => ui.row(style.gap(5), |ui| {
             ui.element(Style::new().w(20).h(4));
@@ -861,7 +861,7 @@ fn widget_child_of_table_is_not_a_row() {
             ui.checkbox(INNER, "All", true);
             ui.button(PLACE, "Save", Variant::Primary);
             ui.row(Style::new(), |ui| ui.element(Style::new().w(250).h(5)));
-            let link = ui.style_link_to(NOTE, Style::new(), "/note");
+            let link = ui.with_link(NOTE, Style::new(), "/note");
             ui.row(link, |ui| {
                 for _ in 0..2 {
                     ui.element(Style::new().w(200).h(5));
@@ -933,7 +933,7 @@ fn a_picture_in_a_cell_shrinks_with_its_column() {
     ui.container(Style::new(), |ui| {
         ui.aligned_rows(Style::new().id(FILES), |ui| {
             ui.row(Style::new(), |ui| {
-                ui.paragraph(cell, |ui| ui.pixels(Style::new().id(NOTE), &PIXELS, 400, 2));
+                ui.paragraph(cell, |ui| ui.pixels(Style::new().id(NOTE), &PIXELS, 400, 2, ""));
                 ui.text(cell, "name");
             });
         });
@@ -955,7 +955,7 @@ fn a_box_in_a_paragraph_of_a_cell_counts_at_its_widest_word() {
         ui.aligned_rows(Style::new().id(FILES), |ui| {
             ui.row(Style::new(), |ui| {
                 ui.paragraph(cell, |ui| {
-                    ui.span(cell, "a b ");
+                    ui.text(cell, "a b ");
                     ui.container(Style::new(), |ui| ui.text(cell.wrap(), "one three"));
                 });
             });
@@ -1002,8 +1002,8 @@ fn a_cell_on_a_track_keeps_its_columns_and_its_words() {
                         if has_runs {
                             ui.paragraph(label, |ui| {
                                 let run = cell.cq_font_size(16, FONT_PX);
-                                ui.span(run, "alpha ");
-                                ui.span(run, "beta");
+                                ui.text(run, "alpha ");
+                                ui.text(run, "beta");
                             });
                         } else {
                             ui.text(label, "alpha beta");
@@ -1288,8 +1288,8 @@ fn a_copied_table_keeps_its_rows_and_columns() {
             ui.separator();
             ui.row(Style::new(), |ui| {
                 ui.paragraph(text, |ui| {
-                    ui.span(text, "Sa");
-                    ui.span(text, "les\nnet");
+                    ui.text(text, "Sa");
+                    ui.text(text, "les\nnet");
                 });
                 ui.element(Style::new().w(5).h(5));
                 ui.container(Style::new(), |ui| {

@@ -33,15 +33,15 @@ pub const POINTER_KIND_MOUSE: u8 = 0;
 pub const POINTER_KIND_TOUCH: u8 = 1;
 /// Stylus or pen pointer device kind (`2`) in `PointerEvent`. The Host of this version does not send it.
 pub const POINTER_KIND_PEN: u8 = 2;
-/// Primary (left) pointer button bit (`1 << 0`) in `PointerEvent` button mask (button index `1`).
+/// Primary (left) pointer button bit (`1 << 0`) in `PointerEvent`.
 pub const POINTER_BUTTON_PRIMARY: u8 = 1 << 0;
-/// Secondary (right) pointer button bit (`1 << 1`) in `PointerEvent` button mask (button index `2`).
+/// Secondary (right) pointer button bit (`1 << 1`) in `PointerEvent`.
 pub const POINTER_BUTTON_SECONDARY: u8 = 1 << 1;
-/// Middle (wheel) pointer button bit (`1 << 2`) in `PointerEvent` button mask (button index `3`).
+/// Middle (wheel) pointer button bit (`1 << 2`) in `PointerEvent`.
 pub const POINTER_BUTTON_MIDDLE: u8 = 1 << 2;
-/// Back side pointer button bit (`1 << 3`) in `PointerEvent` button mask (button index `4`).
+/// Back side pointer button bit (`1 << 3`) in `PointerEvent`.
 pub const POINTER_BUTTON_BACK: u8 = 1 << 3;
-/// Forward side pointer button bit (`1 << 4`) in `PointerEvent` button mask (button index `5`).
+/// Forward side pointer button bit (`1 << 4`) in `PointerEvent`.
 pub const POINTER_BUTTON_FORWARD: u8 = 1 << 4;
 /// Pointer movement action (`0`) in `PointerEvent`.
 pub const POINTER_ACTION_MOVE: u8 = 0;
@@ -182,7 +182,7 @@ pub struct PointerEvent {
     pub tilt_y        : i8,
     /// A `POINTER_ACTION_*`.
     pub action        : u8,
-    /// The button of a press or a release, 1 to 5 for the bits of `POINTER_BUTTON_*` in order, 0 for a move.
+    /// The `POINTER_BUTTON_*` bit of the pressed or released button, or `0` for a move.
     pub button        : u8,
     /// Reserved alignment padding, always `0`.
     pub reserved0     : u16,
@@ -243,6 +243,20 @@ pub struct DismissedEvent {
     pub reserved: [u32; 5],
 }
 
+impl PointerEvent {
+    /// The X coordinate in logical pixels of the View, rounded down.
+    #[inline]
+    pub const fn x(&self) -> i32 {
+        self.x_subpx.div_euclid(SUBPX_PER_UNIT)
+    }
+
+    /// The Y coordinate in logical pixels of the View, rounded down.
+    #[inline]
+    pub const fn y(&self) -> i32 {
+        self.y_subpx.div_euclid(SUBPX_PER_UNIT)
+    }
+}
+
 impl DismissedEvent {
     /// Returns the dismissed top layer's full `u64` id.
     #[inline]
@@ -297,3 +311,19 @@ const _: () = {
     assert!(offset_of!(DismissedEvent, id_high) == 4);
     assert!(offset_of!(DismissedEvent, reserved) == 8);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Catches a pointer up to a pixel left of the View that reads as its first column
+    #[test]
+    fn a_pointer_position_rounds_down_on_both_sides_of_0() {
+        let pointer = PointerEvent {
+            x_subpx: -1,
+            y_subpx: 2 * SUBPX_PER_UNIT - 1,
+            ..PointerEvent::default()
+        };
+        assert_eq!([pointer.x(), pointer.y()], [-1, 1]);
+    }
+}

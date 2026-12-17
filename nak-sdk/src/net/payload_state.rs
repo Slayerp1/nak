@@ -10,6 +10,8 @@ pub(super) const HOLDS_DATA: u8 = 1;
 pub(super) const HOLDS_ERROR_BODY: u8 = 2;
 const PAYLOAD_UTF8: u8 = 1 << 0;
 const PAYLOAD_DEGRADED: u8 = 1 << 1;
+/// Held data arrived or was cleared since the last `take_changed`.
+const PAYLOAD_CHANGED: u8 = 1 << 2;
 
 /// Length, code, content type and marks of the answer in the receive block of a slot.
 #[rustfmt::skip]
@@ -64,17 +66,36 @@ impl PayloadState {
 
     /// Replaces the held answer with the answer of `cqe`, which `holds` names.
     pub(super) fn set_payload(&mut self, holds: u8, cqe: &Cqe) {
+        let changed = if holds == HOLDS_DATA || self.holds == HOLDS_DATA {
+            PAYLOAD_CHANGED
+        } else {
+            self.flags & PAYLOAD_CHANGED
+        };
         *self = Self {
             len: cqe.bytes_written,
             code: cqe.code,
             content_type: cqe.content_type,
             holds,
-            flags: to_payload_flags(cqe, CQE_UTF8 | CQE_DEGRADED),
+            flags: to_payload_flags(cqe, CQE_UTF8 | CQE_DEGRADED) | changed,
         };
     }
 
     pub(super) fn clear_payload(&mut self) {
-        *self = Self::EMPTY;
+        let changed = if self.holds == HOLDS_DATA {
+            PAYLOAD_CHANGED
+        } else {
+            self.flags & PAYLOAD_CHANGED
+        };
+        *self = Self {
+            flags: changed,
+            ..Self::EMPTY
+        };
+    }
+
+    pub(super) fn take_changed(&mut self) -> bool {
+        let is_changed = self.flags & PAYLOAD_CHANGED != 0;
+        self.flags &= !PAYLOAD_CHANGED;
+        is_changed
     }
 
     /// Takes the code, content type and transport of the head of a stream, whose bytes are its error body after an app

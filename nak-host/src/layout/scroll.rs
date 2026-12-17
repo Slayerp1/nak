@@ -5,8 +5,9 @@
 use super::{
     Anchor, CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, IdRefusal, LAYOUT_OPTIONAL, LayoutError, LayoutSolver,
     MAX_PX, PointerHit, ScrollContainer, StickyNode, TopLayer, VirtualList, WrapLine, align_wrap_line,
-    build_box_primitive, clamp_to_px, container_mode, is_baseline_row, is_fit_content_box, is_hover_layer, is_overlay,
-    is_pixels, is_sticky, is_top_layer, measure_unwrapped_text, read_border_sides, read_size_bounds, takes_pointer,
+    build_box_primitive, clamp_to_px, container_mode, has_keeps_scroll, is_baseline_row, is_fit_content_box,
+    is_hover_layer, is_overlay, is_pixels, is_sticky, is_top_layer, measure_unwrapped_text, read_border_sides,
+    read_size_bounds, takes_pointer,
 };
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX};
 use crate::scale::{to_device_px, to_device_size};
@@ -229,6 +230,7 @@ impl CapturedFrame {
             id,
             layout_flags: flags,
             parent_index,
+            ext_index,
             ..
         } = *element;
         let index = self.elements.len() as u32;
@@ -241,6 +243,7 @@ impl CapturedFrame {
                 index,
                 id,
                 sticks_to_bottom: (flags & LAYOUT_STICK_TO_BOTTOM) != 0,
+                keeps_scroll: has_keeps_scroll(&self.ext_words, ext_index),
                 ..ScrollContainer::default()
             });
             self.scroll_anchors.push(Anchor::default());

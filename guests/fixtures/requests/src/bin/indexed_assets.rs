@@ -23,7 +23,7 @@ struct App {
 fn render(_frame: &Frame, ui: &mut Ui, app: &mut App) {
     ui.container(Style::new().gap(8), |ui| {
         for path in PICTURES {
-            ui.image_path(Style::new(), path);
+            ui.image_path(Style::new(), path, "");
         }
     });
     app.note.fetch(ui, NOTE_PATH);

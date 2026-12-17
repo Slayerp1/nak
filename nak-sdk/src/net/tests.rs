@@ -149,6 +149,46 @@ fn an_error_body_replaces_the_data_under_fetch_and_leaves_it_under_fetch_swr() {
     assert!(plain.error_body().is_none());
 }
 
+// Catches a change swallowed by a hidden or non-fetching frame, reported twice, reported before the first reply or
+// after a failed refresh that retains data, and cleared or replaced data failing to report a change.
+#[test]
+fn query_take_changed_reports_arrival_and_clearing_once() {
+    let _guest = start_guest();
+    let mut query = Query::new();
+    assert!(!query.take_changed());
+    let first = run(0, &[], |ui| query.fetch(ui, "/a")).sqes[0];
+    assert!(!query.take_changed());
+    run(1, &[answer(&first, b"a")], |_hidden| {});
+    run(2, &[], |_hidden| {});
+    run(3, &[], |ui| {
+        assert!(query.take_changed());
+        assert_eq!(read_text(query.data()), Some("a"));
+        assert!(!query.take_changed());
+        query.fetch(ui, "/a");
+    });
+    assert!(!query.take_changed());
+
+    query.invalidate();
+    let refresh = run(4, &[], |ui| query.fetch_swr(ui, "/a")).sqes[0];
+    let failed = [complete(&refresh, CQE_OUTCOME_TRANSPORT_ERROR, TRANSPORT_ERR_NOT_FOUND)];
+    run(5, &failed, |ui| query.fetch_swr(ui, "/a"));
+    assert!(query.error().is_some() && query.data().is_some());
+    assert!(!query.take_changed());
+
+    let second = run(6, &[], |ui| query.fetch(ui, "/b")).sqes[0];
+    assert!(query.data().is_none() && query.take_changed() && !query.take_changed());
+    run(7, &[answer(&second, b"b")], |ui| query.fetch(ui, "/b"));
+    assert!(query.take_changed());
+    query.invalidate();
+    let third = run(8, &[], |ui| query.fetch(ui, "/b")).sqes[0];
+    run(9, &[app_error(&third, b"gone", 404)], |ui| query.fetch(ui, "/b"));
+    assert!(query.data().is_none() && query.take_changed() && !query.take_changed());
+    query.invalidate();
+    let fourth = run(10, &[], |ui| query.fetch(ui, "/b")).sqes[0];
+    run(11, &[app_error(&fourth, b"gone", 404)], |ui| query.fetch(ui, "/b"));
+    assert!(!query.take_changed());
+}
+
 // Catches an `Oversized` that sends again past its second send or without a known length, and a block too small for the
 // length, two classes past the default included
 #[test]
@@ -326,16 +366,43 @@ fn an_empty_or_overlong_route_takes_back_the_navigation_of_the_frame_and_logs_a_
         let ops: Vec<u16> = frame.sqes.iter().map(|sqe| sqe.op).collect();
         assert_eq!(ops, [OP_LOG_INFO, OP_LOG_INFO, OP_LOG_WARNING]);
         assert_eq!(crate::log::read_line(&frame.sqes[1]), "after");
-        let warning = format!(
-            "skipped a route of {} bytes, outside 1 to {MAX_ROUTE_BYTES} bytes",
-            route.len()
-        );
+        let warning = format!("skipped a route outside 1 to {MAX_ROUTE_BYTES} bytes");
         assert_eq!(crate::log::read_line(&frame.sqes[2]), warning);
     }
 }
 
+// Catches a route dropping or swapping parts of its `TextSource`, or sending a truncated route past the limit.
+#[test]
+fn route_accepts_text_sources_and_rejects_overlong_input() {
+    let _guest = start_guest();
+    let read = |frame: FrameOut| {
+        let len = frame.sqes[0].path_len as usize;
+        // @SAFETY the lock is held, and the frame wrote `len` bytes of `ROUTE_BUF`
+        let bytes = unsafe { core::slice::from_raw_parts((&raw const ROUTE_BUF).cast::<u8>(), len) };
+        (frame.sqes[0].op, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+    let tag = String::from("γάτες");
+    let parts = read(run(0, &[], |_| navigate(("?tag=", &tag, '&', -12i32))));
+    assert_eq!(parts, (OP_NAVIGATE_ROUTE, String::from("?tag=γάτες&-12")));
+    let formatted = read(run(1, &[], |_| {
+        replace_route(format_args!("/photo/{}#{}", 70_000, "top"))
+    }));
+    assert_eq!(formatted, (OP_NAVIGATE_ROUTE, String::from("/photo/70000#top")));
+    let longest = "a".repeat(MAX_ROUTE_BYTES - 1);
+    let full = run(2, &[], |_| navigate(("/", &longest)));
+    assert_eq!(full.sqes[0].path_len as usize, MAX_ROUTE_BYTES);
+    for at in 0..2 {
+        let refused = run(3 + at, &[], |_| match at {
+            0 => navigate(("/", &longest, 7u32)),
+            _ => navigate(format_args!("/{longest}b")),
+        });
+        let ops: Vec<u16> = refused.sqes.iter().map(|sqe| sqe.op).collect();
+        assert_eq!(ops, [OP_LOG_WARNING]);
+    }
+}
+
 // Catches a line that a later line or a change of its source overwrites before the Host reads it, a long line cut inside
-// a character or past `MAX_LOG_BYTES`, an empty line that takes a place, and a macro that loses its arguments
+// a character or past `MAX_LOG_BYTES`, an empty line that takes a place, and a macro or a tuple that loses a part
 #[test]
 fn each_log_line_keeps_a_copy_of_its_text_cut_at_a_character_boundary() {
     let _guest = start_guest();
@@ -347,6 +414,7 @@ fn each_log_line_keeps_a_copy_of_its_text_cut_at_a_character_boundary() {
         crate::warn!("{} of {}", on_stack.len(), "three");
         crate::log::error("");
         crate::log::error(&long);
+        crate::log::info(("loaded ", 12u32, " of ", -7));
     });
     let lines: Vec<(u16, &str)> = (frame.sqes.iter())
         .map(|sqe| (sqe.op, crate::log::read_line(sqe)))
@@ -358,8 +426,20 @@ fn each_log_line_keeps_a_copy_of_its_text_cut_at_a_character_boundary() {
             (OP_LOG_INFO, "aaa"),
             (OP_LOG_WARNING, "3 of three"),
             (OP_LOG_ERROR, &long[..cut]),
+            (OP_LOG_INFO, "loaded 12 of -7"),
         ]
     );
+}
+
+// Catches a title on the stack that the Host reads after its bytes are gone, and one past 4096 bytes that ends the frame
+#[test]
+fn a_title_keeps_a_copy_of_its_text() {
+    let _guest = start_guest();
+    let frame = run(0, &[], |ui| ui.title(&String::from("on the stack")));
+    let [offset, len] = frame.title;
+    assert_eq!(read_guest(offset, len), b"on the stack");
+    let frame = run(1, &[], |ui| ui.title(&"a".repeat(MAX_ROUTE_BYTES + 1)));
+    assert_eq!(frame.title, [0; 2]);
 }
 
 // Catches lines past the limits of a frame that take a place a `navigate` keeps or vanish without the warning that counts
@@ -845,8 +925,8 @@ fn an_action_sends_one_request_at_a_time_and_gives_its_result_once() {
     assert_eq!(empty.content_type, 0);
 }
 
-// Catches params written after a fragment, a second `?`, bytes left unencoded, meta pairs out of the packed layout, and a
-// request past 32 params or with a value past 65 535 bytes that reaches Pass 0
+// Catches a path in parts that loses one, params written after a fragment, a second `?`, bytes left unencoded, meta
+// pairs out of the packed layout, and a request past 32 params or with a value past 65 535 bytes that reaches Pass 0
 #[test]
 fn a_request_writes_its_params_ahead_of_the_fragment_and_its_meta_after_the_path() {
     let _guest = start_guest();
@@ -859,6 +939,9 @@ fn a_request_writes_its_params_ahead_of_the_fragment_and_its_meta_after_the_path
     assert_eq!(read_guest(sqe.path_offset, sqe.path_len), b"/find?x=1&q=a%20b%26c#top");
     assert_eq!(read_guest(sqe.meta_offset, sqe.meta_len), b"\x04\x00\x02\x00langel");
     assert_eq!(sqe.timeout_ms, 500);
+    let mut in_parts = Query::new();
+    let sqe = run(0, &[], |ui| in_parts.fetch(ui, ("/react/", 70_000u32, '/', -7))).sqes[0];
+    assert_eq!(read_guest(sqe.path_offset, sqe.path_len), b"/react/70000/-7");
     let encoded = std::format!("/users/{}", encode_percent("ü /"));
     assert_eq!(encoded, "/users/%C3%BC%20%2F");
     let mut too_long = Query::new();
@@ -1932,6 +2015,7 @@ struct FrameOut {
     asks_hold    : bool,
     redraw_at_us : u64,
     wake_at_us   : u64,
+    title        : [u32; 2],
 }
 
 // The bytes past `BORROWED_AT` keep what an earlier test wrote, since a body read in place does not need zeros
@@ -2021,6 +2105,7 @@ fn run(now_us: u64, cqes: &[Cqe], render: impl FnOnce(&mut Ui)) -> FrameOut {
         asks_hold: context.output_flags & FRAME_OUTPUT_HOLD != 0,
         redraw_at_us: context.redraw_at_us,
         wake_at_us: context.wake_at_us,
+        title: [context.title_offset, u32::from(context.title_len)],
     }
 }
 

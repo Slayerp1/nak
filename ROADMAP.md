@@ -20,7 +20,7 @@ This roadmap tracks the main areas of work planned after `v0.1`. Self-contained 
 
 ## Stability
 
-While NAK is in `0.x`, the guest UI and SDK APIs (`nak-ui`, `nak-sdk`, `nak.h`) are expected to evolve based on real application usage and feedback. The binary ABI (`nak-abi`, version `1`) is designed to stay durable and grow primarily through additive extensions, though breaking revisions remain possible before `1.0`.
+While NAK is in `0.x`, the guest UI and SDK APIs (`nak-ui`, `nak-sdk`, `nak.h`) are expected to evolve based on real application usage and feedback. The binary ABI (`nak-abi`, version `2`) is designed to stay durable and grow primarily through additive extensions, though breaking revisions remain possible before `1.0`.
 
 ## Upstream Dependencies
 

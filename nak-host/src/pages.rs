@@ -573,16 +573,14 @@ impl CatalogPage {
                 key_query: String::new(),
             },
         };
-        let mut target = String::new();
         let list = Style::new()
             .expand_w()
             .virtual_list(self.rows.above_height, self.rows.below_height);
         ui.container(list, |ui| {
             for &at in &self.matches[self.rows.first as usize..self.rows.end as usize] {
                 let app = &self.apps[at as usize];
-                target.clear();
-                target.extend([ends.origin.as_str(), &app.slug, ends.key_query.as_str()]);
-                let linked = ui.style_link_to(id(&app.slug), row, &target);
+                let target = (ends.origin.as_str(), app.slug.as_str(), ends.key_query.as_str());
+                let linked = ui.with_link(id(&app.slug), row, target);
                 ui.container(slot, |ui| {
                     ui.container(linked, |ui| {
                         ui.container(texts, |ui| {
@@ -1064,7 +1062,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
                 write_home_header(ui);
                 write_home_apps(ui);
                 let all_apps = Style::new().row().center_cross().gap(CONTROL_GAP);
-                let all_apps = ui.style_link_to(id("home.all_apps"), all_apps, LABS_ORIGIN);
+                let all_apps = ui.with_link(id("home.all_apps"), all_apps, LABS_ORIGIN);
                 ui.container(all_apps, |ui| {
                     let link = (Style::new().text_color(ui.theme.primary))
                         .cq_font_size(HOME_TEXT_PX[0], HOME_TEXT_PX[1])
@@ -1370,7 +1368,7 @@ fn write_home_apps(ui: &mut Ui<&mut LayoutSolver>) {
             ui.text(chevron, icon_text(icon::CHEVRON_RIGHT));
         });
     };
-    let mut target = String::new();
+    let build_target = |slug: &'static str| (LABS_ORIGIN, slug, "?nak-key=", LABS_KEY);
     let grid = Style::new()
         .wrap_columns()
         .expand_w()
@@ -1378,22 +1376,21 @@ fn write_home_apps(ui: &mut Ui<&mut LayoutSolver>) {
         .cq_linear();
     ui.container(grid, |ui| {
         for app in &CURATED_APPS {
-            format_labs_address(&mut target, app.slug);
-            let style = ui.style_link_to(id(app.slug), card.min_w(HOME_CARD_MIN_WIDTH).expand_h(), &target);
+            let style = card.min_w(HOME_CARD_MIN_WIDTH).expand_h();
+            let style = ui.with_link(id(app.slug), style, build_target(app.slug));
             ui.container(style, |ui| {
                 write_head(ui, app.title, app.is_full_stack);
                 ui.text(description, app.description);
             });
         }
-        format_labs_address(&mut target, DOOM_SLUG);
-        let doom = ui.style_link_to(id(DOOM_SLUG), card, &target);
+        let doom = ui.with_link(id(DOOM_SLUG), card, build_target(DOOM_SLUG));
         ui.container(doom, |ui| {
             write_head(ui, "DOOM", false);
             ui.text(description, DOOM_DESCRIPTION);
             let license = Style::new().row().wrap().center_cross();
             ui.container(license, |ui| {
                 ui.text(Style::new(), "GPL-2.0 · ");
-                ui.link_to(id("home.doom_source"), "Source code", DOOM_SOURCE_URL);
+                ui.link_to(id("home.doom_source"), Style::new(), "Source code", DOOM_SOURCE_URL);
                 ui.text(Style::new(), " · Shareware game data by id Software");
             });
         });
@@ -1424,7 +1421,7 @@ fn write_home_community(ui: &mut Ui<&mut LayoutSolver>) {
         ui.text(line, "We can't wait to see what you build. Join us!");
         ui.container(pills, |ui| {
             for (mark, name, url) in COMMUNITY_LINKS {
-                let style = ui.style_link_to(id(name), pill, url);
+                let style = ui.with_link(id(name), pill, url);
                 ui.container(style, |ui| {
                     ui.text(label, mark);
                     ui.text(label, name);
@@ -1438,11 +1435,8 @@ fn write_home_hints(ui: &mut Ui<&mut LayoutSolver>) {
     let hint = (Style::new().italic().font_size(HOME_HINT_FONT_PX)).text_color(ui.theme.text_muted);
     ui.container(Style::new().center_cross().gap(LABEL_GAP), |ui| {
         ui.container(Style::new().row().wrap().center_main(), |ui| {
-            let link = ui
-                .style_link(OPEN_KEYBOARD_SHORTCUTS)
-                .italic()
-                .font_size(HOME_HINT_FONT_PX);
-            ui.text(link, KEYBOARD_SHORTCUTS_TITLE);
+            let link = Style::new().italic().font_size(HOME_HINT_FONT_PX);
+            ui.link(OPEN_KEYBOARD_SHORTCUTS, link, KEYBOARD_SHORTCUTS_TITLE);
             ui.text(hint, " are also in the menu at the top left");
         });
         ui.text(
@@ -1450,11 +1444,6 @@ fn write_home_hints(ui: &mut Ui<&mut LayoutSolver>) {
             "Drop a .nak file here or type its path (nak:// URL or filesystem path)",
         );
     });
-}
-
-fn format_labs_address(target: &mut String, slug: &str) {
-    target.clear();
-    target.extend([LABS_ORIGIN, slug, "?nak-key=", LABS_KEY]);
 }
 
 fn build_shortcuts(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
@@ -1661,7 +1650,7 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
             }
             if let Some(release_page) = update.format_release_page() {
                 let style = ui.style_button(OPEN_RELEASE_PAGE, Variant::Secondary);
-                let style = ui.style_link_to(OPEN_RELEASE_PAGE, style, &release_page);
+                let style = ui.with_link(OPEN_RELEASE_PAGE, style, &release_page);
                 ui.text(style, "Open on GitHub");
             }
             let label = if update.is_checking {

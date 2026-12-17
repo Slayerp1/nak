@@ -60,7 +60,7 @@ impl TooltipTrigger {
     }
 }
 
-/// The top layers a press closes, the innermost first, and whether the press reaches the element under it.
+/// Top layers closed by a press (innermost first), and whether the press is delivered to the element underneath.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PressDismissals {
     pub layers: Vec<OpenLayer>,
@@ -139,8 +139,9 @@ impl LayoutSolver {
     }
 
     /// The top layers a press closes in the last solve, with `hot_index` the element the press hits. A layer that does not
-    /// hold that element closes, a hidden one too since it stays open. A shown modal layer stays, and takes a press on an
-    /// element painted under it. A press on the anchor of a closed layer, an anchor other than the root, only closes it.
+    /// hold that element closes, a hidden one too since it stays open. A press on the backdrop of a modal only
+    /// closes the innermost shown one, as `Esc` does. Any other shown modal layer stays, and takes a press on an element
+    /// painted under it. A press on the anchor of a closed layer, an anchor other than the root, only closes it.
     pub fn find_press_dismissals(&self, hot_index: Option<usize>) -> PressDismissals {
         let top_layers = &self.frame.top_layers;
         if top_layers.iter().all(|layer| layer.is_hover) {
@@ -169,16 +170,27 @@ impl LayoutSolver {
         let hot_layer = (non_hover().rev())
             .map(|(layer, _)| layer.index as usize)
             .find(|&index| holds(index));
+        let holds_modal = |span: Range<usize>| {
+            let first = modals.partition_point(|&modal| modal < span.start);
+            modals.get(first).is_some_and(|modal| span.contains(modal))
+        };
+        let is_on_backdrop = non_hover().any(|(layer, &end)| {
+            let index = layer.index as usize;
+            hot_index == Some(index) && holds_modal(index + 1..end)
+        });
+        let dismissed_modal = (non_hover().rev())
+            .map(|(layer, &end)| layer.index as usize..end)
+            .find(|span| is_on_backdrop && holds_modal(span.clone()) && !self.is_layer_hidden(span.start))
+            .map(|span| span.start);
         let mut layers = Vec::new();
-        let mut absorbs = false;
+        let mut absorbs = is_on_backdrop;
         for (layer, &end) in non_hover() {
             let index = layer.index as usize;
-            if holds(index) {
+            let is_dismissed = dismissed_modal == Some(index);
+            if holds(index) && !is_dismissed {
                 continue;
             }
-            let first_modal = modals.partition_point(|&modal| modal < index);
-            let is_modal = modals.get(first_modal).is_some_and(|&modal| modal < end);
-            if is_modal && !self.is_layer_hidden(index) {
+            if holds_modal(index..end) && !is_dismissed && !self.is_layer_hidden(index) {
                 absorbs |= hot_layer.is_none_or(|hot_layer| hot_layer < index);
                 continue;
             }

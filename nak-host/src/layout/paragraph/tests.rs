@@ -13,7 +13,7 @@ use nak_abi::element::{
     ALIGN_SIDE_LEFT, ALIGN_SPACE_BETWEEN, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, MAIN_ALIGN_SHIFT,
     PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER,
 };
-use nak_ui::{Ext, Style, Ui, id};
+use nak_ui::{Ext, Paint, Style, Tone, Ui, Variant, id};
 
 const PAGE: u64 = id("page");
 const PARAGRAPH: u64 = id("paragraph");
@@ -1090,7 +1090,7 @@ fn paragraph_keeps_its_line_in_a_sideways_row_and_wraps_in_rows_and_cells_inside
         let mut ui = solver.begin_host_frame(0);
         let line = Style::new().font_size(14);
         let write_row = |ui: &mut HostUi<'_>| {
-            ui.paragraph(line.id(PARAGRAPH), |ui| ui.span(line, LINE));
+            ui.paragraph(line.id(PARAGRAPH), |ui| ui.text(line, LINE));
             ui.text(line.wrap().id(LABEL), LINE);
         };
         ui.container(page.id(PAGE), |ui| match holder {
@@ -1119,7 +1119,7 @@ fn line_wider_than_a_u16_stays_whole_and_the_sideways_box_scrolls_to_its_end() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().scroll_x().id(CODE_BOX), |ui| {
         ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
-            ui.span(Style::new().text_color(TEXT_COLOR), &line)
+            ui.text(Style::new().text_color(TEXT_COLOR), &line)
         });
     });
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
@@ -1153,7 +1153,7 @@ fn sideways_box_in_a_row_keeps_its_share_beside_a_neighbor() {
         ui.container(Style::new().row(), |ui| {
             ui.container(style.scroll_x().id(CODE_BOX), |ui| {
                 ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
-                    ui.span(Style::new(), &"a long line ".repeat(10))
+                    ui.text(Style::new(), &"a long line ".repeat(10))
                 });
             });
             ui.element(Style::new().w(100).h(20).id(LABEL));
@@ -1173,10 +1173,10 @@ fn root_paragraph_wraps_around_a_sideways_box_inside_it() {
     ui.paragraph(Style::new(), |ui| {
         ui.container(Style::new().scroll_x().w(50).id(CODE_BOX), |ui| {
             ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
-                ui.span(Style::new(), "a long line of code")
+                ui.text(Style::new(), "a long line of code")
             });
         });
-        ui.span(Style::new().id(LABEL), "words that wrap around the box");
+        ui.text(Style::new().id(LABEL), "words that wrap around the box");
     });
     solve_at(&mut solver, 100, 0);
     assert!(rect_of(&solver, PARAGRAPH)[2] > 100);
@@ -1184,7 +1184,7 @@ fn root_paragraph_wraps_around_a_sideways_box_inside_it() {
 }
 
 // Catches a paragraph on a fluid track wrapping inside a `scroll_x` box because its minimum width lags behind the current
-// track progress.
+// track progress, for a paragraph of runs and for one that holds its text itself, as the ABI allows
 #[test]
 fn paragraph_on_a_track_keeps_its_line_in_a_sideways_box() {
     const LINE: &str = "one line of words that is wider than every view";
@@ -1193,13 +1193,15 @@ fn paragraph_on_a_track_keeps_its_line_in_a_sideways_box() {
     let fluid = Style::new().cq_font_size(14, 28).cq_linear();
     ui.container(Style::new().cq_track(100, 500), |ui| {
         ui.container(Style::new().scroll_x().expand_w().id(CODE_BOX), |ui| {
-            ui.span(fluid.id(LABEL), LINE);
+            ui.text(fluid.id(LABEL), LINE);
             ui.paragraph(fluid.id(PARAGRAPH), |ui| {
-                ui.span(fluid, &LINE[..9]);
-                ui.span(fluid, &LINE[9..]);
+                ui.text(fluid, &LINE[..9]);
+                ui.text(fluid, &LINE[9..]);
             });
         });
     });
+    let label = find_element(&solver, LABEL);
+    solver.frame.elements[label].0.layout_flags |= CONTAINER_PARAGRAPH;
     let mut widths = Vec::new();
     for view_w in [100, 200, 150, 130] {
         solve_at(&mut solver, view_w, 0);
@@ -1501,7 +1503,7 @@ fn edge_of_a_run_shows_while_its_paragraph_is_outside_the_window() {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().scroll_y().hide_scrollbar().id(PAGE), |ui| {
             ui.element(Style::new().h(100));
-            ui.paragraph(paragraph, |ui| ui.span(style, "run"));
+            ui.paragraph(paragraph, |ui| ui.text(style, "run"));
             ui.element(Style::new().h(400));
         });
         let prims = solve_in(&mut solver, [400, 98], scroll_y);
@@ -1518,13 +1520,57 @@ fn runs_below_a_set_height_stay_out_of_the_visible_list() {
         ui.container(Style::new(), |ui| {
             ui.paragraph(Style::new().w(100).h(20), |ui| {
                 for _ in 0..10 {
-                    ui.span(Style::new().pad_xy(0, padding).bg(CODE_BG), "row\n");
+                    ui.text(Style::new().pad_xy(0, padding).bg(CODE_BG), "row\n");
                 }
             });
         });
         solve_at(&mut solver, 400, 0);
         assert_eq!(solver.visible_indices, [0, 1, 2, 3], "{padding} px");
     }
+}
+
+// Catches a text that does not flow directly inside a paragraph or a group, a line gap that makes a box of a text, a
+// badge, a sized, a cut or a moved text or a virtual list that flows and loses its box, and a text that flows inside a
+// container of the paragraph or after the paragraph.
+#[test]
+fn texts_flow_only_directly_inside_a_paragraph_and_boxes_stay_boxes() {
+    let body = Style::new().font_size(16);
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    ui.container(Style::new(), |ui| {
+        ui.paragraph(body, |ui| {
+            ui.text(
+                body.bg(CODE_BG).pad_xy(4, 2).hover(Paint::new().bg(BORDER_COLOR)),
+                "chip",
+            );
+            ui.text(body, "");
+            ui.text(body.line_gap(4).expand_w().grow_w(2), "spaced");
+            ui.paragraph(body.expand_w(), |ui| ui.text_copy(body, "grouped"));
+            ui.link_to(id("target"), body, "Target", "/target");
+            ui.container(Style::new(), |ui| ui.label("boxed"));
+            ui.element(Style::new().bg(CODE_BG).pad(4));
+            ui.badge("badge", Tone::Info);
+            ui.button(id("button"), "button", Variant::Primary);
+            ui.text(Style::new().w(40), "wide");
+            ui.text(Style::new().h(30), "tall");
+            ui.text(Style::new().w_permille(400), "share");
+            ui.text(Style::new().ellipsis(), "cut");
+            ui.text(Style::new().max_w(40), "bounded");
+            ui.text(Style::new().offset(0, 2), "moved");
+            ui.text(Style::new().virtual_list(0, 40), "");
+        });
+        ui.label("after");
+    });
+    solve_at(&mut solver, 400, 0);
+    let kinds: Vec<u8> = (solver.frame.inline_kinds.iter())
+        .map(|kind| kind & (PARAGRAPH_ROOT | PARAGRAPH_CHILD))
+        .collect();
+    let [root, run, boxed] = [PARAGRAPH_ROOT, PARAGRAPH_RUN, PARAGRAPH_BOX];
+    let expected = [
+        0, root, run, run, run, run, run, run, boxed, 0, boxed, boxed, boxed, boxed, boxed, boxed, boxed, boxed, boxed,
+        boxed, 0,
+    ];
+    assert_eq!(kinds, expected);
 }
 
 // Catches paragraph line breaking diverging from wrapped `ui.text` or breaking at run boundaries.
@@ -1548,12 +1594,12 @@ fn single_font_paragraph_matches_wrapped_text_across_run_splits() {
                     let end = text
                         .ceil_char_boundary(start + 1 + random.below(20) as usize)
                         .min(text.len());
-                    ui.span(style, &text[start..end]);
+                    ui.text(style, &text[start..end]);
                     run_starts.push(start);
                     start = end;
                 }
             });
-            ui.span(style.w(width), &text);
+            ui.paragraph(style.w(width), |ui| ui.text(style, &text));
             ui.text(style.w(width).wrap(), &text);
         });
         solve_at(&mut solver, 400, 0);
@@ -1570,7 +1616,7 @@ fn single_font_paragraph_matches_wrapped_text_across_run_splits() {
             },
         );
         let leaf = solver.elements().len() - 1;
-        for root in [PARAGRAPH_INDEX, leaf - 1] {
+        for root in [PARAGRAPH_INDEX, leaf - 2] {
             // A paragraph of spaces past the edge has one line and no fragment that names it
             let span = solver.paragraphs.spans[root];
             let lines = if span.first == span.end {
@@ -1732,9 +1778,9 @@ fn huge_text_at_one_pixel_width_stops_at_fragment_cap() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.paragraph(Style::new().w(1), |ui| {
-            ui.span(Style::new(), &"a".repeat(16 << 20));
+            ui.text(Style::new(), &"a".repeat(16 << 20));
             ui.element(Style::new().id(BADGE).w(9).h(9));
-            ui.span(Style::new().id(LINK), "b");
+            ui.text(Style::new().id(LINK), "b");
         });
     });
     solve_at(&mut solver, 400, 0);
@@ -1768,7 +1814,7 @@ fn inline_picture_clamps_to_paragraph_width_and_keeps_aspect() {
         ui.container(Style::new(), |ui| {
             ui.paragraph(Style::new().w(124), |ui| {
                 ui.paragraph(Style::new().pad_xy(2, 0), |ui| {
-                    ui.pixels(style.id(PICTURE), &pixels, 200, 100);
+                    ui.pixels(style.id(PICTURE), &pixels, 200, 100, "");
                 });
             });
         });
@@ -1851,8 +1897,8 @@ fn write_random_tree(ui: &mut HostUi<'_>, random: &mut SplitMix64, pixels: &[[u8
             match random.below(5) {
                 0 => ui.text(style, &text),
                 1 => ui.text(style.wrap(), &text),
-                2 => ui.pixels(style, pixels, 80, 40),
-                _ => ui.span(style, &text),
+                2 => ui.pixels(style, pixels, 80, 40, ""),
+                _ => ui.paragraph(style, |ui| ui.text(Style::new(), &text)),
             }
             continue;
         }
@@ -1863,10 +1909,13 @@ fn write_random_tree(ui: &mut HostUi<'_>, random: &mut SplitMix64, pixels: &[[u8
             2 => style.row().wrap(),
             3 => style.masonry(),
             4 => style.row_or_col(),
-            5 => style,
-            _ => style.paragraph(),
+            _ => style,
         };
-        ui.container(style, |ui| write_random_tree(ui, random, pixels, depth - 1, kind > 5));
+        if kind > 5 {
+            ui.paragraph(style, |ui| write_random_tree(ui, random, pixels, depth - 1, true));
+        } else {
+            ui.container(style, |ui| write_random_tree(ui, random, pixels, depth - 1, false));
+        }
     }
 }
 
@@ -1907,7 +1956,7 @@ fn paragraph_without_font_size_keeps_lines_of_small_text_small() {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().cq_track(100, 900), |ui| {
             ui.paragraph(style, |ui| {
-                ui.paragraph(style, |ui| ui.span(Style::new().font_size(10), "small"));
+                ui.paragraph(style, |ui| ui.text(Style::new().font_size(10), "small"));
             });
         });
         solve_at(&mut solver, 400, 0);
@@ -2111,10 +2160,10 @@ fn offset_on_inline_box_moves_only_the_box() {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new(), |ui| {
             ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
-                ui.span(Style::new(), "ab");
-                let style: Style<Ext> = Style::new().id(BADGE).into();
+                ui.text(Style::new(), "ab");
+                let style: Style<Ext> = Style::new().w(30).id(BADGE).into();
                 ui.text(offset.map_or(style, |[x, y]| style.offset(x, y)), "box");
-                ui.span(Style::new().id(LINK), "cd");
+                ui.text(Style::new().id(LINK), "cd");
             });
         });
         solve_at(&mut solver, 400, 0);
@@ -2132,7 +2181,7 @@ fn adjacent_run_underlines_join_without_gap_or_overlap() {
     ui.container(Style::new(), |ui| {
         ui.paragraph(Style::new(), |ui| {
             for text in ["abc", "de", "fghi"] {
-                ui.span(Style::new().font_size(13).underline().text_color(TEXT_COLOR), text);
+                ui.text(Style::new().font_size(13).underline().text_color(TEXT_COLOR), text);
             }
         });
     });
@@ -2162,13 +2211,13 @@ fn no_word_of_a_paragraph_breaks_in_a_table_at_its_least_width() {
             ui.aligned_rows(Style::new(), |ui| {
                 ui.row(Style::new(), |ui| {
                     ui.paragraph(body.id(PARAGRAPH), |ui| {
-                        ui.span(body.pad_left(pads[0]).pad_right(pads[1]), texts[0].as_str());
-                        ui.span(body, texts[1].as_str());
+                        ui.text(body.pad_left(pads[0]).pad_right(pads[1]), texts[0].as_str());
+                        ui.text(body, texts[1].as_str());
                         ui.paragraph(body.pad_left(pads[2]).pad_right(pads[3]), |ui| {
-                            ui.span(body, texts[2].as_str())
+                            ui.text(body, texts[2].as_str())
                         });
                         ui.element(Style::new().w(box_w).h(4));
-                        ui.span(body, texts[3].as_str());
+                        ui.text(body, texts[3].as_str());
                     });
                 });
             });
@@ -2216,8 +2265,8 @@ fn expanding_paragraph_in_wrapping_row_takes_its_own_line() {
             ui.container(Style::new().row().wrap().w(400), |ui| {
                 ui.element(Style::new().w(390).h(20));
                 ui.paragraph(style.id(PARAGRAPH), |ui| {
-                    ui.span(Style::new(), "a text of two runs that is wider than ");
-                    ui.span(Style::new().bold(), "the room beside the box of its row");
+                    ui.text(Style::new(), "a text of two runs that is wider than ");
+                    ui.text(Style::new().bold(), "the room beside the box of its row");
                 });
             });
         });
@@ -2245,9 +2294,9 @@ fn paragraph_runs_follow_offset_and_sticky() {
             ui.container(Style::new().scroll_y().id(PAGE), |ui| {
                 ui.element(Style::new().h(20));
                 ui.paragraph(style.id(PARAGRAPH), |ui| {
-                    ui.span(Style::new().bg(CODE_BG), "some words ");
+                    ui.text(Style::new().bg(CODE_BG), "some words ");
                     ui.text(Style::new().id(BADGE).pad(4), "box");
-                    ui.span(Style::new().id(LINK), " and a link of some words");
+                    ui.text(Style::new().id(LINK), " and a link of some words");
                 });
                 ui.element(Style::new().h(2_000));
             });
@@ -2269,7 +2318,7 @@ fn optional_child_in_inline_box_preserves_paragraph_width() {
         let mut ui = solver.begin_host_frame(0);
         ui.row(Style::new(), |ui| {
             ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
-                ui.span(Style::new(), "some words before ");
+                ui.text(Style::new(), "some words before ");
                 ui.row(Style::new().id(BADGE), |ui| {
                     ui.label("box");
                     ui.text(Style::new().when(is_optional, Style::optional), "extra");
@@ -2296,9 +2345,9 @@ fn scroll_into_view_includes_all_lines_of_wrapped_link() {
     ui.container(Style::new().scroll_y().id(PAGE), |ui| {
         ui.element(Style::new().h(600));
         ui.paragraph(Style::new().w(90).id(PARAGRAPH), |ui| {
-            ui.span(Style::new(), "before ");
-            ui.link(LINK, "a link of some words");
-            ui.span(Style::new(), " after");
+            ui.text(Style::new(), "before ");
+            ui.link(LINK, Style::new(), "a link of some words");
+            ui.text(Style::new(), " after");
         });
         ui.element(Style::new().h(600));
     });
@@ -2326,7 +2375,7 @@ fn adjacent_run_glyphs_continue_pen_on_shared_baseline() {
     ui.container(Style::new(), |ui| {
         ui.paragraph(Style::new(), |ui| {
             for (index, font_px) in [13, 20, 13].into_iter().enumerate() {
-                ui.span(Style::new().font_size(font_px).text_color(color_of(index)), "abc");
+                ui.text(Style::new().font_size(font_px).text_color(color_of(index)), "abc");
             }
         });
     });
@@ -2352,8 +2401,8 @@ fn paragraph_in_baseline_row_aligns_on_first_line_baseline() {
     ui.container(Style::new(), |ui| {
         ui.row(Style::new().baseline_cross(), |ui| {
             ui.paragraph(Style::new().w(60).pad_top(7).id(PARAGRAPH), |ui| {
-                ui.span(Style::new().font_size(10), "small ");
-                ui.span(Style::new().font_size(24), "big words");
+                ui.text(Style::new().font_size(10), "small ");
+                ui.text(Style::new().font_size(24), "big words");
             });
             ui.text(Style::new().font_size(40).id(LABEL), "label");
         });
@@ -2374,12 +2423,12 @@ fn press_beside_the_lines_of_a_run_reaches_what_is_painted_there() {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new(), |ui| {
             ui.paragraph(Style::new().w(100), |ui| {
-                ui.span(Style::new(), "aaaa ");
+                ui.text(Style::new(), "aaaa ");
                 if has_overlay {
                     ui.text(Style::new().overlay(), "over");
                 }
                 let run = Style::new().when(!has_overlay, |style| style.no_select());
-                ui.span(run, "cc dddd eeee ffff gggg");
+                ui.text(run, "cc dddd eeee ffff gggg");
             });
         });
         solve_at(&mut solver, 400, 0);
@@ -2416,7 +2465,7 @@ fn press_and_drag_over_a_nested_paragraph_land_on_the_run_at_the_pointer() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.paragraph(Style::new(), |ui| {
-            ui.span(Style::new(), "before ");
+            ui.text(Style::new(), "before ");
             write_flow(ui, Style::new().w(100).into(), &nested);
         });
     });
@@ -2460,13 +2509,13 @@ fn press_beside_an_inline_box_takes_its_nearest_line() {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new(), |ui| {
             ui.paragraph(Style::new().id(PARAGRAPH), |ui| {
-                ui.span(Style::new(), "before ");
+                ui.text(Style::new(), "before ");
                 ui.element(Style::new().w(20).h(60));
                 let held = Style::new().w(50).h(80).pad_top(6).id(LABEL);
                 if is_nested {
                     ui.paragraph(held, |ui| {
-                        ui.span(Style::new(), &WORDS[..2]);
-                        ui.span(Style::new(), &WORDS[2..]);
+                        ui.text(Style::new(), &WORDS[..2]);
+                        ui.text(Style::new(), &WORDS[2..]);
                     });
                 } else {
                     ui.text(held.wrap(), WORDS);
@@ -2506,7 +2555,7 @@ fn highlight_of_every_range_meets_its_neighbors_on_whole_pixels() {
     ui.container(Style::new(), |ui| {
         ui.paragraph(Style::new(), |ui| {
             for (font_px, text) in RUNS {
-                ui.span(Style::new().font_size(font_px).text_color(TEXT_COLOR), text);
+                ui.text(Style::new().font_size(font_px).text_color(TEXT_COLOR), text);
             }
         });
     });
@@ -2567,29 +2616,29 @@ fn words_and_lines_go_on_through_the_runs_of_a_paragraph() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.paragraph(Style::new(), |ui| {
-            ui.span(Style::new(), "say un");
-            ui.span(Style::new(), "believ");
-            ui.span(Style::new(), "able things ");
+            ui.text(Style::new(), "say un");
+            ui.text(Style::new(), "believ");
+            ui.text(Style::new(), "able things ");
             ui.text(Style::new().w(40).h(16), "badge");
-            ui.span(Style::new(), "x  ");
-            ui.span(Style::new(), "  y");
-            ui.span(Style::new().no_select(), "skip");
-            ui.span(Style::new(), "word\nnext line");
+            ui.text(Style::new(), "x  ");
+            ui.text(Style::new(), "  y");
+            ui.text(Style::new().no_select(), "skip");
+            ui.text(Style::new(), "word\nnext line");
         });
         ui.paragraph(Style::new(), |ui| {
             ui.text(Style::new().w(40).h(16), "badge");
-            ui.span(Style::new(), " tail");
-            ui.span(Style::new(), " end");
+            ui.text(Style::new(), " tail");
+            ui.text(Style::new(), " end");
         });
         ui.paragraph(Style::new(), |ui| {
-            ui.span(Style::new(), "kept");
-            ui.span(Style::new().no_select(), "1\n2");
-            ui.span(Style::new(), "after");
+            ui.text(Style::new(), "kept");
+            ui.text(Style::new().no_select(), "1\n2");
+            ui.text(Style::new(), "after");
         });
         ui.paragraph(Style::new(), |ui| {
-            ui.span(Style::new(), "μια κα");
-            ui.span(Style::new(), "λημέρα 👋🏽");
-            ui.span(Style::new(), "🏽 τέλος");
+            ui.text(Style::new(), "μια κα");
+            ui.text(Style::new(), "λημέρα 👋🏽");
+            ui.text(Style::new(), "🏽 τέλος");
         });
     });
     solve_at(&mut solver, 400, 0);
@@ -2676,25 +2725,25 @@ fn copy_joins_the_runs_and_boxes_of_a_paragraph() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.paragraph(Style::new(), |ui| {
-            ui.span(Style::new(), "beside ");
+            ui.text(Style::new(), "beside ");
             ui.text(Style::new().w(60).h(16), "a badge");
             ui.text(Style::new().w(60).h(16), "two");
-            ui.span(Style::new().pad_xy(5, 4), ".");
+            ui.text(Style::new().pad_xy(5, 4), ".");
         });
         ui.paragraph(Style::new(), |ui| {
-            ui.span(Style::new(), "a ");
+            ui.text(Style::new(), "a ");
             ui.paragraph(Style::new().w(90), |ui| {
-                ui.span(Style::new(), "nested ");
-                ui.span(Style::new(), "one");
+                ui.text(Style::new(), "nested ");
+                ui.text(Style::new(), "one");
             });
             ui.container(Style::new().w(50).h(50), |ui| {
                 ui.text(Style::new(), "top");
                 ui.text(Style::new(), "end");
             });
-            ui.span(Style::new(), "last");
+            ui.text(Style::new(), "last");
             ui.paragraph(Style::new(), |ui| {
                 ui.text(Style::new().overlay(), "over");
-                ui.span(Style::new(), "after");
+                ui.text(Style::new(), "after");
             });
         });
     });
@@ -2708,7 +2757,7 @@ fn copy_joins_the_runs_and_boxes_of_a_paragraph() {
     for (depth, joined) in [(100, true), (MAX_FLOW_CLIMB + 1, false)] {
         let mut ui = solver.begin_host_frame(0);
         ui.paragraph(Style::new(), |ui| {
-            ui.span(Style::new(), "near");
+            ui.text(Style::new(), "near");
             nest(ui, depth);
         });
         assert_eq!(copy(&mut solver) == "neardeep", joined, "depth {depth}");
@@ -2723,10 +2772,10 @@ fn focus_rings_of_a_wrapped_link_follow_its_line_boxes() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().scroll_y().id(PAGE), |ui| {
         ui.paragraph(Style::new().w(120).gap(6).pad_top(20), |ui| {
-            ui.span(Style::new(), "before ");
+            ui.text(Style::new(), "before ");
             ui.paragraph(Style::new().id(LINK).pad_xy(5, 2).bg(CODE_BG), |ui| {
-                ui.span(Style::new(), "a link of some words ");
-                ui.span(Style::new().bold(), "that take three lines");
+                ui.text(Style::new(), "a link of some words ");
+                ui.text(Style::new().bold(), "that take three lines");
             });
         });
         ui.element(Style::new().h(600));
@@ -2762,7 +2811,7 @@ fn focus_rings_of_a_wrapped_link_follow_its_line_boxes() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         ui.paragraph(Style::new().w(120).gap(6).h(CUT_H), |ui| {
-            ui.link(LINK, "a link of some words that take three lines");
+            ui.link(LINK, Style::new(), "a link of some words that take three lines");
         });
     });
     let (_, rings) = read_boxes(&mut solver, 0);
@@ -2785,14 +2834,14 @@ fn link_is_hit_on_the_picture_and_the_padded_code_it_holds() {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().pad_top(60), |ui| {
             ui.paragraph(Style::new(), |ui| {
-                ui.span(Style::new(), "before ");
+                ui.text(Style::new(), "before ");
                 let link = Style::new().font_size(font_px).bg(CODE_BG);
-                let link = ui.style_link_to(LINK, link, "/guide");
+                let link = ui.with_link(LINK, link, "/guide");
                 ui.paragraph(link, |ui| {
-                    ui.span(Style::new(), "a link ");
+                    ui.text(Style::new(), "a link ");
                     ui.element(Style::new().w(20).h(40).id(PICTURE));
                     ui.paragraph(Style::new().pad_xy(0, 9), |ui| {
-                        ui.span(Style::new().pad_xy(5, 6).id(LABEL), "code");
+                        ui.text(Style::new().pad_xy(5, 6).id(LABEL), "code");
                     });
                 });
             });
@@ -2855,7 +2904,7 @@ fn layers_of_a_wrapped_group_walk_its_lines_once() {
             ui.container(Style::new().w(clip_w), |ui| {
                 ui.paragraph(Style::new().w(60).end_main(), |ui| {
                     ui.paragraph(Style::new().id(LINK), |ui| {
-                        ui.span(Style::new(), &"word ".repeat(10));
+                        ui.text(Style::new(), &"word ".repeat(10));
                         for _ in 0..LAYERS {
                             ui.element(layer.w(10).h(10));
                         }
@@ -2892,10 +2941,10 @@ fn picture_moved_by_an_offset_takes_its_link_along() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().pad_top(60), |ui| {
         ui.paragraph(Style::new(), |ui| {
-            let link = ui.style_link_to(LINK, Style::new().font_size(14), "/guide");
+            let link = ui.with_link(LINK, Style::new().font_size(14), "/guide");
             ui.paragraph(link, |ui| {
                 ui.element(Style::new().top_layer().w(60).h(20).id(MENU));
-                ui.span(Style::new(), "a link ");
+                ui.text(Style::new(), "a link ");
                 ui.element(Style::new().w(20).h(40).offset(-30, 12).id(PICTURE));
             });
         });
@@ -2923,8 +2972,8 @@ fn run_out_of_sight_with_a_shadow_in_view_takes_no_drag() {
     ui.container(Style::new(), |ui| {
         ui.container(Style::new().w(40), |ui| {
             ui.paragraph(Style::new().w(300), |ui| {
-                ui.span(Style::new(), "word   ");
-                ui.span(Style::new().shadow(40).bg(CODE_BG), "hidden");
+                ui.text(Style::new(), "word   ");
+                ui.text(Style::new().shadow(40).bg(CODE_BG), "hidden");
             });
         });
     });
@@ -2943,7 +2992,7 @@ fn link_of_a_root_paragraph_ends_at_the_edge_of_the_view() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.paragraph(Style::new(), |ui| {
-        ui.span(Style::new().pad_xy(0, 10).id(LINK).takes_pointer(), "link");
+        ui.text(Style::new().pad_xy(0, 10).id(LINK).takes_pointer(), "link");
     });
     let view = ClipRect::from_viewport(0, 50, 400, VIEW_H);
     solver.solve(

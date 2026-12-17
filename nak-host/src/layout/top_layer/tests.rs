@@ -109,10 +109,10 @@ fn a_top_layer_takes_its_side_and_alignment_flips_at_an_edge_and_is_cut_when_no_
         ([50, 260], layer, 50, [50, 210, 100, 50]),
         ([50, 50], layer.layer_align_center(), 50, [20, 70, 100, 50]),
         ([50, 50], layer.layer_align_end(), 50, [4, 70, 100, 50]),
-        ([50, 50], layer.side_inline_end(), 50, [90, 50, 100, 50]),
-        ([330, 50], layer.side_inline_end(), 50, [230, 50, 100, 50]),
-        ([50, 100], layer.side_block_start(), 50, [50, 50, 100, 50]),
-        ([50, 20], layer.side_block_start(), 50, [50, 40, 100, 50]),
+        ([50, 50], layer.side_after(), 50, [90, 50, 100, 50]),
+        ([330, 50], layer.side_after(), 50, [230, 50, 100, 50]),
+        ([50, 100], layer.side_above(), 50, [50, 50, 100, 50]),
+        ([50, 20], layer.side_above(), 50, [50, 40, 100, 50]),
         ([50, 50], layer.layer_inside(), 50, [50, 50, 100, 50]),
         ([50, 140], layer, 200, [50, 160, 100, 136]),
         ([50, -18], layer, 50, [50, 4, 100, 50]),
@@ -167,7 +167,7 @@ fn top_layers_paint_and_take_presses_above_the_page_in_the_order_of_the_frame() 
             ui.container(layer, |ui| {
                 let item = Style::new().w(60).h(20).id(item_id(ITEM_ID_NAME, 0));
                 ui.container(item, |ui| {
-                    let inner = Style::new().top_layer().side_inline_end().w(80).h(40);
+                    let inner = Style::new().top_layer().side_after().w(80).h(40);
                     ui.element(inner.bg(0x2222_22FF).id(INNER_LAYER));
                 });
             });
@@ -342,7 +342,7 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
                 let item = Style::new().w(60).h(20).id(item_id(ITEM_ID_NAME, 0));
                 let item = item.takes_pointer();
                 ui.container(item, |ui| {
-                    let inner = Style::new().top_layer().side_inline_end().w(80).h(40);
+                    let inner = Style::new().top_layer().side_after().w(80).h(40);
                     ui.element(inner.id(INNER_LAYER));
                 });
             });
@@ -429,13 +429,17 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
     solve(&mut solver, NO_POINTER);
     let upper = rect_of(&solver, INNER_LAYER);
     assert_eq!(press(&solver, [upper.x + 5, upper.y + 5]), (vec![], true));
+    assert_eq!(
+        press(&solver, [upper.x + 100, upper.y + 50]),
+        (vec![INNER_LAYER], false)
+    );
     assert_eq!(press(&solver, [300, 60]), (vec![], false));
 
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
         let anchor = Style::new().overlay().offset(50, 50).w(200).h(40).id(ANCHOR);
         ui.container(anchor, |ui| {
-            let beside = Style::new().top_layer().side_inline_end().w(80).h(40);
+            let beside = Style::new().top_layer().side_after().w(80).h(40);
             ui.element(beside.id(LAYER));
             ui.button(MODAL_BUTTON, "Open", Variant::Ghost);
             ui.dropdown(LIST, |ui| ui.menu_item(item_id(ITEM_ID_NAME, 0), "Item"));
@@ -462,8 +466,28 @@ fn a_press_closes_the_layers_that_do_not_hold_it_and_reaches_the_page_unless_it_
     });
     solve(&mut solver, NO_POINTER);
     let button = rect_of(&solver, MODAL_BUTTON);
-    assert_eq!(press(&solver, [5, 5]), (vec![LIST], true));
+    assert_eq!(press(&solver, [5, 5]), (vec![LIST, MODAL_BACKDROP], false));
     assert_eq!(press(&solver, [button.x + 5, button.y + 5]), (vec![LIST], false));
+
+    for is_inside_popover in [false, true] {
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().w(400).h(300), |ui| {
+            ui.modal(MODAL_BACKDROP, 200, |ui| {
+                ui.element(Style::new().h(80).id(PAGE_BOX));
+                let write_inner = |ui: &mut Ui<&mut LayoutSolver>| ui.modal(INNER_LAYER, 60, |ui| ui.label("inner"));
+                if is_inside_popover {
+                    ui.popover(LAYER, write_inner);
+                } else {
+                    write_inner(ui);
+                }
+            });
+        });
+        solve(&mut solver, NO_POINTER);
+        assert_eq!(solver.find_innermost_layer().unwrap().id, INNER_LAYER);
+        assert_eq!(press(&solver, [5, 5]).0, [INNER_LAYER], "{is_inside_popover}");
+        let inner = rect_of(&solver, INNER_LAYER);
+        assert_eq!(press(&solver, [inner.x + 2, inner.y + 2]).0, [INNER_LAYER]);
+    }
 }
 
 // Catches a step past the items of the group, an item inside a row of the menu left out, a step that keeps no wrap, and a
@@ -723,9 +747,9 @@ fn tooltip_of_a_wrapped_link_shows_on_the_line_under_the_pointer() {
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().pad(60), |ui| {
             ui.paragraph(Style::new().w(width).gap(20), |ui| {
-                ui.span(Style::new(), "before ");
+                ui.text(Style::new(), "before ");
                 ui.paragraph(Style::new().id(ANCHOR).font_size(14), |ui| {
-                    ui.span(Style::new().font_size(14), "a link of several words ");
+                    ui.text(Style::new().font_size(14), "a link of several words ");
                     ui.element(Style::new().w(20).h(60).id(PAGE_BOX));
                 });
                 ui.tooltip("Opens");
@@ -783,9 +807,9 @@ fn menu_of_a_wrapped_link_sits_at_its_first_line_in_sight() {
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().scroll_y().id(LIST), |ui| {
         ui.paragraph(Style::new().w(110).gap(20), |ui| {
-            ui.span(Style::new(), "before ");
+            ui.text(Style::new(), "before ");
             ui.paragraph(Style::new().id(ANCHOR), |ui| {
-                ui.span(Style::new(), "a link of several words");
+                ui.text(Style::new(), "a link of several words");
                 ui.element(Style::new().top_layer().w(100).h(30).id(LAYER));
             });
         });
@@ -834,7 +858,7 @@ fn layers_of_a_link_show_while_only_the_top_of_its_picture_is_in_view() {
         ui.element(Style::new().h(PICTURE_TOP as u16));
         ui.paragraph(Style::new(), |ui| {
             ui.paragraph(Style::new().id(ANCHOR).font_size(14), |ui| {
-                ui.span(Style::new().font_size(14), "a link ");
+                ui.text(Style::new().font_size(14), "a link ");
                 ui.element(Style::new().w(20).h(60).id(PAGE_BOX));
                 ui.element(Style::new().top_layer().w(100).h(30).id(LAYER));
             });
@@ -867,7 +891,7 @@ fn menu_and_tooltip_of_a_wrapped_link_sit_at_different_lines() {
     ui.container(Style::new(), |ui| {
         ui.paragraph(Style::new().w(110).gap(40), |ui| {
             ui.paragraph(Style::new().id(ANCHOR), |ui| {
-                ui.span(Style::new(), "a link of several words");
+                ui.text(Style::new(), "a link of several words");
                 ui.element(Style::new().top_layer().w(100).h(30).id(LAYER));
             });
             ui.tooltip("Opens");

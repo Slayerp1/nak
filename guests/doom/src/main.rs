@@ -492,11 +492,10 @@ fn read_input(game: &mut Game, frame: &Frame, is_naming_save: bool, has_capture:
                 SUBPX_PER_UNIT
             };
             game.wheel.add(wheel.delta_y_subpx, notch_subpx);
-        } else if let Some(text) = event.text_committed()
+        } else if let Some(typed) = frame.committed_text(event)
             && has_capture
             && is_naming_save
         {
-            let typed = frame.read_input_text(text.text_offset, text.text_len);
             unsafe { queue_typed_keys(game, typed) };
         } else if let Some(key) = event.key()
             && has_capture
@@ -581,7 +580,7 @@ fn write_page(frame: &Frame, ui: &mut Ui, game: &Game) {
             None => {
                 let picture = Style::new().w(picture_w).h(picture_h).fit_fill().pixelated();
                 let pixels = unsafe { &(*SCREEN.as_ptr()).pixels };
-                ui.pixels(picture, pixels, SCREEN_WIDTH, SCREEN_HEIGHT);
+                ui.pixels(picture, pixels, SCREEN_WIDTH, SCREEN_HEIGHT, "");
             }
             Some(stop) => write_stop_card(ui, stop, picture_w, picture_h),
         }

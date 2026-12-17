@@ -126,8 +126,8 @@ fn read_input(frame: &Frame, app: &mut App) {
             app.motion[1] = app.motion[1].wrapping_add(pointer.delta_y_subpx);
         } else if let Some(wheel) = event.wheel() {
             app.wheel = app.wheel.wrapping_add(wheel.delta_y_subpx);
-        } else if let Some(text) = event.text_committed() {
-            app.typed.set(frame.read_input_text(text.text_offset, text.text_len));
+        } else if let Some(text) = frame.committed_text(event) {
+            app.typed.set(text);
         }
     }
 }

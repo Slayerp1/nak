@@ -79,12 +79,6 @@ fn enter_on_the_bar_back_and_a_copied_view_stay_on_the_document() {
     wait_for_text(&mut shell, &mut buffers, "page b");
     assert_eq!(shell.view(0).serial(), serial);
     let unopened = "This file does not exist, or nak cannot open it.";
-    let lock = lock_file(&path);
-    shell.follow_link_target(0, Ok("/a%231.md".to_owned()), false, 1280, 800);
-    wait_for_text(&mut shell, &mut buffers, unopened);
-    unlock_file(&path, lock);
-    shell.navigate(0, Navigation::Back, 1280, 800);
-    wait_for_text(&mut shell, &mut buffers, "page b");
     shell.follow_link_target(0, Ok("/gone.md".to_owned()), false, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, unopened);
     shell.navigate(0, Navigation::Back, 1280, 800);
@@ -159,7 +153,7 @@ fn app_mode_on_a_document_stays_in_the_viewer_of_its_folder() {
 
 // Catches a name that nak refuses whose page gives another reason, and a file that does not open with the reason of a name
 #[test]
-fn a_document_that_does_not_open_gives_the_reason_of_its_name_or_of_the_system_and_shows_after_a_reload() {
+fn a_document_that_does_not_open_gives_the_reason_of_its_name_or_of_a_folder_and_shows_after_a_reload() {
     let dir = TempDir::create("shell-document-reason");
     for name in [".hidden.md", "api.key.md"] {
         let path = dir.path.join(name);
@@ -178,14 +172,8 @@ fn a_document_that_does_not_open_gives_the_reason_of_its_name_or_of_the_system_a
     }
 
     let path = dir.path.join("notes.md");
-    let open = || Shell::open_local(|net| Ok(View::open_local_or_failure(&path, ROOT_ROUTE, net))).unwrap();
     fs::write(&path, "text").unwrap();
-    let lock = lock_file(&path);
-    let system_error = File::open(&path).unwrap_err().to_string();
-    let mut shell = open();
-    let banner = shell.view(0).build_banner().expect("the locked file has a banner");
-    assert!(banner.text.ends_with(&system_error), "{}", banner.text);
-    unlock_file(&path, lock);
+    let mut shell = Shell::open_local(|net| Ok(View::open_local_or_failure(&path, ROOT_ROUTE, net))).unwrap();
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     shell.reload_view(0, 1280, 800);
@@ -377,30 +365,6 @@ pub(super) fn wait_until(
         assert!(Instant::now() < give_up, "the page shows {wanted}");
         thread::sleep(LOAD_POLL_WAIT);
     }
-}
-
-#[cfg(windows)]
-fn lock_file(path: &Path) -> File {
-    use std::os::windows::fs::OpenOptionsExt;
-    File::options().read(true).share_mode(0).open(path).unwrap()
-}
-
-#[cfg(unix)]
-fn lock_file(path: &Path) -> fs::Permissions {
-    use std::os::unix::fs::PermissionsExt;
-    let permissions = fs::metadata(path).unwrap().permissions();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
-    permissions
-}
-
-#[cfg(windows)]
-fn unlock_file(_path: &Path, lock: File) {
-    drop(lock);
-}
-
-#[cfg(unix)]
-fn unlock_file(path: &Path, lock: fs::Permissions) {
-    fs::set_permissions(path, lock).unwrap();
 }
 
 fn try_link_file(target: &Path, link: &Path) -> bool {

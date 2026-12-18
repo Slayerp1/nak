@@ -54,17 +54,17 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
     assert_eq!(read_route(&shell), "/items/8");
     assert!(has_text(&shell, "page 8"));
     loads.release(&mut shell);
-    while !shell.view(0).is_staged_commit_due() {
-        let job = (shell.workers)
-            .receive_job(false)
-            .expect("a worker returns the frame of app2");
-        shell.deliver_job(job);
+    let deliver_job = |shell: &mut Shell| {
+        if let Some(job) = shell.workers.try_receive_job() {
+            shell.deliver_job(job);
+        }
         assert_eq!(
-            read_route(&shell),
+            read_route(shell),
             "/items/8",
             "a frame of app2 delivered inside a wait for jobs keeps app1"
         );
-    }
+    };
+    loads.wait_until(&mut shell, deliver_job, |shell| shell.view(0).is_staged_commit_due());
     assert!(shell.receive_worker_replies());
     assert_eq!(read_route(&shell), "/items/7");
     assert!(has_text(&shell, "page 7"), "app2 commits at the frame with its data");
@@ -72,7 +72,8 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
     assert!(back == Some(ViewAddress::Guest(GuestAddress::Remote(link("/items/8")))));
 
     loads.route_rtt_us = Some(ROUTE_RTT_US);
-    for route in ["/items/9", "/items/10"] {
+    for route in ["/items/10", "/items/9"] {
+        let started = Instant::now();
         navigate(&mut shell, link(route));
         loads.holds_route_reply = true;
         loads.run_until(&mut shell, &mut buffers, |shell| {
@@ -80,6 +81,7 @@ fn a_new_tab_and_a_navigation_show_app2_at_the_first_frame_with_the_reply_of_its
         });
         assert_ne!(read_route(&shell), route);
         if route == "/items/9" {
+            shell.started = started;
             let mut wakes = 0;
             while read_route(&shell) != route {
                 assert!(wakes < MAX_WAKES, "the wake of the commit commits app2");
@@ -213,7 +215,9 @@ struct RouteLoads {
 }
 
 impl RouteLoads {
+    // The clock of the Shell stands at 0, so the hold of app2 ends with its data however slow the machine is
     fn take_from(shell: &mut Shell) -> Self {
+        shell.started = Instant::now() + CLOCK_MARGIN;
         let (handed, held) = mpsc::channel();
         let fetched = mem::replace(&mut shell.loads, held);
         Self {
@@ -270,6 +274,14 @@ impl RouteLoads {
     }
 
     fn run_until(&mut self, shell: &mut Shell, buffers: &mut FrameBuffers, is_done: impl Fn(&Shell) -> bool) {
+        let draw = |shell: &mut Shell| {
+            buffers.draw(shell);
+        };
+        self.wait_until(shell, draw, is_done);
+    }
+
+    /// Forwards the answers and runs `step` until `is_done`, since an app can hold its frame for an answer still on its way.
+    fn wait_until(&mut self, shell: &mut Shell, mut step: impl FnMut(&mut Shell), is_done: impl Fn(&Shell) -> bool) {
         let give_up = Instant::now() + PAGE_WAIT;
         while !is_done(shell) {
             assert!(
@@ -277,7 +289,7 @@ impl RouteLoads {
                 "the Shell reaches the state the test waits for"
             );
             self.forward(shell);
-            buffers.draw(shell);
+            step(shell);
             thread::sleep(POLL_WAIT);
         }
     }

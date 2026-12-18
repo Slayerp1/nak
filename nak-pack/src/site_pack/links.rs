@@ -14,6 +14,8 @@ const WWW: &str = "www";
 const WEB_SCHEMES: [&str; 2] = ["https", "http"];
 const MAX_HOST_BYTES: usize = 253;
 const PAGE_ENDS: [&str; 3] = [".md", "/index.md", "/README.md"];
+/// The end of a link to the built page of a chapter, as mdBook sources write it.
+const BUILT_PAGE_END: &str = ".html";
 const TRAILING_MARKS: [char; 8] = ['?', '!', '.', ',', ':', '*', '_', '~'];
 
 /// Resolves `target` relative to `page` and appends the result to `out`. Relative paths become routes within the open
@@ -43,7 +45,8 @@ pub fn write_picture_path(out: &mut String, page: &str, target: &str) -> bool {
     !has_scheme(target) && write_path(out, page, split_route(target).path)
 }
 
-/// Returns the `tries`-th fallback page path when no file exists at `path` (`.md`, `/index.md`, `/README.md`).
+/// Returns the `tries`-th fallback page path when no file exists at `path` (`.md`, `/index.md`, `/README.md`, or
+/// `.md` in place of `.html`).
 pub fn find_page_path(path: &str, tries: usize) -> Option<String> {
     let (folder, ends) = split_page_ends(path);
     Some([folder, ends.get(tries)?].concat())
@@ -152,6 +155,9 @@ fn decode_segment(segment: &str) -> Option<Cow<'_, str>> {
 }
 
 fn split_page_ends(path: &str) -> (&str, &'static [&'static str]) {
+    if let Some(page) = path.strip_suffix(BUILT_PAGE_END) {
+        return (page, &PAGE_ENDS[..1]);
+    }
     match path.strip_suffix('/') {
         Some("") => (path, &[]),
         Some(folder) => (folder, &PAGE_ENDS[1..]),

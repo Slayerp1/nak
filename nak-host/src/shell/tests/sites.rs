@@ -49,6 +49,7 @@ fn a_site_holds_exactly_the_files_that_the_links_of_its_pages_open_in_the_viewer
         ("[10](../above.md)", false),
         ("[11](guide%2Findex.md)", false),
         ("[12](/nowhere)", false),
+        ("[13](Case.html#part)", true),
     ];
     let source: Vec<&str> = targets.iter().map(|(link, _)| *link).collect();
     fs::write(pages.join("README.md"), source.join("\n\n")).unwrap();
@@ -57,7 +58,7 @@ fn a_site_holds_exactly_the_files_that_the_links_of_its_pages_open_in_the_viewer
     let mut opened = Vec::new();
     for (at, (link, is_packed)) in targets.into_iter().enumerate() {
         let mut shell = open_page_of(&pages, "/README.md");
-        wait_for_text(&mut shell, &mut FrameBuffers::new(), "12");
+        wait_for_text(&mut shell, &mut FrameBuffers::new(), "13");
         let solver = shell.view(0).solver();
         let text = (0..solver.elements().len()).find(|&index| solver.element_text(index) == at.to_string());
         let target = (0..=text.unwrap())
@@ -91,7 +92,7 @@ fn a_site_holds_exactly_the_files_that_the_links_of_its_pages_open_in_the_viewer
         .assets()
         .map(|(path, _)| path)
         .filter(|path| !["/", "/README.md", "/SUMMARY.md"].contains(path));
-    assert_eq!(paths.count(), 7, "{opened:?}");
+    assert_eq!(paths.count(), 8, "{opened:?}");
 }
 
 #[test]

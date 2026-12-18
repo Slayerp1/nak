@@ -23,7 +23,7 @@ Exact method signatures, flags, and ABI structs live in the Rust API documentati
 
 - **Formatting:** headings, lists, task lists, quotes, code blocks, tables, links, and local PNG, JPEG, and WebP images.
 - **HTML tags:** `<details>`, aligned blocks (`align` with `left`, `center`, or `right`), headings, links, images with `width` or `height`, `<br>`, `<hr>`, `<pre>`, `<sup>`, `<sub>`, and inline bold, italic, and code tags. HTML lists and tables flatten to lines of text. Unknown tags are stripped while keeping their text, and `<script>` and `<style>` are omitted with their content.
-- **Links:** a link to another `.md` file opens in the same view, `#section` links follow GitHub heading anchors and open any closed `<details>` enclosing the target, and a link to any other UTF-8 file opens as code. Links cannot leave the opened folder.
+- **Links:** links to other `.md` files open in the same view, `#section` links follow GitHub heading anchors and open any closed `<details>` enclosing the target, and links to other UTF-8 files open as code. A link to `page.html` falls back to `page.md` when no `.html` file exists, matching mdBook chapter links. Links cannot leave the opened folder.
 - **Remote pictures:** nak does not fetch them, so their alt text shows as a link.
 - **Limits:** files up to 16 MB open. A page too large to format within one frame (about 1 MB of typical documentation) shows as plain text.
 

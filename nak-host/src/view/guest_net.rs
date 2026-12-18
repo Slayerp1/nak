@@ -102,6 +102,15 @@ impl CallOrigin {
         }
     }
 
+    /// Notifies the local file worker of the View's visibility for a folder source and returns whether it was notified.
+    fn set_hidden(&self, instance: u64, is_hidden: bool) -> bool {
+        let is_folder = matches!(&self.endpoint, Endpoint::Local(source) if !matches!(source, LocalSource::OneFile(_)));
+        if is_folder {
+            self.net.local_files().set_hidden(instance, is_hidden);
+        }
+        is_folder
+    }
+
     fn cancel_instance(&self, instance: u64) {
         match &self.endpoint {
             Endpoint::Remote { .. } => self.net.cancel_instance(instance),
@@ -151,6 +160,16 @@ impl GuestNet {
             route_payload: None,
             hinted_route: None,
             asset_index: AssetIndexState::Absent,
+        }
+    }
+
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
+    }
+
+    pub(crate) fn set_hidden(&mut self, is_hidden: bool) {
+        if let Some(origin) = &self.origin {
+            self.has_sent_request |= origin.set_hidden(self.instance, is_hidden);
         }
     }
 
@@ -1489,10 +1508,6 @@ impl GuestNet {
 
     pub fn in_flight_writeback(&self) -> u64 {
         self.in_flight_writeback
-    }
-
-    pub fn instance(&self) -> u64 {
-        self.instance
     }
 }
 

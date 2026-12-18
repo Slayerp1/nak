@@ -172,7 +172,7 @@ fn build_request(wire_op: u8, path: &str, recv_len: u32) -> CallRequest {
     build_request_of(wire_op, path, recv_len, 1)
 }
 
-fn build_request_of(wire_op: u8, path: &str, recv_len: u32, instance: u64) -> CallRequest {
+pub(super) fn build_request_of(wire_op: u8, path: &str, recv_len: u32, instance: u64) -> CallRequest {
     CallRequest {
         wire_op,
         flags: 0,

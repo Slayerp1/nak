@@ -586,6 +586,11 @@ impl Shell {
         let mut has_call_answer = false;
         let mut has_hidden_answer = false;
         while let Ok(result) = self.loads.try_recv() {
+            if let NetEventKind::FilesChanged { instance, paths } = result.kind {
+                let mut views = self.tabs.iter_mut().flat_map(|tab| &mut tab.views);
+                has_call_answer |= views.any(|view| view.refresh_files(instance, &paths));
+                continue;
+            }
             for tab_index in 0..self.tabs.len() {
                 let views = &mut self.tabs[tab_index].views;
                 let Some(view_index) = views.iter().position(|view| view.holds_load_ticket(result.ticket)) else {
@@ -631,6 +636,7 @@ impl Shell {
                         has_call_answer |= has_new_size && !view.is_hidden();
                         break;
                     }
+                    NetEventKind::FilesChanged { .. } => {}
                 }
                 applied = true;
                 break;
@@ -2653,6 +2659,7 @@ impl Shell {
             || view.has_unsent_route_change()
             || view.has_unsent_events()
             || view.has_unsent_completions()
+            || view.has_unsent_file_change()
             || view.has_unsent_watch()
             || view.needs_shown_frame()
             || view.is_outside_valid_range(|| {

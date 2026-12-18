@@ -7,9 +7,10 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
@@ -31,6 +32,9 @@ use crate::bundle::BundleApp;
 use crate::console::ConsoleLog;
 use crate::net::{CallRequest, CallResult, CatalogLink, LoadError, NetEvent, NetEventKind, WakeProxy, notify};
 use crate::sandbox::{NakVerifyError, verify_nak};
+use watch::FileWatch;
+
+mod watch;
 
 const HOME_PAGE_NAME: &str = "index.md";
 
@@ -109,6 +113,12 @@ impl LocalFiles {
         self.send_if_running(LocalCommand::CancelInstance { instance });
     }
 
+    /// Pauses file polling for `instance` while its View is hidden, spawning the worker if needed because a View can hide
+    /// before its first call.
+    pub fn set_hidden(&self, instance: u64, is_hidden: bool) {
+        self.send(LocalCommand::SetHidden { instance, is_hidden });
+    }
+
     fn send_call(&self, source: &LocalSource, request: CallRequest, ticket: u64, is_picture: bool) {
         let command = LocalCommand::Call {
             ticket,
@@ -116,14 +126,15 @@ impl LocalFiles {
             request: Box::new(request),
             is_picture,
         };
-        let worker = (self.worker).get_or_init(|| LocalWorker::spawn(self.results.clone(), Arc::clone(&self.wake)));
-        let is_sent = worker
-            .as_ref()
-            .is_some_and(|worker| worker.commands.send(command).is_ok());
-        if !is_sent {
+        if !self.send(command) {
             let failure = CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED);
             notify(&self.results, &self.wake, build_event(ticket, failure));
         }
+    }
+
+    fn send(&self, command: LocalCommand) -> bool {
+        let worker = (self.worker).get_or_init(|| LocalWorker::spawn(self.results.clone(), Arc::clone(&self.wake)));
+        (worker.as_ref()).is_some_and(|worker| worker.commands.send(command).is_ok())
     }
 
     fn send_if_running(&self, command: LocalCommand) {
@@ -272,6 +283,10 @@ enum LocalCommand {
     CancelInstance {
         instance: u64,
     },
+    SetHidden {
+        instance: u64,
+        is_hidden: bool,
+    },
     Stop,
 }
 
@@ -279,15 +294,16 @@ impl LocalCommand {
     /// Whether this command is a call or a read that `cancel`, a `Cancel` or a `CancelInstance`, stops.
     fn is_stopped_by(&self, cancel: &Self, streams: &[FileStream]) -> bool {
         let (ticket, instance) = match self {
-            Self::Call { ticket, request, .. } => (*ticket, Some(request.instance)),
+            Self::Call { ticket, request, .. } => (Some(*ticket), Some(request.instance)),
             Self::ReadStream { ticket, .. } => {
                 let stream = streams.iter().find(|stream| stream.ticket == *ticket);
-                (*ticket, stream.map(|stream| stream.instance))
+                (Some(*ticket), stream.map(|stream| stream.instance))
             }
+            Self::SetHidden { instance, .. } => (None, Some(*instance)),
             Self::Cancel { .. } | Self::CancelInstance { .. } | Self::Stop => return false,
         };
         match cancel {
-            Self::Cancel { ticket: cancelled } => *cancelled == ticket,
+            Self::Cancel { ticket: cancelled } => ticket == Some(*cancelled),
             Self::CancelInstance { instance: cancelled } => instance == Some(*cancelled),
             _ => false,
         }
@@ -333,14 +349,27 @@ struct FileStream {
 }
 
 // The commands that wait behind the next one are taken before its file is read, so a stop returns at once and a cancel
-// drops the calls and the reads it names ahead of their reads
+// drops the calls and the reads it names ahead of their reads. Without any watched files in a visible View, the thread
+// blocks until the next command
 fn run_local_loop(received: &Receiver<LocalCommand>, results: &Sender<NetEvent>, wake: &WakeProxy) {
     let mut streams: Vec<FileStream> = Vec::new();
     let mut waiting: VecDeque<LocalCommand> = VecDeque::new();
+    let mut watch = FileWatch::new(Instant::now());
     let send = |ticket: u64, result: CallResult| notify(results, wake, build_event(ticket, result));
     loop {
-        let Some(mut next) = waiting.pop_front().or_else(|| received.recv().ok()) else {
-            return;
+        let now = Instant::now();
+        for (instance, paths) in watch.poll(now) {
+            let kind = NetEventKind::FilesChanged { instance, paths };
+            notify(results, wake, NetEvent { ticket: 0, kind });
+        }
+        let received_next = || match watch.find_next_poll() {
+            Some(at) => received.recv_timeout(at.saturating_duration_since(now)),
+            None => received.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let mut next = match waiting.pop_front().map_or_else(received_next, Ok) {
+            Ok(next) => next,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
         };
         while let Ok(command) = received.try_recv() {
             match command {
@@ -363,7 +392,10 @@ fn run_local_loop(received: &Receiver<LocalCommand>, results: &Sender<NetEvent>,
                 request,
                 is_picture,
             } => match request.wire_op {
-                WIRE_OP_QUERY => send(ticket, answer_query(&source, &request, is_picture)),
+                WIRE_OP_QUERY => {
+                    watch.add(&source, &request, is_picture);
+                    send(ticket, answer_query(&source, &request, is_picture));
+                }
                 WIRE_OP_STREAM => {
                     let (head, stream) = open_stream(&source, &request, ticket);
                     streams.extend(stream);
@@ -391,7 +423,11 @@ fn run_local_loop(received: &Receiver<LocalCommand>, results: &Sender<NetEvent>,
                 }
             }
             LocalCommand::Cancel { ticket } => streams.retain(|stream| stream.ticket != ticket),
-            LocalCommand::CancelInstance { instance } => streams.retain(|stream| stream.instance != instance),
+            LocalCommand::CancelInstance { instance } => {
+                streams.retain(|stream| stream.instance != instance);
+                watch.remove(instance);
+            }
+            LocalCommand::SetHidden { instance, is_hidden } => watch.set_hidden(instance, is_hidden, now),
             LocalCommand::Stop => return,
         }
     }
@@ -470,30 +506,27 @@ fn build_stream_end(stream: FileStream) -> CallResult {
 fn open_asset(source: &LocalSource, request: &CallRequest) -> Result<(AssetReader, u32), CallResult> {
     let not_found = || build_gateway_error(TRANSPORT_ERR_NOT_FOUND);
     let route = str::from_utf8(&request.path).map_err(|_| not_found())?;
-    let raw_path = route.split_once('?').map_or(route, |(path, _)| path);
-    let open_file = |folder: &Path, path: &str| {
-        let site_file = resolve_site_file(folder, &request.slug, path).ok_or_else(not_found)?;
-        let (file, metadata) = open_regular_file(&site_file.canon_file).map_err(|_| not_found())?;
+    let raw_path = strip_query(route);
+    let open_file = || {
+        let path = find_folder_file(source, &request.slug, route).ok_or_else(not_found)?;
+        let (file, metadata) = open_regular_file(&path).map_err(|_| not_found())?;
         let digest = request.takes_digest.then(Sha256::new);
         Ok((AssetReader::File { file, digest }, metadata.len()))
     };
     let (reader, len) = match source {
-        LocalSource::Folder(folder) => open_file(folder, raw_path)?,
-        LocalSource::Pages { folder, generates_menu } => {
-            let path = decode_file_path(raw_path).ok_or_else(not_found)?;
-            match open_file(folder, &path) {
-                Err(_) if path.strip_prefix('/') == Some(MENU_FILE_NAME) => {
-                    let menu = if *generates_menu {
-                        build_menu(folder)
-                    } else {
-                        String::new()
-                    };
-                    let len = menu.len() as u64;
-                    (AssetReader::Menu(Cursor::new(menu.into_bytes())), len)
-                }
-                opened => opened?,
+        LocalSource::Folder(_) => open_file()?,
+        LocalSource::Pages { folder, generates_menu } => match open_file() {
+            Err(_) if raw_path.strip_prefix('/') == Some(MENU_FILE_NAME) => {
+                let menu = if *generates_menu {
+                    build_menu(folder)
+                } else {
+                    String::new()
+                };
+                let len = menu.len() as u64;
+                (AssetReader::Menu(Cursor::new(menu.into_bytes())), len)
             }
-        }
+            opened => opened?,
+        },
         LocalSource::OneFile(assets) => {
             let asset = assets.find(raw_path).ok_or_else(not_found)?;
             let reader = AssetReader::OneFile {
@@ -509,6 +542,20 @@ fn open_asset(source: &LocalSource, request: &CallRequest) -> Result<(AssetReade
         Ok(total_len) if total_len <= MAX_RESPONSE_BYTES => Ok((reader, total_len)),
         _ => Err(build_gateway_error(TRANSPORT_ERR_OVERSIZED)),
     }
+}
+
+fn find_folder_file(source: &LocalSource, slug: &str, route: &str) -> Option<PathBuf> {
+    let raw_path = strip_query(route);
+    let site_file = match source {
+        LocalSource::Folder(folder) => resolve_site_file(folder, slug, raw_path),
+        LocalSource::Pages { folder, .. } => resolve_site_file(folder, slug, &decode_file_path(raw_path)?),
+        LocalSource::OneFile(_) => None,
+    };
+    site_file.map(|site_file| site_file.canon_file)
+}
+
+fn strip_query(route: &str) -> &str {
+    route.split_once('?').map_or(route, |(path, _)| path)
 }
 
 // A folder file reads from disk and optionally hashes its bytes for digest checks, a generated menu reads from memory,

@@ -505,7 +505,7 @@ fn load(net: &NetClient, loads: &Receiver<NetEvent>, remote: &RemoteAddress, tic
         NetEventKind::Load(Ok(Fetched::App(fetched))) => fetched,
         NetEventKind::Load(Ok(Fetched::Catalog(_))) => panic!("load {ticket} returns a catalog"),
         NetEventKind::Load(Err(error)) => panic!("load {ticket} fails with {error}"),
-        NetEventKind::Symbols(_) | NetEventKind::Call(_) | NetEventKind::PicturePrefix(_) => {
+        _ => {
             panic!("load {ticket} returns another kind of result")
         }
     };

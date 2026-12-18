@@ -476,6 +476,12 @@ pub enum NetEventKind {
     /// Leading bytes of an in-flight path picture, emitted once past 64 KiB and again past 512 KiB so the main thread
     /// can read its dimensions early.
     PicturePrefix(Vec<u8>),
+    /// Request paths whose files in an opened folder changed on disk, targeting the View with matching
+    /// `GuestNet::instance`.
+    FilesChanged {
+        instance: u64,
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -54,6 +54,9 @@ pub const FRAME_INPUT_SHOWN: u32 = 1 << 4;
 pub const FRAME_INPUT_ROUTE_CHANGED: u32 = 1 << 5;
 /// Reserved for the last frame before the View closes.
 pub const FRAME_INPUT_CLOSING: u32 = 1 << 6;
+/// Set by the Host in `FrameContext::input_flags` on the first visible frame after a file the app read from an opened
+/// folder changed on disk. Apps that cache query responses re-fetch them.
+pub const FRAME_INPUT_FILES_CHANGED: u32 = 1 << 7;
 
 /// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;

@@ -348,6 +348,7 @@ fn format_result(result: &NetEvent) -> String {
         NetEventKind::PicturePrefix(prefix) => {
             format!("prefix {ticket} {}", hash_bytes(prefix))
         }
+        NetEventKind::FilesChanged { instance, paths } => format!("files {instance} {paths:?}"),
         NetEventKind::Call(call) => format!(
             "call {ticket} outcome {} code {} flags {:#x} hint {} body {}",
             call.outcome,

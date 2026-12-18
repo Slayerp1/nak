@@ -5,7 +5,7 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 
 pub const DEFAULT_VALUE_NAME: &str = "";
@@ -85,6 +85,23 @@ pub fn delete_key(key: &str) -> Result<bool, String> {
     let wide_key = encode_wide(key);
     // @SAFETY The key name is a NUL terminated UTF 16 buffer that outlives the call
     let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide_key.as_ptr()) };
+    check_delete_status(status, key)
+}
+
+/// Returns whether the value was there.
+pub fn delete_value(key: &str, name: &str) -> Result<bool, String> {
+    let wide_key = encode_wide(key);
+    let wide_name = encode_wide(name);
+    // @SAFETY The key and name are NUL terminated UTF 16 buffers that outlive the call
+    let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide_key.as_ptr(), wide_name.as_ptr()) };
+    check_delete_status(status, key)
+}
+
+pub fn encode_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn check_delete_status(status: u32, key: &str) -> Result<bool, String> {
     match status {
         ERROR_SUCCESS => Ok(true),
         ERROR_FILE_NOT_FOUND => Ok(false),
@@ -93,8 +110,4 @@ pub fn delete_key(key: &str) -> Result<bool, String> {
             io::Error::from_raw_os_error(status as i32)
         )),
     }
-}
-
-pub fn encode_wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }

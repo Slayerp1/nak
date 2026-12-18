@@ -8,10 +8,13 @@ extern crate alloc;
 use alloc::borrow::ToOwned;
 use core::mem;
 
+use nak_abi::id::id;
 use nak_abi::route::{RouteParts, split_route};
 use nak_abi::wire::{CONTENT_UTF8, MAX_ROUTE_BYTES};
 use nak_sdk::net::{NetError, Query, TransportError};
-use nak_sdk::{Frame, MIB, ScrollAlign, Style, TextBuffer, Ui, VirtualRows, nak_main, replace_route};
+use nak_sdk::{
+    FRAME_INPUT_FILES_CHANGED, Frame, MIB, ScrollAlign, Style, TextBuffer, Ui, VirtualRows, nak_main, replace_route,
+};
 
 use arena::{ARENA, ARENA_BYTES};
 use links::find_page_path;
@@ -57,11 +60,14 @@ struct Viewer {
     has_root       : bool,
     menu_file      : Query,
     menu           : Option<Menu>,
+    menu_hash      : u64,
     menu_rows      : VirtualRows,
     is_menu_open   : bool,
     /// Menu row last scrolled into view, or `None` while the menu is closed.
     shown_row      : Option<usize>,
     toggles        : Toggles,
+    /// True after a menu rebuild cleared the page arena, so the page must be reparsed from `file`.
+    needs_reparse  : bool,
     /// True until any `<details>` enclosing the current route fragment have been opened.
     seeks_fragment : bool,
 }
@@ -77,18 +83,29 @@ impl Viewer {
             has_root: false,
             menu_file: Query::new(),
             menu: None,
+            menu_hash: 0,
             menu_rows: VirtualRows::new(),
             is_menu_open: false,
             shown_row: None,
             toggles: Toggles::new(),
-            seeks_fragment: false,
+            needs_reparse: false,
+            seeks_fragment: true,
         }
     }
 
     fn read_menu(&mut self) -> bool {
         if !self.menu_file.take_changed() {
-            return !self.menu_file.is_loading();
+            return !self.menu_file.is_loading() || self.menu_file.data().is_some();
         }
+        let hash = read_text(&self.menu_file).map_or(0, |text| id(text.as_bytes()));
+        if mem::replace(&mut self.menu_hash, hash) == hash && self.menu.is_some() {
+            return true;
+        }
+        self.menu = None;
+        self.page = None;
+        self.needs_reparse = true;
+        // @SAFETY `self.menu` and `self.page` were the only values holding arena allocations across frames.
+        unsafe { ARENA.reset_all() };
         let Some(source) = read_text(&self.menu_file) else {
             return true;
         };
@@ -113,7 +130,7 @@ impl Viewer {
     }
 
     fn is_missing(&self) -> bool {
-        matches!(self.file.error(), Some(NetError::Transport(TransportError::NotFound)))
+        self.file.data().is_none() && matches!(self.file.error(), Some(NetError::Transport(TransportError::NotFound)))
     }
 
     fn find_request(&mut self, frame: &Frame) {
@@ -121,16 +138,17 @@ impl Viewer {
         let RouteParts { path, query, .. } = split_route(route);
         let home = find_home(&self.menu, &self.menu_file).filter(|_| path == ROOT);
         self.has_root |= path == ROOT;
-        if frame.is_route_changed() || self.request.is_empty() {
+        let is_retry = frame.input_flags() & FRAME_INPUT_FILES_CHANGED != 0 && self.is_missing();
+        if frame.is_route_changed() || self.request.is_empty() || is_retry {
             let is_shown = self.file.data().is_some()
                 && home.unwrap_or(path) == self.page_path()
                 && split_route(self.request.as_str()).query == query;
-            if !is_shown && self.route.as_str() != route {
+            if is_retry || !is_shown && self.route.as_str() != route {
                 self.request.set(route);
                 self.tries = 0;
             }
             self.route.set(route);
-            self.is_menu_open = false;
+            self.is_menu_open &= !frame.is_route_changed();
         } else if self.is_missing() && (path != ROOT || home.is_some()) {
             let is_home_untried = path == ROOT && self.request.as_str() == route;
             let target = home.unwrap_or(path);
@@ -159,10 +177,10 @@ impl Viewer {
     }
 
     fn read_page(&mut self) {
-        if !self.file.take_changed() {
+        let is_due = self.file.take_changed() | mem::take(&mut self.needs_reparse);
+        if !is_due {
             return;
         }
-        self.seeks_fragment = true;
         self.page = None;
         // @SAFETY `self.page` was the only value holding arena allocations above the menu across frames.
         unsafe { ARENA.reset() };

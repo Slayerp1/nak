@@ -37,7 +37,7 @@ pub enum Navigation {
 
 /// How a navigation writes its entry once the View shows its address. `Leave` removes the current entry and returns to
 /// the entry the person stepped from, or to the one before it after any other navigation, and starts the history again
-/// when the current entry is the first.
+/// when the current entry is the first. `Step(0)` reloads in place, preserving the leaving View's scroll offsets.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HistoryWrite {
     Push,

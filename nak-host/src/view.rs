@@ -53,8 +53,8 @@ use guest_net::RequestError;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
-    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_SHOWN,
-    FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
+    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED,
+    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
     FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
 };
 use nak_abi::nak_file::{
@@ -467,6 +467,7 @@ pub struct View {
     hidden_at               : Option<Instant>,
     /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
     guest_sees_hidden       : bool,
+    has_changed_files       : bool,
     last_hidden_run_at_us   : u64,
 
     image_decodes           : ImageDecodes,
@@ -894,6 +895,9 @@ impl View {
         let has_changed = mem::replace(&mut self.is_hidden, is_hidden) != is_hidden;
         if has_changed {
             self.hidden_at = is_hidden.then(Instant::now);
+            if let ViewSource::Guest(Guest { net: Some(net), .. }) = &mut self.source {
+                net.set_hidden(is_hidden);
+            }
         }
         has_changed
     }
@@ -1334,6 +1338,10 @@ impl View {
             && (self.guest()).is_some_and(|guest| guest.net.as_ref().is_some_and(GuestNet::has_completions))
     }
 
+    pub fn has_unsent_file_change(&self) -> bool {
+        self.has_changed_files && !self.is_hidden && self.accepts_guest_input()
+    }
+
     pub fn has_unsent_watch(&self) -> bool {
         self.accepts_guest_input() && self.has_unsent_watch
     }
@@ -1692,6 +1700,9 @@ impl View {
             self.guest_sees_hidden = true;
         } else if has_rendered && mem::take(&mut self.guest_sees_hidden) {
             context.input_flags |= FRAME_INPUT_SHOWN;
+        }
+        if has_rendered && !self.is_hidden && mem::take(&mut self.has_changed_files) {
+            context.input_flags |= FRAME_INPUT_FILES_CHANGED;
         }
         self.sent_viewport = [context.viewport_width, context.viewport_height];
         self.sent_scale = context.scale_permille;
@@ -2514,7 +2525,7 @@ impl View {
             GuestAddress::Remote(remote) => {
                 let request = LoadRequest {
                     remote,
-                    write: HistoryWrite::Replace,
+                    write: HistoryWrite::Step(0),
                     keeps_same_app: false,
                     typed_host,
                 };
@@ -2896,6 +2907,25 @@ impl View {
         paths.take_prefix(ticket, prefix, net, requests) && self.bind_path_pictures(Instant::now())
     }
 
+    /// Refreshes any changed pictures for `instance` and schedules `FRAME_INPUT_FILES_CHANGED` for its next visible frame.
+    /// Returns whether this View owns `instance` and now needs a frame.
+    pub(crate) fn refresh_files(&mut self, instance: u64, changed: &[String]) -> bool {
+        let ViewSource::Guest(Guest {
+            net: Some(net), paths, ..
+        }) = &mut self.source
+        else {
+            return false;
+        };
+        if net.instance() != instance {
+            return false;
+        }
+        for path in changed {
+            paths.refresh(path, &self.solver, net);
+        }
+        self.has_changed_files = true;
+        self.has_unsent_file_change()
+    }
+
     pub(crate) fn accept_path_header(&mut self, id: EncodedId, copy: CopyHeader) -> bool {
         let ViewSource::Guest(Guest {
             paths, requests, net, ..
@@ -3170,6 +3200,7 @@ impl View {
             is_hidden: false,
             hidden_at: None,
             guest_sees_hidden: false,
+            has_changed_files: false,
             last_hidden_run_at_us: 0,
             image_decodes: ImageDecodes::default(),
             has_passed_pixel_budget: false,
@@ -4011,14 +4042,14 @@ impl View {
     }
 
     fn apply_reload(&mut self, loaded: Result<Self, LoadError>) -> bool {
-        self.input = InputState::default();
-        self.focus_ring_index = None;
         match loaded {
             Ok(view) => {
-                self.replace(view, HistoryWrite::Replace);
+                self.replace(view, HistoryWrite::Step(0));
                 true
             }
             Err(error) => {
+                self.input = InputState::default();
+                self.focus_ring_index = None;
                 // @INVARIANT A failed reload drops the instance of the old guest, so a job of it that comes back
                 // finds no View and is dropped as after a close. Its last frame stays still under the banner
                 if let ViewSource::Guest(guest) = &mut self.source {

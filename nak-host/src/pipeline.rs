@@ -3242,7 +3242,7 @@ fn measure_hidden_views_with_a_stream() {
             NetEventKind::Call(call) => {
                 view.complete_call(ticket, call);
             }
-            NetEventKind::Symbols(_) | NetEventKind::PicturePrefix(_) => {}
+            _ => {}
         }
     }
     for view in &mut views {
@@ -3874,6 +3874,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
                 NetEventKind::PicturePrefix(prefix) => {
                     view.complete_picture_prefix(result.ticket, &prefix);
                 }
+                NetEventKind::FilesChanged { .. } => {}
             }
         }
         is_held
@@ -6168,7 +6169,7 @@ fn drive_folder_guest(view: &mut View, loads: &mpsc::Receiver<NetEvent>, is_done
             NetEventKind::PicturePrefix(prefix) => {
                 view.complete_picture_prefix(event.ticket, &prefix);
             }
-            NetEventKind::Load(_) | NetEventKind::Symbols(_) => {}
+            _ => {}
         }
         for job in view.take_path_headers(usize::MAX) {
             view.accept_path_header(job.id, CopyHeader::read(job.copy_serial, &job.bytes));
@@ -6210,7 +6211,7 @@ fn check_changed_files(view: &mut View, loads: &mpsc::Receiver<NetEvent>, site: 
             NetEventKind::PicturePrefix(prefix) => {
                 view.complete_picture_prefix(result.ticket, &prefix);
             }
-            NetEventKind::Load(_) | NetEventKind::Symbols(_) => panic!("a call ends with the result of a call"),
+            _ => panic!("a call ends with the result of a call"),
         }
         for job in view.take_path_headers(usize::MAX) {
             view.accept_path_header(job.id, CopyHeader::read(job.copy_serial, &job.bytes));

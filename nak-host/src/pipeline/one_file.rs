@@ -604,7 +604,7 @@ fn run_until_answered(
             NetEventKind::PicturePrefix(prefix) => {
                 view.complete_picture_prefix(event.ticket, &prefix);
             }
-            NetEventKind::Load(_) | NetEventKind::Symbols(_) => panic!("a running guest gets calls"),
+            _ => panic!("a running guest gets calls"),
         }
         view.render(build_context(), &mut FrameTimings::default());
     }

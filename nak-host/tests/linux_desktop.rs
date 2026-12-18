@@ -42,6 +42,11 @@ fn register_and_install_finish_on_a_desktop_without_its_database_tools() {
         installed.is_file() && menu_entry.is_file(),
         "--install wrote the copy and the menu entry"
     );
+    let menu_text = fs::read_to_string(&menu_entry).unwrap();
+    assert!(
+        menu_text.contains(" -- %f\n") && !menu_text.contains("MimeType="),
+        "{menu_text}"
+    );
     expect_success(&home.run(&installed, &["--uninstall"]), "--uninstall");
     assert!(
         !installed.exists() && !menu_entry.exists(),

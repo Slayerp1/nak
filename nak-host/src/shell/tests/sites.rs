@@ -224,7 +224,7 @@ fn a_home_or_a_page_found_under_another_name_opens_once_with_its_row_marked() {
 }
 
 /// Packs `input` with the real `nak-pack` binary beside it and returns the output path and stdout.
-fn pack_site(dir: &TempDir, input: &Path) -> (PathBuf, String) {
+pub(super) fn pack_site(dir: &TempDir, input: &Path) -> (PathBuf, String) {
     let target = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/site-e2e");
     let built = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -251,7 +251,7 @@ fn pack_site(dir: &TempDir, input: &Path) -> (PathBuf, String) {
     (out, String::from_utf8(packed.stdout).unwrap())
 }
 
-fn open_served(server: &LocalServer, route: &str) -> Shell {
+pub(super) fn open_served(server: &LocalServer, route: &str) -> Shell {
     let remote = RemoteAddress::parse(&server.format_link(route, None)).unwrap();
     Shell::open_remote(remote, None)
 }

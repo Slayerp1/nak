@@ -217,7 +217,7 @@ fn take_network_events(view: &mut View, loads: &Receiver<NetEvent>, now: Instant
             NetEventKind::PicturePrefix(prefix) => {
                 view.complete_picture_prefix(result.ticket, &prefix);
             }
-            NetEventKind::Load(_) | NetEventKind::Symbols(_) => {}
+            NetEventKind::Load(_) | NetEventKind::Symbols(_) | NetEventKind::FilesChanged { .. } => {}
         }
     }
     for job in view.take_path_headers(usize::MAX) {

@@ -1,7 +1,7 @@
 //! Handle slot table, heap receive-buffer management, the request counts derived from the slots, and top-of-frame
 //! completion drain.
 
-use nak_abi::frame::{FrameContext, MAX_HOLD_US};
+use nak_abi::frame::{FRAME_INPUT_FILES_CHANGED, FrameContext, MAX_HOLD_US};
 use nak_abi::queue::{
     CQE_MORE, CQE_OUTCOME_APP_ERROR, CQE_OUTCOME_OK, CQE_OUTCOME_TRANSPORT_ERROR, CQE_UTF8, Cqe, MAX_IN_FLIGHT_OPS,
     MAX_OPEN_STREAMS, MAX_SQES, OP_CANCEL, Sqe,
@@ -426,15 +426,19 @@ pub(super) fn drain(cqes: &[Cqe], now: u64) {
 // and running the slot pass when a slot asked for it in the frame before
 unsafe fn start_frame(context: *mut FrameContext) {
     // @SAFETY `run_frame` passes this frame's `FrameContext`, whose `Cqe` slice lies in the Host input region
-    let (cqes, now) = unsafe {
+    let (cqes, now, input_flags) = unsafe {
         (
             read_input_slice::<Cqe>((*context).cqe_offset, (*context).cqe_count),
             (*context).timestamp_us,
+            (*context).input_flags,
         )
     };
     free_deferred_blocks();
     write_count(&raw mut FRAME_SEND_BYTES, 0);
     drain(cqes, now);
+    if input_flags & FRAME_INPUT_FILES_CHANGED != 0 {
+        mark_queries_stale();
+    }
     if is_slot_pass_open() {
         run_slot_pass();
     }
@@ -444,6 +448,17 @@ unsafe fn start_frame(context: *mut FrameContext) {
 struct DeferredBlock {
     block: u32,
     class: u8,
+}
+
+#[cold]
+fn mark_queries_stale() {
+    for index in 0..read_high_water() {
+        let mut slot = read_slot(index);
+        if slot.kind == KIND_QUERY {
+            slot.marks |= MARK_STALE;
+            write_slot(index, slot);
+        }
+    }
 }
 
 fn end_flight(slot: &mut Slot, cqe: &Cqe, now: u64) {

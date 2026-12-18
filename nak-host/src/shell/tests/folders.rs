@@ -1,9 +1,12 @@
-use nak_abi::element::{A11Y_SELECTED, ROLE_HEADER_ROW};
+use nak_abi::element::{A11Y_EXPANDED, A11Y_SELECTED, ROLE_HEADER_ROW};
+use nak_abi::queue::CQE_OUTCOME_OK;
 
 use crate::pages::CatalogRow;
+use crate::view::RequestRow;
 
 use super::documents::{document, open_document, wait_for_text};
 use super::pages::{PAGE_ARENA_BYTES, build_largest_page, collect_texts, measure_arena};
+use super::sites::{open_served, pack_site};
 use super::*;
 
 const MENU_ID: u64 = id("/menu_box");
@@ -11,6 +14,7 @@ const MENU_BUTTON: u64 = id("/menu_button");
 const MENU_ROW: &str = "/menu";
 const WIDE: u32 = 896;
 const FILLER: &str = "line\n\n";
+const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests/showcase/assets");
 
 // Catches dropped `SUMMARY.md` entry kinds, wrong mdBook chapter numbers, and broken link targets.
 #[test]
@@ -340,6 +344,137 @@ fn narrow_view_toggles_menu_drawer_and_keeps_parts_and_table_heads_under_its_bar
             .iter()
             .position(|element| element.role == ROLE_HEADER_ROW);
         assert_eq!(view.solver().node_rect(head.unwrap()).y, top, "{width}");
+    }
+}
+
+#[test]
+fn saved_page_menu_and_picture_refresh_at_same_scroll() {
+    let dir = TempDir::create("folder-refresh");
+    let picture = |name: &str| fs::copy(Path::new(ASSETS).join(name), dir.path.join("p.png")).unwrap();
+    let write_page = |text: &str| {
+        let part = "<details>\n<summary>More</summary>\n\n## Part\n\n</details>\n\n";
+        let page = format!("{part}{text}\n\n![](p.png)\n\n{}", FILLER.repeat(100));
+        fs::write(dir.path.join("a.md"), page).unwrap();
+    };
+    picture("nak-mark-96.png");
+    write_page("the old text");
+    fs::write(dir.path.join("SUMMARY.md"), "- [A](a.md)\n- [Old row](b.md)\n").unwrap();
+    let mut shell = open_folder(&dir, "/a.md#part");
+    let mut buffers = FrameBuffers::new();
+    wait_for_text(&mut shell, &mut buffers, "Part");
+    wait_for_picture(&mut shell, &mut buffers, 96);
+    let solver = shell.view(0).solver();
+    let summary = (solver.elements().iter()).find(|element| element.a11y_flags & A11Y_EXPANDED != 0);
+    let summary = summary.unwrap().id;
+    click_view_element(&mut shell, &mut buffers, summary);
+    shell.view_mut(0).scroll_root_to(60);
+    settle(&mut shell, &mut buffers, 1280);
+    assert!(!collect_texts(&shell).contains(&"Part".to_owned()));
+
+    picture("nak-mark.png");
+    write_page("the newer and longer text");
+    fs::write(dir.path.join("SUMMARY.md"), "- [A](a.md)\n- [The new row](b.md)\n").unwrap();
+    wait_for_text(&mut shell, &mut buffers, "the newer and longer text");
+    wait_for_text(&mut shell, &mut buffers, "The new row");
+    wait_for_picture(&mut shell, &mut buffers, 1024);
+    assert_eq!(shell.view(0).read_root_scroll(), 60);
+    let texts = collect_texts(&shell);
+    assert!(
+        texts.contains(&"More".to_owned()) && !texts.contains(&"Part".to_owned()),
+        "refresh reopened a closed details block"
+    );
+}
+
+#[test]
+fn created_page_appears_after_missing_link_and_deleted_page_stays() {
+    let dir = TempDir::create("folder-appears");
+    fs::write(dir.path.join("a.md"), "page a").unwrap();
+    let mut shell = open_folder(&dir, "/guide");
+    let mut buffers = FrameBuffers::new();
+    wait_for_text(
+        &mut shell,
+        &mut buffers,
+        "This file does not exist, or nak cannot open it.",
+    );
+    fs::write(dir.path.join("guide.md"), "the guide").unwrap();
+    wait_for_text(&mut shell, &mut buffers, "the guide");
+    let count_failures = |shell: &Shell| {
+        let rows = shell.view(0).guest().unwrap().requests().rows();
+        let is_failure =
+            |row: &&RequestRow| row.path == "/guide.md" && row.outcome != CQE_OUTCOME_OK && row.elapsed.is_some();
+        rows.iter().filter(is_failure).count()
+    };
+    let failures = count_failures(&shell);
+    fs::remove_file(dir.path.join("guide.md")).unwrap();
+    fs::write(dir.path.join("SUMMARY.md"), "- [A](a.md)\n- [New row](b.md)\n").unwrap();
+    wait_for(
+        &mut shell,
+        &mut buffers,
+        "the deleted page answers its refresh",
+        |shell| count_failures(shell) > failures,
+    );
+    settle(&mut shell, &mut buffers, 1280);
+    assert!(collect_texts(&shell).contains(&"the guide".to_owned()));
+}
+
+#[test]
+fn page_saved_while_tab_is_hidden_updates_when_shown() {
+    let dir = TempDir::create("folder-hidden");
+    fs::write(dir.path.join("a.md"), "the old text").unwrap();
+    let mut shell = open_folder(&dir, "/a.md");
+    let mut buffers = FrameBuffers::new();
+    wait_for_text(&mut shell, &mut buffers, "the old text");
+    shell.open_tab(Ok(View::from_page(HostPage::Home)), 1280, 800);
+    shell.apply_loads(1280, 800);
+    fs::write(dir.path.join("a.md"), "the newer and longer text").unwrap();
+    shell.select_tab(0);
+    wait_for_text(&mut shell, &mut buffers, "the newer and longer text");
+}
+
+#[test]
+fn reload_preserves_scroll_and_same_page_link_scrolls_to_top() {
+    let dir = TempDir::create("folder-reload");
+    let pages = dir.path.join("pages");
+    fs::create_dir(&pages).unwrap();
+    fs::write(pages.join("a.md"), format!("the top\n\n{}", FILLER.repeat(100))).unwrap();
+    let (site, _) = pack_site(&dir, &pages.join("a.md"));
+    let server = LocalServer::start(&site, &TEST_KEY);
+    let folder = Shell::open_local(|net| View::open_folder(&pages, "/a.md", net)).unwrap();
+    for mut shell in [folder, open_served(&server, "/a.md")] {
+        shell.render_opening_frame(1280, 800);
+        let mut buffers = FrameBuffers::new();
+        wait_for_text(&mut shell, &mut buffers, "the top");
+        shell.view_mut(0).scroll_root_to(300);
+        settle(&mut shell, &mut buffers, 1280);
+        let instance = shell.view(0).serial();
+        shell.reload_view(0, 1280, 800);
+        wait_for(&mut shell, &mut buffers, "the reload keeps the scroll", |shell| {
+            shell.view(0).serial() != instance && shell.view(0).read_root_scroll() == 300
+        });
+        let route = shell.view(0).guest().unwrap().address().format_guest_route("");
+        shell.follow_link_target(0, Ok(route), false, 1280, 800);
+        settle(&mut shell, &mut buffers, 1280);
+        assert_eq!(shell.view(0).read_root_scroll(), 0);
+    }
+}
+
+fn wait_for_picture(shell: &mut Shell, buffers: &mut FrameBuffers, side: u32) {
+    wait_for(
+        shell,
+        buffers,
+        &format!("the picture reaches {side} px"),
+        |shell| matches!(shell.view(0).solver().encoded_pictures(), [picture] if picture.size_word == side | side << 16),
+    );
+}
+
+fn wait_for(shell: &mut Shell, buffers: &mut FrameBuffers, wanted: &str, is_done: impl Fn(&Shell) -> bool) {
+    let give_up = Instant::now() + LOAD_WAIT;
+    while !is_done(shell) {
+        assert!(Instant::now() < give_up, "{wanted}");
+        shell.apply_loads(1280, 800);
+        shell.receive_worker_replies();
+        buffers.draw(shell);
+        thread::sleep(LOAD_POLL_WAIT);
     }
 }
 

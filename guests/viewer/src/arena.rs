@@ -40,6 +40,17 @@ impl Arena {
         self.end.store(self.start.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
+    /// Resets the bump pointer back to the base of the block, clearing kept allocations as well.
+    ///
+    /// # Safety
+    ///
+    /// Every allocation in the arena, including kept ones, must already be dropped.
+    pub unsafe fn reset_all(&self) {
+        let base = self.limit.load(Ordering::Relaxed).saturating_sub(ARENA_BYTES as usize);
+        self.start.store(base, Ordering::Relaxed);
+        self.end.store(base, Ordering::Relaxed);
+    }
+
     /// Keeps every allocation so far through later resets.
     pub fn keep(&self) {
         self.start.store(self.end.load(Ordering::Relaxed), Ordering::Relaxed);

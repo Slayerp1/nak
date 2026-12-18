@@ -377,7 +377,7 @@ impl ClientRig {
                     self.calls.push((result.ticket, call));
                     continue;
                 }
-                NetEventKind::Symbols(_) | NetEventKind::PicturePrefix(_) => {
+                _ => {
                     panic!("the rows load images")
                 }
             };

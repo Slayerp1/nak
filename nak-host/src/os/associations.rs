@@ -1,8 +1,8 @@
-//! Registers nak for the current user as the opener of `.nak` files and nak links, and reads back whether those entries
-//! open this nak, in the Windows registry under HKEY_CURRENT_USER and in XDG desktop entries with hicolor icons on
-//! Linux, with no administrator rights. Every open command it writes puts the file or link after a `--` sentinel,
-//! so `parse_options` takes it as the one address of the launch. On Linux the entry of the applications menu of an
-//! installed nak lives here too, since it shares the icons of the registration.
+//! Registers nak for the current user to open `.nak` files and `nak://` links, adds nak to Windows `Open with` for
+//! Markdown files, and checks whether the `.nak` and `nak://` entries point to this binary. Entries live under
+//! `HKEY_CURRENT_USER` on Windows and as XDG desktop entries with hicolor icons on Linux, with no administrator rights.
+//! Every open command places the file or link after a `--` sentinel so `parse_options` reads it as the single launch
+//! address. On Linux the applications-menu entry for an installed nak lives here too, since it shares the icons.
 
 use std::path::Path;
 
@@ -105,7 +105,7 @@ mod os {
     use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify};
 
     use super::{Registration, classify_registration};
-    use crate::os::registry::{DEFAULT_VALUE_NAME, delete_key, read_value, write_value};
+    use crate::os::registry::{DEFAULT_VALUE_NAME, delete_key, delete_value, read_value, write_value};
 
     const IGNORES_PATH_CASE: bool = true;
     // Explorer also writes the Applications key of the exe at an Open With choice, so that entry comes last and only
@@ -117,6 +117,13 @@ mod os {
     const APPLICATIONS_KEY: &str = "Software\\Classes\\Applications";
     const FILE_TYPE_NAME: &str = "nak.file";
     const FILE_TYPE_DESCRIPTION: &str = "NAK application";
+    const DOCUMENT_TYPE_KEY: &str = "Software\\Classes\\nak.document";
+    const DOCUMENT_TYPE_NAME: &str = "nak.document";
+    const DOCUMENT_TYPE_DESCRIPTION: &str = "Markdown document";
+    const DOCUMENT_OPEN_WITH_KEYS: [&str; 2] = [
+        "Software\\Classes\\.md\\OpenWithProgids",
+        "Software\\Classes\\.markdown\\OpenWithProgids",
+    ];
     const APP_NAME: &str = "NAK";
     const FRIENDLY_APP_VALUE_NAME: &str = "FriendlyAppName";
     const SCHEME_DESCRIPTION: &str = "URL:nak";
@@ -143,6 +150,14 @@ mod os {
         write_value(&format!("{EXTENSION_KEY}\\OpenWithProgids"), FILE_TYPE_NAME, "")?;
         write_value(FILE_TYPE_KEY, DEFAULT_VALUE_NAME, FILE_TYPE_DESCRIPTION)?;
         write_opener(FILE_TYPE_KEY, exe, FILE_ICON_INDEX)?;
+        // Leave the user's default handler for .md and .markdown untouched
+        for key in DOCUMENT_OPEN_WITH_KEYS {
+            write_value(key, DOCUMENT_TYPE_NAME, "")?;
+        }
+        write_value(DOCUMENT_TYPE_KEY, DEFAULT_VALUE_NAME, DOCUMENT_TYPE_DESCRIPTION)?;
+        // Without a DefaultIcon, Explorer uses the nak executable icon for documents and keeps the .nak icon for apps
+        let command_key = format!("{DOCUMENT_TYPE_KEY}\\{OPEN_COMMAND_KEY}");
+        write_value(&command_key, DEFAULT_VALUE_NAME, &format_open_command(exe))?;
         // Explorer pins UserChoice to Applications\nak.exe when the user first picked nak.exe in Open With, so that
         // key gets the file icon and sentinel too
         if let Some(application_key) = build_application_key(exe) {
@@ -159,7 +174,10 @@ mod os {
     pub fn unregister_exe(exe: &str) -> Result<(), String> {
         let application_key = build_application_key(exe);
         let mut has_removed = false;
-        for key in [EXTENSION_KEY, FILE_TYPE_KEY, SCHEME_KEY]
+        for key in DOCUMENT_OPEN_WITH_KEYS {
+            has_removed |= delete_value(key, DOCUMENT_TYPE_NAME)?;
+        }
+        for key in [EXTENSION_KEY, FILE_TYPE_KEY, DOCUMENT_TYPE_KEY, SCHEME_KEY]
             .into_iter()
             .chain(application_key.as_deref())
         {
@@ -329,6 +347,8 @@ mod os {
         Ok(())
     }
 
+    // Declaring text/markdown would make nak the default where none is set, so the menu entry only accepts a file and
+    // appears under Open With's full application list. Launching from the menu runs `nak --`, which opens like `nak`
     pub fn write_menu_entry(exe: &str) -> Result<(), String> {
         validate_exec_path(exe)?;
         let data_home = find_data_home()?;
@@ -336,7 +356,7 @@ mod os {
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=NAK\n\
-             Exec=\"{exe}\"\n\
+             Exec=\"{exe}\" -- {FILE_FIELD_CODE}\n\
              Icon=nak\n\
              Categories=Network;\n"
         );

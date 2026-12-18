@@ -334,10 +334,11 @@ fn a_picture_sized_by_its_prefix_fetches_again_for_a_decode_after_its_fetch_stop
     assert_eq!(sent.collect().cancels, [tickets[0]]);
     let later = now + Duration::from_secs(1);
     images.start_fetches(&busy_only, ids.into_iter(), &mut net, later);
-    let again: Vec<_> = (sent.collect().pictures.iter())
+    let mut again: Vec<_> = (sent.collect().pictures.iter())
         .map(|(_, call)| String::from_utf8_lossy(&call.path).into_owned())
         .collect();
-    assert_eq!(again, ["/stopped.png", "/busy.png"]);
+    again.sort_unstable();
+    assert_eq!(again, ["/busy.png", "/stopped.png"]);
 }
 
 // Catches a file fetched again whose header changes while that fetch is in flight, whose ticket keeps naming the
@@ -505,6 +506,86 @@ fn a_picture_whose_body_found_no_memory_breaks() {
     let no_memory = CallResult::fail(TRANSPORT_ERR_OUT_OF_MEMORY);
     assert!(images.finish(ticket, no_memory, &mut log, now));
     assert_eq!(images.find_next_retry(), None);
+}
+
+// Catches an off-screen picture keeping its old generation, bytes, or zero size after refresh, or failing to refetch
+// for decode, and a broken picture failing to refetch.
+#[test]
+fn offscreen_refresh_renews_generation_at_same_size_and_broken_picture_refetches() {
+    let mut solver = build_gallery(&["/a.png", "/gone.png"]);
+    let (mut net, sent) = build_net();
+    let mut images = PathImages::default();
+    let mut log = RequestLog::default();
+    let now = Instant::now();
+    bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
+    let tickets: Vec<u64> = sent.collect().pictures.iter().map(|&(ticket, _)| ticket).collect();
+    images.finish(tickets[0], build_file(PNG.to_vec()), &mut log, now);
+    images.finish(tickets[1], CallResult::fail(TRANSPORT_ERR_NOT_FOUND), &mut log, now);
+    let old = images.generations["/a.png"];
+    let size_word = images.entries[&old].size_word;
+    for path in ["/a.png", "/gone.png"] {
+        images.refresh(path, &solver, &net);
+    }
+    let renewed = images.generations["/a.png"];
+    assert_ne!(renewed, old);
+    assert!(images.take_dead_generations().contains(&build_id(old)));
+    assert_eq!(images.entries[&renewed].size_word, size_word);
+    assert_eq!(images.copied_bytes(), 0);
+    bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
+    images.start_fetches(&solver, iter::once(build_id(renewed)), &mut net, now);
+    let mut fetched: Vec<bytes::Bytes> = sent
+        .collect()
+        .pictures
+        .into_iter()
+        .map(|(_, request)| request.path)
+        .collect();
+    fetched.sort_unstable();
+    assert_eq!(fetched, [&b"/a.png"[..], b"/gone.png"]);
+}
+
+// Catches a refreshed drawn picture that takes the header of the copy from before the save, one that keeps the old
+// picture after its fetch failed with a reset, and a generation renewed for the same bytes or kept for new ones.
+#[test]
+fn drawn_refresh_drops_old_header_retries_reset_and_renews_only_for_new_bytes() {
+    let mut solver = build_gallery(&["/a.png"]);
+    let (mut net, sent) = build_net();
+    let mut images = PathImages::default();
+    let mut log = RequestLog::default();
+    let now = Instant::now();
+    let fetch = |images: &mut PathImages, solver: &mut LayoutSolver, net: &mut GuestNet, at: Instant| {
+        bind_and_fetch(images, solver, net, 0, at);
+        sent.collect().pictures.first().map(|&(ticket, _)| ticket)
+    };
+    let ticket = fetch(&mut images, &mut solver, &mut net, now).unwrap();
+    images.finish(ticket, build_file(PNG.to_vec()), &mut log, now);
+    let old_job = images.take_header_jobs(usize::MAX).remove(0);
+    assert!(fetch(&mut images, &mut solver, &mut net, now).is_none());
+    let generation = images.generations["/a.png"];
+    images.refresh("/a.png", &solver, &net);
+    images.accept_header(
+        old_job.id,
+        read_job_header(&old_job, parse_header(PNG)),
+        &mut log,
+        Some(&net),
+    );
+    let ticket = fetch(&mut images, &mut solver, &mut net, now).unwrap();
+    let reset = CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED);
+    images.finish(ticket, reset, &mut log, now);
+    let later = now + Duration::from_secs(1);
+    let ticket = fetch(&mut images, &mut solver, &mut net, later).unwrap();
+    let mut accept = |images: &mut PathImages, net: &GuestNet, ticket: u64, bytes: Vec<u8>| {
+        images.finish(ticket, build_file(bytes), &mut log, later);
+        let job = images.take_header_jobs(usize::MAX).remove(0);
+        images.accept_header(job.id, read_job_header(&job, parse_header(PNG)), &mut log, Some(net));
+    };
+    accept(&mut images, &net, ticket, PNG.to_vec());
+    assert_eq!(images.generations["/a.png"], generation);
+    images.refresh("/a.png", &solver, &net);
+    let ticket = fetch(&mut images, &mut solver, &mut net, later).unwrap();
+    let mut other = PNG.to_vec();
+    other.push(0);
+    accept(&mut images, &net, ticket, other);
+    assert_ne!(images.generations["/a.png"], generation);
 }
 
 /// A page that scrolls on y in a View of 40 by `VIEW_HEIGHT` px, with a row of 40 by `ROW_HEIGHT` px for each of `rows`,

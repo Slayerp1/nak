@@ -17,7 +17,7 @@ Exact method signatures, flags, and ABI structs live in the Rust API documentati
 
 ## Markdown Files
 
-`nak notes.md` opens a Markdown file in the built-in viewer, a sandboxed `.nak` app embedded in `nak`. Dropping a file on the window or typing a path such as `./notes.md` in the address bar works the same way. Typing a bare `notes.md` in the address bar shows a hint for both `./notes.md` and `nak://notes.md`, since `.md` is also a top-level domain. Reload re-reads the file from disk.
+`nak notes.md` opens a Markdown file in the built-in viewer, a sandboxed `.nak` app embedded in `nak`. Dropping a file on the window or typing a path such as `./notes.md` in the address bar works the same way. Typing a bare `notes.md` in the address bar shows a hint for both `./notes.md` and `nak://notes.md`, since `.md` is also a top-level domain. Open pages watch their files on disk, so saving in an editor updates the page, its menu, and its pictures within a second without losing your scroll position. On Windows, `nak --register` adds `nak` to the `Open with` menu for `.md` files, and on Linux an installed `nak` appears in the full application list.
 
 `nak my-book/src` opens a folder of pages with a menu on the left, or behind a button at the top of a narrow window. The menu comes from `SUMMARY.md` in the [mdBook](https://rust-lang.github.io/mdBook/format/summary.html) format. A folder without one lists its pages by their first heading, with the `index.md` or `README.md` of each folder first. When no `index.nak` is present, a folder containing `.nak` files opens as a list of its apps and Markdown files unless it has a `SUMMARY.md` or `index.md`. A folder with a single page shows it without a menu.
 

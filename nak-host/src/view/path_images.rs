@@ -150,6 +150,17 @@ impl PathImages {
                 self.end_fetch(ticket);
             }
         }
+        for (picture, drawn) in pictures.iter().zip(solver.encoded_draws()) {
+            let generation = picture.id.generation;
+            let is_refreshed = (self.entries.get(&generation)).is_some_and(|entry| !entry.is_header_current);
+            if *drawn == [0; 2] || !is_refreshed {
+                continue;
+            }
+            if self.tickets.len() >= MAX_PICTURE_FETCHES {
+                return;
+            }
+            self.start_fetch(generation, net, now);
+        }
         for wanted in solver.wanted_path_slots() {
             if self.tickets.len() >= MAX_PICTURE_FETCHES {
                 return;
@@ -238,6 +249,31 @@ impl PathImages {
         entry.size_word = 0;
         entry.fetch = Fetch::Broken;
         true
+    }
+
+    /// Schedules a re-fetch for `path` after it changed on disk. Drawn pictures stay on screen until `accept_header`
+    /// validates the new file, and other entries renew their generation immediately while keeping their size until fetched.
+    pub(crate) fn refresh(&mut self, path: &str, solver: &LayoutSolver, net: &GuestNet) {
+        let found =
+            (self.generations.get(path)).and_then(|&generation| Some((generation, self.entries.get_mut(&generation)?)));
+        let Some((generation, entry)) = found else {
+            return;
+        };
+        let mut draws = solver.encoded_pictures().iter().zip(solver.encoded_draws());
+        let is_drawn = draws.any(|(picture, drawn)| picture.id.generation == generation && *drawn != [0; 2]);
+        self.copied_bytes -= entry.bytes.take().map_or(0, |bytes| bytes.len());
+        entry.copy_serial += 1;
+        entry.is_header_current = false;
+        entry.failures = 0;
+        if let Fetch::InFlight { ticket } = mem::replace(&mut entry.fetch, Fetch::Idle) {
+            self.tickets.remove(&ticket);
+            net.cancel_picture_fetch(ticket);
+        }
+        if !is_drawn {
+            entry.header = None;
+            entry.bytes_hash = None;
+            self.renew_generation(generation);
+        }
     }
 
     /// Reads the size of a picture from the leading bytes its fetch received so far, and returns whether its size changed.

@@ -9,9 +9,10 @@ use core::ops::Range;
 
 use nak_abi::wire::MAX_ROUTE_BYTES;
 use nak_sdk::id;
-use pulldown_cmark::{Alignment, BlockQuoteKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, Event, LinkType, Parser, Tag, TagEnd};
 
 use crate::links::{WWW_SCHEME, find_web_address, write_email_target, write_picture_path, write_target};
+use crate::markdown::{OPTIONS, skip_front_matter};
 
 mod tags;
 
@@ -46,11 +47,6 @@ const MAX_OPEN: usize = MAX_CONTAINERS + 5;
 const MAX_ADDRESS_TRIES: u32 = 1_000;
 const BYTES_PER_NODE: usize = 16;
 const BYTES_PER_BUILT_BYTE: usize = 4;
-const OPTIONS: Options = Options::ENABLE_TABLES
-    .union(Options::ENABLE_STRIKETHROUGH)
-    .union(Options::ENABLE_TASKLISTS)
-    .union(Options::ENABLE_GFM);
-
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Kind {
     Paragraph,
@@ -719,29 +715,6 @@ pub fn strip_line_end(text: &str) -> &str {
     (text.strip_suffix("\r\n"))
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(text)
-}
-
-// @WORKAROUND `pulldown-cmark` 0.13.1 with `ENABLE_YAML_STYLE_METADATA_BLOCKS` scans to EOF at every `---` (including
-// inside list items), making repeated `1. ---` quadratic. Remove once upstream restricts YAML front matter to file start.
-fn skip_front_matter(source: &str) -> &str {
-    let mut lines = source.split_inclusive('\n').map(|line| (line.len(), line.trim_end()));
-    let Some((mut len, "---")) = lines.next() else {
-        return source;
-    };
-    for (index, (line_len, line)) in lines.enumerate() {
-        len += line_len;
-        match line {
-            _ if index == 0 && !starts_with_key(line) => break,
-            "---" => return &source[len..],
-            _ => {}
-        }
-    }
-    source
-}
-
-fn starts_with_key(line: &str) -> bool {
-    line.split_once(':')
-        .is_some_and(|(key, value)| !key.is_empty() && !key.contains(char::is_whitespace) && !value.starts_with('/'))
 }
 
 fn read_range<'a>(source: &'a str, built_text: &'a str, range: Range<u32>) -> &'a str {

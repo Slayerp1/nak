@@ -56,7 +56,7 @@ Every production file outside the table below uses zero `unsafe` (with `#![forbi
 ### Untrusted Input Validators
 
 - **`.nak` & ELF verifier (`nak-host/src/sandbox.rs`, `nak-pack`):** checks Ed25519 signatures, key-rotation chains, and section bounds before loading. Indirect jump targets are checked at run time by both the interpreter and the JIT.
-- **Markdown viewer (`guests/viewer`, `nak-pack/src/viewer.rs`):** runs in the same sandbox as every app and reads only from the opened file's folder. Because its signing seed is public, `nak` and `nakd` refuse that key on every external image and delegation.
+- **Markdown viewer (`guests/viewer`, `nak-pack/src/viewer.rs`):** runs in the same sandbox as every app and reads only from the opened file's folder. Because its signing seed is public, `nak` and `nakd` refuse that key on every external image and delegation. For a published Markdown site, `nak-pack pack` signs the same viewer with the publisher's key, so the site runs like any other app from that publisher.
 - **Guest Arena copy & Pass 0 validator (`nak-host/src/sandbox.rs`, `nak-host/src/layout.rs`):** `GuestArena` performs a one-shot volatile copy from guest memory, and Pass 0 validates `parent_index < i` tree ordering and buffer bounds.
 - **`nak/1` transport (`nak-transport`):** `#![forbid(unsafe_code)]` TLS 1.3 / QUIC / TCP framing and server delegation verification.
 - **Image decoders (`nak-host/src/encoded_images.rs`):** validates header dimensions and memory caps before decoding, and wraps third-party decoders (`png`, `zune-jpeg`, `image-webp`) in panic isolation so a decoder fault breaks one image cleanly.

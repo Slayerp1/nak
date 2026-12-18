@@ -551,6 +551,15 @@ fn pack_and_build_with_one_file_write_the_image_its_index_and_its_assets_into_on
         assert_eq!(refused.status.code(), Some(2), "{reason}");
         assert!(stderr_of(&refused).contains(reason), "{}", stderr_of(&refused));
     }
+    let site = run_nak_pack(
+        &root.0,
+        &["pack", ".", "--key", "my.key", "--out", "site.nak", "--one-file"],
+    );
+    assert!(
+        stderr_of(&site).contains("does not take --one-file"),
+        "{}",
+        stderr_of(&site)
+    );
     fs::create_dir(root.0.join("folder.nak")).unwrap();
     let out_refusals = [("site.bin", "does not end in .nak"), ("folder.nak", "is a folder")];
     for (out, reason) in out_refusals {

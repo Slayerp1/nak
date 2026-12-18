@@ -17,7 +17,7 @@ use bytes::Bytes;
 use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
 use nak_pack::asset_index::VerifiedAssetIndex;
 use nak_pack::one_file::OneFileAssets;
-use nak_pack::site::{SiteFile, is_static_path, open_regular_file, resolve_site_file};
+use nak_pack::site::{SiteFile, open_regular_file, resolve_site_file};
 
 use crate::catalog::is_indexed_route;
 use crate::core::{BodyOutcome, Completion, ExchangeId, RequestHead};
@@ -258,9 +258,7 @@ impl StaticFiles {
         path: &str,
         guard: OpenFileGuard,
     ) -> Result<OpenedStatic, StaticOpenError> {
-        let asset = (assets.find(path))
-            .filter(|_| is_static_path(path))
-            .ok_or(StaticOpenError::NotFound)?;
+        let asset = assets.find(path).ok_or(StaticOpenError::NotFound)?;
         if asset.len > u64::from(self.max_file_len) {
             return Err(StaticOpenError::Oversized {
                 len: asset.len,

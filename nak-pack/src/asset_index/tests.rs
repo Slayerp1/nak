@@ -101,9 +101,13 @@ fn an_index_with_a_length_a_path_an_order_or_a_size_out_of_its_rules_is_refused(
     for (at, (index, error)) in rows.into_iter().enumerate() {
         assert_eq!(AssetIndex::parse(&index).map(|_| ()), Err(error), "row {at}");
     }
+    let home = write_raw_index(&[AssetEntry { path: "/", ..NOTES }, NOTES]);
+    assert!(AssetIndex::parse(&home).unwrap().find("/").is_some());
     for path in [
         "notes.txt",
-        "/",
+        "//",
+        "/?",
+        "/#",
         "/.env",
         "/sub/.git/config",
         "/a//b.png",
@@ -154,7 +158,11 @@ fn every_cut_and_three_changes_of_each_byte_of_an_index_parse_within_its_rules()
         let entries: Vec<_> = index.entries().collect();
         assert_eq!(entries.len(), index.len());
         assert!(entries.windows(2).all(|pair| pair[0].path < pair[1].path));
-        assert!(entries.iter().all(|entry| is_static_path(entry.path)));
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.path == "/" || is_static_path(entry.path))
+        );
         assert!(entries.iter().all(|entry| index.find(entry.path) == Some(*entry)));
         let total = entries.iter().map(|entry| entry.len).sum::<u64>();
         assert_eq!(index.assets_total_bytes(), total);
@@ -197,20 +205,15 @@ fn a_folder_with_more_files_than_the_cap_is_refused_before_a_file_is_read() {
 // pass the last doubling of the prefix and only the walk at the end of the file reaches the frame.
 #[test]
 fn a_jpeg_with_32_mib_of_metadata_ahead_of_its_scan_gets_its_size_from_the_walk_at_the_end_of_the_file() {
-    let folder = std::env::temp_dir().join(format!("nak-pack-asset-prefix-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
     let segment = [&[0xFF, 0xEF, 0xFF, 0xFF][..], &[0x5A; 0xFFFD]].concat();
     let metadata = segment.repeat(512);
     let frame = [0xFF, 0xC0, 0, 11, 8, 0, 4, 0, 6, 1, 1, 0x11, 0];
     let scan = [0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0];
     let jpeg = [&[0xFF, 0xD8][..], &metadata, &frame, &scan, &[0xFF, 0xD9]].concat();
-    fs::write(folder.join("deep.jpg"), &jpeg).unwrap();
     let mut chunk = vec![0; 4096];
-    let summary = summarize_file(&folder.join("deep.jpg"), &mut chunk).unwrap();
+    let summary = summarize_asset("/deep.jpg", &jpeg[..], &mut chunk).unwrap();
     assert_eq!(summary.size, [6, 4]);
     assert_eq!(summary.len, jpeg.len() as u64);
-    let _ = fs::remove_dir_all(&folder);
 }
 
 // Catches a walk that follows a link of a folder out of `root` or into a dot folder, skips a linked folder inside `root`,

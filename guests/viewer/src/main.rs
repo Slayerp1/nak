@@ -1,26 +1,32 @@
-//! Embedded Markdown viewer shipped inside `nak`. The Host opens it over a local folder and passes the file path as the
-//! route.
+//! Embedded Markdown viewer shipped inside `nak`. The Host opens it over a local folder, and `nak-pack pack` signs it
+//! as the app of a packed site.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::borrow::ToOwned;
 use core::mem;
 
-use nak_abi::route::split_route;
-use nak_abi::wire::MAX_ROUTE_BYTES;
+use nak_abi::route::{RouteParts, split_route};
+use nak_abi::wire::{CONTENT_UTF8, MAX_ROUTE_BYTES};
 use nak_sdk::net::{NetError, Query, TransportError};
 use nak_sdk::{Frame, MIB, ScrollAlign, Style, TextBuffer, Ui, VirtualRows, nak_main, replace_route};
 
 use arena::{ARENA, ARENA_BYTES};
+use links::find_page_path;
 use menu::{MENU_BAR, MENU_BUTTON, MENU_ID, MENU_LIST, MENU_PATH, Menu};
 use page::Page;
 use show::{BLOCK_GAP, fits_line_gaps, show_error, show_message, show_page, show_plain_text};
 use toggles::Toggles;
 
 mod arena;
+#[path = "../../../nak-pack/src/site_pack/html.rs"]
 mod html;
+#[path = "../../../nak-pack/src/site_pack/links.rs"]
 mod links;
+#[path = "../../../nak-pack/src/site_pack/markdown.rs"]
+mod markdown;
 mod menu;
 mod page;
 mod show;
@@ -35,17 +41,18 @@ const MENU_MIN_VIEW_WIDTH: u16 = 896;
 const TEXT_WIDTH: u16 = 768;
 const PAGE_PADDING: u16 = 24;
 const DOCUMENT_EXTENSIONS: [&str; 2] = ["md", "markdown"];
-const FOLDER_PAGES: [&str; 2] = ["index.md", "README.md"];
 const ROOT: &str = "/";
 const BYTE_ORDER_MARK: char = '\u{FEFF}';
 
 #[rustfmt::skip]
 struct Viewer {
-    /// Path of `file`, which differs from the route at `/` and for folder links.
-    file_path      : TextBuffer<MAX_ROUTE_BYTES>,
+    /// Route last passed to `find_request`, without its `#fragment`.
+    route          : TextBuffer<MAX_ROUTE_BYTES>,
+    /// Path and `?query` fetched by `file`, which can differ from the route when a page resolves under a fallback name.
+    request        : TextBuffer<MAX_ROUTE_BYTES>,
     file           : Query,
     page           : Option<Page>,
-    folder_tries   : usize,
+    tries          : usize,
     /// True once the route was `/`, which a document opened by its file does not have.
     has_root       : bool,
     menu_file      : Query,
@@ -62,10 +69,11 @@ struct Viewer {
 impl Viewer {
     const fn new() -> Self {
         Self {
-            file_path: TextBuffer::new(),
+            route: TextBuffer::new(),
+            request: TextBuffer::new(),
             file: Query::new(),
             page: None,
-            folder_tries: 0,
+            tries: 0,
             has_root: false,
             menu_file: Query::new(),
             menu: None,
@@ -92,37 +100,61 @@ impl Viewer {
         is_light
     }
 
-    fn find_file_path(&mut self, frame: &Frame) {
-        let path = split_route(frame.route()).path;
-        let is_missing = matches!(self.file.error(), Some(NetError::Transport(TransportError::NotFound)));
-        if frame.is_route_changed() || self.file_path.is_empty() {
-            self.file_path.set(path);
-            self.folder_tries = 0;
+    /// Base file path for relative links and menu highlighting, using the first menu page when `/` is a static file.
+    fn page_path(&self) -> &str {
+        let path = split_route(self.request.as_str()).path;
+        let home = find_home(&self.menu, &self.menu_file).filter(|_| path == ROOT && !is_backend_page(&self.file));
+        home.unwrap_or(path)
+    }
+
+    fn is_document(&self) -> bool {
+        let is_at_root = self.file.data().is_some() && split_route(self.request.as_str()).path == ROOT;
+        is_at_root || is_markdown_path(self.page_path()) || is_backend_page(&self.file)
+    }
+
+    fn is_missing(&self) -> bool {
+        matches!(self.file.error(), Some(NetError::Transport(TransportError::NotFound)))
+    }
+
+    fn find_request(&mut self, frame: &Frame) {
+        let route = frame.route().split('#').next().unwrap_or_default();
+        let RouteParts { path, query, .. } = split_route(route);
+        let home = find_home(&self.menu, &self.menu_file).filter(|_| path == ROOT);
+        self.has_root |= path == ROOT;
+        if frame.is_route_changed() || self.request.is_empty() {
+            let is_shown = self.file.data().is_some()
+                && home.unwrap_or(path) == self.page_path()
+                && split_route(self.request.as_str()).query == query;
+            if !is_shown && self.route.as_str() != route {
+                self.request.set(route);
+                self.tries = 0;
+            }
+            self.route.set(route);
             self.is_menu_open = false;
-        } else if is_missing && path != ROOT && self.folder_tries < FOLDER_PAGES.len() && is_folder_path(path) {
-            let slash = if path.ends_with('/') { "" } else { "/" };
-            let page = FOLDER_PAGES[self.folder_tries];
-            self.file_path.set(&[path, slash, page].concat());
-            self.folder_tries += 1;
-        }
-        if path == ROOT {
-            self.has_root = true;
-            if let Some(home) = find_home(&self.menu, &self.menu_file) {
-                self.file_path.set(home);
+        } else if self.is_missing() && (path != ROOT || home.is_some()) {
+            let is_home_untried = path == ROOT && self.request.as_str() == route;
+            let target = home.unwrap_or(path);
+            let page = if is_home_untried {
+                Some(target.to_owned())
+            } else {
+                find_page_path(target, self.tries).inspect(|_| self.tries += 1)
+            };
+            if let Some(page) = page {
+                self.request.set(&[&page, &route[path.len()..]].concat());
             }
         }
     }
 
     fn replace_route(&self, frame: &Frame) {
-        let path = self.file_path.as_str();
-        let is_home = self.has_root && find_home(&self.menu, &self.menu_file) == Some(path);
-        let path = if is_home { ROOT } else { path };
-        let parts = split_route(frame.route());
-        if (is_home || self.folder_tries > 0) && self.file.data().is_some() && parts.path != path {
-            match parts.fragment {
-                Some(fragment) => replace_route((path, "#", fragment)),
-                None => replace_route(path),
-            }
+        let path = split_route(frame.route()).path;
+        if path == ROOT || self.file.data().is_none() {
+            return;
+        }
+        let page = self.page_path();
+        let is_home = self.has_root && find_home(&self.menu, &self.menu_file) == Some(page);
+        let target = if is_home { ROOT } else { page };
+        if (is_home || self.tries > 0) && path != target {
+            replace_route((target, &frame.route()[path.len()..]));
         }
     }
 
@@ -137,16 +169,16 @@ impl Viewer {
         let Some(source) = read_text(&self.file) else {
             return;
         };
-        let path = self.file_path.as_str();
-        if !is_markdown_path(path) {
-            self.page = fits_line_gaps(source).then(|| Page::from_code(source));
-        } else if weights::fits_fuel(source, weights::LIMIT) {
-            self.page = Some(Page::parse(source, path));
-        }
+        let page = if !self.is_document() {
+            fits_line_gaps(source).then(|| Page::from_code(source))
+        } else {
+            weights::fits_fuel(source, weights::LIMIT).then(|| Page::parse(source, self.page_path()))
+        };
+        self.page = page;
     }
 
     fn show_file(&self, ui: &mut Ui, menu: Option<(&Menu, &str)>, current: Option<usize>, bar_height: u32) {
-        let is_document = is_markdown_path(self.file_path.as_str());
+        let is_document = self.is_document();
         let text = read_text(&self.file);
         let column = Style::new().expand_w().pad(PAGE_PADDING).gap(BLOCK_GAP);
         let width = if is_document {
@@ -168,9 +200,7 @@ impl Viewer {
                 show_plain_text(ui, source);
             }
             _ if self.file.data().is_some() => show_message(ui, "This file is not UTF-8 text."),
-            _ if self.file_path.as_str() == ROOT && self.file.error().is_some() => {
-                show_message(ui, "This folder has no pages.")
-            }
+            _ if self.request.as_str() == ROOT && self.is_missing() => show_message(ui, "This folder has no pages."),
             _ => show_error(ui, self.file.error()),
         });
     }
@@ -185,8 +215,8 @@ fn render(frame: &Frame, ui: &mut Ui, viewer: &mut Viewer) {
     }
     viewer.menu_file.fetch(ui, MENU_PATH);
     let can_read_page = viewer.read_menu();
-    viewer.find_file_path(frame);
-    viewer.file.fetch(ui, viewer.file_path.as_str());
+    viewer.find_request(frame);
+    viewer.file.fetch(ui, viewer.request.as_str());
     if can_read_page {
         viewer.read_page();
         viewer.replace_route(frame);
@@ -210,7 +240,7 @@ fn render(frame: &Frame, ui: &mut Ui, viewer: &mut Viewer) {
     }
     let menu = find_menu(&viewer.menu, &viewer.menu_file).filter(|(menu, source)| menu.has_multiple_pages(source));
     let is_wide = menu.is_some() && ui.viewport_width().at_least(MENU_MIN_VIEW_WIDTH);
-    let current = menu.and_then(|(menu, source)| menu.find_entry(source, viewer.file_path.as_str()));
+    let current = menu.and_then(|(menu, source)| menu.find_entry(source, viewer.page_path()));
     viewer.is_menu_open |= frame.clicked_id() == MENU_BUTTON;
     viewer.is_menu_open &= !is_wide && !frame.is_dismissed(MENU_ID);
     let shown_row = current.filter(|_| is_wide || viewer.is_menu_open);
@@ -260,14 +290,15 @@ fn is_markdown_path(path: &str) -> bool {
         .is_some_and(|(_, end)| (DOCUMENT_EXTENSIONS.iter()).any(|known| end.eq_ignore_ascii_case(known)))
 }
 
-// A link to a file without an extension, such as `LICENSE`, shows that file when it exists.
-fn is_folder_path(path: &str) -> bool {
-    !path.rsplit('/').next().is_some_and(|name| name.contains('.'))
+// Static files arrive as `CONTENT_BYTES`, backend pages as `CONTENT_UTF8`.
+fn is_backend_page(file: &Query) -> bool {
+    (file.data()).is_some_and(|data| data.content_type() == CONTENT_UTF8)
 }
 
 nak_main!(
     render,
     state: Viewer = Viewer::new(),
+    prefetch_route = true,
     frame_arena_size = 16 * MIB,
     heap_size = MAX_FILE_BYTES + ARENA_BYTES + 2 * MIB
 );

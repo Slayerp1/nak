@@ -219,6 +219,10 @@ pub fn write_percent_encoded(out: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Re
 /// Encodes a `/`-separated file path as a route path, escaping route-forbidden characters along with `%`, `?`, and `#`
 /// as `%XX` so the route round-trips back to the same file.
 pub fn write_encoded_file_path(out: &mut impl fmt::Write, path: &str) -> fmt::Result {
+    let is_plain = |byte: u8| byte.is_ascii_graphic() && !matches!(byte, b'%' | b'?' | b'#');
+    if path.bytes().all(is_plain) {
+        return out.write_str(path);
+    }
     for ch in path.chars() {
         if ch.is_whitespace() || is_forbidden_metadata_char(ch) || matches!(ch, '%' | '?' | '#') {
             for byte in ch.encode_utf8(&mut [0; 4]).bytes() {

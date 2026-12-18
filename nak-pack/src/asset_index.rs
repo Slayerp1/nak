@@ -35,7 +35,7 @@ const MAX_SIZED_PREFIX_BYTES: usize = 64 << 20;
 /// One file of an asset index.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AssetEntry<'a> {
-    /// The route path of the file, `/photos/1.webp` for `photos/1.webp` in the asset folder.
+    /// Route path of the file, such as `/photos/1.webp`, or `/` for a site's home page.
     pub path: &'a str,
     pub len: u64,
     pub sha256: [u8; 32],
@@ -88,7 +88,7 @@ impl<'a> AssetIndex<'a> {
             let (path_end, entry) = index
                 .read_entry(at, path_start)
                 .ok_or(AssetIndexError::BadPathEnd(at))?;
-            if !is_static_path(entry.path) {
+            if entry.path != "/" && !is_static_path(entry.path) {
                 return Err(AssetIndexError::RefusedPath(at));
             }
             if previous.is_some_and(|previous| previous >= entry.path) {
@@ -250,7 +250,7 @@ pub enum AssetIndexError {
     TooManyEntries(usize),
     /// The path of the entry ends before it starts, past the paths or inside a UTF-8 character.
     BadPathEnd(usize),
-    /// The path of the entry is not one a folder of static files serves.
+    /// The path of the entry is neither `/` nor a valid static asset path.
     RefusedPath(usize),
     /// The path of the entry does not come after the path of the entry before it.
     Unsorted(usize),
@@ -281,7 +281,7 @@ impl fmt::Display for AssetIndexError {
     }
 }
 
-/// Why `build_folder_index` cannot index a folder.
+/// Why `build_folder_index` or `index_assets` cannot index files.
 #[derive(Debug)]
 pub enum AssetFolderError {
     Read { path: PathBuf, error: io::Error },
@@ -371,10 +371,17 @@ pub fn build_folder_index(folder: &Path) -> Result<Vec<u8>, AssetFolderError> {
     index_folder(folder, MAX_ASSET_ENTRIES)
 }
 
-struct FileSummary {
-    len: u64,
-    sha256: [u8; 32],
-    size: [u16; 2],
+/// Builds an asset index from `files`, each yielding `(route, display_path, reader)`.
+pub fn index_assets<'a, R: Read>(
+    files: impl Iterator<Item = (&'a str, &'a Path, io::Result<R>)>,
+) -> Result<Vec<u8>, AssetFolderError> {
+    let mut chunk = vec![0; READ_CHUNK_BYTES];
+    let mut entries = Vec::new();
+    for (route, path, reader) in files {
+        let entry = reader.and_then(|reader| summarize_asset(route, reader, &mut chunk));
+        entries.push(entry.map_err(|error| to_read_error(path, error))?);
+    }
+    encode_asset_index(&entries).map_err(AssetFolderError::Index)
 }
 
 // The count of files is checked against `max_entries` before the first file is read, so a folder past the cap fails
@@ -389,18 +396,7 @@ fn index_folder(folder: &Path, max_entries: usize) -> Result<Vec<u8>, AssetFolde
     if files.len() > max_entries {
         return Err(AssetFolderError::Index(AssetIndexError::TooManyEntries(files.len())));
     }
-    let mut chunk = vec![0; READ_CHUNK_BYTES];
-    let mut entries = Vec::with_capacity(files.len());
-    for FolderFile { route, path } in &files {
-        let summary = summarize_file(path, &mut chunk).map_err(|error| to_read_error(path, error))?;
-        entries.push(AssetEntry {
-            path: route,
-            len: summary.len,
-            sha256: summary.sha256,
-            size: summary.size,
-        });
-    }
-    encode_asset_index(&entries).map_err(AssetFolderError::Index)
+    index_assets((files.iter()).map(|file| (&*file.route, &*file.path, File::open(&file.path))))
 }
 
 pub(crate) struct FolderFile {
@@ -519,15 +515,14 @@ fn to_read_error(path: &Path, error: io::Error) -> AssetFolderError {
 // The first read is walked as it is. A file that needs more bytes keeps a prefix of at most `MAX_SIZED_PREFIX_BYTES`,
 // walked again each time the prefix doubles and once at the end of the file, so the walks of a file stay linear in its
 // prefix
-fn summarize_file(path: &Path, chunk: &mut [u8]) -> io::Result<FileSummary> {
-    let mut file = File::open(path)?;
+fn summarize_asset<'a>(path: &'a str, mut reader: impl Read, chunk: &mut [u8]) -> io::Result<AssetEntry<'a>> {
     let mut hasher = Sha256::new();
     let mut prefix = Vec::new();
     let mut size = None;
     let mut walked = 0;
     let mut len = 0_u64;
     loop {
-        let read = match file.read(chunk) {
+        let read = match reader.read(chunk) {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -558,7 +553,8 @@ fn summarize_file(path: &Path, chunk: &mut [u8]) -> io::Result<FileSummary> {
     if size.is_none() && prefix.len() > walked {
         size = resolve_prefix_size(&prefix);
     }
-    Ok(FileSummary {
+    Ok(AssetEntry {
+        path,
         len,
         sha256: hasher.finalize().into(),
         size: size.unwrap_or([0; 2]),

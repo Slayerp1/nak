@@ -3,23 +3,25 @@
 
 use std::borrow::Cow;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 
-use crate::asset_index::{FolderFile, FolderWalk};
+use crate::asset_index::FolderWalk;
 use crate::site::{decode_file_path, open_regular_file};
 
 pub const MENU_FILE_NAME: &str = "SUMMARY.md";
 pub const DOCUMENT_EXTENSIONS: [&str; 2] = ["md", "markdown"];
 /// Tells the viewer to omit chapter numbers for generated folder menus.
 const GENERATED_MENU_MARKER: &str = "<!-- Pages of this folder -->\n\n";
-const OMITTED_PAGES_ROW: &str = "- [Remaining pages omitted]()\n";
+/// Last row of a generated menu that does not hold every page.
+pub const OMITTED_PAGES_ROW: &str = "- [Remaining pages omitted]()\n";
 const SKIPPED_FOLDERS: [&str; 2] = ["target", "node_modules"];
 const HOME_STEMS: [&str; 2] = ["index", "readme"];
 /// Recursion depth cap for folder menus, which run on a thread with a small stack.
 const MAX_MENU_DEPTH: usize = 32;
 const MAX_FOLDER_ENTRIES: usize = 20_000;
-const MAX_PAGES: usize = 2_000;
+/// Maximum number of pages in a generated menu or packed site.
+pub const MAX_PAGES: usize = 2_000;
 const PAGES_PER_READER: usize = 125;
 const MAX_MENU_BYTES: usize = 512 * 1024;
 const TITLE_SCAN_BYTES: u64 = 16 * 1024;
@@ -48,6 +50,21 @@ struct MenuWriter {
 }
 
 impl MenuWriter {
+    fn new(is_truncated: bool) -> Self {
+        Self {
+            text: GENERATED_MENU_MARKER.to_owned(),
+            room: MAX_MENU_BYTES - GENERATED_MENU_MARKER.len() - OMITTED_PAGES_ROW.len(),
+            is_truncated,
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.is_truncated {
+            self.text.push_str(OMITTED_PAGES_ROW);
+        }
+        self.text
+    }
+
     fn write_folder(&mut self, pages: &[FolderPage], folder_len: usize, depth: usize) {
         let mut rest = pages;
         let mut rows_depth = depth;
@@ -107,18 +124,33 @@ pub fn list_documents(folder: &Path) -> Vec<FolderPage> {
     pages
 }
 
+/// Formats `files` (pairs of route path and disk path) as a flat `SUMMARY.md` list in order.
+pub fn build_page_list(files: &[(String, PathBuf)]) -> String {
+    let mut writer = MenuWriter::new(false);
+    for (route, path) in files {
+        let page = read_page(route, path);
+        writer.write_row(0, &page.title, &page.path);
+    }
+    writer.finish()
+}
+
+/// Reads the first heading of the Markdown file at `path` as plain text.
+pub fn read_document_title(path: &Path) -> Option<String> {
+    find_page_title(&read_page_head(path).0).map(|title| strip_marks(&title))
+}
+
+/// Returns whether `path` ends with an extension in [`DOCUMENT_EXTENSIONS`] (case-insensitive).
+pub fn is_document_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    (name.rsplit_once('.'))
+        .is_some_and(|(_, end)| DOCUMENT_EXTENSIONS.iter().any(|known| end.eq_ignore_ascii_case(known)))
+}
+
 fn build_limited_menu(folder: &Path, max_entries: usize, max_pages: usize) -> String {
     let FolderPages { pages, is_truncated } = read_pages(folder, MAX_MENU_DEPTH, max_entries, max_pages);
-    let mut writer = MenuWriter {
-        text: GENERATED_MENU_MARKER.to_owned(),
-        room: MAX_MENU_BYTES - GENERATED_MENU_MARKER.len() - OMITTED_PAGES_ROW.len(),
-        is_truncated,
-    };
+    let mut writer = MenuWriter::new(is_truncated);
     writer.write_folder(&pages, 0, 0);
-    if writer.is_truncated {
-        writer.text.push_str(OMITTED_PAGES_ROW);
-    }
-    writer.text
+    writer.finish()
 }
 
 fn read_pages(folder: &Path, max_depth: usize, max_entries: usize, max_pages: usize) -> FolderPages {
@@ -129,7 +161,7 @@ fn read_pages(folder: &Path, max_depth: usize, max_entries: usize, max_pages: us
     walk.max_depth = max_depth;
     let _ = walk.collect_files(folder);
     let mut files = walk.files;
-    files.retain(|file| is_page_path(&file.route));
+    files.retain(|file| is_document_path(&file.route) && file.route.rsplit('/').next() != Some(MENU_FILE_NAME));
     files.sort_by_cached_key(|file| build_order_key(&file.route));
     let is_truncated = walk.is_truncated || files.len() > max_pages;
     files.truncate(max_pages);
@@ -137,7 +169,14 @@ fn read_pages(folder: &Path, max_depth: usize, max_entries: usize, max_pages: us
     // one thread.
     let pages = thread::scope(|scope| {
         let readers: Vec<_> = (files.chunks(PAGES_PER_READER))
-            .map(|files| scope.spawn(|| files.iter().map(read_page).collect::<Vec<_>>()))
+            .map(|files| {
+                scope.spawn(|| {
+                    files
+                        .iter()
+                        .map(|file| read_page(&file.route, &file.path))
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
         (readers.into_iter())
             .flat_map(|reader| reader.join().unwrap_or_default())
@@ -173,27 +212,29 @@ fn find_page_title(text: &str) -> Option<String> {
     None
 }
 
-fn is_page_path(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or_default();
-    let is_document = (name.rsplit_once('.'))
-        .is_some_and(|(_, end)| DOCUMENT_EXTENSIONS.iter().any(|known| end.eq_ignore_ascii_case(known)));
-    is_document && name != MENU_FILE_NAME
-}
-
-fn read_page(file: &FolderFile) -> FolderPage {
-    let mut head = Vec::new();
-    let mut size = 0;
-    if let Ok((opened, metadata)) = open_regular_file(&file.path) {
-        size = metadata.len();
-        let _ = opened.take(TITLE_SCAN_BYTES).read_to_end(&mut head);
-    }
-    let text = String::from_utf8_lossy(&head);
-    let path = file.route.trim_start_matches('/').to_owned();
-    let title = find_page_title(text.trim_start_matches('\u{FEFF}')).unwrap_or_else(|| {
+fn read_page(route: &str, path: &Path) -> FolderPage {
+    let (head, size) = read_page_head(path);
+    let path = route.trim_start_matches('/').to_owned();
+    let title = find_page_title(&head).unwrap_or_else(|| {
         let name = decode_file_name(&path);
         escape_name(name.rsplit_once('.').map_or(&name, |(stem, _)| stem))
     });
     FolderPage { path, title, size }
+}
+
+fn read_page_head(path: &Path) -> (String, u64) {
+    let mut head = Vec::new();
+    let mut size = 0;
+    if let Ok((opened, metadata)) = open_regular_file(path) {
+        size = metadata.len();
+        let _ = opened.take(TITLE_SCAN_BYTES).read_to_end(&mut head);
+    }
+    let text = match str::from_utf8(&head) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => head.utf8_chunks().next().map_or("", |chunk| chunk.valid()),
+        Err(_) => "",
+    };
+    (text.trim_start_matches('\u{FEFF}').to_owned(), size)
 }
 
 fn build_order_key(route: &str) -> Vec<(usize, String)> {
@@ -284,12 +325,19 @@ fn strip_marks(title: &str) -> String {
     while let Some(ch) = chars.next() {
         match ch {
             '`' => is_in_code = !is_in_code,
+            '<' if !is_in_code && starts_tag(chars.clone()) => {
+                chars.by_ref().find(|&ch| ch == '>');
+            }
             '*' if !is_in_code => {}
             '\\' if !is_in_code => text.push(chars.next_if(char::is_ascii_punctuation).unwrap_or(ch)),
             _ => text.push(ch),
         }
     }
     text
+}
+
+fn starts_tag(mut after: impl Iterator<Item = char>) -> bool {
+    after.next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '/') && after.any(|ch| ch == '>')
 }
 
 fn escape_name(name: &str) -> String {

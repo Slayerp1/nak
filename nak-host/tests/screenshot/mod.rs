@@ -29,6 +29,11 @@ impl TestFolder {
         Self { path }
     }
 
+    /// The data folder that every draw of this folder shares.
+    fn data_path(&self) -> PathBuf {
+        format!("{}-data", self.path.display()).into()
+    }
+
     /// The page that nak draws for `address` with this folder as its working folder, or the error it ends with. A computer
     /// without a GPU that runs nak gives `None`.
     pub fn draw(&self, address: &str) -> Option<Result<Page, String>> {
@@ -41,7 +46,7 @@ impl TestFolder {
             .arg(&png)
             .args(["--size", "320x200"])
             .arg(address)
-            .env("NAK_DATA_DIR", out.join("data"))
+            .env("NAK_DATA_DIR", self.data_path())
             .env("NAK_E2E_PAGE_TEXT", &text)
             .output()
             .unwrap();
@@ -65,6 +70,7 @@ impl TestFolder {
 impl Drop for TestFolder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir_all(self.data_path());
     }
 }
 

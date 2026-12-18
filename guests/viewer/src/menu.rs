@@ -8,6 +8,7 @@ use core::ops::Range;
 use nak_abi::route::split_route;
 use nak_sdk::{Ext, Paint, Style, Ui, Variant, VirtualList, VirtualRows, icon, id, item_id};
 
+use crate::links::can_open;
 use crate::page::{BOLD, Kind, Page};
 use crate::show::{BLOCK_GAP, PageElements, TEXT_SIZE};
 use crate::toggles::Toggles;
@@ -66,10 +67,13 @@ impl Menu {
         self.entries.iter().find_map(|entry| self.page_route(source, entry))
     }
 
+    /// Finds the menu row for `route`, preferring an exact path match over an extensionless or folder fallback.
     pub fn find_entry(&self, source: &str, route: &str) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|entry| self.page_route(source, entry) == Some(route))
+        let find = |is_entry: fn(&str, &str) -> bool| {
+            let mut entries = self.entries.iter();
+            entries.position(|entry| self.page_route(source, entry).is_some_and(|path| is_entry(path, route)))
+        };
+        find(|path, route| path == route).or_else(|| find(can_open))
     }
 
     pub fn list(&self) -> VirtualList {

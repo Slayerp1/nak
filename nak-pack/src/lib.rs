@@ -51,6 +51,7 @@ use nak_abi::update::{
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 
 use crate::asset_index::{AssetIndex, AssetIndexError};
+use crate::viewer::read_viewer_image;
 
 const GUEST_TARGET: &str = "riscv32im-unknown-none-elf";
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -349,63 +350,42 @@ pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) 
     }
     let title = parse_padded_metadata(&guest.manifest.title).map_err(PackError::InvalidTitle)?;
     let description = parse_padded_metadata(&guest.manifest.description).map_err(PackError::InvalidDescription)?;
-    let title = match options.title {
-        Some(text) => Some(validate_metadata_str(text.as_bytes(), MAX_TITLE_BYTES).map_err(PackError::InvalidTitle)?),
-        None => title,
-    };
-    let description = match options.description {
-        Some(text) => {
-            Some(validate_metadata_str(text.as_bytes(), MAX_DESCRIPTION_BYTES).map_err(PackError::InvalidDescription)?)
-        }
-        None => description,
-    };
     let signing_key = SigningKey::from_bytes(seed);
-    let pubkey = signing_key.verifying_key().to_bytes();
-    if let Some(chain) = options.key_chain {
-        validate_chain_signer(chain, &pubkey).map_err(PackError::InvalidKeyChain)?;
-    }
     let app_id = match options.binary_name {
         Some(name) if guest.manifest.app_id == [0; 16] => calculate_app_id(name),
         _ => guest.manifest.app_id,
     };
-    let asset_record = options.asset_index.map(build_asset_index_record).transpose()?;
-    let header = build_header(&guest, pubkey, app_id)?;
-    let mut image = build_image(&header, &guest);
-    let tlv_start = image.len();
+    let header = build_header(&guest, signing_key.verifying_key().to_bytes(), app_id)?;
     let symbol_table = format_symbol_table(&guest.symbols)?;
-    let sym_hash = symbol_table.as_ref().map(Sha256::digest);
-    write_tlv_record(&mut image, TLV_TAG_TITLE, title.map(str::as_bytes));
-    write_tlv_record(&mut image, TLV_TAG_DESCRIPTION, description.map(str::as_bytes));
-    let prefetches_route = guest.manifest.flags & MANIFEST_PREFETCH_ROUTE != 0;
-    write_tlv_record(&mut image, TLV_TAG_PREFETCH_ROUTE, prefetches_route.then_some(&[][..]));
-    write_tlv_record(&mut image, TLV_TAG_SYM_HASH, sym_hash.as_deref());
-    let asset_record_at = image.len() + TLV_HEADER_BYTES;
-    write_tlv_record(
-        &mut image,
-        TLV_TAG_ASSET_INDEX,
-        asset_record.as_ref().map(bytemuck::bytes_of),
-    );
-    let prefers_app_mode = guest.manifest.flags & MANIFEST_PREFERS_APP_MODE != 0;
-    write_tlv_record(
-        &mut image,
-        TLV_TAG_PREFERS_APP_MODE,
-        prefers_app_mode.then_some(&[][..]),
-    );
-    write_tlv_record(&mut image, TLV_TAG_KEY_CHAIN, options.key_chain);
-    if asset_record.is_some() {
-        let tlv_total_bytes = ((image.len() - tlv_start) as u32).to_le_bytes();
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "the record was written at asset_record_at a moment before"
-        )]
-        image[asset_record_at..asset_record_at + tlv_total_bytes.len()].copy_from_slice(&tlv_total_bytes);
-    }
-    sign_image(&mut image, &signing_key);
-    Ok(Packed {
-        image,
-        symbol_table,
-        asset_index: options.asset_index.map(<[u8]>::to_vec),
-    })
+    let options = PackOptions {
+        title: options.title.or(title),
+        description: options.description.or(description),
+        ..options
+    };
+    let image = build_image(&header, &guest);
+    let flags = [MANIFEST_PREFETCH_ROUTE, MANIFEST_PREFERS_APP_MODE].map(|flag| guest.manifest.flags & flag != 0);
+    sign_app(image, flags, symbol_table, &signing_key, options)
+}
+
+/// Packages and signs the embedded Markdown viewer using `options`, deriving `app_id` from `options.binary_name`.
+#[expect(
+    clippy::expect_used,
+    reason = "the embedded viewer parses, as a test of `viewer` checks"
+)]
+pub fn pack_viewer(seed: &[u8; 32], app_version: u32, options: PackOptions<'_>) -> Result<Packed, PackError> {
+    let viewer = read_viewer_image();
+    let envelope = parse_nak_envelope(&viewer).expect("the embedded viewer parses");
+    let signing_key = SigningKey::from_bytes(seed);
+    let header = NakHeader {
+        app_version,
+        app_id: options.binary_name.map_or([0; 16], calculate_app_id),
+        pubkey: signing_key.verifying_key().to_bytes(),
+        ..envelope.header
+    };
+    SectionLayout::from_header(&header).map_err(PackError::Header)?;
+    let image = [bytemuck::bytes_of(&header), envelope.payload].concat();
+    let flags = [envelope.prefetches_route, envelope.prefers_app_mode];
+    sign_app(image, flags, None, &signing_key, options)
 }
 
 /// Parses `image`, checks its Ed25519 signature with `verify_strict` over the message `pack` signs, and verifies the key
@@ -892,6 +872,57 @@ fn format_symbol_table(symbols: &[Symbol]) -> Result<Option<String>, PackError> 
     Ok(Some(text))
 }
 
+fn sign_app(
+    mut image: Vec<u8>,
+    [prefetches_route, prefers_app_mode]: [bool; 2],
+    symbol_table: Option<String>,
+    signing_key: &SigningKey,
+    options: PackOptions<'_>,
+) -> Result<Packed, PackError> {
+    if let Some(title) = options.title {
+        validate_metadata_str(title.as_bytes(), MAX_TITLE_BYTES).map_err(PackError::InvalidTitle)?;
+    }
+    if let Some(description) = options.description {
+        validate_metadata_str(description.as_bytes(), MAX_DESCRIPTION_BYTES).map_err(PackError::InvalidDescription)?;
+    }
+    if let Some(chain) = options.key_chain {
+        validate_chain_signer(chain, &signing_key.verifying_key().to_bytes()).map_err(PackError::InvalidKeyChain)?;
+    }
+    let asset_record = options.asset_index.map(build_asset_index_record).transpose()?;
+    let tlv_start = image.len();
+    let sym_hash = symbol_table.as_ref().map(Sha256::digest);
+    write_tlv_record(&mut image, TLV_TAG_TITLE, options.title.map(str::as_bytes));
+    write_tlv_record(&mut image, TLV_TAG_DESCRIPTION, options.description.map(str::as_bytes));
+    write_tlv_record(&mut image, TLV_TAG_PREFETCH_ROUTE, prefetches_route.then_some(&[][..]));
+    write_tlv_record(&mut image, TLV_TAG_SYM_HASH, sym_hash.as_deref());
+    let asset_record_at = image.len() + TLV_HEADER_BYTES;
+    write_tlv_record(
+        &mut image,
+        TLV_TAG_ASSET_INDEX,
+        asset_record.as_ref().map(bytemuck::bytes_of),
+    );
+    write_tlv_record(
+        &mut image,
+        TLV_TAG_PREFERS_APP_MODE,
+        prefers_app_mode.then_some(&[][..]),
+    );
+    write_tlv_record(&mut image, TLV_TAG_KEY_CHAIN, options.key_chain);
+    if asset_record.is_some() {
+        let tlv_total_bytes = ((image.len() - tlv_start) as u32).to_le_bytes();
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the record was written at asset_record_at a moment before"
+        )]
+        image[asset_record_at..asset_record_at + tlv_total_bytes.len()].copy_from_slice(&tlv_total_bytes);
+    }
+    sign_image(&mut image, signing_key);
+    Ok(Packed {
+        image,
+        symbol_table,
+        asset_index: options.asset_index.map(<[u8]>::to_vec),
+    })
+}
+
 fn write_tlv_record(image: &mut Vec<u8>, tag: u16, value: Option<&[u8]>) {
     if let Some(value) = value {
         image.extend_from_slice(&tag.to_le_bytes());
@@ -900,7 +931,7 @@ fn write_tlv_record(image: &mut Vec<u8>, tag: u16, value: Option<&[u8]>) {
     }
 }
 
-// The `tlv_total_bytes` of the record waits for the records after it, so `pack_with_options` writes it in place
+// The `tlv_total_bytes` of the record waits for the records after it, so `sign_app` writes it in place
 fn build_asset_index_record(index: &[u8]) -> Result<AssetIndexRecord, PackError> {
     let parsed = AssetIndex::parse(index).map_err(PackError::AssetIndex)?;
     Ok(AssetIndexRecord {

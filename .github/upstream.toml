@@ -83,6 +83,12 @@ refs = [3457, 3459, 3394, 2722]
 text = "Certificate bound session lifetimes and configurable stateful TLS 1.3 lifetimes in `rustls` 0.24, removing expiry workarounds once `quinn-proto` adopts it."
 
 [[entry]]
+crate = "pulldown-cmark"
+repo = "pulldown-cmark/pulldown-cmark"
+refs = [1026, 1071]
+text = "Release carrying `no_std` support, letting `Cargo.toml` and `guests/viewer/Cargo.toml` drop the git dependency on `pulldown-cmark` for a crates.io version."
+
+[[entry]]
 name = "std"
 repo = "rust-lang/rust"
 refs = [63010]

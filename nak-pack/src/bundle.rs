@@ -23,7 +23,7 @@ use nak_pack::bundle_slot::{
 use nak_pack::one_file::{NakFile, OneFileAssets};
 
 use crate::{
-    COPY_CHUNK_BYTES, build_partial_path, find_asset_file, read_file, read_nak, verify_app_image,
+    COPY_CHUNK_BYTES, build_partial_path, find_asset_file, open_asset_file, read_file, read_nak, verify_app_image,
     write_one_file_payload,
 };
 
@@ -181,7 +181,8 @@ impl Payload {
                 copy_checked_assets(out, assets, out_path)
             }
             PayloadKind::Folder { image, index, folder } => {
-                write_one_file_payload(out, image, index.bytes(), index.index(), folder, out_path)
+                let open = |path: &str| open_asset_file(folder, path);
+                write_one_file_payload(out, image, index.bytes(), index.index(), open, out_path)
             }
         }
     }

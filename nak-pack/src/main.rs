@@ -1,8 +1,11 @@
 #![warn(clippy::indexing_slicing)]
 
+extern crate alloc;
+
 mod build;
 mod bundle;
 mod json;
+mod site_pack;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -43,6 +46,7 @@ use nak_pack::{
 
 use crate::build::Build;
 use crate::bundle::{Bundle, write_bundle};
+use crate::site_pack::{is_site, write_site};
 
 const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
     Some(date) if !date.is_empty() => Some(date),
@@ -53,13 +57,22 @@ const BUILD_COMMIT: Option<&str> = match option_env!("NAK_COMMIT") {
     _ => None,
 };
 const USAGE_EXIT_CODE: u8 = 2;
-const DESCRIPTION: &str = "Packs an rv32im ELF into a signed .nak app.";
+const DESCRIPTION: &str = "Packs an rv32im ELF or Markdown pages into a signed .nak app.";
 const ERROR_LABEL: &str = "error:";
 const HEADING_STYLE: &str = "1";
 const NAME_STYLE: &str = "32";
 const ERROR_STYLE: &str = "1;91";
 const ANSI_TERMINAL_VARIABLES: [&str; 5] = ["TERM", "WT_SESSION", "COLORTERM", "TERM_PROGRAM", "TERMINAL_EMULATOR"];
-const PACK_FLAGS: [&str; 6] = ["--key", "--out", "--title", "--description", "--assets", "--one-file"];
+const PACK_FLAGS: [&str; 8] = [
+    "--key",
+    "--out",
+    "--title",
+    "--description",
+    "--assets",
+    "--one-file",
+    "--name",
+    "--app-version",
+];
 const COPY_CHUNK_BYTES: usize = 1 << 20;
 const BUILD_FLAGS: [&str; 9] = [
     "--key",
@@ -90,22 +103,8 @@ fn main() -> ExitCode {
     let result = match parse_command(env::args_os().skip(1).collect()) {
         Ok(Action::WriteKey(path)) => write_key(&path),
         Ok(Action::PrintPubkey(path)) => read_pubkey_line(&path),
-        Ok(Action::WritePack {
-            elf,
-            key,
-            out,
-            title,
-            description,
-            assets,
-            is_one_file,
-        }) => {
-            let options = PackOptions {
-                title: title.as_deref(),
-                description: description.as_deref(),
-                ..PackOptions::default()
-            };
-            write_pack(&elf, &key, &out, options, assets.as_deref(), is_one_file)
-        }
+        Ok(Action::WritePack(pack)) if is_site(&pack.input) => write_site(&pack),
+        Ok(Action::WritePack(pack)) => write_pack(&pack),
         Ok(Action::Build(build)) => build::write_naks(&build),
         Ok(Action::WriteBundle(bundle)) => write_bundle(&bundle),
         Ok(Action::WriteDelegate(delegate)) => write_delegate(&delegate),
@@ -172,46 +171,59 @@ fn read_pubkey_line(path: &Path) -> Result<String, String> {
     Ok(format_pubkey_hex(&read_publisher_key(path)?.identity.genesis))
 }
 
-fn write_pack(
-    elf_path: &Path,
-    key_path: &Path,
-    out_path: &Path,
-    options: PackOptions<'_>,
-    assets: Option<&Path>,
-    is_one_file: bool,
-) -> Result<String, String> {
-    let one_file_assets = assets.filter(|_| is_one_file);
-    check_out_path(out_path, one_file_assets.is_some())?;
+fn write_pack(pack: &Pack) -> Result<String, String> {
+    let elf_path = &pack.input;
+    for (flag, is_given) in [
+        ("--name", pack.name.is_some()),
+        ("--app-version", pack.app_version.is_some()),
+    ] {
+        if is_given {
+            let shown = elf_path.display();
+            return Err(format!(
+                "{shown}: {flag} is only for Markdown pages, an ELF sets it in its manifest"
+            ));
+        }
+    }
+    let one_file_assets = pack.assets.as_deref().filter(|_| pack.is_one_file);
+    check_out_path(&pack.out, one_file_assets.is_some())?;
     let elf = read_file(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
-    let key = read_publisher_key(key_path)?;
-    let index = assets.map(|folder| read_asset_folder(folder, key_path)).transpose()?;
+    let key = read_publisher_key(&pack.key)?;
+    let index = (pack.assets.as_deref())
+        .map(|folder| read_asset_folder(folder, &pack.key))
+        .transpose()?;
     let options = PackOptions {
+        title: pack.title.as_deref(),
+        description: pack.description.as_deref(),
         key_chain: key.key_chain(),
         binary_name: elf_path.file_stem().and_then(OsStr::to_str),
         asset_index: index.as_deref(),
-        ..options
     };
     let packed = pack_with_options(&elf, &key.seed, options).map_err(|e| format!("{}: {e}", elf_path.display()))?;
-    write_packed(&packed, out_path, one_file_assets)
+    write_packed(&packed, &pack.out, one_file_assets)
+}
+
+fn read_asset_folder(folder: &Path, key_path: &Path) -> Result<Vec<u8>, String> {
+    let shown = format!("--assets {}", folder.display());
+    let index = build_folder_index(folder).map_err(|e| format!("{shown}: {e}"))?;
+    refuse_key_bytes(&index, key_path, &shown)?;
+    Ok(index)
 }
 
 // @SECURITY A file of the folder with the bytes of the key, a link to it or a copy under a name without `.key`, would
 // be indexed, copied into the one file and served with the app
-fn read_asset_folder(folder: &Path, key_path: &Path) -> Result<Vec<u8>, String> {
-    let index = build_folder_index(folder).map_err(|e| format!("--assets {}: {e}", folder.display()))?;
+fn refuse_key_bytes(index: &[u8], key_path: &Path, shown: &str) -> Result<(), String> {
     let key = read_file(key_path).map_err(|e| format!("cannot read {}: {e}", key_path.display()))?;
     let key_sha256: [u8; 32] = Sha256::digest(&key).into();
-    let parsed = AssetIndex::parse(&index).map_err(|e| format!("--assets {}: {e}", folder.display()))?;
+    let parsed = AssetIndex::parse(index).map_err(|e| format!("{shown}: {e}"))?;
     let found = (parsed.entries()).find(|entry| entry.len == key.len() as u64 && entry.sha256 == key_sha256);
-    if let Some(entry) = found {
-        return Err(format!(
-            "--assets {}: {} holds the bytes of the publisher key {}, which the app would serve",
-            folder.display(),
+    match found {
+        Some(entry) => Err(format!(
+            "{shown}: {} holds the bytes of the publisher key {}, which the app would serve",
             entry.path,
             key_path.display()
-        ));
+        )),
+        None => Ok(()),
     }
-    Ok(index)
 }
 
 fn check_out_path(out_path: &Path, is_one_file: bool) -> Result<(), String> {
@@ -248,7 +260,15 @@ fn check_out_path(out_path: &Path, is_one_file: bool) -> Result<(), String> {
 // beside the earlier one file they belong to
 fn write_packed(packed: &Packed, out_path: &Path, one_file_assets: Option<&Path>) -> Result<String, String> {
     let one_file_line = match one_file_assets {
-        Some(folder) => Some(write_one_file(packed, folder, out_path)?),
+        Some(folder) => {
+            let parsed = write_one_file(packed, out_path, |path| open_asset_file(folder, path))?;
+            Some(format!(
+                "{}: one file, the index and {} assets of {} bytes after the image",
+                out_path.display(),
+                parsed.len(),
+                parsed.assets_total_bytes()
+            ))
+        }
         None => {
             fs::write(out_path, &packed.image).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
             None
@@ -269,10 +289,10 @@ fn write_packed(packed: &Packed, out_path: &Path, one_file_assets: Option<&Path>
 fn write_symbol_table(packed: &Packed, out_path: &Path) -> Result<String, String> {
     let sym_path = build_sym_path(out_path);
     let Some(table) = &packed.symbol_table else {
-        let sym_line = match fs::remove_file(&sym_path) {
-            Ok(()) => format!("and removed the {} of an earlier pack", sym_path.display()),
-            Err(e) if e.kind() == ErrorKind::NotFound => format!("without {}", sym_path.display()),
-            Err(e) => return Err(format!("cannot remove {}: {e}", sym_path.display())),
+        let sym_line = if remove_earlier_file(&sym_path)? {
+            format!("and removed the {} of an earlier pack", sym_path.display())
+        } else {
+            format!("without {}", sym_path.display())
         };
         return Ok(format!(
             "wrote {} ({} bytes) {sym_line}, the ELF does not hold function symbols",
@@ -299,11 +319,8 @@ fn write_symbol_table(packed: &Packed, out_path: &Path) -> Result<String, String
 fn write_asset_index(index: Option<&[u8]>, out_path: &Path) -> Result<Option<String>, String> {
     let index_path = build_index_path(out_path);
     let Some(index) = index else {
-        return match fs::remove_file(&index_path) {
-            Ok(()) => Ok(Some(format!("removed the {} of an earlier pack", index_path.display()))),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("cannot remove {}: {e}", index_path.display())),
-        };
+        return Ok(remove_earlier_file(&index_path)?
+            .then(|| format!("removed the {} of an earlier pack", index_path.display())));
     };
     fs::write(&index_path, index).map_err(|e| format!("cannot write {}: {e}", index_path.display()))?;
     let parsed = AssetIndex::parse(index).map_err(|e| format!("{}: {e}", index_path.display()))?;
@@ -315,56 +332,61 @@ fn write_asset_index(index: Option<&[u8]>, out_path: &Path) -> Result<Option<Str
     )))
 }
 
+fn remove_earlier_file(path: &Path) -> Result<bool, String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
+    }
+}
+
 // The one file is written beside `out_path` under a dotted name that a folder server skips, and renamed over it once
 // whole, so a failed run leaves an earlier `out_path` as it was and a server that holds it open keeps its bytes
-fn write_one_file(packed: &Packed, folder: &Path, out_path: &Path) -> Result<String, String> {
+fn write_one_file<'a, R: Read>(
+    packed: &'a Packed,
+    out_path: &Path,
+    open: impl Fn(&str) -> Result<(PathBuf, R), String>,
+) -> Result<AssetIndex<'a>, String> {
     let Some(index) = packed.asset_index.as_deref() else {
         return Err(format!(
             "{}: the image does not bind an asset index",
             out_path.display()
         ));
     };
-    let parsed = AssetIndex::parse(index).map_err(|e| format!("--assets {}: {e}", folder.display()))?;
+    let parsed = AssetIndex::parse(index).map_err(|e| format!("{}: {e}", out_path.display()))?;
     let partial_path = build_partial_path(out_path);
-    let written = create_one_file(&packed.image, index, parsed, folder, &partial_path).and_then(|()| {
+    let written = create_one_file(&packed.image, index, parsed, open, &partial_path).and_then(|()| {
         fs::rename(&partial_path, out_path).map_err(|e| format!("cannot write {}: {e}", out_path.display()))
     });
     if written.is_err() {
         let _ = fs::remove_file(&partial_path);
     }
-    written?;
-    Ok(format!(
-        "{}: one file, the index and {} assets of {} bytes after the image",
-        out_path.display(),
-        parsed.len(),
-        parsed.assets_total_bytes()
-    ))
+    written.map(|()| parsed)
 }
 
-fn create_one_file(
+fn create_one_file<R: Read>(
     image: &[u8],
     index: &[u8],
     parsed: AssetIndex<'_>,
-    folder: &Path,
+    open: impl Fn(&str) -> Result<(PathBuf, R), String>,
     out_path: &Path,
 ) -> Result<(), String> {
     let cannot_write = |e: io::Error| format!("cannot write {}: {e}", out_path.display());
     let created = OpenOptions::new().write(true).create_new(true).open(out_path);
     let mut out = io::BufWriter::new(created.map_err(cannot_write)?);
-    write_one_file_payload(&mut out, image, index, parsed, folder, out_path)?;
+    write_one_file_payload(&mut out, image, index, parsed, open, out_path)?;
     out.flush().map_err(cannot_write)
 }
 
-// The image, its index and the files of `folder` in the order of the index, the bytes of a one file, which `pack`
-// writes into a file and `bundle` writes after the runtime. Each file opens by the rules `nakd` serves the folder with
-// and is checked against its entry while it is copied, so a file changed after the walk of the folder, a link out of
-// the folder or a FIFO does not reach the one file
-fn write_one_file_payload(
+// The image, its index and the files of the index in its order, the bytes of a one file, which `pack` writes into a file
+// and `bundle` writes after the runtime. Each file is checked against its entry while it is copied, so a file changed
+// after it was indexed does not reach the one file
+fn write_one_file_payload<R: Read>(
     out: &mut impl Write,
     image: &[u8],
     index: &[u8],
     parsed: AssetIndex<'_>,
-    folder: &Path,
+    open: impl Fn(&str) -> Result<(PathBuf, R), String>,
     out_path: &Path,
 ) -> Result<(), String> {
     let cannot_write = |e: io::Error| format!("cannot write {}: {e}", out_path.display());
@@ -372,9 +394,8 @@ fn write_one_file_payload(
     out.write_all(index).map_err(cannot_write)?;
     let mut chunk = vec![0; COPY_CHUNK_BYTES];
     for entry in parsed.entries() {
-        let AssetFile { shown_path, canon_path } = find_asset_file(folder, entry.path)?;
+        let (shown_path, file) = open(entry.path)?;
         let cannot_read = |e: io::Error| format!("cannot read {}: {e}", shown_path.display());
-        let (file, _) = open_regular_file(&canon_path).map_err(cannot_read)?;
         let mut file = file.take(entry.len.saturating_add(1));
         let mut hasher = Sha256::new();
         let mut len = 0;
@@ -398,6 +419,14 @@ fn write_one_file_payload(
         }
     }
     Ok(())
+}
+
+// Opens a file of `folder` by the rules `nakd` serves the folder with, so a link out of the folder or a FIFO fails
+fn open_asset_file(folder: &Path, entry_path: &str) -> Result<(PathBuf, File), String> {
+    let AssetFile { shown_path, canon_path } = find_asset_file(folder, entry_path)?;
+    let opened = open_regular_file(&canon_path);
+    let (file, _) = opened.map_err(|e| format!("cannot read {}: {e}", shown_path.display()))?;
+    Ok((shown_path, file))
 }
 
 struct AssetFile {
@@ -834,15 +863,7 @@ fn generate_serial() -> u64 {
 enum Action {
     WriteKey(PathBuf),
     PrintPubkey(PathBuf),
-    WritePack {
-        elf: PathBuf,
-        key: PathBuf,
-        out: PathBuf,
-        title: Option<String>,
-        description: Option<String>,
-        assets: Option<PathBuf>,
-        is_one_file: bool,
-    },
+    WritePack(Pack),
     Build(Build),
     WriteBundle(Bundle),
     WriteDelegate(Delegate),
@@ -864,6 +885,20 @@ enum Action {
     },
     PrintHelp,
     PrintVersion,
+}
+
+#[rustfmt::skip]
+struct Pack {
+    /// An ELF, a Markdown file or a folder of pages.
+    input       : PathBuf,
+    key         : PathBuf,
+    out         : PathBuf,
+    title       : Option<String>,
+    description : Option<String>,
+    assets      : Option<PathBuf>,
+    is_one_file : bool,
+    name        : Option<String>,
+    app_version : Option<u32>,
 }
 
 #[rustfmt::skip]
@@ -906,6 +941,8 @@ struct Options {
     description   : Option<String>,
     assets        : Option<PathBuf>,
     is_one_file   : bool,
+    name          : Option<String>,
+    app_version   : Option<String>,
     runtime       : Option<PathBuf>,
 
     manifest_path : Option<PathBuf>,
@@ -935,6 +972,8 @@ impl Options {
             ("--description", self.description.is_some()),
             ("--assets", self.assets.is_some()),
             ("--one-file", self.is_one_file),
+            ("--name", self.name.is_some()),
+            ("--app-version", self.app_version.is_some()),
             ("--runtime", self.runtime.is_some()),
             ("--server-key", self.server_key.is_some()),
             ("--server-pubkey", self.server_pubkey.is_some()),
@@ -990,6 +1029,8 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
                 options.is_one_file = true;
                 Ok(())
             }
+            Some(flag @ "--name") => parse_text(flag, &mut args, &mut options.name),
+            Some(flag @ "--app-version") => parse_text(flag, &mut args, &mut options.app_version),
             Some(flag @ "--runtime") => parse_path(flag, &mut args, &mut options.runtime),
             Some(flag @ "--server-key") => parse_path(flag, &mut args, &mut options.server_key),
             Some(flag @ "--server-pubkey") => parse_text(flag, &mut args, &mut options.server_pubkey),
@@ -1046,7 +1087,8 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
             command.display()
         ));
     }
-    if options.is_one_file && options.assets.is_none() {
+    let packs_site = command.as_os_str() == "pack" && words.as_slice().first().is_some_and(|input| is_site(input));
+    if options.is_one_file && options.assets.is_none() && !packs_site {
         return Err("--one-file requires --assets <folder>".to_owned());
     }
     let action = match command.to_str() {
@@ -1059,15 +1101,17 @@ fn parse_command(mut args: Vec<OsString>) -> Result<Action, String> {
         Some("pack") => {
             validate_metadata_flag("--title", options.title.as_deref(), MAX_TITLE_BYTES)?;
             validate_metadata_flag("--description", options.description.as_deref(), MAX_DESCRIPTION_BYTES)?;
-            Action::WritePack {
-                elf: words.next().ok_or("pack requires an input ELF path")?,
+            Action::WritePack(Pack {
+                input: words.next().ok_or("pack requires an ELF, a .md file, or a folder")?,
                 key: options.key.ok_or("pack requires --key <file>")?,
                 out: options.out.ok_or("pack requires --out <nak>")?,
                 title: options.title,
                 description: options.description,
                 assets: options.assets,
                 is_one_file: options.is_one_file,
-            }
+                name: options.name,
+                app_version: parse_app_version(options.app_version)?,
+            })
         }
         Some("build") => {
             validate_metadata_flag("--title", options.title.as_deref(), MAX_TITLE_BYTES)?;
@@ -1199,6 +1243,19 @@ fn parse_day_count(text: Option<String>) -> Result<Option<u32>, String> {
     .transpose()
 }
 
+fn parse_app_version(text: Option<String>) -> Result<Option<u32>, String> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    match text.parse() {
+        Ok(version) if version < u32::MAX => Ok(Some(version)),
+        _ => Err(format!(
+            "--app-version expects a number from 0 to {}, got '{text}'",
+            u32::MAX - 1
+        )),
+    }
+}
+
 fn parse_pcs(word: &Path, pcs: &mut Vec<u32>) -> Result<(), String> {
     let text = word.to_string_lossy();
     for token in text
@@ -1325,6 +1382,10 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
+        "                         With a .md file or a folder, pack its pages and the files they link to into one <nak>"
+    );
+    let _ = writeln!(
+        help,
         "  {}                  Run cargo build for the guest target and pack each binary into a .nak beside its Cargo.toml",
         name("build")
     );
@@ -1370,7 +1431,7 @@ fn format_help(has_colors: bool) -> String {
     let _ = writeln!(help, "{}", heading("OPTIONS"));
     let _ = writeln!(
         help,
-        "  {} <text>         Override the app title from the ELF manifest",
+        "  {} <text>         Override the app title from the ELF manifest or the first heading of the home page",
         name("--title")
     );
     let _ = writeln!(
@@ -1396,6 +1457,16 @@ fn format_help(has_colors: bool) -> String {
         help,
         "  {}             Write <nak> as one file of the image, its index and the files of --assets",
         name("--one-file")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <name>          Site name for packed pages (defaults to the --out stem, distinct per site under one key)",
+        name("--name")
+    );
+    let _ = writeln!(
+        help,
+        "  {} <n>      Version of packed pages (defaults to the current Unix time in seconds)",
+        name("--app-version")
     );
     let _ = writeln!(
         help,
@@ -1480,7 +1551,7 @@ fn format_help(has_colors: bool) -> String {
 fn format_usage(has_colors: bool) -> String {
     let name = |text: &str| paint(text, NAME_STYLE, has_colors);
     format!(
-        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]]\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]] [{separator} <args>...]\n  nak-pack {bundle} <nak> {out} <file> [{assets} <folder>] [{runtime} <file>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
+        "{heading}\n  nak-pack {keygen} <file>\n  nak-pack {pubkey} <file>\n  nak-pack {rotate} {key} <file> {out} <file>\n  nak-pack {pack} <elf> {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]]\n  nak-pack {pack} (<md> | <folder>) {key} <file> {out} <nak> [{title} <text>] [{description} <text>] [{site_name} <name>] [{app_version} <n>]\n  nak-pack {build_command} [<path>] {key} <file> [{out} <nak>] [{manifest_path} <file>] [{package} <name>]... [{bin} <name>]... [{title} <text>] [{description} <text>] [{assets} <folder> [{one_file}]] [{separator} <args>...]\n  nak-pack {bundle} <nak> {out} <file> [{assets} <folder>] [{runtime} <file>]\n  nak-pack {delegate} {key} <file> ({server_key} <file> | {server_pubkey} <hex>) {san} <name>... [{days} <n>] {out} <cert>\n  nak-pack {sign_update} <zlib>... {release} <X.Y.Z> {key} <file> {changelog} <file> [{endorsement} <file>] {out} <file>\n  nak-pack {endorse} {key} <file> {signer_pubkey} <hex> [{days} <n>] {out} <file>\n  nak-pack {verify} <nak> [{sym} <file>]\n  nak-pack {symbolize} <nak> <pc>... [{build} <id>] [{sym} <file>]\n",
         heading = paint("USAGE", HEADING_STYLE, has_colors),
         keygen = name("keygen"),
         pubkey = name("pubkey"),
@@ -1500,6 +1571,8 @@ fn format_usage(has_colors: bool) -> String {
         description = name("--description"),
         assets = name("--assets"),
         one_file = name("--one-file"),
+        site_name = name("--name"),
+        app_version = name("--app-version"),
         server_key = name("--server-key"),
         server_pubkey = name("--server-pubkey"),
         san = name("--san"),
@@ -1572,14 +1645,14 @@ mod tests {
         BUNDLE_MAGIC_MASK, BUNDLE_SLOT_BYTES, BundleSlot, build_plain_slot, unmask_bundle_magic, write_payload_range,
     };
     use nak_pack::{
-        PackError, PackOptions, Packed, PublisherKeyFile, UpdateBuildError, UpdateFile, build_endorsement,
-        build_rotated_key_file, build_unsigned_update, derive_pubkey, format_build_id, format_pubkey_hex,
-        parse_publisher_key_file, sign_update_manifest,
+        PackError, Packed, PublisherKeyFile, UpdateBuildError, UpdateFile, build_endorsement, build_rotated_key_file,
+        build_unsigned_update, derive_pubkey, format_build_id, format_pubkey_hex, parse_publisher_key_file,
+        sign_update_manifest,
     };
 
     use super::bundle::{Bundle, MAX_PE_BUNDLE_BYTES, check_bundle_len, write_bundle};
     use super::{
-        Action, Delegate, Endorse, ServerKey, SignUpdate, build_delegate, parse_command, read_pubkey_line,
+        Action, Delegate, Endorse, Pack, ServerKey, SignUpdate, build_delegate, parse_command, read_pubkey_line,
         read_publisher_key, symbolize, verify_nak, write_delegate, write_endorse, write_key, write_pack, write_packed,
         write_rotate, write_sign_update,
     };
@@ -1693,6 +1766,20 @@ mod tests {
         std::os::unix::fs::symlink(target, link).unwrap();
     }
 
+    pub(crate) fn build_pack(input: &Path, key: &Path, out: &Path) -> Pack {
+        Pack {
+            input: input.to_owned(),
+            key: key.to_owned(),
+            out: out.to_owned(),
+            title: None,
+            description: None,
+            assets: None,
+            is_one_file: false,
+            name: None,
+            app_version: None,
+        }
+    }
+
     fn unlink_folder(link: &Path) {
         #[cfg(windows)]
         fs::remove_dir(link).unwrap();
@@ -1704,8 +1791,8 @@ mod tests {
     fn the_key_and_the_out_go_in_any_order_and_only_once() {
         assert!(matches!(
             parse(&["pack", "a.elf", "--out", "a.nak", "--key", "dev.key"]),
-            Ok(Action::WritePack { elf, key, out, title: None, description: None, assets: None, is_one_file: false })
-                if elf.as_os_str() == "a.elf" && key.as_os_str() == "dev.key" && out.as_os_str() == "a.nak"
+            Ok(Action::WritePack(Pack { input, key, out, title: None, description: None, assets: None, is_one_file: false, name: None, app_version: None }))
+                if input.as_os_str() == "a.elf" && key.as_os_str() == "dev.key" && out.as_os_str() == "a.nak"
         ));
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "dev.key", "--out", "a.nak", "--key", "other.key"]),
@@ -1815,7 +1902,7 @@ mod tests {
         ];
         assert!(matches!(
             parse(&args),
-            Ok(Action::WritePack { title: Some(title), description: Some(description), .. })
+            Ok(Action::WritePack(Pack { title: Some(title), description: Some(description), .. }))
                 if title == "Ναι" && description == "Δύο λέξεις"
         ));
         assert!(matches!(
@@ -2087,14 +2174,7 @@ mod tests {
         fs::write(&key.0, PUBLISHER_KEY).unwrap();
         for name in ["out-sym.sym", "out-sym.SyM"] {
             let out = TempFile::new(name);
-            let refused = write_pack(
-                Path::new("absent.elf"),
-                &key.0,
-                &out.0,
-                PackOptions::default(),
-                None,
-                false,
-            );
+            let refused = write_pack(&build_pack(Path::new("absent.elf"), &key.0, &out.0));
             let expected = format!(
                 "--out {} cannot end in .sym, since pack writes the symbol table there",
                 out.0.display()
@@ -2484,10 +2564,7 @@ mod tests {
         let refusals = [
             ("pubkey", read_pubkey_line(&cut.0).err()),
             ("rotate", write_rotate(&cut.0, &out.0).err()),
-            (
-                "pack",
-                write_pack(&elf.0, &cut.0, &out.0, PackOptions::default(), None, false).err(),
-            ),
+            ("pack", write_pack(&build_pack(&elf.0, &cut.0, &out.0)).err()),
             (
                 "delegate",
                 build_delegate(

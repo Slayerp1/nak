@@ -25,7 +25,7 @@ NAK keeps a small, strict core. Changes to the workspace must preserve these inv
 
 ## Markdown Viewer
 
-`nak` embeds a packed copy of `guests/viewer`, committed as `nak-pack/viewer/viewer.nak.zlib`. After changing the viewer, run `python scripts/viewer.py` and commit the new file. CI rebuilds it on such a change and before every release, and fails if the bytes differ.
+`nak` embeds a packed copy of `guests/viewer`, committed as `nak-pack/viewer/viewer.nak.zlib`. The viewer shares the link, HTML, and Markdown helper modules in `nak-pack/src/site_pack` with `nak-pack pack`. After changing the viewer or any of those modules, run `python scripts/viewer.py` and commit the updated file. CI rebuilds it on such changes and before every release, and fails if the bytes differ.
 
 The byte weights in `guests/viewer/src/weights.rs` keep a page within the instruction limit of a frame. A change to the parser or to the emitted elements needs them checked with the ignored `measure_viewer_pages` test of `nak-host`.
 

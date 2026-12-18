@@ -24,8 +24,7 @@ use nak_pack::asset_index::read_asset_index_file;
 use nak_pack::one_file::{NakFile, NakFileError, OneFileAssets, read_nak_file};
 use nak_pack::pages::{FolderPage, MENU_FILE_NAME, build_menu, list_documents};
 use nak_pack::site::{
-    ROOT_STEM, SiteRoute, decode_file_path, find_app_slug, find_site_route, is_static_path, open_regular_file,
-    resolve_site_file,
+    ROOT_STEM, SiteRoute, decode_file_path, find_app_slug, find_site_route, open_regular_file, resolve_site_file,
 };
 
 use crate::bundle::BundleApp;
@@ -496,9 +495,7 @@ fn open_asset(source: &LocalSource, request: &CallRequest) -> Result<(AssetReade
             }
         }
         LocalSource::OneFile(assets) => {
-            let asset = (assets.find(raw_path))
-                .filter(|_| is_static_path(raw_path))
-                .ok_or_else(not_found)?;
+            let asset = assets.find(raw_path).ok_or_else(not_found)?;
             let reader = AssetReader::OneFile {
                 assets: Arc::clone(assets),
                 offset: asset.offset,

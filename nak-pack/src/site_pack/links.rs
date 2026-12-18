@@ -1,21 +1,24 @@
 //! Link and picture target resolution relative to a page route, plus GitHub-style bare web URL detection.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
+use alloc::vec;
 use core::ops::Range;
 
 use nak_abi::nak_file::{NAK_FILE_SUFFIX, is_forbidden_metadata_char};
-use nak_abi::route::{RouteParts, split_route, write_percent_encoded};
+use nak_abi::route::{RouteParts, decode_percent, split_route, write_encoded_file_path, write_percent_encoded};
 use nak_abi::wire::MAX_ROUTE_BYTES;
 
 pub const WWW_SCHEME: &str = "http://";
 const WWW: &str = "www";
 const WEB_SCHEMES: [&str; 2] = ["https", "http"];
 const MAX_HOST_BYTES: usize = 253;
+const PAGE_ENDS: [&str; 3] = [".md", "/index.md", "/README.md"];
 const TRAILING_MARKS: [char; 8] = ['?', '!', '.', ',', ':', '*', '_', '~'];
 
 /// Resolves `target` relative to `page` and appends the result to `out`. Relative paths become routes within the open
 /// folder, and `.nak` targets become `nak:` app targets. Returns `false` without writing for empty targets, scheme-relative
-/// `//host` URLs, or paths escaping above the folder root.
+/// `//host` URLs, paths escaping above the folder root, or segments whose `%XX` escapes do not give a file name.
 pub fn write_target(out: &mut String, page: &str, target: &str) -> bool {
     if target.starts_with(['#', '?']) || has_scheme(target) {
         push_encoded(out, target);
@@ -38,6 +41,17 @@ pub fn write_target(out: &mut String, page: &str, target: &str) -> bool {
 /// scheme or paths outside the open folder.
 pub fn write_picture_path(out: &mut String, page: &str, target: &str) -> bool {
     !has_scheme(target) && write_path(out, page, split_route(target).path)
+}
+
+/// Returns the `tries`-th fallback page path when no file exists at `path` (`.md`, `/index.md`, `/README.md`).
+pub fn find_page_path(path: &str, tries: usize) -> Option<String> {
+    let (folder, ends) = split_page_ends(path);
+    Some([folder, ends.get(tries)?].concat())
+}
+
+pub fn can_open(path: &str, page: &str) -> bool {
+    let (folder, ends) = split_page_ends(path);
+    path == page || page.strip_prefix(folder).is_some_and(|end| ends.contains(&end))
 }
 
 pub fn write_email_target(out: &mut String, _page: &str, address: &str) -> bool {
@@ -98,8 +112,12 @@ fn write_path(out: &mut String, page: &str, path: &str) -> bool {
     }
     let mut ends_in_folder = false;
     for segment in path.split('/') {
-        ends_in_folder = matches!(segment, "" | "." | "..");
-        match segment {
+        let Some(segment) = decode_segment(segment) else {
+            out.truncate(start);
+            return false;
+        };
+        ends_in_folder = matches!(&*segment, "" | "." | "..");
+        match &*segment {
             "" | "." => {}
             ".." => match out[start..].rfind('/') {
                 Some(at) => out.truncate(start + at),
@@ -108,9 +126,10 @@ fn write_path(out: &mut String, page: &str, path: &str) -> bool {
                     return false;
                 }
             },
-            _ => {
+            name => {
                 out.push('/');
-                push_encoded(out, segment);
+                // The canonical route form of site asset indexes and folder reads.
+                let _ = write_encoded_file_path(out, name);
             }
         }
     }
@@ -118,6 +137,27 @@ fn write_path(out: &mut String, page: &str, path: &str) -> bool {
         out.push('/');
     }
     true
+}
+
+// Reject percent-escapes that decode to path separators or invalid UTF-8, matching folder reads.
+fn decode_segment(segment: &str) -> Option<Cow<'_, str>> {
+    if !segment.contains(['%', '\\']) {
+        return Some(Cow::Borrowed(segment));
+    }
+    let mut bytes = vec![0; segment.len()];
+    let len = decode_percent(segment, &mut bytes)?.len();
+    bytes.truncate(len);
+    let name = String::from_utf8(bytes).ok()?;
+    (!name.contains(['/', '\\'])).then_some(Cow::Owned(name))
+}
+
+fn split_page_ends(path: &str) -> (&str, &'static [&'static str]) {
+    match path.strip_suffix('/') {
+        Some("") => (path, &[]),
+        Some(folder) => (folder, &PAGE_ENDS[1..]),
+        None if path.rsplit('/').next().is_some_and(|name| name.contains('.')) => (path, &[]),
+        None => (path, &PAGE_ENDS),
+    }
 }
 
 fn push_query_and_fragment(out: &mut String, parts: RouteParts<'_>) {

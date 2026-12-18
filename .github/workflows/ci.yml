@@ -60,7 +60,7 @@ jobs:
           fi
           viewer=true
           if [ "$count" -gt 0 ] && [ "$count" -lt 300 ]; then
-            if ! printf '%s\n' "$files" | grep -qE '^guests/(viewer/|Cargo\.(toml|lock)$)|^nak-pack/viewer/|^scripts/viewer(\.py|_rustc\.rs)$'; then
+            if ! printf '%s\n' "$files" | grep -qE '^guests/(viewer/|Cargo\.(toml|lock)$)|^nak-pack/(viewer|src/site_pack)/|^scripts/viewer(\.py|_rustc\.rs)$'; then
               viewer=false
             fi
           fi

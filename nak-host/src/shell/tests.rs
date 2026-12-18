@@ -14870,5 +14870,6 @@ mod folders;
 mod pages;
 mod publisher_lifecycle;
 mod route_prefetch;
+mod sites;
 mod tags;
 mod update_lifecycle;

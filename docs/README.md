@@ -27,6 +27,36 @@ Exact method signatures, flags, and ABI structs live in the Rust API documentati
 - **Remote pictures:** nak does not fetch them, so their alt text shows as a link.
 - **Limits:** files up to 16 MB open. A page too large to format within one frame (about 1 MB of typical documentation) shows as plain text.
 
+### Packing Pages into a Site
+
+`nak-pack pack` turns a folder of pages, or one Markdown file, into a signed `.nak` file that holds the viewer, the pages, and every file they link to.
+
+```bash
+nak-pack pack my-book/src --key publisher.key --out my-book.nak
+nak-pack pack README.md --key publisher.key --out my-project.nak --title "My Project"
+```
+
+The file opens with a double click, and `nakd` serves it from its folder at `nak://<host>/my-book`.
+
+- **Pages:** a folder with `SUMMARY.md` packs the pages it lists, and any other folder packs all of its Markdown files. A single file packs itself and builds a menu from the pages its links reach. In all cases, every linked page and file inside the folder is included.
+- **Left out:** links above the folder, names that start with a dot, keys, and apps. The command prints a warning with the file and line number for each link it could not follow.
+- **Home:** the first page of the menu opens at `/`.
+- **Links:** a link to a folder opens its `index.md` or `README.md`, and a link without an extension opens the `.md` file of that name first.
+- **Identity:** the site name comes from `--name` or the `--out` file name without `.nak`. Keep it the same across updates, and give each site under one key a distinct name (clients treat two sites with the same key and name as versions of one site). The version defaults to the current Unix time in seconds, and `--app-version <n>` fixes it for reproducible builds.
+
+### Pages from a Backend
+
+A site can also serve dynamic pages. Any path outside the packed files goes to the app's backend, either a `Router` route or an `--upstream` server ([Chapter 4](04-networking-and-nakd.md#running-and-extending-nakd)). The viewer renders any text reply (`Reply::text`) as Markdown at any path, preserving `?query`, alongside the packed `SUMMARY.md` menu.
+
+```rust
+Router::new().query("/posts/:id", |req: &Request| {
+    let id = req.param("id").unwrap_or_default();
+    Ok(Reply::text(format!("# Post {id}\n\n[All posts](/posts)")))
+})
+```
+
+When the first link in `SUMMARY.md` is `/`, the home page comes from the backend too. The publisher's signature covers only the packed files. Backend pages carry the trust of the server that serves them, as in any app with a backend.
+
 ## Reference
 
 - [`nak://` URI Scheme Specification](uri-scheme.md): syntax, normalization, `?nak-key=`, and security rules.

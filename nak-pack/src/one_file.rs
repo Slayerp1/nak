@@ -106,9 +106,9 @@ impl OneFileAssets {
         &self.index
     }
 
-    /// The asset of the route `route`, whose `?query` and `#fragment` the lookup cuts as a server of static files does.
+    /// Looks up `route` after stripping any `?query`. `/` matches a site's home page.
     pub fn find(&self, route: &str) -> Option<OneFileAsset> {
-        let path = route.split(['?', '#']).next().unwrap_or_default();
+        let path = route.split('?').next().unwrap_or_default();
         let (at, entry) = self.index().find_with_position(path)?;
         Some(OneFileAsset {
             offset: *self.starts.get(at)?,

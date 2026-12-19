@@ -804,7 +804,7 @@ pub fn find_pin_failure_action(id: u64) -> Option<PinFailureAction> {
     }
 }
 
-pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction> {
+pub fn find_settings_action(id: u64, settings: &SettingsState) -> Option<SettingsAction> {
     let action = match id {
         SMOOTH_SCROLL_TOGGLE => SettingsAction::ToggleSmoothScroll,
         DECREASE_WHEEL_LINES => SettingsAction::DecreaseWheelLines,
@@ -843,14 +843,17 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         INSTALL_UPDATE => SettingsAction::InstallUpdate,
         _ => match item_index(id, THEME_CARD_ID_NAME) {
             Some(0) => SettingsAction::SetTheme(SYSTEM_ID),
-            Some(card) => SettingsAction::SetTheme(THEMES.get(card as usize - 1)?.id),
+            Some(card) => {
+                let mut themes = THEMES.iter().chain(&settings.file_themes);
+                SettingsAction::SetTheme(themes.nth(card as usize - 1)?.id)
+            }
             None => {
                 let step = PICTURE_MEMORY_CHOICES.iter().position(|&choice| choice == id)?;
                 SettingsAction::SetPictureMemory(PICTURE_MEMORY_STEPS[step])
             }
         },
     };
-    (!is_selected_setting(action, values)).then_some(action)
+    (!is_selected_setting(action, &settings.values)).then_some(action)
 }
 
 pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
@@ -1806,8 +1809,12 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
     write_section(ui, "Appearance", |ui| {
         write_setting(ui, styles, "Theme", &["Apps keep their own colors"], |ui| {
             write_theme_card(ui, 0, SYSTEM_ID, "System", settings.system_theme, values);
-            for (card, theme) in (1..).zip(THEMES) {
+            for (card, theme) in (1..).zip(THEMES.iter().chain(&settings.file_themes)) {
                 write_theme_card(ui, card, theme.id, theme.name, theme, values);
+            }
+            let refusal_style = Style::new().wrap().expand_w().text_color(ui.palette.danger);
+            for refusal in &settings.refused_themes {
+                ui.text(refusal_style, refusal.as_str());
             }
         });
     });
@@ -1835,7 +1842,7 @@ fn write_theme_card(
         .border(border, THEME_CARD_BORDER)
         .selected(is_picked);
     ui.container(style, |ui| {
-        ui.text(Style::new(), name);
+        ui.text(Style::new().ellipsis(), name);
         ui.row(Style::new().gap(THEME_SWATCH_GAP), |ui| {
             let shown = &theme.palette;
             for color in [shown.bg, shown.card, shown.primary, shown.accent, shown.text] {
@@ -2523,7 +2530,7 @@ mod tests {
             let mut ui = solver.begin_host_frame(0);
             HostPage::Settings.build(&mut ui, settings);
             let actions: Vec<SettingsAction> = (solver.elements().iter())
-                .filter_map(|element| find_settings_action(element.id, &settings.values))
+                .filter_map(|element| find_settings_action(element.id, settings))
                 .filter(|action| {
                     matches!(
                         action,
@@ -2646,7 +2653,7 @@ mod tests {
             let mut ui = solver.begin_host_frame(0);
             HostPage::Settings.build(&mut ui, settings);
             (solver.elements().iter())
-                .filter_map(|element| find_settings_action(element.id, &settings.values))
+                .filter_map(|element| find_settings_action(element.id, settings))
                 .filter(|action| matches!(action, SettingsAction::Install | SettingsAction::MoveDataDir))
                 .collect::<Vec<_>>()
         };
@@ -2889,7 +2896,7 @@ mod tests {
             let mut ui = solver.begin_host_frame(0);
             HostPage::Settings.build(&mut ui, settings);
             (solver.elements().iter())
-                .filter_map(|element| find_settings_action(element.id, &settings.values))
+                .filter_map(|element| find_settings_action(element.id, settings))
                 .collect()
         };
         let collect_memory_choices = |selected: usize| -> Vec<SettingsAction> {
@@ -3252,7 +3259,7 @@ mod tests {
         let mut ui = solver.begin_host_frame(0);
         HostPage::Home.build(&mut ui, settings);
         let mut actions: Vec<SettingsAction> = (solver.elements().iter())
-            .filter_map(|element| find_settings_action(element.id, &settings.values))
+            .filter_map(|element| find_settings_action(element.id, settings))
             .collect();
         actions.dedup();
         let texts: Vec<String> = (0..solver.elements().len())
@@ -3421,7 +3428,7 @@ mod tests {
             assert_eq!(solver.find_hot_id(x, y), DISABLED_ID, "element {index}");
             assert_eq!(solver.find_cursor_at(x, y), CURSOR_NOT_ALLOWED, "element {index}");
             let pressed = solver.find_hot_id(x, y);
-            assert!(find_settings_action(pressed, &Settings::default()).is_none());
+            assert!(find_settings_action(pressed, &SettingsState::default()).is_none());
         }
     }
 

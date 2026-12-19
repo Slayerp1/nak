@@ -6,10 +6,12 @@ use std::fs;
 use std::mem;
 use std::path::{Path, PathBuf};
 
+use nak_abi::nak_file::is_forbidden_metadata_char;
+
 use crate::data_dir::{
-    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, DataDirSignals, SeenFile, copy_data_dir,
-    create_data_dir, format_file_error, is_unused_data_dir, move_data_dir_aside, read_stamped_file, remove_mark_of_web,
-    update_atomically,
+    CRASH_REPORT_PREFIX, CRASH_REPORT_SUFFIX, CRASHES_DIR_NAME, DataDir, DataDirSignals, FileStamp, SeenFile,
+    THEMES_DIR_NAME, copy_data_dir, create_data_dir, format_file_error, is_unused_data_dir, move_data_dir_aside,
+    read_stamped_file, remove_mark_of_web, update_atomically,
 };
 use crate::net::RemoteAddress;
 use crate::os::associations::{Registration, read_registration, register, unregister};
@@ -17,7 +19,10 @@ use crate::os::files::open_in_shell;
 use crate::os::install::{InstallChoices, InstallRequest, Installation, read_installation, uninstall};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
-use crate::theme::{SYSTEM_ID, THEMES, Theme};
+use crate::theme::{
+    MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, SYSTEM_ID, THEME_FILE_SUFFIX, THEMES, Theme,
+    parse_theme_file,
+};
 use crate::update::UpdateStatus;
 
 const SETTINGS_FILE_NAME: &str = "settings.cfg";
@@ -255,7 +260,14 @@ pub struct SettingsState {
     pub crashes         : Option<CrashReports>,
     /// The theme that `system` gives, which the Shell sets from the dark setting of the OS.
     pub system_theme    : &'static Theme,
+    /// The themes of the files in the themes folder at the last scan, in the order of their cards.
+    pub file_themes     : Vec<&'static Theme>,
+    pub refused_themes  : Vec<String>,
 
+    // @INVARIANT One address per distinct value of a theme file. The Shell sees no theme change after rescanning
+    // unchanged files, and such a scan leaks no bytes
+    kept_themes    : Vec<&'static Theme>,
+    theme_listing  : Vec<ThemeFile>,
     os_defaults    : Settings,
     seen_file      : SeenFile,
     text           : String,
@@ -484,6 +496,87 @@ impl SettingsState {
         has_changed
     }
 
+    /// Reads the themes folder again when its listing changed, and returns whether its themes or its refused files changed.
+    // @SECURITY A theme file is foreign input. The scan lists at most `MAX_THEME_FILES + 1` entries, opens only an entry
+    // the listing gives as a regular file, which leaves out a link to a file outside the folder, and reads
+    // `MAX_THEME_FILE_BYTES` at most. An entry swapped between the listing and the open is still read to that limit and
+    // reaches the screen only as a fixed reason. A pipe swapped in on Linux blocks the open, as the open of
+    // `settings.cfg` does
+    pub fn scan_theme_files(&mut self) -> bool {
+        let Some(data_dir) = &self.data_dir else {
+            return false;
+        };
+        let dir = data_dir.path.join(THEMES_DIR_NAME);
+        let listing: Vec<ThemeFile> = (fs::read_dir(&dir).into_iter().flatten().flatten())
+            .take(MAX_THEME_FILES + 1)
+            .map(|entry| {
+                let metadata = entry.metadata().ok().filter(|metadata| metadata.is_file());
+                ThemeFile {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    stamp: metadata.map(|metadata| FileStamp::from_metadata(&metadata)),
+                }
+            })
+            .collect();
+        if listing == self.theme_listing {
+            return false;
+        }
+        let mut files: Vec<&ThemeFile> = listing.iter().take(MAX_THEME_FILES).collect();
+        files.sort_by_cached_key(|&file| (file.name.to_ascii_lowercase(), &file.name));
+        let mut themes: Vec<&'static Theme> = Vec::new();
+        let mut refused = Vec::new();
+        for file in files {
+            let mut read_theme = |stem: &str| {
+                let id = stem.to_ascii_lowercase();
+                let is_id_byte = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_');
+                if id.is_empty() || !id.bytes().all(is_id_byte) {
+                    return Err("file name accepts only letters, digits, - and _".to_owned());
+                }
+                if id == SYSTEM_ID || THEMES.iter().any(|theme| theme.id == id) {
+                    return Err("id matches a built-in theme".to_owned());
+                }
+                if themes.iter().any(|theme| theme.id == id) {
+                    return Err("another file uses the same id".to_owned());
+                }
+                if file.stamp.is_none() {
+                    return Err("not a regular file".to_owned());
+                }
+                let read = read_stamped_file(&dir.join(&file.name), MAX_THEME_FILE_BYTES as u64 + 1);
+                // A file that left the folder after the listing gets no line, as a file that left before it
+                let Some((bytes, _)) = read.map_err(|error| format!("could not read file ({error})"))? else {
+                    return Ok(None);
+                };
+                if bytes.len() > MAX_THEME_FILE_BYTES {
+                    return Err(format!("larger than {MAX_THEME_FILE_BYTES} bytes"));
+                }
+                let text = str::from_utf8(&bytes).map_err(|_| "text is not UTF-8".to_owned())?;
+                parse_theme_file(&id, text, &mut self.kept_themes).map(Some)
+            };
+            let read = match file.name.strip_suffix(THEME_FILE_SUFFIX) {
+                Some(stem) => read_theme(stem),
+                None if file.name.ends_with(MISNAMED_THEME_SUFFIX) => Err("rename to end with .theme".to_owned()),
+                None => continue,
+            };
+            match read {
+                Ok(theme) => themes.extend(theme),
+                Err(reason) => {
+                    let shown = file.name.replace(is_forbidden_metadata_char, "");
+                    refused.push(format!("Skipped {shown} ({reason})"));
+                }
+            }
+        }
+        if listing.len() > MAX_THEME_FILES {
+            refused.push(format!("Skipped remaining files past the {MAX_THEME_FILES}-file limit"));
+        }
+        self.theme_listing = listing;
+        let has_changed = themes != self.file_themes || refused != self.refused_themes;
+        self.file_themes = themes;
+        self.refused_themes = refused;
+        if has_changed {
+            self.apply_text();
+        }
+        has_changed
+    }
+
     pub fn refresh_system(&mut self) -> bool {
         if !self.uses_system {
             return false;
@@ -516,6 +609,8 @@ impl SettingsState {
     }
 
     fn read_file(&mut self) -> Result<(), String> {
+        // A theme that another window picked may come from a file this window has not seen
+        self.scan_theme_files();
         let Some(data_dir) = &self.data_dir else {
             return Ok(());
         };
@@ -712,9 +807,13 @@ impl SettingsState {
     }
 
     fn set_text(&mut self, text: String) {
-        self.values = self.os_defaults.clone();
-        self.invalid_values = apply_known_keys(&mut self.values, &split_lines(&text));
         self.text = text;
+        self.apply_text();
+    }
+
+    fn apply_text(&mut self) {
+        self.values = self.os_defaults.clone();
+        self.invalid_values = apply_known_keys(&mut self.values, &split_lines(&self.text), &self.file_themes);
     }
 
     fn find_crashes_dir(&self) -> Option<PathBuf> {
@@ -752,18 +851,30 @@ pub fn write_first_run_answer(dir: &Path) -> Result<(), String> {
     .map(|_| ())
 }
 
+pub(crate) fn split_lines(text: &str) -> Vec<&str> {
+    let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
+    text.lines().collect()
+}
+
+pub(crate) fn find_value<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
+    let line = lines.iter().rev().find(|line| parse_key(line) == Some(key))?;
+    line.split_once(KEY_END).map(|(_, value)| value.trim())
+}
+
 struct KeyChange<'a> {
     key: &'a str,
     value: Option<&'a str>,
 }
 
-fn decode_text<'a>(bytes: &'a [u8], path: &Path) -> Result<&'a str, String> {
-    str::from_utf8(bytes).map_err(|_| format!("cannot read {}: the text is not UTF-8", path.display()))
+#[derive(PartialEq)]
+struct ThemeFile {
+    name: String,
+    // `None` for an entry that is not a regular file
+    stamp: Option<FileStamp>,
 }
 
-fn split_lines(text: &str) -> Vec<&str> {
-    let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
-    text.lines().collect()
+fn decode_text<'a>(bytes: &'a [u8], path: &Path) -> Result<&'a str, String> {
+    str::from_utf8(bytes).map_err(|_| format!("cannot read {}: the text is not UTF-8", path.display()))
 }
 
 fn format_lines(lines: &[&str], changes: &[KeyChange]) -> String {
@@ -802,25 +913,20 @@ fn parse_key(line: &str) -> Option<&str> {
     line.split_once(KEY_END).map(|(key, _)| key.trim())
 }
 
-fn find_value<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
-    let line = lines.iter().rev().find(|line| parse_key(line) == Some(key))?;
-    line.split_once(KEY_END).map(|(_, value)| value.trim())
-}
-
-fn apply_known_keys(values: &mut Settings, lines: &[&str]) -> Option<String> {
+fn apply_known_keys(values: &mut Settings, lines: &[&str], file_themes: &[&'static Theme]) -> Option<String> {
     let invalid: Vec<String> = KNOWN_KEYS
         .into_iter()
         .chain([CHECK_UPDATES_KEY])
         .filter_map(|key| {
             let value = find_value(lines, key)?;
-            let applied = apply_value(values, key, value);
+            let applied = apply_value(values, key, value, file_themes);
             applied.is_none().then(|| format!("{key}{KEY_END}{value}"))
         })
         .collect();
     (!invalid.is_empty()).then(|| format!("{INVALID_VALUE_WARNING} {}", invalid.join(", ")))
 }
 
-fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
+fn apply_value(values: &mut Settings, key: &str, value: &str, file_themes: &[&'static Theme]) -> Option<()> {
     let scroll = &mut values.scroll;
     match key {
         SMOOTH_SCROLL_KEY => {
@@ -845,7 +951,7 @@ fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
         }
         PICTURE_MEMORY_KEY => values.picture_memory_bytes = parse_picture_memory(value)?,
         THEME_KEY if value == SYSTEM_ID => values.theme = None,
-        THEME_KEY => values.theme = Some(*THEMES.iter().find(|theme| theme.id == value)?),
+        THEME_KEY => values.theme = Some(*(THEMES.iter().chain(file_themes)).find(|theme| theme.id == value)?),
         CHECK_UPDATES_KEY => values.checks_updates = parse_choice(value, OFF, ON)?,
         _ => {}
     }
@@ -997,7 +1103,7 @@ pub(crate) mod tests {
         assert_eq!(state.banner(), Some(warning.as_str()));
         let read_values = |text: &str| {
             let mut values = OS_DEFAULTS;
-            apply_known_keys(&mut values, &split_lines(text));
+            apply_known_keys(&mut values, &split_lines(text), &[]);
             values.scroll
         };
         assert!(matches!(

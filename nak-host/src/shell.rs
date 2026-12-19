@@ -547,11 +547,16 @@ impl Shell {
         }
         let has_read_file = self.settings.read_changed_file() || has_followed_move;
         let has_new_reports = has_settings_page && self.settings.scan_crash_reports();
+        let has_new_themes = has_settings_page && !has_read_file && self.settings.scan_theme_files();
         let has_new_system_state = shows_registration && self.settings.refresh_system();
         let has_started_updates = self.start_updates();
         let has_new_update_state = self.updater.refresh(read_unix_secs());
-        let has_changed =
-            has_read_file || has_new_reports || has_new_system_state || has_started_updates || has_new_update_state;
+        let has_changed = has_read_file
+            || has_new_reports
+            || has_new_themes
+            || has_new_system_state
+            || has_started_updates
+            || has_new_update_state;
         if has_changed {
             self.show_update_status();
         }
@@ -2064,6 +2069,9 @@ impl Shell {
         if self.view(index).is_settings_page() {
             self.settings.scan_crash_reports();
             self.settings.refresh_system();
+            if self.settings.scan_theme_files() {
+                self.rebuild_from_settings();
+            }
         } else if self.has_presented && self.view(index).is_home_page() {
             self.settings.refresh_system();
         }
@@ -3671,7 +3679,7 @@ impl Shell {
                 return;
             }
             if self.view(index).is_host_page()
-                && let Some(action) = find_settings_action(clicked_id, &self.settings.values)
+                && let Some(action) = find_settings_action(clicked_id, &self.settings)
             {
                 // A press on another control takes the focus from the field of the search app, which saves its draft
                 // first, so settings.cfg holds both. Reset to defaults drops the draft before that.
@@ -4640,7 +4648,6 @@ impl Shell {
     #[cfg(feature = "e2e-test")]
     fn press_replace_for_test(&mut self) {
         let action = SettingsAction::ReplaceInstalled;
-        let values = &self.settings.values;
         let home_pages = || (self.tabs.iter().flat_map(|tab| &tab.views)).filter(|view| view.is_home_page());
         let is_on_home = |text: &str| {
             home_pages().any(|view| {
@@ -4653,7 +4660,7 @@ impl Shell {
             has_banner: banner.is_some_and(|banner| is_on_home(&banner.text)),
             has_button: home_pages().any(|view| {
                 (view.solver().elements().iter())
-                    .any(|element| find_settings_action(element.id, values) == Some(action))
+                    .any(|element| find_settings_action(element.id, &self.settings) == Some(action))
             }),
             is_replacing: self.pending_install == Some(action),
             error: self.settings.replace_error.as_deref().filter(|error| is_on_home(error)),
@@ -5317,7 +5324,7 @@ impl Shell {
             return false;
         }
         if view.is_host_page()
-            && let Some(action) = find_settings_action(id, &self.settings.values)
+            && let Some(action) = find_settings_action(id, &self.settings)
         {
             self.apply_settings_action(index, action, window_w, window_h);
             return true;

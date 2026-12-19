@@ -17,6 +17,7 @@ use crate::os::files::{
 
 pub const DATA_DIR_VARIABLE: &str = "NAK_DATA_DIR";
 pub const CRASHES_DIR_NAME: &str = "crashes";
+pub const THEMES_DIR_NAME: &str = "themes";
 pub const CRASH_REPORT_PREFIX: &str = "nak-crash-";
 pub const CRASH_REPORT_SUFFIX: &str = ".txt";
 pub const FILE_STAMP_BYTES: usize = 8 + 1 + 8 + 4;

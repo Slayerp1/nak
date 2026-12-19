@@ -3177,15 +3177,15 @@ fn a_settings_button_writes_the_file_and_rebuilds_the_pages_of_every_tab() {
     shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let scroll_by_page = find_settings_button(shell.view(0), &shell.settings.values, SettingsAction::ScrollByPage);
+    let scroll_by_page = find_settings_button(shell.view(0), &shell.settings, SettingsAction::ScrollByPage);
 
     press_view_element(&mut shell, scroll_by_page.unwrap());
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
     assert_eq!(written, "scrollbar_track=page\n");
     assert!(shell.settings.values.scroll.track_pages);
     let settings_page = shell.view(0);
-    assert!(find_settings_button(settings_page, &shell.settings.values, SettingsAction::ScrollByPage,).is_none());
-    assert!(find_settings_button(settings_page, &shell.settings.values, SettingsAction::JumpToClickedSpot,).is_some());
+    assert!(find_settings_button(settings_page, &shell.settings, SettingsAction::ScrollByPage,).is_none());
+    assert!(find_settings_button(settings_page, &shell.settings, SettingsAction::JumpToClickedSpot,).is_some());
     let first = shell.tabs[0].views[0].solver();
     assert!((0..first.elements().len()).any(|index| first.element_text(index) == "Jump to clicked spot"));
 }
@@ -3319,12 +3319,7 @@ fn a_click_on_always_visible_moves_the_settings_view_below_its_bar_in_the_same_p
     let pane = shell.tab().calculate_pane_rects(shell.body_rect)[0];
     assert_eq!(shell.calculate_view_rects()[0].min_y, pane.min_y);
     let settings_page = shell.view(0);
-    let always = find_settings_button(
-        settings_page,
-        &shell.settings.values,
-        SettingsAction::AlwaysShowAddressBar,
-    )
-    .unwrap();
+    let always = find_settings_button(settings_page, &shell.settings, SettingsAction::AlwaysShowAddressBar).unwrap();
     let rect = (settings_page.solver()).node_rect(find_view_element(settings_page, always));
     shell
         .view_mut(0)
@@ -7897,11 +7892,7 @@ fn enter_on_a_focused_control_of_the_settings_page_runs_its_action() {
     shell.render_opening_frame(1280, 800);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let always = find_settings_button(
-        shell.view(0),
-        &shell.settings.values,
-        SettingsAction::AlwaysShowAddressBar,
-    );
+    let always = find_settings_button(shell.view(0), &shell.settings, SettingsAction::AlwaysShowAddressBar);
     shell.view_mut(0).show_keyboard_focus(always.unwrap());
     assert!(shell.press_keyboard_focus(1280, 800));
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
@@ -10674,7 +10665,7 @@ fn a_press_in_about_licenses_and_a_toggle_in_about_settings_keep_the_scroll() {
     shell.render_opening_frame(1280, 600);
     buffers.draw_at(&mut shell, 1280, 600);
     let view = shell.view(0);
-    let toggle = find_settings_button(view, &shell.settings.values, SettingsAction::ToggleWheelZoom).unwrap();
+    let toggle = find_settings_button(view, &shell.settings, SettingsAction::ToggleWheelZoom).unwrap();
     let rect = view.solver().node_rect(find_view_element(view, toggle));
     let offset = rect.y - shell.calculate_view_rects()[0].min_y - 100;
     shell.view_mut(0).scroll_root_to(offset);
@@ -10697,7 +10688,7 @@ fn a_click_on_a_setting_in_the_middle_of_a_glide_keeps_the_page_where_the_glide_
     shell.render_opening_frame(1280, 600);
     buffers.draw_at(&mut shell, 1280, 600);
     shell.settings.values.scroll = SMOOTH_SCROLL;
-    let toggle = find_settings_button(shell.view(0), &shell.settings.values, SettingsAction::ToggleWheelZoom);
+    let toggle = find_settings_button(shell.view(0), &shell.settings, SettingsAction::ToggleWheelZoom);
     let toggle = toggle.unwrap();
     let mut at = Instant::now();
     shell.apply_pointer_move(PhysicalPosition::new(640.0, 300.0));
@@ -10708,7 +10699,7 @@ fn a_click_on_a_setting_in_the_middle_of_a_glide_keeps_the_page_where_the_glide_
     let gliding = shell.view(0).read_root_scroll();
     assert!(gliding > 0 && destination > gliding);
     shell.view_mut(0).input.pressed_id = 0;
-    let action = find_settings_action(toggle, &shell.settings.values).unwrap();
+    let action = find_settings_action(toggle, &shell.settings).unwrap();
     shell.settings.apply_action(action);
     shell.rebuild_from_settings();
     shell.advance_scroll_glides(at + GLIDE_FRAME);
@@ -12484,7 +12475,7 @@ fn the_search_app_field_saves_its_text_when_it_loses_the_focus_and_keeps_a_refus
     let (mut shell, mut buffers) = open_settings_shell(&dir);
     type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
     buffers.draw(&mut shell);
-    let scroll_by_page = find_settings_button(shell.view(0), &shell.settings.values, SettingsAction::ScrollByPage);
+    let scroll_by_page = find_settings_button(shell.view(0), &shell.settings, SettingsAction::ScrollByPage);
     press_view_element(&mut shell, scroll_by_page.unwrap());
     assert!(shell.view(0).input.field_edit.is_none());
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
@@ -12582,7 +12573,7 @@ fn a_draft_of_the_search_app_survives_a_close_and_a_search_and_goes_with_its_pag
     fs::write(dir.path.join("settings.cfg"), "").unwrap();
     let (mut shell, mut buffers) = open_settings_shell(&dir);
     type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
-    let reset = find_settings_button(shell.view(0), &shell.settings.values, SettingsAction::ResetToDefaults);
+    let reset = find_settings_button(shell.view(0), &shell.settings, SettingsAction::ResetToDefaults);
     click_view_element(&mut shell, &mut buffers, reset.unwrap());
     assert!(shell.settings.search_draft.is_none());
     assert!(shell.settings.values.search_url.is_none());
@@ -13550,10 +13541,10 @@ fn read_progress_permille(view: &View) -> u16 {
         .width
 }
 
-fn find_settings_button(view: &View, values: &Settings, action: SettingsAction) -> Option<u64> {
+fn find_settings_button(view: &View, settings: &SettingsState, action: SettingsAction) -> Option<u64> {
     (view.solver().elements().iter())
         .map(|element| element.id)
-        .find(|&id| find_settings_action(id, values) == Some(action))
+        .find(|&id| find_settings_action(id, settings) == Some(action))
 }
 
 // The thumb a View drew inside `rect`, found by its colors at rest and in the hover
@@ -14026,7 +14017,7 @@ fn a_picture_memory_chosen_on_the_settings_page_drops_a_hidden_copy_past_it() {
     let pane = shell.tab().calculate_pane_rects(shell.body_rect)[0];
     let settings_page = shell.view(0);
     let action = SettingsAction::SetPictureMemory(64 << 20);
-    let choice = find_settings_button(settings_page, &shell.settings.values, action).unwrap();
+    let choice = find_settings_button(settings_page, &shell.settings, action).unwrap();
     let rect = (settings_page.solver()).node_rect(find_view_element(settings_page, choice));
     shell
         .view_mut(0)

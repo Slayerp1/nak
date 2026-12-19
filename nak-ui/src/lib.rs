@@ -4609,6 +4609,7 @@ impl VirtualRows {
 /// # }
 /// ```
 #[rustfmt::skip]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     /// The page behind everything.
     pub bg             : u32,

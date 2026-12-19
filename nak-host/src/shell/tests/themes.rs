@@ -1,7 +1,9 @@
 use super::documents::{wait_for_text, wait_until};
 use super::*;
+use crate::data_dir::THEMES_DIR_NAME;
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
-use crate::theme::{LIGHT, SLATE};
+use crate::theme::tests::DUSK_FILE;
+use crate::theme::{LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, SLATE};
 
 // Catches a click on a theme card that leaves the bar or the page in the old theme, changes the ring of the app beside it,
 // or is not kept for the next run, and an address field of Slate that takes the fill of the bar behind it
@@ -29,9 +31,8 @@ fn a_click_on_a_theme_card_colors_nak_at_once_leaves_the_app_beside_it_and_stays
     let field = find_shell_index(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     assert_ne!(shell.shell_solver.elements()[field].bg_color, bar);
 
-    let values = &shell.settings.values;
     let light_card = (shell.view(0).solver().elements().iter())
-        .find(|card| find_settings_action(card.id, values) == Some(SettingsAction::SetTheme(LIGHT.id)))
+        .find(|card| find_settings_action(card.id, &shell.settings) == Some(SettingsAction::SetTheme(LIGHT.id)))
         .map(|card| card.id);
     click_view_element(
         &mut shell,
@@ -197,12 +198,155 @@ fn nak_turns_light_with_the_os_under_system_with_a_page_of_nak_and_a_loading_add
     assert!((0..3).all(|index| light[index] != dark[index]), "{dark:x?} {light:x?}");
 }
 
+// Catches a theme file put in the folder while nak runs with no card in a Settings page opened after it, a capital letter in
+// its name that refuses it, a card that picks another theme, a pick the bar or the file does not take, and a window that
+// reads the pick from `settings.cfg`, as the next run does, and shows another theme
+#[test]
+fn a_theme_file_gets_a_card_colors_nak_when_picked_and_stays_for_the_next_run() {
+    let dir = TempDir::create("shell-theme-file");
+    let mut shell = open_settings(&dir);
+    let mut other_window = Shell::new(View::from_page(HostPage::Home));
+    other_window.set_settings(read_temp_settings(&dir, Settings::default()));
+    other_window.render_opening_frame(1280, 800);
+    write_theme_file(&dir, "Dusk.theme", DUSK_FILE.as_bytes());
+    shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let [bar, _] = read_bar_and_page(&shell);
+    let dusk = shell.settings.file_themes[0];
+    let page = shell.view(0).solver();
+    let pick = Some(SettingsAction::SetTheme(dusk.id));
+    let card = (page.elements().iter())
+        .position(|card| find_settings_action(card.id, &shell.settings) == pick)
+        .expect("the page has the card of the file");
+    let card_id = page.elements()[card].id;
+
+    click_view_element(&mut shell, &mut buffers, card_id);
+    buffers.draw(&mut shell);
+    assert!(read_bar_and_page(&shell)[0] == dusk.bar && dusk.bar != bar);
+    assert_eq!(
+        fs::read_to_string(dir.path.join("settings.cfg")).unwrap(),
+        "theme=dusk\n"
+    );
+
+    assert!(other_window.refresh_settings());
+    buffers.draw(&mut other_window);
+    assert_eq!(read_bar_and_page(&other_window)[0], dusk.bar);
+}
+
+// Catches a wrong theme file that gets a card or no line, a file at the size limit that is refused, a file of another kind
+// that is read, a second file of one id that gets a card, an edit with the same size and modified time that rescans,
+// an edit of the picked file that leaves its old color on the window, a folder past its limit that is read whole, a file
+// an open Settings page misses, and a picked theme whose file left the folder that still colors the window at the next
+// scan or leaves no warning
+#[test]
+fn a_wrong_or_deleted_theme_file_leaves_the_default_theme_and_a_line_that_names_it() {
+    let dir = TempDir::create("shell-theme-wrong");
+    let themes_dir = dir.path.join(THEMES_DIR_NAME);
+    let padded_to = |bytes: usize| format!("{DUSK_FILE}#{}", "#".repeat(bytes - DUSK_FILE.len() - 1));
+    let valid = || DUSK_FILE.as_bytes().to_vec();
+    let too_big = padded_to(MAX_THEME_FILE_BYTES + 1).into_bytes();
+    let without_hash = DUSK_FILE.replace("bg=#", "bg=").into_bytes();
+    let not_utf8 = [DUSK_FILE.as_bytes(), &[0xFF]].concat();
+    #[rustfmt::skip]
+    let wrong_files = [
+        ("lo ud.theme",    valid(),      "file name accepts only letters, digits, - and _"),
+        (".theme",         valid(),      "file name accepts only letters, digits, - and _"),
+        ("slate.theme",    valid(),      "id matches a built-in theme"),
+        ("System.theme",   valid(),      "id matches a built-in theme"),
+        ("big.theme",      too_big,      "larger than 8192 bytes"),
+        ("red.theme",      without_hash, "bg is not a hex color"),
+        ("bytes.theme",    not_utf8,     "text is not UTF-8"),
+        ("dusk.theme.txt", valid(),      "rename to end with .theme"),
+        ("folder.theme",   Vec::new(),   "not a regular file"),
+    ];
+    for (name, bytes, _) in &wrong_files[..wrong_files.len() - 1] {
+        write_theme_file(&dir, name, bytes);
+    }
+    fs::create_dir(themes_dir.join("folder.theme")).unwrap();
+    for name in ["notes.txt", "Twin.theme", "twin.theme"] {
+        write_theme_file(&dir, name, DUSK_FILE.as_bytes());
+    }
+    // A case-sensitive folder holds both twins, and the second one then shares the id of the first
+    let twins = (fs::read_dir(&themes_dir).unwrap().flatten())
+        .filter(|entry| entry.file_name().eq_ignore_ascii_case("twin.theme"))
+        .count();
+    let edge_text = padded_to(MAX_THEME_FILE_BYTES);
+    write_theme_file(&dir, "edge.theme", edge_text.as_bytes());
+    fs::write(dir.path.join("settings.cfg"), "theme=edge\n").unwrap();
+    let mut shell = open_settings(&dir);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let edge = shell.settings.file_themes[0];
+    assert!(edge.id == "edge" && shell.settings.file_themes.len() == 2);
+    assert_eq!(read_bar_and_page(&shell)[0], edge.bar);
+    assert_eq!(shell.settings.refused_themes.len(), wrong_files.len() + twins - 1);
+    let page = shell.view(0).solver();
+    let texts: Vec<&str> = (0..page.elements().len())
+        .map(|index| page.element_text(index))
+        .collect();
+    let count_lines = |line: &str| texts.iter().filter(|text| **text == line).count();
+    for (name, _, reason) in &wrong_files {
+        assert_eq!(count_lines(&format!("Skipped {name} ({reason})")), 1, "{name}");
+    }
+    assert_eq!(
+        count_lines("Skipped twin.theme (another file uses the same id)"),
+        twins - 1
+    );
+
+    let edge_path = themes_dir.join("edge.theme");
+    let modified = fs::metadata(&edge_path).unwrap().modified().unwrap();
+    fs::write(&edge_path, edge_text.replace("bar=#0C1016", "bar=#FFFFFF")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&edge_path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(!shell.settings.scan_theme_files());
+    fs::write(&edge_path, DUSK_FILE.replace("bar=#0C1016", "bar=#204060")).unwrap();
+    assert!(shell.refresh_settings());
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], 0x2040_60FF);
+
+    write_theme_file(&dir, "late.theme", DUSK_FILE.as_bytes());
+    assert!(shell.refresh_settings() && shell.settings.file_themes.len() == 3);
+    fs::remove_file(&edge_path).unwrap();
+    shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
+    buffers.draw(&mut shell);
+    let default_bar = shell.settings.system_theme.bar;
+    assert!(read_bar_and_page(&shell)[0] == default_bar && default_bar != edge.bar);
+    assert!(
+        shell
+            .settings
+            .banner()
+            .is_some_and(|banner| banner.contains("theme=edge"))
+    );
+
+    let crowded = TempDir::create("shell-theme-crowded");
+    for index in 0..=MAX_THEME_FILES {
+        write_theme_file(&crowded, &format!("t{index}.theme"), DUSK_FILE.as_bytes());
+    }
+    let settings = read_temp_settings(&crowded, Settings::default());
+    assert_eq!(settings.file_themes.len(), MAX_THEME_FILES);
+    assert_eq!(
+        settings.refused_themes,
+        ["Skipped remaining files past the 64-file limit"]
+    );
+}
+
 // The Settings page in a Shell that reads its settings from `dir`, as a run of nak on that data folder
 fn open_settings(dir: &TempDir) -> Shell {
     let mut shell = Shell::new(View::from_page(HostPage::Settings));
     shell.set_settings(read_temp_settings(dir, Settings::default()));
     shell.render_opening_frame(1280, 800);
     shell
+}
+
+fn write_theme_file(dir: &TempDir, name: &str, bytes: &[u8]) {
+    let themes = dir.path.join(THEMES_DIR_NAME);
+    fs::create_dir_all(&themes).unwrap();
+    fs::write(themes.join(name), bytes).unwrap();
 }
 
 fn read_bar_and_page(shell: &Shell) -> [u32; 2] {

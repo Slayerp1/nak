@@ -80,6 +80,7 @@
 #define NAK_LAYER_ALIGN_CENTER           0x100000u
 #define NAK_LAYER_ALIGN_END              0x200000u
 #define NAK_LAYER_ALIGN_INSIDE           0x300000u
+#define NAK_LAYER_AT_CONTEXT_POINT       0x340000u
 #define NAK_WATCH_SHIFT                  22u
 #define NAK_WATCH_MASK                   0xC00000u
 #define NAK_WATCH_NONE                   0u
@@ -158,7 +159,8 @@
 #define NAK_A11Y_TOOLTIP_WHEN_CUT        1024u
 #define NAK_A11Y_TAKES_POINTER           2048u
 #define NAK_A11Y_EXPANDABLE              4096u
-#define NAK_A11Y_KNOWN_BITS              8191u
+#define NAK_A11Y_TAKES_RIGHT_CLICK       8192u
+#define NAK_A11Y_KNOWN_BITS              16383u
 #define NAK_MAX_EXT_WORDS                0x400000u
 #define NAK_EXT_HOVER_PAINT              1u
 #define NAK_EXT_ACTIVE_PAINT             2u
@@ -263,6 +265,7 @@
 #define NAK_FRAME_INPUT_ROUTE_CHANGED    32u
 #define NAK_FRAME_INPUT_CLOSING          64u
 #define NAK_FRAME_INPUT_FILES_CHANGED    128u
+#define NAK_FRAME_INPUT_RIGHT_CLICK      256u
 #define NAK_FRAME_OUTPUT_ARENA_OVERFLOW  1u
 #define NAK_FRAME_OUTPUT_REQUEST_REDRAW  2u
 #define NAK_FRAME_OUTPUT_REQUEST_CAPTURE 4u
@@ -589,6 +592,12 @@ typedef struct __attribute__((aligned(8))) NakTextSplice {
     uint32_t inserted_len;
 } NakTextSplice;
 
+typedef struct __attribute__((aligned(8))) NakRightClickInput {
+    uint64_t right_clicked_id;
+    uint64_t right_pressed_id;
+    uint64_t context_menu_id;
+} NakRightClickInput;
+
 typedef struct __attribute__((aligned(8))) NakWatchEntry {
     uint64_t id;
     uint64_t anchor_id;
@@ -797,6 +806,12 @@ NAK_CHECK(TextSplice_base_len,     offsetof(NakTextSplice, base_len)     == 8);
 NAK_CHECK(TextSplice_start,        offsetof(NakTextSplice, start)        == 12);
 NAK_CHECK(TextSplice_removed,      offsetof(NakTextSplice, removed)      == 16);
 NAK_CHECK(TextSplice_inserted_len, offsetof(NakTextSplice, inserted_len) == 20);
+
+NAK_CHECK(RightClickInput_size,             sizeof(NakRightClickInput)                     == 24);
+NAK_CHECK(RightClickInput_align,            __alignof__(NakRightClickInput)                == 8);
+NAK_CHECK(RightClickInput_right_clicked_id, offsetof(NakRightClickInput, right_clicked_id) == 0);
+NAK_CHECK(RightClickInput_right_pressed_id, offsetof(NakRightClickInput, right_pressed_id) == 8);
+NAK_CHECK(RightClickInput_context_menu_id,  offsetof(NakRightClickInput, context_menu_id)  == 16);
 
 NAK_CHECK(WatchEntry_size,             sizeof(NakWatchEntry)                     == 64);
 NAK_CHECK(WatchEntry_align,            __alignof__(NakWatchEntry)                == 8);

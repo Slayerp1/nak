@@ -57,6 +57,9 @@ pub const FRAME_INPUT_CLOSING: u32 = 1 << 6;
 /// Set by the Host in `FrameContext::input_flags` on the first visible frame after a file the app read from an opened
 /// folder changed on disk. Apps that cache query responses re-fetch them.
 pub const FRAME_INPUT_FILES_CHANGED: u32 = 1 << 7;
+/// Set by the Host in `FrameContext::input_flags` when a `RightClickInput` ends the input region, in the frames where
+/// one of its ids is other than 0.
+pub const FRAME_INPUT_RIGHT_CLICK: u32 = 1 << 8;
 
 /// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;
@@ -111,8 +114,9 @@ pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
 /// when `FRAME_INPUT_TEXT_EDITED` or `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `WatchEntry`
 /// array at `watch_offset`, the route of the View at `route_offset`, the `queue::Cqe` array at `cqe_offset`, the
-/// `InputEvent` array at `events_offset`, and the texts the events point at. Every `*_offset` of the input region is a
-/// guest address, 0 when its length or count is 0.
+/// `InputEvent` array at `events_offset`, the texts the events point at, and the `RightClickInput` in its last 24 bytes
+/// when `FRAME_INPUT_RIGHT_CLICK` is set. Every `*_offset` of the input region is a guest address, 0 when its length or
+/// count is 0.
 // @PERF align(64) puts each line on one L1 cache line, so every line has one writer (the Host writes lines 0, 1 and 3,
 // the guest line 2), and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
@@ -294,6 +298,21 @@ pub struct TextSplice {
     pub inserted_len : u32,
 }
 
+/// The right click of the View, in the last 24 bytes of the input region at `frame_arena_offset + frame_arena_size - 24`,
+/// written in the frames with `FRAME_INPUT_RIGHT_CLICK`. Each id is that of an element with `A11Y_TAKES_RIGHT_CLICK`.
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct RightClickInput {
+    /// The element a right press, the `Menu` key or `Shift+F10` reached since the previous `render()`, or 0.
+    pub right_clicked_id: u64,
+    /// The element the right button pressed and still holds down, or 0. Already 0 on the frame whose events deliver the
+    /// button release.
+    pub right_pressed_id: u64,
+    /// The element whose context menu is open, from its right click until the Host closes the menu, or 0. The Host
+    /// also closes it on the first frame that writes no `LAYER_AT_CONTEXT_POINT` layer.
+    pub context_menu_id: u64,
+}
+
 /// The box inside the padding of an element with a `WATCH` after the last layout of the Host, in the logical pixels of
 /// the View where `PointerEvent::x_subpx / 16` lies, after the scrolls of every scroll container around the element. A
 /// container with `LAYOUT_SCROLL_Y` has the height of its content in `content_height` and its scroll in `scroll_y`, and
@@ -432,6 +451,10 @@ const _: () = {
     assert!(offset_of!(TextSplice, start) == 12);
     assert!(offset_of!(TextSplice, removed) == 16);
     assert!(offset_of!(TextSplice, inserted_len) == 20);
+    assert!(size_of::<RightClickInput>() == 24 && align_of::<RightClickInput>() == 8);
+    assert!(offset_of!(RightClickInput, right_clicked_id) == 0);
+    assert!(offset_of!(RightClickInput, right_pressed_id) == 8);
+    assert!(offset_of!(RightClickInput, context_menu_id) == 16);
     assert!(size_of::<WatchEntry>() == 64 && align_of::<WatchEntry>() == 8);
     assert!(offset_of!(WatchEntry, id) == 0);
     assert!(offset_of!(WatchEntry, anchor_id) == 8);
@@ -448,5 +471,6 @@ const _: () = {
     assert!(
         (size_of::<TextSplice>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
             && (size_of::<InputEvent>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
+            && (size_of::<RightClickInput>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
     );
 };

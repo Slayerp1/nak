@@ -2,9 +2,8 @@
 #![no_main]
 
 use nak_sdk::{
-    ButtonState, Cursor, DISABLED_ID, Frame, ICON_FONT_SIZE, POINTER_ACTION_DOWN, POINTER_BUTTON_SECONDARY, Paint,
-    Palette, ScrollAlign, Style, TextBuffer, Tone, Ui, Variant, VirtualList, VirtualRows, hex, icon, id, item_id,
-    item_index, nak_main, oklch, rgb, to_pixel,
+    ButtonState, Cursor, DISABLED_ID, Frame, ICON_FONT_SIZE, Paint, Palette, ScrollAlign, Style, TextBuffer, Tone, Ui,
+    Variant, VirtualList, VirtualRows, hex, icon, id, item_id, item_index, nak_main, oklch, rgb, to_pixel,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -396,7 +395,6 @@ struct App {
     view_choice         : usize,
     view_select_open    : bool,
     actions_open        : bool,
-    context_point       : Option<[i32; 2]>,
     last_action         : Option<u32>,
 
     sent                : TextBuffer<FIELD_BYTES>,
@@ -451,7 +449,6 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         &mut app.view_select_open,
     );
     apply_click(app, frame.clicked_id(), tick);
-    open_context_menu(frame, app);
     frame.update_slider(SLIDER, &mut app.slider_permille, &mut app.dragged_slider);
     if let Some(index) = item_index(frame.submitted_id(), FIELD_ID_NAME)
         && let Some(field) = app.fields.get_mut(index as usize)
@@ -526,8 +523,8 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
                 });
             }
         });
-        if let Some([x, y]) = app.context_point {
-            ui.context_menu(CONTEXT_MENU, x, y, write_action_items);
+        if frame.is_context_menu_open(CONTEXT_AREA) {
+            ui.context_menu(CONTEXT_MENU, write_action_items);
         }
         if app.modal_open {
             write_modal(ui);
@@ -544,27 +541,6 @@ fn apply_dismissals(frame: &Frame, app: &mut App) {
     }
     if frame.is_dismissed(ACTIONS_MENU) {
         app.actions_open = false;
-    }
-    if frame.is_dismissed(CONTEXT_MENU) {
-        app.context_point = None;
-    }
-}
-
-// A right press inside the area opens the context menu at the pointer, which the page lays out from the top left of the View.
-// A layer still open after the dismissals holds the press, so the area under that layer opens no menu
-fn open_context_menu(frame: &Frame, app: &mut App) {
-    let is_layer_open =
-        app.menu_open || app.modal_open || app.view_select_open || app.actions_open || app.context_point.is_some();
-    let Some(area) = frame.find_watch(CONTEXT_AREA).filter(|_| !is_layer_open) else {
-        return;
-    };
-    for pointer in frame.events().iter().filter_map(|event| event.pointer()) {
-        let point = [pointer.x(), pointer.y()];
-        let is_inside = (area.x..area.x + area.width as i32).contains(&point[0])
-            && (area.y..area.y + area.height as i32).contains(&point[1]);
-        if pointer.action == POINTER_ACTION_DOWN && pointer.button == POINTER_BUTTON_SECONDARY && is_inside {
-            app.context_point = Some(point);
-        }
     }
 }
 
@@ -633,7 +609,6 @@ fn apply_click(app: &mut App, clicked_id: u64, tick: u32) {
             {
                 app.last_action = Some(action);
                 app.actions_open = false;
-                app.context_point = None;
             }
         }
     }
@@ -808,8 +783,8 @@ fn write_popups(ui: &mut Ui, app: &App) {
         .center_cross()
         .expand_w()
         .h(CONTEXT_AREA_HEIGHT)
-        .watch_size_and_visibility()
-        .id(CONTEXT_AREA);
+        .id(CONTEXT_AREA)
+        .takes_right_click();
     ui.container(area, |ui| {
         ui.text(ui.style_text_muted(), "Right-click here");
     });
@@ -1613,7 +1588,6 @@ nak_main!(
         view_choice: 0,
         view_select_open: false,
         actions_open: false,
-        context_point: None,
         last_action: None,
         sent: TextBuffer::new(),
         fields: [const { TextBuffer::new() }; FIELD_COUNT],

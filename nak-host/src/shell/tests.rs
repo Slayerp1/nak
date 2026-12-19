@@ -14985,6 +14985,7 @@ fn a_link_to_an_app_file_of_a_folder_loads_by_its_name_and_the_load_skips_a_file
 }
 
 mod bundle_app;
+mod context_menu;
 mod documents;
 mod folders;
 mod pages;

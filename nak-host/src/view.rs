@@ -53,9 +53,10 @@ use guest_net::RequestError;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
-    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED,
-    FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE,
-    FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
+    DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_HIDDEN, FRAME_INPUT_RIGHT_CLICK,
+    FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
+    FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW,
+    FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
 };
 use nak_abi::nak_file::{
     AssetIndexRecord, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char,
@@ -1325,6 +1326,31 @@ impl View {
         }
     }
 
+    /// Opens the context menu of the element `id` at `point`, device pixels from the top left of the View, as a right
+    /// click of that element that holds the right button down on it when `is_pressed`.
+    pub fn open_context_menu(&mut self, id: u64, point: [i32; 2], is_pressed: bool) {
+        let right_click = &mut self.input.queue.right_click;
+        right_click.right_clicked_id = id;
+        right_click.context_menu_id = id;
+        if is_pressed {
+            right_click.right_pressed_id = id;
+        }
+        // A right click from the keys queues no event, so a click without an id runs the frame that carries it
+        self.input.pending_click.get_or_insert(0);
+        self.solver.set_context_menu_point(Some(point));
+        self.solve_cache.forget();
+    }
+
+    /// Closes the context menu of the View, and returns whether one was open.
+    pub fn close_context_menu(&mut self) -> bool {
+        if mem::take(&mut self.input.queue.right_click.context_menu_id) == 0 {
+            return false;
+        }
+        self.solver.set_context_menu_point(None);
+        self.solve_cache.forget();
+        true
+    }
+
     /// Whether a running guest has an event in its queue that runs it by itself.
     pub fn has_unsent_events(&self) -> bool {
         self.accepts_guest_input() && self.input.queue.has_waking_events()
@@ -1940,6 +1966,15 @@ impl View {
     ) -> u64 {
         let is_opening = self.is_opening();
         let is_held = job.is_held && job.pass0.is_ok();
+        // A held job does not capture its frame, so the first frame on screen after the right click decides. That frame and
+        // every later one keep the menu open only while they write it, so a right click that opens none stops matching
+        if job.context.input_flags & FRAME_INPUT_RIGHT_CLICK != 0
+            && !is_held
+            && self.input.queue.right_click.right_clicked_id == 0
+            && (job.result.is_err() || job.pass0.is_err() || !job.frame.has_context_menu_layer())
+        {
+            self.close_context_menu();
+        }
         if !is_held {
             self.has_unsolved_frame = true;
             self.solve_cache.forget();
@@ -2735,6 +2770,7 @@ impl View {
     /// sets it too, so the app can go back to its first state. A replace without a fragment, a link to the address on screen,
     /// scrolls to the top. Clears any pending guest push activation.
     pub fn change_route(&mut self, address: GuestAddress, write: HistoryWrite) {
+        self.close_context_menu();
         self.move_route(address, write, RouteOrigin::Host);
     }
 
@@ -4046,6 +4082,7 @@ impl View {
                 true
             }
             Err(error) => {
+                self.close_context_menu();
                 self.input = InputState::default();
                 self.focus_ring_index = None;
                 // @INVARIANT A failed reload drops the instance of the old guest, so a job of it that comes back

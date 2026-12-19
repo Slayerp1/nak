@@ -1075,7 +1075,7 @@ impl Shell {
     }
 
     #[cfg(feature = "e2e-test")]
-    pub fn write_window_line_for_test(&self, window_w: u32, window_h: u32, taskbar_id: &str, relaunch: &str) {
+    pub fn write_status_lines_for_test(&self, window_w: u32, window_h: u32, taskbar_id: &str, relaunch: &str) {
         let mut title = String::new();
         self.write_window_title(&mut title);
         let rect = self.calculate_view_rects()[self.tab().active_view];
@@ -1092,6 +1092,25 @@ impl Shell {
             rect.max_x,
             rect.max_y,
         ));
+        let solver = self.active_view().solver();
+        let mut menus = String::new();
+        let mut targets = String::new();
+        for index in 0..solver.count_solved_nodes().min(solver.elements().len()) {
+            let element = &solver.elements()[index];
+            let clip = solver.node_clip(index);
+            if clip.is_empty() {
+                continue;
+            }
+            if solver.is_context_menu_layer(index) {
+                let menu = solver.node_rect(index);
+                let [x, y, w, h] = [menu.x, menu.y, menu.w, menu.h];
+                menus.push_str(&format!("{:x}@{x},{y},{},{};", element.id, x + w, y + h));
+            } else if element.a11y_flags & nak_abi::element::A11Y_TAKES_RIGHT_CLICK != 0 {
+                let [x, y, end_x, end_y] = [clip.min_x, clip.min_y, clip.max_x, clip.max_y];
+                targets.push_str(&format!("{:x}@{x},{y},{end_x},{end_y};", element.id));
+            }
+        }
+        crate::e2e::write_menu_line(format!("menus={menus}|targets={targets}\n"));
     }
 
     #[cfg(feature = "e2e-test")]
@@ -1265,8 +1284,10 @@ impl Shell {
         if let Some(index) = pressed_index.filter(|_| is_pressed && clears) {
             self.view_mut(index).clear_scroll_target();
         }
+        // @INVARIANT A right release drops the right pressed id before the capture or an autoscroll takes the release
+        let released_right = button == MouseButton::Right && !is_pressed && self.release_right_pressed_ids();
         if let Some(index) = capture_index {
-            return self.send_pointer_button(index, button, is_pressed);
+            return self.send_pointer_button(index, button, is_pressed) || released_right;
         }
         let tooltips_hid = is_pressed && self.silence_tooltips();
         if !is_pressed {
@@ -1280,7 +1301,7 @@ impl Shell {
         }) = self.mode
         {
             let ends = is_pressed || (button == MouseButton::Middle && moved_past_deadzone);
-            return (ends && self.end_autoscroll()) || was_pressed;
+            return (ends && self.end_autoscroll()) || was_pressed || released_right;
         }
         if is_pressed && button != MouseButton::Left {
             self.clicks = None;
@@ -1307,6 +1328,7 @@ impl Shell {
                 acted || dismissed
             }
             (MouseButton::Middle, false) => self.release_link(button, window_w, window_h),
+            (MouseButton::Right, false) => released_right,
             (MouseButton::Right, true) => {
                 let shell_hot_id = self.find_shell_hot_id();
                 let dismissed = self.dismiss_on_press(shell_hot_id);
@@ -1330,7 +1352,7 @@ impl Shell {
                     let hot_index = self.view(index).solver().find_hot_index(pointer_x, pointer_y);
                     let delivers = self.dismiss_layers_on_press(index, hot_index);
                     let has_dismissed = !had_events && self.view(index).has_unsent_events();
-                    let sent = delivers && self.send_pointer_button(index, button, true);
+                    let sent = delivers && self.press_right_button(index);
                     sent || has_dismissed || is_activated
                 });
                 acted || dismissed
@@ -1354,7 +1376,11 @@ impl Shell {
         self.clicks = None;
         self.wheel_latch = None;
         let tooltips_hid = self.silence_tooltips();
-        let was_pressed = self.release_pressed_ids() || tooltips_hid;
+        let mut closed_menu = false;
+        for index in 0..self.tab().views.len() {
+            closed_menu |= self.close_context_menu_by_host(index);
+        }
+        let was_pressed = self.release_pressed_ids() | self.release_right_pressed_ids() || tooltips_hid || closed_menu;
         // Cancel guest pointer buttons before ending Drag::Guest so POINTER_ACTION_CANCEL wakes the guest
         let released_keys = self.release_guest_input();
         let ended_drag = self.end_drag();
@@ -1795,6 +1821,9 @@ impl Shell {
                 }
                 _ => {}
             }
+        }
+        if let Some(handled) = self.apply_context_menu_key(&event.logical_key, event.repeat) {
+            return handled;
         }
         if let Some(handled) = self.apply_focused_control_key(
             event.physical_key,
@@ -3680,9 +3709,15 @@ impl Shell {
                 self.apply_pin_failure_action(index, action, window_w, window_h);
                 return;
             }
+            let view = self.view(index);
+            let hot_index = view.find_hot_index(pointer_x, pointer_y).map(|hot| hot as usize);
+            let presses_menu_item = hot_index.is_some_and(|hot| view.solver().is_context_menu_item(hot));
             // @INVARIANT A link of the Host takes the press ahead of a drag and a selection and does not give the guest a
             // `clicked_id`, and a link of the guest keeps its press without a selection beside it
             if let Some(press) = self.find_link_press(index, MouseButton::Left) {
+                if presses_menu_item {
+                    self.close_context_menu_by_host(index);
+                }
                 self.focus_field(index, 0);
                 let focus_id = self.find_press_focus(index, press.id);
                 let view = self.view_mut(index);
@@ -3693,8 +3728,7 @@ impl Shell {
                 return;
             }
             let view = self.view(index);
-            let presses_link = (view.find_hot_index(pointer_x, pointer_y))
-                .is_some_and(|hot| view.solver().elements()[hot as usize].role == ROLE_LINK);
+            let presses_link = hot_index.is_some_and(|hot| view.solver().elements()[hot].role == ROLE_LINK);
             let drag_cursor = self
                 .view(index)
                 .is_drag_capture_at(pointer_x, pointer_y)
@@ -3702,6 +3736,9 @@ impl Shell {
             let view = self.view_mut(index);
             view.input.pending_click = Some(clicked_id);
             view.input.pressed_id = clicked_id;
+            if presses_menu_item {
+                view.close_context_menu();
+            }
             let focused_id = view.input.field_edit.as_ref().map_or(0, |field| field.id);
             if focused_id != clicked_id {
                 self.focus_pressed_field(index, clicked_id);
@@ -3927,6 +3964,100 @@ impl Shell {
         was_pressed
     }
 
+    fn release_right_pressed_ids(&mut self) -> bool {
+        let mut was_pressed = false;
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            was_pressed |= mem::take(&mut view.input.queue.right_click.right_pressed_id) != 0;
+        }
+        was_pressed
+    }
+
+    // A close by the Host queues no event, so the frame that tells the guest runs as a click without an id
+    fn close_context_menu_by_host(&mut self, index: usize) -> bool {
+        let view = self.view_mut(index);
+        let was_open = view.close_context_menu();
+        if was_open {
+            view.input.pending_click.get_or_insert(0);
+        }
+        was_open
+    }
+
+    fn press_right_button(&mut self, index: usize) -> bool {
+        let view_rect = self.calculate_view_rects()[index];
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        let point = [pointer_x - view_rect.min_x, pointer_y - view_rect.min_y];
+        let closed_menu = self.close_context_menu_by_host(index);
+        if self.modifiers.shift_key() {
+            return self.open_nak_menu(index, point) || closed_menu;
+        }
+        let view = self.view(index);
+        let solver = view.solver();
+        let start = (solver.find_right_click_start(pointer_x, pointer_y)).filter(|_| view.accepts_guest_input());
+        let id = start.map_or(0, |start| solver.find_right_click_id(start));
+        let opened = if id == 0 {
+            self.open_nak_menu(index, point)
+        } else {
+            self.view_mut(index).open_context_menu(id, point, true);
+            true
+        };
+        self.send_pointer_button(index, MouseButton::Right, true) || opened || closed_menu
+    }
+
+    fn press_context_menu_key(&mut self) -> bool {
+        let index = self.tab().active_view;
+        self.wait_for_job_out(index);
+        self.solve_view_hit_test(index);
+        let view_rect = self.calculate_view_rects()[index];
+        let view = self.view(index);
+        let solver = view.solver();
+        let focus_id = view.focused_id();
+        let focus = (focus_id != 0).then(|| solver.find_focusable_index(focus_id)).flatten();
+        let has_field = view.input.field_edit.is_some();
+        let caret = solver.caret_rect().filter(|_| has_field);
+        let shown = focus
+            .map(|focus| {
+                let clip = solver.node_clip(focus);
+                let caret = caret
+                    .map(|caret| caret.intersect(clip))
+                    .filter(|caret| !caret.is_empty());
+                (focus, caret.unwrap_or(clip))
+            })
+            .filter(|(_, clip)| !clip.is_empty());
+        let point = shown.map_or([0, 0], |(_, clip)| {
+            [clip.min_x - view_rect.min_x, clip.max_y - view_rect.min_y]
+        });
+        let id = shown.map_or(0, |(focus, _)| solver.find_right_click_id(focus));
+        let closed_menu = self.close_context_menu_by_host(index);
+        if id == 0 {
+            return self.open_nak_menu(index, point) || closed_menu;
+        }
+        self.view_mut(index).open_context_menu(id, point, false);
+        true
+    }
+
+    fn open_nak_menu(&mut self, _index: usize, _point: [i32; 2]) -> bool {
+        false
+    }
+
+    fn apply_context_menu_key(&mut self, logical_key: &Key, repeat: bool) -> Option<bool> {
+        let modifiers = self.modifiers;
+        let has_other_modifier = modifiers.control_key() || modifiers.alt_key() || modifiers.super_key();
+        let is_key = match logical_key {
+            Key::Named(NamedKey::ContextMenu) => true,
+            Key::Named(NamedKey::F10) => modifiers.shift_key(),
+            _ => false,
+        };
+        if !is_key || has_other_modifier || self.address_edit().is_some() {
+            return None;
+        }
+        if repeat || self.open_popover.is_some() {
+            return Some(false);
+        }
+        self.active_view()
+            .accepts_guest_input()
+            .then(|| self.press_context_menu_key())
+    }
+
     fn dismiss_on_press(&mut self, shell_clicked_id: u64) -> bool {
         let closed_popover = !self.is_press_on_popover(shell_clicked_id) && self.close_popover();
         // @INVARIANT A press on a tab, on the new tab button or on Settings of the refusal leaves the typed address open, so
@@ -3943,6 +4074,7 @@ impl Shell {
             self.blur_address_edit();
             let previous = mem::replace(&mut self.tab_mut().active_view, index);
             self.blur_view(previous);
+            self.close_context_menu_by_host(previous);
             self.release_held_keys();
         }
     }
@@ -4791,6 +4923,8 @@ impl Shell {
         for view in &mut self.tab_mut().views {
             view.finish_glides();
             view.input.tooltips.clear();
+            view.close_context_menu();
+            view.input.queue.right_click = Default::default();
         }
         if let Mode::EditingAddress { edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
             let tab = self.tab_mut();
@@ -5163,7 +5297,7 @@ impl Shell {
         true
     }
 
-    // Returns whether the field with focus or the keyboard focus left a closed layer
+    // Closes the context menu among `layers`, and returns whether the field with focus or the keyboard focus left them
     fn leave_closed_layers(&mut self, index: usize, layers: &[OpenLayer]) -> bool {
         let view = self.view(index);
         let solver = view.solver();
@@ -5171,6 +5305,7 @@ impl Shell {
         let holds = |id: u64| id != 0 && solver.has_element_in_layers(layers, id);
         let leaves_field = holds(field_id);
         let leaves_focus = holds(view.input.keyboard_focus);
+        let closes_menu = layers.iter().any(|layer| solver.is_context_menu_layer(layer.index));
         if leaves_field {
             // @INVARIANT Leaving an edited field renders a new frame and clears the solve, so the press goes on with a solve
             self.focus_field(index, 0);
@@ -5178,6 +5313,9 @@ impl Shell {
         }
         if leaves_focus {
             self.view_mut(index).set_keyboard_focus(0);
+        }
+        if closes_menu {
+            self.view_mut(index).close_context_menu();
         }
         leaves_field || leaves_focus
     }
@@ -5266,9 +5404,9 @@ impl Shell {
         let view = self.view(index);
         let id = view.input.keyboard_focus;
         // A focus inside a top layer the last solve hid presses nothing, since the control is out of sight
-        if view.solver().find_focusable_index(id).is_none() {
+        let Some(focus) = view.solver().find_focusable_index(id) else {
             return false;
-        }
+        };
         if view.is_host_page()
             && let Some(action) = find_settings_action(id, &self.settings.values)
         {
@@ -5289,9 +5427,13 @@ impl Shell {
             return true;
         }
         if view.accepts_guest_input() {
-            let input = &mut self.view_mut(index).input;
-            input.pending_click = Some(id);
-            input.has_push_activation = true;
+            let presses_menu_item = view.solver().is_context_menu_item(focus);
+            let view = self.view_mut(index);
+            view.input.pending_click = Some(id);
+            view.input.has_push_activation = true;
+            if presses_menu_item {
+                view.close_context_menu();
+            }
         }
         true
     }
@@ -6119,6 +6261,7 @@ impl Shell {
 
     fn cancel_pointer_buttons(&mut self) {
         self.input.pending_link = None;
+        self.release_right_pressed_ids();
         if let Some(index) = self.input.pointer_guest_view.take() {
             self.input.pointer_buttons = 0;
             self.send_pointer_event(index, POINTER_ACTION_CANCEL, 0, [0, 0]);

@@ -215,8 +215,13 @@ pub const LAYER_ALIGN_CENTER: u32 = 1 << 20;
 /// Aligns the top layer's end edge with the anchor's end edge.
 pub const LAYER_ALIGN_END: u32 = 2 << 20;
 /// Places the top layer over the anchor's border box from its start corner with no View margin (used for modal
-/// backdrops over the root). Pass 0 rejects it when combined with any side other than `LAYER_SIDE_BLOCK_END`.
+/// backdrops over the root). Pass 0 rejects it when combined with any side other than `LAYER_SIDE_BLOCK_END`, apart
+/// from `LAYER_AT_CONTEXT_POINT`.
 pub const LAYER_ALIGN_INSIDE: u32 = 3 << 20;
+/// Places a `PLACEMENT_TOP_LAYER` at the point where the Host opened the context menu of the View, below and after that
+/// point, flipped and clamped inside the View under any parent. The Host hides the layer while the View has no open
+/// context menu. Pass 0 rejects it on `PLACEMENT_TOP_LAYER_HOVER`.
+pub const LAYER_AT_CONTEXT_POINT: u32 = LAYER_ALIGN_INSIDE | LAYER_SIDE_BLOCK_START;
 /// Bit shift of the 2-bit layout watch mode in `layout_flags` of `UiElement`.
 pub const WATCH_SHIFT: u32 = 22;
 /// Bit mask covering the 2-bit layout watch mode in `layout_flags` of `UiElement`.
@@ -414,8 +419,12 @@ pub const A11Y_TAKES_POINTER: u16 = 1 << 11;
 /// Marks a control that shows and hides another part of the page (`1 << 12`), open with `A11Y_EXPANDED` and closed
 /// without it.
 pub const A11Y_EXPANDABLE: u16 = 1 << 12;
+/// Marks the element as the target of a right press, of the `Menu` key and of `Shift+F10` on it or on an element inside
+/// it (`1 << 13`). The Host hands its `id` to the guest and opens its context menu. With an `id` of 0 the element keeps
+/// the right press from a declared ancestor. A text input without this bit stops the walk.
+pub const A11Y_TAKES_RIGHT_CLICK: u16 = 1 << 13;
 /// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
-pub const A11Y_KNOWN_BITS: u16 = (1 << 13) - 1;
+pub const A11Y_KNOWN_BITS: u16 = (1 << 14) - 1;
 /// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest
 /// `UiElement::ext_index`.
 pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_BYTES / 4;

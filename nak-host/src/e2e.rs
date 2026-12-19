@@ -1,12 +1,14 @@
-//! Test seams of the end-to-end tests of nak, compiled only in debug builds with the `e2e-test` feature. Keeps loads on
-//! one transport, logs the banner of the active View and presses its Updates and Reload buttons, and appends the lines
-//! that the seams of the updater log to the status log of the test harness.
+//! Test seams of the end-to-end tests of nak, compiled only in debug builds with the `e2e-test` feature. Ends nak with the
+//! harness, keeps loads on one transport, logs the banner and the context menus of the active View and presses its
+//! Updates and Reload buttons, and appends the lines that the seams of the updater log to the status log of the harness.
 
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::process;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::thread;
 
 use crate::crash_report::ignore_poison;
 use crate::net::Transports;
@@ -18,6 +20,7 @@ const TRANSPORT_VARIABLE: &str = "NAK_E2E_TRANSPORT";
 static BANNER_PRESSES: AtomicU8 = AtomicU8::new(0);
 static LAST_BANNER_LINE: Mutex<String> = Mutex::new(String::new());
 static LAST_WINDOW_LINE: Mutex<String> = Mutex::new(String::new());
+static LAST_MENU_LINE: Mutex<String> = Mutex::new(String::new());
 
 pub struct BannerLine<'a> {
     pub address: &'a str,
@@ -30,6 +33,17 @@ pub enum BannerPress {
     Updates,
     OpenFailedAddress,
     Reload,
+}
+
+/// With `NAK_E2E_STATUS_LOG`, ends nak at the end of stdin, which every OS reaches when the harness exits or is killed.
+pub fn exit_at_end_of_stdin() {
+    if env::var_os(STATUS_LOG_VARIABLE).is_none() {
+        return;
+    }
+    thread::spawn(|| {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        process::exit(0);
+    });
 }
 
 pub fn read_transports() -> Option<Transports> {
@@ -56,6 +70,12 @@ pub fn write_banner_line(line: &BannerLine<'_>) {
 /// change.
 pub fn write_window_line(line: String) {
     append_changed_line(&LAST_WINDOW_LINE, line, true);
+}
+
+/// Logs the context menus of the active View and the visible parts of its elements that take the right click, in the
+/// pixels of the window, at each change.
+pub fn write_menu_line(line: String) {
+    append_changed_line(&LAST_MENU_LINE, line, true);
 }
 
 /// With `NAK_E2E_AUTO_BANNER`, presses Updates on a banner that offers it, opens the failed address on the Updates page

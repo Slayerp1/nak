@@ -17,7 +17,7 @@ use nak_abi::element::UiElement;
 use nak_abi::event::{
     DismissedEvent, EnvironmentEvent, InputEvent, KeyEvent, PointerEvent, TextCommittedEvent, WheelEvent,
 };
-use nak_abi::frame::{FrameContext, TextSplice, WatchEntry};
+use nak_abi::frame::{FrameContext, RightClickInput, TextSplice, WatchEntry};
 use nak_abi::nak_file::NakManifestSection;
 use nak_abi::queue::{Cqe, Sqe};
 use nak_abi::{element, event, frame, icon, id, key, nak_file, queue};
@@ -191,7 +191,7 @@ fn build_constant_table() -> BTreeMap<String, Value> {
         LAYOUT_STICK_TO_BOTTOM, LAYOUT_EXPAND_W, LAYOUT_EXPAND_H, LAYOUT_WIDTH_PERMILLE, LAYOUT_HEIGHT_PERMILLE,
         ANCHOR_INLINE_END, ANCHOR_BLOCK_END, ANCHOR_CENTER_INLINE, ANCHOR_CENTER_BLOCK, LAYER_SIDE_MASK,
         LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START,
-        LAYER_ALIGN_MASK, LAYER_ALIGN_START, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, WATCH_SHIFT,
+        LAYER_ALIGN_MASK, LAYER_ALIGN_START, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_AT_CONTEXT_POINT, WATCH_SHIFT,
         WATCH_MASK, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY, WATCH_SCROLL, LEAF_KIND_SHIFT, LEAF_KIND_MASK, LEAF_BOX,
         LEAF_TEXT_INPUT, LEAF_PIXELS, LAYOUT_TEXT_WRAP, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_HIDE_SCROLLBAR,
         LAYOUT_HOST_VIRTUAL, LAYOUT_HOST_SIZED, FONT_PX_MASK, DEFAULT_FONT_PX, FONT_BOLD, FONT_ITALIC, FONT_MONO,
@@ -204,7 +204,7 @@ fn build_constant_table() -> BTreeMap<String, Value> {
         DIR_LEVEL_SIDE_RESERVED_BITS,
         A11Y_DISABLED, A11Y_TOGGLED, A11Y_SELECTED, A11Y_EXPANDED, A11Y_INVALID, A11Y_READ_ONLY, A11Y_PASSWORD,
         A11Y_MODAL, A11Y_LIVE, A11Y_BUSY, A11Y_TOOLTIP_WHEN_CUT,
-        A11Y_TAKES_POINTER, A11Y_EXPANDABLE, A11Y_KNOWN_BITS, MAX_EXT_WORDS, EXT_HOVER_PAINT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
+        A11Y_TAKES_POINTER, A11Y_EXPANDABLE, A11Y_TAKES_RIGHT_CLICK, A11Y_KNOWN_BITS, MAX_EXT_WORDS, EXT_HOVER_PAINT, EXT_ACTIVE_PAINT, EXT_HOVER_FIELDS_SHIFT,
         EXT_ACTIVE_FIELDS_SHIFT, EXT_PAINT_BG, EXT_PAINT_BORDER_COLOR, EXT_PAINT_TEXT_COLOR, EXT_PAINT_RADIUS,
         EXT_PAINT_BORDER_WIDTH, EXT_PAINT_SHADOW, EXT_SIZING, EXT_CQ_LERP, CQ_LERP_LINEAR, CQ_LERP_PADDING,
         CQ_LERP_GAP, CQ_LERP_FONT_SIZE, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CQ_LERP_HEIGHT,
@@ -223,7 +223,7 @@ fn build_constant_table() -> BTreeMap<String, Value> {
     constants!(table, frame, "": FRAME_CONTEXT_BYTES, FRAME_ELEMENTS_OFFSET, FRAME_HOVER_IDS,
         MAX_HOST_INPUT_DIVISOR, HOST_INPUT_ALIGN, DEFAULT_SCALE_PERMILLE, WATCH_FLAG_VISIBLE, FRAME_INPUT_HAS_CAPTURE,
         FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
-        FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_CLOSING, FRAME_INPUT_FILES_CHANGED, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW,
+        FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_CLOSING, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_RIGHT_CLICK, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW,
         FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_HOLD, MAX_HOLD_US,
         FRAME_OUTPUT_UNSAVED_WORK, FRAME_OUTPUT_ACTIVE_BITS);
     constants!(table, event, "": EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, EVENT_POINTER,
@@ -272,6 +272,7 @@ fn build_layout_table() -> BTreeMap<String, usize> {
         font_size, gap, bg_color, border_color, text_color, corner_radius, border_width, shadow_blur, ext_index, role,
         dir_level_side, a11y_flags);
     layout!(table, TextSplice: field_id, base_len, start, removed, inserted_len);
+    layout!(table, RightClickInput: right_clicked_id, right_pressed_id, context_menu_id);
     layout!(table, WatchEntry: id, anchor_id, x, y, width, height, content_width, content_height, scroll_x,
         scroll_y, anchor_offset, rendered_height, dev_inner_width, dev_inner_height, flags);
     layout!(table, InputEvent: kind, modifiers, payload);

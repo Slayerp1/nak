@@ -11,7 +11,7 @@ use crate::APP_VERSION;
 use crate::data_dir::{DataDirSignals, DownloadPlace};
 use crate::format_app_version;
 use crate::glyphs::{DISCORD_ICON_TEXT, UPDATE_ICON_TEXT};
-use crate::layout::{ClipRect, LayoutSolver};
+use crate::layout::LayoutSolver;
 use crate::net::{AppAddressEnds, CatalogLink, KeySource, LoadError, RemoteAddress};
 use crate::os::associations::Registration;
 use crate::os::files::FolderOwner;
@@ -27,14 +27,13 @@ use crate::theme::{SYSTEM_ID, THEMES, Theme};
 use crate::update::{InstallActivity, UpdateCard, UpdateStatus, read_history};
 use crate::view::GuestAddress;
 use nak_abi::element::DISABLED_ID;
-use nak_abi::event::KeyEvent;
 use nak_abi::frame::WatchEntry;
 use nak_abi::route::split_route;
 use nak_abi::update::{ChangelogLine, ReleaseVersion, parse_changelog_line};
 use nak_abi::{encode_pubkey_hex, icon};
 use nak_ui::{
     Ext, Paint, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id, item_id, item_index,
-    slider_step_from_key, slider_step_from_pointer,
+    slider_step_from_permille,
 };
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -875,29 +874,8 @@ pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
     }
 }
 
-/// `pointer_x` and `track`, the box of the slider inside its padding, are in device pixels.
-pub fn find_zoom_at_pointer(id: u64, pointer_x: i32, track: ClipRect) -> Option<SettingsAction> {
-    let watch = WatchEntry {
-        x: track.min_x,
-        width: u32::try_from(track.max_x - track.min_x).unwrap_or(0),
-        ..WatchEntry::default()
-    };
-    let index = slider_step_from_pointer(pointer_x, &watch, &ZOOM_STEPS, false);
-    build_zoom_action(id, ZOOM_STEPS[index])
-}
-
-pub fn find_zoom_slider_key(id: u64, logical_key: u32, values: &Settings) -> Option<SettingsAction> {
-    let zoom_pct = match id {
-        DEFAULT_ZOOM_SLIDER => values.default_zoom_pct,
-        UI_ZOOM_SLIDER => values.ui_zoom_pct,
-        _ => return None,
-    };
-    let event = KeyEvent {
-        logical_key,
-        ..KeyEvent::default()
-    };
-    let index = slider_step_from_key(calculate_zoom_step_index(zoom_pct), ZOOM_STEPS.len(), &event)?;
-    build_zoom_action(id, ZOOM_STEPS[index])
+pub fn find_zoom_at_permille(id: u64, permille: u16) -> Option<SettingsAction> {
+    build_zoom_action(id, ZOOM_STEPS[slider_step_from_permille(permille, &ZOOM_STEPS, false)])
 }
 
 pub fn is_search_url_field(id: u64) -> bool {
@@ -2266,8 +2244,8 @@ fn write_zoom_setting(
                     ui.text(note_style, *note);
                 }
             });
-            let index = calculate_zoom_step_index(zoom_pct);
-            (ui.slider_steps(id, index, &ZOOM_STEPS))
+            let mut index = calculate_zoom_step_index(zoom_pct);
+            (ui.slider_steps(id, &mut index, &ZOOM_STEPS))
                 .suffix("%")
                 .labels(&ZOOM_LABELS)
                 .no_label();
@@ -2431,7 +2409,6 @@ mod tests {
         CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CURSOR_NOT_ALLOWED, DISABLED_ID,
         LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, ROLE_TOOLTIP, UiElement,
     };
-    use nak_abi::key;
 
     const PANE_WIDTHS: [i32; 5] = [320, 480, 640, 900, 1400];
     const NARROW_PANE: i32 = 320;
@@ -3057,44 +3034,21 @@ mod tests {
             }
         }
 
-        let track = ClipRect {
-            min_x: 100,
-            max_x: 1600,
-            ..ClipRect::default()
-        };
-        let span = i32::from(ZOOM_STEPS[last] - ZOOM_STEPS[0]);
-        let find_step_x = |step: usize| 100 + 1500 * i32::from(ZOOM_STEPS[step] - ZOOM_STEPS[0]) / span;
-        let drag = |id: u64, pointer_x: i32| find_zoom_at_pointer(id, pointer_x, track);
+        let span = u32::from(ZOOM_STEPS[last] - ZOOM_STEPS[0]);
+        let find_place = |step: usize| (u32::from(ZOOM_STEPS[step] - ZOOM_STEPS[0]) * 1000 / span) as u16;
         assert_eq!(
-            drag(DEFAULT_ZOOM_SLIDER, find_step_x(7) + 2),
+            find_zoom_at_permille(DEFAULT_ZOOM_SLIDER, find_place(7) + 2),
             Some(SettingsAction::SetDefaultZoom(ZOOM_STEPS[7]))
         );
         assert_eq!(
-            drag(UI_ZOOM_SLIDER, find_step_x(last) + 40),
+            find_zoom_at_permille(UI_ZOOM_SLIDER, 1000),
             Some(SettingsAction::SetUiZoom(ZOOM_STEPS[last]))
         );
-        assert_eq!(drag(UI_ZOOM_SLIDER, 0), Some(SettingsAction::SetUiZoom(ZOOM_STEPS[0])));
-        assert_eq!(drag(WHEEL_ZOOM_TOGGLE, find_step_x(7)), None);
-        let values = Settings {
-            ui_zoom_pct: ZOOM_STEPS[0],
-            ..Settings::default()
-        };
-        let step = |id: u64, usage: u8| find_zoom_slider_key(id, key::NAMED_BIT | u32::from(usage), &values);
-        let default_step = calculate_zoom_step_index(values.default_zoom_pct);
         assert_eq!(
-            step(DEFAULT_ZOOM_SLIDER, key::ARROW_RIGHT),
-            Some(SettingsAction::SetDefaultZoom(ZOOM_STEPS[default_step + 1]))
-        );
-        assert_eq!(
-            step(UI_ZOOM_SLIDER, key::ARROW_LEFT),
+            find_zoom_at_permille(UI_ZOOM_SLIDER, 0),
             Some(SettingsAction::SetUiZoom(ZOOM_STEPS[0]))
         );
-        assert_eq!(
-            step(UI_ZOOM_SLIDER, key::END),
-            Some(SettingsAction::SetUiZoom(ZOOM_STEPS[last]))
-        );
-        assert_eq!(step(UI_ZOOM_SLIDER, key::PAGE_UP), None);
-        assert_eq!(step(WHEEL_ZOOM_TOGGLE, key::ARROW_RIGHT), None);
+        assert_eq!(find_zoom_at_permille(WHEEL_ZOOM_TOGGLE, find_place(7)), None);
     }
 
     // Catches a settings column with no cap, a capped column the page does not center, and a column that keeps its

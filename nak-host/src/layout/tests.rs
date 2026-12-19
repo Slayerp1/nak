@@ -26,7 +26,7 @@ use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
     A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDABLE, A11Y_EXPANDED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED,
     BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, DIR_LTR,
-    EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_LINK, EXT_LINK_BLOCK_WORDS,
+    EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_SLIDER,
     EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER,
     ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
     ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, TEXT_INPUT_HEADER_BYTES, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
@@ -43,7 +43,7 @@ use nak_abi::wire::{MAX_SQE_META_BYTES, MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_P
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle,
     MAX_EXT_INDEX_RECORDS, Paint, Palette, SELECTION_COLOR, ScrollAlign, Style, Tone, Variant, id, item_id, item_index,
-    slider_permille_from_pointer, with_alpha,
+    with_alpha,
 };
 
 const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
@@ -2645,7 +2645,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     );
     let rect = solver.node_rect(2);
     assert_eq!([rect.x, rect.y, rect.w, rect.h], [-8000, MAX_PX, 120, 68]);
-    let more = [EXT_LINK | EXT_LABEL_FOR, 0, 0, 1, 0];
+    let more = [EXT_LINK | EXT_LABEL_FOR | EXT_SLIDER, 0, 0, 1, 0, u32::MAX, u32::MAX];
     let mut longest = full.to_vec();
     longest[0] |= EXT_VIRTUAL_LIST | EXT_MORE;
     let height_word = 10;
@@ -7801,13 +7801,13 @@ fn disabled_controls_show_not_allowed_and_busy_buttons_and_sliders_show_the_arro
             ui.toggle(DISABLED_ID, "off", true);
             ui.checkbox(DISABLED_ID, "off", true);
             ui.radio(DISABLED_ID, "off", true);
-            ui.slider(DISABLED_ID, 500);
+            ui.slider(DISABLED_ID, &mut 500);
             ui.disclosure(DISABLED_ID, "off", false, |_| {});
             ui.link(DISABLED_ID, Style::new(), "off");
             ui.button_with_state(CARD_BUTTON, "busy", Variant::Primary, ButtonState::Busy);
             ui.button_with_state(CARD_BUTTON, "done", Variant::Primary, ButtonState::Success);
         });
-        ui.slider(SLIDER, 500);
+        ui.slider(SLIDER, &mut 500);
     });
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 800), 0);
     let read_cursor = |index: usize| {
@@ -7826,8 +7826,9 @@ fn disabled_controls_show_not_allowed_and_busy_buttons_and_sliders_show_the_arro
     assert_eq!(read_cursor(find_element(&solver, SLIDER)), CURSOR_AUTO);
 }
 
-// Catches a slider thumb whose center leaves the end of the fill, a pointer helper that reads another value at the center
-// of the drawn thumb, at 100 and 125 %, and a slider without an id or disabled that fails Pass 0
+// Catches a slider thumb whose center leaves the end of the fill, a pointer at the center of the drawn thumb that reads
+// another value, at 100 and 125 %, a slider without an id or disabled that fails Pass 0, and a pointer left of the
+// track or a track without a width that reads a value other than 0
 #[test]
 fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value() {
     for scale in [1000, 1250] {
@@ -7836,9 +7837,9 @@ fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value
             solver.set_scale(scale);
             capture_host_frame(&mut solver, |ui| {
                 ui.container(Style::new().col().w(300), |ui| {
-                    ui.slider(SLIDER, permille);
-                    ui.slider(0, permille);
-                    ui.slider(DISABLED_ID, permille);
+                    ui.slider(SLIDER, &mut { permille });
+                    ui.slider(0, &mut { permille });
+                    ui.slider(DISABLED_ID, &mut { permille });
                 });
             });
             solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 300), 0);
@@ -7847,14 +7848,23 @@ fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value
             let doubled_center = 2 * thumb.x + thumb.w;
             let fill_end = if permille == 0 { track.x } else { fill.x + fill.w };
             assert!((doubled_center - 2 * fill_end).abs() <= 2, "{permille} at {scale}");
-            let mut entries = Vec::new();
-            solver.build_watch_entries(&[], &mut entries);
-            let watch = entries.iter().find(|entry| entry.id == SLIDER).unwrap();
-            let pointer_x = doubled_center * 1000 / (2 * i32::from(scale));
-            let read = slider_permille_from_pointer(pointer_x, watch);
+            let read = solver.calculate_slider_permille(slider, doubled_center / 2);
             assert!(read.abs_diff(permille) <= 10, "{read} for {permille} at {scale}");
+            assert_eq!(solver.calculate_slider_permille(slider, track.x - 50), 0);
         }
     }
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().col().w(nak_ui::SLIDER_THUMB_SIZE), |ui| {
+            ui.slider(SLIDER, &mut 500)
+        });
+    });
+    solve_view(&mut solver, ClipRect::from_viewport(0, 0, 1000, 300), 0);
+    let slider = find_element(&solver, SLIDER);
+    assert_eq!(
+        [0, 40, 400].map(|x| solver.calculate_slider_permille(slider, x)),
+        [0; 3]
+    );
 }
 
 // Catches a disclosure that writes its body while closed, puts its body beside its header inside a row, or leaves its
@@ -7917,7 +7927,7 @@ fn the_radios_of_a_group_take_one_tab_stop_and_the_slider_after_them_takes_its_k
                 ui.radio(size, "size", index == 1);
             }
         });
-        ui.slider(SLIDER, 500);
+        ui.slider(SLIDER, &mut 500);
     });
     assert_eq!(solver.find_next_focus(0, false), Some(sizes[1]));
     assert_eq!(solver.find_next_focus(sizes[1], false), Some(SLIDER));

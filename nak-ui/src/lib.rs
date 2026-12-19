@@ -103,29 +103,29 @@ use nak_abi::element::{
     EXT_LABEL_FOR, EXT_LABEL_FOR_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET,
     EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
     EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR,
-    EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
-    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH,
-    FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL,
-    IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK,
-    IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END,
-    LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START,
-    LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
-    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
-    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_VIEW_PERMILLE,
-    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
-    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_CODE, ROLE_DIALOG,
-    ROLE_HEADER_ROW, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX, ROLE_MENU,
-    ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION, ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW,
-    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, ROLE_TEXT_INPUT, ROLE_TOOLTIP, UiElement, WATCH_MASK, WATCH_SCROLL,
-    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before, count_first_mask_words,
-    read_link_block, read_mask2,
+    EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_SLIDER,
+    EXT_SLIDER_BLOCK_WORDS, EXT_VIRTUAL_LIST, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
+    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
+    IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN,
+    IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
+    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK,
+    LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START,
+    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL,
+    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
+    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
+    MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_VIEW_PERMILLE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
+    PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER,
+    ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_CODE, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_IMAGE,
+    ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION,
+    ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE,
+    ROLE_TEXT_INPUT, ROLE_TOOLTIP, SLIDER_KEY_NONE, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
+    WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before, count_first_mask_words, read_link_block,
+    read_mask2,
 };
-use nak_abi::event::KeyEvent;
 use nak_abi::frame::{FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry};
+use nak_abi::icon;
 use nak_abi::queue::{OP_SCROLL_INTO_VIEW, SQE_SCROLL_START, Sqe};
 use nak_abi::wire::MAX_ROUTE_BYTES;
-use nak_abi::{icon, key};
 
 pub use color::{__oklch_to_rgba, hex, rgb, rgba};
 pub use nak_abi::id::{ID_PLAIN_MASK, child_id};
@@ -270,10 +270,10 @@ const MOCHA_SAPPHIRE: u32 = 0x74C7_ECFF;
 const MOCHA_GREEN: u32 = 0xA6E3_A1FF;
 const MOCHA_YELLOW: u32 = 0xF9E2_AFFF;
 const MOCHA_RED: u32 = 0xF38B_A8FF;
-// @PERF The longest record of a `Style` holds every block apart from the label block, which `Ui::label_for` writes whole.
-// A merge zeroes and copies a record of this length, and the two words of the label block in it cost the virtual grid
-// of the dashboard 32 instructions a frame
-const STYLE_RECORD_WORDS: usize = MAX_EXT_RECORD_WORDS - EXT_LABEL_FOR_BLOCK_WORDS;
+// @PERF The longest record of a `Style` holds every block apart from the label block and the slider block, which
+// `Ui::label_for` and `Ui::emit_slider` write whole. A merge zeroes and copies a record of this length, and the two words
+// of the label block in it cost the virtual grid of the dashboard 32 instructions a frame
+const STYLE_RECORD_WORDS: usize = MAX_EXT_RECORD_WORDS - EXT_LABEL_FOR_BLOCK_WORDS - EXT_SLIDER_BLOCK_WORDS;
 const PRIMARY_PAINT: usize = 0;
 const SURFACE_PAINT: usize = 1;
 const TOGGLE_ON_PAINT: usize = 2;
@@ -510,9 +510,7 @@ impl<S: ElementSink> Ui<S> {
             self.label(text);
             return;
         }
-        let record = [EXT_MORE, EXT_LABEL_FOR, id as u32, (id >> 32) as u32];
-        let ext_index = if self.overflow { 0 } else { self.sink.write_ext(&record) };
-        self.overflow |= ext_index == 0;
+        let ext_index = self.write_more_block(EXT_LABEL_FOR, [id as u32, (id >> 32) as u32]);
         self.text(Style::new().takes_pointer().ext(ext_index), text);
     }
 
@@ -1210,28 +1208,38 @@ impl<S: ElementSink> Ui<S> {
         self.emit_radio(id, label, selected);
     }
 
-    /// Emits a slider `SLIDER_HEIGHT` pixels tall as wide as its parent, its thumb at `permille` thousandths, 1000 at
-    /// most. With the focus its keys reach the guest. `frame.update_slider` of `nak-sdk` turns the keys and a drag into
-    /// the new `permille`.
-    pub fn slider(&mut self, id: u64, permille: u16) {
-        let permille = if permille > PERMILLE_MAX {
+    /// Emits a slider `SLIDER_HEIGHT` pixels tall spanning its parent's width, with its thumb at `permille` (`0..=1000`).
+    /// The Host computes a new value on press, drag, and focused keys, and this call writes that value into `permille`
+    /// before drawing so the slider shows it in the same frame. Arrows move by 10, page keys by 100, and `Home`/`End`
+    /// jump to the ends.
+    pub fn slider(&mut self, id: u64, permille: &mut u16) {
+        if let Some(value) = self.sink.find_changed_value(id) {
+            *permille = value as u16;
+        }
+        let at = if *permille > PERMILLE_MAX {
             PERMILLE_MAX
         } else {
-            permille
+            *permille
         };
-        self.emit_slider(id, permille, iter::empty());
+        let keys = [
+            at.saturating_sub(SLIDER_STEP),
+            add_permille(at, SLIDER_STEP),
+            at.saturating_sub(SLIDER_PAGE_STEP),
+            add_permille(at, SLIDER_PAGE_STEP),
+        ];
+        self.emit_slider(id, at, keys, iter::empty());
     }
 
-    /// Emits a slider through the numbers of `values`, its thumb on the one at `index`, and returns a `SliderSteps`
-    /// that emits it once it is dropped, so `.evenly()`, `.suffix("%")`, `.labels(&[..])` and `.no_label()` follow on
-    /// the same line. Each step sits at the place of its value between the smallest and the largest, with a mark across
-    /// the track, and the chosen value is written right of the track in a box as wide as the widest label of the list.
-    /// With the focus its keys reach the guest. `frame.update_slider_steps` of `nak-sdk` turns the keys and a drag into
-    /// the new `index`. An empty `values` emits an empty slider.
+    /// Emits a stepped slider over `values` at `index`, returning a `SliderSteps` builder that emits on drop so
+    /// `.evenly()`, `.suffix("%")`, `.labels(&[..])`, and `.no_label()` can be chained. Each step renders a tick mark at
+    /// its proportional position across the track (or evenly spaced with `.evenly()`), and the selected value sits to the
+    /// right of the track in a box sized to the widest label. The Host computes the new position on press, drag, and
+    /// focused keys. Arrows step by one, `Home`/`End` jump to the ends, and page keys pass through to the page. An empty
+    /// `values` slice emits an empty slider.
     pub fn slider_steps<'a, T: Copy + Into<i32>>(
         &'a mut self,
         id: u64,
-        index: usize,
+        index: &'a mut usize,
         values: &'a [T],
     ) -> SliderSteps<'a, S, T> {
         SliderSteps {
@@ -1945,7 +1953,7 @@ impl<S: ElementSink> Ui<S> {
 
     // Each of `marks` is the place of a step in thousandths of the track, drawn over the track and under the fill and the
     // thumb, so the fill is an overlay written after them
-    fn emit_slider(&mut self, id: u64, permille: u16, marks: impl Iterator<Item = u16>) {
+    fn emit_slider(&mut self, id: u64, permille: u16, keys: [u16; 4], marks: impl Iterator<Item = u16>) {
         let palette = self.palette;
         let base = Style::new()
             .row()
@@ -1966,8 +1974,10 @@ impl<S: ElementSink> Ui<S> {
         } else if id == 0 {
             (base, colors)
         } else {
-            let slider = self.bake(base.watch_size_and_visibility().draggable());
-            (slider, colors)
+            let [before, after, page_before, page_after] = keys.map(u32::from);
+            let block = [before | after << 16, page_before | page_after << 16];
+            let ext_index = self.write_more_block(EXT_SLIDER, block);
+            (base.takes_pointer().ext(ext_index), colors)
         };
         self.container(slider, |ui| {
             let bar = Style::new().h(SLIDER_TRACK_HEIGHT).radius(SLIDER_TRACK_HEIGHT / 2);
@@ -1995,6 +2005,13 @@ impl<S: ElementSink> Ui<S> {
                 .offset_permille(to_share_offset(permille), 0);
             ui.element(thumb);
         });
+    }
+
+    fn write_more_block(&mut self, component: u32, block: [u32; 2]) -> u32 {
+        let record = [EXT_MORE, component, block[0], block[1]];
+        let ext_index = if self.overflow { 0 } else { self.sink.write_ext(&record) };
+        self.overflow |= ext_index == 0;
+        ext_index
     }
 
     // Kept outside `component_paints`, which a palette switch empties, since this record does not hold a color
@@ -2337,6 +2354,11 @@ pub trait ElementSink: TextSink {
 
     /// The `TextSplice` of the input region of this frame with its inserted text, or `None` when the frame has none.
     fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
+        None
+    }
+
+    /// The value of the `EVENT_VALUE_CHANGED` of this frame for the control `id`, or `None` when the frame has none.
+    fn find_changed_value(&self, _id: u64) -> Option<u32> {
         None
     }
 
@@ -4120,12 +4142,13 @@ impl ViewportSize<'_> {
     }
 }
 
-/// A slider of `slider_steps`, written into the frame once it is dropped.
+/// Builder returned by `Ui::slider_steps`, emitted into the frame on drop. Drop writes the step nearest the Host's
+/// computed position into `index` before drawing so the slider shows it in the same frame.
 #[rustfmt::skip]
 pub struct SliderSteps<'a, S: ElementSink, T: Copy + Into<i32>> {
     ui          : &'a mut Ui<S>,
     id          : u64,
-    index       : usize,
+    index       : &'a mut usize,
     values      : &'a [T],
     labels      : &'a [T],
     suffix      : &'a str,
@@ -4166,14 +4189,29 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
         let shows_value = self.shows_value;
         let ui = &mut *self.ui;
         let &[first, ..] = values else {
-            ui.emit_slider(id, 0, iter::empty());
+            ui.emit_slider(id, 0, [SLIDER_KEY_NONE; 4], iter::empty());
             return;
         };
-        let index = self.index.min(values.len() - 1);
-        let permille = calculate_step_places(values, evenly).nth(index).unwrap_or(0);
+        if let Some(value) = ui.sink.find_changed_value(id) {
+            *self.index = slider_step_from_permille(value as u16, values, evenly);
+        }
+        let index = (*self.index).min(values.len() - 1);
+        let mut near = calculate_step_places(values, evenly).skip(index.saturating_sub(1));
+        let before = near.next().unwrap_or(0);
+        let permille = if index == 0 {
+            before
+        } else {
+            near.next().unwrap_or(before)
+        };
+        let keys = [
+            before,
+            near.next().unwrap_or(permille),
+            SLIDER_KEY_NONE,
+            SLIDER_KEY_NONE,
+        ];
         let marks = calculate_step_places(values, evenly);
         if labels.is_empty() && !shows_value {
-            ui.emit_slider(id, permille, marks);
+            ui.emit_slider(id, permille, keys, marks);
             return;
         }
         let text_color = if id == DISABLED_ID {
@@ -4185,7 +4223,7 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
         let row = row.when(labels.is_empty(), Style::center_cross);
         ui.container(row, |ui| {
             ui.container(Style::new().expand_w(), |ui| {
-                ui.emit_slider(id, permille, marks);
+                ui.emit_slider(id, permille, keys, marks);
                 if labels.is_empty() {
                     return;
                 }
@@ -4918,79 +4956,19 @@ pub const fn icon_text(ch: char) -> &'static str {
     }
 }
 
-/// The thousandths of a `Ui::slider` under the pointer at `pointer_x` logical pixels, from the `WatchEntry` of the
-/// slider, whose box runs from the center of the thumb at 0 to its center at 1000.
+/// The step of a `slider_steps` nearest `permille` thousandths, the first of two steps at the same distance.
 #[doc(hidden)]
-pub const fn slider_permille_from_pointer(pointer_x: i32, watch: &WatchEntry) -> u16 {
-    let offset = pointer_x as i64 - watch.x as i64;
-    if watch.width == 0 || offset <= 0 {
-        return 0;
-    }
-    if offset >= watch.width as i64 {
-        return PERMILLE_MAX;
-    }
-    calculate_permille(offset as u32, watch.width)
-}
-
-/// The index in `values` of the step of a `slider_steps` nearest the pointer at `pointer_x` logical pixels, from the
-/// `WatchEntry` of the slider, the first of two steps at the same distance. `evenly` is `true` for a slider written with
-/// `.evenly()`.
-#[doc(hidden)]
-pub fn slider_step_from_pointer<T: Copy + Into<i32>>(
-    pointer_x: i32,
-    watch: &WatchEntry,
-    values: &[T],
-    evenly: bool,
-) -> usize {
-    let permille = slider_permille_from_pointer(pointer_x, watch);
+pub fn slider_step_from_permille<T: Copy + Into<i32>>(permille: u16, values: &[T], evenly: bool) -> usize {
     (calculate_step_places(values, evenly).enumerate())
         .min_by_key(|&(_, place)| place.abs_diff(permille))
         .map_or(0, |(index, _)| index)
 }
 
-/// The index in a list of `count` steps that a `slider_steps` at `index` moves to on the `EVENT_KEY_DOWN` of `event`, the
-/// step before or after for an arrow and the first or the last for `Home` and `End`, or `None` for a key it does not
-/// take. It reads `logical_key`, as `slider_permille_from_key` does.
-#[doc(hidden)]
-pub const fn slider_step_from_key(index: usize, count: usize, event: &KeyEvent) -> Option<usize> {
-    if count == 0 || (event.logical_key & key::NAMED_BIT) == 0 || (event.logical_key & !key::NAMED_BIT) > 0xFF {
-        return None;
-    }
-    let last = count - 1;
-    let index = if index > last { last } else { index };
-    match (event.logical_key & !key::NAMED_BIT) as u8 {
-        key::ARROW_LEFT | key::ARROW_DOWN => Some(index.saturating_sub(1)),
-        key::ARROW_RIGHT | key::ARROW_UP if index < last => Some(index + 1),
-        key::ARROW_RIGHT | key::ARROW_UP | key::END => Some(last),
-        key::HOME => Some(0),
-        _ => None,
-    }
-}
-
-/// The thousandths a `Ui::slider` at `current` moves to on the `EVENT_KEY_DOWN` of `event`, by 10 for an arrow and 100 for a page
-/// key, or `None` for a key it does not take. It reads `logical_key`, as the Host does, so the keypad arrows move it too.
-#[doc(hidden)]
-pub const fn slider_permille_from_key(current: u16, event: &KeyEvent) -> Option<u16> {
-    if (event.logical_key & key::NAMED_BIT) == 0 || (event.logical_key & !key::NAMED_BIT) > 0xFF {
-        return None;
-    }
-    let current = if current > PERMILLE_MAX { PERMILLE_MAX } else { current };
-    match (event.logical_key & !key::NAMED_BIT) as u8 {
-        key::ARROW_LEFT | key::ARROW_DOWN => Some(current.saturating_sub(SLIDER_STEP)),
-        key::ARROW_RIGHT | key::ARROW_UP => Some(add_permille(current, SLIDER_STEP)),
-        key::PAGE_DOWN => Some(current.saturating_sub(SLIDER_PAGE_STEP)),
-        key::PAGE_UP => Some(add_permille(current, SLIDER_PAGE_STEP)),
-        key::HOME => Some(0),
-        key::END => Some(PERMILLE_MAX),
-        _ => None,
-    }
-}
-
 /// The records of the ext table of one frame by a hash of their words, so the search for an equal record compares only
 /// the records whose hash lands on the same slots, at any size of the table. A sink keeps one and calls `clear` when a
 /// frame starts. A record with `EXT_OFFSET` moves one element or holds one sticky element, a record with
-/// `EXT_VIRTUAL_LIST` holds a window that changes in every frame that moves it, and a record with `EXT_MORE` holds the
-/// copied target of one link, so the index skips each of them and a sink writes them again for every element.
+/// `EXT_VIRTUAL_LIST` holds a window that changes every frame it moves, and a record with `EXT_MORE` holds per-element
+/// data such as a link target, label target, or slider key targets, so the index skips them and a sink writes each again.
 #[doc(hidden)]
 pub struct ExtIndex {
     slots: [AtomicU32; EXT_INDEX_SLOTS],
@@ -5579,6 +5557,7 @@ mod sealed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nak_abi::element::read_slider_block;
 
     const PATH_RECORD_WORDS: usize = 1 + EXT_IMAGE_BLOCK_WORDS;
     const LINK: u64 = id("link");
@@ -5715,6 +5694,14 @@ mod tests {
         }
 
         fn mark_root(&mut self, _: u32) {}
+    }
+
+    fn read_slider_keys(ui: &Ui<TableSink>, id: u64) -> [u32; 4] {
+        let mut written = ui.sink.elements.iter().take(ui.sink.element_count);
+        let slider = written.find(|element| element.id == id && element.role == ROLE_SLIDER);
+        let ext_index = slider.expect("the frame holds the slider").ext_index as usize;
+        let [arrows, pages] = read_slider_block(&ui.sink.table[ext_index - 1..]).expect("the slider has its block");
+        [arrows & 0xFFFF, arrows >> 16, pages & 0xFFFF, pages >> 16]
     }
 
     #[rustfmt::skip]
@@ -6104,58 +6091,31 @@ mod tests {
         assert_eq!(idle.a11y_flags & A11Y_TOGGLED, 0);
     }
 
-    // Catches a slider key read from the place of the key, which leaves the keypad arrows of Num Lock off dead, a step past
-    // either end, a character key taken as a slider key, and a pointer outside the box or a box 0 wide read past 0..1000
+    // Catches the places of the keys written in another order, a step or a page step of another size, and a place
+    // past either end of the track
     #[test]
-    fn the_slider_helpers_keep_the_value_inside_0_to_1000_and_read_the_key_the_layout_gives() {
-        let event = |usage: u8, scancode: u8| KeyEvent {
-            scancode: scancode.into(),
-            logical_key: key::NAMED_BIT | u32::from(usage),
-            ..KeyEvent::default()
+    fn a_slider_writes_the_places_its_keys_move_it_to_inside_0_to_1000() {
+        let read = |permille: u16| {
+            let mut ui = Ui::new(TableSink::new(), &FrameContext::default());
+            let mut permille = permille;
+            ui.label_for(7, "Level");
+            ui.slider(7, &mut permille);
+            read_slider_keys(&ui, 7)
         };
-        let read = |current: u16, usage: u8| slider_permille_from_key(current, &event(usage, usage));
-        assert_eq!(read(500, key::ARROW_RIGHT), Some(510));
-        assert_eq!(read(500, key::ARROW_UP), Some(510));
-        assert_eq!(read(500, key::ARROW_LEFT), Some(490));
-        assert_eq!(read(500, key::ARROW_DOWN), Some(490));
-        assert_eq!(read(500, key::PAGE_UP), Some(600));
-        assert_eq!(read(500, key::PAGE_DOWN), Some(400));
-        assert_eq!(read(500, key::HOME), Some(0));
-        assert_eq!(read(500, key::END), Some(1000));
-        assert_eq!(read(995, key::PAGE_UP), Some(1000));
-        assert_eq!(read(5, key::ARROW_LEFT), Some(0));
-        let keypad_up = event(key::ARROW_UP, key::NUMPAD_8);
-        assert_eq!(slider_permille_from_key(500, &keypad_up), Some(510));
-        let letter = KeyEvent {
-            logical_key: u32::from('R'),
-            ..KeyEvent::default()
-        };
-        assert_eq!(slider_permille_from_key(500, &letter), None);
-        let watch = WatchEntry {
-            x: 100,
-            width: 200,
-            ..WatchEntry::default()
-        };
-        let pointer = |x: i32| slider_permille_from_pointer(x, &watch);
-        assert_eq!(
-            [pointer(40), pointer(100), pointer(200), pointer(300), pointer(900)],
-            [0, 0, 500, 1000, 1000]
-        );
-        let empty = WatchEntry::default();
-        assert_eq!(slider_permille_from_pointer(40, &empty), 0);
-        let wide = WatchEntry {
-            width: 5_000_000,
-            ..WatchEntry::default()
-        };
-        assert_eq!(slider_permille_from_pointer(2_500_000, &wide), 500);
+        assert_eq!(read(500), [490, 510, 400, 600]);
+        assert_eq!(read(5), [0, 15, 0, 105]);
+        assert_eq!(read(0), [0, 10, 0, 100]);
+        assert_eq!(read(1000), [990, 1000, 900, 1000]);
+        assert_eq!(read(4000), read(1000));
     }
 
-    // Catches steps placed by their index where their values set the place, or by their values under `evenly`, a pointer
-    // that picks a step other than the nearest or a far one on a tie, a key step past either end or out of a list shorter
-    // than its index, and a page key or a letter taken as a step
+    // Catches steps placed by their index where their values set the place, or by their values under `evenly`, a place
+    // that picks a step other than the nearest or a far one on a tie, a key place past either end or out of a list
+    // shorter than its index, and a page key taken as a step
     #[test]
     fn a_slider_with_steps_places_them_by_value_or_evenly_and_moves_to_the_nearest_or_the_next() {
         const ZOOM: [u16; 6] = [50, 75, 100, 150, 200, 300];
+        const NONE: u32 = SLIDER_KEY_NONE as u32;
         fn collect_places<T: Copy + Into<i32>, const N: usize>(values: &[T; N], evenly: bool) -> [u16; N] {
             let mut places = [u16::MAX; N];
             for (slot, place) in places.iter_mut().zip(calculate_step_places(values, evenly)) {
@@ -6169,38 +6129,25 @@ mod tests {
         assert_eq!(collect_places(&[i32::MIN, 0, i32::MAX], false), [0, 500, 1000]);
         assert_eq!(collect_places(&[7], false), [0]);
 
-        let watch = WatchEntry {
-            x: 100,
-            width: 1000,
-            ..WatchEntry::default()
-        };
-        let pick = |x: i32, evenly: bool| slider_step_from_pointer(x, &watch, &ZOOM, evenly);
-        assert_eq!([pick(0, false), pick(149, false), pick(150, false)], [0, 0, 0]);
-        assert_eq!([pick(151, false), pick(399, false), pick(401, false)], [1, 2, 3]);
-        assert_eq!(pick(2000, false), 5);
-        assert_eq!([pick(399, true), pick(1099, true)], [1, 5]);
-        assert_eq!(slider_step_from_pointer::<u16>(500, &watch, &[], true), 0);
+        let pick = |permille: u16, evenly: bool| slider_step_from_permille(permille, &ZOOM, evenly);
+        assert_eq!([pick(0, false), pick(49, false), pick(50, false)], [0, 0, 0]);
+        assert_eq!([pick(51, false), pick(299, false), pick(301, false)], [1, 2, 3]);
+        assert_eq!(pick(1000, false), 5);
+        assert_eq!([pick(299, true), pick(999, true)], [1, 5]);
+        assert_eq!(slider_step_from_permille::<u16>(500, &[], true), 0);
 
-        let event = |usage: u8| KeyEvent {
-            logical_key: key::NAMED_BIT | u32::from(usage),
-            ..KeyEvent::default()
+        let read = |index: usize, evenly: bool| {
+            let mut ui = Ui::new(TableSink::new(), &FrameContext::default());
+            let mut index = index;
+            let slider = ui.slider_steps(7, &mut index, &ZOOM).no_label();
+            drop(if evenly { slider.evenly() } else { slider });
+            let [before, after, pages @ ..] = read_slider_keys(&ui, 7);
+            assert_eq!(pages, [NONE; 2]);
+            [before, after]
         };
-        let step = |index: usize, usage: u8| slider_step_from_key(index, 6, &event(usage));
-        assert_eq!([step(2, key::ARROW_RIGHT), step(2, key::ARROW_UP)], [Some(3), Some(3)]);
-        assert_eq!([step(2, key::ARROW_LEFT), step(2, key::ARROW_DOWN)], [Some(1), Some(1)]);
-        assert_eq!([step(2, key::HOME), step(2, key::END)], [Some(0), Some(5)]);
-        assert_eq!(
-            [step(0, key::ARROW_LEFT), step(5, key::ARROW_RIGHT)],
-            [Some(0), Some(5)]
-        );
-        assert_eq!(step(9, key::ARROW_LEFT), Some(4));
-        assert_eq!([step(2, key::PAGE_UP), step(2, key::PAGE_DOWN)], [None, None]);
-        assert_eq!(slider_step_from_key(0, 0, &event(key::END)), None);
-        let letter = KeyEvent {
-            logical_key: u32::from('R'),
-            ..KeyEvent::default()
-        };
-        assert_eq!(slider_step_from_key(2, 6, &letter), None);
+        assert_eq!([read(2, false), read(2, true)], [[100, 400], [200, 600]]);
+        assert_eq!([read(0, false), read(5, false)], [[0, 100], [600, 1000]]);
+        assert_eq!(read(9, false), read(5, false));
     }
 
     // Catches an index that loses a record written after hundreds of others, finds a record of an earlier frame, takes

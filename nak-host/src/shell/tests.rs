@@ -77,7 +77,8 @@ use nak_abi::element::{
     FONT_MONO, HEADING_LEVEL_SHIFT, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
     LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
     PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_NONE, ROLE_RADIO,
-    ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
+    ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, SLIDER_KEY_NONE, UiElement, WATCH_SHIFT,
+    WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
     ENV_DARK, ENV_HIGH_CONTRAST, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN,
@@ -7990,7 +7991,8 @@ fn about_settings_radio_arrows_keep_focus_and_update_settings() {
 // Catches a zoom slider of the settings page that zooms the page under the pointer during a drag, a thumb that stays at
 // the press, a drag that lets another pane or a control take the pointer, a release that keeps the old zoom, a drag that
 // a lost focus, the address bar or a new tab leaves on the page or applies, an arrow or End that leaves the zoom or
-// writes settings.cfg at the end of the track, and a page key that the slider keeps from the page
+// writes settings.cfg at the end of the track, a page key that the slider keeps from the page, and a release that
+// applies a zoom left behind by a drag that ended another way
 #[test]
 fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_and_on_each_key() {
     let dir = TempDir::create("shell-settings-zoom-slider");
@@ -8053,22 +8055,13 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
 
     buffers.draw(&mut shell);
     assert_eq!(shell.view(0).focused_id(), page_zoom);
-    let press_key = |shell: &mut Shell, key: NamedKey| {
-        shell.apply_focused_control_key(
-            PhysicalKey::Code(KeyCode::Fn),
-            &Key::Named(key),
-            None,
-            false,
-            [1280, 800],
-        )
-    };
-    assert_eq!(press_key(&mut shell, NamedKey::End), Some(false));
-    assert_eq!(press_key(&mut shell, NamedKey::ArrowLeft), Some(true));
+    assert_eq!(press_control_key(&mut shell, NamedKey::End), Some(false));
+    assert_eq!(press_control_key(&mut shell, NamedKey::ArrowLeft), Some(true));
     assert_eq!(shell.settings.values.default_zoom_pct, ZOOM_STEPS[last - 1]);
-    assert_eq!(press_key(&mut shell, NamedKey::Home), Some(true));
+    assert_eq!(press_control_key(&mut shell, NamedKey::Home), Some(true));
     let written = format!("default_zoom={}\n", ZOOM_STEPS[0]);
     assert_eq!(read_written(), Some(written));
-    assert_eq!(press_key(&mut shell, NamedKey::PageDown), None);
+    assert_eq!(press_control_key(&mut shell, NamedKey::PageDown), None);
 
     let track = show_slider(&mut shell, &mut buffers);
     let at_end = PhysicalPosition::new(f64::from(track.max_x - 1), f64::from(track.min_y + 4));
@@ -8090,6 +8083,25 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
         shell.close_address_edit();
         shell.select_tab(0);
         show_slider(&mut shell, &mut buffers);
+    }
+    shell.settings.dragged_zoom = set_default_zoom(last);
+    release_left(&mut shell);
+    assert_eq!(shell.settings.values.default_zoom_pct, ZOOM_STEPS[0]);
+}
+
+// Catches a drag that sends an app a value computed over the box of an element that took the id of its slider
+#[test]
+fn a_drag_whose_id_names_an_element_without_the_slider_block_sends_no_value() {
+    let files = GuestFiles::write("slider_gone", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_showcase_slider(&files, &mut buffers);
+    let track = find_slider_track(&shell, SHOWCASE_SLIDER);
+    for (id, takes_value) in [(SHOWCASE_PRIMARY, false), (SHOWCASE_SLIDER, true)] {
+        assert!(shell.view(0).solver().find_focusable_index(id).is_some());
+        shell.mode = Mode::Dragging(Drag::Value { view_index: 0, id });
+        move_across(&mut shell, track, if takes_value { 600 } else { 400 });
+        assert_eq!(shell.view(0).has_unsent_events(), takes_value);
+        shell.mode = Mode::Idle;
     }
 }
 
@@ -8295,51 +8307,123 @@ fn a_press_gives_its_control_the_keyboard_focus_without_a_ring() {
     assert_eq!(shell.view(0).input.focus_ring_id, 0);
 }
 
-// Catches a slider of the showcase that loses the last move a release frame carries, that drops its drag on a right
-// click, or that moves on a press after the drag, and a FrameContext whose pressed_id misses the held button
+// Catches a Host that does not turn the place of the pointer across a slider into its value, a value that does not reach
+// the app, a drag that a right click drops, a release that leaves the app asleep, and a press on another control after
+// the drag that moves the slider
 #[test]
-fn a_slider_drag_follows_the_pointer_to_the_release_and_frames_carry_the_pressed_id() {
+fn a_slider_of_the_showcase_follows_a_drag_to_its_release() {
     let files = GuestFiles::write("slider_drag", 1);
-    let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut shell);
-    let [_, y] = bring_view_element_into_view(&mut shell, &mut buffers, SHOWCASE_SLIDER, [1280, 800]);
-    let find_track = |shell: &Shell| {
-        let view = shell.view(0);
-        let slider = find_view_element(view, SHOWCASE_SLIDER);
-        [slider + 1, slider + 2].map(|index| view.solver().node_rect(index))
-    };
-    let read_permille = |shell: &Shell| {
-        let [track, fill] = find_track(shell);
-        (fill.w * 1000 + track.w / 2) / track.w
-    };
-    let [track, _] = find_track(&shell);
-    let move_to = |shell: &mut Shell, permille: i32| {
-        let x = track.x + track.w * permille / 1000;
-        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
-    };
-    move_to(&mut shell, 250);
+    let mut shell = open_showcase_slider(&files, &mut buffers);
+    let track = find_slider_track(&shell, SHOWCASE_SLIDER);
+    move_across(&mut shell, track, 250);
     buffers.draw(&mut shell);
     press_left(&mut shell);
     draw_guest_frame(&mut shell, &mut buffers);
     assert_eq!(shell.view(0).read_guest_frame_context().pressed_id, SHOWCASE_SLIDER);
+    assert!(is_near_place(track, read_slider_permille(&shell, SHOWCASE_SLIDER), 250));
     shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
-    move_to(&mut shell, 500);
+    move_across(&mut shell, track, 750);
     shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
     draw_guest_frame(&mut shell, &mut buffers);
-    assert!((read_permille(&shell) - 500).abs() <= 5);
-    move_to(&mut shell, 750);
+    assert!(is_near_place(track, read_slider_permille(&shell, SHOWCASE_SLIDER), 750));
+    move_across(&mut shell, track, 1500);
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert_eq!(read_slider_permille(&shell, SHOWCASE_SLIDER), 1000);
     release_left(&mut shell);
     draw_guest_frame(&mut shell, &mut buffers);
     assert_eq!(shell.view(0).read_guest_frame_context().pressed_id, 0);
-    let released = read_permille(&shell);
-    assert!((released - 750).abs() <= 5, "{released}");
     let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, id("primary"), [1280, 800]);
     shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     press_left(&mut shell);
     draw_guest_frame(&mut shell, &mut buffers);
     release_left(&mut shell);
-    assert_eq!(read_permille(&shell), released);
+    assert_eq!(read_slider_permille(&shell, SHOWCASE_SLIDER), 1000);
+}
+
+// Catches a block of the focused slider that the Host does not read, and the places of its keys read in another order
+#[test]
+fn a_focused_slider_of_the_showcase_steps_by_its_keys() {
+    let files = GuestFiles::write("slider_keys", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_showcase_slider(&files, &mut buffers);
+    shell.view_mut(0).show_keyboard_focus(SHOWCASE_SLIDER);
+    let mut press_key = |key: NamedKey| {
+        assert_eq!(press_control_key(&mut shell, key), Some(true), "{key:?}");
+        draw_guest_frame(&mut shell, &mut buffers);
+        read_slider_permille(&shell, SHOWCASE_SLIDER)
+    };
+    assert_eq!(press_key(NamedKey::End), 1000);
+    assert_eq!(
+        [press_key(NamedKey::ArrowLeft), press_key(NamedKey::ArrowDown)],
+        [990, 980]
+    );
+    assert_eq!(
+        [press_key(NamedKey::ArrowRight), press_key(NamedKey::ArrowUp)],
+        [990, 1000]
+    );
+    assert_eq!(
+        [press_key(NamedKey::PageDown), press_key(NamedKey::PageUp)],
+        [900, 1000]
+    );
+    assert_eq!([press_key(NamedKey::Home), press_key(NamedKey::ArrowUp)], [0, 10]);
+}
+
+// Catches a queue that keeps every value of a drag, so an app that renders once shows the first place of the pointer
+#[test]
+fn a_slider_of_an_app_that_did_not_render_takes_the_last_place_of_its_drag() {
+    let files = GuestFiles::write("slider_last_value", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_showcase_slider(&files, &mut buffers);
+    let track = find_slider_track(&shell, SHOWCASE_SLIDER);
+    move_across(&mut shell, track, 100);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    for permille in [300, 500, 900] {
+        move_across(&mut shell, track, permille);
+    }
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert!(is_near_place(track, read_slider_permille(&shell, SHOWCASE_SLIDER), 900));
+    release_left(&mut shell);
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert!(is_near_place(track, read_slider_permille(&shell, SHOWCASE_SLIDER), 900));
+}
+
+// Catches a place of the Host that an app turns into a step other than the nearest, a slider with `.evenly()` that reads
+// the places of its values or one without it that reads even places, an arrow that lands past the next step, and a page
+// key that a slider with steps keeps from the page
+#[test]
+fn a_slider_with_steps_of_an_app_takes_the_nearest_step_and_leaves_the_page_keys_to_the_page() {
+    const PLACES: [(u64, [i32; 2]); 2] = [(id("by_value"), [286, 1000]), (id("evenly"), [500, 750])];
+    let files = GuestFiles::write("slider_steps", 1);
+    let mut shell = open_workspace_guest(&files, "steps");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    for (slider, [nearest, next]) in PLACES {
+        let track = find_slider_track(&shell, slider);
+        move_across(&mut shell, track, 100);
+        buffers.draw(&mut shell);
+        press_left(&mut shell);
+        move_across(&mut shell, track, 560);
+        release_left(&mut shell);
+        draw_guest_frame(&mut shell, &mut buffers);
+        assert_eq!(read_slider_permille(&shell, slider), nearest);
+        assert_eq!(press_control_key(&mut shell, NamedKey::ArrowRight), Some(true));
+        draw_guest_frame(&mut shell, &mut buffers);
+        assert_eq!(read_slider_permille(&shell, slider), next);
+        assert_eq!(press_control_key(&mut shell, NamedKey::PageDown), None);
+    }
+}
+
+// Catches a place past the end of the track that the Host sends to the app as the value of a key
+#[test]
+fn a_place_of_a_slider_block_past_the_track_reads_as_a_key_left_to_the_page() {
+    let block = [5000 | u32::from(SLIDER_KEY_NONE) << 16, 1000 | 1001 << 16];
+    let read = |key: NamedKey| find_slider_target(block, &Key::Named(key));
+    assert_eq!([read(NamedKey::ArrowLeft), read(NamedKey::ArrowDown)], [None, None]);
+    assert_eq!([read(NamedKey::ArrowRight), read(NamedKey::ArrowUp)], [None, None]);
+    assert_eq!([read(NamedKey::PageDown), read(NamedKey::PageUp)], [Some(1000), None]);
+    assert_eq!([read(NamedKey::Home), read(NamedKey::End)], [Some(0), Some(1000)]);
 }
 
 // Catches a focused ROLE_SLIDER whose ARIA keys (arrows, Home, End, PageUp, PageDown, including repeats) get swallowed
@@ -13290,6 +13374,49 @@ fn build_first_char_selection() -> TextSelection {
         },
         element_count: 1,
     }
+}
+
+fn open_showcase_slider(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
+    let mut shell = open_workspace_guest(files, "showcase");
+    buffers.draw(&mut shell);
+    bring_view_element_into_view(&mut shell, buffers, SHOWCASE_SLIDER, [1280, 800]);
+    shell
+}
+
+fn find_slider_track(shell: &Shell, id: u64) -> ClipRect {
+    let view = shell.view(0);
+    (view.solver()).calculate_content_rect(find_view_element(view, id))
+}
+
+fn move_across(shell: &mut Shell, track: ClipRect, permille: i32) {
+    let x = track.min_x + (track.max_x - track.min_x) * permille / 1000;
+    let y = (track.min_y + track.max_y) / 2;
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
+}
+
+// The value an app drew its slider at is the share of the track its fill takes, whatever else the app writes
+fn read_slider_permille(shell: &Shell, id: u64) -> i32 {
+    let view = shell.view(0);
+    let slider = find_view_element(view, id) as u32;
+    let fill = (view.solver().elements().iter())
+        .find(|element| element.parent_index == slider && (element.layout_flags & LAYOUT_WIDTH_PERMILLE) != 0)
+        .expect("the slider has its fill");
+    i32::from(fill.width)
+}
+
+// A place from a pointer lies within a pixel of the track of the place asked for, at any width of the track
+fn is_near_place(track: ClipRect, read: i32, permille: i32) -> bool {
+    (read - permille).abs() <= 1000 / (track.max_x - track.min_x).max(1) + 1
+}
+
+fn press_control_key(shell: &mut Shell, key: NamedKey) -> Option<bool> {
+    shell.apply_focused_control_key(
+        PhysicalKey::Code(KeyCode::Fn),
+        &Key::Named(key),
+        None,
+        false,
+        [1280, 800],
+    )
 }
 
 fn press_left(shell: &mut Shell) {

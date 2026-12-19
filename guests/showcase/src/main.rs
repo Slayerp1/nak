@@ -387,7 +387,6 @@ struct App {
     permille            : u32,
 
     slider_permille     : u16,
-    dragged_slider      : u64,
     animate_on          : bool,
     last_animation_tick : u32,
 
@@ -452,7 +451,6 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     );
     apply_click(app, frame.clicked_id(), tick);
     open_context_menu(frame, app);
-    frame.update_slider(SLIDER, &mut app.slider_permille, &mut app.dragged_slider);
     if let Some(index) = item_index(frame.submitted_id(), FIELD_ID_NAME)
         && let Some(field) = app.fields.get_mut(index as usize)
     {
@@ -770,7 +768,7 @@ fn write_controls(ui: &mut Ui, app: &mut App, route: &str) {
     write_widget_cards(ui, app, route);
 }
 
-fn write_widget_cards(ui: &mut Ui, app: &App, route: &str) {
+fn write_widget_cards(ui: &mut Ui, app: &mut App, route: &str) {
     let card = ui.style_panel().pad(12).gap(8);
     ui.row(Style::new().wrap().gap(12), |ui| {
         ui.container(card, |ui| write_button_states(ui, app));
@@ -876,18 +874,18 @@ fn write_button_states(ui: &mut Ui, app: &App) {
     });
 }
 
-fn write_sliders(ui: &mut Ui, app: &App) {
+fn write_sliders(ui: &mut Ui, app: &mut App) {
     ui.row(Style::new().center_cross().gap(12), |ui| {
         ui.label_for(SLIDER, "Level");
         ui.container(Style::new().w(SLIDER_WIDTH), |ui| {
-            ui.slider(SLIDER, app.slider_permille);
+            ui.slider(SLIDER, &mut app.slider_permille);
         });
         ui.row(Style::new().end_main().w(PERMILLE_TEXT_WIDTH), |ui| {
             ui.label((app.slider_permille, " / 1000"));
         });
     });
     ui.container(Style::new().w(SLIDER_WIDTH), |ui| {
-        ui.slider(DISABLED_ID, DISABLED_SLIDER_PERMILLE);
+        ui.slider(DISABLED_ID, &mut { DISABLED_SLIDER_PERMILLE });
     });
 }
 
@@ -1605,7 +1603,6 @@ nak_main!(
         disclosure_open: false,
         permille: 0,
         slider_permille: 0,
-        dragged_slider: 0,
         animate_on: false,
         last_animation_tick: 0,
         modal_open: false,

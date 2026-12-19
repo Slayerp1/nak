@@ -223,7 +223,9 @@
 #define NAK_EXT_LINK                     1u
 #define NAK_EXT_KEEPS_SCROLL             2u
 #define NAK_EXT_LABEL_FOR                4u
-#define NAK_EXT_MORE_BITS                7u
+#define NAK_EXT_SLIDER                   8u
+#define NAK_SLIDER_KEY_NONE              0xFFFFu
+#define NAK_EXT_MORE_BITS                15u
 #define NAK_BORDER_TOP                   1u
 #define NAK_BORDER_RIGHT                 2u
 #define NAK_BORDER_BOTTOM                4u
@@ -244,7 +246,8 @@
 #define NAK_EXT_IMAGE_BLOCK_WORDS        4u
 #define NAK_EXT_LINK_BLOCK_WORDS         2u
 #define NAK_EXT_LABEL_FOR_BLOCK_WORDS    2u
-#define NAK_MAX_EXT_RECORD_WORDS         34u
+#define NAK_EXT_SLIDER_BLOCK_WORDS       2u
+#define NAK_MAX_EXT_RECORD_WORDS         36u
 #define NAK_TEXT_INPUT_HEADER_BYTES      4u
 #define NAK_DISABLED_ID                  0xFFFFFFFFFFFFFFFFull
 
@@ -281,6 +284,7 @@
 #define NAK_EVENT_GAMEPAD            7u
 #define NAK_EVENT_DROP               8u
 #define NAK_EVENT_DISMISSED          9u
+#define NAK_EVENT_VALUE_CHANGED      10u
 #define NAK_POINTER_KIND_MOUSE       0u
 #define NAK_POINTER_KIND_TOUCH       1u
 #define NAK_POINTER_KIND_PEN         2u
@@ -662,6 +666,13 @@ typedef struct NakDismissedEvent {
     uint32_t reserved[5];
 } NakDismissedEvent;
 
+typedef struct NakValueEvent {
+    uint32_t id_low;
+    uint32_t id_high;
+    uint32_t value;
+    uint32_t reserved[4];
+} NakValueEvent;
+
 typedef struct NakInputEvent {
     uint16_t kind;
     uint16_t modifiers;
@@ -673,6 +684,7 @@ typedef struct NakInputEvent {
         NakWheelEvent wheel;
         NakEnvironmentEvent environment;
         NakDismissedEvent dismissed;
+        NakValueEvent value_changed;
     } payload;
 } NakInputEvent;
 
@@ -877,6 +889,13 @@ NAK_CHECK(DismissedEvent_align,    __alignof__(NakDismissedEvent)        == 4);
 NAK_CHECK(DismissedEvent_id_low,   offsetof(NakDismissedEvent, id_low)   == 0);
 NAK_CHECK(DismissedEvent_id_high,  offsetof(NakDismissedEvent, id_high)  == 4);
 NAK_CHECK(DismissedEvent_reserved, offsetof(NakDismissedEvent, reserved) == 8);
+
+NAK_CHECK(ValueEvent_size,     sizeof(NakValueEvent)             == 28);
+NAK_CHECK(ValueEvent_align,    __alignof__(NakValueEvent)        == 4);
+NAK_CHECK(ValueEvent_id_low,   offsetof(NakValueEvent, id_low)   == 0);
+NAK_CHECK(ValueEvent_id_high,  offsetof(NakValueEvent, id_high)  == 4);
+NAK_CHECK(ValueEvent_value,    offsetof(NakValueEvent, value)    == 8);
+NAK_CHECK(ValueEvent_reserved, offsetof(NakValueEvent, reserved) == 12);
 
 NAK_CHECK(Sqe_size,         sizeof(NakSqe)                 == 64);
 NAK_CHECK(Sqe_align,        __alignof__(NakSqe)            == 8);

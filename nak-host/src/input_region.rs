@@ -9,8 +9,9 @@ use crate::view::GuestNet;
 use nak_abi::ABI_VERSION;
 use nak_abi::event::{
     DismissedEvent, EVENT_DISMISSED, EVENT_ENVIRONMENT, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER,
-    EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, InputEvent, KeyEvent, POINTER_ACTION_DOWN,
-    POINTER_ACTION_MOVE, POINTER_ACTION_UP, PointerEvent, TextCommittedEvent, WheelEvent,
+    EVENT_TEXT_COMMITTED, EVENT_VALUE_CHANGED, EVENT_WHEEL, EnvironmentEvent, InputEvent, KeyEvent,
+    POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, PointerEvent, TextCommittedEvent, ValueEvent,
+    WheelEvent,
 };
 use nak_abi::frame::{FrameContext, HOST_INPUT_ALIGN, TextSplice, WatchEntry};
 use nak_abi::queue::Cqe;
@@ -176,6 +177,30 @@ impl InputQueue {
         let queued = build_environment_event(environment);
         let waiting = (self.events.iter_mut()).find(|waiting| waiting.event.kind == EVENT_ENVIRONMENT);
         match waiting {
+            Some(waiting) => *waiting = queued,
+            None => self.events.push_back(queued),
+        }
+    }
+
+    // @INVARIANT A queue holds one value for a control at most, so a guest takes the first one it finds
+    pub fn push_value(&mut self, id: u64, value: u32, modifiers: u16) {
+        let change = ValueEvent {
+            id_low: id as u32,
+            id_high: (id >> 32) as u32,
+            value,
+            ..ValueEvent::default()
+        };
+        let queued = QueuedEvent {
+            event: InputEvent {
+                kind: EVENT_VALUE_CHANGED,
+                modifiers,
+                payload: bytemuck::cast(change),
+            },
+            text: String::new(),
+            wakes: true,
+        };
+        let is_of_control = |event: &InputEvent| event.value_changed().is_some_and(|waiting| waiting.id() == id);
+        match self.events.iter_mut().find(|waiting| is_of_control(&waiting.event)) {
             Some(waiting) => *waiting = queued,
             None => self.events.push_back(queued),
         }
@@ -431,6 +456,33 @@ mod tests {
             .collect();
         assert_eq!(pointers, [[5, i32::MAX, 0], [1, 1, 0], [0, 0, 1], [2, 2, 0]]);
         assert!(queue.has_waking_events());
+    }
+
+    // Catches a value queued behind the waiting one of its control, a value that takes the place of the value of a
+    // control with the same low word of the id, a value that keeps or adds the keys of the one it replaced, and a
+    // value that leaves the guest asleep.
+    #[test]
+    fn a_value_replaces_the_waiting_value_of_its_control_and_keeps_the_others() {
+        let mut queue = InputQueue::default();
+        const WIDE_ID: u64 = 0x1_0000_0001;
+        queue.push_value(WIDE_ID, 100, key::MOD_CTRL);
+        queue.push_wheel(WheelEvent::default(), 0);
+        queue.push_value(1, 200, 0);
+        queue.push_value(WIDE_ID, 300, key::MOD_SHIFT);
+        let values: Vec<_> = (queue.events.iter())
+            .map(|queued| {
+                let change = queued.event.value_changed()?;
+                Some((change.id(), change.value, queued.event.modifiers, queued.wakes))
+            })
+            .collect();
+        assert_eq!(
+            values,
+            [
+                Some((WIDE_ID, 300, key::MOD_SHIFT, true)),
+                None,
+                Some((1, 200, 0, true))
+            ]
+        );
     }
 
     // Catches the events of the closed top layers anywhere but first, in another order than the innermost first, and one

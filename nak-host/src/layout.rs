@@ -57,7 +57,7 @@ use nak_abi::element::{
     PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX,
     ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
     ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words,
-    count_ext_words_before, count_first_mask_words, read_label_block, read_link_block, read_mask2,
+    count_ext_words_before, count_first_mask_words, read_label_block, read_link_block, read_mask2, read_slider_block,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
@@ -176,7 +176,7 @@ const DIR_LEVEL_SIDE_BYTE: usize = mem::offset_of!(UiElement, dir_level_side);
 const TOOLTIP_WHEN_CUT_BYTE: usize =
     mem::offset_of!(UiElement, a11y_flags) + (A11Y_TOOLTIP_WHEN_CUT.trailing_zeros() / 8) as usize;
 const MAX_MASONRY_COLS: usize = 16;
-const MAX_PERMILLE: u16 = 1000;
+pub(crate) const MAX_PERMILLE: u16 = 1000;
 const CQ_WIDTH_FLAGS: u8 = CQ_LERP_PADDING | CQ_LERP_GAP | CQ_LERP_FONT_SIZE | CQ_LERP_WIDTH;
 const NO_TRACK: u32 = u32::MAX;
 const TRACK_NAMES: usize = 1 << u8::BITS;
@@ -2815,6 +2815,11 @@ impl LayoutSolver {
         elements.iter().position(|element| element.id == id)
     }
 
+    pub fn find_slider_block(&self, index: usize) -> Option<[u32; 2]> {
+        let ext_index = self.frame.elements()[index].ext_index.checked_sub(1)?;
+        read_slider_block(&self.frame.ext_words[ext_index as usize..])
+    }
+
     pub fn find_link_at(&self, pointer_x: i32, pointer_y: i32) -> Option<(usize, Result<&str, TargetError>)> {
         let index = self.find_hot_index(pointer_x, pointer_y)?;
         Some((index, self.find_link(index)?))
@@ -3058,6 +3063,17 @@ impl LayoutSolver {
             max_x: x.saturating_add(w.max(0)).saturating_sub(right),
             max_y: y.saturating_add(h.max(0)).saturating_sub(bottom),
         }
+    }
+
+    /// `pointer_x` is in device pixels, and the box is the one inside the padding.
+    pub fn calculate_slider_permille(&self, index: usize, pointer_x: i32) -> u16 {
+        let track = self.calculate_content_rect(index);
+        let width = i64::from(track.max_x) - i64::from(track.min_x);
+        if width <= 0 {
+            return 0;
+        }
+        let offset = (i64::from(pointer_x) - i64::from(track.min_x)).clamp(0, width);
+        ((offset * i64::from(MAX_PERMILLE) + width / 2) / width) as u16
     }
 
     /// The View rect of the last solve, whose origin the node rects of that solve start from.

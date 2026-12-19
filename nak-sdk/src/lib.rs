@@ -79,19 +79,17 @@ use nak_abi::frame::{
 };
 use nak_abi::queue::Sqe;
 use nak_abi::route::{split_query_params, split_route};
-use nak_ui::{
-    ElementSink, ExtIndex, TextPart, TextSink, TextSpliceInput, U32_DIGITS, option_id, select_list_id,
-    slider_permille_from_key, slider_permille_from_pointer, slider_step_from_key, slider_step_from_pointer,
-};
+use nak_ui::{ElementSink, ExtIndex, TextPart, TextSink, TextSpliceInput, U32_DIGITS, option_id, select_list_id};
 
 pub use nak_abi::element::DISABLED_ID;
 pub use nak_abi::event::{
     DismissedEvent, ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION, EVENT_DISMISSED, EVENT_ENVIRONMENT,
-    EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_WHEEL, EnvironmentEvent, InputEvent,
-    KeyEvent, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE,
-    POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD, POINTER_BUTTON_MIDDLE,
-    POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE, POINTER_KIND_PEN, POINTER_KIND_TOUCH,
-    PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent, WHEEL_UNIT_LINE, WHEEL_UNIT_PAGE, WHEEL_UNIT_PIXEL, WheelEvent,
+    EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_POINTER, EVENT_TEXT_COMMITTED, EVENT_VALUE_CHANGED, EVENT_WHEEL,
+    EnvironmentEvent, InputEvent, KeyEvent, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_ENTER,
+    POINTER_ACTION_LEAVE, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD,
+    POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_KIND_MOUSE, POINTER_KIND_PEN,
+    POINTER_KIND_TOUCH, PointerEvent, SUBPX_PER_UNIT, TextCommittedEvent, ValueEvent, WHEEL_UNIT_LINE, WHEEL_UNIT_PAGE,
+    WHEEL_UNIT_PIXEL, WheelEvent,
 };
 pub use nak_abi::frame::{
     FRAME_HOVER_IDS, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_HAS_CAPTURE, FRAME_INPUT_HIDDEN, FRAME_INPUT_ROUTE_CHANGED,
@@ -143,6 +141,8 @@ static HEAP_SIZE: AtomicU32 = AtomicU32::new(0);
 static HEAP_USED: AtomicU32 = AtomicU32::new(0);
 static FRAME_GEN: AtomicU32 = AtomicU32::new(0);
 static TEXT_SPLICE_OFFSET: AtomicU32 = AtomicU32::new(0);
+static EVENTS_OFFSET: AtomicU32 = AtomicU32::new(0);
+static EVENTS_COUNT: AtomicU32 = AtomicU32::new(0);
 static EXT_INDEX: ExtIndex = ExtIndex::new();
 
 /// The UI builder passed to `render()` on each frame (`nak_ui::Ui<ArenaSink>`).
@@ -368,6 +368,13 @@ impl ElementSink for ArenaSink {
     fn read_text_splice(&self) -> Option<TextSpliceInput<'_>> {
         // @SAFETY ArenaSink lives only during run_frame while the input region written by the Host stays immutable
         unsafe { read_frame_splice() }
+    }
+
+    fn find_changed_value(&self, id: u64) -> Option<u32> {
+        let [offset, count] = [&EVENTS_OFFSET, &EVENTS_COUNT].map(|stored| stored.load(Ordering::Relaxed));
+        // @SAFETY ArenaSink lives only during run_frame, which stored the place of the events the Host wrote for this
+        // frame, and the guest does not write the input region
+        find_value(unsafe { read_input_slice(offset, count) }, id)
     }
 
     fn write_sqe(&mut self, sqe: Sqe) -> bool {
@@ -729,30 +736,6 @@ impl Frame {
         self.0.pressed_id
     }
 
-    /// Updates `permille` for slider `id` from this frame's pointer and keyboard events, returning `true` if the value
-    /// changed. Pressing the primary button on the slider starts a drag that tracks the pointer until release, and arrow,
-    /// `Home`, `End`, `PageUp`, and `PageDown` keys adjust it while focused. Store a single `dragged_id: u64` (initialized
-    /// to `0`) in `App` and share it across all sliders on the page. Returns `false` for `0` or `DISABLED_ID`.
-    pub fn update_slider(&self, id: u64, permille: &mut u16, dragged_id: &mut u64) -> bool {
-        move_permille(&self.read_slider_input(id), id, permille, dragged_id)
-    }
-
-    /// Updates `index` for the `Ui::slider_steps` with `id` over `values` as `update_slider` updates a `permille`, a drag
-    /// to the nearest step and the arrows, `Home` and `End` to the step before, after, first or last, and returns `true`
-    /// if it changed. `values` and `evenly` are the ones the slider is written with, and the guest shares `dragged_id`
-    /// with its other sliders.
-    pub fn update_slider_steps<T: Copy + Into<i32>>(
-        &self,
-        id: u64,
-        index: &mut usize,
-        values: &[T],
-        evenly: bool,
-        dragged_id: &mut u64,
-    ) -> bool {
-        let input = self.read_slider_input(id);
-        move_step(&input, id, index, values, evenly, dragged_id)
-    }
-
     /// Updates `selected` and `is_open` for the `Ui::select` with `id` over `count` labels, returning `true` when the
     /// selection changes. Clicking the trigger toggles the dropdown, clicking an option selects it and closes the
     /// dropdown, and an outside press or `Esc` closes it. Call this at the top of `render()`. Returns `false` for `0`
@@ -847,6 +830,14 @@ impl Frame {
         // @SAFETY Only run_frame makes a Frame, for the frame the Host wrote with events_count aligned events at
         // events_offset inside the input region, and the slice lives no longer than that call of render
         unsafe { read_input_slice(self.0.events_offset, self.0.events_count) }
+    }
+
+    /// Returns the new value the Host computed for control `id` in this frame (thousandths `0..=1000` for a slider), or
+    /// `None` if it did not change. `Ui::slider` and `Ui::slider_steps` write it into the guest's variable before
+    /// drawing, so call this only when you need the value earlier in `render`.
+    #[inline]
+    pub fn find_changed_value(&self, id: u64) -> Option<u32> {
+        find_value(self.events(), id)
     }
 
     /// The boxes of the watched elements after the last layout of the Host, in the order of the elements.
@@ -956,16 +947,6 @@ impl Frame {
     pub fn pointer_y(&self) -> i16 {
         self.0.pointer_y
     }
-
-    fn read_slider_input(&self, id: u64) -> SliderInput<'_> {
-        SliderInput {
-            events: self.events(),
-            watch: self.find_watch(id),
-            clicked_id: self.clicked_id(),
-            focused_id: self.focused_id(),
-            pressed_id: self.pressed_id(),
-        }
-    }
 }
 
 /// `context` points at the `FrameContext` at `frame_arena_offset`, called once per frame by the Host.
@@ -983,6 +964,8 @@ pub unsafe fn run_frame(context: *mut FrameContext, render: impl FnOnce(&Frame, 
     let has_splice = frame.0.input_flags & (FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED) != 0
         && frame.0.host_input_bytes as usize >= size_of::<nak_abi::frame::TextSplice>();
     TEXT_SPLICE_OFFSET.store(if has_splice { usable_end } else { 0 }, Ordering::Relaxed);
+    EVENTS_OFFSET.store(frame.0.events_offset, Ordering::Relaxed);
+    EVENTS_COUNT.store(frame.0.events_count, Ordering::Relaxed);
     let sink = ArenaSink {
         low: frame.0.frame_arena_offset + FRAME_ELEMENTS_OFFSET,
         high: usable_end,
@@ -1283,87 +1266,10 @@ unsafe fn read_input_slice<'a, T>(offset: u32, count: u32) -> &'a [T] {
     unsafe { core::slice::from_raw_parts(locate(offset).cast::<T>(), count as usize) }
 }
 
-#[rustfmt::skip]
-struct SliderInput<'a> {
-    events     : &'a [InputEvent],
-    watch      : Option<&'a WatchEntry>,
-    clicked_id : u64,
-    focused_id : u64,
-    pressed_id : u64,
-}
-
-fn move_permille(input: &SliderInput<'_>, id: u64, permille: &mut u16, dragged_id: &mut u64) -> bool {
-    let read_pointer = slider_permille_from_pointer;
-    move_slider(input, id, permille, dragged_id, read_pointer, slider_permille_from_key)
-}
-
-fn move_step<T: Copy + Into<i32>>(
-    input: &SliderInput<'_>,
-    id: u64,
-    index: &mut usize,
-    values: &[T],
-    evenly: bool,
-    dragged_id: &mut u64,
-) -> bool {
-    let read_pointer = |x, watch: &WatchEntry| slider_step_from_pointer(x, watch, values, evenly);
-    let read_key = |index, key: &KeyEvent| slider_step_from_key(index, values.len(), key);
-    move_slider(input, id, index, dragged_id, read_pointer, read_key)
-}
-
-fn move_slider<V: Copy + PartialEq>(
-    input: &SliderInput<'_>,
-    id: u64,
-    value: &mut V,
-    dragged_id: &mut u64,
-    read_pointer: impl Fn(i32, &WatchEntry) -> V,
-    read_key: impl Fn(V, &KeyEvent) -> Option<V>,
-) -> bool {
-    if id == 0 || id == DISABLED_ID {
-        return false;
-    }
-    let before = *value;
-    // The frame of a release holds the last moves of the drag while `pressed_id` is already 0, so only another frame
-    // ends a drag that the events of its slider no longer reach, such as a slider hidden during its drag
-    if *dragged_id != 0 && input.pressed_id != *dragged_id {
-        let has_release = input.events.iter().filter_map(InputEvent::pointer).any(|pointer| {
-            pointer.action == POINTER_ACTION_CANCEL
-                || (pointer.action == POINTER_ACTION_UP && pointer.button == POINTER_BUTTON_PRIMARY)
-        });
-        if !has_release {
-            *dragged_id = 0;
-        }
-    }
-    for event in input.events {
-        if let Some(pointer) = event.pointer() {
-            let is_held = (pointer.buttons & POINTER_BUTTON_PRIMARY) != 0;
-            let is_primary_press = pointer.action == POINTER_ACTION_DOWN && pointer.button == POINTER_BUTTON_PRIMARY;
-            let ends = match pointer.action {
-                POINTER_ACTION_CANCEL => true,
-                POINTER_ACTION_MOVE => !is_held,
-                POINTER_ACTION_UP => pointer.button == POINTER_BUTTON_PRIMARY || !is_held,
-                _ => false,
-            };
-            if is_primary_press && input.clicked_id == id {
-                *dragged_id = id;
-            } else if (is_primary_press || ends) && *dragged_id == id {
-                *dragged_id = 0;
-            }
-            let moves = is_primary_press || (pointer.action == POINTER_ACTION_MOVE && is_held);
-            if moves
-                && *dragged_id == id
-                && let Some(watch) = input.watch
-            {
-                *value = read_pointer(pointer.x(), watch);
-            }
-        } else if event.kind == EVENT_KEY_DOWN
-            && input.focused_id == id
-            && let Some(key) = event.key()
-            && let Some(moved) = read_key(*value, &key)
-        {
-            *value = moved;
-        }
-    }
-    *value != before
+// The Host queues one value for an id at most, so the first match is the only one
+fn find_value(events: &[InputEvent], id: u64) -> Option<u32> {
+    let mut changes = events.iter().filter_map(InputEvent::value_changed);
+    changes.find(|change| change.id() == id).map(|change| change.value)
 }
 
 fn locate(addr: u32) -> *mut u8 {
@@ -1565,158 +1471,5 @@ mod tests {
         assert!(!update(0, 0, &mut selected, &mut is_open) && is_open);
         update(SELECT, SELECT, &mut selected, &mut is_open);
         assert_eq!((selected, is_open), (2, false));
-    }
-
-    // Catches a slider that loses the last move of its release frame when another slider runs first, a slider hidden
-    // during its drag that keeps the drag, a press elsewhere inside one frame that leaves a stale drag moving, and an id
-    // of 0 that moves on every pointer event
-    #[test]
-    fn a_slider_keeps_its_drag_to_its_release_and_drops_a_drag_it_no_longer_sees() {
-        const A: u64 = 1;
-        const B: u64 = 2;
-        const OTHER: u64 = 3;
-        let watch = WatchEntry {
-            width: 1000,
-            ..WatchEntry::default()
-        };
-        let pointer = |action: u8, button: u8, buttons: u8, x: i32| InputEvent {
-            kind: EVENT_POINTER,
-            modifiers: 0,
-            payload: bytemuck::cast(PointerEvent {
-                x_subpx: x * SUBPX_PER_UNIT,
-                action,
-                button,
-                buttons,
-                ..PointerEvent::default()
-            }),
-        };
-        let held = POINTER_BUTTON_PRIMARY;
-        let input = |events, clicked_id| SliderInput {
-            events,
-            watch: Some(&watch),
-            clicked_id,
-            focused_id: 0,
-            pressed_id: 0,
-        };
-
-        let release = [
-            pointer(POINTER_ACTION_MOVE, 0, held, 750),
-            pointer(POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY, 0, 750),
-        ];
-        let [mut a, mut b]: [u16; 2] = [500, 100];
-        let mut dragged = A;
-        move_permille(&input(&release, 0), B, &mut b, &mut dragged);
-        move_permille(&input(&release, 0), A, &mut a, &mut dragged);
-        assert_eq!([a, b], [750, 100]);
-        assert_eq!(dragged, 0);
-
-        let press_on_nothing = [
-            pointer(POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY, held, 200),
-            pointer(POINTER_ACTION_MOVE, 0, held, 300),
-        ];
-        let mut a: u16 = 500;
-        let mut dragged = A;
-        move_permille(&input(&press_on_nothing, 0), A, &mut a, &mut dragged);
-        assert_eq!((a, dragged), (500, 0));
-
-        let click_elsewhere = [
-            pointer(POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY, held, 200),
-            pointer(POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY, 0, 200),
-        ];
-        let mut a: u16 = 500;
-        let mut dragged = A;
-        move_permille(&input(&click_elsewhere, OTHER), A, &mut a, &mut dragged);
-        assert_eq!((a, dragged), (500, 0));
-
-        let drag = [pointer(POINTER_ACTION_MOVE, 0, held, 300)];
-        let mut a: u16 = 500;
-        let mut dragged = 0;
-        assert!(!move_permille(&input(&drag, 0), 0, &mut a, &mut dragged));
-        assert_eq!(a, 500);
-    }
-
-    // Catches a slider with steps that drags to a step other than the nearest, reads the places of its values under
-    // `evenly`, keeps its drag after the release, steps past an end on a key, or takes a key without the focus
-    #[test]
-    fn a_slider_with_steps_drags_to_the_nearest_step_and_a_key_moves_it_one_step() {
-        const ZOOM: u64 = 1;
-        const VALUES: [u16; 4] = [50, 60, 100, 200];
-        let watch = WatchEntry {
-            width: 300,
-            ..WatchEntry::default()
-        };
-        let pointer = |action: u8, button: u8, buttons: u8, x: i32| InputEvent {
-            kind: EVENT_POINTER,
-            modifiers: 0,
-            payload: bytemuck::cast(PointerEvent {
-                x_subpx: x * SUBPX_PER_UNIT,
-                action,
-                button,
-                buttons,
-                ..PointerEvent::default()
-            }),
-        };
-        let key_down = |usage: u8| InputEvent {
-            kind: EVENT_KEY_DOWN,
-            modifiers: 0,
-            payload: bytemuck::cast(KeyEvent {
-                logical_key: key::NAMED_BIT | u32::from(usage),
-                ..KeyEvent::default()
-            }),
-        };
-        let held = POINTER_BUTTON_PRIMARY;
-        let input = |events, clicked_id, focused_id| SliderInput {
-            events,
-            watch: Some(&watch),
-            clicked_id,
-            focused_id,
-            pressed_id: 0,
-        };
-        let press_at_110 = [pointer(POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY, held, 110)];
-        for (evenly, step) in [(false, 2), (true, 1)] {
-            let (mut index, mut dragged) = (0, 0);
-            let pressed = input(&press_at_110, ZOOM, 0);
-            assert!(move_step(&pressed, ZOOM, &mut index, &VALUES, evenly, &mut dragged));
-            assert_eq!((index, dragged), (step, ZOOM));
-        }
-
-        let (mut index, mut dragged) = (0, ZOOM);
-        let drag_and_release = [
-            pointer(POINTER_ACTION_MOVE, 0, held, 260),
-            pointer(POINTER_ACTION_UP, POINTER_BUTTON_PRIMARY, 0, 260),
-            pointer(POINTER_ACTION_MOVE, 0, 0, 10),
-        ];
-        let released = input(&drag_and_release, 0, 0);
-        move_step(&released, ZOOM, &mut index, &VALUES, false, &mut dragged);
-        assert_eq!((index, dragged), (3, 0));
-
-        let keys = [key_down(key::ARROW_RIGHT), key_down(key::ARROW_LEFT)];
-        assert!(move_step(
-            &input(&keys, 0, ZOOM),
-            ZOOM,
-            &mut index,
-            &VALUES,
-            false,
-            &mut dragged
-        ));
-        assert_eq!(index, 2);
-        let home = [key_down(key::HOME)];
-        assert!(!move_step(
-            &input(&home, 0, 0),
-            ZOOM,
-            &mut index,
-            &VALUES,
-            false,
-            &mut dragged
-        ));
-        assert!(move_step(
-            &input(&home, 0, ZOOM),
-            ZOOM,
-            &mut index,
-            &VALUES,
-            false,
-            &mut dragged
-        ));
-        assert_eq!(index, 0);
     }
 }

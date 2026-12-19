@@ -1,7 +1,7 @@
 //! Discrete [`InputEvent`] records delivered in the frame input region and their typed payloads.
 //!
 //! Start at [`InputEvent`] and its typed accessors for [`KeyEvent`], [`TextCommittedEvent`], [`PointerEvent`],
-//! [`WheelEvent`], [`EnvironmentEvent`], and [`DismissedEvent`].
+//! [`WheelEvent`], [`EnvironmentEvent`], [`DismissedEvent`], and [`ValueEvent`].
 
 use bytemuck::{Pod, Zeroable};
 
@@ -26,6 +26,10 @@ pub const EVENT_DROP: u16 = 8;
 /// `InputEvent::dismissed`). When a single press dismisses nested layers, their events appear first in the input region,
 /// innermost first.
 pub const EVENT_DISMISSED: u16 = 9;
+/// `InputEvent::kind` emitted when the Host changes the value of a control whose drag and keys it owns, such as a slider
+/// with an `EXT_SLIDER` block (decoded with `InputEvent::value_changed`). An input region holds at most one such event
+/// per control id.
+pub const EVENT_VALUE_CHANGED: u16 = 10;
 
 /// Mouse pointer device kind (`0`) in `PointerEvent`.
 pub const POINTER_KIND_MOUSE: u8 = 0;
@@ -77,7 +81,7 @@ pub const ENV_HIGH_CONTRAST: u16 = 1 << 2;
 #[repr(C, align(4))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct InputEvent {
-    /// Event discriminant (`EVENT_KEY_DOWN` through `EVENT_DISMISSED`).
+    /// Event discriminant (`EVENT_KEY_DOWN` through `EVENT_VALUE_CHANGED`).
     pub kind: u16,
     /// Active `MOD_*` modifier mask when this event was recorded.
     pub modifiers: u16,
@@ -120,6 +124,12 @@ impl InputEvent {
     #[inline]
     pub fn dismissed(&self) -> Option<DismissedEvent> {
         (self.kind == EVENT_DISMISSED).then(|| bytemuck::cast(self.payload))
+    }
+
+    /// Decodes an `EVENT_VALUE_CHANGED` payload if this event has that kind.
+    #[inline]
+    pub fn value_changed(&self) -> Option<ValueEvent> {
+        (self.kind == EVENT_VALUE_CHANGED).then(|| bytemuck::cast(self.payload))
     }
 }
 
@@ -243,6 +253,20 @@ pub struct DismissedEvent {
     pub reserved: [u32; 5],
 }
 
+/// Payload of `EVENT_VALUE_CHANGED`, carrying the control's `u64` id and the new value computed by the Host.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct ValueEvent {
+    /// Low 32 bits of the control's `u64` id.
+    pub id_low: u32,
+    /// High 32 bits of the control's `u64` id.
+    pub id_high: u32,
+    /// New value, in thousandths (`0..=1000`) for a slider.
+    pub value: u32,
+    /// Reserved trailing payload words, always `0`.
+    pub reserved: [u32; 4],
+}
+
 impl PointerEvent {
     /// The X coordinate in logical pixels of the View, rounded down.
     #[inline]
@@ -259,6 +283,14 @@ impl PointerEvent {
 
 impl DismissedEvent {
     /// Returns the dismissed top layer's full `u64` id.
+    #[inline]
+    pub const fn id(&self) -> u64 {
+        self.id_low as u64 | (self.id_high as u64) << 32
+    }
+}
+
+impl ValueEvent {
+    /// The full `u64` id of the control.
     #[inline]
     pub const fn id(&self) -> u64 {
         self.id_low as u64 | (self.id_high as u64) << 32
@@ -310,6 +342,11 @@ const _: () = {
     assert!(offset_of!(DismissedEvent, id_low) == 0);
     assert!(offset_of!(DismissedEvent, id_high) == 4);
     assert!(offset_of!(DismissedEvent, reserved) == 8);
+    assert!(size_of::<ValueEvent>() == 28);
+    assert!(offset_of!(ValueEvent, id_low) == 0);
+    assert!(offset_of!(ValueEvent, id_high) == 4);
+    assert!(offset_of!(ValueEvent, value) == 8);
+    assert!(offset_of!(ValueEvent, reserved) == 12);
 };
 
 #[cfg(test)]

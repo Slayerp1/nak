@@ -94,23 +94,22 @@ struct App {
 
 #[rustfmt::skip]
 struct View {
-    has_data       : bool,
-    sliders        : [SliderSlot; SLIDER_COUNT],
-    dragged_slider : u64,
-    toggles        : [ToggleSlot; TOGGLE_COUNT],
-    title          : TextSlot<80>,
-    playing        : TextSlot<60>,
-    next_guest     : TextSlot<40>,
-    notes          : TextSlot<400>,
-    cues           : TextSlot<400>,
-    rows           : [Row; ROW_COUNT],
-    computed       : [[u16; COMPUTED_COLUMN_COUNT]; ROW_COUNT],
-    computed_at    : [[u64; COMPUTED_COLUMN_COUNT]; ROW_COUNT],
-    visitors       : u16,
-    phase          : u8,
-    phase_ends     : u64,
-    bot_refused    : Reason,
-    bot_slot       : u8,
+    has_data    : bool,
+    sliders     : [SliderSlot; SLIDER_COUNT],
+    toggles     : [ToggleSlot; TOGGLE_COUNT],
+    title       : TextSlot<80>,
+    playing     : TextSlot<60>,
+    next_guest  : TextSlot<40>,
+    notes       : TextSlot<400>,
+    cues        : TextSlot<400>,
+    rows        : [Row; ROW_COUNT],
+    computed    : [[u16; COMPUTED_COLUMN_COUNT]; ROW_COUNT],
+    computed_at : [[u64; COMPUTED_COLUMN_COUNT]; ROW_COUNT],
+    visitors    : u16,
+    phase       : u8,
+    phase_ends  : u64,
+    bot_refused : Reason,
+    bot_slot    : u8,
 }
 
 impl View {
@@ -118,7 +117,6 @@ impl View {
         View {
             has_data: false,
             sliders: [const { SliderSlot::new() }; SLIDER_COUNT],
-            dragged_slider: 0,
             toggles: [const { ToggleSlot::new() }; TOGGLE_COUNT],
             title: TextSlot::new(),
             playing: TextSlot::new(),
@@ -139,9 +137,12 @@ impl View {
     fn sync_input(&mut self, frame: &Frame) {
         for (i, slider) in self.sliders.iter_mut().enumerate() {
             let slider_id = item_id(SLIDER_ID_NAME, i as u32);
-            if frame.update_slider(slider_id, &mut slider.value, &mut self.dragged_slider) {
-                slider.is_dirty = true;
+            if let Some(value) = frame.find_changed_value(slider_id) {
                 slider.glide_us = 0;
+                if value as u16 != slider.value {
+                    slider.value = value as u16;
+                    slider.is_dirty = true;
+                }
             }
         }
         for (i, toggle) in self.toggles.iter_mut().enumerate() {
@@ -180,14 +181,14 @@ impl View {
         }
     }
 
-    fn apply_message(&mut self, bytes: &[u8], now: u64) {
+    fn apply_message(&mut self, bytes: &[u8], now: u64, pressed_id: u64) {
         let mut reader = Reader::new(bytes);
         match reader.read_u8() {
-            Some(MESSAGE_SNAPSHOT) => self.apply_snapshot(&mut reader, now),
+            Some(MESSAGE_SNAPSHOT) => self.apply_snapshot(&mut reader, now, pressed_id),
             Some(MESSAGE_VALUE) => {
                 if let Some(slot) = reader.read_u8() {
                     let value = reader.read_rest();
-                    self.apply_value(slot, value, now);
+                    self.apply_value(slot, value, now, pressed_id);
                 }
             }
             Some(MESSAGE_COMPUTED) => self.read_computed(&mut reader, now),
@@ -205,7 +206,7 @@ impl View {
         }
     }
 
-    fn apply_snapshot(&mut self, reader: &mut Reader, now: u64) {
+    fn apply_snapshot(&mut self, reader: &mut Reader, now: u64, pressed_id: u64) {
         let Some(visitors) = reader.read_u16() else { return };
         self.visitors = visitors;
         self.read_phase(reader, now);
@@ -217,7 +218,7 @@ impl View {
                 None => None,
             };
             let Some(value) = value else { return };
-            self.apply_value(slot_index, value, now);
+            self.apply_value(slot_index, value, now, pressed_id);
         }
         self.read_computed(reader, now);
         if !self.has_data {
@@ -228,14 +229,14 @@ impl View {
         self.has_data = true;
     }
 
-    fn apply_value(&mut self, slot_index: u8, value: &[u8], now: u64) {
+    fn apply_value(&mut self, slot_index: u8, value: &[u8], now: u64, pressed_id: u64) {
         let Some(slot) = Slot::from_index(slot_index) else {
             return;
         };
         match slot {
             Slot::Slider(i) => {
                 if let [low, high] = value {
-                    let is_dragged = self.dragged_slider == item_id(SLIDER_ID_NAME, i as u32);
+                    let is_dragged = pressed_id == item_id(SLIDER_ID_NAME, i as u32);
                     self.sliders[i].apply_remote(u16::from_le_bytes([*low, *high]), is_dragged, now);
                 }
             }
@@ -649,16 +650,16 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         if !app.view.has_data
             && let Some(data) = app.query.data()
         {
-            app.view.apply_message(data.bytes(), now);
+            app.view.apply_message(data.bytes(), now, frame.pressed_id());
         }
     }
-    keep_live(ui, app, now);
+    keep_live(ui, app, now, frame.pressed_id());
     app.view.pump(frame, ui, now);
     write_page(ui, app, now);
     app.view.remember_shown();
 }
 
-fn keep_live(ui: &mut Ui, app: &mut App, now: u64) {
+fn keep_live(ui: &mut Ui, app: &mut App, now: u64, pressed_id: u64) {
     if app.live.is_ended() && app.retry_at != 0 && now >= app.retry_at {
         app.live.reconnect();
         app.query.invalidate();
@@ -670,7 +671,7 @@ fn keep_live(ui: &mut Ui, app: &mut App, now: u64) {
             Ok(payload) => {
                 app.has_live = true;
                 app.was_live = true;
-                app.view.apply_message(payload.bytes(), now);
+                app.view.apply_message(payload.bytes(), now, pressed_id);
             }
             Err(_) => break,
         }
@@ -919,13 +920,13 @@ fn write_countdown(ui: &mut Ui, view: &View, now: u64) {
 fn write_mixer(ui: &mut Ui, view: &mut View, now: u64) {
     ui.text(Style::new().bold(), "Mixer");
     for (i, slider) in view.sliders.iter().enumerate() {
-        let shown = slider.calculate_shown(now);
+        let mut shown = slider.calculate_shown(now);
         ui.row(
             Style::new().h(CONTROL_ROW_H).center_cross().gap(MIXER_GAP).expand_w(),
             |ui| {
                 ui.text(Style::new().w(LABEL_W), SLIDER_NAMES[i]);
                 ui.container(Style::new().w(SLIDER_W).expand_w(), |ui| {
-                    ui.slider(item_id(SLIDER_ID_NAME, i as u32), shown);
+                    ui.slider(item_id(SLIDER_ID_NAME, i as u32), &mut shown);
                 });
                 ui.row(Style::new().w(VALUE_W).end_main(), |ui| {
                     ui.text(Style::new(), ((shown / 10) as u32, '.', (shown % 10) as u32, " %"));

@@ -30,6 +30,7 @@ To target NAK from another language, a port provides four pieces:
 | Dynamic / stack text | `ui.text(style, ("Clicks: ", n))` | `nak_ui_text_n(&ui, elem, buf, len);` (copies into Frame Arena) |
 | Disabled button | `ui.button(DISABLED_ID, "Reset", Variant::Ghost);` | `nak_ui_button(&ui, NAK_DISABLED_ID, "Reset");` |
 | Label of a field | `ui.label_for(NAME, "Name");` | An ext record `{NAK_EXT_MORE, NAK_EXT_LABEL_FOR, (uint32_t)name, (uint32_t)(name >> 32)}` from `nak_ui_write_ext` with `NAK_A11Y_TAKES_POINTER` |
+| Slider | `ui.slider(ID, &mut value);` (or `frame.find_changed_value(ID)`) | An ext record `{NAK_EXT_MORE, NAK_EXT_SLIDER, before \| after << 16, page_before \| page_after << 16}` (`NAK_SLIDER_KEY_NONE` leaves a key to the page) with `NAK_ROLE_SLIDER` and `NAK_A11Y_TAKES_POINTER`, reading `ev.kind == NAK_EVENT_VALUE_CHANGED` (`ev.payload.value_changed.value`) |
 | Logging | `nak_sdk::log::info("ready");` | `nak_log_info(&ui, "ready");` |
 | Manifest flags | `prefers_app_mode = true` in `nak_main!` | `NAK_MANIFEST_PREFERS_APP_MODE` as the flags argument of `NAK_MANIFEST_SIZED` |
 

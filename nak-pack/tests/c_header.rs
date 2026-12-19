@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use nak_abi::element::UiElement;
 use nak_abi::event::{
-    DismissedEvent, EnvironmentEvent, InputEvent, KeyEvent, PointerEvent, TextCommittedEvent, WheelEvent,
+    DismissedEvent, EnvironmentEvent, InputEvent, KeyEvent, PointerEvent, TextCommittedEvent, ValueEvent, WheelEvent,
 };
 use nak_abi::frame::{FrameContext, TextSplice, WatchEntry};
 use nak_abi::nak_file::NakManifestSection;
@@ -215,11 +215,11 @@ fn build_constant_table() -> BTreeMap<String, Value> {
         CURSOR_POINTER, CURSOR_TEXT, CURSOR_COL_RESIZE, CURSOR_ROW_RESIZE, CURSOR_NWSE_RESIZE, CURSOR_NESW_RESIZE,
         CURSOR_MOVE, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_CROSSHAIR, CURSOR_NOT_ALLOWED, MAX_CURSOR,
         EXT_BORDER_SIDES_SHIFT, EXT_BORDER_SIDES_MASK, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_MORE,
-        EXT_LINK, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_MORE_BITS, BORDER_TOP, BORDER_RIGHT, BORDER_BOTTOM, BORDER_LEFT, MAX_OFFSET_PX,
+        EXT_LINK, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_SLIDER, SLIDER_KEY_NONE, EXT_MORE_BITS, BORDER_TOP, BORDER_RIGHT, BORDER_BOTTOM, BORDER_LEFT, MAX_OFFSET_PX,
         MAX_OFFSET_PERMILLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, EXT_MASK_BITS, EXT_PAINT_BLOCK_WORDS,
         EXT_SIZING_BLOCK_WORDS, EXT_SIZING_W_WEIGHT_SHIFT, EXT_SIZING_H_WEIGHT_SHIFT, EXT_CQ_LERP_BLOCK_WORDS,
         EXT_OFFSET_BLOCK_WORDS, EXT_CQ_TRACK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS, EXT_IMAGE_BLOCK_WORDS,
-        EXT_LINK_BLOCK_WORDS, EXT_LABEL_FOR_BLOCK_WORDS, MAX_EXT_RECORD_WORDS, TEXT_INPUT_HEADER_BYTES, DISABLED_ID);
+        EXT_LINK_BLOCK_WORDS, EXT_LABEL_FOR_BLOCK_WORDS, EXT_SLIDER_BLOCK_WORDS, MAX_EXT_RECORD_WORDS, TEXT_INPUT_HEADER_BYTES, DISABLED_ID);
     constants!(table, frame, "": FRAME_CONTEXT_BYTES, FRAME_ELEMENTS_OFFSET, FRAME_HOVER_IDS,
         MAX_HOST_INPUT_DIVISOR, HOST_INPUT_ALIGN, DEFAULT_SCALE_PERMILLE, WATCH_FLAG_VISIBLE, FRAME_INPUT_HAS_CAPTURE,
         FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
@@ -227,7 +227,7 @@ fn build_constant_table() -> BTreeMap<String, Value> {
         FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_HOLD, MAX_HOLD_US,
         FRAME_OUTPUT_UNSAVED_WORK, FRAME_OUTPUT_ACTIVE_BITS);
     constants!(table, event, "": EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, EVENT_POINTER,
-        EVENT_WHEEL, EVENT_ENVIRONMENT, EVENT_GAMEPAD, EVENT_DROP, EVENT_DISMISSED, POINTER_KIND_MOUSE,
+        EVENT_WHEEL, EVENT_ENVIRONMENT, EVENT_GAMEPAD, EVENT_DROP, EVENT_DISMISSED, EVENT_VALUE_CHANGED, POINTER_KIND_MOUSE,
         POINTER_KIND_TOUCH, POINTER_KIND_PEN, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_BUTTON_MIDDLE,
         POINTER_BUTTON_BACK, POINTER_BUTTON_FORWARD, POINTER_ACTION_MOVE, POINTER_ACTION_DOWN, POINTER_ACTION_UP,
         POINTER_ACTION_ENTER, POINTER_ACTION_LEAVE, POINTER_ACTION_CANCEL, SUBPX_PER_UNIT, WHEEL_UNIT_PIXEL,
@@ -283,6 +283,7 @@ fn build_layout_table() -> BTreeMap<String, usize> {
     layout!(table, EnvironmentEvent: locale_offset, locale_len, utc_offset_minutes, env_flags, host_abi_version,
         reserved0, reserved);
     layout!(table, DismissedEvent: id_low, id_high, reserved);
+    layout!(table, ValueEvent: id_low, id_high, value, reserved);
     layout!(table, Sqe: user_data, op, flags, handle, timeout_ms, path_offset, path_len, meta_offset, meta_len,
         send_offset, send_len, recv_offset, recv_len, content_type, reserved0, reserved1);
     layout!(table, Cqe: user_data, op, outcome, reserved, flags, content_type, handle, bytes_written, code,

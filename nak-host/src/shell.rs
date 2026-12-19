@@ -30,8 +30,8 @@ use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
 use crate::layout::{
-    ClipRect, FocusedField, FontMetrics, GroupStep, LayoutSolveResult, LayoutSolver, OpenLayer, PressDismissals,
-    SizeMetrics, TargetError, TextPos, TextSelection, TooltipTrigger, measure_text_width,
+    ClipRect, FocusedField, FontMetrics, GroupStep, LayoutSolveResult, LayoutSolver, MAX_PERMILLE, OpenLayer,
+    PressDismissals, SizeMetrics, TargetError, TextPos, TextSelection, TooltipTrigger, measure_text_width,
 };
 use crate::link::address_preview::AddressParts;
 use crate::link::{ResolvedTarget, escape_target, resolve_target};
@@ -42,7 +42,7 @@ use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
     HostPage, OPEN_KEYBOARD_SHORTCUTS, PinFailureAction, SEARCH_ENGINE_ROW, find_pin_failure_action,
-    find_settings_action, find_zoom_at_pointer, find_zoom_slider_key, is_search_url_field, is_selected_setting,
+    find_settings_action, find_zoom_at_permille, is_search_url_field, is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
@@ -1010,7 +1010,7 @@ impl Shell {
         (slot.images).retire_ended_views(|view_serial| views().any(|view| view.serial() == view_serial));
         self.release_lost_capture();
         self.end_lost_autoscroll();
-        if let Mode::Dragging(Drag::Guest { view_index, .. } | Drag::ZoomSlider { view_index, .. }) = self.mode
+        if let Mode::Dragging(Drag::Guest { view_index, .. } | Drag::Value { view_index, .. }) = self.mode
             && view_index >= self.tab().views.len()
         {
             self.end_drag();
@@ -1226,9 +1226,7 @@ impl Shell {
                 return view.place_field_caret(pointer_x, pointer_y, None, &mut fonts.metrics);
             }
             Mode::Dragging(Drag::Guest { .. }) => return true,
-            Mode::Dragging(Drag::ZoomSlider { view_index, id }) => {
-                return self.move_zoom_slider(view_index, id);
-            }
+            Mode::Dragging(Drag::Value { view_index, id }) => return self.move_value(view_index, id),
             Mode::EditingAddress { is_dragging: true, .. } => return self.place_address_caret(None),
             _ => {}
         }
@@ -3663,21 +3661,6 @@ impl Shell {
                 }
                 Some(target) => target.id,
             };
-            if self.view(index).is_settings_page()
-                && let Some(dragged) = self.find_dragged_zoom(index, clicked_id)
-            {
-                self.focus_field(index, 0);
-                self.view_mut(index).input.pressed_id = clicked_id;
-                let focus_id = self.find_press_focus(index, clicked_id);
-                self.view_mut(index).set_keyboard_focus(focus_id);
-                self.settings.dragged_zoom = Some(dragged);
-                self.mode = Mode::Dragging(Drag::ZoomSlider {
-                    view_index: index,
-                    id: clicked_id,
-                });
-                self.build_pages();
-                return;
-            }
             if self.view(index).is_host_page()
                 && let Some(action) = find_settings_action(clicked_id, &self.settings)
             {
@@ -3740,6 +3723,14 @@ impl Shell {
             // @INVARIANT The pointer press enters the queue after any field flush so POINTER_ACTION_DOWN stays paired with
             // clicked_id on drag handles
             self.send_pointer_button(index, MouseButton::Left, true);
+            if self.find_slider(index, clicked_id).is_some() {
+                self.mode = Mode::Dragging(Drag::Value {
+                    view_index: index,
+                    id: clicked_id,
+                });
+                self.move_value(index, clicked_id);
+                return;
+            }
             if let Some(cursor) = drag_cursor {
                 self.mode = Mode::Dragging(Drag::Guest {
                     view_index: index,
@@ -3875,6 +3866,7 @@ impl Shell {
                 }
                 | Drag::Field { view_index }
                 | Drag::Guest { view_index, .. }
+                | Drag::Value { view_index, .. }
                 | Drag::Autoscroll { view_index, .. },
             ) => view_index,
             _ => return,
@@ -3886,12 +3878,10 @@ impl Shell {
 
     fn end_drag(&mut self) -> bool {
         match &mut self.mode {
-            Mode::Dragging(drag) => {
-                let drag = *drag;
+            Mode::Dragging(_) => {
                 self.mode = Mode::Idle;
                 // A drag on a zoom slider that ends without a release leaves the zoom as it was
-                if let Drag::ZoomSlider { .. } = drag {
-                    self.settings.dragged_zoom = None;
+                if self.settings.dragged_zoom.take().is_some() {
                     self.build_pages();
                 }
                 true
@@ -3901,15 +3891,26 @@ impl Shell {
         }
     }
 
-    fn find_dragged_zoom(&self, index: usize, id: u64) -> Option<SettingsAction> {
-        let solver = self.view(index).solver();
-        let track = solver.calculate_content_rect(solver.find_focusable_index(id)?);
-        find_zoom_at_pointer(id, self.input.pointer_x.into(), track)
+    // @INVARIANT A render between a press and a move can take the slider out of the frame or give its id to another
+    // element, so each of the two reads the block again and a box without it gets no value
+    fn find_slider(&self, view_index: usize, id: u64) -> Option<usize> {
+        let solver = self.view(view_index).solver();
+        let index = solver.find_focusable_index(id)?;
+        solver.find_slider_block(index).map(|_| index)
     }
 
-    fn move_zoom_slider(&mut self, view_index: usize, id: u64) -> bool {
+    // The Settings page shows the zoom step of a drag and applies it at the release, since a zoom moves the track
+    fn move_value(&mut self, view_index: usize, id: u64) -> bool {
         self.solve_view_hit_test(view_index);
-        let dragged = self.find_dragged_zoom(view_index, id);
+        let Some(index) = self.find_slider(view_index, id) else {
+            return false;
+        };
+        let solver = self.view(view_index).solver();
+        let permille = solver.calculate_slider_permille(index, self.input.pointer_x.into());
+        if !self.view(view_index).is_settings_page() {
+            return self.send_value(view_index, id, permille);
+        }
+        let dragged = find_zoom_at_permille(id, permille);
         if dragged.is_none() || dragged == self.settings.dragged_zoom {
             return false;
         }
@@ -3919,30 +3920,31 @@ impl Shell {
     }
 
     fn apply_dragged_zoom(&mut self) -> bool {
-        let Mode::Dragging(Drag::ZoomSlider { .. }) = self.mode else {
+        let Mode::Dragging(Drag::Value { view_index, .. }) = self.mode else {
+            return false;
+        };
+        let is_settings_page = self.tab().views.get(view_index).is_some_and(View::is_settings_page);
+        let Some(action) = self.settings.dragged_zoom.take().filter(|_| is_settings_page) else {
             return false;
         };
         self.mode = Mode::Idle;
-        match self.settings.dragged_zoom.take() {
-            Some(action) if !is_selected_setting(action, &self.settings.values) => {
-                self.settings.apply_action(action);
-                self.rebuild_from_settings();
-            }
-            _ => self.build_pages(),
+        if is_selected_setting(action, &self.settings.values) {
+            self.build_pages();
+        } else {
+            self.settings.apply_action(action);
+            self.rebuild_from_settings();
         }
         true
     }
 
-    // A key the slider does not take returns `None`, so the page scrolls
-    fn apply_zoom_slider_key(&mut self, id: u64, logical_key: &Key) -> Option<bool> {
-        let logical_key = calculate_logical_key(logical_key);
-        let action = find_zoom_slider_key(id, logical_key, &self.settings.values)?;
-        if is_selected_setting(action, &self.settings.values) {
-            return Some(false);
-        }
+    fn apply_zoom_slider_key(&mut self, id: u64, permille: u16) -> bool {
+        let action = find_zoom_at_permille(id, permille);
+        let Some(action) = action.filter(|&action| !is_selected_setting(action, &self.settings.values)) else {
+            return false;
+        };
         self.settings.apply_action(action);
         self.rebuild_from_settings();
-        Some(true)
+        true
     }
 
     fn release_pressed_ids(&mut self) -> bool {
@@ -5424,13 +5426,19 @@ impl Shell {
             self.track_focus_tooltip(index, next_id);
             return Some(true);
         }
-        if view.solver().find_focusable_role(focused_id) == Some(ROLE_SLIDER) {
+        let solver = view.solver();
+        let slider = solver.find_focusable_index(focused_id)?;
+        // A key the slider does not take returns `None`, so the page scrolls
+        if let Some(block) = solver.find_slider_block(slider) {
+            let permille = find_slider_target(block, logical_key)?;
             if view.is_settings_page() {
-                return self.apply_zoom_slider_key(focused_id, logical_key);
+                return Some(self.apply_zoom_slider_key(focused_id, permille));
             }
-            return Some(self.send_key_press(index, physical_key, logical_key, text, repeat));
+            return Some(self.send_value(index, focused_id, permille));
         }
-        None
+        // A slider an app moves by itself gets the key
+        (solver.elements()[slider].role == ROLE_SLIDER)
+            .then(|| self.send_key_press(index, physical_key, logical_key, text, repeat))
     }
 
     fn can_capture_by_enter(&self) -> bool {
@@ -5818,7 +5826,7 @@ impl Shell {
     }
 
     fn find_pointer_view(&self, shell_hot_id: u64) -> Option<usize> {
-        if let Mode::Dragging(Drag::Guest { view_index, .. } | Drag::ZoomSlider { view_index, .. }) = self.mode {
+        if let Mode::Dragging(Drag::Guest { view_index, .. } | Drag::Value { view_index, .. }) = self.mode {
             return (view_index < self.tab().views.len()).then_some(view_index);
         }
         if shell_hot_id != 0
@@ -5970,7 +5978,7 @@ impl Shell {
             Mode::Dragging(Drag::Text { .. } | Drag::Field { .. }) | Mode::EditingAddress { is_dragging: true, .. } => {
                 return CursorIcon::Text;
             }
-            Mode::Dragging(Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::ZoomSlider { .. }) => {
+            Mode::Dragging(Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::Value { .. }) => {
                 return CursorIcon::Default;
             }
             Mode::Dragging(Drag::Autoscroll { bars, origin, .. }) => {
@@ -6105,6 +6113,16 @@ impl Shell {
         released
     }
 
+    fn send_value(&mut self, index: usize, id: u64, permille: u16) -> bool {
+        let modifiers = calculate_modifiers(self.modifiers);
+        let view = self.view_mut(index);
+        let accepts = view.accepts_guest_input();
+        if accepts {
+            view.input.queue.push_value(id, permille.into(), modifiers);
+        }
+        accepts
+    }
+
     // The guest that saw a button go down sees it go up, so a press that began in a View ends there
     fn send_pointer_button(&mut self, index: usize, button: MouseButton, is_pressed: bool) -> bool {
         let Some(bit) = find_pointer_button(button) else {
@@ -6179,14 +6197,14 @@ impl Shell {
         }
     }
 
-    // @PERF Outside the capture and a drag of a `draggable` handle only a press runs the guest, so a release and a drag
-    // reach it with its next render while the Host paints only the pressed state
+    // @PERF Outside capture, a `draggable` handle, and a slider drag, only a press wakes the guest, so releases and
+    // moves reach it on the next render while the Host paints the pressed state
     fn send_pointer_event(&mut self, index: usize, action: u8, button: u8, delta: [i32; 2]) {
         let rect = self.calculate_view_rects()[index];
         let capture = self.find_view_capture(index);
         let is_guest_drag = matches!(
             self.mode,
-            Mode::Dragging(Drag::Guest { view_index, .. }) if view_index == index
+            Mode::Dragging(Drag::Guest { view_index, .. } | Drag::Value { view_index, .. }) if view_index == index
         );
         let wakes = capture.is_some() || is_guest_drag || action == POINTER_ACTION_DOWN;
         let [x, y] = match capture {
@@ -6320,7 +6338,7 @@ enum Drag {
         view_index: usize,
         cursor: CursorIcon,
     },
-    ZoomSlider {
+    Value {
         view_index: usize,
         id: u64,
     },
@@ -6505,6 +6523,20 @@ struct InlineJob {
 struct ViewDispatch {
     is_awaited: bool,
     defers_render: bool,
+}
+
+// A place past the end of the track, which the block of a hostile app can hold, reads as a key left to the page
+fn find_slider_target([arrows, pages]: [u32; 2], logical_key: &Key) -> Option<u16> {
+    let permille = match logical_key {
+        Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowDown) => arrows as u16,
+        Key::Named(NamedKey::ArrowRight | NamedKey::ArrowUp) => (arrows >> 16) as u16,
+        Key::Named(NamedKey::PageDown) => pages as u16,
+        Key::Named(NamedKey::PageUp) => (pages >> 16) as u16,
+        Key::Named(NamedKey::Home) => 0,
+        Key::Named(NamedKey::End) => MAX_PERMILLE,
+        _ => return None,
+    };
+    (permille <= MAX_PERMILLE).then_some(permille)
 }
 
 fn find_pointer_button(button: MouseButton) -> Option<u8> {

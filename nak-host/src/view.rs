@@ -201,6 +201,11 @@ pub struct InputState {
     /// The anchor of the top layer with the focus when that anchor held `link_focus` as the layer took the focus, which
     /// Esc gives the link focus back to, or 0.
     pub link_anchor_id      : u64,
+    /// The index of the element with the focus in the last frame that held it.
+    focused_index           : Option<usize>,
+    /// The index the element with the focus sat at when a frame disabled or dropped it, which Tab and Shift+Tab move on
+    /// from, as the sequential focus navigation starting point of HTML does. Every change of the focus clears it.
+    focus_start_index       : Option<usize>,
 
     pub selection           : Option<TextSelection>,
     pub field_edit          : Option<FieldEdit>,
@@ -1248,6 +1253,12 @@ impl View {
     /// The element the focus ring is around, which the View keeps in step with each frame it adopts.
     pub fn focus_ring_index(&self) -> Option<usize> {
         self.focus_ring_index
+    }
+
+    /// Where in the frame Tab and Shift+Tab move on from while nothing has the focus because a frame disabled or dropped
+    /// the element that had it, or `None`.
+    pub fn focus_start_index(&self) -> Option<usize> {
+        self.input.focus_start_index
     }
 
     pub fn solver(&self) -> &LayoutSolver {
@@ -4079,6 +4090,7 @@ impl View {
         let is_host = origin == RouteOrigin::Host;
         if has_new_path && origin != RouteOrigin::GuestReplace {
             self.held_focus = None;
+            self.input.focus_start_index = None;
         }
         let keeps_scroll = match origin {
             RouteOrigin::Host => {
@@ -4302,8 +4314,12 @@ impl View {
         }
         let has_ring = self.input.focus_ring_id != 0;
         let anchor = self.input.focus_anchor_id;
+        let start = self.input.focused_index.filter(|_| self.is_running());
         self.focus_field(0);
         self.set_keyboard_focus(0);
+        // Tab moves on from where the element sat, since a disabled control loses its id and the guest builds its
+        // elements again for every frame. An anchor that takes the focus back clears it
+        self.input.focus_start_index = start;
         // A top layer the guest closed with the focus inside gives the focus to its anchor, as Esc does
         let anchor_index = (anchor != 0 && self.is_running())
             .then(|| self.solver.find_focusable_index(anchor))
@@ -4321,6 +4337,8 @@ impl View {
     // Keeps the anchor of the top layer that holds the focus at `index`, which takes the focus when the guest closes that
     // layer, and whether that anchor held the link focus `link_focus` the focus came from
     fn keep_focus_anchor(&mut self, index: Option<usize>, link_focus: u64) {
+        self.input.focused_index = index;
+        self.input.focus_start_index = None;
         let anchor = index.map_or(0, |index| self.solver.find_layer_anchor_id(index));
         let held_link = anchor == link_focus || anchor == self.input.link_anchor_id;
         self.input.link_anchor_id = if anchor != 0 && held_link { anchor } else { 0 };

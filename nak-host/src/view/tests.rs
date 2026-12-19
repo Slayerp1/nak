@@ -46,8 +46,8 @@ use crate::sandbox::test_support::{
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
 use bytemuck::Pod;
 use nak_abi::element::{
-    CONTAINER_COL, CONTAINER_ROW, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
-    LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, ROLE_LINK, UiElement,
+    CONTAINER_COL, CONTAINER_ROW, DISABLED_ID, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y,
+    LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, ROLE_LINK, UiElement,
 };
 use nak_abi::encode_pubkey_hex;
 use nak_abi::frame::{
@@ -3387,6 +3387,65 @@ fn rings_past_a_full_slot_count_as_dropped() {
         solve_into(&mut view, without_rings + 1),
         (without_rings + 1, emitted - without_rings - 1)
     );
+}
+
+// Catches a control the frame disables or drops that sends the next Tab back to the first control and Shift+Tab to the
+// last one, and a place for Tab that a press, a focus that moves or a new path keeps.
+#[test]
+fn tab_moves_on_from_where_a_disabled_or_dropped_control_sat() {
+    let ids = ["one", "two", "three", "four"].map(nak_ui::id);
+    let [one, two, three, four] = ids;
+    let write = |view: &mut View, buttons: &[u64]| {
+        capture_host_frame(&mut view.solver, |ui| {
+            ui.container(Style::new().col(), |ui| {
+                for &id in buttons {
+                    let button = ui.style_button(id, Variant::Secondary);
+                    ui.text(button, "Go");
+                }
+            });
+        });
+        view.has_unsolved_frame = true;
+    };
+    let steps = |view: &View| {
+        [false, true].map(|is_backward| {
+            (view.solver).find_next_focus_from(view.focused_id(), view.focus_start_index(), is_backward)
+        })
+    };
+    let mut view = open_routed_guest();
+    for (pressed, next_frame) in [(two, [one, DISABLED_ID, three, four]), (three, [one, two, four, 0])] {
+        write(&mut view, &ids);
+        view.set_keyboard_focus(pressed);
+        assert_eq!(view.focus_start_index(), None);
+        let frame: Vec<u64> = next_frame.into_iter().filter(|&id| id != 0).collect();
+        write(&mut view, &frame);
+        view.update_keyboard_focus(false);
+        assert_eq!(view.focused_id(), 0);
+        assert!(view.focus_start_index().is_some());
+        let after = if pressed == two { [three, one] } else { [four, two] };
+        assert_eq!(steps(&view), after.map(Some));
+        // A frame that does not bring the focus back keeps the place
+        view.update_keyboard_focus(false);
+        assert_eq!(steps(&view), after.map(Some));
+    }
+    assert_eq!(steps(&view), [Some(four), Some(two)]);
+    view.set_keyboard_focus(0);
+    assert_eq!(steps(&view), [Some(one), Some(four)]);
+
+    write(&mut view, &ids);
+    view.show_keyboard_focus(two);
+    write(&mut view, &[one, DISABLED_ID, three, four]);
+    view.update_keyboard_focus(false);
+    assert!(view.focus_start_index().is_some());
+    view.show_keyboard_focus(four);
+    assert_eq!(view.focus_start_index(), None);
+
+    view.set_keyboard_focus(three);
+    write(&mut view, &[one, two, DISABLED_ID, four]);
+    view.update_keyboard_focus(false);
+    assert!(view.focus_start_index().is_some());
+    move_routed_guest(&mut view, "/second", HistoryWrite::Push);
+    assert_eq!(view.focus_start_index(), None);
+    assert_eq!(steps(&view), [Some(one), Some(four)]);
 }
 
 // Catches a guest that stops running and keeps the keyboard focus and the ring of a control in its frozen frame, and a

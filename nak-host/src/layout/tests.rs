@@ -2312,6 +2312,69 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     assert_eq!(find_focus_ring(&solver, 4, outside), None);
 }
 
+// Catches a Tab from where a disabled or dropped control sat that starts over at the first stop, a Shift+Tab that does
+// not stop before that place, a place past the last stop that does not wrap, and a place behind an open modal that
+// the Tab still follows.
+#[test]
+fn tab_moves_on_from_the_place_of_a_control_the_frame_disabled_or_dropped() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let element = |id, role| UiElement {
+        id,
+        parent_index: 0,
+        role,
+        width: 40,
+        height: 20,
+        ..Default::default()
+    };
+    let root = UiElement {
+        parent_index: u32::MAX,
+        height: 600,
+        ..element(1, 0)
+    };
+    let disabled = [
+        root,
+        element(2, ROLE_BUTTON),
+        element(3, ROLE_BUTTON),
+        element(DISABLED_ID, ROLE_BUTTON),
+        element(5, ROLE_BUTTON),
+        element(6, ROLE_BUTTON),
+    ];
+    arena.capture(&mut solver, &disabled, 0).unwrap();
+    let steps = |solver: &LayoutSolver, start| {
+        [false, true].map(|is_backward| solver.find_next_focus_from(0, start, is_backward))
+    };
+    assert_eq!(steps(&solver, Some(3)), [Some(5), Some(3)]);
+    assert_eq!(steps(&solver, None), [Some(2), Some(6)]);
+    assert_eq!(steps(&solver, Some(1)), [Some(2), Some(6)]);
+    assert_eq!(steps(&solver, Some(6)), [Some(2), Some(6)]);
+    // A focus that a stop holds moves on from that stop, whatever the place
+    assert_eq!(solver.find_next_focus_from(5, Some(1), false), Some(6));
+
+    let dropped = [
+        root,
+        element(2, ROLE_BUTTON),
+        element(3, ROLE_BUTTON),
+        element(5, ROLE_BUTTON),
+        element(6, ROLE_BUTTON),
+    ];
+    arena.capture(&mut solver, &dropped, 0).unwrap();
+    assert_eq!(steps(&solver, Some(3)), [Some(5), Some(3)]);
+
+    let mut with_modal = disabled.to_vec();
+    with_modal.extend([
+        element(7, ROLE_DIALOG),
+        element(8, ROLE_BUTTON),
+        element(9, ROLE_BUTTON),
+    ]);
+    with_modal[6].a11y_flags = A11Y_MODAL;
+    with_modal[7].parent_index = 6;
+    with_modal[8].parent_index = 6;
+    arena.capture(&mut solver, &with_modal, 0).unwrap();
+    assert_eq!(steps(&solver, Some(3)), [Some(8), Some(9)]);
+    assert_eq!(steps(&solver, Some(8)), [Some(9), Some(8)]);
+}
+
 // Catches a radio group that gets more than one Tab stop, drops a focused-but-not-yet-toggled radio back to the start of
 // the page on Tab, hides non-radio focusables inside a group or standalone radios outside one, leaks across nested groups
 // or modals, or fails to wrap arrow stepping across nested rows and disabled radios.

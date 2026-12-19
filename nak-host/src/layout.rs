@@ -2176,6 +2176,15 @@ impl LayoutSolver {
     /// for each id, one stop per `ROLE_RADIO_GROUP`, the first or the last one when `focused_id` is 0 or outside the
     /// scope, and `None` when the scope does not contain any.
     pub fn find_next_focus(&self, focused_id: u64, is_backward: bool) -> Option<u64> {
+        self.find_next_focus_from(focused_id, None, is_backward)
+    }
+
+    /// As `find_next_focus`, but when `focused_id` is not a stop and `start_index` lies inside the focus scope, `Tab`
+    /// moves to the first stop at or after `start_index` and `Shift+Tab` to the last stop before it, as from the
+    /// sequential focus navigation starting point of HTML, wrapping to the first or the last stop when none is there.
+    pub fn find_next_focus_from(&self, focused_id: u64, start_index: Option<usize>, is_backward: bool) -> Option<u64> {
+        let scope = self.calculate_focus_scope();
+        let start_index = start_index.filter(|start| scope.contains(start));
         let focusables = self.collect_focusables();
         let mut group_stops: HashMap<usize, (u8, u64)> = HashMap::new();
         for stop in &focusables {
@@ -2199,23 +2208,28 @@ impl LayoutSolver {
                 Some(_) => {}
             }
         }
-        let stops: Vec<u64> = focusables
+        let stops: Vec<(u64, usize)> = focusables
             .into_iter()
             .filter(|stop| {
                 stop.radio_group
                     .is_none_or(|group| group_stops.get(&group).is_some_and(|&(_, stop_id)| stop_id == stop.id))
             })
-            .map(|stop| stop.id)
+            .map(|stop| (stop.id, stop.index))
             .collect();
         let count = stops.len();
-        let position = stops.iter().position(|&id| id == focused_id);
+        let position = stops.iter().position(|&(id, _)| id == focused_id);
+        let after_start = |start: usize| stops.iter().position(|&(_, index)| index >= start);
+        let before_start = |start: usize| stops.iter().rposition(|&(_, index)| index < start);
         let next = match (position, is_backward) {
-            (None, false) => 0,
-            (None, true) => count.checked_sub(1)?,
+            (None, false) => start_index.and_then(after_start).unwrap_or(0),
+            (None, true) => match start_index.and_then(before_start) {
+                Some(next) => next,
+                None => count.checked_sub(1)?,
+            },
             (Some(position), false) => (position + 1) % count,
             (Some(position), true) => (position + count - 1) % count,
         };
-        stops.get(next).copied()
+        stops.get(next).map(|&(id, _)| id)
     }
 
     /// The index of the first element `id` inside the focus scope that takes the focus, outside the top layers the last
@@ -2267,6 +2281,7 @@ impl LayoutSolver {
                 is_radio(element).then(|| find_nearest_ancestor_role(elements, scope.start, index, ROLE_RADIO_GROUP));
             stops.push(FocusableStop {
                 id: element.id,
+                index,
                 radio_group: radio_group.flatten(),
                 is_toggled: (element.a11y_flags & A11Y_TOGGLED) != 0,
             });
@@ -9123,6 +9138,7 @@ const fn is_fit_content_box(flags: u32) -> bool {
 
 struct FocusableStop {
     id: u64,
+    index: usize,
     radio_group: Option<usize>,
     is_toggled: bool,
 }

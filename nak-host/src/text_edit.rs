@@ -288,6 +288,14 @@ impl TextEdit {
         }
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.history.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.history.redo.is_empty()
+    }
+
     pub fn has_history(&self) -> bool {
         !self.history.undo.is_empty() || !self.history.redo.is_empty()
     }

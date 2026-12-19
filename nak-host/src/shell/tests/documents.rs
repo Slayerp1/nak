@@ -76,11 +76,11 @@ fn enter_on_the_bar_back_and_a_copied_view_stay_on_the_document() {
     assert!(shell.view(0).find_step(-1).is_none());
 
     let serial = shell.view(0).serial();
-    shell.follow_link_target(0, Ok("/b.md".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/b.md".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "page b");
     assert_eq!(shell.view(0).serial(), serial);
     let unopened = "This file does not exist, or nak cannot open it.";
-    shell.follow_link_target(0, Ok("/gone.md".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/gone.md".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, unopened);
     shell.navigate(0, Navigation::Back, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "page b");
@@ -255,7 +255,7 @@ fn single_document_link_opens_sibling_app_without_origin() {
     let solver = shell.view(0).solver();
     let link = (0..solver.elements().len()).find_map(|index| solver.find_link(index));
     let target = link.unwrap().map(str::to_owned);
-    shell.follow_link_target(0, target, false, 1280, 800);
+    shell.follow_link_target(0, target, LinkOpening::Here, 1280, 800);
     let guest = shell.view(0).guest().unwrap();
     let route = "/?level=2".to_owned();
     assert_eq!(guest.address(), &GuestAddress::File { path, route });

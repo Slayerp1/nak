@@ -67,7 +67,7 @@ fn a_site_holds_exactly_the_files_that_the_links_of_its_pages_open_in_the_viewer
             .find_map(|index| solver.find_link(index));
         let target = target.map(|target| target.unwrap().to_owned());
         let is_open = target.is_some_and(|target| {
-            shell.follow_link_target(0, Ok(target), false, 1280, 800);
+            shell.follow_link_target(0, Ok(target), LinkOpening::Here, 1280, 800);
             let is_settled = |text: &str| ["a page", "another page", "the file of a name", MISSING].contains(&text);
             wait_until(&mut shell, &mut FrameBuffers::new(), link, is_settled);
             let route = read_route(&shell);
@@ -119,7 +119,7 @@ fn a_served_site_shows_its_home_once_and_the_pages_of_its_backend_with_their_que
     let mut shell = open("/");
     wait_for_text(&mut shell, &mut buffers, "near");
     assert!(has_link(&shell, "/guide/near.md"));
-    shell.follow_link_target(0, Ok("/guide/home.md#part".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/guide/home.md#part".to_owned()), LinkOpening::Here, 1280, 800);
     let give_up = Instant::now() + LOAD_WAIT;
     while read_route(&shell) != "/#part" {
         assert!(Instant::now() < give_up, "a link to the home ends at its one route");
@@ -128,7 +128,7 @@ fn a_served_site_shows_its_home_once_and_the_pages_of_its_backend_with_their_que
         thread::sleep(LOAD_POLL_WAIT);
     }
     assert_eq!(collect_paths(&shell), ["/", "/.nakidx", "/SUMMARY.md"]);
-    shell.follow_link_target(0, Ok("/posts?page=2".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/posts?page=2".to_owned()), LinkOpening::Here, 1280, 800);
     for mut shell in [shell, open("/posts?page=2")] {
         wait_for_text(&mut shell, &mut buffers, "page 2 and ");
         assert!(has_text(&shell, "Posts") && has_link(&shell, "/posts/1"));
@@ -162,7 +162,7 @@ fn a_menu_that_starts_at_a_backend_keeps_its_home_apart_from_a_readme() {
         ("/index.md", "the old home", &[]),
         ("/", "the live home", &[0]),
     ] {
-        shell.follow_link_target(0, Ok(route.to_owned()), false, 1280, 800);
+        shell.follow_link_target(0, Ok(route.to_owned()), LinkOpening::Here, 1280, 800);
         wait_for_text(&mut shell, &mut buffers, text);
         buffers.draw(&mut shell);
         assert_eq!(read_route(&shell), route);
@@ -198,13 +198,13 @@ fn a_home_or_a_page_found_under_another_name_opens_once_with_its_row_marked() {
             if input == &site {
                 assert_eq!(requests, ["/", "/SUMMARY.md"]);
             }
-            shell.follow_link_target(0, Ok("#part".to_owned()), false, 1280, 800);
+            shell.follow_link_target(0, Ok("#part".to_owned()), LinkOpening::Here, 1280, 800);
             buffers.draw(&mut shell);
             assert_eq!(
                 (read_route(&shell), collect_paths(&shell)),
                 ("/#part".to_owned(), requests)
             );
-            shell.follow_link_target(0, Ok("/guide/README.md".to_owned()), false, 1280, 800);
+            shell.follow_link_target(0, Ok("/guide/README.md".to_owned()), LinkOpening::Here, 1280, 800);
             wait_for_text(&mut shell, &mut buffers, "the near page");
             buffers.draw(&mut shell);
             assert_eq!(read_route(&shell), "/guide/README.md");
@@ -214,7 +214,7 @@ fn a_home_or_a_page_found_under_another_name_opens_once_with_its_row_marked() {
     let mut shell = open_home_of(&dir.path.join("site.nak"));
     let mut buffers = FrameBuffers::new();
     wait_for_text(&mut shell, &mut buffers, "the home");
-    shell.follow_link_target(0, Ok("/other?x=1".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/other?x=1".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "the other page");
     buffers.draw(&mut shell);
     assert_eq!(read_route(&shell), "/other.md?x=1");

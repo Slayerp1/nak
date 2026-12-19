@@ -748,6 +748,63 @@ fn a_right_press_opens_the_menu_at_the_pointer_and_shift_f10_the_menu_of_the_foc
     window.wait_for_line_where(is_menu_at([button[0], button[3]]));
 }
 
+// Catches a right press on selected text of a page that gives no menu of nak, and a Copy of that menu that leaves the
+// clipboard of Windows without the selected text
+#[cfg(windows)]
+#[test]
+#[ignore = "builds nak with the e2e-test feature and a guest and sends the mouse and the keys to its window, run by hand"]
+fn copy_in_the_menu_of_nak_puts_the_selected_text_of_the_page_on_the_clipboard_of_windows() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, VK_A, VK_CONTROL,
+    };
+
+    win_input::use_physical_pixels();
+    let root = Root::create("nak-menu-copy");
+    let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+    let nak = find_nak(&root.path, made.as_deref(), V1);
+    let pack = build_binary("nak-pack", None, &[]);
+    let key = root.path.join("publisher.key");
+    fs::write(&key, TEST_SEED).unwrap();
+    let image = pack_guest(&pack, &key, "guests", "context_menu", &root.path);
+    let mut command = Command::new(&nak);
+    command
+        .arg("--app")
+        .arg(&image)
+        .env("NAK_DATA_DIR", root.path.join("data"))
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "context_menu", command);
+    let [cell, copy] = [nak_sdk::id("cell"), nak_sdk::id("item_copy")];
+    let line = window.wait_for_line_where(|line| find_box(line, "targets", cell).is_some());
+    let cell = find_box(&line, "targets", cell).unwrap();
+    let _kept = KeptClipboard(run_powershell("Get-Clipboard -Raw", ""));
+    run_powershell("Set-Clipboard -Value 'Before the copy'", "");
+
+    focus_window(window.child.id());
+    win_input::send_keys(&[VK_CONTROL, VK_A]);
+    let [x, y] = find_screen_point(&window, [(cell[0] + cell[2]) / 2, cell[3] + 4]);
+    win_input::press_at(x, y, &[MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+    let line = window.wait_for_line_where(|line| find_box(line, "items", copy).is_some());
+    let item = find_box(&line, "items", copy).unwrap();
+    let [x, y] = find_screen_point(&window, [(item[0] + item[2]) / 2, (item[1] + item[3]) / 2]);
+    let lines_before = window.read_log().lines().count();
+    win_input::press_at(x, y, &[MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+    let started = Instant::now();
+    while !(window.read_log().lines().skip(lines_before))
+        .any(|line| line.starts_with("menus=") && find_box(line, "items", copy).is_none())
+    {
+        if let Ok(Some(status)) = window.child.try_wait() {
+            panic!("nak ended with {status}\n{}", window.read_log());
+        }
+        assert!(
+            started.elapsed() < WAIT_LIMIT,
+            "the menu of nak stayed open\n{}",
+            window.read_log()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(run_powershell("Get-Clipboard", "").contains("Card clicks"));
+}
+
 // Catches a game of Mines whose reveal, flag or win does not end in the window, and a name the best times do not show
 #[cfg(windows)]
 #[test]
@@ -1862,6 +1919,37 @@ fn click_box(window: &Window, line: &str, id: u64, buttons: [u32; 2]) {
     let [x, y, end_x, end_y] = find_box(line, "targets", id).expect("the window shows the tile");
     let [x, y] = find_screen_point(window, [(x + end_x) / 2, (y + end_y) / 2]);
     win_input::press_at(x, y, &buttons);
+}
+
+#[cfg(windows)]
+struct KeptClipboard(String);
+
+#[cfg(windows)]
+impl Drop for KeptClipboard {
+    fn drop(&mut self) {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Set-Clipboard -Value $env:NAK_E2E_CLIPBOARD",
+        ]);
+        _ = command
+            .env("NAK_E2E_CLIPBOARD", self.0.trim_end_matches(['\r', '\n']))
+            .status();
+    }
+}
+
+#[cfg(windows)]
+fn run_powershell(script: &str, value: &str) -> String {
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("NAK_E2E_CLIPBOARD", value)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{script} failed\n{stderr}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 #[cfg(windows)]

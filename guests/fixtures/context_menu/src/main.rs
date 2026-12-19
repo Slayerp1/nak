@@ -27,6 +27,8 @@ const RICH_ITEM: u64 = id("rich_item");
 const RICH_PART: u64 = id("rich_part");
 const LINK_ITEM: u64 = id("link_item");
 const MENU_LINK: u64 = id("menu_link");
+const PASSWORD_FIELD: u64 = id("password_field");
+const READ_ONLY_FIELD: u64 = id("read_only_field");
 const PAGE_OWNERS: [u64; 6] = [TITLE, INNER, UNDER, KEY_BUTTON, DECLARED_FIELD, HOLDER];
 const FIELD_BYTES: usize = 32;
 
@@ -38,6 +40,8 @@ struct App {
     item_press    : &'static str,
     row_text      : TextBuffer<FIELD_BYTES>,
     declared_text : TextBuffer<FIELD_BYTES>,
+    password_text : TextBuffer<FIELD_BYTES>,
+    fixed_text    : TextBuffer<FIELD_BYTES>,
     held_query    : Query,
     is_holding    : bool,
 }
@@ -117,6 +121,12 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
             ui.text(Style::new(), held);
             ui.text(Style::new(), app.item_press);
         });
+        ui.row(Style::new().gap(8), |ui| {
+            let password = ui.style_text_field(PASSWORD_FIELD).password();
+            ui.text_input(password, &mut app.password_text, "Password");
+            let fixed = ui.style_text_field(READ_ONLY_FIELD);
+            ui.text_input(fixed, &mut app.fixed_text, "Read only").read_only();
+        });
         for owner in PAGE_OWNERS {
             write_menu(frame, ui, owner);
         }
@@ -146,6 +156,8 @@ nak_main!(
         item_press: "No item pressed",
         row_text: TextBuffer::new(),
         declared_text: TextBuffer::new(),
+        password_text: TextBuffer::from_text("Secret"),
+        fixed_text: TextBuffer::from_text("Fixed text"),
         held_query: Query::new(),
         is_holding: false,
     },

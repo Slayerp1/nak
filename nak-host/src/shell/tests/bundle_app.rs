@@ -90,16 +90,16 @@ fn a_bundle_follows_its_routes_and_hands_web_and_mail_links_to_the_system() {
         route: route.to_owned(),
     };
     let read_address = |shell: &Shell| shell.view(0).guest().map(Guest::address).cloned();
-    shell.follow_link_target(0, Ok("/about".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/about".to_owned()), LinkOpening::Here, 1280, 800);
     buffers.draw(&mut shell);
     assert_eq!(read_address(&shell), Some(bundle("/about")));
     let serial = shell.view(0).serial();
-    for (target, in_background) in [
-        ("/gallery", true),
-        ("nak://example.org/app", false),
-        ("nak:/chat", false),
+    for (target, opening) in [
+        ("/gallery", LinkOpening::BackgroundTab),
+        ("nak://example.org/app", LinkOpening::Here),
+        ("nak:/chat", LinkOpening::Here),
     ] {
-        shell.follow_link_target(0, Ok(target.to_owned()), in_background, 1280, 800);
+        shell.follow_link_target(0, Ok(target.to_owned()), opening, 1280, 800);
         assert_eq!(shell.view(0).serial(), serial, "{target}");
         assert_eq!((shell.tabs.len(), shell.tab().views.len()), (1, 1), "{target}");
         assert!(shell.pending_external.is_none(), "{target}");
@@ -115,7 +115,7 @@ fn a_bundle_follows_its_routes_and_hands_web_and_mail_links_to_the_system() {
         "{lines:?}"
     );
     for url in ["https://example.org/page", "mailto:a@example.org"] {
-        shell.follow_link_target(0, Ok(url.to_owned()), false, 1280, 800);
+        shell.follow_link_target(0, Ok(url.to_owned()), LinkOpening::Here, 1280, 800);
         assert_eq!(
             shell.pending_external.take().map(|pending| pending.url),
             Some(url.to_owned())

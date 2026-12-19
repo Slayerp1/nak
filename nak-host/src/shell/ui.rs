@@ -47,6 +47,29 @@ pub(super) const OPEN_UPDATES: u64 = id("open_updates");
 pub(super) const OPEN_SEARCH_SETTINGS: u64 = id("open_search_settings");
 pub(super) const MENU_DEVTOOLS: u64 = id("menu_devtools");
 pub(super) const NEW_TAB: u64 = id("new_tab");
+pub(super) const NEW_TAB_BESIDE: u64 = id("new_tab_beside");
+pub(super) const CONTEXT_MENU_PANEL: u64 = id("context_menu_panel");
+pub(super) const ITEM_UNDO: u64 = id("item_undo");
+pub(super) const ITEM_REDO: u64 = id("item_redo");
+pub(super) const ITEM_CUT: u64 = id("item_cut");
+pub(super) const ITEM_COPY: u64 = id("item_copy");
+pub(super) const ITEM_PASTE: u64 = id("item_paste");
+pub(super) const ITEM_PASTE_AND_GO: u64 = id("item_paste_and_go");
+pub(super) const ITEM_SELECT_ALL: u64 = id("item_select_all");
+pub(super) const ITEM_OPEN_LINK_TAB: u64 = id("item_open_link_tab");
+pub(super) const ITEM_OPEN_LINK_VIEW: u64 = id("item_open_link_view");
+pub(super) const ITEM_COPY_LINK: u64 = id("item_copy_link");
+pub(super) const ITEM_BACK: u64 = id("item_back");
+pub(super) const ITEM_FORWARD: u64 = id("item_forward");
+pub(super) const ITEM_RELOAD: u64 = id("item_reload");
+pub(super) const ITEM_ORIGIN_KEY: u64 = id("item_origin_key");
+pub(super) const ITEM_NEW_TAB: u64 = id("item_new_tab");
+pub(super) const ITEM_RELOAD_TAB: u64 = id("item_reload_tab");
+pub(super) const ITEM_CLOSE_TAB: u64 = id("item_close_tab");
+pub(super) const ITEM_CLOSE_OTHERS: u64 = id("item_close_others");
+pub(super) const ITEM_CLOSE_LEFT: u64 = id("item_close_left");
+pub(super) const ITEM_CLOSE_RIGHT: u64 = id("item_close_right");
+pub(super) const MENU_LINE: MenuEntry = MenuEntry::new(0, "", true);
 pub(super) const NEW_VIEW: u64 = id("new_view");
 pub(super) const SPLIT: u64 = id("split");
 pub(super) const DEVTOOLS: u64 = id("devtools");
@@ -110,6 +133,25 @@ const BAR_STYLE: Style = Style::new()
     .pad_xy(BAR_PADDING_X, BAR_PADDING_Y)
     .gap(BAR_GAP);
 
+/// An item of a menu of nak opened by a right press, with the id `DISABLED_ID` where it does not apply and the keys of its
+/// shortcut, empty for none. The id 0 draws a line between groups.
+#[derive(Clone, Copy)]
+pub(super) struct MenuEntry {
+    pub(super) id: u64,
+    pub(super) label: &'static str,
+    pub(super) shortcut: &'static str,
+}
+
+impl MenuEntry {
+    pub(super) const fn new(id: u64, label: &'static str, applies: bool) -> Self {
+        Self {
+            id: if applies { id } else { DISABLED_ID },
+            label,
+            shortcut: "",
+        }
+    }
+}
+
 /// The whole text of a cut text of a View, the box inside its padding in device pixels cut to the View and placed from its
 /// top left corner, its font in device pixels and whether it wraps, which the shell writes in place over it.
 pub(super) struct CutTip {
@@ -144,6 +186,7 @@ pub(super) fn write_window_bar(
     has_settings_warning: bool,
     has_update_dot: bool,
     menu_visible: bool,
+    tab_menu: Option<(u32, &[MenuEntry])>,
     shows_tab_dots: bool,
     tooltips: &mut BarTips,
     scale_permille: u16,
@@ -188,14 +231,15 @@ pub(super) fn write_window_bar(
                     is_active,
                     dot_colors,
                 );
+                if let Some((_, items)) = tab_menu.filter(|&(serial, _)| serial == tab.serial) {
+                    ui.dropdown(CONTEXT_MENU_PANEL, |ui| write_menu_entries(ui, items));
+                }
                 write_tooltip(ui, tooltips, anchor, tab_id, || format_tab_tooltip(tab));
             }
         });
         let anchor = ui.element_count();
         ui.icon_button(NEW_TAB, icon::PLUS, Variant::Ghost);
-        write_tooltip(ui, tooltips, anchor, NEW_TAB, || {
-            format_action_tooltip("New tab", ShellAction::NewTab)
-        });
+        write_tooltip(ui, tooltips, anchor, NEW_TAB, || "New tab".into());
         ui.spacer();
         if has_capture {
             ui.badge(CAPTURE_HINT, Tone::Info);
@@ -226,6 +270,10 @@ pub(super) fn write_window_bar(
             format_action_tooltip("DevTools", ShellAction::DevTools)
         });
     });
+}
+
+pub(super) fn write_context_menu(ui: &mut Ui<&mut LayoutSolver>, items: &[MenuEntry]) {
+    ui.context_menu(CONTEXT_MENU_PANEL, |ui| write_menu_entries(ui, items));
 }
 
 pub(super) fn write_cells(
@@ -844,6 +892,29 @@ fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool, has_up
         write_menu_item(ui, OPEN_LICENSES, icon_text(icon::LICENSES), "Licenses", false);
         write_menu_item(ui, MENU_DEVTOOLS, icon_text(icon::DEVTOOLS), "DevTools", false);
     });
+}
+
+fn write_menu_entries(ui: &mut Ui<&mut LayoutSolver>, items: &[MenuEntry]) {
+    let palette = ui.palette;
+    for item in items {
+        if item.id == 0 {
+            ui.separator();
+        } else if item.shortcut.is_empty() {
+            ui.menu_item(item.id, item.label);
+        } else {
+            let row = ui.style_menu_item(item.id).gap(MENU_ICON_GAP);
+            ui.container(row, |ui| {
+                ui.text(
+                    Style::new().expand_w().font_size(MENU_FONT_PX).text_color(palette.text),
+                    item.label,
+                );
+                ui.text(
+                    Style::new().font_size(MENU_FONT_PX).text_color(palette.text_muted),
+                    item.shortcut,
+                );
+            });
+        }
+    }
 }
 
 // An icon of the Host past `nak_abi::icon` has no `icon_text`, so the item takes the text of its icon

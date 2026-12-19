@@ -351,6 +351,11 @@ impl LayoutSolver {
         })
     }
 
+    /// The id of the top layer that holds the element `index`, that of the root outside any layer.
+    pub fn find_layer_id(&self, index: usize) -> u64 {
+        self.frame.elements()[self.find_enclosing_layer(index)].id
+    }
+
     /// The id of the anchor of the innermost top layer of the placement 5 that holds the element `index`, or 0 when no such
     /// layer holds it.
     pub fn find_layer_anchor_id(&self, index: usize) -> u64 {

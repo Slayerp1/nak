@@ -4429,7 +4429,7 @@ impl GuestAddress {
         }
     }
 
-    fn format(&self) -> Cow<'_, str> {
+    pub(crate) fn format(&self) -> Cow<'_, str> {
         match self {
             Self::File { path, .. } | Self::Folder { folder: path, .. } => path.to_string_lossy(),
             Self::Document { folder, route } => Cow::Owned(format_document_path(folder, route)),

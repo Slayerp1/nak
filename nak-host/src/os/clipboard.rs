@@ -1,8 +1,8 @@
 //! Host operating system boundary for the clipboard.
 //! Wraps the native clipboard on Windows and the X11 CLIPBOARD selection on Linux, which a separate thread serves to
-//! other programs. A test build keeps a written text in its thread and does not reach the clipboard of the system.
+//! other programs. A test build keeps a written text in its thread, reads it from there and does not reach the
+//! clipboard of the system.
 
-pub use os::read_clipboard;
 #[cfg(test)]
 pub use test_clipboard::take_copied_text;
 
@@ -13,6 +13,14 @@ pub fn write_clipboard(text: &str) {
     } else {
         os::write_clipboard(text);
     }
+}
+
+pub fn read_clipboard() -> Option<String> {
+    if cfg!(test) {
+        #[cfg(test)]
+        return test_clipboard::read_clipboard();
+    }
+    os::read_clipboard()
 }
 
 #[cfg(windows)]
@@ -293,6 +301,10 @@ mod test_clipboard {
 
     pub fn write_clipboard(text: &str) {
         COPIED_TEXT.set(Some(text.to_owned()));
+    }
+
+    pub fn read_clipboard() -> Option<String> {
+        COPIED_TEXT.with_borrow(Clone::clone)
     }
 
     pub fn take_copied_text() -> Option<String> {

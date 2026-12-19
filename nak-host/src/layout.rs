@@ -56,7 +56,7 @@ use nak_abi::element::{
     PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX,
     ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
     ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words,
-    count_ext_words_before, count_first_mask_words, read_link_block, read_mask2,
+    count_ext_words_before, count_first_mask_words, read_label_block, read_link_block, read_mask2,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
@@ -131,9 +131,7 @@ const REFUSED_OPTIONAL_BITS: u32 = PLACEMENT_MASK | LAYOUT_EXPAND_W | LAYOUT_WID
 // The bits of a node whose width a compaction of its children does not change, where the marks of an optional element stop
 const COMPACT_BOUNDARY_BITS: u32 =
     LAYOUT_WIDTH_PERMILLE | LAYOUT_EXPAND_W | LAYOUT_SCROLL_X | LAYOUT_HOST_VIRTUAL | LEAF_KIND_MASK | OVERLAY;
-// The bits of `a11y_flags` this Host refuses, the reserved bits and `A11Y_READ_ONLY`, since a text input of this Host
-// takes edits
-const UNSUPPORTED_A11Y_BITS: u16 = !A11Y_KNOWN_BITS | A11Y_READ_ONLY;
+const UNSUPPORTED_A11Y_BITS: u16 = !A11Y_KNOWN_BITS;
 // The bits of an element that Pass 0 handles out of the loop of the texts, a leaf kind, a scroll, the stick to the bottom,
 // a sticky axis, which a top layer sets too, and `LAYOUT_OPTIONAL`
 const MARKED_ELEMENT_BITS: u32 = LEAF_KIND_MASK | SCROLL_BITS | LAYOUT_STICK_TO_BOTTOM | STICKY_BITS | LAYOUT_OPTIONAL;
@@ -773,7 +771,6 @@ impl LayoutError {
 pub enum TextInputRefusal {
     SharedId { other: u32 },
     IdZero,
-    IdDisabled,
     PasswordWraps,
     Unaligned { address: u32 },
     CapacityZero,
@@ -793,10 +790,6 @@ impl TextInputRefusal {
             Self::IdZero => write!(
                 f,
                 "text input element {index} has the id 0, which cannot take the focus"
-            ),
-            Self::IdDisabled => write!(
-                f,
-                "text input element {index} has the id DISABLED_ID, which cannot take the focus"
             ),
             Self::PasswordWraps => write!(
                 f,
@@ -853,6 +846,7 @@ pub enum ExtRefusal {
     KeepsScrollOnRoot,
     KeepsScrollOnOtherElement,
     LinkFlags(u32),
+    LabelTargetZero,
     ImageOnOtherElement,
     VirtualOnRoot,
     VirtualOnOtherContainer,
@@ -1006,6 +1000,10 @@ impl ExtRefusal {
             Self::LinkFlags(flags) => write!(
                 f,
                 "the link block of element {index} has the flags {flags:#06x}, which are reserved"
+            ),
+            Self::LabelTargetZero => write!(
+                f,
+                "the label block of element {index} names the id 0, which no control has"
             ),
             Self::ImageOnOtherElement => write!(
                 f,
@@ -1237,6 +1235,7 @@ pub struct TextInput {
     pub capacity     : u32,
     pub is_multiline : bool,
     pub is_masked    : bool,
+    pub is_read_only : bool,
     pub text_start   : u32,
     pub text_len     : u32,
 }
@@ -2799,6 +2798,15 @@ impl LayoutSolver {
         })
     }
 
+    /// The index of the first element of the frame with the id that the label block of the element at `index` names.
+    pub fn find_label_target(&self, index: usize) -> Option<usize> {
+        let elements = self.frame.elements();
+        let ext_index = elements[index].ext_index.checked_sub(1)?;
+        let [low, high] = read_label_block(&self.frame.ext_words[ext_index as usize..])?;
+        let id = u64::from(low) | u64::from(high) << 32;
+        elements.iter().position(|element| element.id == id)
+    }
+
     pub fn find_link_at(&self, pointer_x: i32, pointer_y: i32) -> Option<(usize, Result<&str, TargetError>)> {
         let index = self.find_hot_index(pointer_x, pointer_y)?;
         Some((index, self.find_link(index)?))
@@ -2841,8 +2849,10 @@ impl LayoutSolver {
     }
 
     pub fn is_text_input_at(&self, pointer_x: i32, pointer_y: i32) -> bool {
-        self.find_hot_index(pointer_x, pointer_y)
-            .is_some_and(|index| is_text_input(self.frame.elements()[index].layout_flags))
+        self.find_hot_index(pointer_x, pointer_y).is_some_and(|index| {
+            let element = &self.frame.elements()[index];
+            is_text_input(element.layout_flags) && element.id != DISABLED_ID
+        })
     }
 
     /// Nearest non-auto `CURSOR_*` hint on the element under the pointer or its ancestors. A `DISABLED_ID` element gives its
@@ -7008,6 +7018,7 @@ impl HostSink for &mut LayoutSolver {
             capacity,
             is_multiline: (element.layout_flags & LAYOUT_TEXT_WRAP) != 0,
             is_masked: false,
+            is_read_only: false,
             text_start: element.text_offset,
             text_len: element.text_len,
         });
@@ -8037,8 +8048,7 @@ impl Pass0Visitor<'_> {
             });
         }
         if leaf_kind == TEXT_INPUT_LEAF {
-            let is_masked = (a11y_flags & A11Y_PASSWORD) != 0;
-            let kept_len = self.capture_text_input(arena, index, id, offset, len, flags, is_masked)?;
+            let kept_len = self.capture_text_input(arena, index, id, offset, len, flags, a11y_flags)?;
             return Ok(Some(CapturedLeaf {
                 text_len: kept_len,
                 host_flags: layer_bit,
@@ -8249,12 +8259,13 @@ impl Pass0Visitor<'_> {
         address: u32,
         capacity: u32,
         flags: u32,
-        is_masked: bool,
+        a11y_flags: u16,
     ) -> Result<u32, LayoutError> {
         let is_multiline = (flags & LAYOUT_TEXT_WRAP) != 0;
+        let is_masked = (a11y_flags & A11Y_PASSWORD) != 0;
         let text_bytes = &mut *self.text_bytes;
         let start = text_bytes.len();
-        let copied = if is_text_input_id(id) && !(is_masked && is_multiline) {
+        let copied = if id != 0 && !(is_masked && is_multiline) {
             arena.append_text_input(address, capacity, MAX_TEXT_BYTES, text_bytes)
         } else {
             Err(AppendError::InvalidRange)
@@ -8280,16 +8291,20 @@ impl Pass0Visitor<'_> {
         }
         self.has_invalid_text |= !is_valid;
         let text_len = text_bytes.len() - start;
-        self.text_inputs.push(TextInput {
-            id,
-            index,
-            guest_len,
-            capacity,
-            is_multiline,
-            is_masked,
-            text_start: start as u32,
-            text_len: text_len as u32,
-        });
+        // A disabled field is drawn and does not take the focus, so any number of them share the id
+        if id != DISABLED_ID {
+            self.text_inputs.push(TextInput {
+                id,
+                index,
+                guest_len,
+                capacity,
+                is_multiline,
+                is_masked,
+                is_read_only: (a11y_flags & A11Y_READ_ONLY) != 0,
+                text_start: start as u32,
+                text_len: text_len as u32,
+            });
+        }
         if !is_masked || !is_valid {
             return Ok(text_len as u32);
         }
@@ -8449,6 +8464,9 @@ fn check_layout_record(
         }
         if (mask2 & !EXT_MORE_BITS) != 0 {
             return Err(ExtRefusal::UnknownMask2(mask2));
+        }
+        if read_label_block(record) == Some([0, 0]) {
+            return Err(ExtRefusal::LabelTargetZero);
         }
     }
     let cursor = (mask & EXT_CURSOR_MASK) >> EXT_CURSOR_SHIFT;
@@ -9095,9 +9113,6 @@ fn find_text_input_refusal(
 ) -> TextInputRefusal {
     if id == 0 {
         return TextInputRefusal::IdZero;
-    }
-    if id == DISABLED_ID {
-        return TextInputRefusal::IdDisabled;
     }
     if wraps_password {
         return TextInputRefusal::PasswordWraps;

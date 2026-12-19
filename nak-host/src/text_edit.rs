@@ -30,6 +30,7 @@ pub struct TextEdit {
     max_bytes     : usize,
     is_multiline  : bool,
     is_masked     : bool,
+    is_read_only  : bool,
     has_changed   : bool,
     preedit       : String,
     history       : History,
@@ -51,6 +52,7 @@ impl TextEdit {
             max_bytes,
             is_multiline,
             is_masked,
+            is_read_only: false,
             has_changed: false,
             preedit: String::new(),
             history: History::default(),
@@ -84,6 +86,20 @@ impl TextEdit {
 
     pub fn is_masked(&self) -> bool {
         self.is_masked
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.is_read_only
+    }
+
+    /// A read only field keeps its text through every key, paste and IME event, and drops its composition and its undo
+    /// edits, so an undo does not change it either.
+    pub fn set_read_only(&mut self, is_read_only: bool) {
+        self.is_read_only = is_read_only;
+        if is_read_only {
+            self.preedit.clear();
+            self.history = History::default();
+        }
     }
 
     /// The field as the solver lays it out, with the caret and the anchor as bytes of the text it draws.
@@ -284,6 +300,7 @@ impl TextEdit {
 
     pub fn apply_ime(&mut self, ime: &Ime) -> bool {
         match ime {
+            Ime::Preedit(..) | Ime::Commit(..) if self.is_read_only => return false,
             Ime::Preedit(..) if self.is_masked => return false,
             Ime::Preedit(text, _) => self.preedit.replace_range(.., text),
             Ime::Commit(text) => {
@@ -458,6 +475,9 @@ impl TextEdit {
     }
 
     fn replace(&mut self, range: Range<usize>, typed: &str, kind: Option<EditKind>) {
+        if self.is_read_only {
+            return;
+        }
         if !range.is_empty() || !typed.is_empty() {
             let edit = Edit {
                 start: range.start,

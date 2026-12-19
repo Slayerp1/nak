@@ -1326,7 +1326,9 @@ impl Shell {
                     // the element under the pointer in that frame
                     self.solve_view_hit_test(index);
                     let had_events = self.view(index).has_unsent_events();
-                    let delivers = self.dismiss_layers_on_press(index);
+                    let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+                    let hot_index = self.view(index).solver().find_hot_index(pointer_x, pointer_y);
+                    let delivers = self.dismiss_layers_on_press(index, hot_index);
                     let has_dismissed = !had_events && self.view(index).has_unsent_events();
                     let sent = delivers && self.send_pointer_button(index, button, true);
                     sent || has_dismissed || is_activated
@@ -1437,7 +1439,8 @@ impl Shell {
         self.edit_focused_text(|edit| edit.apply_ime(ime)) || released
     }
 
-    /// The field the IME writes into, which a password field never is, as Chrome and Firefox close the IME for a password.
+    /// The field the IME writes into. A password field and a read only field do not take the IME, as Chrome and Firefox
+    /// close it for a password.
     pub fn find_ime_focus(&self) -> Option<ImeFocus> {
         let tab = self.tab();
         let field_id = match &self.mode {
@@ -1445,7 +1448,7 @@ impl Shell {
             Mode::Captured(_) => return None,
             Mode::Idle | Mode::Dragging(_) => {
                 let field = tab.active_view().input.field_edit.as_ref()?;
-                if field.edit.is_masked() {
+                if field.edit.is_masked() || field.edit.is_read_only() {
                     return None;
                 }
                 field.id
@@ -3611,13 +3614,29 @@ impl Shell {
             let view = self.view_mut(index);
             let ids = view.collect_pointer_scroll_ids(pointer_x, pointer_y);
             view.input.key_scroll_id = ids.first().copied();
-            let clicked_id = self.view(index).find_hot_id(pointer_x, pointer_y);
+            let solver = self.view(index).solver();
+            let hot_index = solver.find_hot_index(pointer_x, pointer_y);
+            let clicked_id = hot_index.map_or(0, |hot| solver.elements()[hot].id);
+            // A press on a label acts on its control, and closes the top layers as a press on the control does
+            let target = hot_index.and_then(|hot| solver.find_label_target(hot));
             // A disabled control takes the press once the View is active, so no click, no pressed paint, no
             // change of focus and no new selection follow, as for a press that only closes top layers or
             // that a modal layer takes
-            if !self.dismiss_layers_on_press(index) || clicked_id == DISABLED_ID {
+            if !self.dismiss_layers_on_press(index, target.or(hot_index)) || clicked_id == DISABLED_ID {
                 return;
             }
+            // A field and a slider take the focus as Tab gives it, since a click would place a caret or move a thumb to the
+            // pointer on the label
+            let solver = self.view(index).solver();
+            let clicked_id = match target.map(|target| solver.elements()[target]) {
+                None => clicked_id,
+                Some(target) if target.id == DISABLED_ID => return,
+                Some(target) if target.role == ROLE_SLIDER || solver.find_text_input(target.id).is_some() => {
+                    self.focus_label_target(index, target.id);
+                    return;
+                }
+                Some(target) => target.id,
+            };
             if self.view(index).is_settings_page()
                 && let Some(dragged) = self.find_dragged_zoom(index, clicked_id)
             {
@@ -3685,19 +3704,7 @@ impl Shell {
             view.input.pressed_id = clicked_id;
             let focused_id = view.input.field_edit.as_ref().map_or(0, |field| field.id);
             if focused_id != clicked_id {
-                // @INVARIANT Leaving an edited field renders a new frame and clears the solve again, so the
-                // pane solves with no field in focus before the pressed field takes the focus and keeps
-                // the scroll it was drawn with
-                self.focus_field(index, 0);
-                self.solve_view_hit_test(index);
-                self.view_mut(index).focus_field(clicked_id);
-                // The page that hides the placeholder of the pressed field solves before the caret is placed in it
-                if self.rebuild_host_page(index) {
-                    self.solve_view_hit_test(index);
-                }
-                if self.view(index).input.field_edit.is_some() {
-                    self.release_held_keys();
-                }
+                self.focus_pressed_field(index, clicked_id);
             }
             let focus_id = self.find_press_focus(index, clicked_id);
             let view = self.view_mut(index);
@@ -3725,6 +3732,32 @@ impl Shell {
             }
         }
         self.select_text_to_pointer(view_index, unit, None);
+    }
+
+    // @INVARIANT Leaving an edited field renders a new frame and clears the solve again, so the pane solves with no field
+    // in focus before the pressed field takes the focus and keeps the scroll it was drawn with
+    fn focus_pressed_field(&mut self, index: usize, id: u64) {
+        self.focus_field(index, 0);
+        self.solve_view_hit_test(index);
+        self.view_mut(index).focus_field(id);
+        // The page that hides the placeholder of the pressed field solves before the caret is placed in it
+        if self.rebuild_host_page(index) {
+            self.solve_view_hit_test(index);
+        }
+        if self.view(index).input.field_edit.is_some() {
+            self.release_held_keys();
+        }
+    }
+
+    // A field that has the focus already selects all of its text again, as a focus by Tab does
+    fn focus_label_target(&mut self, index: usize, id: u64) {
+        let field = self.view_mut(index).input.field_edit.as_mut();
+        match field.filter(|field| field.id == id) {
+            Some(field) => field.edit.select_all(),
+            None => self.focus_pressed_field(index, id),
+        }
+        let focus_id = self.find_press_focus(index, id);
+        self.view_mut(index).set_keyboard_focus(focus_id);
     }
 
     fn capture_view(&mut self, index: usize) {
@@ -5085,13 +5118,11 @@ impl Shell {
         self.view_mut(index).input.tooltips.track(trigger, Instant::now());
     }
 
-    // Closes the top layers of the View `index` that a press at the pointer closes, and returns whether the press reaches
-    // the element under it. A field or a focus inside a closed layer leaves it first, so its edit goes out with the close
-    fn dismiss_layers_on_press(&mut self, index: usize) -> bool {
-        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
-        let solver = self.view(index).solver();
-        let hot_index = solver.find_hot_index(pointer_x, pointer_y);
-        let PressDismissals { layers, delivers } = solver.find_press_dismissals(hot_index);
+    // Closes the top layers of the View `index` that a press on the element at `hot_index` closes, and returns whether the
+    // press reaches that element. A field or a focus inside a closed layer leaves it first, so its edit goes out with the
+    // close
+    fn dismiss_layers_on_press(&mut self, index: usize, hot_index: Option<usize>) -> bool {
+        let PressDismissals { layers, delivers } = self.view(index).solver().find_press_dismissals(hot_index);
         // A page of the Host keeps its layers, since only a guest reads the dismissal
         if !layers.is_empty() && self.view(index).accepts_guest_input() {
             self.leave_closed_layers(index, &layers);
@@ -5364,7 +5395,12 @@ impl Shell {
     }
 
     fn apply_text_key(edit: &mut TextEdit, event: &KeyEvent, is_shortcut: bool, extends_selection: bool) -> bool {
-        if is_shortcut && is_letter_key(event, "x", KeyCode::KeyX) {
+        let is_cut = is_shortcut && is_letter_key(event, "x", KeyCode::KeyX);
+        let is_paste = is_shortcut && is_letter_key(event, "v", KeyCode::KeyV);
+        if edit.is_read_only() && (is_cut || is_paste) {
+            return false;
+        }
+        if is_cut {
             let Some(text) = edit.selected_text() else {
                 return false;
             };
@@ -5378,7 +5414,7 @@ impl Shell {
         if is_shortcut && !extends_selection && is_letter_key(event, "y", KeyCode::KeyY) {
             return edit.redo();
         }
-        if is_shortcut && is_letter_key(event, "v", KeyCode::KeyV) {
+        if is_paste {
             let Some(text) = read_clipboard() else {
                 return false;
             };

@@ -396,7 +396,7 @@ fn check_stopped_pane_ignores_input(shell: &mut Shell, buffers: &mut FrameBuffer
 
 fn check_disabled_reset_wakes_no_guest(shell: &mut Shell, buffers: &mut FrameBuffers) {
     let reset = find_text_center(shell.view(0), "Reset");
-    assert_eq!(shell.view(0).find_hot_id(reset[0], reset[1]), DISABLED_ID);
+    assert_eq!(shell.view(0).solver().find_hot_id(reset[0], reset[1]), DISABLED_ID);
     move_pointer_to(shell, reset);
     buffers.draw(shell);
     wait_for_arrivals(shell);

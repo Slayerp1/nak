@@ -220,7 +220,8 @@
 #define NAK_EXT_MORE                     0x80000000u
 #define NAK_EXT_LINK                     1u
 #define NAK_EXT_KEEPS_SCROLL             2u
-#define NAK_EXT_MORE_BITS                3u
+#define NAK_EXT_LABEL_FOR                4u
+#define NAK_EXT_MORE_BITS                7u
 #define NAK_BORDER_TOP                   1u
 #define NAK_BORDER_RIGHT                 2u
 #define NAK_BORDER_BOTTOM                4u
@@ -240,7 +241,8 @@
 #define NAK_EXT_VIRTUAL_LIST_BLOCK_WORDS 2u
 #define NAK_EXT_IMAGE_BLOCK_WORDS        4u
 #define NAK_EXT_LINK_BLOCK_WORDS         2u
-#define NAK_MAX_EXT_RECORD_WORDS         32u
+#define NAK_EXT_LABEL_FOR_BLOCK_WORDS    2u
+#define NAK_MAX_EXT_RECORD_WORDS         34u
 #define NAK_TEXT_INPUT_HEADER_BYTES      4u
 #define NAK_DISABLED_ID                  0xFFFFFFFFFFFFFFFFull
 

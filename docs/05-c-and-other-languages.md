@@ -28,6 +28,7 @@ To target NAK from another language, a port provides four pieces:
 | Static text (zero-copy) | `ui.text(style, "Hello")` | `nak_ui_text_static(&ui, elem, "Hello");` |
 | Dynamic / stack text | `ui.text(style, ("Clicks: ", n))` | `nak_ui_text_n(&ui, elem, buf, len);` (copies into Frame Arena) |
 | Disabled button | `ui.button(DISABLED_ID, "Reset", Variant::Ghost);` | `nak_ui_button(&ui, NAK_DISABLED_ID, "Reset");` |
+| Label of a field | `ui.label_for(NAME, "Name");` | An ext record `{NAK_EXT_MORE, NAK_EXT_LABEL_FOR, (uint32_t)name, (uint32_t)(name >> 32)}` from `nak_ui_write_ext` with `NAK_A11Y_TAKES_POINTER` |
 | Logging | `nak_sdk::log::info("ready");` | `nak_log_info(&ui, "ready");` |
 | Manifest flags | `prefers_app_mode = true` in `nak_main!` | `NAK_MANIFEST_PREFERS_APP_MODE` as the flags argument of `NAK_MANIFEST_SIZED` |
 

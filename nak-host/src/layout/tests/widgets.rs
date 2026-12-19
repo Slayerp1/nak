@@ -318,8 +318,12 @@ fn a_select_opens_its_options_in_the_top_layer_and_a_disabled_select_stays_close
             id == open,
             "select {trigger}"
         );
-        find_child_with_text(&solver, trigger, OPTIONS[1]);
         let elements = solver.elements();
+        let shows_choice = collect_with_text(&solver, OPTIONS[1]).into_iter().any(|index| {
+            let parent = elements[index].parent_index as usize;
+            elements[parent].parent_index as usize == trigger && (elements[index].text_color & 0xFF) != 0
+        });
+        assert!(shows_choice, "select {trigger} shows its choice");
         let parts: Vec<usize> = (0..elements.len())
             .filter(|&index| {
                 elements[index].parent_index as usize == trigger && !is_top_layer(elements[index].layout_flags)

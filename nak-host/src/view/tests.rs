@@ -3321,7 +3321,7 @@ fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one()
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
     let (first_id, first) = find_clickable_center(&view, 0);
     let beside_first = [first[0] + 1, first[1]];
-    assert_eq!(view.find_hot_id(beside_first[0], beside_first[1]), first_id);
+    assert_eq!(view.solver.find_hot_id(beside_first[0], beside_first[1]), first_id);
     let (second_id, second) = find_clickable_center(&view, first_id);
     view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, first);
@@ -3336,9 +3336,9 @@ fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one()
     solve_idle_frames(&mut view, &mut fonts, wide, second);
     view.input.pressed_id = 0;
     view.scroll_root_to(CACHE_SCROLL_Y);
-    assert_eq!(view.find_hot_id(second[0], second[1]), second_id);
+    assert_eq!(view.solver.find_hot_id(second[0], second[1]), second_id);
     solve_idle_frames(&mut view, &mut fonts, wide, second);
-    assert_ne!(view.find_hot_id(second[0], second[1]), second_id);
+    assert_ne!(view.solver.find_hot_id(second[0], second[1]), second_id);
 }
 
 // Catches a kept solve that copies the glyph offsets of the page the cache flipped away from, which draws from a page the
@@ -4525,7 +4525,7 @@ fn a_press_on_a_thumbnail_of_the_showcase_gallery_selects_its_photo_and_moves_th
     view.scroll_root_to_element(fifth);
     frames.solve(&mut view);
     let rect = view.solver.node_rect(find_element(&view.solver, fifth));
-    assert_eq!(view.find_hot_id(rect.x + rect.w / 2, rect.y + rect.h / 2), fifth);
+    assert_eq!(view.solver.find_hot_id(rect.x + rect.w / 2, rect.y + rect.h / 2), fifth);
     let read_borders = |view: &View| {
         (0..GALLERY_PHOTOS.len() as u32)
             .map(|index| {

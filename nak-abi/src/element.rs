@@ -240,7 +240,8 @@ pub const LEAF_BOX: u32 = 0;
 /// `text_len` bytes in `.data + .bss` or the heap, so `text_len` is the capacity.
 /// Pass 0 copies the first `len` bytes and drops `\n` and `\r` from a field without `LAYOUT_TEXT_WRAP`, and `text_len`
 /// becomes the length it kept. A text input takes the pointer by its leaf kind, with or without `A11Y_TAKES_POINTER`,
-/// and the Host draws the caret and the selection of the field with focus.
+/// and the Host draws the caret and the selection of the field with focus. Its id is other than 0 and unique in the
+/// frame, apart from `DISABLED_ID`, which any number of disabled text inputs share.
 pub const LEAF_TEXT_INPUT: u32 = 1;
 /// Marks a picture. With source 0 and a non-zero width and height in word 0 of its `EXT_IMAGE` block, `text_offset`
 /// and `text_len` reference a buffer of premultiplied `[R, G, B, A]` pixels in guest memory, as `Ui::pixels` writes
@@ -388,8 +389,8 @@ pub const A11Y_SELECTED: u16 = 1 << 2;
 pub const A11Y_EXPANDED: u16 = 1 << 3;
 /// Marks an input or form control as failing validation (`1 << 4`).
 pub const A11Y_INVALID: u16 = 1 << 4;
-/// Held for a text input that is focusable and selectable while blocking edits (`1 << 5`). Pass 0 of this version
-/// refuses it.
+/// Makes a text input read only (`1 << 5`). It takes the focus, the selection and the copy, while typing, paste, cut,
+/// delete, undo and the IME leave its text as it is, and Enter submits it. Other elements ignore it.
 pub const A11Y_READ_ONLY: u16 = 1 << 5;
 /// Masks a single-line text input as a password: renders `•` per character, blocks copy, cut, and IME access, and moves
 /// or selects across the value as one word. Pass 0 rejects this flag on a `LAYOUT_TEXT_WRAP` text input. Other elements
@@ -624,8 +625,13 @@ pub const EXT_LINK: u32 = 1 << 0;
 /// such as a sidebar menu. Carries no block words. Pass 0 rejects it on the root and on elements without
 /// `LAYOUT_SCROLL_X` or `LAYOUT_SCROLL_Y`.
 pub const EXT_KEEPS_SCROLL: u32 = 1 << 1;
+/// Set in `mask2` of an ext record on the label of a control, with a block of 2 words, the low and the high word of the
+/// id of the control. A press on the label gives a text input or a slider the focus and presses any other control, as
+/// `<label for>` does. A target of 0 fails Pass 0, a target of `DISABLED_ID` does not act, and a target outside the frame
+/// leaves the press on the label.
+pub const EXT_LABEL_FOR: u32 = 1 << 2;
 /// The bits of `mask2` the Host knows.
-pub const EXT_MORE_BITS: u32 = EXT_LINK | EXT_KEEPS_SCROLL;
+pub const EXT_MORE_BITS: u32 = EXT_LINK | EXT_KEEPS_SCROLL | EXT_LABEL_FOR;
 /// Draws the top border edge (block start, `1 << 0`), matching `padding` order in `UiElement`.
 pub const BORDER_TOP: u8 = 1;
 /// Draws the right border edge (inline end in LTR, `1 << 1`).
@@ -676,13 +682,17 @@ pub const EXT_VIRTUAL_LIST_BLOCK_WORDS: usize = 2;
 pub const EXT_IMAGE_BLOCK_WORDS: usize = 4;
 /// Word count (`u32`) of an `EXT_LINK` block in an ext record.
 pub const EXT_LINK_BLOCK_WORDS: usize = 2;
+/// Word count (`u32`) of an `EXT_LABEL_FOR` block in an ext record.
+pub const EXT_LABEL_FOR_BLOCK_WORDS: usize = 2;
 /// Maximum word count (`u32`) of a single ext record when every ext block is present.
-pub const MAX_EXT_RECORD_WORDS: usize = count_first_mask_words(EXT_MASK_BITS) + 1 + EXT_LINK_BLOCK_WORDS;
+pub const MAX_EXT_RECORD_WORDS: usize =
+    count_first_mask_words(EXT_MASK_BITS) + 1 + EXT_LINK_BLOCK_WORDS + EXT_LABEL_FOR_BLOCK_WORDS;
 /// Byte length of the leading `u32` current-length header preceding a `LEAF_TEXT_INPUT` buffer.
 pub const TEXT_INPUT_HEADER_BYTES: usize = size_of::<u32>();
 
 /// Sentinel id for a disabled control or container. Passing `DISABLED_ID` to `button`, `icon_button`, `choice`,
-/// `toggle`, `checkbox`, `radio`, `slider`, `disclosure`, or `link` renders it disabled. It takes the pointer by its id,
+/// `toggle`, `checkbox`, `radio`, `slider`, `disclosure`, `link`, `select`, `text_field`, or `text_area` renders it
+/// disabled, and a disabled text input does not take the focus. It takes the pointer by its id,
 /// suppresses hover and active paints, and reports neither hover nor a press in `FrameContext::hover_ids`, `clicked_id`,
 /// or `pressed_id`.
 pub const DISABLED_ID: u64 = u64::MAX;
@@ -828,26 +838,14 @@ pub const fn read_mask2(record: &[u32]) -> u32 {
 
 /// The two words of the `EXT_LINK` block of the ext record at the start of `record`, the offset and the length of its
 /// target, or `None` when the record does not hold a link block or ends before it.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "each index follows its test against record.len()"
-)]
 pub const fn read_link_block(record: &[u32]) -> Option<[u32; 2]> {
-    let Some(&mask) = record.first() else {
-        return None;
-    };
-    if mask & EXT_MORE == 0 {
-        return None;
-    }
-    let mask2_at = count_first_mask_words(mask);
-    if mask2_at >= record.len() || record[mask2_at] & EXT_LINK == 0 {
-        return None;
-    }
-    let block = mask2_at + count_more_words_before(record[mask2_at], EXT_LINK);
-    if block + EXT_LINK_BLOCK_WORDS > record.len() {
-        return None;
-    }
-    Some([record[block], record[block + 1]])
+    read_more_block(record, EXT_LINK)
+}
+
+/// The two words of the `EXT_LABEL_FOR` block of the ext record at the start of `record`, the low and the high word of
+/// the id of its control, or `None` when the record does not hold a label block or ends before it.
+pub const fn read_label_block(record: &[u32]) -> Option<[u32; 2]> {
+    read_more_block(record, EXT_LABEL_FOR)
 }
 
 /// The words of the ext record that starts with `mask` up to its `mask2`, the mask word and one block for each
@@ -891,6 +889,29 @@ const fn count_paint_words(mask: u32) -> usize {
 
 const fn count_more_words(mask2: u32) -> usize {
     1 + EXT_LINK_BLOCK_WORDS * (mask2 & EXT_LINK != 0) as usize
+        + EXT_LABEL_FOR_BLOCK_WORDS * (mask2 & EXT_LABEL_FOR != 0) as usize
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "each index follows its test against record.len()"
+)]
+const fn read_more_block(record: &[u32], component: u32) -> Option<[u32; 2]> {
+    let Some(&mask) = record.first() else {
+        return None;
+    };
+    if mask & EXT_MORE == 0 {
+        return None;
+    }
+    let mask2_at = count_first_mask_words(mask);
+    if mask2_at >= record.len() || record[mask2_at] & component == 0 {
+        return None;
+    }
+    let block = mask2_at + count_more_words_before(record[mask2_at], component);
+    if block + 2 > record.len() {
+        return None;
+    }
+    Some([record[block], record[block + 1]])
 }
 
 #[expect(

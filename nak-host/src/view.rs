@@ -258,6 +258,7 @@ impl FieldEdit {
         let capacity = input.capacity as usize;
         self.edit
             .sync(text, capacity, input.is_multiline, input.is_masked, keeps_text);
+        self.edit.set_read_only(input.is_read_only);
         true
     }
 }
@@ -1210,10 +1211,6 @@ impl View {
         (root.bg_color & 0xFF == 0xFF).then_some(root.bg_color)
     }
 
-    pub fn find_hot_id(&self, pointer_x: i32, pointer_y: i32) -> u64 {
-        self.solver.find_hot_id(pointer_x, pointer_y)
-    }
-
     pub fn find_hot_index(&self, pointer_x: i32, pointer_y: i32) -> Option<u32> {
         let hot_index = self.solver.find_hot_index(pointer_x, pointer_y);
         hot_index.map(|index| index as u32)
@@ -1495,6 +1492,7 @@ impl View {
             if let Some(field) = position.and_then(|position| left.remove(position)) {
                 edit.take_history(field.edit);
             }
+            edit.set_read_only(input.is_read_only);
             FieldEdit {
                 id,
                 edit,

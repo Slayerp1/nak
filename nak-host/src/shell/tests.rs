@@ -72,7 +72,7 @@ use crate::view::{
 };
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_SIDE_LEFT,
+    A11Y_DISABLED, A11Y_INVALID, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_SIDE_LEFT,
     ALIGN_SIDE_RIGHT, CONTAINER_COL, CONTAINER_ROW, EXT_LINK, EXT_MORE, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
     FONT_MONO, HEADING_LEVEL_SHIFT, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
     LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
@@ -111,6 +111,9 @@ const FOCUS_FIELD: u64 = id("focus_field");
 const SENT: u64 = id("sent");
 const NOTES: u64 = id("notes");
 const MESSAGE: u64 = id("message");
+const NAME: u64 = id("name");
+const READ_ONLY_FIELD: u64 = id("read_only_field");
+const SUBMIT: u64 = id("submit");
 const CANVAS: u64 = id("wave_canvas");
 const OPEN_MODAL: u64 = id("open_modal");
 const CLOSE_MODAL: u64 = id("close_modal");
@@ -826,7 +829,7 @@ fn leaving_the_window_from_an_inspected_pane_draws_a_frame() {
     shell.render_frame(&mut slot);
     shell.apply_pointer_move(PhysicalPosition::new(200.0, 700.0));
     shell.render_frame(&mut slot);
-    assert_eq!(shell.view(0).find_hot_id(200, 700), 0);
+    assert_eq!(shell.view(0).solver().find_hot_id(200, 700), 0);
     assert!(shell.devtools.inspected_element.is_some());
     assert!(shell.record_pointer_left());
 }
@@ -1801,7 +1804,7 @@ fn a_click_on_use_portable_closes_the_question_and_the_window_follows_the_nak_da
     let view = shell.view(0);
     let rect = view.solver().node_rect(find_view_element(view, backdrop));
     let [x, y] = [rect.x + 4, rect.y + 4];
-    assert_eq!(view.find_hot_id(x, y), backdrop);
+    assert_eq!(view.solver().find_hot_id(x, y), backdrop);
     click_at(&mut shell, &mut buffers, x, y);
     buffers.draw(&mut shell);
     assert!(shell.settings.first_run.is_some());
@@ -2547,7 +2550,7 @@ fn a_named_child_of_a_card_link_shows_its_address_and_opens_its_target() {
     let view = shell.view(0);
     let rect = (view.solver()).node_rect(find_view_element(view, CARD_LABEL));
     let on_label = [rect.x + rect.w / 2, rect.y + rect.h / 2];
-    assert_eq!(view.find_hot_id(on_label[0], on_label[1]), CARD_LINK);
+    assert_eq!(view.solver().find_hot_id(on_label[0], on_label[1]), CARD_LINK);
     record_pointer_at(&mut shell, on_label);
     buffers.draw(&mut shell);
     let preview = (shell.shown_address_preview.as_ref()).map(|preview| preview.text.as_str());
@@ -5226,7 +5229,7 @@ fn a_press_on_a_field_while_another_holds_unsent_text_places_the_caret_under_the
     let view = shell.view(0);
     let notes = view.solver().node_rect(find_view_element(view, NOTES));
     let [x, y] = [notes.x + notes.w / 2, notes.y + 1];
-    assert_eq!(view.find_hot_id(x, y), NOTES);
+    assert_eq!(view.solver().find_hot_id(x, y), NOTES);
     shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     press_left(&mut shell);
     release_left(&mut shell);
@@ -5331,7 +5334,7 @@ fn a_press_on_a_disabled_control_clicks_nothing_and_a_press_beside_it_clicks_its
     let view = shell.view(0);
     let [disabled, beside] = [2, 3].map(|index| view.solver().node_rect(index));
     let [x, y] = [disabled.x + disabled.w / 2, disabled.y + disabled.h / 2];
-    assert_eq!(view.find_hot_id(x, y), DISABLED_ID);
+    assert_eq!(view.solver().find_hot_id(x, y), DISABLED_ID);
     shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw(&mut shell);
     press_left(&mut shell);
@@ -6268,7 +6271,7 @@ fn a_pointer_that_moves_inside_an_element_of_a_stopped_pane_asks_for_no_frame() 
     let [x, y] = (0..solver.elements().len())
         .map(|index| solver.node_rect(index))
         .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
-        .find(|&[x, y]| y > 400 && view.find_hot_id(x, y) != 0)
+        .find(|&[x, y]| y > 400 && view.solver().find_hot_id(x, y) != 0)
         .expect("the showcase shows a target with an id below its banner");
     let view = shell.view_mut(0);
     view.replace_guest_instance(&build_panic_image());
@@ -7527,10 +7530,114 @@ fn a_wheel_near_the_top_edge_of_a_focused_text_area_stays_out_of_the_guest() {
     let view = shell.view(0);
     let rect = view.solver().node_rect(find_view_element(view, MESSAGE));
     let [x, y] = [rect.x + rect.w / 2, rect.y + 2];
-    assert_eq!(view.find_hot_id(x, y), MESSAGE);
+    assert_eq!(view.solver().find_hot_id(x, y), MESSAGE);
     shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     shell.scroll(MouseScrollDelta::LineDelta(0.0, -1.0), Instant::now());
     assert!(!shell.view(0).input.queue.has_waking_events());
+}
+
+// Catches a press on a label that leaves the focus where it was, or one that places a caret at the pointer on the label,
+// so the letter typed after it does not replace the text of the field the label names.
+#[test]
+fn a_press_on_the_label_of_a_field_gives_the_field_the_focus() {
+    let files = GuestFiles::write("label_focus", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "form");
+    buffers.draw(&mut shell);
+    click_label(&mut shell, &mut buffers, NAME);
+    shell.apply_ime(&Ime::Commit("a".to_owned()));
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, NAME), "a");
+}
+
+// Catches a press on the label of an open select that opens the list again, since the press reached the select before
+// the list closed.
+#[test]
+fn a_press_on_the_label_of_a_select_opens_and_closes_its_list() {
+    let files = GuestFiles::write("select_label", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    let is_open = |shell: &Shell| has_view_element(shell.view(0), select_list_id(SHOWCASE_VIEW_SELECT));
+    click_label(&mut shell, &mut buffers, SHOWCASE_VIEW_SELECT);
+    buffers.draw(&mut shell);
+    assert!(is_open(&shell));
+    click_label(&mut shell, &mut buffers, SHOWCASE_VIEW_SELECT);
+    buffers.draw(&mut shell);
+    assert!(!is_open(&shell));
+}
+
+// Catches a read only field whose text a typed letter changes in the guest, or one that takes no focus or that a copy
+// leaves out.
+#[test]
+fn a_read_only_field_keeps_its_text_and_copies_it() {
+    let files = GuestFiles::write("read_only_field", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    let text = read_view_text(&shell, READ_ONLY_FIELD).to_owned();
+    assert!(shell.focus_field(0, READ_ONLY_FIELD));
+    shell.edit_focused_text(|edit| {
+        edit.insert("x");
+        true
+    });
+    buffers.draw(&mut shell);
+    assert_eq!(read_view_text(&shell, READ_ONLY_FIELD), text);
+    assert_eq!(shell.collect_text_to_copy(), Some(text));
+}
+
+// Catches a field with a wrong value that keeps the border and the flags of a valid one after Submit with the name empty.
+#[test]
+fn a_field_with_a_wrong_value_has_its_border_in_the_danger_color() {
+    let files = GuestFiles::write("invalid_field", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "form");
+    buffers.draw(&mut shell);
+    let read_name = |shell: &Shell| {
+        let view = shell.view(0);
+        view.solver().elements()[find_view_element(view, NAME)]
+    };
+    let valid = read_name(&shell);
+    click_view_element(&mut shell, &mut buffers, SUBMIT);
+    buffers.draw(&mut shell);
+    let wrong = read_name(&shell);
+    assert_ne!(wrong.a11y_flags & A11Y_INVALID, 0);
+    assert_ne!(wrong.border_color, valid.border_color);
+}
+
+// Catches a form that sends an email with characters an address does not hold, and a Submit of a valid form that leaves
+// the form as it was until another input reaches the guest. The frame of the press shows the send.
+#[test]
+fn a_form_refuses_a_wrong_email_and_shows_its_send_in_the_frame_of_the_press() {
+    let files = GuestFiles::write("form_send", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "form");
+    buffers.draw(&mut shell);
+    let email = id("email");
+    for (field, text) in [
+        (NAME, "Ada"),
+        (email, "fdsfd3#@rfds/.fdsfd"),
+        (id("password"), "secret123"),
+    ] {
+        click_view_element(&mut shell, &mut buffers, field);
+        shell.apply_ime(&Ime::Commit(text.to_owned()));
+        buffers.draw(&mut shell);
+    }
+    let country = id("country");
+    for target in [country, option_id(country, 1), id("terms"), SUBMIT] {
+        click_view_element(&mut shell, &mut buffers, target);
+        buffers.draw(&mut shell);
+    }
+    let view = shell.view(0);
+    assert!(has_view_element(view, SUBMIT));
+    let wrong = view.solver().elements()[find_view_element(view, email)];
+    assert_ne!(wrong.a11y_flags & A11Y_INVALID, 0);
+    click_label(&mut shell, &mut buffers, email);
+    shell.apply_ime(&Ime::Commit("ada@example.com".to_owned()));
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, SUBMIT);
+    buffers.draw(&mut shell);
+    assert!(!has_view_element(shell.view(0), SUBMIT));
 }
 
 // Catches a paste past the room of one input region that is lost, sent once and cut, or that keeps the frames coming once
@@ -8167,7 +8274,7 @@ fn a_press_gives_its_control_the_keyboard_focus_without_a_ring() {
     click_view_element(&mut shell, &mut buffers, id("primary"));
     let page = shell.view(0).solver().node_rect(0);
     let background = [page.x + 4, page.y + page.h / 2];
-    assert_eq!(shell.view(0).find_hot_id(background[0], background[1]), 0);
+    assert_eq!(shell.view(0).solver().find_hot_id(background[0], background[1]), 0);
     shell.apply_pointer_move(PhysicalPosition::new(
         f64::from(background[0]),
         f64::from(background[1]),
@@ -8593,7 +8700,7 @@ fn a_hover_that_a_scroll_brings_solves_the_pane_twice_and_draws_its_picture_in_t
     buffers.draw(&mut shell);
     let picture = find_thumbnail_rect(shell.view(0));
     let [x, y] = [picture.x + picture.w / 2, picture.y - 1];
-    assert_ne!(shell.view(0).find_hot_id(x, y), SHOWCASE_THUMBNAIL);
+    assert_ne!(shell.view(0).solver().find_hot_id(x, y), SHOWCASE_THUMBNAIL);
     shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     shell.view_mut(0).raise_hover_wake();
     buffers.draw(&mut shell);
@@ -11256,7 +11363,7 @@ fn a_modal_of_the_showcase_closes_on_its_backdrop_and_on_esc_and_stays_under_its
     let area = (view.solver()).node_rect(find_view_element(view, SHOWCASE_CONTEXT_AREA));
     let y = area.y + area.h / 2;
     let x = (area.x..area.x + area.w)
-        .find(|&x| view.find_hot_id(x, y) == SHOWCASE_MODAL_BACKDROP)
+        .find(|&x| view.solver().find_hot_id(x, y) == SHOWCASE_MODAL_BACKDROP)
         .expect("a part of the area lies beside the panel");
     let over_area = [x, y];
     assert!(!press(&mut shell, &mut buffers, MouseButton::Right, over_area, SIZE));
@@ -11339,8 +11446,13 @@ fn a_select_of_the_showcase_opens_picks_and_closes_through_one_call_of_the_guest
     };
     let read_choice = |shell: &Shell| {
         let view = shell.view(0);
-        let label = find_view_element(view, SHOWCASE_VIEW_SELECT) + 1;
-        view.solver().element_text(label).to_owned()
+        let trigger = find_view_element(view, SHOWCASE_VIEW_SELECT);
+        let solver = view.solver();
+        let elements = solver.elements();
+        let label = (trigger..elements.len())
+            .find(|&index| (elements[index].text_color & 0xFF) != 0 && !solver.element_text(index).is_empty())
+            .expect("the select shows its choice");
+        solver.element_text(label).to_owned()
     };
     assert_eq!(read_choice(&shell), "Cards");
     assert!(click(&mut shell, &mut buffers, SHOWCASE_VIEW_SELECT));
@@ -13092,7 +13204,7 @@ fn find_point_a_scroll_moves_onto_another_element(view: &View) -> [i32; 2] {
         .flat_map(|rect| (rect.y..rect.y + rect.h).map(move |y| [rect.x + rect.w / 2, y]))
         .filter(|&[_, y]| y >= below_bar_y)
         .find_map(|[x, y]| {
-            let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.find_hot_id(x, y));
+            let [here, below] = [y, y + HOVER_SCROLL_PX].map(|y| view.solver().find_hot_id(x, y));
             (here != 0 && below != 0 && here != below).then_some([x, y])
         })
         .expect("the showcase shows two targets with an id one scroll apart below its bar")
@@ -13106,7 +13218,7 @@ fn press_view_element(shell: &mut Shell, id: u64) {
     let view = shell.view(0);
     let rect = view.solver().node_rect(find_view_element(view, id));
     let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
-    assert_eq!(view.find_hot_id(x, y), id);
+    assert_eq!(view.solver().find_hot_id(x, y), id);
     shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     press_left(shell);
     release_left(shell);
@@ -13137,11 +13249,11 @@ fn find_crash_points(view: &View) -> [[i32; 2]; 2] {
     let solver = view.solver();
     let button = solver.node_rect(find_view_element(view, CRASH_PANIC));
     let on_button = [button.x + button.w / 2, button.y + button.h / 2];
-    assert_eq!(view.find_hot_id(on_button[0], on_button[1]), CRASH_PANIC);
+    assert_eq!(view.solver().find_hot_id(on_button[0], on_button[1]), CRASH_PANIC);
     let empty = (0..solver.elements().len())
         .map(|index| solver.node_rect(index))
         .map(|rect| [rect.x + rect.w / 2, rect.y + rect.h / 2])
-        .find(|&[x, y]| view.find_hot_id(x, y) == 0)
+        .find(|&[x, y]| view.solver().find_hot_id(x, y) == 0)
         .expect("the crash page has an element that takes no pointer");
     [on_button, empty]
 }
@@ -13202,12 +13314,24 @@ fn click_view_element(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
 fn click_view_element_at(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64, [window_w, window_h]: [u32; 2]) {
     let [x, y] = bring_view_element_into_view(shell, buffers, id, [window_w, window_h]);
     let view = shell.view(0);
-    assert_eq!(view.find_hot_id(x, y), id);
+    assert_eq!(view.solver().find_hot_id(x, y), id);
     shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
     buffers.draw_at(shell, window_w, window_h);
     shell.apply_mouse_button(MouseButton::Left, true, Instant::now(), window_w, window_h);
     buffers.draw_at(shell, window_w, window_h);
     shell.apply_mouse_button(MouseButton::Left, false, Instant::now(), window_w, window_h);
+}
+
+fn click_label(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
+    bring_view_element_into_view(shell, buffers, id, [1280, 800]);
+    let view = shell.view(0);
+    let target = find_view_element(view, id);
+    let solver = view.solver();
+    let label = (0..solver.elements().len())
+        .find(|&index| solver.find_label_target(index) == Some(target))
+        .expect("the control has a label");
+    let rect = solver.node_rect(label);
+    click_at(shell, buffers, rect.x + rect.w / 2, rect.y + rect.h / 2);
 }
 
 fn bring_view_element_into_view(
@@ -13223,7 +13347,7 @@ fn bring_view_element_into_view(
     };
     let [x, y] = find_center(shell);
     let view = shell.view(0);
-    if view.find_hot_id(x, y) == id {
+    if view.solver().find_hot_id(x, y) == id {
         return [x, y];
     }
     let page = view.solver().node_rect(0);

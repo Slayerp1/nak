@@ -87,38 +87,39 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_abi::element::{
-    A11Y_BUSY, A11Y_EXPANDABLE, A11Y_EXPANDED, A11Y_MODAL, A11Y_PASSWORD, A11Y_SELECTED, A11Y_TAKES_POINTER,
-    A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT,
-    ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
-    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL,
-    CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS,
-    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
-    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
-    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR,
-    CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED,
-    CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID,
-    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP,
+    A11Y_BUSY, A11Y_EXPANDABLE, A11Y_EXPANDED, A11Y_INVALID, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_SELECTED,
+    A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
+    ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START,
+    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT,
+    BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE,
+    CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
+    CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
+    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE,
+    CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE,
+    CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX,
+    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP,
     EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
     EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL,
-    EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE,
-    EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH,
-    EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS,
-    EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD,
-    FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK,
-    HEADING_LEVEL_SHIFT, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE,
-    IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
-    IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK,
-    LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START,
-    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
-    MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_VIEW_PERMILLE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER,
-    ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_CODE, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_IMAGE,
-    ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION,
-    ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE,
-    ROLE_TEXT_INPUT, ROLE_TOOLTIP, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
-    count_ext_record_words, count_ext_words_before, count_first_mask_words, read_link_block, read_mask2,
+    EXT_LABEL_FOR, EXT_LABEL_FOR_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET,
+    EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR,
+    EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST,
+    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH,
+    FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL,
+    IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK,
+    IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END,
+    LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START,
+    LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
+    LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT,
+    MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_VIEW_PERMILLE,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
+    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_CODE, ROLE_DIALOG,
+    ROLE_HEADER_ROW, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX, ROLE_MENU,
+    ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION, ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, ROLE_TEXT_INPUT, ROLE_TOOLTIP, UiElement, WATCH_MASK, WATCH_SCROLL,
+    WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before, count_first_mask_words,
+    read_link_block, read_mask2,
 };
 use nak_abi::event::KeyEvent;
 use nak_abi::frame::{FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry};
@@ -268,6 +269,10 @@ const MOCHA_SAPPHIRE: u32 = 0x74C7_ECFF;
 const MOCHA_GREEN: u32 = 0xA6E3_A1FF;
 const MOCHA_YELLOW: u32 = 0xF9E2_AFFF;
 const MOCHA_RED: u32 = 0xF38B_A8FF;
+// @PERF The longest record of a `Style` holds every block apart from the label block, which `Ui::label_for` writes whole.
+// A merge zeroes and copies a record of this length, and the two words of the label block in it cost the virtual grid
+// of the dashboard 32 instructions a frame
+const STYLE_RECORD_WORDS: usize = MAX_EXT_RECORD_WORDS - EXT_LABEL_FOR_BLOCK_WORDS;
 const PRIMARY_PAINT: usize = 0;
 const SURFACE_PAINT: usize = 1;
 const TOGGLE_ON_PAINT: usize = 2;
@@ -493,6 +498,21 @@ impl<S: ElementSink> Ui<S> {
     #[inline]
     pub fn label(&mut self, text: impl TextSource) {
         self.text(Style::new(), text);
+    }
+
+    /// Emits `text` as `label` does, as the label of the control `id`, as `<label for>` is. A press on it gives a text
+    /// field or a slider the focus, with all the text of a field selected, and presses any other control. A label of
+    /// `DISABLED_ID` does not act, so a label takes the id its control is written with, and an `id` of 0 emits a plain
+    /// `label`.
+    pub fn label_for(&mut self, id: u64, text: impl TextSource) {
+        if id == 0 {
+            self.label(text);
+            return;
+        }
+        let record = [EXT_MORE, EXT_LABEL_FOR, id as u32, (id >> 32) as u32];
+        let ext_index = if self.overflow { 0 } else { self.sink.write_ext(&record) };
+        self.overflow |= ext_index == 0;
+        self.text(Style::new().takes_pointer().ext(ext_index), text);
     }
 
     /// Emits a paragraph whose direct children flow inline across wrapped lines. `text`, `text_copy`, `label`, `link`,
@@ -865,26 +885,56 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Emits a single-line text input backed by `buffer` using `style_text_field` (see `text_input` for full rules).
-    pub fn text_field(&mut self, id: u64, buffer: &mut impl TextInputBuffer, placeholder: &str) {
-        self.text_input(self.style_text_field(id), buffer, placeholder);
+    pub fn text_field<'a>(
+        &'a mut self,
+        id: u64,
+        buffer: &mut impl TextInputBuffer,
+        placeholder: &'a str,
+    ) -> TextInput<'a, S> {
+        let style = self.style_text_field(id);
+        self.text_input(style, buffer, placeholder)
     }
 
     /// Emits a multi-line text input backed by `buffer` using `style_text_area` (see `text_input` for full rules).
     /// `Enter` inserts a newline, and `Ctrl+Enter` submits.
-    pub fn text_area(&mut self, id: u64, buffer: &mut impl TextInputBuffer, placeholder: &str) {
-        self.text_input(self.style_text_area(id), buffer, placeholder);
+    pub fn text_area<'a>(
+        &'a mut self,
+        id: u64,
+        buffer: &mut impl TextInputBuffer,
+        placeholder: &'a str,
+    ) -> TextInput<'a, S> {
+        let style = self.style_text_area(id);
+        self.text_input(style, buffer, placeholder)
     }
 
     /// Emits a text input backed by `buffer` using a style from `style_text_field` or `style_text_area`, displaying
-    /// `placeholder` when empty and unfocused.
+    /// `placeholder` when empty and unfocused, and returns a `TextInput` that emits it once it is dropped, so
+    /// `.read_only()` and `.invalid(..)` follow on the same line.
     ///
     /// User edits since the previous `render()` are applied to `buffer` before emitting (unless already modified earlier
-    /// in this frame). `id` must be unique within the frame and neither `0` nor `DISABLED_ID`, or Pass 0 rejects the
-    /// frame (text inputs do not have a disabled form). In a guest, `buffer` is a `nak_sdk::TextBuffer` living in
-    /// `.data`, `.bss`, or the heap (stack buffers fail with `InvalidTextInput`). Without `wrap`, line breaks in `buffer`
-    /// are stripped on display.
-    pub fn text_input(&mut self, style: impl IntoStyle, buffer: &mut impl TextInputBuffer, placeholder: &str) {
-        self.emit_text_input(style, buffer, placeholder);
+    /// in this frame). `id` must be unique within the frame and other than `0`, or Pass 0 rejects the frame. A field
+    /// with `DISABLED_ID` shows its text faded and takes no focus, and any number of them may share a frame. In a
+    /// guest, `buffer` is a `nak_sdk::TextBuffer` living in `.data`, `.bss`, or the heap (stack buffers fail with
+    /// `InvalidTextInput`). Without `wrap`, line breaks in `buffer` are stripped on display. A disabled text area does
+    /// not scroll, so a long text that stays as it is goes into a field with `.read_only()`.
+    pub fn text_input<'a>(
+        &'a mut self,
+        style: impl IntoStyle,
+        buffer: &mut impl TextInputBuffer,
+        placeholder: &'a str,
+    ) -> TextInput<'a, S> {
+        let mut style = style.into_style(self).text_input_leaf();
+        style.element.text_color = self.pick_text_color(style.has_text_color(), style.element.text_color);
+        self.apply_text_splice(style.element.id, buffer);
+        style.element.text_offset = buffer.address();
+        style.element.text_len = buffer.capacity();
+        TextInput {
+            ui: self,
+            style,
+            is_empty: buffer.is_empty(),
+            is_invalid: false,
+            placeholder,
+        }
     }
 
     /// Host-only text input that stores a copy of `text` directly in the frame. Guests should use `text_field`.
@@ -1090,50 +1140,16 @@ impl<S: ElementSink> Ui<S> {
     ///
     /// `frame.update_select` in `nak-sdk` opens and closes the dropdown and updates the selection at the top of
     /// `render()`. Label slices follow `text` lifetime rules (must outlive `render()`). A select with `DISABLED_ID`
-    /// does not open.
-    pub fn select(&mut self, id: u64, labels: &[&str], selected: usize, is_open: bool) {
-        let theme = self.theme;
-        let label = labels.get(selected).copied().unwrap_or("");
-        let is_open = is_open && id != DISABLED_ID;
-        let color = if id == DISABLED_ID {
-            with_alpha(theme.text, DISABLED_ALPHA)
-        } else {
-            theme.text
-        };
-        let trigger = self
-            .style_button(id, Variant::Secondary)
-            .row()
-            .gap(SELECT_GAP)
-            .expanded(is_open);
-        self.container(trigger, |ui| {
-            let label_style = Style::new()
-                .expand_w()
-                .tooltip_when_cut()
-                .font_size(BUTTON_FONT_SIZE)
-                .text_color(color);
-            ui.text(label_style, label);
-            let chevron = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
-            ui.text(chevron, icon_text(icon::CHEVRON_DOWN));
-            if !is_open {
-                return;
-            }
-            let list = ui
-                .style_menu(select_list_id(id))
-                .with_role(ROLE_LISTBOX)
-                .expand_w()
-                .offset(0, POPUP_GAP);
-            ui.container(list, |ui| {
-                for (index, &option) in labels.iter().enumerate() {
-                    let is_selected = index == selected;
-                    let style = ui
-                        .style_menu_item(option_id(id, index as u32))
-                        .with_role(ROLE_OPTION)
-                        .tooltip_when_cut()
-                        .when(is_selected, |style| style.bg(theme.surface_active).selected(true));
-                    ui.text(style, option);
-                }
-            });
-        });
+    /// does not open. Returns a `Select` that emits it once it is dropped, so `.invalid(..)` follows on the same line.
+    pub fn select<'a>(&'a mut self, id: u64, labels: &'a [&'a str], selected: usize, is_open: bool) -> Select<'a, S> {
+        Select {
+            ui: self,
+            id,
+            labels,
+            selected,
+            is_open,
+            is_invalid: false,
+        }
     }
 
     /// Emits a top-layer menu (`id`, behaving like `dropdown`) anchored at logical coordinates `(x, y)` inside the
@@ -1986,14 +2002,18 @@ impl<S: ElementSink> Ui<S> {
 
     fn style_text_input(&self, id: u64) -> Style {
         let theme = self.theme;
+        let [bg, border, text] = match id {
+            DISABLED_ID => [theme.surface, theme.border, theme.text].map(|rgba| with_alpha(rgba, DISABLED_ALPHA)),
+            _ => [theme.surface, theme.border, theme.text],
+        };
         Style::new()
             .expand_w()
             .id(id)
             .radius(6)
             .font_size(TEXT_FIELD_FONT_SIZE)
-            .bg(theme.surface)
-            .border(theme.border, 1)
-            .text_color(theme.text)
+            .bg(bg)
+            .border(border, 1)
+            .text_color(text)
     }
 
     // @PERF Read the splice lazily when a text input renders on an edit frame so guests without text inputs omit
@@ -2009,21 +2029,18 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    fn emit_text_input(&mut self, style: impl IntoStyle, buffer: &mut impl TextInputBuffer, placeholder: &str) {
-        let mut style = style.into_style(self).text_input_leaf();
-        style.element.text_color = self.pick_text_color(style.has_text_color(), style.element.text_color);
-        self.apply_text_splice(style.element.id, buffer);
-        style.element.text_offset = buffer.address();
-        style.element.text_len = buffer.capacity();
-        self.emit_field_box(style, buffer.is_empty(), placeholder);
-    }
-
-    fn emit_field_box(&mut self, style: Style, is_empty: bool, placeholder: &str) {
+    fn emit_field_box(&mut self, mut style: Style, is_empty: bool, placeholder: &str) {
         let shows_placeholder = is_empty && style.element.id != self.focused_id;
+        let mut hint_color = self.theme.text_muted;
+        if style.element.id == DISABLED_ID {
+            core::hint::cold_path();
+            style = self.bake(style.cursor(Cursor::NotAllowed));
+            hint_color = with_alpha(hint_color, DISABLED_ALPHA);
+        }
         let mut hint = Style::new()
             .overlay()
             .font_size(TEXT_FIELD_FONT_SIZE)
-            .text_color(self.theme.text_muted);
+            .text_color(hint_color);
         if style.element.layout_flags & LAYOUT_TEXT_WRAP == 0 {
             hint = hint.anchor_center_y();
         }
@@ -2160,7 +2177,7 @@ impl<S: ElementSink> Ui<S> {
     // @PERF The record of the style is copied whole up to its `mask2` and the link goes after it, since a merge of
     // every component cost about 500 instructions more for each link of the showcase
     fn write_link_record(&mut self, style: Style, link: [u32; 2]) -> Style {
-        let mut words = [0; MAX_EXT_RECORD_WORDS];
+        let mut words = [0; STYLE_RECORD_WORDS];
         let base = read_ext_record(self.sink.ext_table(), style).unwrap_or_default();
         let len = base.first().map_or(1, |&mask| count_first_mask_words(mask));
         if let (Some(copied), Some(blocks)) = (words.get_mut(..len), base.get(..len)) {
@@ -2201,14 +2218,14 @@ impl<S: ElementSink> Ui<S> {
         if last.path_ext_index == path_ext_index && last.size_word == size_word {
             return style.ext(last.ext_index);
         }
-        let mut words = [0; MAX_EXT_RECORD_WORDS];
+        let mut words = [0; STYLE_RECORD_WORDS];
         let record =
             read_ext_record(self.sink.ext_table(), style).and_then(|table| table.get(..count_ext_record_words(table)?));
         let ext_index = match record {
-            Some(record @ &[mask, ..]) if !self.overflow && record.len() <= MAX_EXT_RECORD_WORDS => {
+            Some(record @ &[mask, ..]) if !self.overflow && record.len() <= STYLE_RECORD_WORDS => {
                 #[expect(
                     clippy::indexing_slicing,
-                    reason = "the record holds at most MAX_EXT_RECORD_WORDS words"
+                    reason = "the record holds at most STYLE_RECORD_WORDS words"
                 )]
                 let words = &mut words[..record.len()];
                 words.copy_from_slice(record);
@@ -3555,6 +3572,14 @@ impl Style {
         self
     }
 
+    const fn invalid_when(mut self, is_invalid: bool, danger: u32) -> Self {
+        self.element.a11y_flags |= A11Y_INVALID * is_invalid as u16;
+        if is_invalid && self.element.id != DISABLED_ID {
+            self.element.border_color = danger;
+        }
+        self
+    }
+
     const fn text_input_leaf(mut self) -> Self {
         self.element.layout_flags = with_leaf_kind(self.element.layout_flags, LEAF_TEXT_INPUT);
         self.element.role = ROLE_TEXT_INPUT;
@@ -4193,6 +4218,134 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
 }
 
 impl<S: ElementSink, T: Copy + Into<i32>> Drop for SliderSteps<'_, S, T> {
+    fn drop(&mut self) {
+        self.write();
+    }
+}
+
+/// A text input of `text_field`, `text_area` or `text_input`, written into the frame once it is dropped.
+#[rustfmt::skip]
+pub struct TextInput<'a, S: ElementSink> {
+    ui          : &'a mut Ui<S>,
+    style       : Style,
+    is_empty    : bool,
+    is_invalid  : bool,
+    placeholder : &'a str,
+}
+
+impl<S: ElementSink> TextInput<'_, S> {
+    /// Marks the value as wrong with `A11Y_INVALID` when `is_invalid`, with the border in `theme.danger` unless the field
+    /// is disabled.
+    pub fn invalid(mut self, is_invalid: bool) -> Self {
+        self.is_invalid = is_invalid;
+        self
+    }
+
+    /// Makes the field read only with `A11Y_READ_ONLY`. It takes the focus, the selection and the copy, and Enter
+    /// submits it, while typing, paste, cut, delete, undo and the IME leave its text as it is. The field drops its fill
+    /// and its border and keeps its size, so its text reads as a value on the background of its parent.
+    pub fn read_only(mut self) -> Self {
+        self.style = self.style.a11y(A11Y_READ_ONLY).bg(TRANSPARENT).border(TRANSPARENT, 1);
+        self
+    }
+}
+
+impl<S: ElementSink> Drop for TextInput<'_, S> {
+    fn drop(&mut self) {
+        let style = self.style.invalid_when(self.is_invalid, self.ui.theme.danger);
+        self.ui.emit_field_box(style, self.is_empty, self.placeholder);
+    }
+}
+
+/// A select of `select`, written into the frame once it is dropped.
+#[rustfmt::skip]
+pub struct Select<'a, S: ElementSink> {
+    ui         : &'a mut Ui<S>,
+    id         : u64,
+    labels     : &'a [&'a str],
+    selected   : usize,
+    is_open    : bool,
+    is_invalid : bool,
+}
+
+impl<S: ElementSink> Select<'_, S> {
+    /// Marks the value as wrong with `A11Y_INVALID` when `is_invalid`, with the border in `theme.danger` unless the select
+    /// is disabled.
+    pub fn invalid(mut self, is_invalid: bool) -> Self {
+        self.is_invalid = is_invalid;
+        self
+    }
+
+    fn write(&mut self) {
+        let Self {
+            id,
+            labels,
+            selected,
+            is_open,
+            is_invalid,
+            ..
+        } = *self;
+        let ui = &mut *self.ui;
+        let theme = ui.theme;
+        let label = labels.get(selected).copied().unwrap_or("");
+        let is_open = is_open && id != DISABLED_ID;
+        let color = if id == DISABLED_ID {
+            with_alpha(theme.text, DISABLED_ALPHA)
+        } else {
+            theme.text
+        };
+        let trigger = ui
+            .style_button(id, Variant::Secondary)
+            .row()
+            .gap(SELECT_GAP)
+            .expanded(is_open)
+            .invalid_when(is_invalid, theme.danger);
+        ui.container(trigger, |ui| {
+            // Every label lies in the box in a clear color under the chosen one, so the select keeps the width of its
+            // widest label at every choice, as a select of a browser does
+            let labels_box = Style::new().h(BUTTON_HEIGHT - 2).no_select();
+            ui.container(labels_box, |ui| {
+                let width_label = Style::new()
+                    .ellipsis()
+                    .font_size(BUTTON_FONT_SIZE)
+                    .text_color(TRANSPARENT);
+                for &option in labels {
+                    ui.text(width_label, option);
+                }
+                let chosen = Style::new()
+                    .overlay()
+                    .anchor_center_y()
+                    .tooltip_when_cut()
+                    .font_size(BUTTON_FONT_SIZE)
+                    .text_color(color);
+                ui.text(chosen, label);
+            });
+            let chevron = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
+            ui.text(chevron, icon_text(icon::CHEVRON_DOWN));
+            if !is_open {
+                return;
+            }
+            let list = ui
+                .style_menu(select_list_id(id))
+                .with_role(ROLE_LISTBOX)
+                .expand_w()
+                .offset(0, POPUP_GAP);
+            ui.container(list, |ui| {
+                for (index, &option) in labels.iter().enumerate() {
+                    let is_selected = index == selected;
+                    let style = ui
+                        .style_menu_item(option_id(id, index as u32))
+                        .with_role(ROLE_OPTION)
+                        .tooltip_when_cut()
+                        .when(is_selected, |style| style.bg(theme.surface_active).selected(true));
+                    ui.text(style, option);
+                }
+            });
+        });
+    }
+}
+
+impl<S: ElementSink> Drop for Select<'_, S> {
     fn drop(&mut self) {
         self.write();
     }
@@ -4880,7 +5033,7 @@ struct SizedPathRecord {
 
 /// The record a `Style<Ext>` names once merged with the record of its base, with a `len` of 0 when no component is left.
 struct MergedRecord {
-    words: [u32; MAX_EXT_RECORD_WORDS],
+    words: [u32; STYLE_RECORD_WORDS],
     len: usize,
 }
 
@@ -4897,7 +5050,7 @@ enum ResizeSide {
 #[inline(never)]
 #[expect(
     clippy::indexing_slicing,
-    reason = "each block goes in once, so len stays within MAX_EXT_RECORD_WORDS, and pick reads words 0 to 4 of cq_lengths"
+    reason = "each block goes in once, so len stays within STYLE_RECORD_WORDS, and pick reads words 0 to 4 of cq_lengths"
 )]
 fn merge_ext_record(table: &[u32], base_ext_index: u32, ext: Ext) -> MergedRecord {
     let base: &[u32] = match base_ext_index {
@@ -4913,7 +5066,7 @@ fn merge_ext_record(table: &[u32], base_ext_index: u32, ext: Ext) -> MergedRecor
             .copied()
             .unwrap_or(0),
     };
-    let mut words = [0; MAX_EXT_RECORD_WORDS];
+    let mut words = [0; STYLE_RECORD_WORDS];
     let mut len = 1;
     let mut merge_paint = |paint: Option<Paint>, component: u32, fields_shift: u32| {
         let base_paint = match base_mask & component {
@@ -5057,12 +5210,7 @@ fn read_ext_record(table: &[u32], style: Style) -> Option<&[u32]> {
     clippy::indexing_slicing,
     reason = "len ends the first mask words, which leave room for mask2 and the link block"
 )]
-fn append_more_blocks(
-    words: &mut [u32; MAX_EXT_RECORD_WORDS],
-    len: usize,
-    mask2: u32,
-    link: Option<[u32; 2]>,
-) -> usize {
+fn append_more_blocks(words: &mut [u32; STYLE_RECORD_WORDS], len: usize, mask2: u32, link: Option<[u32; 2]>) -> usize {
     let mask2 = mask2 | (EXT_LINK * u32::from(link.is_some()));
     if mask2 == 0 {
         return len;

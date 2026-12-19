@@ -26,10 +26,10 @@ use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
     A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDABLE, A11Y_EXPANDED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED,
     BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, DIR_LTR,
-    EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_VIRTUAL_LIST_BLOCK_WORDS,
-    FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_DIALOG, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
-    ROLE_TABLE, TEXT_INPUT_HEADER_BYTES, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
+    EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_LINK, EXT_LINK_BLOCK_WORDS,
+    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER,
+    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, TEXT_INPUT_HEADER_BYTES, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, calculate_max_watch_entries};
 use nak_abi::icon;
@@ -2097,10 +2097,6 @@ fn each_refusal_of_a_request_a_field_or_an_ext_record_names_its_one_cause() {
             "text input element 2 has the id 0, which cannot take the focus",
         ),
         (
-            field(TextInputRefusal::IdDisabled),
-            "text input element 2 has the id DISABLED_ID, which cannot take the focus",
-        ),
-        (
             field(TextInputRefusal::PasswordWraps),
             "text input element 2 sets A11Y_PASSWORD with LAYOUT_TEXT_WRAP, and a password field holds one line",
         ),
@@ -2649,13 +2645,13 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     );
     let rect = solver.node_rect(2);
     assert_eq!([rect.x, rect.y, rect.w, rect.h], [-8000, MAX_PX, 120, 68]);
-    let link = [EXT_LINK, 0, 0];
+    let more = [EXT_LINK | EXT_LABEL_FOR, 0, 0, 1, 0];
     let mut longest = full.to_vec();
     longest[0] |= EXT_VIRTUAL_LIST | EXT_MORE;
     let height_word = 10;
     longest[height_word] = 0;
     longest.extend([MAX_VIRTUAL_PX; 2]);
-    longest.extend(link);
+    longest.extend(more);
     assert_eq!(longest.len() + EXT_IMAGE_BLOCK_WORDS, MAX_EXT_RECORD_WORDS);
     arena.write_words(table, &longest);
     arena.ext = [table, longest.len() as u32];
@@ -2668,7 +2664,7 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     pictured[0] |= EXT_IMAGE | EXT_MORE;
     let mode = (IMAGE_MODE_BITS & !IMAGE_FIT_MASK) | IMAGE_FIT_NONE;
     pictured.extend([1 | 1 << 16, mode, 0, 0]);
-    pictured.extend(link);
+    pictured.extend(more);
     assert_eq!(pictured.len() + EXT_VIRTUAL_LIST_BLOCK_WORDS, MAX_EXT_RECORD_WORDS);
     arena.write_words(table, &pictured);
     arena.ext = [table, pictured.len() as u32];

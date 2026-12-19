@@ -107,9 +107,9 @@ pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
     CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, ResizeHandle, Role,
-    SLIDER_HEIGHT, SLIDER_THUMB_SIZE, ScrollAlign, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInputBuffer,
-    TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, id, item_id, item_index,
-    oklch, oklcha, premultiply, rgb, rgba, to_pixel, with_alpha,
+    SLIDER_HEIGHT, SLIDER_THUMB_SIZE, ScrollAlign, Select, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInput,
+    TextInputBuffer, TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, id,
+    item_id, item_index, oklch, oklcha, premultiply, rgb, rgba, to_pixel, with_alpha,
 };
 pub use net::{navigate, replace_route};
 
@@ -128,9 +128,8 @@ pub const MIB: u32 = 1024 * 1024;
 const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
 const EXT_WORD_BYTES: u32 = size_of::<u32>() as u32;
 const SIGNED_DIGITS: usize = U32_DIGITS + 1;
-const FIRST_EXT_WORDS: u32 = 32;
+const FIRST_EXT_WORDS: u32 = MAX_EXT_RECORD_WORDS as u32;
 const EXT_GROWTH: u32 = 4;
-const _: () = assert!(MAX_EXT_RECORD_WORDS as u32 <= FIRST_EXT_WORDS);
 const STYLE_TAIL_WORD: usize = offset_of!(UiElement, corner_radius) / 4;
 const A11Y_TAIL_WORD: usize = offset_of!(UiElement, role) / 4;
 const _: () = assert!(

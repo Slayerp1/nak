@@ -154,6 +154,11 @@ const FIELD_COUNT: usize = 2;
 const NOTES: u64 = id("notes");
 const PASSWORD: u64 = id("password");
 const SHOW_PASSWORD: u64 = id("show_password");
+const READ_ONLY_FIELD: u64 = id("read_only_field");
+const READ_ONLY_TEXT: &str = "nak://showcase";
+const LOCKED_NAME: &str = "Ada";
+const CODE_FIELD: u64 = id("code_field");
+const FIRST_CODE: &str = "12ab";
 const NOTES_BYTES: usize = 1024 * 1024;
 const FIRST_PERMILLE: u32 = 400;
 const NOTES_HEIGHT: u16 = 96;
@@ -399,6 +404,10 @@ struct App {
     password            : TextBuffer<FIELD_BYTES>,
     shows_password      : bool,
     notes               : TextBuffer<NOTES_BYTES>,
+    read_only_text      : TextBuffer<FIELD_BYTES>,
+    locked_name         : TextBuffer<FIELD_BYTES>,
+    locked_note         : TextBuffer<FIELD_BYTES>,
+    code                : TextBuffer<FIELD_BYTES>,
     sample_px           : u16,
     sample_styles       : [bool; SAMPLE_STYLES.len()],
 
@@ -417,6 +426,9 @@ fn init(app: &mut App) {
     app.permille = FIRST_PERMILLE;
     app.sample_px = FIRST_SAMPLE_PX;
     app.slider_permille = FIRST_SLIDER_PERMILLE;
+    app.read_only_text.set(READ_ONLY_TEXT);
+    app.locked_name.set(LOCKED_NAME);
+    app.code.set(FIRST_CODE);
 }
 
 fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
@@ -779,6 +791,7 @@ fn write_widget_cards(ui: &mut Ui, app: &App, route: &str) {
 
 fn write_popups(ui: &mut Ui, app: &App) {
     ui.row(Style::new().center_cross().gap(8), |ui| {
+        ui.label_for(VIEW_SELECT, "View");
         ui.select(VIEW_SELECT, &VIEW_LABELS, app.view_choice, app.view_select_open);
         ui.tooltip("List layout");
         ui.button(ACTIONS, "Actions", Variant::Secondary);
@@ -864,6 +877,7 @@ fn write_button_states(ui: &mut Ui, app: &App) {
 
 fn write_sliders(ui: &mut Ui, app: &App) {
     ui.row(Style::new().center_cross().gap(12), |ui| {
+        ui.label_for(SLIDER, "Level");
         ui.container(Style::new().w(SLIDER_WIDTH), |ui| {
             ui.slider(SLIDER, app.slider_permille);
         });
@@ -939,6 +953,22 @@ fn write_fields(ui: &mut Ui, app: &mut App) {
     });
     let notes = ui.style_text_area(NOTES).h(NOTES_HEIGHT);
     ui.text_input(notes, &mut app.notes, "Notes, up to 1 MB");
+    let row = Style::new().center_cross().expand_w().gap(8);
+    ui.row(row, |ui| {
+        ui.label_for(READ_ONLY_FIELD, "Address");
+        ui.text_field(READ_ONLY_FIELD, &mut app.read_only_text, "").read_only();
+    });
+    ui.row(row, |ui| {
+        ui.label_for(DISABLED_ID, "Locked");
+        ui.text_field(DISABLED_ID, &mut app.locked_name, "");
+        ui.text_field(DISABLED_ID, &mut app.locked_note, "No note");
+    });
+    ui.row(row, |ui| {
+        ui.label_for(CODE_FIELD, "Code");
+        let is_invalid = !app.code.as_str().bytes().all(|byte| byte.is_ascii_digit());
+        ui.text_field(CODE_FIELD, &mut app.code, "Digits only")
+            .invalid(is_invalid);
+    });
 }
 
 fn write_telemetry(ui: &mut Ui, app: &mut App, tick: u32) {
@@ -1589,6 +1619,10 @@ nak_main!(
         password: TextBuffer::new(),
         shows_password: false,
         notes: TextBuffer::new(),
+        read_only_text: TextBuffer::new(),
+        locked_name: TextBuffer::new(),
+        locked_note: TextBuffer::new(),
+        code: TextBuffer::new(),
         sample_px: 0,
         sample_styles: [false; SAMPLE_STYLES.len()],
         canvas: [[0; 4]; CANVAS_PIXELS],

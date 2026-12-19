@@ -23,6 +23,7 @@ use crate::settings::{
     CloseLastView, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction,
     SettingsState,
 };
+use crate::theme::{SYSTEM_ID, THEMES, Theme};
 use crate::update::{InstallActivity, UpdateCard, UpdateStatus, read_history};
 use crate::view::GuestAddress;
 use nak_abi::element::DISABLED_ID;
@@ -32,8 +33,8 @@ use nak_abi::route::split_route;
 use nak_abi::update::{ChangelogLine, ReleaseVersion, parse_changelog_line};
 use nak_abi::{encode_pubkey_hex, icon};
 use nak_ui::{
-    Ext, Paint, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id, slider_step_from_key,
-    slider_step_from_pointer,
+    Ext, Paint, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id, item_id, item_index,
+    slider_step_from_key, slider_step_from_pointer,
 };
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -194,6 +195,15 @@ const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
+// The card of `system` is item 0, and the card of each theme of `THEMES` follows in their order
+const THEME_CARD_ID_NAME: &str = "settings_theme";
+const THEME_CARD_WIDTH: u16 = 124;
+const THEME_CARD_HEIGHT: u16 = 72;
+const THEME_CARD_PADDING: u16 = 10;
+const THEME_CARD_BORDER: u8 = 2;
+const THEME_SWATCH_SIZE: u16 = 16;
+const THEME_SWATCH_GAP: u16 = 4;
+const THEME_SWATCH_RADIUS: u16 = 4;
 const CHECK_UPDATES_TOGGLE: u64 = id("updates_check_daily");
 const CHECK_FOR_UPDATES: u64 = id("updates_check_now");
 const INSTALL_UPDATE: u64 = id("updates_install");
@@ -831,10 +841,14 @@ pub fn find_settings_action(id: u64, values: &Settings) -> Option<SettingsAction
         CHECK_UPDATES_TOGGLE => SettingsAction::ToggleCheckUpdates,
         CHECK_FOR_UPDATES => SettingsAction::CheckForUpdates,
         INSTALL_UPDATE => SettingsAction::InstallUpdate,
-        _ => {
-            let step = PICTURE_MEMORY_CHOICES.iter().position(|&choice| choice == id)?;
-            SettingsAction::SetPictureMemory(PICTURE_MEMORY_STEPS[step])
-        }
+        _ => match item_index(id, THEME_CARD_ID_NAME) {
+            Some(0) => SettingsAction::SetTheme(SYSTEM_ID),
+            Some(card) => SettingsAction::SetTheme(THEMES.get(card as usize - 1)?.id),
+            None => {
+                let step = PICTURE_MEMORY_CHOICES.iter().position(|&choice| choice == id)?;
+                SettingsAction::SetPictureMemory(PICTURE_MEMORY_STEPS[step])
+            }
+        },
     };
     (!is_selected_setting(action, values)).then_some(action)
 }
@@ -853,6 +867,7 @@ pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
         SettingsAction::SetPictureMemory(bytes) => bytes == values.picture_memory_bytes,
         SettingsAction::SetDefaultZoom(zoom_pct) => zoom_pct == values.default_zoom_pct,
         SettingsAction::SetUiZoom(zoom_pct) => zoom_pct == values.ui_zoom_pct,
+        SettingsAction::SetTheme(id) => id == values.theme.map_or(SYSTEM_ID, |theme| theme.id),
         _ => false,
     }
 }
@@ -1587,6 +1602,7 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
         if let Some(banner) = settings.banner() {
             ui.banner(Tone::Warning, banner, |_| {});
         }
+        write_theme_settings(ui, styles, settings);
         write_scroll_settings(ui, styles, settings);
         write_zoom_settings(ui, styles, settings);
         write_tab_settings(ui, styles, settings);
@@ -1781,6 +1797,54 @@ fn write_page_column(ui: &mut Ui<&mut LayoutSolver>, title: &str, content: impl 
         ui.container(column, |ui| {
             ui.text(Style::new().font_size(TITLE_FONT_PX), title);
             content(ui);
+        });
+    });
+}
+
+fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
+    let values = &settings.values;
+    write_section(ui, "Appearance", |ui| {
+        write_setting(ui, styles, "Theme", &["Apps keep their own colors"], |ui| {
+            write_theme_card(ui, 0, SYSTEM_ID, "System", settings.system_theme, values);
+            for (card, theme) in (1..).zip(THEMES) {
+                write_theme_card(ui, card, theme.id, theme.name, theme, values);
+            }
+        });
+    });
+}
+
+// A card shows the page, the panel, the button, the link and the text of `theme`, which for the card of `system` is
+// the theme the OS gives now
+fn write_theme_card(
+    ui: &mut Ui<&mut LayoutSolver>,
+    card: u32,
+    id: &'static str,
+    name: &str,
+    theme: &Theme,
+    values: &Settings,
+) {
+    let palette = ui.palette;
+    let is_picked = is_selected_setting(SettingsAction::SetTheme(id), values);
+    let border = if is_picked { palette.accent } else { palette.border };
+    let style = (ui.style_button(item_id(THEME_CARD_ID_NAME, card), Variant::Secondary))
+        .col()
+        .w(THEME_CARD_WIDTH)
+        .h(THEME_CARD_HEIGHT)
+        .pad(THEME_CARD_PADDING)
+        .gap(CONTROL_GAP)
+        .border(border, THEME_CARD_BORDER)
+        .selected(is_picked);
+    ui.container(style, |ui| {
+        ui.text(Style::new(), name);
+        ui.row(Style::new().gap(THEME_SWATCH_GAP), |ui| {
+            let shown = &theme.palette;
+            for color in [shown.bg, shown.card, shown.primary, shown.accent, shown.text] {
+                let swatch = Style::new()
+                    .w(THEME_SWATCH_SIZE)
+                    .h(THEME_SWATCH_SIZE)
+                    .radius(THEME_SWATCH_RADIUS);
+                ui.element(swatch.bg(color).border(palette.border, 1));
+            }
         });
     });
 }
@@ -2847,7 +2911,10 @@ mod tests {
             SettingsAction::ToggleTabDots,
             SettingsAction::FetchSymbolsOnLoad,
         ];
-        let expected: Vec<SettingsAction> = ([SettingsAction::ToggleSmoothScroll].into_iter().chain(scroll_at_start))
+        let themes = THEMES.map(|theme| SettingsAction::SetTheme(theme.id));
+        let expected: Vec<SettingsAction> = (themes.into_iter())
+            .chain([SettingsAction::ToggleSmoothScroll])
+            .chain(scroll_at_start)
             .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_start)
             .chain(collect_memory_choices(512 << 20))
@@ -2889,7 +2956,9 @@ mod tests {
             SettingsAction::OpenCrashReports,
             SettingsAction::OpenDataDir,
         ];
-        let expected: Vec<SettingsAction> = ([SettingsAction::ToggleSmoothScroll].into_iter().chain(scroll_at_page))
+        let expected: Vec<SettingsAction> = (themes.into_iter())
+            .chain([SettingsAction::ToggleSmoothScroll])
+            .chain(scroll_at_page)
             .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_page)
             .chain(collect_memory_choices(64 << 20))

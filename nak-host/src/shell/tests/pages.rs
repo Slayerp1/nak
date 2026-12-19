@@ -253,7 +253,7 @@ fn links_resolve_against_their_page_and_bare_addresses_become_links_as_on_github
     fs::write(dir.path.join("guide").join("a.md"), source).unwrap();
     let mut shell = Shell::new(View::open_document(&dir.path, "/guide/a.md", &build_idle_client()).unwrap());
     shell = open_route(&dir, "/guide/a.md", shell);
-    wait_until(&mut shell, &mut FrameBuffers::new(), "the links", |text| {
+    wait_until(&mut shell, &mut FrameBuffers::new(), 0, "the links", |text| {
         text == "HTTPS://A.org"
     });
     let solver = shell.view(0).solver();
@@ -827,7 +827,7 @@ pub(super) fn open_page(dir: &TempDir, name: &str, source: &str) -> Shell {
     let path = dir.path.join(name);
     fs::write(&path, source).unwrap();
     let mut shell = open_document(&path);
-    wait_until(&mut shell, &mut FrameBuffers::new(), "the page", |text| {
+    wait_until(&mut shell, &mut FrameBuffers::new(), 0, "the page", |text| {
         !text.is_empty()
     });
     shell

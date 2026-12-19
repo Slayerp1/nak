@@ -3,9 +3,8 @@ use std::ops::{ControlFlow, Range};
 use super::*;
 use crate::layout::tests::{PRIMITIVE_CAPACITY, TestArena, build_column_root, find_element};
 use crate::layout::{
-    DeterministicAtlas, DeterministicFonts, FOCUS_RING_COLOR, FOCUS_RING_GAP_PX, FOCUS_RING_WIDTH_PX,
-    LAYOUT_HOST_SIZED, NodeRect, PIXELS_LEAF, SELECTION_COLOR, TextPos, TextSelection, TooltipTrigger,
-    for_each_text_line,
+    DeterministicAtlas, DeterministicFonts, FOCUS_RING_GAP_PX, FOCUS_RING_WIDTH_PX, LAYOUT_HOST_SIZED, NodeRect,
+    PIXELS_LEAF, TextPos, TextSelection, TooltipTrigger, for_each_text_line,
 };
 use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::sim_world::SplitMix64;
@@ -13,7 +12,7 @@ use nak_abi::element::{
     ALIGN_SIDE_LEFT, ALIGN_SPACE_BETWEEN, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, MAIN_ALIGN_SHIFT,
     PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER,
 };
-use nak_ui::{Ext, Paint, Style, Tone, Ui, Variant, id};
+use nak_ui::{Ext, Paint, SELECTION_COLOR, Style, Tone, Ui, Variant, id};
 
 const PAGE: u64 = id("page");
 const PARAGRAPH: u64 = id("paragraph");
@@ -2840,7 +2839,7 @@ fn focus_rings_of_a_wrapped_link_follow_its_line_boxes() {
     assert!(boxes.len() > 2);
     assert_eq!(rings.len(), boxes.len());
     for (ring, painted) in rings.iter().zip(&boxes) {
-        assert_eq!(ring.border_color, FOCUS_RING_COLOR);
+        assert_eq!(ring.border_color, solver.theme().focus_ring);
         assert_eq!(ring.pos, painted.pos.map(|side| side - reach));
         assert_eq!(ring.size, painted.size.map(|side| side + 2.0 * reach));
     }

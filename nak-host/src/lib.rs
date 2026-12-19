@@ -26,6 +26,7 @@ mod settings;
 mod shell;
 mod symbols;
 mod text_edit;
+mod theme;
 mod tooltip;
 mod typed_address;
 mod update;

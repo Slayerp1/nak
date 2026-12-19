@@ -705,7 +705,7 @@ fn layer_builders_attach_to_the_last_widget_written_at_their_level() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new(), |ui| {
-        ui.tab(ANCHOR, PAGE_BOX, "A tab", 120, true, None);
+        ui.tab(ANCHOR, PAGE_BOX, "A tab", 120, Some(0), None);
         ui.tooltip("The tab");
         ui.icon_button(MODAL_BUTTON, icon::MENU, Variant::Ghost);
         ui.tooltip("Menu");

@@ -247,8 +247,11 @@ pub struct FrameContext {
     /// The bytes of the input region at the top of the Frame Arena, a multiple of `HOST_INPUT_ALIGN` and at most
     /// `frame_arena_size / MAX_HOST_INPUT_DIVISOR`. The guest writes no byte there and none above it.
     pub host_input_bytes   : u32,
+    /// The current `ENV_*` bits of the person for this frame. The field can be ahead of a queued `EnvironmentEvent` when a
+    /// guest is throttled.
+    pub env_flags          : u16,
     /// Reserved, 0.
-    pub reserved_in        : u32,
+    pub reserved_in        : u16,
 }
 
 impl FrameContext {
@@ -425,7 +428,8 @@ const _: () = {
     assert!(offset_of!(FrameContext, watch_count) == 236);
     assert!(offset_of!(FrameContext, wall_clock_ms) == 240);
     assert!(offset_of!(FrameContext, host_input_bytes) == 248);
-    assert!(offset_of!(FrameContext, reserved_in) == 252);
+    assert!(offset_of!(FrameContext, env_flags) == 252);
+    assert!(offset_of!(FrameContext, reserved_in) == 254);
     assert!(size_of::<TextSplice>() == 24 && align_of::<TextSplice>() == 8);
     assert!(offset_of!(TextSplice, field_id) == 0);
     assert!(offset_of!(TextSplice, base_len) == 8);

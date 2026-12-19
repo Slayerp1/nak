@@ -13,8 +13,8 @@ use nak_abi::route::{RouteParts, split_route};
 use nak_abi::wire::{CONTENT_UTF8, MAX_ROUTE_BYTES};
 use nak_sdk::net::{NetError, Query, TransportError};
 use nak_sdk::{
-    ENV_DARK, ENV_HIGH_CONTRAST, FRAME_INPUT_FILES_CHANGED, Frame, MIB, Palette, ScrollAlign, Style, TextBuffer, Ui,
-    VirtualRows, nak_main, replace_route,
+    FRAME_INPUT_FILES_CHANGED, Frame, MIB, Palette, ScrollAlign, Style, TextBuffer, Ui, VirtualRows, nak_main,
+    replace_route,
 };
 
 use arena::{ARENA, ARENA_BYTES};
@@ -47,25 +47,6 @@ const PAGE_PADDING: u16 = 24;
 const DOCUMENT_EXTENSIONS: [&str; 2] = ["md", "markdown"];
 const ROOT: &str = "/";
 const BYTE_ORDER_MARK: char = '\u{FEFF}';
-const LIGHT: Palette = Palette {
-    bg: 0xFFFF_FFFF,
-    card: 0xF6F8_FAFF,
-    surface: 0xEAEE_F2FF,
-    surface_hover: 0xD8DE_E4FF,
-    surface_active: 0xCED5_DCFF,
-    border: 0xD0D7_DEFF,
-    text: 0x1F23_28FF,
-    text_muted: 0x5963_6EFF,
-    primary: 0x0969_DAFF,
-    primary_hover: 0x0550_AEFF,
-    primary_active: 0x033D_8BFF,
-    on_primary: 0xFFFF_FFFF,
-    accent: 0x0969_DAFF,
-    accent_hover: 0x0550_AEFF,
-    success: 0x1A7F_37FF,
-    warning: 0x9A67_00FF,
-    danger: 0xCF22_2EFF,
-};
 const DARK_HIGH_CONTRAST: Palette = Palette {
     bg: 0x0A0C_10FF,
     card: 0x0104_09FF,
@@ -128,7 +109,6 @@ struct Viewer {
     needs_reparse  : bool,
     /// True until any `<details>` enclosing the current route fragment have been opened.
     seeks_fragment : bool,
-    palette        : &'static Palette,
 }
 
 impl Viewer {
@@ -149,7 +129,6 @@ impl Viewer {
             toggles: Toggles::new(),
             needs_reparse: false,
             seeks_fragment: true,
-            palette: &LIGHT,
         }
     }
 
@@ -291,12 +270,12 @@ fn render(frame: &Frame, ui: &mut Ui, viewer: &mut Viewer) {
         viewer.menu_file.set_buffer_bytes(MENU_BUFFER_BYTES);
         viewer.file.set_buffer_bytes(MAX_FILE_BYTES);
     }
-    for event in frame.events() {
-        if let Some(environment) = event.environment() {
-            viewer.palette = pick_palette(environment.env_flags);
-        }
-    }
-    ui.palette = viewer.palette;
+    ui.palette = match (frame.uses_high_contrast(), frame.uses_dark_mode()) {
+        (true, true) => &DARK_HIGH_CONTRAST,
+        (true, false) => &LIGHT_HIGH_CONTRAST,
+        (false, true) => &Palette::SLATE,
+        (false, false) => &Palette::LIGHT,
+    };
     viewer.menu_file.fetch(ui, MENU_PATH);
     let can_read_page = viewer.read_menu();
     viewer.find_request(frame);
@@ -372,15 +351,6 @@ fn is_markdown_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or_default();
     (name.rsplit_once('.'))
         .is_some_and(|(_, end)| (DOCUMENT_EXTENSIONS.iter()).any(|known| end.eq_ignore_ascii_case(known)))
-}
-
-fn pick_palette(env_flags: u16) -> &'static Palette {
-    match (env_flags & ENV_HIGH_CONTRAST != 0, env_flags & ENV_DARK != 0) {
-        (true, true) => &DARK_HIGH_CONTRAST,
-        (true, false) => &LIGHT_HIGH_CONTRAST,
-        (false, true) => &Palette::SLATE,
-        (false, false) => &LIGHT,
-    }
 }
 
 // Static files arrive as `CONTENT_BYTES`, backend pages as `CONTENT_UTF8`.

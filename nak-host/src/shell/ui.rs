@@ -64,7 +64,7 @@ pub(super) const CORNER_BOX_PADDING_Y: u16 = 4;
 // hover and clicks away from the View underneath. These three ids are the nonzero ids the shell hit test reads over them, and
 // the code does not compare them. A banner carries the id the UI builder gives every banner
 pub(super) const VIEW_BAR: u64 = id("view_bar");
-const BAR: u64 = id("bar");
+pub(super) const BAR: u64 = id("bar");
 const MENU_PANEL: u64 = id("menu_panel");
 const KEY_PANEL_MAX_WIDTH: u16 = 332;
 const KEY_PANEL_GAP: u16 = 10;
@@ -155,8 +155,8 @@ pub(super) fn write_window_bar(
     });
     let logical_w = to_logical_size(window_w.into(), scale_permille) as u32;
     let strip = calculate_tab_strip(logical_w, tabs.len(), active, capture_hint_w);
-    let palette = ui.palette;
-    let bar = BAR_STYLE.bg(palette.bg).id(BAR).takes_pointer();
+    let theme = ui.sink_mut(()).theme();
+    let bar = BAR_STYLE.bg(theme.bar).id(BAR).takes_pointer();
     ui.container(bar, |ui| {
         ui.container(Style::new(), |ui| {
             let anchor = ui.element_count();
@@ -185,7 +185,7 @@ pub(super) fn write_window_bar(
                     item_id(TAB_CLOSE_ID_NAME, tab.serial),
                     &title,
                     width,
-                    is_active,
+                    is_active.then_some(theme.active_tab),
                     dot_colors,
                 );
                 write_tooltip(ui, tooltips, anchor, tab_id, || format_tab_tooltip(tab));
@@ -704,8 +704,8 @@ fn write_view_bar(
     popover: Option<&ShellPopover>,
     tooltips: &mut BarTips,
 ) {
-    let palette = ui.palette;
-    let bar = BAR_STYLE.bg(palette.bg).id(VIEW_BAR).takes_pointer();
+    let theme = ui.sink_mut(()).theme();
+    let bar = BAR_STYLE.bg(theme.bar).id(VIEW_BAR).takes_pointer();
     let address = view.format_address();
     ui.container(bar, |ui| {
         let steps = [
@@ -732,8 +732,9 @@ fn write_view_bar(
             format_action_tooltip("Reload", ShellAction::Reload)
         });
         let field = ui.style_text_field(item_id(ADDRESS_ID_NAME, index as u32));
+        let field = field.bg(theme.address_field);
         let field = if edited.is_some() {
-            field.border(palette.accent, 1)
+            field.border(theme.palette.accent, 1)
         } else {
             field
         };

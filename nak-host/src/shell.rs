@@ -12,6 +12,7 @@ use std::io;
 use std::iter;
 use std::mem;
 use std::path::Path;
+use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -52,6 +53,7 @@ use crate::scale::{
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
 use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection};
+use crate::theme::{LIGHT, SLATE};
 use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
 use crate::update::{TrustedKeys, UpdatePolicy, Updater, build_release_source, read_unix_secs};
@@ -73,7 +75,7 @@ use nak_abi::element::{
     DISABLED_ID, ROLE_LINK, ROLE_SLIDER,
 };
 use nak_abi::event::{
-    POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK,
+    ENV_DARK, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK,
     POINTER_BUTTON_FORWARD, POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY,
     POINTER_KIND_MOUSE, PointerEvent, SUBPX_PER_UNIT,
 };
@@ -472,18 +474,17 @@ impl Shell {
         self.utc_offset_read_at = Some(Instant::now());
     }
 
-    /// Takes the environment of the user, which the opening frame of every guest receives, and returns whether it changed. A
-    /// change goes to every guest with its next frame.
+    /// Takes the environment of the user as the OS gives it, which the opening frame of every guest receives, and
+    /// returns whether it changed what nak or a guest shows. A change goes to every guest with its next frame.
     pub fn update_environment(&mut self, environment: HostEnvironment) -> bool {
-        if environment == self.environment {
-            return false;
+        let is_dark = environment.env_flags & ENV_DARK != 0;
+        let system_theme = if is_dark { &SLATE } else { &LIGHT };
+        let has_new_system_theme = !ptr::eq(system_theme, self.settings.system_theme);
+        if has_new_system_theme {
+            self.settings.system_theme = system_theme;
+            self.build_pages_in_theme();
         }
-        self.environment = environment;
-        let environment = &self.environment;
-        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
-            view.push_environment(environment);
-        }
-        true
+        self.push_environment(environment) | has_new_system_theme
     }
 
     /// Hides every View while the window is minimized or draws no frame, and shows the Views of the active tab again.
@@ -504,7 +505,11 @@ impl Shell {
     }
 
     pub fn set_settings(&mut self, settings: SettingsState) {
+        let system_theme = self.settings.system_theme;
         self.settings = settings;
+        self.settings.system_theme = system_theme;
+        self.build_pages_in_theme();
+        self.push_environment(self.environment.clone());
         self.follow_data_dir();
     }
 
@@ -1039,7 +1044,20 @@ impl Shell {
             .map(|[width, height]| ClipRect::from_viewport(0, 0, clamp_to_i32(width), clamp_to_i32(height)));
         let views = (rects.into_iter().zip(&self.tab().views))
             .filter_map(|(rect, view)| view.background_color().map(|color| (rect, color)));
-        let edge_boxes = write_edge_boxes(&mut slot.primitives[total_primitives..], window, image, views);
+        let window_bar = ClipRect {
+            max_y: self.body_rect.min_y,
+            ..window
+        };
+        let panes = self.tab().calculate_pane_rects(self.body_rect);
+        let view_bars = (panes.into_iter().zip(rects))
+            .take(view_count)
+            .map(|(pane, view)| ClipRect {
+                max_y: view.min_y,
+                ..pane
+            });
+        let bar_color = self.shell_solver.theme().bar;
+        let areas = views.chain(iter::once(window_bar).chain(view_bars).map(|bar| (bar, bar_color)));
+        let edge_boxes = write_edge_boxes(&mut slot.primitives[total_primitives..], window, image, areas);
         ShellFrame {
             primitive_count: total_primitives + edge_boxes,
             exit_requested: false,
@@ -2478,7 +2496,7 @@ impl Shell {
             utc_offset_minutes,
             ..self.environment.clone()
         };
-        self.update_environment(environment)
+        self.push_environment(environment)
     }
 
     fn adopt_view_job(&mut self, index: usize, job: RenderJob) {
@@ -4610,7 +4628,8 @@ impl Shell {
     // bar is dropped and the shell solves again before the next frame looks for the view under the pointer
     fn rebuild_from_settings(&mut self) {
         self.apply_scales();
-        self.build_pages();
+        self.build_pages_in_theme();
+        self.push_environment(self.environment.clone());
         self.revealed_view = self.find_reveal_zone_view();
         self.input.pending_shell_change = true;
         #[cfg(feature = "e2e-test")]
@@ -4650,6 +4669,34 @@ impl Shell {
             self.pending_install = Some(action);
             self.show_update_status();
         }
+    }
+
+    // Only a page shows the settings, so a catalog and the frame of an address are built again only in a new theme
+    fn build_pages_in_theme(&mut self) {
+        let theme = self.settings.theme();
+        if !ptr::eq(theme, self.shell_solver.theme()) {
+            self.shell_solver.set_theme(theme);
+            self.cut_tooltip_solver.set_theme(theme);
+            let views = self.tabs.iter_mut().flat_map(|tab| &mut tab.views);
+            for view in views.filter(|view| !view.is_host_page()) {
+                view.build_page(&self.settings);
+            }
+        }
+        self.build_pages();
+    }
+
+    // A guest gets the dark flag of the active theme, so the dark setting of the OS does not write over a picked theme
+    fn push_environment(&mut self, mut environment: HostEnvironment) -> bool {
+        let dark_flag = if self.settings.theme().is_dark { ENV_DARK } else { 0 };
+        environment.env_flags = environment.env_flags & !ENV_DARK | dark_flag;
+        if environment == self.environment {
+            return false;
+        }
+        self.environment = environment;
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            view.push_environment(&self.environment);
+        }
+        true
     }
 
     fn build_pages(&mut self) {

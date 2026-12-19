@@ -38,6 +38,7 @@ Add `Style::draggable()` (or use `ui.resize_edge_x`, `ui.resize_edge_y`, `ui.res
 - **Display-rate animation:** call `ui.request_redraw()` each frame while running and step from `frame.timestamp_us()`, clamping large deltas so paused or backgrounded tabs stay smooth. Use `Style::offset(dx, dy)` or `offset_permille(dx, dy)` to move a subtree without re-laying out siblings.
 - **One-shot visible timer:** compute a target microsecond timestamp and call `ui.request_redraw_at(ts)` so the app sleeps until that moment (and skips waking while the tab is hidden).
 - **Background timer:** call `ui.request_wake_at(ts)` to wake even when the tab is hidden (for example, updating the tab title with `ui.title(...)`). Check `if frame.is_hidden() { return; }` after updating state and title to skip building UI elements while hidden.
+- **Reduced motion:** check `frame.uses_reduced_motion()` to skip or shorten animations when the OS asks for less motion.
 
 ## Raw Input Capture
 
@@ -47,6 +48,109 @@ Games and interactive canvases call `ui.request_capture()` so clicking the pane 
 
 Attach `Style::watch_size_and_visibility()` or `Style::watch_scroll()` to an element with a unique ID when the guest must react to laid-out device pixel sizes, visibility, or scroll offsets (for example, sizing a pixel canvas to its box or loading the next page of an infinite list). Read the result on subsequent frames via `frame.find_watch(ID)`. Watch entries are capped at `frame_arena_size / 512` per frame (128 on a 64 KiB arena, up to 32,768 on a 16 MiB arena), and exceeding the limit rejects the frame (`InvalidWatch`).
 
+## Colors, Palettes, and Dark Mode
+
+The theme a person picks in `about:settings` colors only `nak` (its tabs, bars, built-in pages, and DevTools). An app keeps the colors it emits, so a person cannot accidentally turn a carefully tuned app unreadable.
+
+### One Palette for the App
+
+Every frame starts with `ui.palette` set to `&Palette::GRAY` (a dark gray palette with white buttons and blue links). Assign another `&'static Palette` at the top of `render()` to recolor every widget emitted after it.
+
+Built-in constants on `Palette` are `GRAY`, `GRAY_STEEL`, `GRAY_TEAL`, `GRAY_AMBER`, `SLATE`, `MOCHA`, and `LIGHT`. Struct update syntax builds a custom variation in a `const`:
+
+```rust
+use nak_sdk::{Frame, Palette, Ui, hex};
+
+const BRAND: Palette = Palette {
+    accent: hex("#E0A458"),
+    accent_hover: hex("#EDB872"),
+    ..Palette::GRAY
+};
+
+fn render(_frame: &Frame, ui: &mut Ui) {
+    ui.palette = &BRAND;
+    // Emit the rest of the page with BRAND.
+}
+```
+
+### A Toggle Between Two Palettes
+
+Store a `bool` in `App`, flip it on click, and set `ui.palette` before emitting widgets:
+
+```rust
+use nak_sdk::{Frame, Palette, Ui, id};
+
+const DARK: u64 = id("dark");
+
+struct App {
+    is_dark: bool,
+}
+
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
+    if frame.clicked_id() == DARK {
+        app.is_dark = !app.is_dark;
+    }
+    ui.palette = if app.is_dark { &Palette::SLATE } else { &Palette::LIGHT };
+    ui.toggle(DARK, "Dark mode", app.is_dark);
+}
+```
+
+### Following the Person With `uses_dark_mode()`
+
+`frame.uses_dark_mode()` returns the dark preference reported by `nak` without looping over `EVENT_ENVIRONMENT`. That flag follows the theme picked in `about:settings`, or the OS dark setting when the theme is `System`.
+
+An app with its own toggle can initialize from the preference on the first frame and let the toggle take over after that:
+
+```rust
+fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
+    if frame.is_first_frame() {
+        app.is_dark = frame.uses_dark_mode();
+    }
+    if frame.clicked_id() == DARK {
+        app.is_dark = !app.is_dark;
+    }
+    ui.palette = if app.is_dark { &Palette::SLATE } else { &Palette::LIGHT };
+    ui.toggle(DARK, "Dark mode", app.is_dark);
+}
+```
+
+An app without a toggle can read `frame.uses_dark_mode()` on every frame so it updates whenever the theme or OS setting changes:
+
+```rust
+fn render(frame: &Frame, ui: &mut Ui) {
+    ui.palette = if frame.uses_dark_mode() { &Palette::SLATE } else { &Palette::LIGHT };
+    // Emit the rest of the page.
+}
+```
+
+### High Contrast
+
+`frame.uses_high_contrast()` returns the OS high-contrast setting. Check it before `uses_dark_mode()` so a high-contrast choice wins over the ordinary dark or light palette:
+
+```rust
+use nak_sdk::{Frame, Palette, hex};
+
+const DARK_HC: Palette = Palette {
+    bg: hex("#0A0C10"),
+    text: hex("#FFFFFF"),
+    ..Palette::SLATE
+};
+const LIGHT_HC: Palette = Palette {
+    text: hex("#0E1116"),
+    border: hex("#20252C"),
+    ..Palette::LIGHT
+};
+
+fn pick_palette(frame: &Frame) -> &'static Palette {
+    match (frame.uses_high_contrast(), frame.uses_dark_mode()) {
+        (true, true) => &DARK_HC,
+        (true, false) => &LIGHT_HC,
+        (false, true) => &Palette::SLATE,
+        (false, false) => &Palette::LIGHT,
+    }
+}
+```
+
 ## Accessibility
 
 Screen readers do not work yet. Native OS accessibility through AccessKit is on the [roadmap](../ROADMAP.md).
@@ -54,7 +158,7 @@ Screen readers do not work yet. Native OS accessibility through AccessKit is on 
 What works today:
 
 - **Keyboard and zoom:** The Host handles focus and activation of controls (see [Controls, Focus, and `TextBuffer`](#controls-focus-and-textbuffer)). Users can zoom each pane, and set a default zoom from 50% to 200% in `about:settings`.
-- **System preferences:** `EVENT_ENVIRONMENT` reports `ENV_HIGH_CONTRAST`, `ENV_REDUCED_MOTION`, and `ENV_DARK`, so an app can adapt its contrast, animations, and palette.
+- **System preferences:** `frame.uses_dark_mode()`, `frame.uses_high_contrast()`, and `frame.uses_reduced_motion()` read `FrameContext::env_flags` directly on every frame (see [Colors, Palettes, and Dark Mode](#colors-palettes-and-dark-mode)). `EVENT_ENVIRONMENT` continues to report changes together with locale and UTC offset.
 
 To prepare an app for screen readers, use the built-in widgets such as `ui.button`, `ui.link_to`, `ui.checkbox`, `ui.select`, and `ui.modal`. They write the semantic role and state of each control. A plain box with only `Style::takes_pointer()` has no role, and `Tab` skips it.
 

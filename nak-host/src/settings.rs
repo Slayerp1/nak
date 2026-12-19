@@ -17,6 +17,7 @@ use crate::os::files::open_in_shell;
 use crate::os::install::{InstallChoices, InstallRequest, Installation, read_installation, uninstall};
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
+use crate::theme::{SYSTEM_ID, THEMES, Theme};
 use crate::update::UpdateStatus;
 
 const SETTINGS_FILE_NAME: &str = "settings.cfg";
@@ -32,7 +33,8 @@ const CTRL_WHEEL_ZOOM_KEY: &str = "ctrl_wheel_zoom";
 const TAB_DOTS_KEY: &str = "tab_dots";
 const DEFAULT_SEARCH_URL_KEY: &str = "default_search_url";
 const PICTURE_MEMORY_KEY: &str = "picture_memory";
-const KNOWN_KEYS: [&str; 12] = [
+const THEME_KEY: &str = "theme";
+const KNOWN_KEYS: [&str; 13] = [
     SMOOTH_SCROLL_KEY,
     WHEEL_LINES_KEY,
     SCROLLBAR_TRACK_KEY,
@@ -45,6 +47,7 @@ const KNOWN_KEYS: [&str; 12] = [
     TAB_DOTS_KEY,
     DEFAULT_SEARCH_URL_KEY,
     PICTURE_MEMORY_KEY,
+    THEME_KEY,
 ];
 /// Outside `KNOWN_KEYS`, so a reset to the defaults does not bring the question of the first start back.
 const FIRST_RUN_KEY: &str = "first_run_answered";
@@ -65,6 +68,8 @@ const ON_LOAD: &str = "on_load";
 const MAX_WHEEL_LINES: u32 = 10;
 const BYTES_PER_MIB: usize = 1 << 20;
 const DEFAULT_PICTURE_MEMORY_BYTES: usize = 512 << 20;
+/// `None` is `system`, the theme that follows the dark setting of the OS.
+const DEFAULT_THEME: Option<&Theme> = None;
 /// The zooms an older nak wrote to settings.cfg that left `ZOOM_STEPS` on 2026-12-02, read as the nearest step.
 const FORMER_ZOOM_STEPS: [u16; 5] = [67, 75, 125, 250, 300];
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -95,6 +100,8 @@ pub struct Settings {
     /// The limit of the copies of the pictures by path of every View of a window, one of `PICTURE_MEMORY_STEPS`.
     pub picture_memory_bytes     : usize,
     pub checks_updates           : bool,
+    /// The picked theme, `None` for the one that follows the dark setting of the OS.
+    pub theme                    : Option<&'static Theme>,
 }
 
 impl Default for Settings {
@@ -111,6 +118,7 @@ impl Default for Settings {
             search_url: None,
             picture_memory_bytes: DEFAULT_PICTURE_MEMORY_BYTES,
             checks_updates: true,
+            theme: DEFAULT_THEME,
         }
     }
 }
@@ -148,6 +156,8 @@ pub enum SettingsAction {
     SetUiZoom(u16),
     ToggleWheelZoom,
     ToggleTabDots,
+    /// The id of a theme of `THEMES`, or `SYSTEM_ID`.
+    SetTheme(&'static str),
     Register,
     Unregister,
     Install,
@@ -243,6 +253,8 @@ pub struct SettingsState {
     pub uses_system     : bool,
     pub update          : UpdateStatus,
     pub crashes         : Option<CrashReports>,
+    /// The theme that `system` gives, which the Shell sets from the dark setting of the OS.
+    pub system_theme    : &'static Theme,
 
     os_defaults    : Settings,
     seen_file      : SeenFile,
@@ -261,6 +273,11 @@ impl SettingsState {
         };
         state.error = state.read_file().err();
         state
+    }
+
+    /// The theme nak draws with, the picked one or the one of the OS.
+    pub fn theme(&self) -> &'static Theme {
+        self.values.theme.unwrap_or(self.system_theme)
     }
 
     pub fn apply_action(&mut self, action: SettingsAction) {
@@ -287,6 +304,7 @@ impl SettingsState {
                 self.write_key(CLOSE_LAST_VIEW_KEY, HOME_ON_EVERY_TAB);
             }
             SettingsAction::NeverShowHome => self.write_key(CLOSE_LAST_VIEW_KEY, CLOSE),
+            SettingsAction::SetTheme(id) => self.write_key(THEME_KEY, id),
             SettingsAction::AutoHideAddressBar => self.write_key(ADDRESS_BAR_KEY, AUTO_HIDE),
             SettingsAction::AlwaysShowAddressBar => self.write_key(ADDRESS_BAR_KEY, ALWAYS),
             SettingsAction::FetchSymbolsOnFault => self.write_key(SYMBOL_FETCH_KEY, ON_FAULT),
@@ -826,6 +844,8 @@ fn apply_value(values: &mut Settings, key: &str, value: &str) -> Option<()> {
             values.search_url = Some(RemoteAddress::parse_search_engine(value).ok()?);
         }
         PICTURE_MEMORY_KEY => values.picture_memory_bytes = parse_picture_memory(value)?,
+        THEME_KEY if value == SYSTEM_ID => values.theme = None,
+        THEME_KEY => values.theme = Some(*THEMES.iter().find(|theme| theme.id == value)?),
         CHECK_UPDATES_KEY => values.checks_updates = parse_choice(value, OFF, ON)?,
         _ => {}
     }
@@ -939,6 +959,7 @@ pub(crate) mod tests {
         search_url: None,
         picture_memory_bytes: DEFAULT_PICTURE_MEMORY_BYTES,
         checks_updates: true,
+        theme: DEFAULT_THEME,
     };
 
     pub(crate) fn read_temp_settings(dir: &TempDir, os_defaults: Settings) -> SettingsState {
@@ -1339,15 +1360,16 @@ pub(crate) mod tests {
         );
         assert!(state.banner().is_none());
 
-        let text = "close_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\n";
+        let text = "close_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\ntheme=sepia\n";
         fs::write(&path, text).unwrap();
         assert!(state.read_changed_file());
         assert_eq!(state.values.close_last_view, CloseLastView::HomeOnLastTab);
         assert!(!state.values.always_shows_address_bar);
         assert!(!state.values.fetches_symbols_on_load);
+        assert!(state.values.theme.is_none());
         assert_eq!(
             state.banner().unwrap(),
-            "Invalid value in settings.cfg, default used for close_last_view=sometimes, address_bar=maybe, symbol_fetch=never"
+            "Invalid value in settings.cfg, default used for close_last_view=sometimes, address_bar=maybe, symbol_fetch=never, theme=sepia"
         );
     }
 

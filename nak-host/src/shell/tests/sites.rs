@@ -69,7 +69,7 @@ fn a_site_holds_exactly_the_files_that_the_links_of_its_pages_open_in_the_viewer
         let is_open = target.is_some_and(|target| {
             shell.follow_link_target(0, Ok(target), false, 1280, 800);
             let is_settled = |text: &str| ["a page", "another page", "the file of a name", MISSING].contains(&text);
-            wait_until(&mut shell, &mut FrameBuffers::new(), link, is_settled);
+            wait_until(&mut shell, &mut FrameBuffers::new(), 0, link, is_settled);
             let route = read_route(&shell);
             let is_open = !has_text(&shell, MISSING);
             assert!(!has_text(&shell, "another page"), "{link}");

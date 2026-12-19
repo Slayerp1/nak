@@ -24,6 +24,7 @@ use crate::scale::{
     to_device_px, to_device_size, to_logical_offset, to_logical_size,
 };
 use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, TargetOutcome, VERTICAL};
+use crate::theme::Theme;
 pub use anchor::Anchor;
 use anchor::find_subtree_end;
 use bytemuck::{Pod, Zeroable};
@@ -66,7 +67,7 @@ use nak_abi::icon;
 use nak_abi::nak_file::{MAX_FRAME_ARENA_BYTES, MAX_TITLE_BYTES, is_forbidden_metadata_char};
 use nak_abi::queue::MAX_SQES;
 use nak_abi::wire::{MAX_ROUTE_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
-use nak_ui::{ElementSink, ExtIndex, HostSink, Palette, SELECTION_COLOR, TextPart, TextSink, Ui};
+use nak_ui::{ElementSink, ExtIndex, HostSink, TextPart, TextSink, Ui};
 pub use paragraph::ParagraphRefusal;
 use paragraph::{PARAGRAPH_BOX, PARAGRAPH_CHILD, PARAGRAPH_FLOW, PARAGRAPH_ROOT, PARAGRAPH_RUN, ParagraphLines};
 use scroll::{CLOSES_ALL, OpenScroll};
@@ -212,9 +213,6 @@ const SHADER_CLIP_RANGE: ClipRect = ClipRect {
 // on one spot costs the GPU of a View on screen a bounded time per frame
 pub(crate) const MAX_DRAWN_VIEW_AREAS: u64 = 64;
 const CARET_WIDTH_PX: u32 = 1;
-// The palette of the pages and the bars of nak
-pub(crate) const HOST_PALETTE: &Palette = &Palette::SLATE;
-pub(crate) const FOCUS_RING_COLOR: u32 = HOST_PALETTE.accent;
 const FOCUS_RING_WIDTH_PX: u32 = 2;
 const FOCUS_RING_GAP_PX: u32 = 2;
 const FOCUSABLE_ROLES: [u8; 10] = [
@@ -2073,6 +2071,8 @@ pub struct LayoutSolver {
     compact             : Box<CompactState>,
     cq_walk             : Box<CqWalk>,
     paragraphs          : Box<ParagraphLines>,
+    /// The palette of a frame the Host writes, and the focus ring and the selection fill of every frame.
+    theme               : &'static Theme,
 
     #[cfg(test)]
     margin_clip_count   : usize,
@@ -2088,6 +2088,14 @@ impl LayoutSolver {
     /// pixels, and `restore_written_element` gives both as written.
     pub fn elements(&self) -> &[UiElement] {
         self.frame.logical_elements()
+    }
+
+    pub fn theme(&self) -> &'static Theme {
+        self.theme
+    }
+
+    pub fn set_theme(&mut self, theme: &'static Theme) {
+        self.theme = theme;
     }
 
     /// The scale the next `solve` lays the frame out at.
@@ -3115,8 +3123,9 @@ impl LayoutSolver {
 
     fn begin_frame(&mut self, frame: &FrameContext) -> Ui<&mut LayoutSolver> {
         self.clear();
+        let palette = &self.theme.palette;
         let mut ui = Ui::new(self, frame);
-        ui.palette = HOST_PALETTE;
+        ui.palette = palette;
         ui
     }
 
@@ -3191,7 +3200,7 @@ impl LayoutSolver {
             return None;
         }
         let ring = UiElement {
-            border_color: FOCUS_RING_COLOR,
+            border_color: self.theme.focus_ring,
             border_width: ring_width,
             corner_radius: corner_radius.saturating_add(reach as u16),
             ..UiElement::default()
@@ -5667,6 +5676,7 @@ impl LayoutSolver {
         let caret_w = i64::from(to_device_size(CARET_WIDTH_PX, scale_permille));
         let preedit_underline_h = i64::from(to_device_size(PREEDIT_UNDERLINE_PX, scale_permille));
         let selected_range = selection.and_then(|selection| selection.to_range(n));
+        let selection_color = self.theme.selection;
         if let Some(hot_index) = hot_index {
             self.collect_hover_chain(hot_index);
         }
@@ -5864,7 +5874,7 @@ impl LayoutSolver {
                     let selection_span = (selected_bytes.as_ref()).and_then(|bytes| measure_span(size, bytes));
                     if let Some((box_x, box_w)) = selection_span {
                         let selection_box = ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
-                        drawn_marks += write(selection_box, SELECTION_COLOR, box_kind).1;
+                        drawn_marks += write(selection_box, selection_color, box_kind).1;
                     }
 
                     let baseline_y = line.top_y + line.ascent;

@@ -42,7 +42,7 @@ use nak_abi::queue::{
 use nak_abi::wire::{MAX_SQE_META_BYTES, MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle,
-    MAX_EXT_INDEX_RECORDS, Paint, Palette, ScrollAlign, Style, Tone, Variant, id, item_id, item_index,
+    MAX_EXT_INDEX_RECORDS, Paint, Palette, SELECTION_COLOR, ScrollAlign, Style, Tone, Variant, id, item_id, item_index,
     slider_permille_from_pointer, with_alpha,
 };
 
@@ -2815,7 +2815,7 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     let ring = find_focus_ring(&solver, 4, viewport).unwrap();
     assert_eq!(ring.pos, [link.x as f32 - 4.0, link.y as f32 - 4.0]);
     assert_eq!(ring.size, [link.w as f32 + 8.0, link.h as f32 + 8.0]);
-    assert_eq!([ring.bg_color, ring.border_color], [0, FOCUS_RING_COLOR]);
+    assert_eq!([ring.bg_color, ring.border_color], [0, solver.theme().focus_ring]);
     let outside = ClipRect::from_viewport(0, 600, 800, 600);
     assert_eq!(find_focus_ring(&solver, 4, outside), None);
 }
@@ -5474,8 +5474,8 @@ fn a_pressed_paint_on_the_hot_element_or_on_a_child_it_owns_makes_it_pressable_a
         let lit = Paint::new().bg(PAINT_HOVER_BG);
         ui.text(text.id(CARD).takes_pointer().hover(lit), "hover only");
         ui.text(text, "plain");
-        ui.tab(TAB, TAB_CLOSE, "tab", 160, false, None);
-        ui.tab(OTHER_TAB, OTHER_TAB_CLOSE, "active", 160, true, None);
+        ui.tab(TAB, TAB_CLOSE, "tab", 160, None, None);
+        ui.tab(OTHER_TAB, OTHER_TAB_CLOSE, "active", 160, Some(PAINT_REST_BG), None);
     });
     solve_painted(&mut solver, NO_POINTER, 0);
     let points = [1, 3, 5, 6, 7, 9, 10, 12].map(|index| calculate_center(&solver, index));
@@ -5542,7 +5542,8 @@ fn a_tab_draws_its_three_dots_only_where_they_fit_and_keeps_every_child_inside_i
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
         ui.container(Style::new().row(), |ui| {
-            ui.tab(TAB, TAB_CLOSE, "a tab", width, active, Some(TAB_DOT_COLORS));
+            let fill = active.then_some(PAINT_REST_BG);
+            ui.tab(TAB, TAB_CLOSE, "a tab", width, fill, Some(TAB_DOT_COLORS));
         });
         solve_at(&mut solver, 400, 0);
         let tab = find_element(&solver, TAB);
@@ -5572,7 +5573,7 @@ fn find_narrowest_tabs_with_dots() -> [u16; 2] {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
     ui.container(Style::new().row(), |ui| {
-        ui.tab(TAB, TAB_CLOSE, "a tab", 80, true, Some(TAB_DOT_COLORS));
+        ui.tab(TAB, TAB_CLOSE, "a tab", 80, Some(PAINT_REST_BG), Some(TAB_DOT_COLORS));
     });
     solve_at(&mut solver, 400, 0);
     let tab = find_element(&solver, TAB);
@@ -7578,8 +7579,8 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_palette_it_was_built
     let mut ui = solver.begin_host_frame(0);
     let palette = ui.palette;
     ui.container(Style::new().row().wrap().gap(8).id(ROW), |ui| {
-        ui.tab(TAB, TAB_CLOSE, "active", 160, true, None);
-        ui.tab(OTHER_TAB, OTHER_TAB_CLOSE, "other", 160, false, None);
+        ui.tab(TAB, TAB_CLOSE, "active", 160, Some(PAINT_REST_BG), None);
+        ui.tab(OTHER_TAB, OTHER_TAB_CLOSE, "other", 160, None, None);
         let frame = ui.style_button(CARD, Variant::Secondary).row().h(40).pad(4);
         ui.container(frame, |ui| {
             ui.button(CARD_BUTTON, "in", Variant::Ghost);

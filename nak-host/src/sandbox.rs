@@ -397,6 +397,7 @@ impl NakInstance {
             scancodes_down: context.scancodes_down,
             wall_clock_ms: context.wall_clock_ms,
             host_input_bytes,
+            env_flags: context.env_flags,
             ..FrameContext::default()
         };
         let context_bytes = bytemuck::cast::<FrameContext, [u8; size_of::<FrameContext>()]>(context);
@@ -2652,6 +2653,7 @@ mod tests {
                 cqe_count: u32::MAX,
                 scancodes_down: [u64::MAX; 4],
                 wall_clock_ms: u64::MAX,
+                env_flags: u16::MAX,
                 frame_arena_offset: l.frame_arena_offset,
                 frame_arena_size: l.frame_arena_size,
                 heap_offset: l.heap_offset,

@@ -555,7 +555,8 @@ typedef struct __attribute__((aligned(64))) NakFrameContext {
     uint32_t watch_count;
     uint64_t wall_clock_ms;
     uint32_t host_input_bytes;
-    uint32_t reserved_in;
+    uint16_t env_flags;
+    uint16_t reserved_in;
 } NakFrameContext;
 
 typedef struct __attribute__((aligned(8))) NakUiElement {
@@ -765,7 +766,8 @@ NAK_CHECK(FrameContext_watch_offset,       offsetof(NakFrameContext, watch_offse
 NAK_CHECK(FrameContext_watch_count,        offsetof(NakFrameContext, watch_count)        == 236);
 NAK_CHECK(FrameContext_wall_clock_ms,      offsetof(NakFrameContext, wall_clock_ms)      == 240);
 NAK_CHECK(FrameContext_host_input_bytes,   offsetof(NakFrameContext, host_input_bytes)   == 248);
-NAK_CHECK(FrameContext_reserved_in,        offsetof(NakFrameContext, reserved_in)        == 252);
+NAK_CHECK(FrameContext_env_flags,          offsetof(NakFrameContext, env_flags)          == 252);
+NAK_CHECK(FrameContext_reserved_in,        offsetof(NakFrameContext, reserved_in)        == 254);
 
 NAK_CHECK(UiElement_size,           sizeof(NakUiElement)                   == 64);
 NAK_CHECK(UiElement_align,          __alignof__(NakUiElement)              == 8);

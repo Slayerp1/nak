@@ -267,7 +267,7 @@ fn build_layout_table() -> BTreeMap<String, usize> {
         heap_offset, heap_size, hover_ids, route_offset, route_len, events_offset, events_count, output_flags,
         element_count, frame_bytes_used, ext_offset, ext_count, sqe_offset, valid_w_min, valid_w_end, valid_h_min,
         valid_h_end, redraw_at_us, wake_at_us, requested_focus_id, title_offset, title_len, sqe_count, scancodes_down,
-        cqe_offset, cqe_count, watch_offset, watch_count, wall_clock_ms, host_input_bytes, reserved_in);
+        cqe_offset, cqe_count, watch_offset, watch_count, wall_clock_ms, host_input_bytes, env_flags, reserved_in);
     layout!(table, UiElement: id, parent_index, layout_flags, text_offset, text_len, width, height, padding,
         font_size, gap, bg_color, border_color, text_color, corner_radius, border_width, shadow_blur, ext_index, role,
         dir_level_side, a11y_flags);

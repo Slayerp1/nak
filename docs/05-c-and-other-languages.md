@@ -24,6 +24,7 @@ To target NAK from another language, a port provides four pieces:
 | Persistent state | `App` struct passed as `&mut App` | File-scope `static` variables (zero-initialized stays in `.bss`) |
 | Element IDs | `const ADD: u64 = id("add");` | `uint64_t add = nak_id("add");` (same FNV hash) |
 | Read click | `if frame.clicked_id() == ADD { ... }` | `if (frame->clicked_id == add) { ... }` |
+| Environment flags | `frame.uses_dark_mode()`, `frame.uses_high_contrast()`, `frame.uses_reduced_motion()` | `frame->env_flags & NAK_ENV_DARK` (also `NAK_ENV_HIGH_CONTRAST`, `NAK_ENV_REDUCED_MOTION`) |
 | Container nesting | `ui.container(style, \|ui\| { ... });` | `nak_ui_open(&ui, elem); ... nak_ui_close(&ui);` |
 | Static text (zero-copy) | `ui.text(style, "Hello")` | `nak_ui_text_static(&ui, elem, "Hello");` |
 | Dynamic / stack text | `ui.text(style, ("Clicks: ", n))` | `nak_ui_text_n(&ui, elem, buf, len);` (copies into Frame Arena) |

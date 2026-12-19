@@ -3,29 +3,29 @@ use crate::layout::ClipRect;
 use crate::renderer::CLEAR_RGBA;
 
 // On Windows the image is larger than the window, and during a resize the part past the right and the bottom of the window
-// shows for a frame, so each View continues there in the color of its page
+// shows for a frame, so each area of `areas`, a View or a bar, continues there in its color
 pub(super) fn write_edge_boxes(
     out: &mut [GpuPrimitive],
     window: ClipRect,
     image: ClipRect,
-    views: impl Iterator<Item = (ClipRect, u32)>,
+    areas: impl Iterator<Item = (ClipRect, u32)>,
 ) -> usize {
-    let boxes = views
+    let boxes = areas
         .filter(|&(_, color)| color != u32::from_be_bytes(CLEAR_RGBA))
-        .flat_map(|(view, color)| {
-            let is_at_bottom = view.max_y == window.max_y;
+        .flat_map(|(area, color)| {
+            let is_at_bottom = area.max_y == window.max_y;
             let right = ClipRect {
                 min_x: window.max_x,
                 max_x: image.max_x,
-                max_y: if is_at_bottom { image.max_y } else { view.max_y },
-                ..view
+                max_y: if is_at_bottom { image.max_y } else { area.max_y },
+                ..area
             };
             let below = ClipRect {
                 min_y: window.max_y,
                 max_y: image.max_y,
-                ..view
+                ..area
             };
-            let right = (view.max_x == window.max_x).then_some((right, color));
+            let right = (area.max_x == window.max_x).then_some((right, color));
             right.into_iter().chain(is_at_bottom.then_some((below, color)))
         })
         .filter(|(rect, _)| rect.max_x > rect.min_x && rect.max_y > rect.min_y);

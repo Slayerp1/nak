@@ -160,11 +160,13 @@ pub const CHOICE_GROUP_SPACING: u16 = 3;
 /// any capital letter at `TAB_FONT_SIZE` in the Host font.
 #[doc(hidden)]
 pub const INACTIVE_TAB_MIN_WIDTH: u16 = 44;
-/// The width in pixels from which `Ui::tab` gives a tab a close button whether it is `active` or not.
+/// The width in pixels from which `Ui::tab` gives an inactive tab a close button.
 #[doc(hidden)]
 pub const CLOSABLE_TAB_MIN_WIDTH: u16 = 80;
-/// The color the Host paints behind selected text, `0xRRGGBBAA`.
+/// The default color the Host paints behind selected text inside an app, `0xRRGGBBAA`.
 pub const SELECTION_COLOR: u32 = with_alpha(MOCHA_BLUE, SELECTION_ALPHA);
+#[doc(hidden)]
+pub const SELECTION_ALPHA: u8 = 0x55;
 /// The height of `Ui::slider`, in pixels.
 pub const SLIDER_HEIGHT: u16 = 24;
 /// The width and the height of the thumb of `Ui::slider`, in pixels.
@@ -215,7 +217,6 @@ const TAB_CLOSE_FONT_SIZE: u16 = 12;
 const CHOICE_PADDING_X: u16 = 14;
 const CHOICE_RADIUS: u16 = 7;
 const CHOICE_GROUP_RADIUS: u16 = 10;
-const SELECTION_ALPHA: u8 = 0x55;
 const PANEL_RADIUS: u16 = 8;
 const RESIZE_EDGE_SIZE: u16 = 14;
 const RESIZE_EDGE_FONT_SIZE: u16 = 20;
@@ -819,14 +820,23 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Emits a tab of the Host window bar `width` pixels wide with `id`. With `dot_colors`, draws three 6 pixel dots in
-    /// a triangle before `label` from 31 pixels wide, or from 55 when `active`. Draws `label` in the width
+    /// a triangle before `label` from 31 pixels wide, or from 55 on the active tab. Draws `label` in the width
     /// `calculate_tab_label_width` leaves when above 0, cut with `…` when wider. Adds a close button with `close_id`
-    /// when `active` is `true` or `width` is 80 pixels or more.
-    pub fn tab(&mut self, id: u64, close_id: u64, label: &str, width: u16, active: bool, dot_colors: Option<[u32; 3]>)
-    where
+    /// on the active tab or when `width` is 80 pixels or more. The active tab is the one with an `active_fill`, the
+    /// color of its box.
+    pub fn tab(
+        &mut self,
+        id: u64,
+        close_id: u64,
+        label: &str,
+        width: u16,
+        active_fill: Option<u32>,
+        dot_colors: Option<[u32; 3]>,
+    ) where
         S: HostSink,
     {
         let palette = self.palette;
+        let active = active_fill.is_some();
         let tab = BUTTON_STYLE
             .control_id(id)
             .row()
@@ -834,8 +844,8 @@ impl<S: ElementSink> Ui<S> {
             .pad_xy(TAB_PADDING, 0)
             .gap(TAB_GAP)
             .with_role(ROLE_TAB);
-        let tab = if active {
-            tab.bg(palette.surface).selected(true)
+        let tab = if let Some(fill) = active_fill {
+            tab.bg(fill).selected(true)
         } else {
             self.bake(tab.hover(Paint::new().bg(palette.surface_hover)))
         };
@@ -4709,7 +4719,7 @@ impl Palette {
         ..Self::GRAY
     };
 
-    /// A dark palette on slate blue fills with the blues of Mocha, the palette of the pages and bars of nak.
+    /// A dark palette on slate blue fills with the blues of Mocha.
     pub const SLATE: Self = Self {
         bg: 0x0D11_17FF,
         card: 0x161B_22FF,
@@ -4720,6 +4730,27 @@ impl Palette {
         text: 0xE6ED_F3FF,
         text_muted: 0x8B94_9EFF,
         ..Self::MOCHA
+    };
+
+    /// A light palette on a white page with blue buttons and blue links.
+    pub const LIGHT: Self = Self {
+        bg: 0xFFFF_FFFF,
+        card: 0xF6F8_FAFF,
+        surface: 0xEAEE_F2FF,
+        surface_hover: 0xD8DE_E4FF,
+        surface_active: 0xCED5_DCFF,
+        border: 0xD0D7_DEFF,
+        text: 0x1F23_28FF,
+        text_muted: 0x5963_6EFF,
+        primary: 0x0969_DAFF,
+        primary_hover: 0x0550_AEFF,
+        primary_active: 0x033D_8BFF,
+        on_primary: 0xFFFF_FFFF,
+        accent: 0x0969_DAFF,
+        accent_hover: 0x0550_AEFF,
+        success: 0x1A7F_37FF,
+        warning: 0x9A67_00FF,
+        danger: 0xCF22_2EFF,
     };
 
     /// The color of `tone` in this palette, `text_muted` for `Tone::Neutral`.

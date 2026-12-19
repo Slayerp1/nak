@@ -680,6 +680,25 @@ impl Frame {
         FRAME_GEN.load(Ordering::Relaxed) == 1
     }
 
+    /// Whether dark mode is active, `ENV_DARK` of this frame. Follows the theme picked in `nak` settings, or the OS dark
+    /// setting under `System`.
+    #[inline]
+    pub fn uses_dark_mode(&self) -> bool {
+        self.0.env_flags & ENV_DARK != 0
+    }
+
+    /// Whether high contrast is requested, `ENV_HIGH_CONTRAST` of this frame.
+    #[inline]
+    pub fn uses_high_contrast(&self) -> bool {
+        self.0.env_flags & ENV_HIGH_CONTRAST != 0
+    }
+
+    /// Whether reduced motion is requested, `ENV_REDUCED_MOTION` of this frame.
+    #[inline]
+    pub fn uses_reduced_motion(&self) -> bool {
+        self.0.env_flags & ENV_REDUCED_MOTION != 0
+    }
+
     /// The `id` of the pointer target the left button pressed since the previous `render()`, or `0`. The target is the
     /// element under the pointer drawn last among those that take the pointer, and reads `0` when its `id` is `0` or
     /// `DISABLED_ID`, so a press on a child target leaves its parent unclicked.
@@ -1499,6 +1518,26 @@ mod tests {
             ..FrameContext::default()
         });
         assert_eq!(frame.read_input_text(0x3000, 4), "");
+    }
+
+    // Catches a call that reads the bit of another setting, and one that keeps the answer of an earlier frame
+    #[test]
+    fn each_setting_of_the_person_reads_its_own_bit_of_the_frame() {
+        let read_settings = |env_flags: u16| {
+            let frame = Frame(FrameContext {
+                env_flags,
+                ..FrameContext::default()
+            });
+            [
+                frame.uses_dark_mode(),
+                frame.uses_reduced_motion(),
+                frame.uses_high_contrast(),
+            ]
+        };
+        assert_eq!(read_settings(ENV_DARK), [true, false, false]);
+        assert_eq!(read_settings(ENV_REDUCED_MOTION), [false, true, false]);
+        assert_eq!(read_settings(ENV_HIGH_CONTRAST), [false, false, true]);
+        assert_eq!(read_settings(0), [false; 3]);
     }
 
     // Catches an option click leaving the list open, selecting the wrong option, or reporting no-op changes, a trigger

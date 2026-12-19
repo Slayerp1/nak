@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::MAIN_SEPARATOR;
 
-use nak_abi::event::ENV_HIGH_CONTRAST;
 use nak_abi::rotation::LOCAL_VIEWER_KEY;
 use nak_abi::wire::TRANSPORT_ERR_NO_NETWORK_ORIGIN;
 
@@ -273,7 +272,7 @@ fn a_document_of_two_million_lines_draws_its_first_line_and_its_last() {
     fs::write(&path, format!("aaaaa\n{}bbb\n", "c\n".repeat(2_000_000))).unwrap();
     let mut shell = open_document(&path);
     let mut buffers = FrameBuffers::new();
-    wait_until(&mut shell, &mut buffers, "the first line", |text| {
+    wait_until(&mut shell, &mut buffers, 0, "the first line", |text| {
         text.starts_with("aaaaa")
     });
     assert!(shell.devtools.timings.guest_instructions < HOT_FRAME_INSTRUCTIONS);
@@ -331,8 +330,8 @@ fn a_bare_name_of_a_document_in_the_bar_gives_its_two_forms_and_keeps_the_text_t
     assert!(shell.tab().open_error.is_none() && shell.address_edit().is_none());
 }
 
-// Catches a viewer that draws every page in one palette, a dark setting that gives a light page, a high contrast
-// setting that brings the text closer to the page, and an open page that keeps its palette when the settings change
+// Catches a viewer that draws every page in one palette, a dark setting that gives a light page, a high contrast setting
+// that brings the text closer to the page, an open page that keeps its palette at a change, and a page opened after it
 #[test]
 fn a_document_takes_the_dark_and_the_high_contrast_settings_at_its_opening_and_at_a_change() {
     let dir = TempDir::create("shell-document-palette");
@@ -373,6 +372,12 @@ fn a_document_takes_the_dark_and_the_high_contrast_settings_at_its_opening_and_a
     wait_for_arrivals(shell);
     buffers.draw(shell);
     assert_eq!(read_lightness(shell), dark_contrast);
+
+    let later = dir.path.join("b.md");
+    fs::write(&later, "page a\n\npage b").unwrap();
+    open_through_bar(shell, &later.to_string_lossy());
+    wait_for_text(shell, &mut buffers, "page b");
+    assert_eq!(read_lightness(shell), dark_contrast);
 }
 
 pub(super) fn open_document(path: &Path) -> Shell {
@@ -389,12 +394,13 @@ pub(super) fn document(dir: &TempDir, route: &str) -> GuestAddress {
 }
 
 pub(super) fn wait_for_text(shell: &mut Shell, buffers: &mut FrameBuffers, wanted: &str) {
-    wait_until(shell, buffers, wanted, |text| text == wanted);
+    wait_until(shell, buffers, 0, wanted, |text| text == wanted);
 }
 
 pub(super) fn wait_until(
     shell: &mut Shell,
     buffers: &mut FrameBuffers,
+    index: usize,
     wanted: &str,
     is_wanted: impl Fn(&str) -> bool,
 ) {
@@ -403,8 +409,8 @@ pub(super) fn wait_until(
         shell.apply_loads(1280, 800);
         shell.receive_worker_replies();
         buffers.draw(shell);
-        let solver = shell.view(0).solver();
-        if (0..solver.elements().len()).any(|index| is_wanted(solver.element_text(index))) {
+        let solver = shell.view(index).solver();
+        if (0..solver.elements().len()).any(|element| is_wanted(solver.element_text(element))) {
             return;
         }
         assert!(Instant::now() < give_up, "the page shows {wanted}");

@@ -26,8 +26,8 @@ use crate::layout::tests::{
     find_anchor, has_cut_line,
 };
 use crate::layout::{
-    FOCUS_RING_COLOR, HOST_PALETTE, LayoutSolver, MASK_CHAR, MAX_DRAWN_VIEW_AREAS, NodeRect, PIXELS_LEAF,
-    TEXT_INPUT_LEAF, count_wrapped_lines, measure_text_width,
+    LayoutSolver, MASK_CHAR, MAX_DRAWN_VIEW_AREAS, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, count_wrapped_lines,
+    measure_text_width,
 };
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client, connect_client, create_folder};
@@ -80,8 +80,9 @@ use nak_abi::element::{
     ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, UiElement, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
-    ENV_DARK, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE,
-    POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, WHEEL_UNIT_LINE, WHEEL_UNIT_PIXEL,
+    ENV_DARK, ENV_HIGH_CONTRAST, EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, POINTER_ACTION_DOWN,
+    POINTER_ACTION_MOVE, POINTER_BUTTON_MIDDLE, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, WHEEL_UNIT_LINE,
+    WHEEL_UNIT_PIXEL,
 };
 use nak_abi::frame::{
     FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE,
@@ -408,10 +409,10 @@ fn four_panes_and_the_shell_share_the_ring_slot_and_every_pane_draws_inside_its_
     assert_eq!(frame.primitive_count, view_primitives + shell_primitives);
 }
 
-// Catches a part of the image past the window that does not follow the View beside it, which flashes in another color at the
-// right or the bottom while the window resizes, and a page without an opaque background that leaves its own there.
+// Catches a part of the image past the window that does not follow the View or the bar beside it, which flashes in another
+// color while the window resizes, and a page without an opaque background that leaves its own there.
 #[test]
-fn past_the_window_the_image_continues_the_background_of_the_view_at_that_edge() {
+fn past_the_window_the_image_continues_the_view_or_the_bar_at_that_edge() {
     const COLORS: [u32; MAX_VIEWS] = [0xF973_16FF, 0x0D94_88FF, 0x7E22_CE80, 0xFDE6_8AFF];
     let clear = u32::from_be_bytes(CLEAR_RGBA);
     let files = GuestFiles::write("edges", MAX_VIEWS);
@@ -470,9 +471,11 @@ fn past_the_window_the_image_continues_the_background_of_the_view_at_that_edge()
             assert_eq!(find_color(x, 1400), find_expected(x, 799), "below at {x}, {case}");
         }
         assert_eq!(find_color(2500, 1400), find_expected(1279, 799), "the corner, {case}");
-        assert_eq!(find_color(2000, 5), clear, "right of the window bar, {case}");
+        let bar = shell.shell_solver.theme().bar;
+        assert_ne!(bar, clear);
+        assert_eq!(find_color(2000, 5), bar, "right of the window bar, {case}");
         for rect in rects.iter().filter(|rect| shows_bars && rect.max_x == 1280) {
-            assert_eq!(find_color(2000, rect.min_y - 5), clear, "right of a view bar, {case}");
+            assert_eq!(find_color(2000, rect.min_y - 5), bar, "right of a view bar, {case}");
         }
     }
 }
@@ -3219,7 +3222,7 @@ fn a_settings_message_puts_a_warning_dot_on_the_menu_button_and_on_the_settings_
     let find_dots = |shell: &Shell| -> Vec<NodeRect> {
         let solver = &shell.shell_solver;
         (0..solver.elements().len())
-            .filter(|&index| solver.elements()[index].bg_color == HOST_PALETTE.warning)
+            .filter(|&index| solver.elements()[index].bg_color == shell.shell_solver.theme().palette.warning)
             .map(|index| solver.node_rect(index))
             .collect()
     };
@@ -6814,12 +6817,16 @@ fn a_hidden_tab_takes_the_job_of_an_animating_view_on_arrival() {
 }
 
 // Catches a hide that sends no hidden frame, one a minimize sends again to a tab already hidden, a hidden frame with a key
-// still down or with no release of it, and a timer of a hidden View that runs before its whole second or never.
+// still down, with no release of it or without the environment flags, and a hidden timer that runs early or never.
 #[test]
-fn a_hide_sends_one_hidden_frame_with_the_key_release_and_a_timer_on_a_whole_second() {
+fn a_hide_sends_one_hidden_frame_with_the_key_release_and_the_environment_flags_and_a_timer_on_a_whole_second() {
     let files = GuestFiles::write("hidden_frame", 1);
     let mut shell = open_waking_guest(&files, REDRAW_AT_US);
     let mut buffers = FrameBuffers::new();
+    shell.update_environment(HostEnvironment {
+        env_flags: ENV_HIGH_CONTRAST,
+        ..HostEnvironment::default()
+    });
     let key = Key::Character("w".into());
     shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyW), &key, None, false);
     buffers.draw_past_deadline(&mut shell);
@@ -6836,6 +6843,7 @@ fn a_hide_sends_one_hidden_frame_with_the_key_release_and_a_timer_on_a_whole_sec
     let context = hidden.read_guest_frame_context();
     assert_eq!(context.input_flags, FRAME_INPUT_HIDDEN);
     assert_eq!(context.scancodes_down, [0; 4]);
+    assert_eq!(context.env_flags, ENV_HIGH_CONTRAST);
     let kinds: Vec<_> = (hidden.read_guest_events().iter())
         .map(|sent| sent.event.kind)
         .collect();
@@ -9559,11 +9567,6 @@ fn the_divider_wins_where_it_meets_a_scrollbar_and_each_scrollbar_scrolls_its_ow
 
 #[test]
 fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() {
-    let read_divider_color = |shell: &Shell| {
-        let elements = shell.shell_solver.elements();
-        let band = elements.iter().position(|element| element.id == DIVIDER_X).unwrap();
-        elements[band + 1].bg_color
-    };
     let read_thumb_width = |shell: &Shell, buffers: &FrameBuffers, index: usize| {
         let rect = shell.calculate_view_rects()[index];
         find_painted_thumb(buffers, rect).size[0] as u16
@@ -9581,7 +9584,10 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     buffers.draw(&mut shell);
     buffers.draw(&mut shell);
     assert_eq!(shell.shell_hot_id, DIVIDER_X);
-    assert_eq!(read_divider_color(&shell), HOST_PALETTE.border);
+    assert_eq!(
+        read_divider_color(&shell, DIVIDER_X),
+        shell.shell_solver.theme().palette.border
+    );
     assert_eq!(read_thumb_width(&shell, &buffers, 0), SCROLLBAR_HOT_THUMB_PX);
     assert!(release_left(&mut shell));
 
@@ -9609,7 +9615,9 @@ fn a_drag_of_an_edge_of_devtools_sizes_the_panel_inside_the_window_and_keeps_the
             .unwrap();
         let panel = elements[strip].parent_index;
         (elements.iter())
-            .filter(|element| element.parent_index == panel && element.bg_color == HOST_PALETTE.accent)
+            .filter(|element| {
+                element.parent_index == panel && element.bg_color == shell.shell_solver.theme().palette.accent
+            })
             .count()
     };
     let move_pointer = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
@@ -9711,13 +9719,7 @@ fn the_point_where_two_dividers_of_three_views_meet_moves_both_cuts() {
 // cut, and a clamped axis that stops the other.
 #[test]
 fn the_cross_where_the_dividers_meet_moves_both_cuts() {
-    let read_line_colors = |shell: &Shell| {
-        let elements = shell.shell_solver.elements();
-        [DIVIDER_X, DIVIDER_Y].map(|band_id| {
-            let band = elements.iter().position(|element| element.id == band_id).unwrap();
-            elements[band + 1].bg_color
-        })
-    };
+    let read_line_colors = |shell: &Shell| [DIVIDER_X, DIVIDER_Y].map(|band_id| read_divider_color(shell, band_id));
     let read_cut = |shell: &Shell| {
         let pane = shell.tab().calculate_pane_rects(shell.body_rect)[0];
         [pane.max_x, pane.max_y]
@@ -9738,7 +9740,7 @@ fn the_cross_where_the_dividers_meet_moves_both_cuts() {
 
     move_pointer(&mut shell, &mut buffers, [cut_x, cut_y]);
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::Move);
-    assert_eq!(read_line_colors(&shell), [HOST_PALETTE.accent; 2]);
+    assert_eq!(read_line_colors(&shell), [shell.shell_solver.theme().palette.accent; 2]);
 
     press_left(&mut shell);
     let pointer = [cut_x + 100, cut_y + 50];
@@ -9753,7 +9755,7 @@ fn the_cross_where_the_dividers_meet_moves_both_cuts() {
 
     let inside_last_pane = [(clamped_x + body.max_x) / 2, moved_y + 100];
     move_pointer(&mut shell, &mut buffers, inside_last_pane);
-    assert_eq!(read_line_colors(&shell), [HOST_PALETTE.border; 2]);
+    assert_eq!(read_line_colors(&shell), [shell.shell_solver.theme().palette.border; 2]);
 }
 
 // Catches a held resize key that walks the divider at the 30 Hz of the OS repeat, a filter that drops a
@@ -11823,7 +11825,11 @@ fn stacked_blurred_boxes_stop_at_the_pixel_budget_and_write_one_console_line() {
     buffers.draw(&mut shell);
     read_pixel_charge(&shell, &buffers).assert_stops_at_the_budget(STACKED_ELEMENTS + 1);
     let drawn = &buffers.primitives[..shell.devtools.timings.primitives];
-    assert!(!drawn.iter().any(|primitive| primitive.border_color == FOCUS_RING_COLOR));
+    assert!(
+        !drawn
+            .iter()
+            .any(|primitive| primitive.border_color == shell.view(0).solver().theme().focus_ring)
+    );
     let lines = shell.view(0).console().lines();
     let budget_lines = lines.iter().filter(|line| line.text == PIXEL_BUDGET_LINE);
     assert_eq!(budget_lines.map(|line| line.count).sum::<u32>(), 1);
@@ -13620,6 +13626,12 @@ fn find_shell_rect(shell: &Shell, id: u64) -> Option<NodeRect> {
     Some(shell.shell_solver.node_rect(index))
 }
 
+// The color of the line of the divider `band_id`, which the shell writes right after the band
+fn read_divider_color(shell: &Shell, band_id: u64) -> u32 {
+    let band = find_shell_index(shell, band_id).unwrap();
+    shell.shell_solver.elements()[band + 1].bg_color
+}
+
 fn measure_dashboard_frames(is_masonry: bool, is_virtual: bool, is_live: bool) {
     let files = GuestFiles::write("measured_dashboard", 1);
     let mut shell = open_workspace_guest(&files, "dashboard");
@@ -14992,4 +15004,5 @@ mod publisher_lifecycle;
 mod route_prefetch;
 mod sites;
 mod tags;
+mod themes;
 mod update_lifecycle;

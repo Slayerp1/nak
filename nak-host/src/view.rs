@@ -48,6 +48,7 @@ use crate::symbols::{FaultLookup, FrameSymbol, find_fault_symbols, read_fault_sy
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::tooltip::TooltipState;
 use crate::typed_address::{TypedAddress, has_nak_suffix};
+use crate::update::read_unix_secs;
 use asset_index::IndexArrival;
 use guest_net::RequestError;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
@@ -174,6 +175,7 @@ pub struct InputState {
     /// True when discrete user input (click, key press, or field submit) reached the guest since its last route push,
     /// allowing the next `OP_NAVIGATE_ROUTE` to push a history entry. Cleared by Host navigations and loads.
     pub has_push_activation : bool,
+    pub env_flags           : u16,
 
     /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
     pub hover_ids           : [u64; FRAME_HOVER_IDS],
@@ -1452,6 +1454,7 @@ impl View {
 
     /// Puts the environment of the user ahead of any event, for the opening frame of a new guest.
     pub fn start_guest_input(&mut self, environment: &HostEnvironment) {
+        self.input.env_flags = environment.env_flags;
         if self.guest().is_some() {
             self.input.queue.push_environment_first(environment);
         }
@@ -1460,6 +1463,7 @@ impl View {
     /// Queues a change of the environment of the user for a guest, hidden or on screen, in the place of one that still
     /// waits, so a throttled guest reads it once it runs again.
     pub fn push_environment(&mut self, environment: &HostEnvironment) {
+        self.input.env_flags = environment.env_flags;
         if self.guest().is_some() {
             self.input.queue.push_environment(environment);
         }
@@ -1662,26 +1666,8 @@ impl View {
                 record_host_frame(timings, started);
                 return None;
             }
-            ViewSource::Address { address, .. } => {
-                self.has_unsolved_frame = true;
-                self.solve_cache.forget();
-                let mut ui = self.solver.begin_host_frame(context.hover_ids[0]);
-                match (&self.state, address) {
-                    (ViewState::Failed(ViewError::Load(error)), GuestAddress::Remote(remote))
-                        if error.is_pin_failure() =>
-                    {
-                        let unix_secs = context.wall_clock_ms / 1000;
-                        build_pin_failure_page(&mut ui, remote, error, unix_secs);
-                    }
-                    (state, address) => {
-                        let status = if matches!(state, ViewState::Loading { .. }) {
-                            LOADING_STATUS
-                        } else {
-                            NOT_LOADED_STATUS
-                        };
-                        build_status_page(&mut ui, &address.format_without_key(), status);
-                    }
-                }
+            ViewSource::Address { .. } => {
+                self.write_address_frame(context.hover_ids[0], context.wall_clock_ms / 1000, settings);
                 record_host_frame(timings, started);
                 return None;
             }
@@ -1690,6 +1676,7 @@ impl View {
             return None;
         }
         context.focused_id = focused_id;
+        context.env_flags = self.input.env_flags;
         let has_rendered = matches!(&guest.instance, InstanceState::Ready { instance, .. } if instance.has_rendered());
         // @INVARIANT A frame of a hidden View carries FRAME_INPUT_HIDDEN on either path, and the first frame on screen
         // after it FRAME_INPUT_SHOWN, so a guest never reads SHOWN while it is hidden
@@ -1822,6 +1809,7 @@ impl View {
             timestamp_us,
             input_flags: FRAME_INPUT_HIDDEN | route_flag,
             wall_clock_ms,
+            env_flags: self.input.env_flags,
             ..FrameContext::default()
         };
         let mut job = guest.lend_job(context, false, true);
@@ -1849,13 +1837,23 @@ impl View {
 
     pub fn build_page(&mut self, settings: &SettingsState) {
         match self.source {
-            ViewSource::Page(_) => self.write_host_frame(|source, ui| {
-                if let ViewSource::Page(page) = source {
-                    page.build(ui, settings);
-                }
-            }),
-            ViewSource::Catalog(_) => self.write_catalog_frame(),
-            _ => {}
+            ViewSource::Page(_) => {
+                self.solver.set_theme(settings.theme());
+                self.write_host_frame(|source, ui| {
+                    if let ViewSource::Page(page) = source {
+                        page.build(ui, settings);
+                    }
+                });
+            }
+            ViewSource::Catalog(_) => {
+                self.solver.set_theme(settings.theme());
+                self.write_catalog_frame();
+            }
+            ViewSource::Address { .. } => {
+                let unix_secs = read_unix_secs().unwrap_or_default();
+                self.write_address_frame(self.input.hover_ids[0], unix_secs, settings);
+            }
+            ViewSource::Guest(_) => {}
         }
     }
 
@@ -4071,6 +4069,29 @@ impl View {
         self.arm_pending_scroll();
         let dropped_field = self.update_field_edit();
         self.update_keyboard_focus(dropped_field);
+    }
+
+    fn write_address_frame(&mut self, hot_id: u64, unix_secs: u64, settings: &SettingsState) {
+        let ViewSource::Address { address, .. } = &self.source else {
+            return;
+        };
+        self.has_unsolved_frame = true;
+        self.solve_cache.forget();
+        self.solver.set_theme(settings.theme());
+        let mut ui = self.solver.begin_host_frame(hot_id);
+        match (&self.state, address) {
+            (ViewState::Failed(ViewError::Load(error)), GuestAddress::Remote(remote)) if error.is_pin_failure() => {
+                build_pin_failure_page(&mut ui, remote, error, unix_secs);
+            }
+            (state, address) => {
+                let status = if matches!(state, ViewState::Loading { .. }) {
+                    LOADING_STATUS
+                } else {
+                    NOT_LOADED_STATUS
+                };
+                build_status_page(&mut ui, &address.format_without_key(), status);
+            }
+        }
     }
 
     fn write_catalog_frame(&mut self) {

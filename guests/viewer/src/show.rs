@@ -4,7 +4,7 @@ use core::iter;
 use core::ops::Range;
 
 use nak_sdk::net::{NetError, TransportError};
-use nak_sdk::{Paint, Role, Style, Theme, Ui, Variant, icon, item_id};
+use nak_sdk::{Paint, Palette, Role, Style, Ui, Variant, icon, item_id};
 
 use crate::page::{
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_MASK, ALIGN_RIGHT, BOLD, CODE, ITALIC, Kind, LIST_LOOSE, LIST_NUMBERED, Node, Page,
@@ -103,22 +103,22 @@ pub struct PageElements<'a> {
     page       : &'a Page,
     source     : &'a str,
     toggles    : &'a Toggles,
-    theme      : &'static Theme,
+    palette    : &'static Palette,
     link       : Style,
     bar_height : u32,
 }
 
 impl<'a> PageElements<'a> {
     pub fn new(ui: &mut Ui, page: &'a Page, source: &'a str, toggles: &'a Toggles) -> Self {
-        let theme = ui.theme;
+        let palette = ui.palette;
         let link = Style::new()
-            .text_color(theme.primary)
-            .hover(Paint::new().text_color(theme.primary_hover));
+            .text_color(palette.accent)
+            .hover(Paint::new().text_color(palette.accent_hover));
         Self {
             page,
             source,
             toggles,
-            theme,
+            palette,
             link: ui.bake(link),
             bar_height: 0,
         }
@@ -150,7 +150,7 @@ impl<'a> PageElements<'a> {
                 Kind::Heading => self.show_heading(ui, at, node, at == range.start, align),
                 Kind::Quote => {
                     let quote = Style::new().expand_w().pad_left(16).gap(BLOCK_GAP).role(Role::Quote);
-                    let quote = quote.border_left(self.theme.border, 4);
+                    let quote = quote.border_left(self.palette.border, 4);
                     ui.container(quote, |ui| self.show_blocks(ui, at + 1..end, align));
                 }
                 Kind::Group => {
@@ -161,7 +161,7 @@ impl<'a> PageElements<'a> {
                 Kind::List => self.show_list(ui, at, node),
                 Kind::Code => self.show_code(ui, at, node),
                 Kind::Table => self.show_table(ui, at, node, align),
-                Kind::Rule => ui.element(Style::new().expand_w().h(4).bg(self.theme.surface_active)),
+                Kind::Rule => ui.element(Style::new().expand_w().h(4).bg(self.palette.surface_active)),
                 _ => {}
             }
             at = end;
@@ -185,7 +185,7 @@ impl<'a> PageElements<'a> {
             ..PLAIN
         };
         if level == HEADING_SIZES.len() {
-            run_style.base = run_style.base.text_color(self.theme.text_muted);
+            run_style.base = run_style.base.text_color(self.palette.text_muted);
         }
         let frame = Style::new().expand_w().pad_top(top).gap(8).id(node.id());
         ui.container(frame, |ui| {
@@ -198,7 +198,7 @@ impl<'a> PageElements<'a> {
             let line = line.heading(node.number as u8);
             self.show_text(ui, align_lines(line, node.marks, align), run_style, at + 1..node.next);
             if level <= 2 {
-                ui.element(Style::new().expand_w().h(1).bg(self.theme.border));
+                ui.element(Style::new().expand_w().h(1).bg(self.palette.border));
             }
         });
     }
@@ -297,12 +297,12 @@ impl<'a> PageElements<'a> {
             .center_cross();
         let mark = Style::new()
             .font_size(CODE_SIZE)
-            .text_color(self.theme.on_primary)
+            .text_color(self.palette.on_primary)
             .no_select();
         if is_done {
-            ui.container(square.bg(self.theme.primary), |ui| ui.text(mark, "\u{2713}"));
+            ui.container(square.bg(self.palette.primary), |ui| ui.text(mark, "\u{2713}"));
         } else {
-            ui.container(square.border(self.theme.border, 1), |ui| ui.text(mark, " "));
+            ui.container(square.border(self.palette.border, 1), |ui| ui.text(mark, " "));
         }
     }
 
@@ -311,7 +311,7 @@ impl<'a> PageElements<'a> {
             .expand_w()
             .pad(16)
             .radius(6)
-            .bg(self.theme.card)
+            .bg(self.palette.card)
             .gap(CODE_LINE_GAP)
             .scroll_x()
             .role(Role::Code)
@@ -331,14 +331,14 @@ impl<'a> PageElements<'a> {
     // Each cell draws its right and bottom border, and the table its top and left one, so every border is one pixel.
     #[inline(never)]
     fn show_table(&self, ui: &mut Ui, at: u32, node: Node, align: u8) {
-        let border = self.theme.border;
+        let border = self.palette.border;
         let cell = ui.bake(CELL.border_right(border, 1).border_bottom(border, 1));
         let table = Style::new()
             .pad_left(1)
             .pad_top(1)
             .border_left(border, 1)
             .border_top(border, 1);
-        let head = Style::new().bg(self.theme.bg).takes_pointer().sticky_y();
+        let head = Style::new().bg(self.palette.bg).takes_pointer().sticky_y();
         let head = head.offset(0, self.bar_height as i32);
         let frame = Style::new().expand_w().scroll_x().id(item_id("/table", at));
         ui.container(align_lines(frame, 0, align), |ui| {
@@ -351,7 +351,7 @@ impl<'a> PageElements<'a> {
                     if index == 0 {
                         ui.header_row(head, |ui| self.show_cells(ui, cell, true, cells));
                     } else {
-                        let stripe = if index % 2 == 0 { self.theme.card } else { 0 };
+                        let stripe = if index % 2 == 0 { self.palette.card } else { 0 };
                         ui.row(Style::new().bg(stripe), |ui| self.show_cells(ui, cell, false, cells));
                     }
                     index += 1;
@@ -456,7 +456,7 @@ impl<'a> PageElements<'a> {
                 .font_size(size)
                 .pad_xy(5, 2)
                 .radius(5)
-                .bg(self.theme.surface)
+                .bg(self.palette.surface)
                 .role(Role::Code);
         }
         if marks & BOLD != 0 {

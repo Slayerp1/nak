@@ -447,13 +447,12 @@ fn a_resize_handle_without_a_grip_lights_on_hover_and_while_its_drag_leaves_the_
             ui.resize_edge_y(GRIP).no_grip();
         });
     };
-    let primary = Theme::MOCHA.primary;
     for (write, lines) in [(edge, 1), (edge_y, 1), (corner, 2)] {
         let [left, hovered, dragged_out] = [(false, 0), (true, 0), (false, GRIP)]
             .map(|(on_strip, pressed_id)| collect_line_colors(write, on_strip, pressed_id));
         assert_eq!(left, vec![0; lines]);
-        assert_eq!(hovered, vec![primary; lines]);
-        assert_eq!(dragged_out, vec![primary; lines]);
+        assert!(!hovered.contains(&0), "{hovered:?}");
+        assert_eq!(dragged_out, hovered);
     }
 }
 

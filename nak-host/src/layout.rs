@@ -66,7 +66,7 @@ use nak_abi::icon;
 use nak_abi::nak_file::{MAX_FRAME_ARENA_BYTES, MAX_TITLE_BYTES, is_forbidden_metadata_char};
 use nak_abi::queue::MAX_SQES;
 use nak_abi::wire::{MAX_ROUTE_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
-use nak_ui::{ElementSink, ExtIndex, HostSink, SELECTION_COLOR, TextPart, TextSink, Theme, Ui};
+use nak_ui::{ElementSink, ExtIndex, HostSink, Palette, SELECTION_COLOR, TextPart, TextSink, Ui};
 pub use paragraph::ParagraphRefusal;
 use paragraph::{PARAGRAPH_BOX, PARAGRAPH_CHILD, PARAGRAPH_FLOW, PARAGRAPH_ROOT, PARAGRAPH_RUN, ParagraphLines};
 use scroll::{CLOSES_ALL, OpenScroll};
@@ -212,7 +212,9 @@ const SHADER_CLIP_RANGE: ClipRect = ClipRect {
 // on one spot costs the GPU of a View on screen a bounded time per frame
 pub(crate) const MAX_DRAWN_VIEW_AREAS: u64 = 64;
 const CARET_WIDTH_PX: u32 = 1;
-const FOCUS_RING_COLOR: u32 = Theme::MOCHA.primary;
+// The palette of the pages and the bars of nak
+pub(crate) const HOST_PALETTE: &Palette = &Palette::SLATE;
+pub(crate) const FOCUS_RING_COLOR: u32 = HOST_PALETTE.accent;
 const FOCUS_RING_WIDTH_PX: u32 = 2;
 const FOCUS_RING_GAP_PX: u32 = 2;
 const FOCUSABLE_ROLES: [u8; 10] = [
@@ -2393,7 +2395,6 @@ impl LayoutSolver {
     }
 
     pub fn begin_host_frame(&mut self, hot_id: u64) -> Ui<&mut LayoutSolver> {
-        self.clear();
         let hot_id = if hot_id == DISABLED_ID { 0 } else { hot_id };
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         hover_ids[0] = hot_id;
@@ -2401,16 +2402,15 @@ impl LayoutSolver {
             hover_ids,
             ..FrameContext::default()
         };
-        Ui::new(self, &frame)
+        self.begin_frame(&frame)
     }
 
     pub fn begin_host_page_frame(&mut self, focused_id: u64) -> Ui<&mut LayoutSolver> {
-        self.clear();
         let frame = FrameContext {
             focused_id,
             ..FrameContext::default()
         };
-        Ui::new(self, &frame)
+        self.begin_frame(&frame)
     }
 
     pub fn swap_frame(&mut self, frame: &mut CapturedFrame) {
@@ -3111,6 +3111,13 @@ impl LayoutSolver {
 
     pub fn caret_rect(&self) -> Option<ClipRect> {
         self.solved_caret
+    }
+
+    fn begin_frame(&mut self, frame: &FrameContext) -> Ui<&mut LayoutSolver> {
+        self.clear();
+        let mut ui = Ui::new(self, frame);
+        ui.palette = HOST_PALETTE;
+        ui
     }
 
     // The scope of `calculate_focus_scope`, with `hidden` the subtrees of the top layers the last solve hid

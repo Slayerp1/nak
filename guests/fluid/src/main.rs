@@ -265,7 +265,7 @@ fn write_handle_size(app: &mut App, handle: u64, width: i32, height: i32) {
 }
 
 fn write_mode_bar(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let bar = Style::new()
         .row_or_col()
         .expand_w()
@@ -274,8 +274,8 @@ fn write_mode_bar(ui: &mut Ui, app: &App) {
         .space_between()
         .center_cross()
         .gap(10)
-        .bg(theme.card)
-        .border_bottom(theme.border, 1);
+        .bg(palette.card)
+        .border_bottom(palette.border, 1);
     ui.container(bar, |ui| {
         ui.row(Style::new().center_cross().gap(10), |ui| {
             let tabs = ui.style_choice_group();
@@ -307,13 +307,13 @@ fn write_two_ways(ui: &mut Ui, app: &App) {
 }
 
 fn write_sidebar(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let base = Style::new()
         .w(app.sidebar_w)
         .expand_h()
         .min_h(540)
-        .bg(theme.card)
-        .border_right(theme.border, 1)
+        .bg(palette.card)
+        .border_right(palette.border, 1)
         .cq_pad(10, 20)
         .cq_gap(4, 10);
     let side = if app.use_cq {
@@ -326,17 +326,17 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
         ui.row(heading_row, |ui| {
             let heading = ui.style_text_muted().bold().cq_font_size(14, 18);
             ui.text(heading, "LIBRARY");
-            let width_tag = Style::new().mono().font_size(14).text_color(theme.text);
+            let width_tag = Style::new().mono().font_size(14).text_color(palette.text);
             ui.text(width_tag, (app.sidebar_w, " px"));
         });
         for (index, label) in SIDEBAR_LINKS.iter().enumerate() {
             let is_active = app.active_nav == index as u8;
             let bg = if is_active {
-                with_alpha(theme.primary, TINT_ALPHA)
+                with_alpha(palette.accent, TINT_ALPHA)
             } else {
                 0
             };
-            let text_color = if is_active { theme.primary } else { theme.text };
+            let text_color = if is_active { palette.accent } else { palette.text };
             let link = Style::new()
                 .expand_w()
                 .no_select()
@@ -344,8 +344,8 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
                 .takes_pointer()
                 .bg(bg)
                 .text_color(text_color)
-                .hover(Paint::new().bg(theme.surface_hover))
-                .active(Paint::new().bg(theme.surface_active))
+                .hover(Paint::new().bg(palette.surface_hover))
+                .active(Paint::new().bg(palette.surface_active))
                 .cq_pad_xy([6, 14], [5, 10])
                 .cq_font_size(14, 18)
                 .cq_radius(4, 10);
@@ -357,13 +357,13 @@ fn write_sidebar(ui: &mut Ui, app: &App) {
             .pad_xy(0, 12)
             .font_size(14)
             .bold()
-            .text_color(theme.primary);
+            .text_color(palette.accent);
         ui.text(footer, "Drag right edge ->");
     });
 }
 
 fn write_main_column(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let col_base = Style::new().expand_w();
     let col = if app.use_cq {
         col_base.cq_track(MAIN_FLOOR, MAIN_CEIL)
@@ -376,8 +376,8 @@ fn write_main_column(ui: &mut Ui, app: &App) {
             .expand_w()
             .space_between()
             .center_cross()
-            .bg(theme.card)
-            .border_bottom(theme.border, 1)
+            .bg(palette.card)
+            .border_bottom(palette.border, 1)
             .cq_pad_xy([10, 26], [8, 14])
             .cq_gap(8, 18);
         ui.row(header, |ui| {
@@ -411,8 +411,8 @@ fn write_main_column(ui: &mut Ui, app: &App) {
                 .expand_w()
                 .pad_xy(14, 10)
                 .radius(6)
-                .bg(theme.card)
-                .border(theme.border, 1);
+                .bg(palette.card)
+                .border(palette.border, 1);
             ui.container(verdict_box, |ui| {
                 let text = if app.use_cq { VERDICT_CQ } else { VERDICT_FIXED };
                 let style = ui.style_text_muted().wrap().expand_w().font_size(14);
@@ -423,7 +423,7 @@ fn write_main_column(ui: &mut Ui, app: &App) {
 }
 
 fn write_card_slot(ui: &mut Ui, slot_w: u16, use_cq: bool) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     // Matches CSS width slot_w with max-width 100 percent so slots shrink inside narrow panes
     let base = Style::new().w_permille(1000).max_w(slot_w).gap(8);
     let slot = if use_cq {
@@ -434,18 +434,18 @@ fn write_card_slot(ui: &mut Ui, slot_w: u16, use_cq: bool) {
     ui.container(slot, |ui| {
         write_card(ui);
         ui.row(Style::new().expand_w().center_main(), |ui| {
-            let caption = Style::new().mono().font_size(14).text_color(theme.text);
+            let caption = Style::new().mono().font_size(14).text_color(palette.text);
             ui.text(caption, (slot_w, " px slot"));
         });
     });
 }
 
 fn write_card(ui: &mut Ui) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let card = Style::new()
         .expand_w()
-        .bg(theme.surface)
-        .border(theme.border, 1)
+        .bg(palette.surface)
+        .border(palette.border, 1)
         .cq_pad(6, 14)
         .cq_gap(6, 14)
         .cq_radius(6, 18)
@@ -470,9 +470,9 @@ fn write_card(ui: &mut Ui) {
                     .center_main()
                     .center_cross()
                     .no_select()
-                    .bg(with_alpha(theme.primary, TINT_ALPHA))
-                    .border(theme.primary, 1)
-                    .text_color(theme.primary)
+                    .bg(with_alpha(palette.accent, TINT_ALPHA))
+                    .border(palette.accent, 1)
+                    .text_color(palette.accent)
                     .cq_of(PAGE)
                     .cq_pad_xy([5, 10], [2, 4])
                     .cq_font_size(14, 16)
@@ -490,21 +490,21 @@ fn write_card(ui: &mut Ui) {
 }
 
 fn write_drawer(ui: &mut Ui) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let backdrop = Style::new()
         .top_layer()
         .layer_inside()
         .expand_w()
         .expand_h()
         .no_select()
-        .bg(with_alpha(theme.bg, BACKDROP_ALPHA))
+        .bg(with_alpha(palette.bg, BACKDROP_ALPHA))
         .id(DRAWER_BACKDROP);
     let panel = Style::new()
         .overlay()
         .anchor_right()
         .expand_h()
-        .bg(theme.surface)
-        .border_left(theme.border, 1)
+        .bg(palette.surface)
+        .border_left(palette.border, 1)
         .shadow(16)
         .takes_pointer()
         .cq_of(PAGE)
@@ -526,10 +526,10 @@ fn write_drawer(ui: &mut Ui) {
                 .pad(12)
                 .gap(6)
                 .radius(8)
-                .bg(theme.card)
-                .border(theme.border, 1);
+                .bg(palette.card)
+                .border(palette.border, 1);
             ui.container(spec, |ui| {
-                let row_style = Style::new().mono().font_size(14).text_color(theme.primary);
+                let row_style = Style::new().mono().font_size(14).text_color(palette.accent);
                 ui.text(row_style, "cq_of(PAGE)");
                 ui.text(row_style, "cq_w(260, 440)");
                 ui.text(row_style, "cq_pad(16, 32)");
@@ -550,7 +550,7 @@ fn write_playground(ui: &mut Ui, app: &App) {
 }
 
 fn write_squash_section(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     write_section_heading(
         ui,
         "1. Geometry and squash (corner X+Y resize)",
@@ -574,8 +574,8 @@ fn write_squash_section(ui: &mut Ui, app: &App) {
                     .center_cross()
                     .no_select()
                     .bold()
-                    .bg(theme.primary)
-                    .text_color(theme.on_primary)
+                    .bg(palette.primary)
+                    .text_color(palette.on_primary)
                     .cq_w(180, 76)
                     .cq_h(44, 112)
                     .cq_radius(8, 36)
@@ -588,9 +588,9 @@ fn write_squash_section(ui: &mut Ui, app: &App) {
                     .center_cross()
                     .no_select()
                     .bold()
-                    .bg(with_alpha(theme.success, BAR_TINT_ALPHA))
-                    .border(theme.success, 2)
-                    .text_color(theme.success)
+                    .bg(with_alpha(palette.success, BAR_TINT_ALPHA))
+                    .border(palette.success, 2)
+                    .text_color(palette.success)
                     .cq_w(38, 82)
                     .cq_h(38, 82)
                     .cq_radius(19, 41)
@@ -602,9 +602,9 @@ fn write_squash_section(ui: &mut Ui, app: &App) {
                     .center_cross()
                     .no_select()
                     .bold()
-                    .bg(theme.card)
-                    .border(theme.border, 1)
-                    .text_color(theme.text)
+                    .bg(palette.card)
+                    .border(palette.border, 1)
+                    .text_color(palette.text)
                     .cq_pad_xy([10, 28], [6, 16])
                     .cq_radius(6, 18)
                     .cq_font_size(14, 20);
@@ -615,7 +615,7 @@ fn write_squash_section(ui: &mut Ui, app: &App) {
 }
 
 fn write_curves_section(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     write_section_heading(ui, "2. Linear against smoothstep", CURVES_COPY);
     write_draggable_frame(
         ui,
@@ -635,9 +635,9 @@ fn write_curves_section(ui: &mut Ui, app: &App) {
                 .no_select()
                 .bold()
                 .font_size(14)
-                .bg(with_alpha(theme.warning, BAR_TINT_ALPHA))
-                .border(theme.warning, 1)
-                .text_color(theme.warning)
+                .bg(with_alpha(palette.warning, BAR_TINT_ALPHA))
+                .border(palette.warning, 1)
+                .text_color(palette.warning)
                 .cq_w(64, 520)
                 .cq_linear();
             ui.text(linear_bar, "linear");
@@ -650,9 +650,9 @@ fn write_curves_section(ui: &mut Ui, app: &App) {
                 .no_select()
                 .bold()
                 .font_size(14)
-                .bg(with_alpha(theme.primary, BAR_TINT_ALPHA))
-                .border(theme.primary, 1)
-                .text_color(theme.primary)
+                .bg(with_alpha(palette.accent, BAR_TINT_ALPHA))
+                .border(palette.accent, 1)
+                .text_color(palette.accent)
                 .cq_w(64, 520);
             ui.text(eased_bar, "smoothstep");
         },
@@ -660,7 +660,7 @@ fn write_curves_section(ui: &mut Ui, app: &App) {
 }
 
 fn write_descending_section(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     write_section_heading(ui, "3. Descending range, before and after", DESCENDING_COPY);
     write_draggable_frame(
         ui,
@@ -681,9 +681,9 @@ fn write_descending_section(ui: &mut Ui, app: &App) {
                 .no_select()
                 .bold()
                 .font_size(14)
-                .bg(with_alpha(theme.danger, BAR_TINT_ALPHA))
-                .border(theme.danger, 1)
-                .text_color(theme.danger);
+                .bg(with_alpha(palette.danger, BAR_TINT_ALPHA))
+                .border(palette.danger, 1)
+                .text_color(palette.danger);
             ui.text(stuck_bar, "CSS clamp(416, ..., 32) stuck at 416 px");
 
             let fluid_bar = Style::new()
@@ -694,9 +694,9 @@ fn write_descending_section(ui: &mut Ui, app: &App) {
                 .no_select()
                 .bold()
                 .font_size(14)
-                .bg(with_alpha(theme.success, BAR_TINT_ALPHA))
-                .border(theme.success, 1)
-                .text_color(theme.success)
+                .bg(with_alpha(palette.success, BAR_TINT_ALPHA))
+                .border(palette.success, 1)
+                .text_color(palette.success)
                 .cq_w(416, 32);
             ui.text(fluid_bar, "cq_w(416, 32)");
         },
@@ -704,7 +704,7 @@ fn write_descending_section(ui: &mut Ui, app: &App) {
 }
 
 fn write_nested_section(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     write_section_heading(ui, "4. Nested vs named track", NESTED_COPY);
     write_draggable_frame(
         ui,
@@ -716,7 +716,7 @@ fn write_nested_section(ui: &mut Ui, app: &App) {
         OUTER_CEIL,
         OUTER,
         |ui| {
-            let label = Style::new().mono().font_size(14).text_color(theme.text);
+            let label = Style::new().mono().font_size(14).text_color(palette.text);
             ui.text(label, ("OUTER track (", app.frame_w[3], " px)"));
             write_draggable_frame(
                 ui,
@@ -737,9 +737,9 @@ fn write_nested_section(ui: &mut Ui, app: &App) {
                         .no_select()
                         .bold()
                         .font_size(14)
-                        .bg(with_alpha(theme.success, BAR_TINT_ALPHA))
-                        .border(theme.success, 1)
-                        .text_color(theme.success)
+                        .bg(with_alpha(palette.success, BAR_TINT_ALPHA))
+                        .border(palette.success, 1)
+                        .text_color(palette.success)
                         .cq_w(44, 210);
                     ui.text(inner_bar, "nearest (INNER)");
 
@@ -751,9 +751,9 @@ fn write_nested_section(ui: &mut Ui, app: &App) {
                         .no_select()
                         .bold()
                         .font_size(14)
-                        .bg(with_alpha(theme.primary, BAR_TINT_ALPHA))
-                        .border(theme.primary, 1)
-                        .text_color(theme.primary)
+                        .bg(with_alpha(palette.accent, BAR_TINT_ALPHA))
+                        .border(palette.accent, 1)
+                        .text_color(palette.accent)
                         .cq_of(OUTER)
                         .cq_w(44, 210);
                     ui.text(outer_bar, "cq_of(OUTER)");
@@ -783,7 +783,7 @@ fn write_draggable_frame(
     track_name: u8,
     children: impl FnOnce(&mut Ui),
 ) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     ui.row(Style::new(), |ui| {
         let box_style = Style::new()
             .w(width)
@@ -791,19 +791,19 @@ fn write_draggable_frame(
             .pad(14)
             .gap(10)
             .radius(8)
-            .bg(theme.surface)
-            .border(theme.border, 1)
+            .bg(palette.surface)
+            .border(palette.border, 1)
             .cq_track(floor, ceil)
             .cq_name(track_name);
         ui.container(box_style, |ui| {
             let meta = Style::new().expand_w().space_between().center_cross().gap(8);
             ui.row(meta, |ui| {
-                let tag = Style::new().mono().font_size(14).text_color(theme.text);
+                let tag = Style::new().mono().font_size(14).text_color(palette.text);
                 ui.text(tag, ("track ", floor, "..", ceil));
                 let live = Style::new().mono().bold().font_size(14).text_color(if is_dragging {
-                    theme.primary
+                    palette.accent
                 } else {
-                    theme.text
+                    palette.text
                 });
                 if let Some(height) = corner_height {
                     ui.text(live, (width, "x", height, " px"));

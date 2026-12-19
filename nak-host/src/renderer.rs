@@ -30,7 +30,7 @@ use gpu_images::{ImageStore, staging_slot_mut};
 pub(crate) use gpu_images::{MAX_DRAWN_BYTES, MAX_KEPT_BYTES, NEW_IMAGES_PER_FRAME};
 pub(crate) use gpu_images::{MAX_STALLED_FRAMES, StagedStrips};
 
-use nak_ui::Theme;
+use nak_ui::Palette;
 #[cfg(test)]
 pub(crate) use offscreen::test_support::read_validation_message_count;
 use vulkan_setup::{
@@ -64,7 +64,7 @@ const CYCLED_PRESENT_MODES: [vk::PresentModeKHR; 3] = [
     vk::PresentModeKHR::FIFO,
     vk::PresentModeKHR::IMMEDIATE,
 ];
-pub(crate) const CLEAR_RGBA: [u8; 4] = Theme::MOCHA.bg.to_be_bytes();
+pub(crate) const CLEAR_RGBA: [u8; 4] = Palette::MOCHA.bg.to_be_bytes();
 const CLEAR_COLOR: [f32; 4] = [
     CLEAR_RGBA[0] as f32 / 255.0,
     CLEAR_RGBA[1] as f32 / 255.0,

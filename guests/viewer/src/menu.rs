@@ -88,18 +88,18 @@ impl Menu {
     /// The current row links to the path on screen, given beside it, so that a click on it adds no history step.
     pub fn show(&self, ui: &mut Ui, source: &str, rows: &VirtualRows, current: Option<(usize, &str)>, is_wide: bool) {
         let elements = PageElements::new(ui, &self.page, source, &NO_TOGGLES);
-        let hover: Style<Ext> = Style::new().hover(Paint::new().bg(ui.theme.surface));
+        let hover: Style<Ext> = Style::new().hover(Paint::new().bg(ui.palette.surface));
         let row = ui.bake(hover).row().expand_w().baseline_cross().gap(6).radius(6);
         let list = Style::new().expand_w().id(MENU_LIST);
         let sidebar = Style::new()
             .w(WIDTH)
             .pad(PADDING)
             .scroll_y()
-            .bg(ui.theme.card)
+            .bg(ui.palette.card)
             .id(MENU_ID)
             .h_view_permille(1000)
             .keeps_scroll()
-            .border_right(ui.theme.border, 1);
+            .border_right(ui.palette.border, 1);
         let sidebar = if is_wide {
             sidebar.sticky_y()
         } else {
@@ -127,14 +127,14 @@ impl Menu {
             .gap(PADDING)
             .sticky_y()
             .takes_pointer()
-            .bg(ui.theme.card)
-            .border_bottom(ui.theme.border, 1)
+            .bg(ui.palette.card)
+            .border_bottom(ui.palette.border, 1)
             .id(MENU_BAR)
             .watch_size_and_visibility();
         ui.row(bar, |ui| {
             ui.icon_button(MENU_BUTTON, icon::MENU, Variant::Ghost);
             if let Some(entry) = current.map(|at| &self.entries[at]) {
-                elements.show_label(ui, ROW_TEXT_SIZE, 0, ui.theme.text, entry.at + 1..entry.end);
+                elements.show_label(ui, ROW_TEXT_SIZE, 0, ui.palette.text, entry.at + 1..entry.end);
             }
         });
     }
@@ -156,7 +156,7 @@ impl Menu {
                 let style = ui.with_link(item_id(NEIGHBOR_ID_NAME, side), style, target);
                 ui.container(style, |ui| {
                     ui.text(ui.style_text_muted().font_size(ROW_TEXT_SIZE), label);
-                    elements.show_label(ui, TEXT_SIZE, 0, ui.theme.primary, entry.at + 1..entry.end);
+                    elements.show_label(ui, TEXT_SIZE, 0, ui.palette.accent, entry.at + 1..entry.end);
                 });
             }
         });
@@ -171,19 +171,19 @@ impl Menu {
         row: Style,
         current_route: Option<&str>,
     ) {
-        let theme = ui.theme;
+        let palette = ui.palette;
         let entry = &self.entries[at as usize];
         let node = self.page.nodes[entry.at as usize];
         let row_id = item_id(ROW_ID_NAME, at);
         if node.kind == Kind::Rule {
             let frame = Style::new().expand_w().pad_xy(ROW_PADDING, PADDING).id(row_id);
-            ui.container(frame, |ui| ui.element(Style::new().expand_w().h(1).bg(theme.border)));
+            ui.container(frame, |ui| ui.element(Style::new().expand_w().h(1).bg(palette.border)));
             return;
         }
         let (color, first) = match node.kind {
-            Kind::Link if current_route.is_some() => (theme.primary, entry.at + 1),
-            Kind::Link | Kind::Heading => (theme.text, entry.at + 1),
-            _ => (theme.text_muted, entry.at),
+            Kind::Link if current_route.is_some() => (palette.accent, entry.at + 1),
+            Kind::Link | Kind::Heading => (palette.text, entry.at + 1),
+            _ => (palette.text_muted, entry.at),
         };
         let row = row
             .pad_xy(ROW_PADDING, 6)
@@ -194,7 +194,11 @@ impl Menu {
                 match current_route {
                     Some(route) => {
                         let after_path = &target[split_route(target).path.len()..];
-                        ui.with_link(row_id, row.bg(theme.surface_hover).selected(true), (route, after_path))
+                        ui.with_link(
+                            row_id,
+                            row.bg(palette.surface_hover).selected(true),
+                            (route, after_path),
+                        )
                     }
                     None => ui.with_link(row_id, row, target),
                 }

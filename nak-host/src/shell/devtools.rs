@@ -395,7 +395,7 @@ pub(super) fn write_devtools(
         .h(height)
         .pad(DEVTOOLS_PADDING)
         .gap(DEVTOOLS_GAP)
-        .bg(with_alpha(ui.theme.surface, DEVTOOLS_ALPHA))
+        .bg(with_alpha(ui.palette.surface, DEVTOOLS_ALPHA))
         .id(DEVTOOLS_PANEL)
         .takes_pointer();
     let shown_view = match current {
@@ -409,7 +409,7 @@ pub(super) fn write_devtools(
             .min_h(u16::try_from(line_logical_h).unwrap_or(u16::MAX))
             .tooltip_when_cut()
             .font_size(DEVTOOLS_FONT_PX)
-            .text_color(ui.theme.text);
+            .text_color(ui.palette.text);
         ui.text(title, shown_view.map_or(Cow::Borrowed(""), View::format_title).as_ref());
         ui.container(ui.style_choice_group(), |ui| {
             for devtools_tab in DEVTOOLS_TABS {
@@ -432,7 +432,7 @@ pub(super) fn write_devtools(
 }
 
 pub(super) fn write_inspector_boxes(ui: &mut Ui<&mut LayoutSolver>, view: &View, element_index: usize, pane: ClipRect) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let solver = view.solver();
     let rect = solver.node_rect(element_index);
     let outer = ClipRect {
@@ -442,11 +442,11 @@ pub(super) fn write_inspector_boxes(ui: &mut Ui<&mut LayoutSolver>, view: &View,
         max_y: rect.y.saturating_add(rect.h.max(0)),
     };
     let content = solver.calculate_content_rect(element_index);
-    let padding_fill = Style::new().bg(with_alpha(theme.warning, INSPECTOR_PADDING_ALPHA));
+    let padding_fill = Style::new().bg(with_alpha(palette.warning, INSPECTOR_PADDING_ALPHA));
     write_box_at(ui, pane.intersect(outer), padding_fill);
-    let content_fill = Style::new().bg(with_alpha(theme.primary, INSPECTOR_CONTENT_ALPHA));
+    let content_fill = Style::new().bg(with_alpha(palette.primary, INSPECTOR_CONTENT_ALPHA));
     write_box_at(ui, pane.intersect(content), content_fill);
-    let clip_border = Style::new().border(theme.danger, 1);
+    let clip_border = Style::new().border(palette.danger, 1);
     write_box_at(ui, pane.intersect(solver.node_clip(element_index)), clip_border);
 }
 
@@ -534,10 +534,10 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
     write_us_row(ui, "shell", shown.shell_us);
     write_us_row(ui, "record+submit", shown.record_submit_us);
     write_us_row(ui, "gpu", shown.gpu_us);
-    let theme = ui.theme;
+    let palette = ui.palette;
     let refresh_period = devtools.refresh_period;
-    let frame_color = refresh_period.map_or(theme.text, |period| {
-        theme.tone_color(pick_frame_tone(timing_window.shown_frame_max_us, period))
+    let frame_color = refresh_period.map_or(palette.text, |period| {
+        palette.tone_color(pick_frame_tone(timing_window.shown_frame_max_us, period))
     });
     let frame_max = format_us(timing_window.shown_frame_max_us);
     write_boxed_row(
@@ -555,7 +555,7 @@ fn write_performance_rows(ui: &mut Ui<&mut LayoutSolver>, devtools: &DevTools, v
         Some(fps) => {
             let fps_color = refresh_period
                 .filter(|_| view.requests_every_frame())
-                .map_or(theme.text, |period| theme.tone_color(pick_fps_tone(fps, period)));
+                .map_or(palette.text, |period| palette.tone_color(pick_fps_tone(fps, period)));
             write_colored_row(ui, "fps", format_args!("{fps:.1}"), fps_color);
         }
         None => write_row(ui, "fps", "1 frame, no rate"),
@@ -623,7 +623,7 @@ fn write_instructions_row(ui: &mut Ui<&mut LayoutSolver>, instructions: u32) {
             boxed: &format_count(instructions.into()),
             box_width: INSTRUCTIONS_BOX_WIDTH,
             rest: &format!("of {} ({share} %)", format_count(MAX_FRAME_INSTRUCTIONS.into())),
-            color: ui.theme.text,
+            color: ui.palette.text,
         },
     );
 }
@@ -709,7 +709,7 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
     write_frame_gauge(ui, element_bytes, tail_bytes, u64::from(header.frame_arena_size));
     if view.solver().output_flags() & FRAME_OUTPUT_ARENA_OVERFLOW != 0 {
         let message = "the frame filled the arena, and the elements after it are missing";
-        write_colored_row(ui, "overflow", message, ui.theme.danger);
+        write_colored_row(ui, "overflow", message, ui.palette.danger);
     }
     let heap = format_limit(header.heap_size.into());
     write_row(ui, "heap", format_args!("{heap}, use tracked inside the app"));
@@ -717,7 +717,7 @@ fn write_memory_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View) {
 }
 
 fn write_frame_gauge(ui: &mut Ui<&mut LayoutSolver>, element_bytes: u64, tail_bytes: u64, arena_bytes: u64) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let arena_bytes = arena_bytes.max(1);
     let element_permille = (element_bytes * WHOLE_GAUGE_PERMILLE / arena_bytes).min(WHOLE_GAUGE_PERMILLE);
     let tail_permille = (tail_bytes * WHOLE_GAUGE_PERMILLE / arena_bytes).min(WHOLE_GAUGE_PERMILLE - element_permille);
@@ -726,20 +726,20 @@ fn write_frame_gauge(ui: &mut Ui<&mut LayoutSolver>, element_bytes: u64, tail_by
         .expand_w()
         .h(GAUGE_HEIGHT)
         .radius(2)
-        .bg(theme.surface_hover);
+        .bg(palette.surface_hover);
     ui.container(gauge, |ui| {
         ui.element(
             Style::new()
                 .w_permille(element_permille as u16)
                 .h(GAUGE_HEIGHT)
-                .bg(theme.primary),
+                .bg(palette.primary),
         );
         ui.spacer();
         ui.element(
             Style::new()
                 .w_permille(tail_permille as u16)
                 .h(GAUGE_HEIGHT)
-                .bg(theme.warning),
+                .bg(palette.warning),
         );
     });
 }
@@ -783,7 +783,7 @@ fn write_network_rows(ui: &mut Ui<&mut LayoutSolver>, view: &View, extra_rows: u
     write_row(ui, "app id", &format_hex(&header.app_id));
     write_row(ui, "app version", header.app_version);
     write_row_with(ui, Style::new(), "pubkey", |ui| {
-        let text = Style::new().font_size(DEVTOOLS_FONT_PX).text_color(ui.theme.text);
+        let text = Style::new().font_size(DEVTOOLS_FONT_PX).text_color(ui.palette.text);
         ui.text(text, format_args!("{}\u{2026}", format_hex(&header.pubkey[..8])));
         ui.tooltip(&format_hex(&header.pubkey));
     });
@@ -815,7 +815,7 @@ fn write_request_rows(ui: &mut Ui<&mut LayoutSolver>, requests: &RequestLog, sho
         let cells = format_request_cells(row);
         let is_failed = row.op == PICTURE_ROW_OP
             || (row.elapsed.is_some() && !matches!(row.outcome, CQE_OUTCOME_OK | CQE_OUTCOME_CANCELLED));
-        let color = if is_failed { ui.theme.danger } else { ui.theme.text };
+        let color = if is_failed { ui.palette.danger } else { ui.palette.text };
         let style = Style::new().font_size(DEVTOOLS_FONT_PX).text_color(color);
         write_request_cells(
             ui,
@@ -946,7 +946,7 @@ fn write_console_rows(
     if older > 0 {
         write_row(ui, "", format_args!("{older} older lines"));
     }
-    let stripe = with_alpha(ui.theme.surface_hover, CONSOLE_STRIPE_ALPHA);
+    let stripe = with_alpha(ui.palette.surface_hover, CONSOLE_STRIPE_ALPHA);
     for line in lines.iter().skip(older) {
         let background = if line.sequence % 2 == 1 { stripe } else { 0 };
         ui.row(Style::new().expand_w().gap(DEVTOOLS_KEY_GAP).bg(background), |ui| {
@@ -955,14 +955,14 @@ fn write_console_rows(
                     ui.text(ui.style_badge(Tone::Info).h(0), HOST_MARK);
                 }
                 if line.count > 1 {
-                    let count = Style::new().font_size(DEVTOOLS_FONT_PX).text_color(ui.theme.text);
+                    let count = Style::new().font_size(DEVTOOLS_FONT_PX).text_color(ui.palette.text);
                     ui.text(count, (line.count, "x"));
                 }
             });
             let color = match line.kind {
-                LineKind::Host | LineKind::Info => ui.theme.text,
-                LineKind::Warning => ui.theme.tone_color(Tone::Warning),
-                LineKind::Error => ui.theme.tone_color(Tone::Danger),
+                LineKind::Host | LineKind::Info => ui.palette.text,
+                LineKind::Warning => ui.palette.tone_color(Tone::Warning),
+                LineKind::Error => ui.palette.tone_color(Tone::Danger),
             };
             let text = Style::new()
                 .expand_w()
@@ -1022,7 +1022,7 @@ fn write_frame_kb_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, bytes: u64, lim
             boxed: &format_frame_kb(bytes),
             box_width: FRAME_KB_BOX_WIDTH,
             rest: &format!("of {}", format_limit(limit_bytes)),
-            color: ui.theme.text,
+            color: ui.palette.text,
         },
     );
 }
@@ -1039,7 +1039,7 @@ fn write_boxed_row(ui: &mut Ui<&mut LayoutSolver>, row: BoxedRow) {
 }
 
 fn write_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: impl TextSource) {
-    write_colored_row(ui, key, value, ui.theme.text);
+    write_colored_row(ui, key, value, ui.palette.text);
 }
 
 // Truncates long values to a single line with a full-text hover tooltip so fixed-height panel rows cannot wrap
@@ -1049,7 +1049,7 @@ fn write_cut_row(ui: &mut Ui<&mut LayoutSolver>, key: &str, value: &str) {
             .expand_w()
             .tooltip_when_cut()
             .font_size(DEVTOOLS_FONT_PX)
-            .text_color(ui.theme.text);
+            .text_color(ui.palette.text);
         ui.text(text, value);
     });
 }
@@ -1096,7 +1096,7 @@ fn write_edges(ui: &mut Ui<&mut LayoutSolver>, [width, height]: [u16; 2], highli
     } else {
         [false; 2]
     };
-    let line = Style::new().overlay().bg(ui.theme.primary);
+    let line = Style::new().overlay().bg(ui.palette.accent);
     if lit_left {
         let left = line
             .w(DEVTOOLS_EDGE_LINE_PX)

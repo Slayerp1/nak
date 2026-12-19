@@ -110,7 +110,7 @@ fn apply_click(app: &mut App, clicked_id: u64) {
 }
 
 fn write_bar(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let bar = Style::new()
         .center_cross()
         .expand_w()
@@ -118,8 +118,8 @@ fn write_bar(ui: &mut Ui, app: &App, has_sidebar: bool, has_inline_nav: bool) {
         .pad_xy(16, 0)
         .gap(12)
         .sticky_y()
-        .bg(theme.surface)
-        .border_bottom(theme.border, 1)
+        .bg(palette.surface)
+        .border_bottom(palette.border, 1)
         .takes_pointer();
     ui.row(bar, |ui| {
         ui.text(Style::new().bold().font_size(20), "Responsive");
@@ -178,13 +178,13 @@ fn write_range(ui: &mut Ui, label: &str, [min, end]: [u16; 2]) {
 }
 
 fn write_sidebar(ui: &mut Ui, app: &App) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let sidebar = Style::new()
         .w(SIDEBAR_W)
         .expand_h()
         .pad(16)
         .gap(8)
-        .border_right(theme.border, 1)
+        .border_right(palette.border, 1)
         .radio_group();
     ui.container(sidebar, |ui| {
         for (index, label) in SECTIONS.iter().enumerate() {

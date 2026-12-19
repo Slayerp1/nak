@@ -310,6 +310,29 @@ fn the_marks_of_a_run_reach_its_element() {
     }
 }
 
+// Catches a link of a page that keeps its rest color under the pointer, in its emphasis or across all of its text
+#[test]
+fn a_link_of_a_page_lights_in_all_of_its_text_under_the_pointer() {
+    let dir = TempDir::create("page-link-hover");
+    let mut shell = open_page(&dir, "a.md", "[to *b*](b.md)");
+    let mut buffers = FrameBuffers::new();
+    let read_colors = |shell: &mut Shell, buffers: &mut FrameBuffers| -> Vec<u32> {
+        let frame = buffers.draw(shell);
+        let rect = find_text_rect(shell, "to ");
+        let glyphs = filter_primitives(&buffers.primitives[..frame.primitive_count], PRIM_KIND_GLYPH_GRAY);
+        (glyphs.iter())
+            .filter(|glyph| (rect.y as f32..(rect.y + rect.h) as f32).contains(&glyph.pos[1]))
+            .map(|glyph| glyph.bg_color)
+            .collect()
+    };
+    let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, item_id("/link", 1), [1280, 800]);
+    let rest = read_colors(&mut shell, &mut buffers);
+    move_pointer(&mut shell, &mut buffers, x, y);
+    let lit = read_colors(&mut shell, &mut buffers);
+    assert_eq!(lit, [lit[0]; 3]);
+    assert_ne!(lit, rest);
+}
+
 // Catches clicked links opening the wrong page, stale content remaining under a new route, `#fragment` links failing to
 // scroll on click or initial load, folder links failing to fall back to `index.md` or `README.md`, and a file of another
 // kind formatted as Markdown.
@@ -330,16 +353,6 @@ fn a_click_opens_the_page_of_a_link_and_a_part_or_a_folder_opens_where_it_points
     let mut shell = open_page(&dir, "a.md", "[to *b*](docs/b.md#last-part)");
     let mut buffers = FrameBuffers::new();
     let link = item_id("/link", 1);
-    let [x, y] = bring_view_element_into_view(&mut shell, &mut buffers, link, [1280, 800]);
-    move_pointer(&mut shell, &mut buffers, x, y);
-    let frame = buffers.draw(&mut shell);
-    let rect = find_text_rect(&shell, "to ");
-    let glyphs = filter_primitives(&buffers.primitives[..frame.primitive_count], PRIM_KIND_GLYPH_GRAY);
-    let colors: Vec<_> = (glyphs.iter())
-        .filter(|glyph| (rect.y as f32..(rect.y + rect.h) as f32).contains(&glyph.pos[1]))
-        .map(|glyph| glyph.bg_color)
-        .collect();
-    assert_eq!(colors, [Theme::MOCHA.primary_hover; 3]);
     click_view_element(&mut shell, &mut buffers, link);
     wait_for_text(&mut shell, &mut buffers, "Last part");
     assert_heading_is_at_the_top(&mut shell, &mut buffers);

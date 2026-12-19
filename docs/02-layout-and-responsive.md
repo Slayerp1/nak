@@ -4,7 +4,7 @@ NAK runs a 5-pass integer layout solver on the Host. A window resize re-runs tha
 
 ## Boxes, Alignment, and Styles
 
-- `ui.container(style, |ui| ...)` stacks children vertically, and `ui.row(style, |ui| ...)` lays them out horizontally. The first element emitted is the root (`ui.style_page()` gives a vertically scrolling root on `ui.theme.bg`).
+- `ui.container(style, |ui| ...)` stacks children vertically, and `ui.row(style, |ui| ...)` lays them out horizontally. The first element emitted is the root (`ui.style_page()` gives a vertically scrolling root on `ui.palette.bg`).
 - Every `Style` builder method except `Style::when` is `const fn` and `Style` is `Copy`, so reusable styles compose at compile time (`const CARD: Style = Style::new().pad(16).gap(8).radius(8);`).
 - Lengths are integer logical pixels and colors are straight-alpha `0xRRGGBBAA` (`rgb`, `hex`, or `oklch!` at compile time).
 - When a `Style` carries hover/active paints, bounds, or fluid lengths (`Style<Ext>`) inside a loop, call `let row = ui.bake(...);` once before the loop so each row skips rebuilding and looking up the deduplicated style extension record.
@@ -16,7 +16,7 @@ NAK runs a 5-pass integer layout solver on the Host. A window resize re-runs tha
 ```rust
 ui.paragraph(Style::new().expand_w().gap(4), |ui| {
     ui.label("Run ");
-    ui.text(Style::new().mono().bg(ui.theme.surface), "nak-pack new");
+    ui.text(Style::new().mono().bg(ui.palette.surface), "nak-pack new");
     ui.label(" and open ");
     ui.link_to(id("docs"), Style::new(), "the guide", "/docs");
     ui.label(".");
@@ -41,7 +41,7 @@ ui.paragraph(Style::new().expand_w().gap(4), |ui| {
 
 ```rust
 let cell = Style::new().pad_xy(13, 6);
-let row = Style::new().border_bottom(ui.theme.border, 1);
+let row = Style::new().border_bottom(ui.palette.border, 1);
 ui.container(Style::new().id(id("files")).expand_w().scroll_x(), |ui| {
     ui.table(Style::new().expand_w(), |ui| {
         ui.header_row(row, |ui| {

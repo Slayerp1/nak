@@ -5,7 +5,7 @@ This roadmap tracks the main areas of work planned after `v0.1`. Self-contained 
 ## Near-Term Priorities
 
 - **Markdown pages without a compiler:** open `nak hello.md` or a folder directly in a viewer that is itself a sandboxed `.nak` app, turn a folder into a signed site with `nak-pack` without a compiler, and later embed live `.nak` apps inside a page. This work also adds inline rich text, tables with shared column widths, and heading levels in `nak-ui`.
-- **User-chosen themes:** pick light, dark, or high-contrast themes in the client for the apps that use `ui.theme` colors, followed by a theme editor that saves theme files the client reads.
+- **User-chosen themes:** pick light, dark, or high-contrast themes in the client for its tabs, bars, built-in pages, and DevTools (while apps keep their own colors and read `ENV_DARK` and `ENV_HIGH_CONTRAST`), followed by a theme editor that saves theme files the client reads.
 - **Process-per-origin isolation:** run each origin in a dedicated sandboxed OS process (with live per-pane RAM/fuel inspection and `about:tasks`) while keeping the single `vkCmdDraw` renderer. Once isolation lands, publish a sandbox escape CTF.
 - **Storage, offline cache, permissions, and recovery keys:** add sandboxed per-origin storage and session restore, a size-capped disk cache with offline pinning (for `.nak` apps, verified assets, and origin images), per-origin permissions (HTTPS API calls, scoped OS file picker, background execution, and external SSO callbacks), and offline recovery keys in the pin store with short-lived CI signing keys.
 - **Accessibility, text shaping, and find-in-page:** add native OS screen-reader support (`AccessKit`), `rustybuzz` text shaping with BiDi/RTL layout, and find-in-page (`Ctrl+F`).

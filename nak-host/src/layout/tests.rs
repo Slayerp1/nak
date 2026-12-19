@@ -42,7 +42,7 @@ use nak_abi::queue::{
 use nak_abi::wire::{MAX_SQE_META_BYTES, MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{
     BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle,
-    MAX_EXT_INDEX_RECORDS, Paint, ScrollAlign, Style, Theme, Tone, Variant, id, item_id, item_index,
+    MAX_EXT_INDEX_RECORDS, Paint, Palette, ScrollAlign, Style, Tone, Variant, id, item_id, item_index,
     slider_permille_from_pointer, with_alpha,
 };
 
@@ -192,13 +192,13 @@ const CQ_TRACK: Style<Ext> = Style::new().col().cq_track(CQ_FLOOR, CQ_CEIL);
 const HALF_PROGRESS: u32 = CQ_PROGRESS_ONE / 2;
 const OUTER_TRACK: u8 = 1;
 const INNER_TRACK: u8 = 2;
-const OTHER_THEME: Theme = Theme {
+const OTHER_PALETTE: Palette = Palette {
     primary_hover: PAINT_BORDER,
-    ..Theme::MOCHA
+    ..Palette::MOCHA
 };
-const TEXT_THEME: Theme = Theme {
+const TEXT_PALETTE: Palette = Palette {
     text: PAINT_BORDER,
-    ..Theme::MOCHA
+    ..Palette::MOCHA
 };
 const CARD_ROWS: usize = 10_000;
 const CARD_ROWS_WIDE_W: i32 = 1000;
@@ -2815,7 +2815,7 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     let ring = find_focus_ring(&solver, 4, viewport).unwrap();
     assert_eq!(ring.pos, [link.x as f32 - 4.0, link.y as f32 - 4.0]);
     assert_eq!(ring.size, [link.w as f32 + 8.0, link.h as f32 + 8.0]);
-    assert_eq!([ring.bg_color, ring.border_color], [0, Theme::MOCHA.primary]);
+    assert_eq!([ring.bg_color, ring.border_color], [0, FOCUS_RING_COLOR]);
     let outside = ClipRect::from_viewport(0, 600, 800, 600);
     assert_eq!(find_focus_ring(&solver, 4, outside), None);
 }
@@ -7570,12 +7570,13 @@ fn each_frame_paints_by_its_own_owners_while_the_ids_move_between_its_elements()
 
 // Catches an active tab that changes under the pointer, a button around a pressed button that keeps its hover
 // paint, an inactive tab that darkens under its pressed close button, a component that takes the kept paint of
-// another variant or of the other state of a toggle, and a button that keeps the paint of the theme
+// another variant or of the other state of a toggle, and a button that keeps the paint of the palette
 // set before it.
 #[test]
-fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_with() {
+fn each_component_names_the_paint_of_its_variant_and_of_the_palette_it_was_built_with() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
+    let palette = ui.palette;
     ui.container(Style::new().row().wrap().gap(8).id(ROW), |ui| {
         ui.tab(TAB, TAB_CLOSE, "active", 160, true, None);
         ui.tab(OTHER_TAB, OTHER_TAB_CLOSE, "other", 160, false, None);
@@ -7586,7 +7587,7 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
         ui.button(PRIMARY_BUTTON, "go", Variant::Primary);
         ui.toggle(TOGGLE_ON, "", true);
         ui.toggle(TOGGLE_OFF, "", false);
-        ui.theme = &OTHER_THEME;
+        ui.palette = &OTHER_PALETTE;
         ui.button(OTHER_PRIMARY_BUTTON, "go", Variant::Primary);
     });
     let rest = solve_painted(&mut solver, NO_POINTER, 0);
@@ -7602,15 +7603,14 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
         find_box(&pressed, tab_rect),
         find_box(&pressed, close_rect),
     ];
-    let theme = Theme::MOCHA;
-    assert_eq!(hovered_tab.bg_color, theme.surface_hover);
-    assert_eq!(pressed_tab.bg_color, theme.surface_hover);
-    assert_eq!(pressed_close.bg_color, theme.surface_active);
+    assert_eq!(hovered_tab.bg_color, palette.surface_hover);
+    assert_eq!(pressed_tab.bg_color, palette.surface_hover);
+    assert_eq!(pressed_close.bg_color, palette.surface_active);
     let [frame, frame_button] = [CARD, CARD_BUTTON].map(|id| find_element(&solver, id));
     let on_frame_button = calculate_center(&solver, frame_button);
     let pressed = solve_painted(&mut solver, on_frame_button, CARD_BUTTON);
     let pressed_frame = find_box(&pressed, solver.node_rect(frame));
-    assert_eq!(pressed_frame.bg_color, theme.surface_active);
+    assert_eq!(pressed_frame.bg_color, palette.surface_active);
     let [primary, track_on, track_off, other_primary] = [
         find_element(&solver, PRIMARY_BUTTON),
         find_element(&solver, TOGGLE_ON) + 1,
@@ -7623,10 +7623,10 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
         find_box(&solve_painted(&mut solver, on_element, 0), rect).bg_color
     });
     let expected = [
-        theme.primary_hover,
-        theme.primary_hover,
-        theme.surface_active,
-        OTHER_THEME.primary_hover,
+        palette.primary_hover,
+        palette.primary_hover,
+        palette.surface_active,
+        OTHER_PALETTE.primary_hover,
     ];
     assert_eq!(hover_bgs, expected);
 }
@@ -7634,9 +7634,10 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_theme_it_was_built_w
 // Catches a button or a toggle with DISABLED_ID that names a record, keeps the colors of the enabled control or
 // fades another color, changes its size when it turns off, and a component with an id that changes with it.
 #[test]
-fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
+fn text_with_no_color_set_draws_in_the_text_color_of_the_current_palette() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
+    let text = ui.palette.text;
     ui.container(Style::new().col().id(ROW), |ui| {
         ui.text(Style::new(), "text");
         ui.text_copy(Style::new(), "copy");
@@ -7644,15 +7645,14 @@ fn text_with_no_color_set_draws_in_the_text_color_of_the_current_theme() {
         ui.text(Style::new().text_color(HOST_TEXT_COLOR), "set");
         ui.text(Style::new().text_color(0xFFFF_FF00), "clear");
         ui.text(Style::new().text_color(0), "zero");
-        ui.theme = &TEXT_THEME;
-        ui.text(Style::new(), "other theme");
+        ui.palette = &TEXT_PALETTE;
+        ui.text(Style::new(), "other palette");
     });
     solve_painted(&mut solver, NO_POINTER, 0);
     let colors: Vec<u32> = solver.elements()[1..]
         .iter()
         .map(|element| element.text_color)
         .collect();
-    let text = Theme::MOCHA.text;
     assert_eq!(
         colors,
         [text, text, text, HOST_TEXT_COLOR, 0xFFFF_FF00, 0, PAINT_BORDER]
@@ -7679,6 +7679,7 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
     let fade = |color| with_alpha(color, DISABLED_ALPHA);
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
+    let palette = ui.palette;
     ui.container(Style::new().col().gap(8).id(ROW), |ui| {
         for variant in [Variant::Primary, Variant::Secondary, Variant::Ghost] {
             ui.button(CARD_BUTTON, "go", variant);
@@ -7713,7 +7714,7 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
         let [track, knob, label] = [row + 1, row + 2, row + 3].map(|index| elements[index]);
         [track.bg_color, knob.bg_color, label.text_color]
     };
-    let Theme {
+    let Palette {
         primary,
         on_primary,
         surface,
@@ -7722,7 +7723,7 @@ fn a_component_with_disabled_id_is_disabled_in_the_faded_colors_of_its_state_at_
         text_muted,
         border,
         ..
-    } = Theme::MOCHA;
+    } = *palette;
     assert_eq!(read_colors(1), [primary, on_primary, 0]);
     assert_eq!(read_colors(2), [fade(primary), fade(on_primary), 0]);
     assert_eq!(read_colors(3), [surface, text, border]);
@@ -8042,6 +8043,7 @@ fn a_disabled_button_leaves_the_card_around_it_at_rest_and_the_card_lights_besid
 fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
+    let palette = ui.palette;
     ui.container(Style::new().col().expand_w().gap(8), |ui| {
         ui.container(Style::new().row().expand_w().gap(8), |ui| {
             ui.checkbox(TOGGLE_OFF, "", false);
@@ -8058,14 +8060,17 @@ fn spacer_pushes_trailing_siblings_and_checkbox_sizes_and_fades_its_states() {
     let ext_index = elements[disabled].ext_index as usize;
     assert_eq!(solver.frame.ext_words[ext_index - 1], NOT_ALLOWED_RECORD);
     let fade = |color| with_alpha(color, DISABLED_ALPHA);
-    let theme = Theme::MOCHA;
     assert_eq!(
         [
             elements[disabled + 1].bg_color,
             elements[disabled + 2].text_color,
             elements[disabled + 3].text_color,
         ],
-        [fade(theme.primary), fade(theme.on_primary), fade(theme.text_muted),]
+        [
+            fade(palette.primary),
+            fade(palette.on_primary),
+            fade(palette.text_muted),
+        ]
     );
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
     for view_w in [400, 280] {
@@ -8121,6 +8126,7 @@ fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_i
         ..FrameContext::default()
     };
     let mut ui = Ui::new(&mut solver, &frame);
+    let palette = ui.palette;
     assert!(!ui.is_hovered(DISABLED_ID));
     ui.container(Style::new().col().gap(8), |ui| {
         let card = Style::new()
@@ -8135,12 +8141,11 @@ fn icon_button_takes_its_variant_and_id_0_delegates_to_its_card_while_disabled_i
             ui.icon_button(CARD_BUTTON, icon::PLUS, Variant::Secondary);
         });
     });
-    let theme = Theme::MOCHA;
     let icon_index = find_element(&solver, CARD_BUTTON);
     let icon_element = solver.elements()[icon_index];
     assert_eq!(icon_element.font_size, ICON_FONT_SIZE);
-    assert_eq!(icon_element.bg_color, theme.surface);
-    assert_eq!(icon_element.border_color, theme.border);
+    assert_eq!(icon_element.bg_color, palette.surface);
+    assert_eq!(icon_element.border_color, palette.border);
     solve_painted(&mut solver, NO_POINTER, 0);
     let icon_rect = solver.node_rect(icon_index);
     let square = i32::from(BUTTON_HEIGHT);
@@ -8361,6 +8366,7 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     let pressed = Paint::new().bg(PAINT_ACTIVE_BG);
     let mut solver = LayoutSolver::new();
     let mut ui = solver.begin_host_frame(0);
+    let palette = ui.palette;
     ui.container(Style::new().col(), |ui| {
         let sized = Style::new()
             .row()
@@ -8414,11 +8420,10 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
         ui.element(Style::new().cq_pad_xy([3, 7], [5, 9]));
         ui.element(Style::new().cq_w(0, 10).cq_h(0, 10));
     });
-    let theme = Theme::MOCHA;
     let hover = EXT_HOVER_PAINT | EXT_PAINT_BG << EXT_HOVER_FIELDS_SHIFT;
     let active = EXT_ACTIVE_PAINT | EXT_PAINT_BG << EXT_ACTIVE_FIELDS_SHIFT;
     let [lit, pressed] = [[PAINT_HOVER_BG, 0, 0, 0], [PAINT_ACTIVE_BG, 0, 0, 0]];
-    let [rest_hover, rest_active] = [[theme.surface_hover, 0, 0, 0], [theme.surface_active, 0, 0, 0]];
+    let [rest_hover, rest_active] = [[palette.surface_hover, 0, 0, 0], [palette.surface_active, 0, 0, 0]];
     let track = u32::from(CQ_FLOOR) | u32::from(CQ_CEIL) << 16;
     let flags = |flags: u8| u32::from(flags) << CQ_LERP_FLAGS_SHIFT;
     let records = [1, 3, 5, 6, 7, 8, 9, 11].map(|index| read_record(&solver, index).to_vec());

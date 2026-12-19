@@ -155,8 +155,8 @@ pub(super) fn write_window_bar(
     });
     let logical_w = to_logical_size(window_w.into(), scale_permille) as u32;
     let strip = calculate_tab_strip(logical_w, tabs.len(), active, capture_hint_w);
-    let theme = ui.theme;
-    let bar = BAR_STYLE.bg(theme.bg).id(BAR).takes_pointer();
+    let palette = ui.palette;
+    let bar = BAR_STYLE.bg(palette.bg).id(BAR).takes_pointer();
     ui.container(bar, |ui| {
         ui.container(Style::new(), |ui| {
             let anchor = ui.element_count();
@@ -273,7 +273,7 @@ pub(super) fn write_capture_pill(ui: &mut Ui<&mut LayoutSolver>) {
         .center_main()
         .pad_top(BAR_PADDING_Y);
     ui.container(place, |ui| {
-        let fill = blend_opaque(ui.theme.bg, ui.theme.tone_color(Tone::Info), TONE_FILL_ALPHA);
+        let fill = blend_opaque(ui.palette.bg, ui.palette.tone_color(Tone::Info), TONE_FILL_ALPHA);
         let pill = ui.style_badge(Tone::Info).bg(fill).id(CAPTURE_PILL);
         ui.text(pill, CAPTURE_HINT);
     });
@@ -287,12 +287,12 @@ pub(super) fn write_loading_pill(ui: &mut Ui<&mut LayoutSolver>, step: usize) {
         .expand_w()
         .center_main()
         .pad_top(BAR_PADDING_Y);
-    let theme = ui.theme;
+    let palette = ui.palette;
     let pill = Style::new()
         .pad(SPINNER_PILL_PADDING)
         .radius(SPINNER_SIZE / 2 + SPINNER_PILL_PADDING)
-        .bg(theme.bg)
-        .border(theme.border, 1);
+        .bg(palette.bg)
+        .border(palette.border, 1);
     ui.container(place, |ui| {
         ui.container(pill, |ui| write_spinner(ui, LOADING_PILL, step))
     });
@@ -318,7 +318,7 @@ pub(super) fn write_dividers(
     highlighted: u64,
     scale_permille: u16,
 ) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let band_px = to_device(DIVIDER_BAND_PX, scale_permille);
     let band_offset = i32::from(band_px / 2);
     for (divider, line) in DIVIDERS.into_iter().zip(lines) {
@@ -326,9 +326,9 @@ pub(super) fn write_dividers(
             continue;
         };
         let line_color = if highlighted == divider || highlighted == DIVIDER_CROSS {
-            theme.primary
+            palette.accent
         } else {
-            theme.border
+            palette.border
         };
         let band = Style::new().overlay().center_main().id(divider).takes_pointer();
         if divider == DIVIDER_CROSS {
@@ -361,28 +361,28 @@ pub(super) fn write_dividers(
 }
 
 pub(super) fn write_active_border(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect) {
-    let border = Style::new().border(ui.theme.primary, 1);
+    let border = Style::new().border(ui.palette.accent, 1);
     write_box_at(ui, rect, border);
 }
 
 pub(super) fn write_address_preview(ui: &mut Ui<&mut LayoutSolver>, preview: &AddressPreview, scale_permille: u16) {
     let color = if preview.is_refused {
-        ui.theme.danger
+        ui.palette.danger
     } else {
-        ui.theme.text
+        ui.palette.text
     };
     write_corner_box(ui, preview.rect, &preview.text, color, scale_permille);
 }
 
 pub(super) fn write_viewport_size(ui: &mut Ui<&mut LayoutSolver>, size: &ViewportSize, scale_permille: u16) {
-    let color = ui.theme.text;
+    let color = ui.palette.text;
     write_corner_box(ui, size.rect, &size.text, color, scale_permille);
 }
 
 // Writes the whole text of `tooltip` in place over its cut text, a panel in the top layer whose text starts where the
 // cut text starts, and returns the index of its anchor, which the solver of the tooltip shows the tooltip of
 pub(super) fn write_cut_tooltip(ui: &mut Ui<&mut LayoutSolver>, tooltip: &CutTip, scale_permille: u16) -> u32 {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let [pad_x, pad_y] = [CUT_TOOLTIP_PADDING_X, CUT_TOOLTIP_PADDING_Y].map(|px| to_device(px, scale_permille));
     let anchor = ClipRect::from_viewport(
         tooltip.inner.min_x - i32::from(pad_x),
@@ -408,9 +408,9 @@ pub(super) fn write_cut_tooltip(ui: &mut Ui<&mut LayoutSolver>, tooltip: &CutTip
             .when((tooltip.font_size & FONT_BOLD) != 0, Style::bold)
             .when((tooltip.font_size & FONT_ITALIC) != 0, Style::italic)
             .when((tooltip.font_size & FONT_MONO) != 0, Style::mono)
-            .bg(theme.surface)
-            .border(theme.border, border)
-            .text_color(theme.text)
+            .bg(palette.surface)
+            .border(palette.border, border)
+            .text_color(palette.text)
             .wrap()
             .when(tooltip.wraps, Style::expand_w);
         ui.device_px_text(panel, &tooltip.text);
@@ -419,7 +419,7 @@ pub(super) fn write_cut_tooltip(ui: &mut Ui<&mut LayoutSolver>, tooltip: &CutTip
 }
 
 pub(super) fn write_autoscroll_ring(ui: &mut Ui<&mut LayoutSolver>, origin: [i16; 2], scale_permille: u16) {
-    let color = ui.theme.text;
+    let color = ui.palette.text;
     let ring = Style::new()
         .center_main()
         .center_cross()
@@ -661,7 +661,7 @@ fn write_cell(
 
 // The ring of the dots of a spinner, whose brightest dot is the one at `step`
 fn write_spinner(ui: &mut Ui<&mut LayoutSolver>, id: u64, step: usize) {
-    let color = ui.theme.text;
+    let color = ui.palette.text;
     let ring = Style::new().w(SPINNER_SIZE).h(SPINNER_SIZE).no_select().id(id);
     ui.container(ring, |ui| {
         for (index, [x, y]) in SPINNER_DOT_OFFSETS.into_iter().enumerate() {
@@ -704,8 +704,8 @@ fn write_view_bar(
     popover: Option<&ShellPopover>,
     tooltips: &mut BarTips,
 ) {
-    let theme = ui.theme;
-    let bar = BAR_STYLE.bg(theme.bg).id(VIEW_BAR).takes_pointer();
+    let palette = ui.palette;
+    let bar = BAR_STYLE.bg(palette.bg).id(VIEW_BAR).takes_pointer();
     let address = view.format_address();
     ui.container(bar, |ui| {
         let steps = [
@@ -733,7 +733,7 @@ fn write_view_bar(
         });
         let field = ui.style_text_field(item_id(ADDRESS_ID_NAME, index as u32));
         let field = if edited.is_some() {
-            field.border(theme.primary, 1)
+            field.border(palette.accent, 1)
         } else {
             field
         };
@@ -848,7 +848,7 @@ fn write_menu(ui: &mut Ui<&mut LayoutSolver>, has_settings_warning: bool, has_up
 
 // An icon of the Host past `nak_abi::icon` has no `icon_text`, so the item takes the text of its icon
 fn write_menu_item(ui: &mut Ui<&mut LayoutSolver>, id: u64, icon: &str, label: &str, has_warning: bool) {
-    let color = ui.theme.text;
+    let color = ui.palette.text;
     let item = ui.style_menu_item(id).gap(MENU_ICON_GAP);
     ui.container(item, |ui| {
         let icon_style = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
@@ -866,7 +866,7 @@ fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {
         .w(WARNING_DOT_PX)
         .h(WARNING_DOT_PX)
         .radius(WARNING_DOT_PX / 2)
-        .bg(ui.theme.tone_color(Tone::Warning));
+        .bg(ui.palette.tone_color(Tone::Warning));
     ui.container(place, |ui| {
         ui.element(dot);
     });
@@ -875,7 +875,7 @@ fn write_warning_dot(ui: &mut Ui<&mut LayoutSolver>, place: Style) {
 // A box of text over a corner of a View on an opaque background with a border, so a guest cannot hide it by painting the
 // corner. It does not take the pointer and stays out of the selection, and a text wider than the box is cut at its end
 fn write_corner_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, text: &str, color: u32, scale_permille: u16) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let [pad_x, pad_y] = [CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y].map(|px| to_device(px, scale_permille));
     let border = to_device_size(1, scale_permille).min(u8::MAX.into()) as u8;
     let panel = Style::new()
@@ -884,8 +884,8 @@ fn write_corner_box(ui: &mut Ui<&mut LayoutSolver>, rect: ClipRect, text: &str, 
         .expand_h()
         .pad_xy(pad_x, pad_y)
         .font_size(to_device_font_size(CORNER_BOX_FONT_PX, scale_permille))
-        .bg(theme.bg)
-        .border(theme.border, border)
+        .bg(palette.bg)
+        .border(palette.border, border)
         .text_color(color)
         .ellipsis();
     let place = Style::new()

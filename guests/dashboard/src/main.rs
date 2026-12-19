@@ -280,8 +280,8 @@ fn write_u32_into_count_text(count_text: &mut TextBuffer<COUNT_FIELD_BYTES>, mut
 }
 
 fn write_bar(ui: &mut Ui, app: &mut App) {
-    let theme = ui.theme;
-    let bar = Style::new().sticky_y().expand_w().bg(theme.bg).takes_pointer();
+    let palette = ui.palette;
+    let bar = Style::new().sticky_y().expand_w().bg(palette.bg).takes_pointer();
     ui.container(bar, |ui| {
         ui.element(Style::new().h(BAR_TOP_PADDING));
         let row = Style::new()
@@ -301,8 +301,8 @@ fn write_bar(ui: &mut Ui, app: &mut App) {
                     .h(COUNT_FIELD_HEIGHT)
                     .pad_xy(8, 0)
                     .radius(6)
-                    .bg(theme.surface)
-                    .border(theme.border, 1);
+                    .bg(palette.surface)
+                    .border(palette.border, 1);
                 ui.text_input(count_field, &mut app.count_text, "");
                 ui.text(ui.style_text_muted(), "cards");
             });
@@ -480,7 +480,7 @@ fn write_virtual_masonry(ui: &mut Ui, app: &App, board: Option<&WatchEntry>, fir
 }
 
 fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let slot_index = (index as usize) % TITLES.len();
     let seed = index.wrapping_add(step);
     let value = seed.wrapping_mul(7919) % 100_000;
@@ -493,7 +493,7 @@ fn write_card(ui: &mut Ui, index: u32, step: u32, masonry: bool) {
     } else {
         FALLING_DELTAS[delta_slot]
     };
-    let delta_color = if rising { theme.success } else { theme.danger };
+    let delta_color = if rising { palette.success } else { palette.danger };
     let panel = ui.style_panel().w(CARD_WIDTH).pad(CARD_PADDING).gap(8);
     let panel = if masonry { panel.expand_w() } else { panel };
     let note = NOTES[slot_index];

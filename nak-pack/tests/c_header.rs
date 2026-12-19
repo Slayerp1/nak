@@ -1,6 +1,6 @@
 //! The test of `guests/hello-c/nak.h` against `nak-abi` and `nak-ui`, with no C compiler. Every `NAK_*` constant, every
-//! check of a size, an alignment or an offset and every color of `NAK_THEME_MOCHA` in the header holds the value of the
-//! Rust crates.
+//! check of a size, an alignment or an offset and every color of `NAK_PALETTE_MOCHA` in the header holds the value of
+//! the Rust crates.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -21,7 +21,7 @@ use nak_abi::frame::{FrameContext, TextSplice, WatchEntry};
 use nak_abi::nak_file::NakManifestSection;
 use nak_abi::queue::{Cqe, Sqe};
 use nak_abi::{element, event, frame, icon, id, key, nak_file, queue};
-use nak_ui::Theme;
+use nak_ui::Palette;
 
 const HEADER: &str = "guests/hello-c/nak.h";
 #[rustfmt::skip]
@@ -42,7 +42,7 @@ const RUNTIME_DEFINES: [&str; 6] = [
     "NAK_MIB",
     "NAK_MEMORY",
 ];
-const THEME_PREFIX: &str = "NAK_THEME_MOCHA_";
+const PALETTE_PREFIX: &str = "NAK_PALETTE_MOCHA_";
 const CHECK_PREFIX: &str = "NAK_CHECK(";
 
 macro_rules! constants {
@@ -135,29 +135,49 @@ fn every_size_alignment_and_offset_check_of_nak_h_matches_nak_abi() {
 }
 
 #[test]
-fn the_mocha_colors_of_nak_h_are_those_of_theme_mocha_of_nak_ui() {
-    let theme = Theme::MOCHA;
+fn the_mocha_colors_of_nak_h_are_those_of_palette_mocha_of_nak_ui() {
+    let Palette {
+        bg,
+        card,
+        surface,
+        surface_hover,
+        surface_active,
+        border,
+        text,
+        text_muted,
+        primary,
+        primary_hover,
+        primary_active,
+        on_primary,
+        accent,
+        accent_hover,
+        success,
+        warning,
+        danger,
+    } = Palette::MOCHA;
     let expected = [
-        ("BG", theme.bg),
-        ("CARD", theme.card),
-        ("SURFACE", theme.surface),
-        ("SURFACE_HOVER", theme.surface_hover),
-        ("SURFACE_ACTIVE", theme.surface_active),
-        ("BORDER", theme.border),
-        ("TEXT", theme.text),
-        ("TEXT_MUTED", theme.text_muted),
-        ("PRIMARY", theme.primary),
-        ("PRIMARY_HOVER", theme.primary_hover),
-        ("PRIMARY_ACTIVE", theme.primary_active),
-        ("ON_PRIMARY", theme.on_primary),
-        ("SUCCESS", theme.success),
-        ("WARNING", theme.warning),
-        ("DANGER", theme.danger),
+        ("BG", bg),
+        ("CARD", card),
+        ("SURFACE", surface),
+        ("SURFACE_HOVER", surface_hover),
+        ("SURFACE_ACTIVE", surface_active),
+        ("BORDER", border),
+        ("TEXT", text),
+        ("TEXT_MUTED", text_muted),
+        ("PRIMARY", primary),
+        ("PRIMARY_HOVER", primary_hover),
+        ("PRIMARY_ACTIVE", primary_active),
+        ("ON_PRIMARY", on_primary),
+        ("ACCENT", accent),
+        ("ACCENT_HOVER", accent_hover),
+        ("SUCCESS", success),
+        ("WARNING", warning),
+        ("DANGER", danger),
     ];
-    let colors = read_theme();
+    let colors = read_palette();
     assert_eq!(colors.len(), expected.len());
     for (name, color) in expected {
-        assert_eq!(colors.get(name), Some(&color.into_value()), "{THEME_PREFIX}{name}");
+        assert_eq!(colors.get(name), Some(&color.into_value()), "{PALETTE_PREFIX}{name}");
     }
 }
 
@@ -277,18 +297,18 @@ fn read_defines() -> BTreeMap<String, Value> {
         .lines()
         .filter_map(|line| line.strip_prefix("#define ")?.split_once(' '))
         .filter(|(name, _)| !name.contains('('))
-        .filter(|(name, _)| !RUNTIME_DEFINES.contains(name) && !name.starts_with(THEME_PREFIX))
+        .filter(|(name, _)| !RUNTIME_DEFINES.contains(name) && !name.starts_with(PALETTE_PREFIX))
         .map(|(name, literal)| (name.to_owned(), parse_literal(literal.trim())))
         .collect()
 }
 
-fn read_theme() -> BTreeMap<String, Value> {
+fn read_palette() -> BTreeMap<String, Value> {
     read_header()
         .lines()
         .filter_map(|line| line.strip_prefix("#define ")?.split_once(' '))
         .filter_map(|(name, literal)| {
             Some((
-                name.strip_prefix(THEME_PREFIX)?.to_owned(),
+                name.strip_prefix(PALETTE_PREFIX)?.to_owned(),
                 parse_literal(literal.trim()),
             ))
         })

@@ -574,7 +574,7 @@ fn write_page(frame: &Frame, ui: &mut Ui, game: &Game) {
         .center_main()
         .center_cross()
         .gap(HUD_GAP)
-        .bg(ui.theme.bg);
+        .bg(ui.palette.bg);
     ui.container(page, |ui| {
         match game.stop {
             None => {
@@ -596,7 +596,7 @@ fn calculate_picture_width([viewport_width, viewport_height]: [u16; 2], hud: &Hu
 }
 
 fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let card = ui
         .style_panel()
         .center_main()
@@ -613,7 +613,7 @@ fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
             }
             Stop::Error => {
                 ui.text(line.font_size(CARD_TITLE_FONT_SIZE), ERROR_TITLE);
-                let message = line.font_size(CARD_MESSAGE_FONT_SIZE).text_color(theme.text_muted);
+                let message = line.font_size(CARD_MESSAGE_FONT_SIZE).text_color(palette.text_muted);
                 ui.text(message, libc::get_stop_message());
             }
         }
@@ -621,7 +621,7 @@ fn write_stop_card(ui: &mut Ui, stop: Stop, width: u16, height: u16) {
 }
 
 fn write_hud(frame: &Frame, ui: &mut Ui, hud: &HudForm, width: u16, game: &Game) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let bar = ui
         .style_panel()
         .center_cross()
@@ -650,14 +650,14 @@ fn write_hud(frame: &Frame, ui: &mut Ui, hud: &HudForm, width: u16, game: &Game)
             }
             ui.element(spacer);
             if frame.input_flags() & FRAME_INPUT_HAS_CAPTURE == 0 {
-                ui.text(text.text_color(theme.text_muted), hud.play_hint);
+                ui.text(text.text_color(palette.text_muted), hud.play_hint);
             }
         }
         ui.element(spacer);
         if !is_player_game {
             write_timedemo_controls(ui, hud, game);
         }
-        let counter = Style::new().font_size(hud.counter_font_size).text_color(theme.primary);
+        let counter = Style::new().font_size(hud.counter_font_size).text_color(palette.accent);
         let draws_per_second = game.draw_rate.draws_per_second;
         ui.text(counter, ("DOOM ", draws_per_second, " fps"));
     });

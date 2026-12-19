@@ -39,8 +39,8 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         // Request the next frame while running so the host keeps animating
         ui.request_redraw();
     }
-    let theme = ui.theme;
-    let root = Style::new().pad(24).gap(16).bg(theme.bg);
+    let palette = ui.palette;
+    let root = Style::new().pad(24).gap(16).bg(palette.bg);
     ui.container(root, |ui| {
         ui.text(Style::new().font_size(24), "Animation");
         let panel = ui.style_panel().w(TRACK_WIDTH + 48).pad(24).gap(16);
@@ -72,7 +72,7 @@ fn write_clock(ui: &mut Ui, elapsed_us: u64) {
 }
 
 fn write_track(ui: &mut Ui, elapsed_us: u64) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let phase = elapsed_us % (2 * SWEEP_US);
     let along = if phase < SWEEP_US { phase } else { 2 * SWEEP_US - phase };
     let x = (along * TRAVEL / SWEEP_US) as u16;
@@ -81,14 +81,14 @@ fn write_track(ui: &mut Ui, elapsed_us: u64) {
         .w(TRACK_WIDTH)
         .h(DOT_SIZE)
         .radius(DOT_SIZE / 2)
-        .bg(theme.surface_active);
+        .bg(palette.surface_active);
     ui.row(track, |ui| {
         ui.element(Style::new().w(x));
         let dot = Style::new()
             .w(DOT_SIZE)
             .h(DOT_SIZE)
             .radius(DOT_SIZE / 2)
-            .bg(theme.primary);
+            .bg(palette.primary);
         ui.element(dot);
     });
     ui.label(("Offset from the middle: ", offset, " px"));

@@ -16,8 +16,8 @@ fn render(frame: &Frame, ui: &mut Ui) {
         ("/null-write", _) | (_, NULL_WRITE) => write_through_null_pointer(),
         _ => {}
     }
-    let theme = ui.theme;
-    ui.container(Style::new().pad(24).gap(16).bg(theme.bg), |ui| {
+    let palette = ui.palette;
+    ui.container(Style::new().pad(24).gap(16).bg(palette.bg), |ui| {
         ui.text(Style::new().font_size(24), "Crash");
         ui.text(
             Style::new(),

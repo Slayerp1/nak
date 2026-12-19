@@ -32,7 +32,7 @@ const TABLE_ROWS: [[&str; 2]; 3] = [
 ];
 
 fn render(_frame: &Frame, ui: &mut Ui) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let code = CODE.bg(CODE_BG);
     ui.container(ui.style_page().pad(24), |ui| {
         ui.container(Style::new().w(PAGE_W).gap(14), |ui| {
@@ -55,12 +55,12 @@ fn render(_frame: &Frame, ui: &mut Ui) {
                 ui.text(BODY, " and ");
                 let link = ui.with_link(LINK, BODY, "/guide");
                 ui.paragraph(link, |ui| {
-                    let text = BODY.underline().text_color(theme.primary);
+                    let text = BODY.underline().text_color(palette.accent);
                     ui.text(text, "a link with ");
                     ui.text(text.bold(), "bold");
                     ui.text(text, " and ");
                     ui.text(
-                        CODE.bg(LINK_CODE_BG).text_color(theme.primary),
+                        CODE.bg(LINK_CODE_BG).text_color(palette.accent),
                         "code spanning several words",
                     );
                     ui.text(text, " that wraps across two lines");
@@ -94,7 +94,7 @@ fn render(_frame: &Frame, ui: &mut Ui) {
                     ui.text(line.bold(), "fn ");
                     ui.text(line, "render(_frame: &Frame, ui: &mut Ui) {\n");
                     ui.text(line, "    ui.text(Style::new().font_size(20), ");
-                    ui.text(line.text_color(theme.primary), "\"a line wider than its box\"");
+                    ui.text(line.text_color(palette.accent), "\"a line wider than its box\"");
                     ui.text(line, ");\n}");
                 });
             });
@@ -104,7 +104,7 @@ fn render(_frame: &Frame, ui: &mut Ui) {
         ui.heading(PARAGRAPH.bold().id(TABLE_TITLE), 2, "A table as wide as the window");
         ui.container(Style::new().expand_w().scroll_x().id(TABLE_BOX), |ui| {
             ui.table(Style::new().expand_w().id(TABLE), |ui| {
-                let row = Style::new().border_bottom(theme.border, 1);
+                let row = Style::new().border_bottom(palette.border, 1);
                 let cell = BODY.pad_xy(13, 6).wrap();
                 let write_cells = |ui: &mut Ui, [name, size]: [&str; 2]| {
                     ui.text(cell.expand_w().align_left(), name);

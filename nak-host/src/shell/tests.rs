@@ -26,8 +26,8 @@ use crate::layout::tests::{
     find_anchor, has_cut_line,
 };
 use crate::layout::{
-    LayoutSolver, MASK_CHAR, MAX_DRAWN_VIEW_AREAS, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, count_wrapped_lines,
-    measure_text_width,
+    FOCUS_RING_COLOR, HOST_PALETTE, LayoutSolver, MASK_CHAR, MAX_DRAWN_VIEW_AREAS, NodeRect, PIXELS_LEAF,
+    TEXT_INPUT_LEAF, count_wrapped_lines, measure_text_width,
 };
 use crate::measure::measure;
 use crate::net::test_support::{LocalServer, build_idle_client, build_recording_client, connect_client, create_folder};
@@ -97,8 +97,8 @@ use nak_abi::wire::{
 use nak_pack::asset_index::encode_asset_index;
 use nak_transport::Transport;
 use nak_ui::{
-    CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, Theme, calculate_tab_label_width, child_id,
-    option_id, select_list_id,
+    CLOSABLE_TAB_MIN_WIDTH, INACTIVE_TAB_MIN_WIDTH, TAB_FONT_SIZE, calculate_tab_label_width, child_id, option_id,
+    select_list_id,
 };
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey::{ArrowDown, ArrowUp, End, Home, PageDown, Space};
@@ -3219,7 +3219,7 @@ fn a_settings_message_puts_a_warning_dot_on_the_menu_button_and_on_the_settings_
     let find_dots = |shell: &Shell| -> Vec<NodeRect> {
         let solver = &shell.shell_solver;
         (0..solver.elements().len())
-            .filter(|&index| solver.elements()[index].bg_color == Theme::MOCHA.warning)
+            .filter(|&index| solver.elements()[index].bg_color == HOST_PALETTE.warning)
             .map(|index| solver.node_rect(index))
             .collect()
     };
@@ -9581,7 +9581,7 @@ fn a_running_drag_leaves_the_divider_and_the_scroll_thumbs_it_crosses_at_rest() 
     buffers.draw(&mut shell);
     buffers.draw(&mut shell);
     assert_eq!(shell.shell_hot_id, DIVIDER_X);
-    assert_eq!(read_divider_color(&shell), Theme::MOCHA.border);
+    assert_eq!(read_divider_color(&shell), HOST_PALETTE.border);
     assert_eq!(read_thumb_width(&shell, &buffers, 0), SCROLLBAR_HOT_THUMB_PX);
     assert!(release_left(&mut shell));
 
@@ -9609,7 +9609,7 @@ fn a_drag_of_an_edge_of_devtools_sizes_the_panel_inside_the_window_and_keeps_the
             .unwrap();
         let panel = elements[strip].parent_index;
         (elements.iter())
-            .filter(|element| element.parent_index == panel && element.bg_color == Theme::MOCHA.primary)
+            .filter(|element| element.parent_index == panel && element.bg_color == HOST_PALETTE.accent)
             .count()
     };
     let move_pointer = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
@@ -9738,7 +9738,7 @@ fn the_cross_where_the_dividers_meet_moves_both_cuts() {
 
     move_pointer(&mut shell, &mut buffers, [cut_x, cut_y]);
     assert_eq!(shell.pick_cursor_icon(false), CursorIcon::Move);
-    assert_eq!(read_line_colors(&shell), [Theme::MOCHA.primary; 2]);
+    assert_eq!(read_line_colors(&shell), [HOST_PALETTE.accent; 2]);
 
     press_left(&mut shell);
     let pointer = [cut_x + 100, cut_y + 50];
@@ -9753,7 +9753,7 @@ fn the_cross_where_the_dividers_meet_moves_both_cuts() {
 
     let inside_last_pane = [(clamped_x + body.max_x) / 2, moved_y + 100];
     move_pointer(&mut shell, &mut buffers, inside_last_pane);
-    assert_eq!(read_line_colors(&shell), [Theme::MOCHA.border; 2]);
+    assert_eq!(read_line_colors(&shell), [HOST_PALETTE.border; 2]);
 }
 
 // Catches a held resize key that walks the divider at the 30 Hz of the OS repeat, a filter that drops a
@@ -11823,11 +11823,7 @@ fn stacked_blurred_boxes_stop_at_the_pixel_budget_and_write_one_console_line() {
     buffers.draw(&mut shell);
     read_pixel_charge(&shell, &buffers).assert_stops_at_the_budget(STACKED_ELEMENTS + 1);
     let drawn = &buffers.primitives[..shell.devtools.timings.primitives];
-    assert!(
-        !drawn
-            .iter()
-            .any(|primitive| primitive.border_color == Theme::MOCHA.primary)
-    );
+    assert!(!drawn.iter().any(|primitive| primitive.border_color == FOCUS_RING_COLOR));
     let lines = shell.view(0).console().lines();
     let budget_lines = lines.iter().filter(|line| line.text == PIXEL_BUDGET_LINE);
     assert_eq!(budget_lines.map(|line| line.count).sum::<u32>(), 1);

@@ -240,7 +240,7 @@ fn write_field(
         ui.label_for(id, label);
         write(ui, id);
         if let Some(error) = error {
-            ui.text(Style::new().text_color(ui.theme.danger), error);
+            ui.text(Style::new().text_color(ui.palette.danger), error);
         }
     });
 }
@@ -257,7 +257,7 @@ fn write_choices(ui: &mut Ui, app: &App, errors: &Errors, is_sending: bool) {
     ui.checkbox(enabled(NEWSLETTER), "Send me the newsletter", app.newsletter);
     ui.checkbox(enabled(TERMS), "I accept the terms", app.terms);
     if let Some(error) = errors.terms {
-        ui.text(Style::new().text_color(ui.theme.danger), error);
+        ui.text(Style::new().text_color(ui.palette.danger), error);
     }
 }
 

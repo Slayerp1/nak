@@ -73,8 +73,8 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 
     // === Step 2. Request host capture and emit the UI tree ===
     ui.request_capture();
-    let theme = ui.theme;
-    let page = Style::new().expand_w().expand_h().pad(16).gap(12).bg(theme.bg);
+    let palette = ui.palette;
+    let page = Style::new().expand_w().expand_h().pad(16).gap(12).bg(palette.bg);
     ui.container(page, |ui| {
         ui.text(Style::new().font_size(20), "Keys");
         let hint = ui.style_text_muted().wrap().expand_w();

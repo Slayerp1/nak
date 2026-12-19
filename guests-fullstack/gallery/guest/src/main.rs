@@ -400,15 +400,15 @@ fn write_chip(ui: &mut Ui, id: u64, label: &str, target: impl TextSource, is_sel
 
 fn write_detail(ui: &mut Ui, selected: &str, detail: &str, route: &Route, parts: Parts) {
     let [_, _, path, title, tags, _, width, height] = split_fields(selected);
-    let theme = ui.theme;
+    let palette = ui.palette;
     let panel = Style::new()
         .id(HERO)
         .expand_w()
         .pad(20)
         .gap(16)
         .radius(12)
-        .bg(theme.card)
-        .border(theme.border, 1);
+        .bg(palette.card)
+        .border(palette.border, 1);
     ui.container(panel, |ui| {
         ui.row(Style::new().expand_w().center_cross().space_between().gap(12), |ui| {
             ui.container(Style::new().gap(4), |ui| {
@@ -424,7 +424,7 @@ fn write_detail(ui: &mut Ui, selected: &str, detail: &str, route: &Route, parts:
         } else {
             VIEWER_MAX_H
         };
-        let viewer = Style::new().expand_w().radius(8).bg(theme.bg).fit_contain();
+        let viewer = Style::new().expand_w().radius(8).bg(palette.bg).fit_contain();
         let viewer = viewer.min_h(VIEWER_MIN_H).max_h(max_h);
         let [width, height] = [width, height].map(|side| parse_count(side).min(u32::from(u16::MAX)) as u16);
         ui.image_path_sized(viewer, path, width, height, title);
@@ -450,7 +450,7 @@ fn write_detail(ui: &mut Ui, selected: &str, detail: &str, route: &Route, parts:
         for line in comments {
             let [_, at, text, ..] = split_fields(line);
             let bubble = Style::new().expand_w().center_cross().gap(16).pad_xy(12, 8).radius(8);
-            ui.row(bubble.bg(theme.surface), |ui| {
+            ui.row(bubble.bg(palette.surface), |ui| {
                 ui.text(Style::new().wrap().expand_w().font_size(16), text);
                 ui.text(when, at);
             });
@@ -534,7 +534,7 @@ fn write_card(
     sizes: &CardSizes,
     styles: CardStyles,
 ) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let [_, photo, path, title, tags, count, ..] = split_fields(line);
     let comments = match live.filter(|text| is_snapshot_of(text, photo)) {
         Some(text) => read_lines(text, "C").count() as u32,
@@ -547,11 +547,15 @@ fn write_card(
         ["?tag=", "&photo="]
     };
     let border = if photo == route.photo.as_str() {
-        theme.primary
+        palette.accent
     } else {
-        theme.border
+        palette.border
     };
-    let card = Style::new().pad(1).radius(CARD_RADIUS).bg(theme.card).border(border, 1);
+    let card = Style::new()
+        .pad(1)
+        .radius(CARD_RADIUS)
+        .bg(palette.card)
+        .border(border, 1);
     let card = if sizes.card_w == 0 {
         card.expand_w()
     } else {
@@ -564,7 +568,11 @@ fn write_card(
     );
     let [picture_floor, picture_h] = sizes.picture_h;
     ui.container(card, |ui| {
-        let picture = Style::new().expand_w().radius(CARD_RADIUS - 1).bg(theme.bg).fit_cover();
+        let picture = Style::new()
+            .expand_w()
+            .radius(CARD_RADIUS - 1)
+            .bg(palette.bg)
+            .fit_cover();
         if sizes.columns == 0 {
             ui.image_path(picture.h(picture_h), path, title);
         } else {

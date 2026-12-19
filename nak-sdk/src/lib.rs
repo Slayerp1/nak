@@ -106,10 +106,10 @@ pub use nak_abi::route::decode_percent;
 pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
-    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, ResizeHandle, Role,
+    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, Palette, ResizeHandle, Role,
     SLIDER_HEIGHT, SLIDER_THUMB_SIZE, ScrollAlign, Select, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInput,
-    TextInputBuffer, TextSource, Theme, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, id,
-    item_id, item_index, oklch, oklcha, premultiply, rgb, rgba, to_pixel, with_alpha,
+    TextInputBuffer, TextSource, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, id, item_id,
+    item_index, oklch, oklcha, premultiply, rgb, rgba, to_pixel, with_alpha,
 };
 pub use net::{navigate, replace_route};
 

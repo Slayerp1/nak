@@ -34,8 +34,8 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     }
 
     // 2. Emit the full UI tree from the updated state.
-    let theme = ui.theme;
-    ui.container(Style::new().pad(24).gap(12).bg(theme.bg), |ui| {
+    let palette = ui.palette;
+    ui.container(Style::new().pad(24).gap(12).bg(palette.bg), |ui| {
         ui.button(ADD, "Add", Variant::Primary);
         ui.label(("Clicks: ", app.clicks));
     });

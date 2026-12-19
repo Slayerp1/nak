@@ -505,12 +505,12 @@ impl CatalogPage {
     }
 
     pub fn build(&self, ui: &mut Ui<&mut LayoutSolver>) {
-        let theme = ui.theme;
+        let palette = ui.palette;
         let page = Style::new()
             .scroll_y()
             .center_cross()
             .pad_xy(PAGE_PADDING, PAGE_PADDING_Y)
-            .bg(theme.surface);
+            .bg(palette.surface);
         let column = Style::new().expand_w().gap(CATALOG_GAP).max_w(CATALOG_MAX_WIDTH);
         ui.container(page, |ui| {
             ui.container(column, |ui| {
@@ -574,7 +574,7 @@ impl CatalogPage {
     }
 
     fn write_rows(&self, ui: &mut Ui<&mut LayoutSolver>) {
-        let theme = ui.theme;
+        let palette = ui.palette;
         let card = ui.bake(
             Style::new()
                 .row()
@@ -584,17 +584,17 @@ impl CatalogPage {
                 .pad_xy(CATALOG_ROW_PADDING_X, 0)
                 .gap(SETTING_COLUMN_GAP)
                 .radius(CATALOG_ROW_RADIUS)
-                .bg(theme.card)
-                .border(theme.surface_hover, 1)
-                .hover(Paint::new().bg(theme.surface_hover))
-                .active(Paint::new().bg(theme.surface_active)),
+                .bg(palette.card)
+                .border(palette.surface_hover, 1)
+                .hover(Paint::new().bg(palette.surface_hover))
+                .active(Paint::new().bg(palette.surface_active)),
         );
         // The gap under a card lies inside the row height, so every row of the list takes `CATALOG_ROW_HEIGHT`
         let slot = Style::new().expand_w().h(CATALOG_ROW_HEIGHT).pad_bottom(ROW_GAP);
         let texts = Style::new().expand_w().gap(CATALOG_TEXT_GAP);
         let section = Style::new().bold().font_size(LABEL_FONT_PX);
-        let title = (Style::new().font_size(LABEL_FONT_PX).ellipsis()).text_color(theme.primary);
-        let chevron = Style::new().font_size(LABEL_FONT_PX).text_color(theme.text_muted);
+        let title = (Style::new().font_size(LABEL_FONT_PX).ellipsis()).text_color(palette.accent);
+        let chevron = Style::new().font_size(LABEL_FONT_PX).text_color(palette.text_muted);
         let description = Style::new().expand_w().tooltip_when_cut();
         // Folder entries use `nak:/` paths resolved against the folder address.
         let ends = match &self.origin {
@@ -664,13 +664,13 @@ impl CatalogPage {
 }
 
 pub fn build_status_page(ui: &mut Ui<&mut LayoutSolver>, address: &str, status: &str) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let page = Style::new()
         .center_main()
         .center_cross()
         .pad(PAGE_PADDING)
         .gap(HEADER_GAP)
-        .bg(theme.surface);
+        .bg(palette.surface);
     ui.container(page, |ui| {
         let address_style = Style::new();
         ui.text(address_style, address);
@@ -685,13 +685,13 @@ pub fn build_pin_failure_page(
     error: &LoadError,
     unix_secs: u64,
 ) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let page = Style::new()
         .scroll_y()
         .center_main()
         .center_cross()
         .pad(PAGE_PADDING)
-        .bg(theme.surface);
+        .bg(palette.surface);
     let column = Style::new().expand_w().gap(PIN_PAGE_GAP).max_w(PIN_PAGE_MAX_WIDTH);
     let host = remote.format_host_with_port();
     ui.container(page, |ui| {
@@ -1056,12 +1056,12 @@ fn write_buttons(ui: &mut Ui<&mut LayoutSolver>, buttons: &[(u64, &str)]) {
 }
 
 fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let page = Style::new()
         .scroll_y()
         .center_main()
         .center_cross()
-        .bg(theme.surface)
+        .bg(palette.surface)
         .cq_track(HOME_TRACK_FLOOR, HOME_TRACK_CEIL);
     let frame = Style::new()
         .expand_w()
@@ -1099,7 +1099,7 @@ fn build_home(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
                 let all_apps = Style::new().row().center_cross().gap(CONTROL_GAP);
                 let all_apps = ui.with_link(id("home.all_apps"), all_apps, LABS_ORIGIN);
                 ui.container(all_apps, |ui| {
-                    let link = (Style::new().text_color(ui.theme.primary))
+                    let link = (Style::new().text_color(ui.palette.accent))
                         .cq_font_size(HOME_TEXT_PX[0], HOME_TEXT_PX[1])
                         .cq_linear();
                     ui.text(link, "See every new app on nak-labs.org");
@@ -1131,7 +1131,7 @@ fn write_question(
             text: Style::new().wrap().font_size(QUESTION_TEXT_PX),
             muted: (Style::new().wrap())
                 .font_size(DETAIL_FONT_PX)
-                .text_color(ui.theme.text_muted),
+                .text_color(ui.palette.text_muted),
         };
         let body = Style::new().expand_w().pad(QUESTION_PADDING).gap(QUESTION_GAP);
         ui.container(body, |ui| {
@@ -1230,15 +1230,15 @@ fn write_question_card(
     (button_id, button_label, variant): (u64, &str, Variant),
     options: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let card = Style::new()
         .w(QUESTION_CARD_WIDTH)
         .expand_h()
         .pad(QUESTION_CARD_PADDING)
         .gap(QUESTION_GAP)
         .radius(CARD_RADIUS)
-        .bg(theme.card)
-        .border(theme.surface_hover, 1);
+        .bg(palette.card)
+        .border(palette.surface_hover, 1);
     ui.container(card, |ui| {
         ui.container(Style::new().gap(HEADER_GAP), |ui| {
             ui.text(Style::new().bold().font_size(HEADING_FONT_PX), title);
@@ -1365,20 +1365,20 @@ fn write_home_header(ui: &mut Ui<&mut LayoutSolver>) {
 
 // The cards share one column width and a narrow pane wraps them, while DOOM has no `min_w` and takes a whole line
 fn write_home_apps(ui: &mut Ui<&mut LayoutSolver>) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let card = Style::new()
         .expand_w()
         .radius(CATALOG_ROW_RADIUS)
-        .bg(theme.card)
-        .border(theme.surface_hover, 1)
-        .hover(Paint::new().bg(theme.surface_hover))
-        .active(Paint::new().bg(theme.surface_active))
+        .bg(palette.card)
+        .border(palette.surface_hover, 1)
+        .hover(Paint::new().bg(palette.surface_hover))
+        .active(Paint::new().bg(palette.surface_active))
         .cq_pad(HOME_CARD_PAD[0], HOME_CARD_PAD[1])
         .cq_gap(HOME_CARD_GAP[0], HOME_CARD_GAP[1])
         .cq_linear();
     let title = Style::new()
         .bold()
-        .text_color(theme.primary)
+        .text_color(palette.accent)
         .cq_font_size(HOME_CARD_TITLE_PX[0], HOME_CARD_TITLE_PX[1])
         .cq_linear();
     let description = (Style::new().wrap().expand_w())
@@ -1387,9 +1387,9 @@ fn write_home_apps(ui: &mut Ui<&mut LayoutSolver>) {
     let tag = Style::new()
         .pad_xy(HOME_TAG_PADDING_X, 0)
         .radius(HOME_TAG_RADIUS)
-        .border(theme.border, 1)
+        .border(palette.border, 1)
         .font_size(DETAIL_FONT_PX);
-    let chevron = (Style::new().text_color(theme.text_muted))
+    let chevron = (Style::new().text_color(palette.text_muted))
         .cq_font_size(HOME_CARD_TITLE_PX[0], HOME_CARD_TITLE_PX[1])
         .cq_linear();
     let head = Style::new().row().expand_w().center_cross().gap(CONTROL_GAP);
@@ -1433,17 +1433,17 @@ fn write_home_apps(ui: &mut Ui<&mut LayoutSolver>) {
 }
 
 fn write_home_community(ui: &mut Ui<&mut LayoutSolver>) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let pill = Style::new()
         .row()
         .center_cross()
         .gap(CONTROL_GAP)
         .pad_xy(HOME_PILL_PADDING_X, HOME_PILL_PADDING_Y)
         .radius(CATALOG_ROW_RADIUS)
-        .border(theme.surface_hover, 1)
-        .hover(Paint::new().bg(theme.surface_hover))
-        .active(Paint::new().bg(theme.surface_active));
-    let label = (Style::new().text_color(theme.primary))
+        .border(palette.surface_hover, 1)
+        .hover(Paint::new().bg(palette.surface_hover))
+        .active(Paint::new().bg(palette.surface_active));
+    let label = (Style::new().text_color(palette.accent))
         .cq_font_size(HOME_SMALL_PX[0], HOME_SMALL_PX[1])
         .cq_linear();
     let line = Style::new().cq_font_size(HOME_TEXT_PX[0], HOME_TEXT_PX[1]).cq_linear();
@@ -1467,7 +1467,7 @@ fn write_home_community(ui: &mut Ui<&mut LayoutSolver>) {
 }
 
 fn write_home_hints(ui: &mut Ui<&mut LayoutSolver>) {
-    let hint = (Style::new().italic().font_size(HOME_HINT_FONT_PX)).text_color(ui.theme.text_muted);
+    let hint = (Style::new().italic().font_size(HOME_HINT_FONT_PX)).text_color(ui.palette.text_muted);
     ui.container(Style::new().center_cross().gap(LABEL_GAP), |ui| {
         ui.container(Style::new().row().wrap().center_main(), |ui| {
             let link = Style::new().italic().font_size(HOME_HINT_FONT_PX);
@@ -1482,16 +1482,16 @@ fn write_home_hints(ui: &mut Ui<&mut LayoutSolver>) {
 }
 
 fn build_shortcuts(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let track_pages = settings.values.scroll.track_pages;
     let cap = Style::new()
         .pad_xy(KEY_CAP_PADDING_X, KEY_CAP_PADDING_Y)
         .radius(KEY_CAP_RADIUS)
-        .bg(theme.surface_hover);
+        .bg(palette.surface_hover);
     let key_style = Style::new().mono().bold().font_size(SHORTCUT_FONT_PX);
     let joiner_style = Style::new().mono().font_size(SHORTCUT_FONT_PX);
     let action_style = Style::new().wrap().expand_w().font_size(SHORTCUT_FONT_PX);
-    let group_title = Style::new().bold().font_size(LABEL_FONT_PX).text_color(theme.primary);
+    let group_title = Style::new().bold().font_size(LABEL_FONT_PX).text_color(palette.accent);
     let inset = Style::new().expand_w().pad_xy(SETTING_PADDING_X, 0);
     let row = inset.pad_top(ROW_GAP).center_cross().gap(COLUMN_GAP);
     // One table holds every group, so each action starts past the widest key cap of the page.
@@ -1552,12 +1552,12 @@ fn split_shortcut(shortcut: &str) -> Vec<(&str, bool)> {
 }
 
 fn build_licenses(ui: &mut Ui<&mut LayoutSolver>) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let page = Style::new()
         .scroll_y()
         .pad(PAGE_PADDING)
         .gap(LICENSE_GAP)
-        .bg(theme.surface);
+        .bg(palette.surface);
     ui.container(page, |ui| {
         let heading = Style::new().font_size(HEADING_FONT_PX);
         let text = ui.style_text_muted().font_size(DETAIL_FONT_PX);
@@ -1627,40 +1627,40 @@ fn build_updates(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
 // The title says up to date only after a check that passed with no error since, and the line of the running version
 // and the last check stays under every card
 fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let checked = match update.last_checked_secs.map(format_utc_date) {
         Some(date) => format!("Running nak {APP_VERSION}. Last checked on {date}"),
         None => format!("Running nak {APP_VERSION}. Not checked yet"),
     };
     let is_known_current = update.last_checked_secs.is_some() && update.error.is_none() && !update.is_checking;
     let (title, note, note_color) = match &update.card {
-        UpdateCard::Current if is_known_current => (format!("nak {APP_VERSION} is up to date"), None, theme.text),
-        UpdateCard::Current => (format!("nak {APP_VERSION}"), None, theme.text),
+        UpdateCard::Current if is_known_current => (format!("nak {APP_VERSION} is up to date"), None, palette.text),
+        UpdateCard::Current => (format!("nak {APP_VERSION}"), None, palette.text),
         UpdateCard::Available { version, .. } => {
             let (install_note, color) = match &update.install {
-                InstallActivity::Held => (Some("Another nak window is installing this update"), theme.text),
-                InstallActivity::Failed(error) => (Some(error.as_str()), theme.danger),
-                InstallActivity::Idle | InstallActivity::Running => (None, theme.text),
+                InstallActivity::Held => (Some("Another nak window is installing this update"), palette.text),
+                InstallActivity::Failed(error) => (Some(error.as_str()), palette.danger),
+                InstallActivity::Idle | InstallActivity::Running => (None, palette.text),
             };
             (format!("nak {version} is available"), install_note, color)
         }
         UpdateCard::Installed { version } => (
             format!("nak {version} is installed"),
             Some("Starts the next time you open nak"),
-            theme.text,
+            palette.text,
         ),
         UpdateCard::UnknownSigner => (
             "Cannot verify the latest release".to_owned(),
             Some("Check the releases page on GitHub"),
-            theme.text,
+            palette.text,
         ),
     };
     let line = Style::new().row().center_cross().expand_w().gap(SETTING_COLUMN_GAP);
     ui.container(line, |ui| {
         let icon_color = if update.has_dot() {
-            theme.primary
+            palette.accent
         } else {
-            theme.text_muted
+            palette.text_muted
         };
         ui.text(
             Style::new().font_size(STATUS_ICON_PX).text_color(icon_color),
@@ -1673,7 +1673,7 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
                 ui.text(Style::new().wrap().text_color(note_color), note);
             }
             if let Some(error) = &update.error {
-                ui.text(Style::new().wrap().text_color(theme.danger), error.as_str());
+                ui.text(Style::new().wrap().text_color(palette.danger), error.as_str());
             }
         });
         let buttons = Style::new().row().wrap().center_cross().gap(CONTROL_GAP);
@@ -1700,15 +1700,15 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
 
 // A changelog of the manifest holds every release, so the releases at or below `above` are left out
 fn write_release_notes(ui: &mut Ui<&mut LayoutSolver>, changelog: &str, above: Option<ReleaseVersion>) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let release_style = Style::new().bold().font_size(LABEL_FONT_PX);
-    let muted = Style::new().text_color(theme.text_muted);
+    let muted = Style::new().text_color(palette.text_muted);
     let item_style = Style::new().wrap().expand_w();
     let release_block = Style::new()
         .expand_w()
         .gap(CHANGELOG_GAP)
         .pad_xy(SETTING_PADDING_X, RELEASE_BAR_PADDING_Y)
-        .border_left(theme.surface_active, RELEASE_BAR_PX);
+        .border_left(palette.surface_active, RELEASE_BAR_PX);
     let column = Style::new()
         .expand_w()
         .gap(SECTION_GAP / 2)
@@ -1770,12 +1770,12 @@ fn format_install_label(is_installing: bool) -> &'static str {
 }
 
 fn write_page_column(ui: &mut Ui<&mut LayoutSolver>, title: &str, content: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let page = Style::new()
         .scroll_y()
         .center_cross()
         .pad_xy(PAGE_PADDING, PAGE_PADDING_Y)
-        .bg(theme.surface);
+        .bg(palette.surface);
     let column = Style::new().expand_w().gap(SECTION_GAP).max_w(PAGE_COLUMN_MAX_WIDTH);
     ui.container(page, |ui| {
         ui.container(column, |ui| {
@@ -1916,7 +1916,7 @@ fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, set
         let dot_colors = if values.shows_tab_dots {
             TAB_DOTS_ON_COLORS
         } else {
-            [ui.theme.text_muted; 3]
+            [ui.palette.text_muted; 3]
         };
         let dots_label = SettingLabel {
             text: "Publisher key dots on tabs",
@@ -1990,7 +1990,7 @@ fn write_search_url_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyle
             let field = ui.style_text_field(SEARCH_URL_FIELD);
             ui.host_text_field(field, text, SEARCH_URL_CAPACITY, SEARCH_URL_PLACEHOLDER);
             if let Some(refusal) = draft.and_then(|draft| draft.refusal.as_deref()) {
-                let refusal_style = Style::new().wrap().text_color(ui.theme.danger);
+                let refusal_style = Style::new().wrap().text_color(ui.palette.danger);
                 ui.text(refusal_style, refusal);
             }
         });
@@ -2124,25 +2124,25 @@ fn write_section(ui: &mut Ui<&mut LayoutSolver>, title: &str, settings: impl FnO
 }
 
 fn write_titled_block(ui: &mut Ui<&mut LayoutSolver>, title: &str, content: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     ui.container(Style::new().id(id(title)).expand_w().gap(HEADING_GAP), |ui| {
         let heading = Style::new()
             .pad_xy(HEADING_INDENT, 0)
             .font_size(HEADING_FONT_PX)
-            .text_color(theme.primary);
+            .text_color(palette.accent);
         ui.text(heading, title);
         content(ui);
     });
 }
 
 fn write_card(ui: &mut Ui<&mut LayoutSolver>, content: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let card = Style::new()
         .expand_w()
         .pad(1)
         .radius(CARD_RADIUS)
-        .bg(theme.card)
-        .border(theme.surface_hover, 1);
+        .bg(palette.card)
+        .border(palette.surface_hover, 1);
     ui.container(card, content);
 }
 
@@ -2220,7 +2220,7 @@ fn write_setting_text(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, lab
                     let icon_style = Style::new()
                         .id(info_id)
                         .font_size(LABEL_FONT_PX)
-                        .text_color(ui.theme.text_muted);
+                        .text_color(ui.palette.text_muted);
                     ui.text(icon_style, icon_text(icon::INFO));
                     ui.tooltip(info);
                 }
@@ -2252,7 +2252,7 @@ fn write_dot_triangle(ui: &mut Ui<&mut LayoutSolver>, [top, left, right]: [u32; 
 }
 
 fn write_separator(ui: &mut Ui<&mut LayoutSolver>) {
-    let line = Style::new().expand_w().h(1).bg(ui.theme.surface_hover);
+    let line = Style::new().expand_w().h(1).bg(ui.palette.surface_hover);
     ui.element(line);
 }
 
@@ -2282,17 +2282,17 @@ fn build_zoom_action(id: u64, zoom_pct: u16) -> Option<SettingsAction> {
 }
 
 fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
-    let theme = ui.theme;
+    let palette = ui.palette;
     let stepper = Style::new()
         .row()
         .pad(1)
         .radius(STEPPER_RADIUS)
-        .bg(theme.bg)
-        .border(theme.surface_active, 1);
+        .bg(palette.bg)
+        .border(palette.surface_active, 1);
     ui.container(stepper, |ui| {
         let can_decrease = !matches!(wheel_step, WheelStep::Lines(0 | 1));
         write_step_button(ui, DECREASE_WHEEL_LINES, icon::MINUS, can_decrease);
-        let divider = Style::new().w(1).h(STEP_BUTTON_HEIGHT).bg(theme.surface_active);
+        let divider = Style::new().w(1).h(STEP_BUTTON_HEIGHT).bg(palette.surface_active);
         ui.element(divider);
         let value = Style::new()
             .w(STEP_VALUE_WIDTH)
@@ -2658,7 +2658,7 @@ mod tests {
             settings.update = update;
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0);
-            let [text_color, danger_color] = [ui.theme.text, ui.theme.danger];
+            let [text_color, danger_color] = [ui.palette.text, ui.palette.danger];
             HostPage::Updates.build(&mut ui, &settings);
             let viewport = ClipRect::from_viewport(0, 0, 1280, 8000);
             let scrolls = crate::scroll::ScrollStates::default();

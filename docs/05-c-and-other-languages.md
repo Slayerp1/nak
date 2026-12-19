@@ -50,9 +50,9 @@ void nak_render(NakFrameContext *frame) {
     }
     NakUi ui;
     nak_ui_begin(&ui, frame);
-    NakUiElement page = { .padding = {24, 24, 24, 24}, .gap = 12, .bg_color = NAK_THEME_MOCHA_BG };
+    NakUiElement page = { .padding = {24, 24, 24, 24}, .gap = 12, .bg_color = NAK_PALETTE_MOCHA_BG };
     nak_ui_open(&ui, page);
-    NakUiElement heading = { .font_size = 24, .text_color = NAK_THEME_MOCHA_TEXT };
+    NakUiElement heading = { .font_size = 24, .text_color = NAK_PALETTE_MOCHA_TEXT };
     nak_ui_text_static(&ui, heading, "Hello from C");
     nak_ui_button(&ui, add, "Add one");
     nak_ui_close(&ui);

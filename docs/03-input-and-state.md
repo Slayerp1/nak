@@ -26,7 +26,7 @@ if frame.submitted_id() == NAME || frame.clicked_id() == SUBMIT {
 
 - **Keyboard navigation:** `Tab`, `Enter`, and `Space` move across and activate interactive controls automatically. Inside `ui.style_choice_group()` or `Style::radio_group()`, `Tab` stops once on the selected item and arrow keys cycle choices.
 - **Text fields and areas:** store `TextBuffer<N>` in `App` and pass `&mut app.name` to `ui.text_field` or `ui.text_area` (for password masking or custom styles, use `ui.text_input(ui.style_text_field(ID).password(), &mut buf, "...")`, with built-in `Ctrl+Z`/`Ctrl+Y` undo). The Host sends text splices during typing (delivered before an `Enter` submission), and the SDK applies them when the field is emitted or when you call `frame.sync_text(ID, &mut app.filter)` at the top of `render()` before reading the buffer (such as live filtering).
-- **Field states:** `ui.text_field(ID, &mut app.name, "Name").read_only()` takes the focus, the selection and the copy, and keeps its text through typing and paste. `.invalid(is_wrong)` on a field or a `ui.select` sets `A11Y_INVALID` and paints its border in `theme.danger`. A field with `DISABLED_ID` shows its text faded and takes no focus, and a frame may hold any number of them. A press on the label of a field gives the field the focus with its text selected, as `Tab` does.
+- **Field states:** `ui.text_field(ID, &mut app.name, "Name").read_only()` takes the focus, the selection and the copy, and keeps its text through typing and paste. `.invalid(is_wrong)` on a field or a `ui.select` sets `A11Y_INVALID` and paints its border in `palette.danger`. A field with `DISABLED_ID` shows its text faded and takes no focus, and a frame may hold any number of them. A press on the label of a field gives the field the focus with its text selected, as `Tab` does.
 - **Tooltips and top-layer popups:** call `ui.tooltip("Save")` right after a widget (or first inside a container) for Host-managed hover/focus tooltips, and `tooltip_when_cut()` (which already enables `ellipsis()`) for truncated text. `ui.popover`, `ui.dropdown`, `ui.select`, `ui.context_menu`, and `ui.modal` render in the top layer with automatic clamping and dismissal via outside click or `Esc` (`frame.is_dismissed(ID)`, where pressing a `ui.modal` backdrop counts as an outside click). `frame.update_select(ID, LABELS.len(), &mut app.choice, &mut app.is_open)` opens and closes a `ui.select` and updates the selection.
 
 ## Drag Handles
@@ -54,7 +54,7 @@ Screen readers do not work yet. Native OS accessibility through AccessKit is on 
 What works today:
 
 - **Keyboard and zoom:** The Host handles focus and activation of controls (see [Controls, Focus, and `TextBuffer`](#controls-focus-and-textbuffer)). Users can zoom each pane, and set a default zoom from 50% to 200% in `about:settings`.
-- **System preferences:** `EVENT_ENVIRONMENT` reports `ENV_HIGH_CONTRAST`, `ENV_REDUCED_MOTION`, and `ENV_DARK`, so an app can adapt its contrast, animations, and theme.
+- **System preferences:** `EVENT_ENVIRONMENT` reports `ENV_HIGH_CONTRAST`, `ENV_REDUCED_MOTION`, and `ENV_DARK`, so an app can adapt its contrast, animations, and palette.
 
 To prepare an app for screen readers, use the built-in widgets such as `ui.button`, `ui.link_to`, `ui.checkbox`, `ui.select`, and `ui.modal`. They write the semantic role and state of each control. A plain box with only `Style::takes_pointer()` has no role, and `Tab` skips it.
 

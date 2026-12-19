@@ -814,7 +814,7 @@ fn write_header(ui: &mut Ui, view: &View, is_lost: bool, load_error: Option<NetE
             return;
         }
         view.bot_refused.request_hide(ui, now);
-        let danger = ui.theme.danger;
+        let danger = ui.palette.danger;
         let name = slot_name(view.bot_slot);
         ui.text(
             Style::new().text_color(danger).expand_w().ellipsis().tooltip_when_cut(),
@@ -830,11 +830,11 @@ fn write_header(ui: &mut Ui, view: &View, is_lost: bool, load_error: Option<NetE
 
 fn write_visitors(ui: &mut Ui, view: &View, is_lost: bool) {
     let color = if !view.has_data {
-        ui.theme.text_muted
+        ui.palette.text_muted
     } else if is_lost {
-        ui.theme.warning
+        ui.palette.warning
     } else {
-        ui.theme.success
+        ui.palette.success
     };
     let dot = Style::new()
         .w(VISITOR_DOT)
@@ -855,10 +855,10 @@ fn write_visitors(ui: &mut Ui, view: &View, is_lost: bool) {
 fn write_phase_word(ui: &mut Ui, view: &View, now: u64) {
     let motion = PHASE_MOTION[usize::from(view.phase)];
     let color = match view.phase {
-        PHASE_CALM => ui.theme.success,
-        PHASE_ANGRY => ui.theme.warning,
+        PHASE_CALM => ui.palette.success,
+        PHASE_ANGRY => ui.palette.warning,
         PHASE_STORM => STORM_COLOR,
-        _ => ui.theme.danger,
+        _ => ui.palette.danger,
     };
     let (grow, next_pulse) = step_wave(now, motion.pulse_us, motion.pulse_px);
     let (shake, next_shake) = step_wave(now, motion.shake_us, 2 * motion.shake_px);
@@ -1087,8 +1087,8 @@ fn write_computed(ui: &mut Ui, text: ComputedText, column: usize, changed_at: u6
         let fade = (FLASH_US - since) * u64::from(FLASH_ALPHA - COMPUTED_BG_ALPHA) / FLASH_US;
         COMPUTED_BG_ALPHA + fade as u8
     };
-    let primary = ui.theme.primary;
-    let muted = ui.theme.text_muted;
+    let primary = ui.palette.primary;
+    let muted = ui.palette.text_muted;
     let cell = Style::new()
         .row()
         .center_cross()
@@ -1113,7 +1113,7 @@ fn write_reason_line(ui: &mut Ui, shown: Option<(&str, &Reason)>, size: Style, n
     ui.row(size.h(REASON_LINE_H).center_cross().gap(8), |ui| {
         let Some((name, reason)) = shown else { return };
         reason.request_hide(ui, now);
-        let danger = ui.theme.danger;
+        let danger = ui.palette.danger;
         ui.text(Style::new().bold().text_color(danger), name);
         ui.text(
             Style::new().text_color(danger).expand_w().ellipsis().tooltip_when_cut(),

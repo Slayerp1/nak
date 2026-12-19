@@ -1,5 +1,5 @@
 //! Immediate-mode UI builder for NAK guest apps and the host shell.
-//! Provides `Ui`, `Style`, `Theme`, and built-in widgets (`button`, `checkbox`, `text_field`, and
+//! Provides `Ui`, `Style`, `Palette`, and built-in widgets (`button`, `checkbox`, `text_field`, and
 //! others) with zero heap allocation.
 //!
 //! Guests use this crate through `nak_sdk`, which passes a fresh `Ui` to `render` on every frame
@@ -43,7 +43,7 @@
 //!
 //! Every builder accepts a `Style` configured via `const` methods such as
 //! `Style::new().gap(8).pad(12).bg(hex("#1E1E2E"))`.
-//! Reusable styles can live in `const` values, in helper functions taking `&Theme`, or in
+//! Reusable styles can live in `const` values, in helper functions taking `&Palette`, or in
 //! conditional chains using `Style::when`.
 //! Extended styles (`Style<Ext>`, carrying hover/active paints, size bounds, weights, or fluid
 //! lengths) can be baked once before a loop with `Ui::bake`.
@@ -70,7 +70,7 @@
 //!
 //! Built-in components (`Ui::button`, `Ui::icon_button`, `Ui::checkbox`, `Ui::toggle`,
 //! `Ui::text_field`, `Ui::banner`, and others) compose the same primitives using colors from
-//! `Ui::theme`.
+//! `Ui::palette`.
 //! Each `style_*` method returns the base `Style` of its component so callers can customize
 //! dimensions or colors before emitting it with `Ui::text` or `Ui::container`.
 #![no_std]
@@ -302,14 +302,14 @@ const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 /// Immediate-mode UI builder for a single frame.
 /// Emit containers, text, and built-in widgets on it, or call `style_button`, `style_badge`, and
 /// `style_panel` to customize a widget's `Style` before emitting it.
-/// Copy `ui.theme` into a local when a child closure needs theme colors while borrowing `ui`.
+/// Copy `ui.palette` into a local when a child closure needs palette colors while borrowing `ui`.
 // @PERF Builders and `ElementSink` writes carry `#[inline]` so `opt-level` 3 or `"s"` folds them
 // into the caller, while `"z"` keeps them as calls and multiplies frame instructions.
 #[rustfmt::skip]
 pub struct Ui<S> {
-    /// The colors the components take, `Theme::MOCHA` at the start of every frame. A guest that sets another `&'static Theme`
-    /// changes the components written after it.
-    pub theme            : &'static Theme,
+    /// The colors the components take, `Palette::GRAY` at the start of every frame. A guest that sets another
+    /// `&'static Palette` changes the components written after it.
+    pub palette          : &'static Palette,
 
     sink                 : S,
     count                : u32,
@@ -330,7 +330,7 @@ pub struct Ui<S> {
     title                : WrittenText,
 
     component_paints     : [u32; COMPONENT_PAINTS],
-    painted_theme        : &'static Theme,
+    painted_palette      : &'static Palette,
     disabled_cursor_ext  : u32,
     tooltip_ext          : u32,
     path_record          : PathRecord,
@@ -346,9 +346,9 @@ impl<S: ElementSink> Ui<S> {
     #[doc(hidden)]
     pub fn new(sink: S, frame: &FrameContext) -> Self {
         let clear_disabled = |id| if id == DISABLED_ID { 0 } else { id };
-        let theme = &Theme::MOCHA;
+        let palette = &Palette::GRAY;
         Self {
-            theme,
+            palette,
             sink,
             count: 0,
             current_parent: 0,
@@ -365,7 +365,7 @@ impl<S: ElementSink> Ui<S> {
             requested_focus: 0,
             title: WrittenText { offset: 0, len: 0 },
             component_paints: [0; COMPONENT_PAINTS],
-            painted_theme: theme,
+            painted_palette: palette,
             disabled_cursor_ext: 0,
             tooltip_ext: 0,
             path_record: PathRecord {
@@ -414,7 +414,7 @@ impl<S: ElementSink> Ui<S> {
     /// # struct File { name: &'static str, size: u32 }
     /// # fn render<S: ElementSink>(ui: &mut Ui<S>, files: &[File]) {
     /// let cell = Style::new().pad_xy(13, 6);
-    /// let row = Style::new().border_bottom(ui.theme.border, 1);
+    /// let row = Style::new().border_bottom(ui.palette.border, 1);
     /// ui.table(Style::new().expand_w(), |ui| {
     ///     ui.header_row(row, |ui| {
     ///         ui.text(cell.bold().expand_w(), "Name");
@@ -493,8 +493,8 @@ impl<S: ElementSink> Ui<S> {
         self.emit(element);
     }
 
-    /// Emits `text` with `Style::new()` (body color `theme.text`, default font size), following the same lifetime rules
-    /// as `text`.
+    /// Emits `text` with `Style::new()` (body color `palette.text`, default font size), following the same lifetime
+    /// rules as `text`.
     #[inline]
     pub fn label(&mut self, text: impl TextSource) {
         self.text(Style::new(), text);
@@ -536,7 +536,7 @@ impl<S: ElementSink> Ui<S> {
     /// # use nak_ui::{ElementSink, Style, Ui, id};
     /// # fn render<S: ElementSink>(ui: &mut Ui<S>) {
     /// let body = Style::new().font_size(16);
-    /// let link = body.text_color(ui.theme.primary).underline();
+    /// let link = body.text_color(ui.palette.accent).underline();
     /// ui.paragraph(body, |ui| {
     ///     ui.text(body, "Read ");
     ///     let docs = ui.with_link(id("docs"), body, "/docs");
@@ -826,7 +826,7 @@ impl<S: ElementSink> Ui<S> {
     where
         S: HostSink,
     {
-        let theme = self.theme;
+        let palette = self.palette;
         let tab = BUTTON_STYLE
             .control_id(id)
             .row()
@@ -835,11 +835,11 @@ impl<S: ElementSink> Ui<S> {
             .gap(TAB_GAP)
             .with_role(ROLE_TAB);
         let tab = if active {
-            tab.bg(theme.surface).selected(true)
+            tab.bg(palette.surface).selected(true)
         } else {
-            self.bake(tab.hover(Paint::new().bg(theme.surface_hover)))
+            self.bake(tab.hover(Paint::new().bg(palette.surface_hover)))
         };
-        let label_color = if active { theme.text } else { theme.text_muted };
+        let label_color = if active { palette.text } else { palette.text_muted };
         let shows_close = active || width >= CLOSABLE_TAB_MIN_WIDTH;
         let label_width = calculate_tab_label_width(width, active, dot_colors.is_some());
         let dot_colors = dot_colors.filter(|_| has_tab_dots(width, active));
@@ -1008,9 +1008,9 @@ impl<S: ElementSink> Ui<S> {
         self.emit_banner(tone, message, actions);
     }
 
-    /// Emits a line one pixel tall in `Theme::border` across the width of a column.
+    /// Emits a line one pixel tall in `Palette::border` across the width of a column.
     pub fn separator(&mut self) {
-        self.element(Style::new().expand_w().h(1).bg(self.theme.border));
+        self.element(Style::new().expand_w().h(1).bg(self.palette.border));
     }
 
     /// Emits an empty element that takes the free width of a row, pushing the siblings after it to the end of the row.
@@ -1037,7 +1037,7 @@ impl<S: ElementSink> Ui<S> {
             .center_cross()
             .pad(MODAL_MARGIN)
             .no_select()
-            .bg(with_alpha(self.theme.bg, MODAL_BACKDROP_ALPHA))
+            .bg(with_alpha(self.palette.bg, MODAL_BACKDROP_ALPHA))
             .id(backdrop_id);
         let panel = self
             .style_panel()
@@ -1059,7 +1059,7 @@ impl<S: ElementSink> Ui<S> {
     /// Emits a single `ROLE_TOOLTIP` element wrapped at 320 logical pixels. Pointer presses pass through to underlying
     /// elements.
     pub fn tooltip(&mut self, text: impl TextSource) {
-        let theme = self.theme;
+        let palette = self.palette;
         let style = Style::new()
             .hover_layer()
             .layer_align_center()
@@ -1068,9 +1068,9 @@ impl<S: ElementSink> Ui<S> {
             .pad_xy(TOOLTIP_PADDING_X, TOOLTIP_PADDING_Y)
             .radius(TOOLTIP_RADIUS)
             .font_size(TOOLTIP_FONT_SIZE)
-            .bg(theme.surface)
-            .border(theme.border, 1)
-            .text_color(theme.text)
+            .bg(palette.surface)
+            .border(palette.border, 1)
+            .text_color(palette.text)
             .with_role(ROLE_TOOLTIP)
             .ext(self.declare_tooltip_bounds());
         let anchor = self.find_layer_anchor();
@@ -1079,18 +1079,18 @@ impl<S: ElementSink> Ui<S> {
         self.current_parent = parent;
     }
 
-    /// Emits a standalone `icon::*` glyph (`ICON_FONT_SIZE` pixels, `theme.text_muted`, brightening to `theme.text` on
-    /// hover) with a Host-managed tooltip carrying `text`. Unlike [`Ui::icon_button`], it draws no button box or
-    /// pointer cursor and takes neither clicks nor keyboard focus. Any character outside `icon::*` emits an empty
-    /// anchor.
+    /// Emits a standalone `icon::*` glyph (`ICON_FONT_SIZE` pixels, `palette.text_muted`, brightening to
+    /// `palette.text` on hover) with a Host-managed tooltip carrying `text`. Unlike [`Ui::icon_button`], it does not
+    /// draw a button box or a pointer cursor and does not take clicks or keyboard focus. Any character outside
+    /// `icon::*` emits an empty anchor.
     pub fn icon_tooltip(&mut self, icon: char, text: impl TextSource) {
-        let theme = self.theme;
+        let palette = self.palette;
         let style = Style::new()
             .font_size(ICON_FONT_SIZE)
-            .text_color(theme.text_muted)
+            .text_color(palette.text_muted)
             .no_select()
             .takes_pointer()
-            .hover(Paint::new().text_color(theme.text));
+            .hover(Paint::new().text_color(palette.text));
         self.text(style, icon_text(icon));
         self.tooltip(text);
     }
@@ -1271,7 +1271,8 @@ impl<S: ElementSink> Ui<S> {
     }
 
     /// Emits `label` as a link that clicks `id`, underlined over `style`. A style without a text color takes
-    /// `theme.primary` with its hover and active colors. Inside a `paragraph`, it flows as an inline run.
+    /// `palette.accent`, using `palette.accent_hover` on hover and press. Inside a `paragraph`, it flows as an
+    /// inline run.
     pub fn link(&mut self, id: u64, style: impl IntoStyle, label: impl TextSource) {
         let style = self.merge_link_style(id, style);
         self.text(style, label);
@@ -1291,18 +1292,18 @@ impl<S: ElementSink> Ui<S> {
     // @PERF Flat track and fill emissions avoid a container closure in tight guest loops
     #[inline]
     pub fn progress_bar(&mut self, permille: u16, tone: Tone) {
-        let theme = self.theme;
+        let palette = self.palette;
         let track = Style::new()
             .expand_w()
             .h(PROGRESS_BAR_HEIGHT)
             .radius(PROGRESS_BAR_RADIUS)
-            .bg(theme.surface_hover)
+            .bg(palette.surface_hover)
             .with_role(ROLE_PROGRESS);
         let fill = Style::new()
             .w_permille(permille)
             .h(PROGRESS_BAR_HEIGHT)
             .radius(PROGRESS_BAR_RADIUS)
-            .bg(theme.tone_color(tone));
+            .bg(palette.tone_color(tone));
         let index = self.count;
         self.element(track);
         let parent = self.current_parent;
@@ -1313,7 +1314,7 @@ impl<S: ElementSink> Ui<S> {
 
     /// Returns a `ResizeHandle` that emits a `14 px` wide vertical strip with the `ColResize` cursor and pointer drag
     /// capture once it is dropped, so `.no_grip()` and `.grip(icon)` follow on the same line. The handle lights in
-    /// `theme.primary` while it is hovered and while it is pressed, a drag outside it included. Its icon is
+    /// `palette.accent` while it is hovered and while it is pressed, a drag outside it included. Its icon is
     /// `icon::RESIZE_X`.
     pub fn resize_edge_x(&mut self, id: u64) -> ResizeHandle<'_, S> {
         ResizeHandle::new(self, id, ResizeSide::EdgeX)
@@ -1341,14 +1342,14 @@ impl<S: ElementSink> Ui<S> {
     /// shows the `NotAllowed` cursor over it without a hover or a pressed paint, and a press on it clicks nothing, the card
     /// around it included.
     pub fn style_button(&mut self, id: u64, variant: Variant) -> Style {
-        let theme = self.theme;
+        let palette = self.palette;
         if id == DISABLED_ID {
-            return style_disabled_button(theme, variant).ext(self.declare_disabled_cursor());
+            return style_disabled_button(palette, variant).ext(self.declare_disabled_cursor());
         }
         let [rest_bg, hover_bg, active_bg] = match variant {
-            Variant::Primary => [theme.primary, theme.primary_hover, theme.primary_active],
-            Variant::Secondary => [theme.surface, theme.surface_hover, theme.surface_active],
-            Variant::Ghost => [TRANSPARENT, theme.surface_hover, theme.surface_active],
+            Variant::Primary => [palette.primary, palette.primary_hover, palette.primary_active],
+            Variant::Secondary => [palette.surface, palette.surface_hover, palette.surface_active],
+            Variant::Ghost => [TRANSPARENT, palette.surface_hover, palette.surface_active],
         };
         let slot = match variant {
             Variant::Primary => PRIMARY_PAINT,
@@ -1358,9 +1359,9 @@ impl<S: ElementSink> Ui<S> {
         let ext_index = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
         let style = BUTTON_STYLE.control_id(id).bg(rest_bg).ext(ext_index);
         match variant {
-            Variant::Primary => style.text_color(theme.on_primary),
-            Variant::Secondary => style.text_color(theme.text).border(theme.border, 1),
-            Variant::Ghost => style.text_color(theme.text),
+            Variant::Primary => style.text_color(palette.on_primary),
+            Variant::Secondary => style.text_color(palette.text).border(palette.border, 1),
+            Variant::Ghost => style.text_color(palette.text),
         }
     }
 
@@ -1371,7 +1372,7 @@ impl<S: ElementSink> Ui<S> {
 
     /// The `Style` of `badge` in the color of `tone`.
     pub fn style_badge(&self, tone: Tone) -> Style {
-        let color = self.theme.tone_color(tone);
+        let color = self.palette.tone_color(tone);
         Style::new()
             .center_main()
             .center_cross()
@@ -1385,22 +1386,22 @@ impl<S: ElementSink> Ui<S> {
             .text_color(color)
     }
 
-    /// A rounded box in `Theme::surface` with a border in `Theme::border`, for a card or a panel.
+    /// A rounded box in `Palette::card` with a border in `Palette::border`, for a card or a panel.
     pub fn style_panel(&self) -> Style {
         Style::new()
             .radius(PANEL_RADIUS)
-            .bg(self.theme.surface)
-            .border(self.theme.border, 1)
+            .bg(self.palette.card)
+            .border(self.palette.border, 1)
     }
 
-    /// Root page container: a vertically scrolling column filled with `Theme::bg`.
+    /// The root container of a page, a vertically scrolling column filled with `Palette::bg`.
     pub fn style_page(&self) -> Style {
-        Style::new().scroll_y().bg(self.theme.bg)
+        Style::new().scroll_y().bg(self.palette.bg)
     }
 
-    /// Muted text style (`Theme::text_muted`) for labels, hints, and captions.
+    /// Muted text style (`Palette::text_muted`) for labels, hints, and captions.
     pub fn style_text_muted(&self) -> Style {
-        Style::new().text_color(self.theme.text_muted)
+        Style::new().text_color(self.palette.text_muted)
     }
 
     /// Container `Style` for a group of `choice` buttons (`ROLE_RADIO_GROUP`), defaulting to a wrapping row.
@@ -1414,8 +1415,8 @@ impl<S: ElementSink> Ui<S> {
             .gap(CHOICE_GROUP_SPACING)
             .pad(CHOICE_GROUP_SPACING)
             .radius(CHOICE_GROUP_RADIUS)
-            .bg(self.theme.bg)
-            .border(self.theme.surface_active, 1)
+            .bg(self.palette.bg)
+            .border(self.palette.surface_active, 1)
             .radio_group();
         // Set the container mode directly without LAYOUT_TEXT_WRAP so `.row()` switches cleanly to a single row.
         style.element.layout_flags = with_container_mode(style.element.layout_flags, CONTAINER_WRAP_GREEDY);
@@ -1437,8 +1438,8 @@ impl<S: ElementSink> Ui<S> {
             .a11y(a11y_flags)
     }
 
-    /// Returns the `Style` of `link`, underlined in `theme.primary` with its hover and active colors, `ROLE_LINK`, and a
-    /// pointer cursor. Text selection across the link includes its text.
+    /// Returns the `Style` of `link`, underlined in `palette.accent` (`palette.accent_hover` on hover and press),
+    /// `ROLE_LINK`, and a pointer cursor. Text selection across the link includes its text.
     pub fn style_link(&mut self, id: u64) -> Style {
         self.merge_link_style(id, Style::new())
     }
@@ -1712,7 +1713,7 @@ impl<S: ElementSink> Ui<S> {
 
     fn pick_handle_color(&self, id: u64, rest: u32) -> u32 {
         if id != 0 && self.pressed_id == id {
-            self.theme.primary
+            self.palette.accent
         } else {
             rest
         }
@@ -1750,8 +1751,8 @@ impl<S: ElementSink> Ui<S> {
     }
 
     fn emit_banner(&mut self, tone: Tone, message: WrittenText, actions: impl FnOnce(&mut Self)) {
-        let theme = self.theme;
-        let color = theme.tone_color(tone);
+        let palette = self.palette;
+        let color = palette.tone_color(tone);
         let banner = Style::new()
             .row()
             .center_cross()
@@ -1759,7 +1760,7 @@ impl<S: ElementSink> Ui<S> {
             .pad_xy(12, 8)
             .gap(10)
             .radius(PANEL_RADIUS)
-            .bg(blend_opaque(theme.surface, color, TONE_FILL_ALPHA))
+            .bg(blend_opaque(palette.surface, color, TONE_FILL_ALPHA))
             .border(color, 1)
             .shadow(8)
             .id(BANNER_PANEL)
@@ -1770,7 +1771,7 @@ impl<S: ElementSink> Ui<S> {
                 let icon_style = Style::new().font_size(ICON_FONT_SIZE).text_color(color);
                 ui.text(icon_style, icon_text(icon::WARNING));
             }
-            let message_style = Style::new().expand_w().wrap().text_color(theme.text);
+            let message_style = Style::new().expand_w().wrap().text_color(palette.text);
             ui.emit_label(message_style, message);
             actions(ui);
         });
@@ -1828,16 +1829,21 @@ impl<S: ElementSink> Ui<S> {
 
     #[inline(always)]
     fn declare_switch_paint(&mut self, id: u64, on: bool) -> SwitchPaint {
-        let theme = self.theme;
+        let palette = self.palette;
         let (row_id, row_ext_index, ext_index, [fill, mark, label]) = if id == DISABLED_ID {
             let cursor_ext_index = self.declare_disabled_cursor();
-            (DISABLED_ID, cursor_ext_index, 0, pick_disabled_toggle_colors(theme, on))
+            (
+                DISABLED_ID,
+                cursor_ext_index,
+                0,
+                pick_disabled_toggle_colors(palette, on),
+            )
         } else {
-            let [fill, mark, hover_bg, active_bg] = pick_toggle_colors(theme, on);
+            let [fill, mark, hover_bg, active_bg] = pick_toggle_colors(palette, on);
             let slot = if on { TOGGLE_ON_PAINT } else { TOGGLE_OFF_PAINT };
             let hover = Paint::new().bg(hover_bg);
             let ext_index = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
-            (id, 0, ext_index, [fill, mark, theme.text])
+            (id, 0, ext_index, [fill, mark, palette.text])
         };
         let toggled = if on { A11Y_TOGGLED } else { 0 };
         let row = Style::new()
@@ -1887,23 +1893,23 @@ impl<S: ElementSink> Ui<S> {
 
     // The ready label stays in the flow drawn transparent, so the button keeps the size of the ready one
     fn emit_state_button(&mut self, base: Style, label: WrittenText, variant: Variant, state: ButtonState) {
-        let theme = self.theme;
+        let palette = self.palette;
         let font_size = base.element.font_size;
         let button = base.id(DISABLED_ID);
         let (button, mark_color) = if state == ButtonState::Busy {
             let busy = |rgba| with_alpha(rgba, BUSY_ALPHA);
             let button = button.a11y(A11Y_BUSY);
             match variant {
-                Variant::Primary => (button.bg(busy(theme.primary)), theme.on_primary),
+                Variant::Primary => (button.bg(busy(palette.primary)), palette.on_primary),
                 Variant::Secondary => {
-                    let button = button.bg(busy(theme.surface)).border(busy(theme.border), 1);
-                    (button, theme.text)
+                    let button = button.bg(busy(palette.surface)).border(busy(palette.border), 1);
+                    (button, palette.text)
                 }
-                Variant::Ghost => (button.bg(TRANSPARENT), theme.text),
+                Variant::Ghost => (button.bg(TRANSPARENT), palette.text),
             }
         } else {
-            let fill = with_alpha(theme.success, TONE_FILL_ALPHA);
-            (button.bg(fill).border(theme.success, 1), theme.success)
+            let fill = with_alpha(palette.success, TONE_FILL_ALPHA);
+            (button.bg(fill).border(palette.success, 1), palette.success)
         };
         self.container(button, |ui| {
             let ready_label = Style::new().font_size(font_size).text_color(TRANSPARENT);
@@ -1930,7 +1936,7 @@ impl<S: ElementSink> Ui<S> {
     // Each of `marks` is the place of a step in thousandths of the track, drawn over the track and under the fill and the
     // thumb, so the fill is an overlay written after them
     fn emit_slider(&mut self, id: u64, permille: u16, marks: impl Iterator<Item = u16>) {
-        let theme = self.theme;
+        let palette = self.palette;
         let base = Style::new()
             .row()
             .center_cross()
@@ -1940,11 +1946,11 @@ impl<S: ElementSink> Ui<S> {
             .no_select()
             .id(id)
             .with_role(ROLE_SLIDER);
-        let colors = [theme.surface_hover, theme.primary, theme.text, theme.text_muted];
+        let colors = [palette.surface_hover, palette.primary, palette.text, palette.text_muted];
         let (slider, [track_bg, fill_bg, thumb_bg, mark_bg]) = if id == DISABLED_ID {
             let [track_bg, fill_bg, _, mark_bg] = colors.map(|rgba| with_alpha(rgba, DISABLED_ALPHA));
             // An opaque thumb, since the bar under it would show through a faded one
-            let thumb_bg = blend_opaque(theme.surface, theme.text, DISABLED_ALPHA);
+            let thumb_bg = blend_opaque(palette.surface, palette.text, DISABLED_ALPHA);
             let colors = [track_bg, fill_bg, thumb_bg, mark_bg];
             (base.ext(self.declare_disabled_cursor()), colors)
         } else if id == 0 {
@@ -1981,7 +1987,7 @@ impl<S: ElementSink> Ui<S> {
         });
     }
 
-    // Kept outside `component_paints`, which a theme switch empties, since this record does not hold a color
+    // Kept outside `component_paints`, which a palette switch empties, since this record does not hold a color
     fn declare_disabled_cursor(&mut self) -> u32 {
         if self.disabled_cursor_ext == 0 && !self.overflow {
             core::hint::cold_path();
@@ -2001,10 +2007,10 @@ impl<S: ElementSink> Ui<S> {
     }
 
     fn style_text_input(&self, id: u64) -> Style {
-        let theme = self.theme;
+        let palette = self.palette;
         let [bg, border, text] = match id {
-            DISABLED_ID => [theme.surface, theme.border, theme.text].map(|rgba| with_alpha(rgba, DISABLED_ALPHA)),
-            _ => [theme.surface, theme.border, theme.text],
+            DISABLED_ID => [palette.surface, palette.border, palette.text].map(|rgba| with_alpha(rgba, DISABLED_ALPHA)),
+            _ => [palette.surface, palette.border, palette.text],
         };
         Style::new()
             .expand_w()
@@ -2031,7 +2037,7 @@ impl<S: ElementSink> Ui<S> {
 
     fn emit_field_box(&mut self, mut style: Style, is_empty: bool, placeholder: &str) {
         let shows_placeholder = is_empty && style.element.id != self.focused_id;
-        let mut hint_color = self.theme.text_muted;
+        let mut hint_color = self.palette.text_muted;
         if style.element.id == DISABLED_ID {
             core::hint::cold_path();
             style = self.bake(style.cursor(Cursor::NotAllowed));
@@ -2078,30 +2084,30 @@ impl<S: ElementSink> Ui<S> {
 
     #[inline]
     fn pick_text_color(&self, has_color: bool, rgba: u32) -> u32 {
-        let theme_color = self.theme.text;
-        if has_color { rgba } else { theme_color }
+        let palette_color = self.palette.text;
+        if has_color { rgba } else { palette_color }
     }
 
     // @PERF The paint of a component is written at the first element of a frame that needs it and every later one takes
     // it with one load, so a frame with no button and no toggle keeps an empty ext table
-    // @INVARIANT A guest that sets another theme between two components gets the paints of that theme, because the kept
-    // indices belong to the theme they were written for
+    // @INVARIANT A guest that sets another palette between two components gets the paints of that palette, because the
+    // kept indices belong to the palette they were written for
     #[inline(always)]
     #[expect(
         clippy::indexing_slicing,
         reason = "every caller passes a slot constant below COMPONENT_PAINTS"
     )]
     fn declare_component_paint(&mut self, slot: usize, hover: Paint, active: Paint) -> u32 {
-        let has_theme = core::ptr::eq(self.theme, self.painted_theme);
+        let has_palette = core::ptr::eq(self.palette, self.painted_palette);
         let ext_index = self.component_paints[slot];
-        if has_theme && ext_index != 0 {
+        if has_palette && ext_index != 0 {
             return ext_index;
         }
-        // @PERF The reset for another theme sits in this cold branch, because ahead of the hit test it cost 12
+        // @PERF The reset for another palette sits in this cold branch, because ahead of the hit test it cost 12
         // instructions on every button of the dashboard
         core::hint::cold_path();
-        if !has_theme {
-            self.painted_theme = self.theme;
+        if !has_palette {
+            self.painted_palette = self.palette;
             self.component_paints = [0; COMPONENT_PAINTS];
         }
         let ext_index = self.write_paint(hover, active, false);
@@ -2149,13 +2155,13 @@ impl<S: ElementSink> Ui<S> {
     }
 
     fn merge_link_style(&mut self, id: u64, style: impl IntoStyle) -> Style {
-        let theme = self.theme;
+        let palette = self.palette;
         let style = style.into_style(self).underline().control_id(id).with_role(ROLE_LINK);
         let has_color = style.has_text_color();
         let color = if has_color {
             style.element.text_color
         } else {
-            theme.primary
+            palette.accent
         };
         if id == DISABLED_ID {
             let disabled = style.text_color(with_alpha(color, DISABLED_ALPHA));
@@ -2165,12 +2171,11 @@ impl<S: ElementSink> Ui<S> {
             return self.bake(style.cursor(Cursor::Pointer));
         }
         let style = style.text_color(color);
-        let hover = Paint::new().text_color(theme.primary_hover);
-        let active = Paint::new().text_color(theme.primary_active);
+        let lit = Paint::new().text_color(palette.accent_hover);
         if style.element.ext_index != 0 {
-            return self.bake(style.hover(hover).active(active));
+            return self.bake(style.hover(lit).active(lit));
         }
-        let ext_index = self.declare_component_paint(LINK_PAINT, hover, active);
+        let ext_index = self.declare_component_paint(LINK_PAINT, lit, lit);
         style.ext(ext_index)
     }
 
@@ -2545,8 +2550,8 @@ pub struct Style<E = ()> {
 }
 
 impl Style {
-    /// A style with every field 0, which lays its children out in a column, takes the size of its content and draws no
-    /// fill and no border. Its text draws in `theme.text`.
+    /// A style with every field 0, which lays its children out in a column, takes the size of its content and does not
+    /// draw a fill or a border. Its text draws in `palette.text`.
     pub const fn new() -> Self {
         Self {
             element: UiElement {
@@ -3097,7 +3102,7 @@ impl<E: Copy> Style<E> {
         self
     }
 
-    /// Sets the color of the text, `0xRRGGBBAA`. Without a call to `text_color`, text draws in `theme.text` of the
+    /// Sets the color of the text, `0xRRGGBBAA`. Without a call to `text_color`, text draws in `palette.text` of the
     /// `Ui`. Text in a color with alpha 0 is not drawn.
     pub const fn text_color(mut self, rgba: u32) -> Self {
         self.element.text_color = rgba;
@@ -4162,9 +4167,9 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
             return;
         }
         let text_color = if id == DISABLED_ID {
-            with_alpha(ui.theme.text, DISABLED_ALPHA)
+            with_alpha(ui.palette.text, DISABLED_ALPHA)
         } else {
-            ui.theme.text
+            ui.palette.text
         };
         let row = Style::new().row().expand_w().gap(SLIDER_LABEL_GAP);
         let row = row.when(labels.is_empty(), Style::center_cross);
@@ -4234,8 +4239,8 @@ pub struct TextInput<'a, S: ElementSink> {
 }
 
 impl<S: ElementSink> TextInput<'_, S> {
-    /// Marks the value as wrong with `A11Y_INVALID` when `is_invalid`, with the border in `theme.danger` unless the field
-    /// is disabled.
+    /// Marks the value as wrong with `A11Y_INVALID` when `is_invalid`, with the border in `palette.danger` unless the
+    /// field is disabled.
     pub fn invalid(mut self, is_invalid: bool) -> Self {
         self.is_invalid = is_invalid;
         self
@@ -4252,7 +4257,7 @@ impl<S: ElementSink> TextInput<'_, S> {
 
 impl<S: ElementSink> Drop for TextInput<'_, S> {
     fn drop(&mut self) {
-        let style = self.style.invalid_when(self.is_invalid, self.ui.theme.danger);
+        let style = self.style.invalid_when(self.is_invalid, self.ui.palette.danger);
         self.ui.emit_field_box(style, self.is_empty, self.placeholder);
     }
 }
@@ -4269,8 +4274,8 @@ pub struct Select<'a, S: ElementSink> {
 }
 
 impl<S: ElementSink> Select<'_, S> {
-    /// Marks the value as wrong with `A11Y_INVALID` when `is_invalid`, with the border in `theme.danger` unless the select
-    /// is disabled.
+    /// Marks the value as wrong with `A11Y_INVALID` when `is_invalid`, with the border in `palette.danger` unless the
+    /// select is disabled.
     pub fn invalid(mut self, is_invalid: bool) -> Self {
         self.is_invalid = is_invalid;
         self
@@ -4286,20 +4291,20 @@ impl<S: ElementSink> Select<'_, S> {
             ..
         } = *self;
         let ui = &mut *self.ui;
-        let theme = ui.theme;
+        let palette = ui.palette;
         let label = labels.get(selected).copied().unwrap_or("");
         let is_open = is_open && id != DISABLED_ID;
         let color = if id == DISABLED_ID {
-            with_alpha(theme.text, DISABLED_ALPHA)
+            with_alpha(palette.text, DISABLED_ALPHA)
         } else {
-            theme.text
+            palette.text
         };
         let trigger = ui
             .style_button(id, Variant::Secondary)
             .row()
             .gap(SELECT_GAP)
             .expanded(is_open)
-            .invalid_when(is_invalid, theme.danger);
+            .invalid_when(is_invalid, palette.danger);
         ui.container(trigger, |ui| {
             // Every label lies in the box in a clear color under the chosen one, so the select keeps the width of its
             // widest label at every choice, as a select of a browser does
@@ -4337,7 +4342,7 @@ impl<S: ElementSink> Select<'_, S> {
                         .style_menu_item(option_id(id, index as u32))
                         .with_role(ROLE_OPTION)
                         .tooltip_when_cut()
-                        .when(is_selected, |style| style.bg(theme.surface_active).selected(true));
+                        .when(is_selected, |style| style.bg(palette.surface_active).selected(true));
                     ui.text(style, option);
                 }
             });
@@ -4391,7 +4396,7 @@ impl<'a, S: ElementSink> ResizeHandle<'a, S> {
     fn write(&mut self) {
         let (id, side) = (self.id, self.side);
         let ui = &mut *self.ui;
-        let primary = ui.theme.primary;
+        let accent = ui.palette.accent;
         let edge = Style::new().center_main().center_cross();
         let (strip, cursor) = match side {
             ResizeSide::EdgeX => (edge.w(RESIZE_EDGE_SIZE).expand_h(), Cursor::ColResize),
@@ -4412,14 +4417,14 @@ impl<'a, S: ElementSink> ResizeHandle<'a, S> {
                 ResizeSide::Corner => (RESIZE_CORNER_FONT_SIZE, strip.center_main().center_cross()),
                 ResizeSide::EdgeX | ResizeSide::EdgeY => (RESIZE_EDGE_FONT_SIZE, strip),
             };
-            let color = ui.pick_handle_color(id, ui.theme.text_muted);
-            let lit = Paint::new().text_color(primary);
+            let color = ui.pick_handle_color(id, ui.palette.text_muted);
+            let lit = Paint::new().text_color(accent);
             ui.text(strip.font_size(font_size).text_color(color).hover(lit), grip);
             return;
         }
         let line = Style::new()
             .bg(ui.pick_handle_color(id, TRANSPARENT))
-            .hover(Paint::new().bg(primary));
+            .hover(Paint::new().bg(accent));
         match side {
             ResizeSide::EdgeX => ui.container(strip, |ui| ui.element(line.w(RESIZE_LINE_WIDTH).expand_h())),
             ResizeSide::EdgeY => ui.container(strip, |ui| ui.element(line.h(RESIZE_LINE_WIDTH).expand_w())),
@@ -4578,13 +4583,28 @@ impl VirtualRows {
 }
 
 /// The colors of the components, each `0xRRGGBBAA`.
+///
+/// A `&'static Palette` set on [`Ui::palette`] colors the components emitted after it. An app writes a variation of
+/// a built-in palette with struct update syntax.
+///
+/// ```
+/// # use nak_ui::{ElementSink, Palette, Ui, hex};
+/// const CUSTOM: Palette = Palette {
+///     accent: hex("#E0A458"),
+///     accent_hover: hex("#EDB872"),
+///     ..Palette::GRAY
+/// };
+/// # fn render<S: ElementSink>(ui: &mut Ui<S>) {
+/// ui.palette = &CUSTOM;
+/// # }
+/// ```
 #[rustfmt::skip]
-pub struct Theme {
+pub struct Palette {
     /// The page behind everything.
     pub bg             : u32,
-    /// A card on the page, a shade between `bg` and `surface`.
+    /// The fill of a card or a panel.
     pub card           : u32,
-    /// A button, a panel or a text input at rest.
+    /// A button or a text input at rest.
     pub surface        : u32,
     /// A surface under the pointer.
     pub surface_hover  : u32,
@@ -4596,7 +4616,7 @@ pub struct Theme {
     pub text           : u32,
     /// Labels, hints and placeholders.
     pub text_muted     : u32,
-    /// A primary button, a toggle that is on, and `Tone::Info`.
+    /// The fill of a primary button, of a toggle that is on and of the bar of a slider.
     pub primary        : u32,
     /// The primary color under the pointer.
     pub primary_hover  : u32,
@@ -4604,6 +4624,10 @@ pub struct Theme {
     pub primary_active : u32,
     /// Text over the primary color.
     pub on_primary     : u32,
+    /// A link, `Tone::Info` and other emphasis drawn as text or as a line.
+    pub accent         : u32,
+    /// The accent color under the pointer or pressed.
+    pub accent_hover   : u32,
     /// `Tone::Success`.
     pub success        : u32,
     /// `Tone::Warning`.
@@ -4612,8 +4636,8 @@ pub struct Theme {
     pub danger         : u32,
 }
 
-impl Theme {
-    /// A dark theme on the Catppuccin Mocha palette, the theme of every frame unless the guest sets `Ui::theme`.
+impl Palette {
+    /// The dark colors of Catppuccin Mocha, with blue buttons and blue links.
     pub const MOCHA: Self = Self {
         bg: MOCHA_CRUST,
         card: MOCHA_MANTLE,
@@ -4627,16 +4651,82 @@ impl Theme {
         primary_hover: MOCHA_LAVENDER,
         primary_active: MOCHA_SAPPHIRE,
         on_primary: MOCHA_CRUST,
+        accent: MOCHA_BLUE,
+        accent_hover: MOCHA_LAVENDER,
         success: MOCHA_GREEN,
         warning: MOCHA_YELLOW,
         danger: MOCHA_RED,
     };
 
-    /// The color of `tone` in this theme, `text_muted` for `Tone::Neutral`.
+    /// A dark gray palette with white buttons and blue links, the default of every frame.
+    pub const GRAY: Self = Self {
+        bg: 0x1616_16FF,
+        card: 0x2C2C_2CFF,
+        surface: 0x2121_21FF,
+        surface_hover: 0x4040_40FF,
+        surface_active: 0x5050_50FF,
+        border: 0x5E5E_5EFF,
+        text: 0xE6E6_E6FF,
+        text_muted: 0xA3A3_A3FF,
+        primary: 0xEDED_EDFF,
+        primary_hover: 0xFFFF_FFFF,
+        primary_active: 0xCFCF_CFFF,
+        on_primary: 0x1616_16FF,
+        accent: 0x81A1_C1FF,
+        accent_hover: 0xA9C1_DCFF,
+        success: 0x3FB9_50FF,
+        warning: 0xD299_22FF,
+        danger: 0xF851_49FF,
+    };
+
+    /// The gray palette with steel blue buttons and blue links.
+    pub const GRAY_STEEL: Self = Self {
+        primary: 0x5E81_ACFF,
+        primary_hover: 0x81A1_C1FF,
+        primary_active: 0x4C6A_91FF,
+        on_primary: 0xFFFF_FFFF,
+        ..Self::GRAY
+    };
+
+    /// The gray palette with teal buttons and teal links.
+    pub const GRAY_TEAL: Self = Self {
+        primary: 0x2AA1_98FF,
+        primary_hover: 0x35C4_B9FF,
+        primary_active: 0x1F7F_78FF,
+        on_primary: 0x0E14_13FF,
+        accent: 0x35C4_B9FF,
+        accent_hover: 0x6FDA_D1FF,
+        ..Self::GRAY
+    };
+
+    /// The gray palette with amber buttons and amber links.
+    pub const GRAY_AMBER: Self = Self {
+        primary: 0xE0A4_58FF,
+        primary_hover: 0xEDB8_72FF,
+        primary_active: 0xC98B_3EFF,
+        accent: 0xE0A4_58FF,
+        accent_hover: 0xEDB8_72FF,
+        ..Self::GRAY
+    };
+
+    /// A dark palette on slate blue fills with the blues of Mocha, the palette of the pages and bars of nak.
+    pub const SLATE: Self = Self {
+        bg: 0x0D11_17FF,
+        card: 0x161B_22FF,
+        surface: 0x2126_2DFF,
+        surface_hover: 0x3036_3DFF,
+        surface_active: 0x424A_53FF,
+        border: 0x5760_6AFF,
+        text: 0xE6ED_F3FF,
+        text_muted: 0x8B94_9EFF,
+        ..Self::MOCHA
+    };
+
+    /// The color of `tone` in this palette, `text_muted` for `Tone::Neutral`.
     pub fn tone_color(&self, tone: Tone) -> u32 {
         match tone {
             Tone::Neutral => self.text_muted,
-            Tone::Info => self.primary,
+            Tone::Info => self.accent,
             Tone::Success => self.success,
             Tone::Warning => self.warning,
             Tone::Danger => self.danger,
@@ -4657,9 +4747,9 @@ pub enum ScrollAlign {
 /// The look of a button.
 #[derive(Copy, Clone)]
 pub enum Variant {
-    /// Filled with `Theme::primary`, for the main action.
+    /// Filled with `Palette::primary`, for the main action.
     Primary,
-    /// Filled with `Theme::surface` with a border.
+    /// Filled with `Palette::surface` with a border.
     Secondary,
     /// No fill until the pointer is over it.
     Ghost,
@@ -4676,18 +4766,18 @@ pub enum ButtonState {
     Success,
 }
 
-/// The color of a badge, a banner or a progress bar, picked by `Theme::tone_color`.
+/// The color of a badge, a banner or a progress bar, picked by `Palette::tone_color`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Tone {
-    /// `Theme::text_muted`.
+    /// `Palette::text_muted`.
     Neutral,
-    /// `Theme::primary`.
+    /// `Palette::accent`.
     Info,
-    /// `Theme::success`.
+    /// `Palette::success`.
     Success,
-    /// `Theme::warning`.
+    /// `Palette::warning`.
     Warning,
-    /// `Theme::danger`.
+    /// `Palette::danger`.
     Danger,
 }
 
@@ -4749,7 +4839,8 @@ pub const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
     blended
 }
 
-/// `rgba` with straight alpha, such as a color of `Theme`, with each color channel multiplied by the alpha and rounded.
+/// `rgba` with straight alpha, such as a color of `Palette`, with each color channel multiplied by the alpha and
+/// rounded.
 pub const fn premultiply(rgba: u32) -> u32 {
     let alpha = rgba & 0xFF;
     let mut premultiplied = alpha;
@@ -4762,7 +4853,8 @@ pub const fn premultiply(rgba: u32) -> u32 {
     premultiplied
 }
 
-/// `rgba` with straight alpha, such as a color of `Theme`, as the premultiplied `[R, G, B, A]` pixel `Ui::pixels` takes.
+/// `rgba` with straight alpha, such as a color of `Palette`, as the premultiplied `[R, G, B, A]` pixel `Ui::pixels`
+/// takes.
 pub const fn to_pixel(rgba: u32) -> [u8; 4] {
     premultiply(rgba).to_be_bytes()
 }
@@ -5258,17 +5350,19 @@ fn merge_weights(base_word: u32, grow: u16) -> u32 {
     word
 }
 
-const fn style_disabled_button(theme: &Theme, variant: Variant) -> Style {
+const fn style_disabled_button(palette: &Palette, variant: Variant) -> Style {
     let style = BUTTON_STYLE.id(DISABLED_ID);
     match variant {
         Variant::Primary => style
-            .bg(with_alpha(theme.primary, DISABLED_ALPHA))
-            .text_color(with_alpha(theme.on_primary, DISABLED_ALPHA)),
+            .bg(with_alpha(palette.primary, DISABLED_ALPHA))
+            .text_color(with_alpha(palette.on_primary, DISABLED_ALPHA)),
         Variant::Secondary => style
-            .bg(with_alpha(theme.surface, DISABLED_ALPHA))
-            .text_color(with_alpha(theme.text, DISABLED_ALPHA))
-            .border(with_alpha(theme.border, DISABLED_ALPHA), 1),
-        Variant::Ghost => style.bg(TRANSPARENT).text_color(with_alpha(theme.text, DISABLED_ALPHA)),
+            .bg(with_alpha(palette.surface, DISABLED_ALPHA))
+            .text_color(with_alpha(palette.text, DISABLED_ALPHA))
+            .border(with_alpha(palette.border, DISABLED_ALPHA), 1),
+        Variant::Ghost => style
+            .bg(TRANSPARENT)
+            .text_color(with_alpha(palette.text, DISABLED_ALPHA)),
     }
 }
 
@@ -5321,25 +5415,30 @@ const fn add_permille(current: u16, step: u16) -> u16 {
     }
 }
 
-const fn pick_toggle_colors(theme: &Theme, on: bool) -> [u32; 4] {
+const fn pick_toggle_colors(palette: &Palette, on: bool) -> [u32; 4] {
     if on {
         [
-            theme.primary,
-            theme.on_primary,
-            theme.primary_hover,
-            theme.primary_active,
+            palette.primary,
+            palette.on_primary,
+            palette.primary_hover,
+            palette.primary_active,
         ]
     } else {
-        [theme.surface_hover, theme.text, theme.surface_active, theme.border]
+        [
+            palette.surface_hover,
+            palette.text,
+            palette.surface_active,
+            palette.border,
+        ]
     }
 }
 
-const fn pick_disabled_toggle_colors(theme: &Theme, on: bool) -> [u32; 3] {
-    let [track_bg, knob_bg, _, _] = pick_toggle_colors(theme, on);
+const fn pick_disabled_toggle_colors(palette: &Palette, on: bool) -> [u32; 3] {
+    let [track_bg, knob_bg, _, _] = pick_toggle_colors(palette, on);
     [
         with_alpha(track_bg, DISABLED_ALPHA),
         with_alpha(knob_bg, DISABLED_ALPHA),
-        with_alpha(theme.text_muted, DISABLED_ALPHA),
+        with_alpha(palette.text_muted, DISABLED_ALPHA),
     ]
 }
 
@@ -6170,10 +6269,28 @@ mod tests {
         ui.link(id("plain"), body, "Plain");
         let [target, plain, ..] = ui.sink.elements;
         assert_eq!((target.font_size, target.text_color), (16 | FONT_UNDERLINE, 7));
-        assert_eq!(
-            (plain.font_size, plain.text_color),
-            (16 | FONT_UNDERLINE, ui.theme.primary)
-        );
+        assert_eq!(plain.font_size, 16 | FONT_UNDERLINE);
+    }
+
+    // Catches a link that takes the fill of a button for its text, at rest or under the pointer, which reads as plain
+    // text in a palette with white buttons, and a primary button filled with the color of a link
+    #[test]
+    fn a_link_with_no_color_set_takes_the_accent_and_a_primary_button_the_primary_of_its_palette() {
+        const TWO_HUES: Palette = Palette {
+            primary: 1,
+            primary_hover: 0x1111_1111,
+            accent: 2,
+            accent_hover: 0x2222_2222,
+            ..Palette::GRAY
+        };
+        let mut ui = Ui::new(TableSink::new(), &FrameContext::default());
+        ui.palette = &TWO_HUES;
+        ui.link(id("link"), Style::new(), "Link");
+        let paints = ui.sink.table;
+        assert!(paints.contains(&TWO_HUES.accent_hover) && !paints.contains(&TWO_HUES.primary_hover));
+        ui.button(id("button"), "Button", Variant::Primary);
+        let [link, button, ..] = ui.sink.elements;
+        assert_eq!([link.text_color, button.bg_color], [TWO_HUES.accent, TWO_HUES.primary]);
     }
 
     // Catches a picture by path whose record does not find room, which Pass 0 would read as an encoded file made of the

@@ -687,7 +687,7 @@ fn count_update_dots(shell: &mut Shell, buffers: &mut FrameBuffers) -> [usize; 2
     buffers.draw(shell);
     let solver = &shell.shell_solver;
     let dots: Vec<NodeRect> = (0..solver.elements().len())
-        .filter(|&index| solver.elements()[index].bg_color == Theme::MOCHA.warning)
+        .filter(|&index| solver.elements()[index].bg_color == HOST_PALETTE.warning)
         .map(|index| solver.node_rect(index))
         .collect();
     let counts = [MENU, OPEN_UPDATES].map(|id| {

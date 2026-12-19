@@ -14,21 +14,23 @@
 #define NAK_MAIN(align)  ((uint32_t)(align) << NAK_MAIN_ALIGN_SHIFT)
 #define NAK_CROSS(align) ((uint32_t)(align) << NAK_CROSS_ALIGN_SHIFT)
 
-#define NAK_THEME_MOCHA_BG             0x11111BFFu
-#define NAK_THEME_MOCHA_CARD           0x181825FFu
-#define NAK_THEME_MOCHA_SURFACE        0x1E1E2EFFu
-#define NAK_THEME_MOCHA_SURFACE_HOVER  0x313244FFu
-#define NAK_THEME_MOCHA_SURFACE_ACTIVE 0x45475AFFu
-#define NAK_THEME_MOCHA_BORDER         0x585B70FFu
-#define NAK_THEME_MOCHA_TEXT           0xCDD6F4FFu
-#define NAK_THEME_MOCHA_TEXT_MUTED     0xA6ADC8FFu
-#define NAK_THEME_MOCHA_PRIMARY        0x89B4FAFFu
-#define NAK_THEME_MOCHA_PRIMARY_HOVER  0xB4BEFEFFu
-#define NAK_THEME_MOCHA_PRIMARY_ACTIVE 0x74C7ECFFu
-#define NAK_THEME_MOCHA_ON_PRIMARY     0x11111BFFu
-#define NAK_THEME_MOCHA_SUCCESS        0xA6E3A1FFu
-#define NAK_THEME_MOCHA_WARNING        0xF9E2AFFFu
-#define NAK_THEME_MOCHA_DANGER         0xF38BA8FFu
+#define NAK_PALETTE_MOCHA_BG             0x11111BFFu
+#define NAK_PALETTE_MOCHA_CARD           0x181825FFu
+#define NAK_PALETTE_MOCHA_SURFACE        0x1E1E2EFFu
+#define NAK_PALETTE_MOCHA_SURFACE_HOVER  0x313244FFu
+#define NAK_PALETTE_MOCHA_SURFACE_ACTIVE 0x45475AFFu
+#define NAK_PALETTE_MOCHA_BORDER         0x585B70FFu
+#define NAK_PALETTE_MOCHA_TEXT           0xCDD6F4FFu
+#define NAK_PALETTE_MOCHA_TEXT_MUTED     0xA6ADC8FFu
+#define NAK_PALETTE_MOCHA_PRIMARY        0x89B4FAFFu
+#define NAK_PALETTE_MOCHA_PRIMARY_HOVER  0xB4BEFEFFu
+#define NAK_PALETTE_MOCHA_PRIMARY_ACTIVE 0x74C7ECFFu
+#define NAK_PALETTE_MOCHA_ON_PRIMARY     0x11111BFFu
+#define NAK_PALETTE_MOCHA_ACCENT         0x89B4FAFFu
+#define NAK_PALETTE_MOCHA_ACCENT_HOVER   0xB4BEFEFFu
+#define NAK_PALETTE_MOCHA_SUCCESS        0xA6E3A1FFu
+#define NAK_PALETTE_MOCHA_WARNING        0xF9E2AFFFu
+#define NAK_PALETTE_MOCHA_DANGER         0xF38BA8FFu
 
 #define NAK_CONTAINER_MODE_MASK          15u
 #define NAK_CONTAINER_COL                0u
@@ -1255,16 +1257,16 @@ static inline void nak_ui_button(NakUi *ui, uint64_t id, const char *label) {
             uint32_t record[1] = {(uint32_t)NAK_CURSOR_NOT_ALLOWED << NAK_EXT_CURSOR_SHIFT};
             ui->disabled_cursor = nak_ui_write_ext(ui, record, 1);
         }
-        element.bg_color = nak_with_alpha(NAK_THEME_MOCHA_PRIMARY, 0x60);
-        element.text_color = nak_with_alpha(NAK_THEME_MOCHA_ON_PRIMARY, 0x60);
+        element.bg_color = nak_with_alpha(NAK_PALETTE_MOCHA_PRIMARY, 0x60);
+        element.text_color = nak_with_alpha(NAK_PALETTE_MOCHA_ON_PRIMARY, 0x60);
         element.ext_index = ui->disabled_cursor;
     } else {
         if (ui->button_paint == 0) {
             ui->button_paint =
-                nak_ui_write_bg_paint(ui, NAK_THEME_MOCHA_PRIMARY_HOVER, NAK_THEME_MOCHA_PRIMARY_ACTIVE);
+                nak_ui_write_bg_paint(ui, NAK_PALETTE_MOCHA_PRIMARY_HOVER, NAK_PALETTE_MOCHA_PRIMARY_ACTIVE);
         }
-        element.bg_color = NAK_THEME_MOCHA_PRIMARY;
-        element.text_color = NAK_THEME_MOCHA_ON_PRIMARY;
+        element.bg_color = NAK_PALETTE_MOCHA_PRIMARY;
+        element.text_color = NAK_PALETTE_MOCHA_ON_PRIMARY;
         element.ext_index = ui->button_paint;
         element.a11y_flags = id == 0 ? 0 : NAK_A11Y_TAKES_POINTER;
     }

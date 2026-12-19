@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::MAIN_SEPARATOR;
 
+use nak_abi::event::ENV_HIGH_CONTRAST;
 use nak_abi::rotation::LOCAL_VIEWER_KEY;
 use nak_abi::wire::TRANSPORT_ERR_NO_NETWORK_ORIGIN;
 
@@ -328,6 +329,50 @@ fn a_bare_name_of_a_document_in_the_bar_gives_its_two_forms_and_keeps_the_text_t
     shell.open_address(1280, 800);
     wait_for_text(&mut shell, &mut FrameBuffers::new(), "the notes");
     assert!(shell.tab().open_error.is_none() && shell.address_edit().is_none());
+}
+
+// Catches a viewer that draws every page in one palette, a dark setting that gives a light page, a high contrast
+// setting that brings the text closer to the page, and an open page that keeps its palette when the settings change
+#[test]
+fn a_document_takes_the_dark_and_the_high_contrast_settings_at_its_opening_and_at_a_change() {
+    let dir = TempDir::create("shell-document-palette");
+    let path = dir.path.join("a.md");
+    fs::write(&path, "page a").unwrap();
+    let with_flags = |env_flags| HostEnvironment {
+        env_flags,
+        ..HostEnvironment::default()
+    };
+    // The page and its text, each as the sum of its three channels
+    let read_lightness = |shell: &Shell| {
+        let view = shell.view(0);
+        let solver = view.solver();
+        let text = (0..solver.elements().len()).find(|&index| solver.element_text(index) == "page a");
+        let text_color = solver.elements()[text.unwrap()].text_color;
+        [view.background_color().unwrap(), text_color].map(|rgba| {
+            let [red, green, blue, _] = rgba.to_be_bytes().map(i32::from);
+            red + green + blue
+        })
+    };
+    let mut buffers = FrameBuffers::new();
+    let mut shells = [0, ENV_DARK, ENV_HIGH_CONTRAST, ENV_DARK | ENV_HIGH_CONTRAST].map(|env_flags| {
+        let mut shell = Shell::open_local(|net| View::open_local(&path, ROOT_ROUTE, net)).unwrap();
+        shell.update_environment(with_flags(env_flags));
+        shell.render_opening_frame(1280, 800);
+        wait_for_text(&mut shell, &mut buffers, "page a");
+        shell
+    });
+    let [light, dark, light_contrast, dark_contrast] = shells.each_ref().map(read_lightness);
+    let distance = |[page, text]: [i32; 2]| page - text;
+    assert!(distance(light) > 0 && distance(dark) < 0);
+    assert!(distance(light_contrast) > distance(light));
+    assert!(distance(dark_contrast) < distance(dark));
+
+    let shell = &mut shells[0];
+    assert!(shell.update_environment(with_flags(ENV_DARK | ENV_HIGH_CONTRAST)));
+    buffers.draw(shell);
+    wait_for_arrivals(shell);
+    buffers.draw(shell);
+    assert_eq!(read_lightness(shell), dark_contrast);
 }
 
 pub(super) fn open_document(path: &Path) -> Shell {

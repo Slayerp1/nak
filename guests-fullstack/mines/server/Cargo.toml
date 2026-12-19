@@ -1,0 +1,21 @@
+[package]
+name = "mines-server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT-0"
+publish = false
+
+[[bin]]
+name = "mines-server"
+path = "src/main.rs"
+
+[dependencies]
+getrandom = { version = "0.3.4", default-features = false }
+nakd = { path = "../../../nakd" }
+rusqlite = { version = "0.42", features = ["bundled"] }
+
+[profile.release]
+opt-level = 3
+panic = "unwind"
+
+[workspace]

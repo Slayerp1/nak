@@ -85,18 +85,21 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::NAK_FILE_SUFFIX;
 use nak_ui::{Style, id, item_id, item_index};
-use shortcuts::{ShellAction, find_shortcut_action, is_letter_key};
+use shortcuts::{ShellAction, find_shortcut_action, find_shortcut_label, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
 use tab::{OpenError, Tab};
 use ui::{
     ADDRESS_ID_NAME, BANNER_UPDATES_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip,
-    BarTips, COPY_KEY, CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip, DEVTOOLS,
-    DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS, KEY_ID_NAME,
-    KEY_PANEL, MENU, MENU_DEVTOOLS, NEW_TAB, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS,
-    OPEN_SHORTCUTS, OPEN_UPDATES, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME,
-    SPINNER_DOTS, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border,
-    write_address_preview, write_autoscroll_ring, write_capture_pill, write_cells, write_cut_tooltip, write_dividers,
-    write_loading_pill, write_viewport_size, write_window_bar,
+    BarTips, CONTEXT_MENU_PANEL, COPY_KEY, CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip,
+    DEVTOOLS, DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS,
+    ITEM_BACK, ITEM_CLOSE_LEFT, ITEM_CLOSE_OTHERS, ITEM_CLOSE_RIGHT, ITEM_CLOSE_TAB, ITEM_COPY, ITEM_COPY_LINK,
+    ITEM_CUT, ITEM_FORWARD, ITEM_NEW_TAB, ITEM_OPEN_LINK_TAB, ITEM_OPEN_LINK_VIEW, ITEM_ORIGIN_KEY, ITEM_PASTE,
+    ITEM_PASTE_AND_GO, ITEM_REDO, ITEM_RELOAD, ITEM_RELOAD_TAB, ITEM_SELECT_ALL, ITEM_UNDO, KEY_ID_NAME, KEY_PANEL,
+    MENU, MENU_DEVTOOLS, MENU_LINE, MenuEntry, NEW_TAB, NEW_TAB_BESIDE, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS,
+    OPEN_SETTINGS, OPEN_SHORTCUTS, OPEN_UPDATES, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME,
+    SEARCH_ID_NAME, SPINNER_DOTS, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME,
+    write_active_border, write_address_preview, write_autoscroll_ring, write_capture_pill, write_cells,
+    write_context_menu, write_cut_tooltip, write_dividers, write_loading_pill, write_viewport_size, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -1098,7 +1101,7 @@ impl Shell {
     }
 
     #[cfg(feature = "e2e-test")]
-    pub fn write_window_line_for_test(&self, window_w: u32, window_h: u32, taskbar_id: &str, relaunch: &str) {
+    pub fn write_status_lines_for_test(&self, window_w: u32, window_h: u32, taskbar_id: &str, relaunch: &str) {
         let mut title = String::new();
         self.write_window_title(&mut title);
         let rect = self.calculate_view_rects()[self.tab().active_view];
@@ -1114,6 +1117,40 @@ impl Shell {
             rect.min_y,
             rect.max_x,
             rect.max_y,
+        ));
+        let solver = self.active_view().solver();
+        let mut menus = String::new();
+        let mut targets = String::new();
+        let mut fields = String::new();
+        for index in 0..solver.count_solved_nodes().min(solver.elements().len()) {
+            let element = &solver.elements()[index];
+            let clip = solver.node_clip(index);
+            if clip.is_empty() {
+                continue;
+            }
+            if solver.is_context_menu_layer(index) {
+                let menu = solver.node_rect(index);
+                let [x, y, w, h] = [menu.x, menu.y, menu.w, menu.h];
+                menus.push_str(&format!("{:x}@{x},{y},{},{};", element.id, x + w, y + h));
+            } else if element.a11y_flags & nak_abi::element::A11Y_TAKES_RIGHT_CLICK != 0 {
+                let [x, y, end_x, end_y] = [clip.min_x, clip.min_y, clip.max_x, clip.max_y];
+                targets.push_str(&format!("{:x}@{x},{y},{end_x},{end_y};", element.id));
+            } else if element.id != 0 && solver.find_text_input(element.id).is_some() {
+                let [x, y, end_x, end_y] = [clip.min_x, clip.min_y, clip.max_x, clip.max_y];
+                fields.push_str(&format!("{:x}@{x},{y},{end_x},{end_y};", element.id));
+            }
+        }
+        let shell = &self.shell_solver;
+        let mut items = String::new();
+        for index in 0..shell.count_solved_nodes().min(shell.elements().len()) {
+            let clip = shell.node_clip(index);
+            if shell.elements()[index].id != 0 && !clip.is_empty() && shell.is_context_menu_item(index) {
+                let [x, y, end_x, end_y] = [clip.min_x, clip.min_y, clip.max_x, clip.max_y];
+                items.push_str(&format!("{:x}@{x},{y},{end_x},{end_y};", shell.elements()[index].id));
+            }
+        }
+        crate::e2e::write_menu_line(format!(
+            "menus={menus}|targets={targets}|fields={fields}|items={items}\n"
         ));
     }
 
@@ -1286,8 +1323,10 @@ impl Shell {
         if let Some(index) = pressed_index.filter(|_| is_pressed && clears) {
             self.view_mut(index).clear_scroll_target();
         }
+        // @INVARIANT A right release drops the right pressed id before the capture or an autoscroll takes the release
+        let released_right = button == MouseButton::Right && !is_pressed && self.release_right_pressed_ids();
         if let Some(index) = capture_index {
-            return self.send_pointer_button(index, button, is_pressed);
+            return self.send_pointer_button(index, button, is_pressed) || released_right;
         }
         let tooltips_hid = is_pressed && self.silence_tooltips();
         if !is_pressed {
@@ -1301,7 +1340,7 @@ impl Shell {
         }) = self.mode
         {
             let ends = is_pressed || (button == MouseButton::Middle && moved_past_deadzone);
-            return (ends && self.end_autoscroll()) || was_pressed;
+            return (ends && self.end_autoscroll()) || was_pressed || released_right;
         }
         if is_pressed && button != MouseButton::Left {
             self.clicks = None;
@@ -1328,14 +1367,23 @@ impl Shell {
                 acted || dismissed
             }
             (MouseButton::Middle, false) => self.release_link(button, window_w, window_h),
+            (MouseButton::Right, false) => released_right,
             (MouseButton::Right, true) => {
                 let shell_hot_id = self.find_shell_hot_id();
                 let dismissed = self.dismiss_on_press(shell_hot_id);
+                if let Some(tab) = self.find_tab_by_id(shell_hot_id) {
+                    self.open_tab_menu(tab);
+                    return true;
+                }
+                if let Some(index) = self.find_view_index(ADDRESS_ID_NAME, shell_hot_id) {
+                    self.open_address_menu(index);
+                    return true;
+                }
                 if let Some(index) = self.find_stopped_view_under_pointer(shell_hot_id) {
-                    let is_activated = index != self.tab().active_view;
                     self.activate_view(index);
-                    self.input.pending_shell_change |= is_activated;
-                    return is_activated || dismissed || tooltips_hid;
+                    let pointer = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+                    self.open_nak_menu(index, pointer, MenuOpening::Press);
+                    return true;
                 }
                 let index = self.find_pointer_view(shell_hot_id);
                 let acted = index.is_some_and(|index| {
@@ -1351,13 +1399,14 @@ impl Shell {
                     let hot_index = self.view(index).solver().find_hot_index(pointer_x, pointer_y);
                     let delivers = self.dismiss_layers_on_press(index, hot_index);
                     let has_dismissed = !had_events && self.view(index).has_unsent_events();
-                    let sent = delivers && self.send_pointer_button(index, button, true);
+                    let sent = delivers && self.press_right_button(index);
                     sent || has_dismissed || is_activated
                 });
                 acted || dismissed
             }
             (MouseButton::Back | MouseButton::Forward, true) => {
                 let index = self.tab().active_view;
+                self.close_page_menu(index);
                 let navigation = if button == MouseButton::Back {
                     Navigation::Back
                 } else {
@@ -1375,7 +1424,11 @@ impl Shell {
         self.clicks = None;
         self.wheel_latch = None;
         let tooltips_hid = self.silence_tooltips();
-        let was_pressed = self.release_pressed_ids() || tooltips_hid;
+        let mut closed_menu = false;
+        for index in 0..self.tab().views.len() {
+            closed_menu |= self.close_context_menu_by_host(index);
+        }
+        let was_pressed = self.release_pressed_ids() | self.release_right_pressed_ids() || tooltips_hid || closed_menu;
         // Cancel guest pointer buttons before ending Drag::Guest so POINTER_ACTION_CANCEL wakes the guest
         let released_keys = self.release_guest_input();
         let ended_drag = self.end_drag();
@@ -1731,9 +1784,7 @@ impl Shell {
     fn route_key_press(&mut self, event: &KeyEvent, [window_w, window_h]: [u32; 2], skips_shortcuts: bool) -> bool {
         let is_shortcut = self.modifiers.control_key() && !self.modifiers.alt_key();
         if !event.repeat && is_shortcut && is_letter_key(event, "c", KeyCode::KeyC) {
-            if let Some(text) = self.collect_text_to_copy() {
-                write_clipboard(&text);
-            }
+            self.copy_selected_text();
             return false;
         }
         if !event.repeat && is_shortcut && is_letter_key(event, "a", KeyCode::KeyA) {
@@ -1816,6 +1867,9 @@ impl Shell {
                 }
                 _ => {}
             }
+        }
+        if let Some(handled) = self.apply_context_menu_key(&event.logical_key, event.repeat) {
+            return handled;
         }
         if let Some(handled) = self.apply_focused_control_key(
             event.physical_key,
@@ -2930,6 +2984,9 @@ impl Shell {
     }
 
     fn apply_shell_action(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
+        if self.apply_menu_item(id, window_w, window_h) {
+            return true;
+        }
         let key_view = self.find_view_index(KEY_ID_NAME, id);
         if ![MENU, COPY_KEY, KEY_PANEL].contains(&id) && key_view.is_none() {
             self.close_popover();
@@ -2971,10 +3028,8 @@ impl Shell {
                 };
                 self.open_tab(Ok(settings), window_w, window_h);
             }
-            NEW_TAB => {
-                self.open_tab(Ok(View::from_page(HostPage::Home)), window_w, window_h);
-                self.focus_address();
-            }
+            NEW_TAB => self.open_home_tab(self.tabs.len(), window_w, window_h),
+            NEW_TAB_BESIDE => self.open_home_tab(self.active + 1, window_w, window_h),
             NEW_VIEW => self.open_new_view(window_w, window_h),
             SPLIT => self.cycle_split(false),
             PREVIOUS_SPLIT => self.cycle_split(true),
@@ -3189,6 +3244,13 @@ impl Shell {
         let bar_height = self.bar_height();
         let menu_visible = matches!(self.open_popover, Some(ShellPopover::Menu));
         let popover = self.open_popover.as_ref();
+        let (tab_menu, context_menu) = match popover {
+            Some(ShellPopover::Context(menu)) => match menu.place {
+                MenuPlace::Tab(serial) => (Some((serial, menu.items.as_slice())), None),
+                MenuPlace::Page { .. } | MenuPlace::Address => (None, Some(menu.items.as_slice())),
+            },
+            _ => (None, None),
+        };
         let mut tooltips = BarTips {
             shown_id: self.shell_tooltips.shown().map(|tooltip| tooltip.id),
             anchors: mem::take(&mut self.bar_tooltips),
@@ -3217,6 +3279,7 @@ impl Shell {
                     has_settings_warning,
                     has_update_dot,
                     menu_visible,
+                    tab_menu,
                     shows_tab_dots,
                     &mut tooltips,
                     scale_permille,
@@ -3248,6 +3311,9 @@ impl Shell {
             }
             if let Some(preview) = address_preview {
                 write_address_preview(ui, preview, scale_permille);
+            }
+            if let Some(items) = context_menu {
+                write_context_menu(ui, items);
             }
             if let Some(inspected) = inspected
                 && pointer_view == Some(inspected.view_index)
@@ -3528,19 +3594,21 @@ impl Shell {
                 .map_err(OpenError::from),
         };
         match opened {
-            Ok(view) if in_new_view => {
-                if let Some(index) = self.tab_mut().add_view() {
-                    self.load_into_view(index, Ok(view), HistoryWrite::Clear, window_w, window_h);
-                    self.activate_view(index);
-                    self.revealed_view = self.find_reveal_zone_view();
-                }
-            }
+            Ok(view) if in_new_view => self.show_in_new_view(view, window_w, window_h),
             Ok(view) => {
                 self.close_address_edit();
                 self.tab_mut().open_error = None;
                 self.open_tab(Ok(view), window_w, window_h);
             }
             Err(error) => self.tab_mut().open_error = Some(error),
+        }
+    }
+
+    fn show_in_new_view(&mut self, view: View, window_w: u32, window_h: u32) {
+        if let Some(index) = self.tab_mut().add_view() {
+            self.load_into_view(index, Ok(view), HistoryWrite::Clear, window_w, window_h);
+            self.activate_view(index);
+            self.revealed_view = self.find_reveal_zone_view();
         }
     }
 
@@ -3689,9 +3757,15 @@ impl Shell {
                 self.apply_pin_failure_action(index, action, window_w, window_h);
                 return;
             }
+            let view = self.view(index);
+            let hot_index = view.find_hot_index(pointer_x, pointer_y).map(|hot| hot as usize);
+            let presses_menu_item = hot_index.is_some_and(|hot| view.solver().is_context_menu_item(hot));
             // @INVARIANT A link of the Host takes the press ahead of a drag and a selection and does not give the guest a
             // `clicked_id`, and a link of the guest keeps its press without a selection beside it
             if let Some(press) = self.find_link_press(index, MouseButton::Left) {
+                if presses_menu_item {
+                    self.close_context_menu_by_host(index);
+                }
                 self.focus_field(index, 0);
                 let focus_id = self.find_press_focus(index, press.id);
                 let view = self.view_mut(index);
@@ -3702,8 +3776,7 @@ impl Shell {
                 return;
             }
             let view = self.view(index);
-            let presses_link = (view.find_hot_index(pointer_x, pointer_y))
-                .is_some_and(|hot| view.solver().elements()[hot as usize].role == ROLE_LINK);
+            let presses_link = hot_index.is_some_and(|hot| view.solver().elements()[hot].role == ROLE_LINK);
             let drag_cursor = self
                 .view(index)
                 .is_drag_capture_at(pointer_x, pointer_y)
@@ -3711,6 +3784,9 @@ impl Shell {
             let view = self.view_mut(index);
             view.input.pending_click = Some(clicked_id);
             view.input.pressed_id = clicked_id;
+            if presses_menu_item {
+                view.close_context_menu();
+            }
             let focused_id = view.input.field_edit.as_ref().map_or(0, |field| field.id);
             if focused_id != clicked_id {
                 self.focus_pressed_field(index, clicked_id);
@@ -3955,11 +4031,391 @@ impl Shell {
         was_pressed
     }
 
+    fn release_right_pressed_ids(&mut self) -> bool {
+        let mut was_pressed = false;
+        for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
+            was_pressed |= mem::take(&mut view.input.queue.right_click.right_pressed_id) != 0;
+        }
+        was_pressed
+    }
+
+    // A close by the Host queues no event, so the frame that tells the guest runs as a click without an id
+    fn close_context_menu_by_host(&mut self, index: usize) -> bool {
+        let view = self.view_mut(index);
+        let was_open = view.close_context_menu();
+        if was_open {
+            view.input.pending_click.get_or_insert(0);
+        }
+        was_open
+    }
+
+    fn press_right_button(&mut self, index: usize) -> bool {
+        let view_rect = self.calculate_view_rects()[index];
+        let pointer = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        self.close_context_menu_by_host(index);
+        let is_shifted = self.modifiers.shift_key();
+        let view = self.view(index);
+        let start = (view.solver().find_right_click_start(pointer[0], pointer[1]))
+            .filter(|_| !is_shifted && view.accepts_guest_input());
+        let id = start.map_or(0, |start| view.solver().find_right_click_id(start));
+        if id == 0 {
+            self.open_nak_menu(index, pointer, MenuOpening::Press);
+        } else {
+            let point = [pointer[0] - view_rect.min_x, pointer[1] - view_rect.min_y];
+            self.view_mut(index).open_context_menu(id, point, true);
+        }
+        if !is_shifted {
+            self.send_pointer_button(index, MouseButton::Right, true);
+        }
+        true
+    }
+
+    fn press_context_menu_key(&mut self) -> bool {
+        let index = self.tab().active_view;
+        self.wait_for_job_out(index);
+        self.solve_view_hit_test(index);
+        let view_rect = self.calculate_view_rects()[index];
+        let view = self.view(index);
+        let solver = view.solver();
+        let focus_id = view.focused_id();
+        let focus = (focus_id != 0).then(|| solver.find_focusable_index(focus_id)).flatten();
+        let has_field = view.input.field_edit.is_some();
+        let caret = solver.caret_rect().filter(|_| has_field);
+        let shown = focus
+            .map(|focus| {
+                let clip = solver.node_clip(focus);
+                let caret = caret
+                    .map(|caret| caret.intersect(clip))
+                    .filter(|caret| !caret.is_empty());
+                (focus, caret.unwrap_or(clip))
+            })
+            .filter(|(_, clip)| !clip.is_empty());
+        let at = shown.map_or([view_rect.min_x, view_rect.min_y], |(_, clip)| [clip.min_x, clip.max_y]);
+        let id = shown.map_or(0, |(focus, _)| solver.find_right_click_id(focus));
+        self.close_context_menu_by_host(index);
+        if id == 0 {
+            self.open_nak_menu(index, at, MenuOpening::Key);
+        } else {
+            let point = [at[0] - view_rect.min_x, at[1] - view_rect.min_y];
+            self.view_mut(index).open_context_menu(id, point, false);
+        }
+        true
+    }
+
+    // A press targets the field under it, which takes the focus, or else the page, so a field focused before keeps the
+    // focus. The point is in the device pixels of the window.
+    fn open_nak_menu(&mut self, index: usize, at: [i32; 2], opening: MenuOpening) {
+        let view = self.view(index);
+        let (field, link) = match opening {
+            _ if view.is_stopped() => (0, None),
+            MenuOpening::Press => {
+                let solver = view.solver();
+                let field = (solver.find_hot_index(at[0], at[1]))
+                    .map(|hot| solver.elements()[hot].id)
+                    .filter(|&id| id != 0 && solver.find_text_input(id).is_some())
+                    .unwrap_or(0);
+                let link = self.find_link_press(index, MouseButton::Right);
+                (field, link.map(|press| self.resolve_link(index, &press.target)))
+            }
+            MenuOpening::Key => (view.input.field_edit.as_ref().map_or(0, |field| field.id), None),
+        };
+        if field != 0 {
+            self.focus_field(index, field);
+        }
+        let items = self.collect_page_items(index, field, link.as_ref());
+        let view_serial = self.view(index).serial();
+        self.open_context_menu(
+            MenuPlace::Page {
+                view_serial,
+                field,
+                link,
+            },
+            items,
+            at,
+        );
+    }
+
+    fn open_tab_menu(&mut self, tab: usize) {
+        let items = self.collect_tab_items(tab);
+        let place = MenuPlace::Tab(self.tabs[tab].serial);
+        self.open_popover = Some(ShellPopover::Context(ContextMenu { place, items }));
+        self.input.pending_shell_change = true;
+    }
+
+    // A press on the bar of another View or on a bar out of its edit starts the edit with the whole address selected, as
+    // a left press does, and a bar in its edit keeps its selection
+    fn open_address_menu(&mut self, index: usize) {
+        if index != self.tab().active_view || self.address_edit().is_none() {
+            self.activate_view(index);
+            self.focus_address();
+        }
+        let items = self
+            .address_edit()
+            .map(|edit| collect_edit_items(edit, true))
+            .unwrap_or_default();
+        let at = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        self.open_context_menu(MenuPlace::Address, items, at);
+    }
+
+    // The point is in the device pixels of the window
+    fn open_context_menu(&mut self, place: MenuPlace, items: Vec<MenuEntry>, point: [i32; 2]) {
+        self.shell_solver.set_context_menu_point(Some(point));
+        self.open_popover = Some(ShellPopover::Context(ContextMenu { place, items }));
+        self.input.pending_shell_change = true;
+    }
+
+    fn close_nak_menu_if(&mut self, is_target: impl Fn(&MenuPlace) -> bool) {
+        if let Some(ShellPopover::Context(menu)) = &self.open_popover
+            && is_target(&menu.place)
+        {
+            self.close_popover();
+        }
+    }
+
+    fn close_page_menu(&mut self, index: usize) {
+        let serial = self.view(index).serial();
+        self.close_nak_menu_if(|place| matches!(place, MenuPlace::Page { view_serial, .. } if *view_serial == serial));
+    }
+
+    fn collect_tab_items(&self, tab: usize) -> Vec<MenuEntry> {
+        let count = self.tabs.len();
+        let with_keys = |entry: MenuEntry, action| MenuEntry {
+            shortcut: find_shortcut_label(action).unwrap_or_default(),
+            ..entry
+        };
+        vec![
+            with_keys(MenuEntry::new(ITEM_NEW_TAB, "New tab", true), ShellAction::NewTab),
+            MenuEntry::new(ITEM_RELOAD_TAB, "Reload", true),
+            MENU_LINE,
+            with_keys(MenuEntry::new(ITEM_CLOSE_TAB, "Close", true), ShellAction::CloseTab),
+            MenuEntry::new(ITEM_CLOSE_OTHERS, "Close others", count > 1),
+            MenuEntry::new(ITEM_CLOSE_LEFT, "Close left", tab > 0),
+            MenuEntry::new(ITEM_CLOSE_RIGHT, "Close right", tab + 1 < count),
+        ]
+    }
+
+    fn collect_page_items(
+        &self,
+        index: usize,
+        field: u64,
+        link: Option<&Result<ResolvedTarget, String>>,
+    ) -> Vec<MenuEntry> {
+        let view = self.view(index);
+        let is_running = !view.is_stopped();
+        let edit = (view.input.field_edit.as_ref())
+            .filter(|edit| field != 0 && edit.id == field)
+            .map(|field| &field.edit);
+        let mut items = edit.map(|edit| collect_edit_items(edit, false)).unwrap_or_default();
+        if is_running && edit.is_none() && self.collect_page_selection(index).is_some() {
+            items.push(MenuEntry::new(ITEM_COPY, "Copy", true));
+        }
+        if let Some(target) = link.filter(|_| is_running) {
+            let resolved = target.as_ref().ok();
+            let has_room = self.tab().views.len() < MAX_VIEWS && !self.is_app_mode;
+            let opens_tab = matches!(resolved, Some(ResolvedTarget::External(_))) || !self.is_app_mode;
+            if !items.is_empty() {
+                items.push(MENU_LINE);
+            }
+            items.extend([
+                MenuEntry::new(ITEM_OPEN_LINK_TAB, "Open in new tab", resolved.is_some() && opens_tab),
+                MenuEntry::new(ITEM_OPEN_LINK_VIEW, "Open in new view", resolved.is_some() && has_room),
+                MenuEntry::new(ITEM_COPY_LINK, "Copy link", resolved.is_some()),
+            ]);
+        }
+        if !items.is_empty() {
+            items.push(MENU_LINE);
+        }
+        items.extend([
+            MenuEntry::new(ITEM_BACK, "Back", view.can_step(-1)),
+            MenuEntry::new(ITEM_FORWARD, "Forward", view.can_step(1)),
+            MenuEntry::new(ITEM_RELOAD, "Reload", true),
+        ]);
+        let selects_page = is_running && edit.is_none();
+        let shows_key = is_running && view.shown_key().is_some();
+        if selects_page || shows_key {
+            items.push(MENU_LINE);
+        }
+        if selects_page {
+            items.push(MenuEntry::new(ITEM_SELECT_ALL, "Select all", true));
+        }
+        if shows_key {
+            items.push(MenuEntry::new(ITEM_ORIGIN_KEY, "Origin & key...", !self.is_app_mode));
+        }
+        items
+    }
+
+    fn collect_page_selection(&self, index: usize) -> Option<String> {
+        let view = self.view(index);
+        view.solver().collect_selected_text(view.input.selection?)
+    }
+
+    fn resolve_link(&self, index: usize, target: &Result<String, TargetError>) -> Result<ResolvedTarget, String> {
+        let base = self.view(index).find_link_base();
+        let base = base.as_ref().map(|(address, slug)| (&**address, *slug));
+        match target {
+            Err(reason) => Err(format!("the link was not followed, {reason}")),
+            Ok(text) => resolve_target(base, text),
+        }
+    }
+
+    // The menu closes before its item acts, so the action checks its rule again
+    fn apply_menu_item(&mut self, id: u64, window_w: u32, window_h: u32) -> bool {
+        let is_item = matches!(&self.open_popover, Some(ShellPopover::Context(menu))
+            if menu.items.iter().any(|entry| entry.id == id));
+        let Some(ShellPopover::Context(menu)) = self.open_popover.take_if(|_| is_item) else {
+            return false;
+        };
+        self.shell_solver.set_context_menu_point(None);
+        self.input.pending_shell_change = true;
+        match menu.place {
+            MenuPlace::Tab(serial) => {
+                if let Some(tab) = self.tabs.iter().position(|tab| tab.serial == serial) {
+                    self.apply_tab_item(id, tab, window_w, window_h);
+                }
+            }
+            MenuPlace::Page {
+                view_serial,
+                field,
+                link,
+            } => {
+                if let Some(index) = self.tab().views.iter().position(|view| view.serial() == view_serial) {
+                    self.apply_page_item(id, index, field, link, [window_w, window_h]);
+                }
+            }
+            MenuPlace::Address => self.apply_text_item(id, window_w, window_h),
+        }
+        true
+    }
+
+    fn apply_tab_item(&mut self, id: u64, tab: usize, window_w: u32, window_h: u32) {
+        match id {
+            ITEM_NEW_TAB => self.open_home_tab(tab + 1, window_w, window_h),
+            ITEM_RELOAD_TAB => self.reload_tab(tab, window_w, window_h),
+            ITEM_CLOSE_TAB => self.close_tab_at(tab),
+            ITEM_CLOSE_OTHERS => self.close_tabs_beside(|at| at != tab),
+            ITEM_CLOSE_LEFT => self.close_tabs_beside(|at| at < tab),
+            ITEM_CLOSE_RIGHT => self.close_tabs_beside(|at| at > tab),
+            _ => {}
+        }
+        self.send_pending_opening_frames(window_w, window_h);
+    }
+
+    // The text items act on the field of the press while it keeps the focus in its View
+    fn apply_page_item(
+        &mut self,
+        id: u64,
+        index: usize,
+        field: u64,
+        link: Option<Result<ResolvedTarget, String>>,
+        [window_w, window_h]: [u32; 2],
+    ) {
+        let view = self.view(index);
+        let has_field_focus = index == self.tab().active_view
+            && self.address_edit().is_none()
+            && (view.input.field_edit.as_ref()).is_some_and(|edit| field != 0 && edit.id == field);
+        match id {
+            ITEM_OPEN_LINK_TAB | ITEM_OPEN_LINK_VIEW => {
+                let opening = if id == ITEM_OPEN_LINK_TAB {
+                    LinkOpening::BackgroundTab
+                } else {
+                    LinkOpening::NewView
+                };
+                if let Some(resolved) = link {
+                    self.follow_resolved_link(index, resolved, opening, window_w, window_h);
+                }
+            }
+            ITEM_COPY_LINK => {
+                if let Some(Ok(target)) = link {
+                    write_clipboard(&AddressParts::from_target(&target).format_whole());
+                }
+            }
+            ITEM_BACK => self.navigate(index, Navigation::Back, window_w, window_h),
+            ITEM_FORWARD => self.navigate(index, Navigation::Forward, window_w, window_h),
+            ITEM_RELOAD => self.reload_view(index, window_w, window_h),
+            ITEM_ORIGIN_KEY => self.open_key_popover(index),
+            ITEM_COPY if field == 0 => {
+                if let Some(text) = self.collect_page_selection(index) {
+                    write_clipboard(&text);
+                }
+            }
+            ITEM_SELECT_ALL if field == 0 => self.select_page_text(index),
+            _ if has_field_focus => self.apply_text_item(id, window_w, window_h),
+            _ => {}
+        }
+    }
+
+    fn apply_text_item(&mut self, id: u64, window_w: u32, window_h: u32) {
+        match id {
+            ITEM_UNDO => _ = self.edit_focused_text(TextEdit::undo),
+            ITEM_REDO => _ = self.edit_focused_text(TextEdit::redo),
+            ITEM_CUT => _ = self.edit_focused_text(cut_selection),
+            ITEM_COPY => self.copy_selected_text(),
+            ITEM_PASTE => _ = self.edit_focused_text(paste_clipboard),
+            ITEM_PASTE_AND_GO => {
+                if self.edit_focused_text(paste_clipboard) {
+                    self.open_address(window_w, window_h);
+                }
+            }
+            ITEM_SELECT_ALL => self.select_all_text(),
+            _ => {}
+        }
+    }
+
+    // Closing from the right end lets `close_tab_at` leave the pressed tab active when the active tab closes
+    fn close_tabs_beside(&mut self, closes: impl Fn(usize) -> bool) {
+        for at in (0..self.tabs.len()).rev().filter(|&at| closes(at)) {
+            self.close_tab_at(at);
+        }
+    }
+
+    // A background tab reloads its Views without resetting the active tab's pointer, address edit or open error
+    fn reload_tab(&mut self, tab: usize, window_w: u32, window_h: u32) {
+        if tab == self.active {
+            for index in 0..self.tab().views.len() {
+                self.reload_view(index, window_w, window_h);
+            }
+            return;
+        }
+        let (net, pins) = (&self.net, &mut self.pins);
+        let tab = &mut self.tabs[tab];
+        tab.open_error = None;
+        let mut is_replaced = false;
+        for view in &mut tab.views {
+            view.input.tooltips.clear();
+            is_replaced |= view.reload(net, pins);
+        }
+        if is_replaced {
+            self.update_visibility();
+        }
+    }
+
+    fn apply_context_menu_key(&mut self, logical_key: &Key, repeat: bool) -> Option<bool> {
+        let modifiers = self.modifiers;
+        let has_other_modifier = modifiers.control_key() || modifiers.alt_key() || modifiers.super_key();
+        let is_key = match logical_key {
+            Key::Named(NamedKey::ContextMenu) => true,
+            Key::Named(NamedKey::F10) => modifiers.shift_key(),
+            _ => false,
+        };
+        if !is_key || has_other_modifier || self.address_edit().is_some() {
+            return None;
+        }
+        if repeat || self.open_popover.is_some() {
+            return Some(false);
+        }
+        self.active_view()
+            .accepts_guest_input()
+            .then(|| self.press_context_menu_key())
+    }
+
     fn dismiss_on_press(&mut self, shell_clicked_id: u64) -> bool {
-        let closed_popover = !self.is_press_on_popover(shell_clicked_id) && self.close_popover();
+        let is_on_popover = self.is_press_on_popover(shell_clicked_id);
+        let closed_popover = !is_on_popover && self.close_popover();
+        let is_on_menu = is_on_popover && matches!(self.open_popover, Some(ShellPopover::Context(_)));
         // @INVARIANT A press on a tab, on the new tab button or on Settings of the refusal leaves the typed address open, so
         // the tab switch can keep it in its tab
-        let closed_edit = ![DISMISS_OPEN_ERROR, NEW_TAB, OPEN_SEARCH_SETTINGS].contains(&shell_clicked_id)
+        let closed_edit = !is_on_menu
+            && ![DISMISS_OPEN_ERROR, NEW_TAB, OPEN_SEARCH_SETTINGS].contains(&shell_clicked_id)
             && !self.is_active_address(shell_clicked_id)
             && self.find_tab_by_id(shell_clicked_id).is_none()
             && self.blur_address_edit();
@@ -3971,6 +4427,7 @@ impl Shell {
             self.blur_address_edit();
             let previous = mem::replace(&mut self.tab_mut().active_view, index);
             self.blur_view(previous);
+            self.close_context_menu_by_host(previous);
             self.release_held_keys();
         }
     }
@@ -4085,6 +4542,23 @@ impl Shell {
     }
 
     fn open_tab(&mut self, opened: Result<View, String>, window_w: u32, window_h: u32) {
+        self.open_tab_at(self.tabs.len(), opened, window_w, window_h);
+    }
+
+    fn insert_tab(&mut self, position: usize, view: View) {
+        if position <= self.active {
+            self.active += 1;
+        }
+        self.tabs.insert(position, Tab::new(self.next_serial, view));
+        self.next_serial += 1;
+    }
+
+    fn open_home_tab(&mut self, position: usize, window_w: u32, window_h: u32) {
+        self.open_tab_at(position, Ok(View::from_page(HostPage::Home)), window_w, window_h);
+        self.focus_address();
+    }
+
+    fn open_tab_at(&mut self, position: usize, opened: Result<View, String>, window_w: u32, window_h: u32) {
         let view = match opened {
             Ok(view) => view,
             Err(message) => {
@@ -4092,9 +4566,8 @@ impl Shell {
                 return;
             }
         };
-        self.tabs.push(Tab::new(self.next_serial, view));
-        self.next_serial += 1;
-        self.select_tab(self.tabs.len() - 1);
+        self.insert_tab(position, view);
+        self.select_tab(position);
         let index = self.tab().active_view;
         self.send_view_opening_frame(index, window_w, window_h);
     }
@@ -4295,8 +4768,12 @@ impl Shell {
         self.solve_view_hit_test(index);
         let is_over_press = self.find_link_press(index, button).as_ref() == Some(&press);
         if is_over_press {
-            let in_background = button == MouseButton::Middle || self.modifiers.control_key();
-            self.follow_link_target(index, press.target, in_background, window_w, window_h);
+            let opening = if button == MouseButton::Middle || self.modifiers.control_key() {
+                LinkOpening::BackgroundTab
+            } else {
+                LinkOpening::Here
+            };
+            self.follow_link_target(index, press.target, opening, window_w, window_h);
         }
         true
     }
@@ -4323,8 +4800,12 @@ impl Shell {
             self.view_mut(index).console_mut().push_host(line);
             return true;
         }
-        let in_background = self.modifiers.control_key();
-        self.follow_link_target(index, target, in_background, window_w, window_h);
+        let opening = if self.modifiers.control_key() {
+            LinkOpening::BackgroundTab
+        } else {
+            LinkOpening::Here
+        };
+        self.follow_link_target(index, target, opening, window_w, window_h);
         true
     }
 
@@ -4338,28 +4819,35 @@ impl Shell {
         &mut self,
         index: usize,
         target: Result<String, TargetError>,
-        in_background: bool,
+        opening: LinkOpening,
+        window_w: u32,
+        window_h: u32,
+    ) {
+        let resolved = self.resolve_link(index, &target);
+        self.follow_resolved_link(index, resolved, opening, window_w, window_h);
+    }
+
+    fn follow_resolved_link(
+        &mut self,
+        index: usize,
+        resolved: Result<ResolvedTarget, String>,
+        opening: LinkOpening,
         window_w: u32,
         window_h: u32,
     ) {
         self.input.pending_shell_change = true;
-        let base = self.view(index).find_link_base();
-        let base = base.as_ref().map(|(address, slug)| (&**address, *slug));
-        let resolved = match &target {
-            Err(reason) => Err(format!("the link was not followed, {reason}")),
-            Ok(text) => resolve_target(base, text),
-        };
         if self.is_app_mode
             && let Ok(ResolvedTarget::Nak(address)) = &resolved
-            && (in_background || !self.view(index).opens_locked_app(address, None))
+            && (opening != LinkOpening::Here || !self.view(index).opens_locked_app(address, None))
         {
             return self.push_locked_line(index);
         }
         match resolved {
-            Ok(ResolvedTarget::Nak(address)) if in_background => self.open_background_tab(address),
-            Ok(ResolvedTarget::Nak(address)) => {
-                self.navigate(index, Navigation::Follow(address), window_w, window_h);
-            }
+            Ok(ResolvedTarget::Nak(address)) => match opening {
+                LinkOpening::Here => self.navigate(index, Navigation::Follow(address), window_w, window_h),
+                LinkOpening::BackgroundTab => self.open_background_tab(address),
+                LinkOpening::NewView => self.open_link_in_new_view(address, window_w, window_h),
+            },
             // A middle click and Ctrl open an address of the web or of mail in its handler as a plain click does
             Ok(ResolvedTarget::External(url)) => {
                 self.pending_external = Some(PendingExternal {
@@ -4372,12 +4860,22 @@ impl Shell {
         }
     }
 
+    fn open_link_in_new_view(&mut self, address: GuestAddress, window_w: u32, window_h: u32) {
+        if self.tab().views.len() == MAX_VIEWS || self.is_app_mode {
+            return;
+        }
+        let address = ViewAddress::Guest(address).into();
+        match View::open_address(&address, &self.net, &mut self.pins) {
+            Ok(view) => self.show_in_new_view(view, window_w, window_h),
+            Err(message) => self.tab_mut().open_error = Some(message.into()),
+        }
+    }
+
     fn open_background_tab(&mut self, address: GuestAddress) {
         let address = ViewAddress::Guest(address).into();
         match View::open_address(&address, &self.net, &mut self.pins) {
             Ok(view) => {
-                self.tabs.insert(self.active + 1, Tab::new(self.next_serial, view));
-                self.next_serial += 1;
+                self.insert_tab(self.active + 1, view);
                 self.update_visibility();
             }
             Err(message) => self.tab_mut().open_error = Some(message.into()),
@@ -4403,6 +4901,7 @@ impl Shell {
         }
         view.change_route(address, write);
         self.close_address_edit();
+        self.close_page_menu(index);
     }
 
     fn load_address(
@@ -4847,6 +5346,8 @@ impl Shell {
         for view in &mut self.tab_mut().views {
             view.finish_glides();
             view.input.tooltips.clear();
+            view.close_context_menu();
+            view.input.queue.right_click = Default::default();
         }
         if let Mode::EditingAddress { edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
             let tab = self.tab_mut();
@@ -4916,7 +5417,7 @@ impl Shell {
             ShellAction::SelectView(index) => item_id(SELECT_VIEW_ID_NAME, index),
             ShellAction::NewView => NEW_VIEW,
             ShellAction::CycleView { is_backward } => self.pick_cycled_view_id(is_backward),
-            ShellAction::NewTab => NEW_TAB,
+            ShellAction::NewTab => NEW_TAB_BESIDE,
             ShellAction::CloseTab => item_id(TAB_CLOSE_ID_NAME, self.tab().serial),
             ShellAction::CloseView => item_id(VIEW_CLOSE_ID_NAME, active_view),
             ShellAction::FocusAddress => item_id(ADDRESS_ID_NAME, active_view),
@@ -4961,6 +5462,7 @@ impl Shell {
         let is_editing = matches!(self.mode, Mode::EditingAddress { .. });
         if is_editing {
             self.mode = Mode::Idle;
+            self.close_nak_menu_if(|place| matches!(place, MenuPlace::Address));
         }
         self.input.pending_shell_change |= is_editing;
         is_editing
@@ -4975,6 +5477,7 @@ impl Shell {
             }
         };
         edit.apply_ime(&Ime::Disabled);
+        self.close_nak_menu_if(|place| matches!(place, MenuPlace::Address));
         let index = self.tab().active_view;
         let view = self.view_mut(index);
         if edit.text() != view.format_address() {
@@ -5219,7 +5722,7 @@ impl Shell {
         true
     }
 
-    // Returns whether the field with focus or the keyboard focus left a closed layer
+    // Closes the context menu among `layers`, and returns whether the field with focus or the keyboard focus left them
     fn leave_closed_layers(&mut self, index: usize, layers: &[OpenLayer]) -> bool {
         let view = self.view(index);
         let solver = view.solver();
@@ -5227,6 +5730,7 @@ impl Shell {
         let holds = |id: u64| id != 0 && solver.has_element_in_layers(layers, id);
         let leaves_field = holds(field_id);
         let leaves_focus = holds(view.input.keyboard_focus);
+        let closes_menu = layers.iter().any(|layer| solver.is_context_menu_layer(layer.index));
         if leaves_field {
             // @INVARIANT Leaving an edited field renders a new frame and clears the solve, so the press goes on with a solve
             self.focus_field(index, 0);
@@ -5234,6 +5738,9 @@ impl Shell {
         }
         if leaves_focus {
             self.view_mut(index).set_keyboard_focus(0);
+        }
+        if closes_menu {
+            self.view_mut(index).close_context_menu();
         }
         leaves_field || leaves_focus
     }
@@ -5322,9 +5829,9 @@ impl Shell {
         let view = self.view(index);
         let id = view.input.keyboard_focus;
         // A focus inside a top layer the last solve hid presses nothing, since the control is out of sight
-        if view.solver().find_focusable_index(id).is_none() {
+        let Some(focus) = view.solver().find_focusable_index(id) else {
             return false;
-        }
+        };
         if view.is_host_page()
             && let Some(action) = find_settings_action(id, &self.settings)
         {
@@ -5345,9 +5852,13 @@ impl Shell {
             return true;
         }
         if view.accepts_guest_input() {
-            let input = &mut self.view_mut(index).input;
-            input.pending_click = Some(id);
-            input.has_push_activation = true;
+            let presses_menu_item = view.solver().is_context_menu_item(focus);
+            let view = self.view_mut(index);
+            view.input.pending_click = Some(id);
+            view.input.has_push_activation = true;
+            if presses_menu_item {
+                view.close_context_menu();
+            }
         }
         true
     }
@@ -5457,18 +5968,8 @@ impl Shell {
     }
 
     fn apply_text_key(edit: &mut TextEdit, event: &KeyEvent, is_shortcut: bool, extends_selection: bool) -> bool {
-        let is_cut = is_shortcut && is_letter_key(event, "x", KeyCode::KeyX);
-        let is_paste = is_shortcut && is_letter_key(event, "v", KeyCode::KeyV);
-        if edit.is_read_only() && (is_cut || is_paste) {
-            return false;
-        }
-        if is_cut {
-            let Some(text) = edit.selected_text() else {
-                return false;
-            };
-            write_clipboard(text);
-            edit.delete_selection();
-            return true;
+        if is_shortcut && is_letter_key(event, "x", KeyCode::KeyX) {
+            return cut_selection(edit);
         }
         if is_shortcut && is_letter_key(event, "z", KeyCode::KeyZ) {
             return if extends_selection { edit.redo() } else { edit.undo() };
@@ -5476,12 +5977,8 @@ impl Shell {
         if is_shortcut && !extends_selection && is_letter_key(event, "y", KeyCode::KeyY) {
             return edit.redo();
         }
-        if is_paste {
-            let Some(text) = read_clipboard() else {
-                return false;
-            };
-            edit.paste(&text);
-            return true;
+        if is_shortcut && is_letter_key(event, "v", KeyCode::KeyV) {
+            return paste_clipboard(edit);
         }
         edit.apply_key(event, is_shortcut, extends_selection)
     }
@@ -5582,10 +6079,19 @@ impl Shell {
             true
         });
         if !selects_in_edit && !self.active_view().is_stopped() {
-            self.clear_text_selections();
-            let index = self.tab().active_view;
-            let view = self.view_mut(index);
-            view.input.selection = build_whole_selection(view.element_count());
+            self.select_page_text(self.tab().active_view);
+        }
+    }
+
+    fn select_page_text(&mut self, index: usize) {
+        self.clear_text_selections();
+        let view = self.view_mut(index);
+        view.input.selection = build_whole_selection(view.element_count());
+    }
+
+    fn copy_selected_text(&self) {
+        if let Some(text) = self.collect_text_to_copy() {
+            write_clipboard(&text);
         }
     }
 
@@ -5691,6 +6197,9 @@ impl Shell {
         if self.open_popover.is_none() && self.address_edit().is_none() {
             return self.dismiss_innermost_layer();
         }
+        if matches!(self.open_popover, Some(ShellPopover::Context(_))) {
+            return self.close_popover();
+        }
         self.close_popover();
         self.close_address_edit();
         true
@@ -5703,6 +6212,7 @@ impl Shell {
         {
             self.revealed_view = Some(index);
         }
+        self.shell_solver.set_context_menu_point(None);
         let was_open = self.open_popover.take().is_some();
         self.input.pending_shell_change |= was_open;
         was_open
@@ -5748,6 +6258,11 @@ impl Shell {
     fn is_press_on_popover(&self, shell_clicked_id: u64) -> bool {
         let anchor = match &self.open_popover {
             None => return false,
+            Some(ShellPopover::Context(_)) => {
+                let [pointer_x, pointer_y] = [self.input.pointer_x.into(), self.input.pointer_y.into()];
+                return (self.shell_solver.find_hot_index(pointer_x, pointer_y))
+                    .is_some_and(|index| self.shell_solver.find_layer_id(index) == CONTEXT_MENU_PANEL);
+            }
             Some(ShellPopover::Menu) => MENU,
             Some(ShellPopover::Key { .. }) => match self.find_key_popover_view() {
                 Some(index) => item_id(KEY_ID_NAME, index as u32),
@@ -6172,6 +6687,7 @@ impl Shell {
     // Ends the held button, the link press, the drag, the capture and the wheel latch of the View `index` of the active
     // tab and the address edit of the active View once a load replaced that View, without an event to the new guest
     fn release_replaced_view(&mut self, index: usize) {
+        self.close_page_menu(index);
         if self.input.pointer_guest_view == Some(index) {
             self.input.pointer_guest_view = None;
             self.input.pointer_buttons = 0;
@@ -6191,6 +6707,7 @@ impl Shell {
 
     fn cancel_pointer_buttons(&mut self) {
         self.input.pending_link = None;
+        self.release_right_pressed_ids();
         if let Some(index) = self.input.pointer_guest_view.take() {
             self.input.pointer_buttons = 0;
             self.send_pointer_event(index, POINTER_ACTION_CANCEL, 0, [0, 0]);
@@ -6301,6 +6818,35 @@ enum ShellPopover {
         same_key: Option<SameKey>,
         is_copied: bool,
     },
+    Context(ContextMenu),
+}
+
+struct ContextMenu {
+    place: MenuPlace,
+    items: Vec<MenuEntry>,
+}
+
+enum MenuPlace {
+    Tab(u32),
+    Page {
+        view_serial: u64,
+        field: u64,
+        link: Option<Result<ResolvedTarget, String>>,
+    },
+    Address,
+}
+
+#[derive(Copy, Clone)]
+enum MenuOpening {
+    Press,
+    Key,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum LinkOpening {
+    Here,
+    BackgroundTab,
+    NewView,
 }
 
 enum Mode {
@@ -6600,6 +7146,44 @@ fn find_zoom_shortcut_id(logical_key: &Key, physical_key: PhysicalKey, active_vi
 fn calculate_view_scale(view: &View, display_scale_permille: u16, default_zoom_pct: u16) -> u16 {
     let zoom_pct = view.zoom_pct().unwrap_or(default_zoom_pct);
     compose_scale(display_scale_permille, zoom_pct)
+}
+
+// A password field gives no selected text, so its Cut and Copy stay off
+fn collect_edit_items(edit: &TextEdit, pastes_and_goes: bool) -> Vec<MenuEntry> {
+    let can_change = !edit.is_read_only();
+    let has_selection = edit.selected_text().is_some();
+    let has_clipboard = read_clipboard().is_some_and(|text| !text.is_empty());
+    let mut items = vec![
+        MenuEntry::new(ITEM_UNDO, "Undo", edit.can_undo()),
+        MenuEntry::new(ITEM_REDO, "Redo", edit.can_redo()),
+        MENU_LINE,
+        MenuEntry::new(ITEM_CUT, "Cut", can_change && has_selection),
+        MenuEntry::new(ITEM_COPY, "Copy", has_selection),
+        MenuEntry::new(ITEM_PASTE, "Paste", can_change && has_clipboard),
+    ];
+    if pastes_and_goes {
+        items.push(MenuEntry::new(ITEM_PASTE_AND_GO, "Paste and go", has_clipboard));
+    }
+    items.push(MenuEntry::new(ITEM_SELECT_ALL, "Select all", !edit.text().is_empty()));
+    items
+}
+
+// A cut writes the clipboard, so a read only field refuses it here, and `TextEdit` refuses the other changes
+fn cut_selection(edit: &mut TextEdit) -> bool {
+    let Some(text) = edit.selected_text().filter(|_| !edit.is_read_only()) else {
+        return false;
+    };
+    write_clipboard(text);
+    edit.delete_selection();
+    true
+}
+
+fn paste_clipboard(edit: &mut TextEdit) -> bool {
+    let Some(text) = read_clipboard().filter(|text| !text.is_empty()) else {
+        return false;
+    };
+    edit.paste(&text);
+    true
 }
 
 fn build_whole_selection(element_count: usize) -> Option<TextSelection> {

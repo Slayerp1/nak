@@ -370,7 +370,7 @@ fn a_click_opens_the_page_of_a_link_and_a_part_or_a_folder_opens_where_it_points
         ("/guide/#part", "the readme", "/guide/README.md#part"),
         ("/LICENSE", missing, "/LICENSE"),
     ] {
-        shell.follow_link_target(0, Ok(target.to_owned()), false, 1280, 800);
+        shell.follow_link_target(0, Ok(target.to_owned()), LinkOpening::Here, 1280, 800);
         wait_for_text(&mut shell, &mut buffers, shown);
         buffers.draw(&mut shell);
         assert_eq!(shell.view(0).guest().map(Guest::address), Some(&document(&dir, route)));
@@ -382,7 +382,7 @@ fn a_click_opens_the_page_of_a_link_and_a_part_or_a_folder_opens_where_it_points
     }
     let code = format!("# not a heading\n{}", "x".repeat(400));
     fs::write(dir.path.join("build.py"), &code).unwrap();
-    shell.follow_link_target(0, Ok("/build.py".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/build.py".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, &code);
     assert!(shell.view(0).scrolls_on_axis(item_id("/code", 0), HORIZONTAL));
 }
@@ -569,7 +569,7 @@ fn a_tab_takes_its_title_from_the_first_heading_once_its_page_shows() {
     fs::write(dir.path.join("b.md"), "text\n\n# The *title* `of` it\n\n# Another").unwrap();
     let mut shell = open_page(&dir, "a.md", "start");
     assert_eq!(shell.view(0).format_title(), "a.md");
-    shell.follow_link_target(0, Ok("/b.md".to_owned()), true, 1280, 800);
+    shell.follow_link_target(0, Ok("/b.md".to_owned()), LinkOpening::BackgroundTab, 1280, 800);
     assert_eq!(shell.tabs[1].views[0].format_title(), "b.md");
     let tab = item_id(TAB_ID_NAME, shell.tabs[1].serial);
     shell.apply_shell_action(tab, 1280, 800);
@@ -723,7 +723,7 @@ fn pages_that_open_one_after_another_take_the_memory_of_one() {
     let taken = measure_arena(&shell);
     let mut buffers = FrameBuffers::new();
     for name in ["b", "a", "b"] {
-        shell.follow_link_target(0, Ok(format!("/{name}.md")), false, 1280, 800);
+        shell.follow_link_target(0, Ok(format!("/{name}.md")), LinkOpening::Here, 1280, 800);
         wait_for_text(&mut shell, &mut buffers, &format!("end {name}"));
     }
     assert_eq!(measure_arena(&shell), taken);
@@ -805,7 +805,7 @@ fn measure_page(source: &str) -> PageCost {
         }
     };
     let first_frame = read_costliest(&mut shell, 0);
-    shell.follow_link_target(0, Ok("#part".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("#part".to_owned()), LinkOpening::Here, 1280, 800);
     shell.devtools.timings.guest_instructions = 0;
     let later_frame = read_costliest(&mut shell, FRAME_INPUT_ROUTE_CHANGED);
     PageCost {

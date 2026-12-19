@@ -628,7 +628,7 @@ impl App {
                 .and_then(|handle| desktop::read_taskbar_relaunch_command(handle.as_raw()))
                 .unwrap_or_default();
             self.shell
-                .write_window_line_for_test(frame_size.width, frame_size.height, &taskbar_id, &relaunch);
+                .write_status_lines_for_test(frame_size.width, frame_size.height, &taskbar_id, &relaunch);
         }
         #[cfg(feature = "e2e-test")]
         let has_frame_request =

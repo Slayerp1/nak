@@ -4,8 +4,8 @@
 
 use super::{
     CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, LayoutNodeScratch, LayoutSolver, MAX_PX,
-    calculate_permille_width, find_nearest_ancestor_role, is_focusable, is_hover_layer, is_top_layer, read_size_bounds,
-    resolve_font_size, takes_pointer,
+    calculate_permille_width, find_nearest_ancestor_role, is_at_context_point, is_focusable, is_hover_layer,
+    is_top_layer, read_size_bounds, resolve_font_size, takes_pointer,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -125,6 +125,30 @@ impl LayoutSolver {
         self.shown_tooltip = trigger;
     }
 
+    /// Places the layers with `LAYER_AT_CONTEXT_POINT` at `point`, in device pixels from the top left of the View, from the
+    /// next solve on, or hides them with `None`.
+    pub fn set_context_menu_point(&mut self, point: Option<[i32; 2]>) {
+        if self.context_menu_point != point {
+            self.context_menu_point = point;
+            self.place_key = None;
+        }
+    }
+
+    pub fn is_context_menu_layer(&self, index: usize) -> bool {
+        let flags = self.frame.elements()[index].layout_flags;
+        is_top_layer(flags) && is_at_context_point(flags)
+    }
+
+    pub fn is_context_menu_item(&self, index: usize) -> bool {
+        let elements = self.frame.elements();
+        let layer = self.find_enclosing_layer(index);
+        let mut at = index;
+        while at != layer && elements[at].role != ROLE_MENU_ITEM {
+            at = elements[at].parent_index as usize;
+        }
+        elements[at].role == ROLE_MENU_ITEM && self.is_context_menu_layer(layer)
+    }
+
     /// Names the elements `anchors` of a host frame as anchors of tooltips, so `find_tooltip_trigger` finds them while
     /// the frame writes the tooltip it shows alone.
     pub fn add_tooltip_anchors(&mut self, anchors: impl Iterator<Item = u32>) {
@@ -200,9 +224,11 @@ impl LayoutSolver {
                 id: elements[index].id,
                 anchor_id: elements[anchor].id,
             });
-            // A press inside a layer of the anchor painted after the anchor reaches that layer
+            // A press inside a layer of the anchor painted after the anchor reaches that layer. A context menu stands at its
+            // point, so its parent takes no press of its own
             let is_behind = hot_layer.is_none_or(|hot_layer| hot_layer <= anchor);
-            absorbs |= anchor != 0 && is_behind && holds(anchor);
+            let is_at_point = is_at_context_point(elements[index].layout_flags);
+            absorbs |= anchor != 0 && is_behind && holds(anchor) && !is_at_point;
         }
         layers.reverse();
         PressDismissals {
@@ -325,6 +351,11 @@ impl LayoutSolver {
         })
     }
 
+    /// The id of the top layer that holds the element `index`, that of the root outside any layer.
+    pub fn find_layer_id(&self, index: usize) -> u64 {
+        self.frame.elements()[self.find_enclosing_layer(index)].id
+    }
+
     /// The id of the anchor of the innermost top layer of the placement 5 that holds the element `index`, or 0 when no such
     /// layer holds it.
     pub fn find_layer_anchor_id(&self, index: usize) -> u64 {
@@ -417,7 +448,7 @@ impl LayoutSolver {
         };
         let view_w = i64::from(self.layer_view[HORIZONTAL]);
         let margins = 2 * self.calculate_layer_margin();
-        let cap = if (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE || view_w <= margins {
+        let cap = if is_inside_anchor(flags) || view_w <= margins {
             view_w
         } else {
             view_w - margins
@@ -475,7 +506,7 @@ impl LayoutSolver {
             let spans = [[anchor.min_x, anchor_w], [anchor.min_y, anchor_h]].map(|span| span.map(i64::from));
             let view = [[view_rect.min_x, view_rect.max_x], [view_rect.min_y, view_rect.max_y]]
                 .map(|span| span.map(i64::from));
-            if (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE {
+            if is_inside_anchor(flags) {
                 for axis in [HORIZONTAL, VERTICAL] {
                     let [start, end] = view[axis];
                     let at = (spans[axis][0] + offset[axis]).min(end - size[axis]).max(start);
@@ -483,7 +514,11 @@ impl LayoutSolver {
                     cut[axis] = size[axis].min(end - at).max(0);
                 }
             } else {
-                let side = flags & LAYER_SIDE_MASK;
+                let side = if is_at_context_point(flags) {
+                    LAYER_SIDE_BLOCK_END
+                } else {
+                    flags & LAYER_SIDE_MASK
+                };
                 let main = if matches!(side, LAYER_SIDE_INLINE_END | LAYER_SIDE_INLINE_START) {
                     HORIZONTAL
                 } else {
@@ -585,6 +620,15 @@ impl LayoutSolver {
     // tooltip and the first one for any other layer, or else the first line in sight
     fn find_anchor_rect(&mut self, layer: TopLayer, view_rect: ClipRect) -> Option<ClipRect> {
         let anchor = layer.anchor as usize;
+        if is_at_context_point(self.frame.elements()[layer.index as usize].layout_flags) {
+            let point = self.context_menu_point?;
+            return Some(ClipRect::from_rect(
+                view_rect.min_x + point[0],
+                view_rect.min_y + point[1],
+                0,
+                0,
+            ));
+        }
         if (layer.is_hover && self.shown_anchor != Some(layer.anchor))
             || (self.frame.elements()[anchor].layout_flags & HOST_HIDDEN) != 0
         {
@@ -698,6 +742,11 @@ impl LayoutSolver {
 }
 
 impl CapturedFrame {
+    pub fn has_context_menu_layer(&self) -> bool {
+        let elements = self.elements();
+        (self.top_layers.iter()).any(|layer| is_at_context_point(elements[layer.index as usize].layout_flags))
+    }
+
     pub(super) fn collect_hover_anchors(&mut self) {
         self.hover_anchors.clear();
         let hovers = self.top_layers.iter().filter(|layer| layer.is_hover);
@@ -727,6 +776,10 @@ impl CapturedFrame {
 pub(super) fn lies_in(spans: &[Range<usize>], index: usize) -> bool {
     let at = spans.partition_point(|span| span.end <= index);
     spans.get(at).is_some_and(|span| span.start <= index)
+}
+
+const fn is_inside_anchor(flags: u32) -> bool {
+    (flags & (LAYER_ALIGN_MASK | LAYER_SIDE_MASK)) == LAYER_ALIGN_INSIDE
 }
 
 // A disabled element names no trigger by its id, since many of them share `DISABLED_ID`

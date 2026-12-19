@@ -81,6 +81,10 @@ impl AddressParts {
         }
     }
 
+    pub fn format_whole(&self) -> String {
+        self.format(PreviewCut::default())
+    }
+
     /// The address preview at most `max_w` wide by `measure`, or its shortest form when none fits. The query and the
     /// fragment become `...` first, then the segments of the path from its middle, then the path, then the head from its
     /// left, so the scheme, the right end of a host and its port stay on screen at every width.

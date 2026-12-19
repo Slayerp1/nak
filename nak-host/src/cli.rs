@@ -154,6 +154,8 @@ pub fn run() -> ExitCode {
             crash_report::set_shows_dialog(shows_dialog);
             // @SAFETY No other thread exists yet, so the environment writes inside prepare race no reader
             let has_display_filter = unsafe { os::startup::prepare(options.name_of_gpu.is_none()) };
+            #[cfg(feature = "e2e-test")]
+            crate::e2e::exit_at_end_of_stdin();
             let ran = open_address(options, bundle.clone(), has_display_filter, timer);
             console::finish_stderr_log();
             ran

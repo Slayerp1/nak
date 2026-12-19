@@ -29,6 +29,16 @@ if frame.submitted_id() == NAME || frame.clicked_id() == SUBMIT {
 - **Field states:** `ui.text_field(ID, &mut app.name, "Name").read_only()` takes the focus, the selection and the copy, and keeps its text through typing and paste. `.invalid(is_wrong)` on a field or a `ui.select` sets `A11Y_INVALID` and paints its border in `palette.danger`. A field with `DISABLED_ID` shows its text faded and takes no focus, and a frame may hold any number of them. A press on the label of a field gives the field the focus with its text selected, as `Tab` does.
 - **Sliders:** `ui.slider(ID, &mut app.value)` and `ui.slider_steps(ID, &mut app.step, &STEPS)` let the Host own presses, drags, and focused arrow/page/Home/End keys, writing the new value into your variable before drawing. Call `frame.find_changed_value(ID)` at the top of `render()` when you need the value before emitting (and check `frame.pressed_id() != ID` when applying a value only on release).
 - **Tooltips and top-layer popups:** call `ui.tooltip("Save")` right after a widget (or first inside a container) for Host-managed hover/focus tooltips, and `tooltip_when_cut()` (which already enables `ellipsis()`) for truncated text. `ui.popover`, `ui.dropdown`, `ui.select`, `ui.context_menu`, and `ui.modal` render in the top layer with automatic clamping and dismissal via outside click or `Esc` (`frame.is_dismissed(ID)`, where pressing a `ui.modal` backdrop counts as an outside click). `frame.update_select(ID, LABELS.len(), &mut app.choice, &mut app.is_open)` opens and closes a `ui.select` and updates the selection.
+- **Right clicks and context menus:** `.takes_right_click()` declares an element as the target of a right press, the `Menu` key and `Shift+F10` on it or inside it. `frame.right_clicked_id()` and `frame.right_pressed_id()` read the right button as `clicked_id()` and `pressed_id()` read the left one. While `frame.is_context_menu_open(ID)` returns `true`, `ui.context_menu(MENU, |ui| ...)` writes the menu, and the Host places it at the press point (or at the focused element for `Menu` and `Shift+F10`) and closes it automatically. A text field inside a declared element keeps the editing menu of nak. A right press anywhere else opens the menu of nak at once, with `Copy` for selected text, the editing items in a field, the link items on a link, and `Back`, `Forward`, `Reload` and `Select all`. With `Shift` held, a right press opens the menu of nak on a declared element too and closes the open menu of the app.
+
+```rust
+ui.row(row_style.id(ROW).takes_right_click(), |ui| { ... });
+if frame.is_context_menu_open(ROW) {
+    ui.context_menu(ROW_MENU, |ui| {
+        ui.menu_item(RENAME, "Rename");
+    });
+}
+```
 
 ## Drag Handles
 

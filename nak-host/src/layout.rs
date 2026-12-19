@@ -33,31 +33,33 @@ pub(crate) use deterministic_fonts::DeterministicAtlas;
 #[cfg(any(test, fuzzing))]
 pub(crate) use deterministic_fonts::DeterministicFonts;
 use nak_abi::element::{
-    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER, A11Y_TOGGLED,
-    A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT,
-    ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK,
-    ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW,
-    CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK,
-    CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR,
-    CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO,
-    DEFAULT_FONT_PX, DIR_AUTO, DIR_LEVEL_SIDE_RESERVED_BITS, DIR_MASK, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT,
-    EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK,
-    EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_KEEPS_SCROLL, EXT_MORE,
-    EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR,
-    EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS,
-    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
+    A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER,
+    A11Y_TAKES_RIGHT_CLICK, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
+    ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START,
+    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK,
+    CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
+    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT,
+    CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH,
+    CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AUTO, DIR_LEVEL_SIDE_RESERVED_BITS,
+    DIR_MASK, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
+    EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_KEEPS_SCROLL, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET,
+    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
+    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
+    EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
+    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS,
     IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT,
-    LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
-    LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X,
-    LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT,
-    LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR, MAX_EXT_WORDS, MAX_HEADING_LEVEL,
-    MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX, PLACEMENT_MASK, PLACEMENT_OVERLAY,
-    PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX,
-    ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB,
-    ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words,
-    count_ext_words_before, count_first_mask_words, read_label_block, read_link_block, read_mask2, read_slider_block,
+    LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_AT_CONTEXT_POINT, LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK,
+    LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HEIGHT_PERMILLE, LAYOUT_HOST_SIZED, LAYOUT_HOST_VIRTUAL, LAYOUT_NO_SELECT,
+    LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE,
+    LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_CURSOR,
+    MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_OFFSET_PERMILLE, MAX_OFFSET_PX, MAX_ROLE, MAX_VIEW_PERMILLE, MAX_VIRTUAL_PX,
+    PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_Y,
+    PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO,
+    ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement,
+    WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words, count_ext_words_before, count_first_mask_words,
+    read_label_block, read_link_block, read_mask2, read_slider_block,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
@@ -2048,6 +2050,7 @@ pub struct LayoutSolver {
     hover_chain         : Vec<u32>,
     is_hot_pressable    : bool,
     shown_tooltip       : Option<TooltipTrigger>,
+    context_menu_point  : Option<[i32; 2]>,
     shown_anchor        : Option<u32>,
     shown_layer_count   : u32,
 
@@ -2857,6 +2860,39 @@ impl LayoutSolver {
         }
     }
 
+    /// The element a right press at the pointer starts `find_right_click_id` from, the one painted last under the pointer
+    /// apart from the parts of a tooltip that do not take the pointer.
+    pub fn find_right_click_start(&self, pointer_x: i32, pointer_y: i32) -> Option<usize> {
+        self.find_topmost_visible(|index, node| {
+            let elements = self.frame.elements();
+            self.is_node_hit(index, node, pointer_x, pointer_y)
+                && (takes_pointer(&elements[index])
+                    || !is_hover_layer(elements[self.find_enclosing_layer(index)].layout_flags))
+        })
+    }
+
+    /// The id a right click on the element `index` goes to, that of the nearest element from it up with
+    /// `A11Y_TAKES_RIGHT_CLICK`, or 0 when a text input without the bit, `DISABLED_ID` or a top layer other than a tooltip
+    /// comes first.
+    pub fn find_right_click_id(&self, mut index: usize) -> u64 {
+        let elements = self.frame.elements();
+        loop {
+            let element = &elements[index];
+            let flags = element.layout_flags;
+            let takes_right_click = (element.a11y_flags & A11Y_TAKES_RIGHT_CLICK) != 0;
+            if element.id == DISABLED_ID || (is_text_input(flags) && !takes_right_click) {
+                return 0;
+            }
+            if takes_right_click {
+                return element.id;
+            }
+            if index == 0 || (is_top_layer(flags) && !is_hover_layer(flags)) {
+                return 0;
+            }
+            index = element.parent_index as usize;
+        }
+    }
+
     pub fn find_topmost_index_at(&self, pointer_x: i32, pointer_y: i32) -> Option<usize> {
         self.find_topmost_visible(|index, node| self.is_node_hit(index, node, pointer_x, pointer_y))
     }
@@ -3285,6 +3321,14 @@ impl LayoutSolver {
             .rev()
             .map(|&index| index as usize)
             .find(|&index| is_hit(index, &solved_nodes[index]))
+    }
+
+    fn find_enclosing_layer(&self, mut index: usize) -> usize {
+        let elements = self.frame.elements();
+        while index != 0 && !is_top_layer(elements[index].layout_flags) {
+            index = elements[index].parent_index as usize;
+        }
+        index
     }
 
     fn find_selectable_text_at(
@@ -8123,7 +8167,8 @@ impl Pass0Visitor<'_> {
     }
 
     // @SECURITY A top layer closes by its id, so a layer of the placement 5 with an id of 0 or `DISABLED_ID` fails the frame.
-    // The side of an `INSIDE` layer has no meaning and the root has no anchor, so both fail with `refusal`
+    // The side of an `INSIDE` layer has no meaning apart from `LAYER_AT_CONTEXT_POINT` on the placement 5, and the root
+    // has no anchor, so both fail with `refusal`
     fn capture_top_layer(
         &mut self,
         index: usize,
@@ -8131,12 +8176,13 @@ impl Pass0Visitor<'_> {
         refusal: &LayoutError,
     ) -> Result<(), LayoutError> {
         let flags = element.layout_flags;
-        let is_inside_with_side =
-            (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE && (flags & LAYER_SIDE_MASK) != LAYER_SIDE_BLOCK_END;
+        let is_hover = is_hover_layer(flags);
+        let is_inside_with_side = (flags & LAYER_ALIGN_MASK) == LAYER_ALIGN_INSIDE
+            && (flags & LAYER_SIDE_MASK) != LAYER_SIDE_BLOCK_END
+            && (is_hover || !is_at_context_point(flags));
         if !is_top_layer(flags) || index == 0 || is_inside_with_side {
             return Err(refusal.clone());
         }
-        let is_hover = is_hover_layer(flags);
         let reason = match element.id {
             _ if is_hover => None,
             0 => Some(IdRefusal::Zero),
@@ -8920,6 +8966,10 @@ const fn is_top_layer(flags: u32) -> bool {
 
 const fn is_hover_layer(flags: u32) -> bool {
     (flags & PLACEMENT_MASK) == HOVER_LAYER
+}
+
+const fn is_at_context_point(flags: u32) -> bool {
+    (flags & (LAYER_ALIGN_MASK | LAYER_SIDE_MASK)) == LAYER_AT_CONTEXT_POINT
 }
 
 // A sticky bit without the bit of an overlay, which a top layer sets with its sticky bit

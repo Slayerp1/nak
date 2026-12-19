@@ -74,8 +74,8 @@ use nak_abi::element::{
     MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement, count_ext_record_words,
 };
 use nak_abi::frame::{
-    FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE,
-    FRAME_OUTPUT_REQUEST_REDRAW,
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_RIGHT_CLICK, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE,
+    FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, RightClickInput,
 };
 use nak_abi::queue::Sqe;
 use nak_abi::route::{split_query_params, split_route};
@@ -736,6 +736,28 @@ impl Frame {
         self.0.pressed_id
     }
 
+    /// The `id` of the element with `Style::takes_right_click` that a right press, the `Menu` key or `Shift+F10` reached
+    /// since the previous `render()`, or `0`. The Host sets it on the press or key, as it sets `clicked_id`.
+    #[inline]
+    pub fn right_clicked_id(&self) -> u64 {
+        self.read_right_click().right_clicked_id
+    }
+
+    /// The `id` of the element with `Style::takes_right_click` that the right button holds down, or `0`. Already `0` on
+    /// the frame whose `events` deliver the release.
+    #[inline]
+    pub fn right_pressed_id(&self) -> u64 {
+        self.read_right_click().right_pressed_id
+    }
+
+    /// Whether the context menu of the element `id` is open, from its right click until the Host closes it. Write the menu
+    /// with `Ui::context_menu` while this returns `true`. The Host closes it on a press outside it, on `Esc`, on
+    /// activating one of its items, on a new right click, and on the first frame that does not write it.
+    #[inline]
+    pub fn is_context_menu_open(&self, id: u64) -> bool {
+        id != 0 && self.read_right_click().context_menu_id == id
+    }
+
     /// Updates `selected` and `is_open` for the `Ui::select` with `id` over `count` labels, returning `true` when the
     /// selection changes. Clicking the trigger toggles the dropdown, clicking an option selects it and closes the
     /// dropdown, and an outside press or `Esc` closes it. Call this at the top of `render()`. Returns `false` for `0`
@@ -946,6 +968,17 @@ impl Frame {
     #[inline]
     pub fn pointer_y(&self) -> i16 {
         self.0.pointer_y
+    }
+
+    fn read_right_click(&self) -> RightClickInput {
+        let bytes = size_of::<RightClickInput>() as u32;
+        if self.0.input_flags & FRAME_INPUT_RIGHT_CLICK == 0 || self.0.host_input_bytes < bytes {
+            return RightClickInput::default();
+        }
+        let arena_end = self.0.frame_arena_offset + self.0.frame_arena_size;
+        // @SAFETY Only run_frame makes a Frame, for the frame the Host wrote with FRAME_INPUT_RIGHT_CLICK and an aligned
+        // RightClickInput in the last bytes of the input region, which the guest does not write
+        unsafe { locate(arena_end - bytes).cast::<RightClickInput>().read() }
     }
 }
 

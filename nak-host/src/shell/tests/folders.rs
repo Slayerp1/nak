@@ -98,7 +98,7 @@ fn generated_menu_links_pages_with_special_characters() {
     let rows = pages.map(|(_, title, route)| (title.to_owned(), Some(route.to_owned())));
     assert_eq!(read_menu_rows(&shell), rows);
     for (name, _, route) in pages {
-        shell.follow_link_target(0, Ok(route.to_owned()), false, 1280, 800);
+        shell.follow_link_target(0, Ok(route.to_owned()), LinkOpening::Here, 1280, 800);
         wait_for_text(&mut shell, &mut FrameBuffers::new(), &format!("the text of {name}"));
         assert!(
             collect_texts(&shell)
@@ -206,7 +206,7 @@ fn menu_keeps_scroll_on_click_and_tracks_external_navigation() {
     assert_eq!(read_menu_scroll(&shell), offset);
     assert_eq!(shell.view(0).read_root_scroll(), 0);
 
-    shell.follow_link_target(0, Ok("/5.md".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/5.md".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "Title 5");
     settle(&mut shell, &mut buffers, 1280);
     let row = find_view_rect(&shell, item_id(MENU_ROW, 5));
@@ -240,7 +240,7 @@ fn folder_opens_first_menu_page_under_root_route() {
     wait_for_text(&mut shell, &mut buffers, "page b");
     assert!(collect_texts(&shell).contains(&"Previous".to_owned()));
     assert_eq!(read_menu_rows(&shell)[1].1.as_deref(), Some("/b.md#overview"));
-    shell.follow_link_target(0, Ok("/guide/start.md#part".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/guide/start.md#part".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "near");
     settle(&mut shell, &mut buffers, 1280);
     let folder = GuestAddress::Folder {
@@ -326,7 +326,7 @@ fn narrow_view_toggles_menu_drawer_and_keeps_parts_and_table_heads_under_its_bar
     assert!(!has_menu(&shell));
     assert!(collect_texts(&shell).contains(&"page b".to_owned()));
 
-    shell.follow_link_target(0, Ok("#part".to_owned()), false, narrow, 800);
+    shell.follow_link_target(0, Ok("#part".to_owned()), LinkOpening::Here, narrow, 800);
     settle(&mut shell, &mut buffers, narrow);
     let bar = find_view_rect(&shell, id("/menu_bar"));
     let bar_end = bar.y + bar.h;
@@ -452,7 +452,7 @@ fn reload_preserves_scroll_and_same_page_link_scrolls_to_top() {
             shell.view(0).serial() != instance && shell.view(0).read_root_scroll() == 300
         });
         let route = shell.view(0).guest().unwrap().address().format_guest_route("");
-        shell.follow_link_target(0, Ok(route), false, 1280, 800);
+        shell.follow_link_target(0, Ok(route), LinkOpening::Here, 1280, 800);
         settle(&mut shell, &mut buffers, 1280);
         assert_eq!(shell.view(0).read_root_scroll(), 0);
     }

@@ -1394,6 +1394,7 @@ fn a_wheel_move_a_press_and_a_key_drop_the_scroll_of_a_navigation() {
         aim(&mut shell, &mut buffers);
         shell.apply_mouse_button(button, true, Instant::now(), 1280, 800);
         shell.apply_mouse_button(button, false, Instant::now(), 1280, 800);
+        shell.close_popover();
         assert!(!has_target(&shell), "{button:?}");
     }
     aim(&mut shell, &mut buffers);
@@ -2364,10 +2365,16 @@ fn check_web_link(target: &'static str, address: &str) {
 fn a_pending_web_open_takes_the_last_address_and_its_failure_reaches_the_console() {
     let files = GuestFiles::write("pending_web", 1);
     let mut shell = open_link_guest(&files, 0, &[]);
-    shell.follow_link_target(0, Ok("https://a.org".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("https://a.org".to_owned()), LinkOpening::Here, 1280, 800);
     assert!(shell.mark_pending_external_asked());
     assert!(!shell.mark_pending_external_asked());
-    shell.follow_link_target(0, Ok("mailto:b@c.org".to_owned()), true, 1280, 800);
+    shell.follow_link_target(
+        0,
+        Ok("mailto:b@c.org".to_owned()),
+        LinkOpening::BackgroundTab,
+        1280,
+        800,
+    );
     assert!(shell.mark_pending_external_asked());
     assert!(!shell.open_pending_external(Some("token")));
     assert!(!shell.open_pending_external(None));
@@ -7079,6 +7086,7 @@ fn input_the_guest_receives_sets_the_push_activation_and_a_navigation_of_the_hos
     set_activation(&mut shell, false);
     shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
     shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
+    shell.close_popover();
     assert!(has_activation(&shell), "a right press");
     set_activation(&mut shell, false);
     shell.capture_view(0);
@@ -9335,7 +9343,8 @@ fn the_menu_and_the_key_popover_share_one_state_and_every_way_out_closes_it() {
     move_pointer(&mut shell, &mut buffers, 640, 500);
     shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
     shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
-    assert!(shell.open_popover.is_none());
+    assert!(!is_key_open(&shell));
+    shell.close_popover();
     let tab = find_shell_rect(&shell, item_id(TAB_ID_NAME, shell.tabs[0].serial)).unwrap();
     let bare_bar = [tab.x + tab.w + 300, tab.y + tab.h / 2];
     for button in [MouseButton::Right, MouseButton::Middle] {
@@ -11705,6 +11714,7 @@ fn a_right_press_on_the_showcase_opens_its_context_menu_at_the_pointer_with_the_
     shell.render_view(0, view_rect, true);
     assert_eq!(shell.view(0).solver().count_solved_nodes(), 0);
     shell.apply_mouse_button(MouseButton::Right, true, Instant::now(), 1280, 800);
+    shell.close_popover();
     buffers.draw(&mut shell);
     assert_eq!(shell.view(0).input.hover_ids[0], SHOWCASE_ACTIONS);
     shell.apply_mouse_button(MouseButton::Right, false, Instant::now(), 1280, 800);
@@ -11719,9 +11729,9 @@ fn a_right_press_on_the_showcase_opens_its_context_menu_at_the_pointer_with_the_
 }
 
 // Catches a shell frame that writes its tooltips while none shows, a button of the window bar whose tooltip names another
-// key than its shortcut, and an in-place tooltip of a cut text that never shows or leaves out a part of the text.
+// key than its shortcut, and an in-place tooltip of a cut text that does not show or leaves out a part of the text.
 #[test]
-fn the_new_tab_button_names_its_shortcut_and_a_cut_title_shows_its_whole_text_in_place() {
+fn the_new_view_button_names_its_shortcut_and_a_cut_title_shows_its_whole_text_in_place() {
     let files = GuestFiles::write("cut_title", 1);
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
@@ -11734,11 +11744,12 @@ fn the_new_tab_button_names_its_shortcut_and_a_cut_title_shows_its_whole_text_in
             .collect()
     };
     assert!(collect_tooltips(&shell).is_empty());
-    let new_tab = find_shell_rect(&shell, NEW_TAB).unwrap();
-    move_pointer(&mut shell, &mut buffers, new_tab.x + 2, new_tab.y + 2);
+    let new_view = find_shell_rect(&shell, NEW_VIEW).unwrap();
+    move_pointer(&mut shell, &mut buffers, new_view.x + 2, new_view.y + 2);
     assert!(shell.advance_deadlines(Instant::now() + TOOLTIP_DELAY));
     buffers.draw(&mut shell);
-    assert!(collect_tooltips(&shell).contains(&"New tab (Ctrl+T)".to_owned()));
+    let keys = find_shortcut_label(ShellAction::NewView).unwrap();
+    assert!(collect_tooltips(&shell).contains(&format!("New view ({keys})")));
     move_pointer(&mut shell, &mut buffers, 1, 1);
 
     let title = "A title longer than its card";
@@ -14527,10 +14538,10 @@ fn app_mode_keeps_the_window_on_its_app_and_writes_why_a_link_stayed() {
     shell.lock_to_app();
     shell.render_opening_frame(1280, 800);
     let serial = shell.view(0).serial();
-    shell.follow_link_target(0, Ok("/about".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/about".to_owned()), LinkOpening::Here, 1280, 800);
     assert_eq!(read_folder_route(&shell), "/about");
-    shell.follow_link_target(0, Ok("/blog".to_owned()), false, 1280, 800);
-    shell.follow_link_target(0, Ok("/".to_owned()), true, 1280, 800);
+    shell.follow_link_target(0, Ok("/blog".to_owned()), LinkOpening::Here, 1280, 800);
+    shell.follow_link_target(0, Ok("/".to_owned()), LinkOpening::BackgroundTab, 1280, 800);
     shell.open_dropped_file(&dir.path.join("blog.nak"), 1280, 800);
     assert_eq!(shell.view(0).serial(), serial);
     assert_eq!(shell.view(0).guest().map(Guest::slug), Some(""));
@@ -15115,6 +15126,7 @@ fn a_link_to_an_app_file_of_a_folder_loads_by_its_name_and_the_load_skips_a_file
 }
 
 mod bundle_app;
+mod context_menu;
 mod documents;
 mod folders;
 mod pages;

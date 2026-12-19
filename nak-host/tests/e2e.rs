@@ -1,5 +1,5 @@
 //! The end-to-end tests of the updater, of a copy beside the installed one, of the banners of a server that needs a
-//! newer nak, of app mode and of a bundle. Two debug builds of nak with the `e2e-test` feature, an install of the first
+//! newer nak, of app mode, of a bundle and of the right click. Two debug builds of nak with the `e2e-test` feature, an install of the first
 //! with `--install`, windows of the installed copy and of the builds, a server on the loopback address with releases
 //! that `nak-pack` signs, and a debug build of nakd with the `e2e-test` feature. The bundle tests also build nak and
 //! nak-pack with the release profile, whose optimizer the slot of a bundle has to pass.
@@ -28,6 +28,10 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 use nak_abi::nak_file::NakHeader;
 use nak_pack::bundle_slot::{BUNDLE_MAGIC_MASK, BUNDLE_SLOT_BYTES, BundleSlot, unmask_bundle_magic};
 
+#[cfg(windows)]
+#[allow(dead_code, reason = "each test file sends some of the inputs")]
+mod win_input;
+
 const V1: &str = "0.98.1";
 const V2: &str = "0.98.2";
 const TEST_SEED: [u8; 32] = [0x45; 32];
@@ -35,8 +39,17 @@ const STRANGER_SEED: [u8; 32] = [0x46; 32];
 const MANIFEST_PATH: &str = "/nak-labs/nak/releases/latest/download/update-v1";
 const MANIFEST_ASSET_PATH: &str = "/assets/update-v1";
 const BINARY_ASSET_PATH: &str = "/assets/nak.zlib";
-const WAIT_LIMIT: Duration = Duration::from_secs(180);
+const WAIT_LIMIT: Duration = Duration::from_secs(20);
+// Above the check of 60 s, the stall of 30 s, the install of 32 s and the load of 30 s that these lines wait on
+const UPDATE_WAIT: Duration = Duration::from_secs(75);
+const LOAD_WAIT: Duration = Duration::from_secs(40);
 const POLL_WAIT: Duration = Duration::from_millis(50);
+#[cfg(windows)]
+const MINES_GUEST: &str = "guests-fullstack/mines/guest";
+#[cfg(windows)]
+const MINES_SERVER: &str = "guests-fullstack/mines/server";
+#[cfg(windows)]
+const MINES_NAME: &str = "ada";
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
 const CHECK_ONLY: &str = "|install_button=0|release_page=0|check_button=1";
 const INSTALL_AND_CHECK: &str = "|install_button=1|release_page=0|check_button=1";
@@ -162,12 +175,12 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     let place = Place::install(&root, &builds, "update", server.port);
     server.hold_binary();
     let mut first = place.open_updates_window(&root, "first", true);
-    first.wait_for_line("card=available 0.98.2|dot=1|install=running");
+    first.wait_for_update("card=available 0.98.2|dot=1|install=running");
     server.wait_for_request(BINARY_ASSET_PATH);
     let mut second = place.open_updates_window(&root, "second", false);
-    second.wait_for_line("card=available 0.98.2|dot=1|install=idle");
+    second.wait_for_update("card=available 0.98.2|dot=1|install=idle");
     server.release_binary();
-    first.wait_for_line("card=installed 0.98.2|dot=0|install=idle");
+    first.wait_for_update("card=installed 0.98.2|dot=0|install=idle");
     assert_eq!(fs::read(&place.exe).unwrap(), v2_bytes);
     assert_eq!(place.read_version(), V2);
     first.assert_running();
@@ -178,8 +191,10 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     let version = place.run(&["--version"]);
     assert!(version.contains(V2), "{version}");
     let mut third = place.open_updates_window(&root, "third", false);
-    third.wait_for_line("card=current|dot=0");
-    wait_until("the start removes the leftovers of the swap", || !place.has_leftovers());
+    third.wait_for_update("card=current|dot=0");
+    wait_until("the start removes the leftovers of the swap", WAIT_LIMIT, || {
+        !place.has_leftovers()
+    });
     drop(third);
 
     eprintln!("stage 2, downloads that differ from the signed target");
@@ -246,7 +261,7 @@ fn a_copy_beside_another_version_of_the_installed_one_shows_a_banner_and_replace
     let lock = place.hold_lock();
     let mut held = place.open_home_window(&root, "held", &builds.v2);
     held.wait_for_line("home_banner=1|replace_button=0|replacing=1|replace_error=none");
-    held.wait_for_line("home_banner=1|replace_button=1|replacing=0|replace_error=another nak process");
+    held.wait_for_update("home_banner=1|replace_button=1|replacing=0|replace_error=another nak process");
     held.assert_running();
     drop(held);
     drop(lock);
@@ -256,7 +271,7 @@ fn a_copy_beside_another_version_of_the_installed_one_shows_a_banner_and_replace
     eprintln!("stage 2, a newer copy replaces the installed one from the banner of the home page");
     let mut newer = place.open_home_window(&root, "newer", &builds.v2);
     newer.wait_for_line("home_banner=1|replace_button=0|replacing=1|replace_error=none");
-    newer.wait_for_line("home_banner=0|replace_button=0|replacing=0|replace_error=none");
+    newer.wait_for_update("home_banner=0|replace_button=0|replacing=0|replace_error=none");
     assert_eq!(fs::read(&place.exe).unwrap(), fs::read(&builds.v2).unwrap());
     assert_eq!(place.read_version(), V2);
     assert_eq!(place.read_system_entries(), entries);
@@ -312,7 +327,15 @@ fn a_server_that_needs_another_nak_shows_its_banner_and_updates_opens_about_upda
         for row in &rows {
             let name = format!("{}-{transport}", row.name);
             eprintln!("{name}");
-            let server = WireServer::start(&root, &builds.nakd, &name, &key, &apps, &[(row.variable, row.value)]);
+            let server = start_nakd(
+                &root,
+                &builds.nakd,
+                &name,
+                &key,
+                &apps,
+                &[(row.variable, row.value)],
+                &[],
+            );
             let mut command = Command::new(&builds.nak);
             command
                 .arg(format!("nak://127.0.0.1:{}/", server.port))
@@ -326,18 +349,18 @@ fn a_server_that_needs_another_nak_shows_its_banner_and_updates_opens_about_upda
             let failed_page = format!("page=nak://127.0.0.1:{}/|", server.port);
             let banner = format!("|banner=nak://127.0.0.1:{}/ did not load, {}|", server.port, row.text);
             let button = format!("updates_button={}", u8::from(row.offers_updates));
-            let first = window.wait_for_line_where(|line| line.starts_with(&failed_page) && line.contains(&banner));
+            let first = window.wait_for_load(|line| line.starts_with(&failed_page) && line.contains(&banner));
             assert!(first.ends_with(&button), "{first}");
             if row.offers_updates {
                 window.wait_for_line_where(|line| {
                     line.starts_with("page=about:updates|") && line.contains("|banner=none|")
                 });
-                let retry = window
-                    .wait_for_line_where(|line| line.starts_with("page=about:updates|") && line.contains(&banner));
+                let retry =
+                    window.wait_for_load(|line| line.starts_with("page=about:updates|") && line.contains(&banner));
                 assert!(retry.ends_with(&button), "{retry}");
             }
             let first_view = find_field(&first, "view");
-            let again = window.wait_for_line_where(|line| {
+            let again = window.wait_for_load(|line| {
                 line.starts_with(&failed_page) && line.contains(&banner) && find_field(line, "view") != first_view
             });
             assert!(again.ends_with(&button), "{again}");
@@ -360,8 +383,8 @@ fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_op
     fs::write(&key, TEST_SEED).unwrap();
     let apps = root.path.join("apps");
     fs::create_dir_all(&apps).unwrap();
-    let hello = pack_guest(&pack, &key, "hello", &apps);
-    let declared = pack_guest(&pack, &key, "app_mode", &apps);
+    let hello = pack_guest(&pack, &key, "guests", "hello", &apps);
+    let declared = pack_guest(&pack, &key, "guests", "app_mode", &apps);
 
     let opened = [
         ("flag", vec![OsStr::new("--app"), hello.as_os_str()]),
@@ -392,7 +415,7 @@ fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_op
         assert_ne!(taskbar_ids[0], taskbar_ids[1]);
     }
 
-    let server = WireServer::start(&root, &builds.nakd, "link", &key, &apps, &[]);
+    let server = start_nakd(&root, &builds.nakd, "link", &key, &apps, &[], &[]);
     let address = format!("nak://127.0.0.1:{}/app_mode", server.port);
     let mut command = Command::new(&builds.nak);
     command
@@ -682,6 +705,190 @@ fn the_pinned_button_of_a_bundle_starts_its_exe_without_an_address() {
     window.assert_running();
 }
 
+// Catches a right press on the window of nak that reaches no element or opens its menu away from the pointer, and
+// Shift+F10 that misses the focused button or opens its menu away from the bottom left of the button
+#[cfg(windows)]
+#[test]
+#[ignore = "builds nak with the e2e-test feature and a guest and sends the mouse and the keys to its window, run by hand"]
+fn a_right_press_opens_the_menu_at_the_pointer_and_shift_f10_the_menu_of_the_focused_button_below_it() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, VK_F10, VK_SHIFT,
+    };
+
+    win_input::use_physical_pixels();
+    let root = Root::create("right-click");
+    let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+    let nak = find_nak(&root.path, made.as_deref(), V1);
+    let pack = build_binary("nak-pack", None, &[]);
+    let key = root.path.join("publisher.key");
+    fs::write(&key, TEST_SEED).unwrap();
+    let image = pack_guest(&pack, &key, "guests", "context_menu", &root.path);
+    let mut command = Command::new(&nak);
+    command
+        .arg("--app")
+        .arg(&image)
+        .env("NAK_DATA_DIR", root.path.join("data"))
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "context_menu", command);
+    let [under, button] = [nak_sdk::id("under"), nak_sdk::id("key_button")];
+    let menu = nak_sdk::id("menu");
+    let line = window.wait_for_line_where(|line| {
+        find_box(line, "targets", under).is_some() && find_box(line, "targets", button).is_some()
+    });
+    let [under, button] = [under, button].map(|id| find_box(&line, "targets", id).unwrap());
+    let point = [(under[0] + under[2]) / 2, (under[1] + under[3]) / 2];
+
+    focus_window(window.child.id());
+    let [x, y] = find_screen_point(&window, point);
+    win_input::press_at(x, y, &[MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+    let is_menu_at =
+        |corner: [i32; 2]| move |line: &str| find_box(line, "menus", menu).is_some_and(|found| found[..2] == corner);
+    window.wait_for_line_where(is_menu_at(point));
+    win_input::send_keys(&[VK_SHIFT, VK_F10]);
+    window.wait_for_line_where(is_menu_at([button[0], button[3]]));
+}
+
+// Catches a right press on selected text of a page that gives no menu of nak, and a Copy of that menu that leaves the
+// clipboard of Windows without the selected text
+#[cfg(windows)]
+#[test]
+#[ignore = "builds nak with the e2e-test feature and a guest and sends the mouse and the keys to its window, run by hand"]
+fn copy_in_the_menu_of_nak_puts_the_selected_text_of_the_page_on_the_clipboard_of_windows() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, VK_A, VK_CONTROL,
+    };
+
+    win_input::use_physical_pixels();
+    let root = Root::create("nak-menu-copy");
+    let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+    let nak = find_nak(&root.path, made.as_deref(), V1);
+    let pack = build_binary("nak-pack", None, &[]);
+    let key = root.path.join("publisher.key");
+    fs::write(&key, TEST_SEED).unwrap();
+    let image = pack_guest(&pack, &key, "guests", "context_menu", &root.path);
+    let mut command = Command::new(&nak);
+    command
+        .arg("--app")
+        .arg(&image)
+        .env("NAK_DATA_DIR", root.path.join("data"))
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "context_menu", command);
+    let [cell, copy] = [nak_sdk::id("cell"), nak_sdk::id("item_copy")];
+    let line = window.wait_for_line_where(|line| find_box(line, "targets", cell).is_some());
+    let cell = find_box(&line, "targets", cell).unwrap();
+    let _kept = KeptClipboard(run_powershell("Get-Clipboard -Raw", ""));
+    run_powershell("Set-Clipboard -Value 'Before the copy'", "");
+
+    focus_window(window.child.id());
+    win_input::send_keys(&[VK_CONTROL, VK_A]);
+    let [x, y] = find_screen_point(&window, [(cell[0] + cell[2]) / 2, cell[3] + 4]);
+    win_input::press_at(x, y, &[MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+    let line = window.wait_for_line_where(|line| find_box(line, "items", copy).is_some());
+    let item = find_box(&line, "items", copy).unwrap();
+    let [x, y] = find_screen_point(&window, [(item[0] + item[2]) / 2, (item[1] + item[3]) / 2]);
+    let lines_before = window.read_log().lines().count();
+    win_input::press_at(x, y, &[MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+    let started = Instant::now();
+    while !(window.read_log().lines().skip(lines_before))
+        .any(|line| line.starts_with("menus=") && find_box(line, "items", copy).is_none())
+    {
+        if let Ok(Some(status)) = window.child.try_wait() {
+            panic!("nak ended with {status}\n{}", window.read_log());
+        }
+        assert!(
+            started.elapsed() < WAIT_LIMIT,
+            "the menu of nak stayed open\n{}",
+            window.read_log()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(run_powershell("Get-Clipboard", "").contains("Card clicks"));
+}
+
+// Catches a game of Mines whose reveal, flag or win does not end in the window, and a name the best times do not show
+#[cfg(windows)]
+#[test]
+#[ignore = "builds nak, nakd, mines-server and the Mines guest and plays a game in a window, run by hand"]
+fn a_game_of_mines_won_with_a_flag_puts_its_name_and_time_into_the_best_times() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, VK_RETURN,
+    };
+
+    win_input::use_physical_pixels();
+    let root = Root::create("mines");
+    let builds = WireBuilds::create(&root.path);
+    let pack = build_binary("nak-pack", None, &[]);
+    let key = root.path.join("publisher.key");
+    fs::write(&key, TEST_SEED).unwrap();
+    let apps = root.path.join("apps");
+    fs::create_dir_all(&apps).unwrap();
+    pack_guest(&pack, &key, MINES_GUEST, "mines", &apps);
+    let mines = MinesServer::start(&root);
+    let upstream = format!("mines=127.0.0.1:{}", mines.server.port);
+    let server = start_nakd(
+        &root,
+        &builds.nakd,
+        "mines",
+        &key,
+        &apps,
+        &[],
+        &["--upstream", &upstream, "--max-connections-per-ip", "32"],
+    );
+    let address = format!("nak://127.0.0.1:{}/mines", server.port);
+    let mut command = Command::new(&builds.nak);
+    command
+        .args(["--app", "--", &address])
+        .env("NAK_DATA_DIR", root.path.join("data"))
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "mines", command);
+    let cells: Vec<u64> = (0..81).map(|cell| nak_sdk::item_id("cell", cell)).collect();
+    let mut line = window.wait_for_line_where(|line| find_box(line, "targets", cells[80]).is_some());
+    focus_window(window.child.id());
+    click_box(&window, &line, cells[40], [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+    let layout = mines.wait_for_layout();
+    let flagged = cells[layout[0]];
+    line = window.wait_for_line_where(|line| {
+        find_box(line, "targets", flagged).is_some() && find_box(line, "targets", cells[40]).is_none()
+    });
+    click_box(&window, &line, flagged, [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+    click_box(&window, &line, flagged, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+    let is_safe = |cell: &usize| !layout.contains(cell);
+    while let Some(cell) = (0..81)
+        .filter(is_safe)
+        .map(|cell| cells[cell])
+        .find(|&id| find_box(&line, "targets", id).is_some())
+    {
+        click_box(&window, &line, cell, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+        window.wait_for_line_where(|line| {
+            find_box(line, "targets", flagged).is_some() && find_box(line, "targets", cell).is_none()
+        });
+        line = window
+            .read_log()
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("menus="))
+            .unwrap()
+            .to_owned();
+    }
+    window.wait_for_line_where(|line| find_box(line, "fields", nak_sdk::id("name")).is_some());
+    win_input::send_text(MINES_NAME);
+    win_input::send_keys(&[VK_RETURN]);
+
+    let page_text = root.path.join("best.txt");
+    wait_until("the best times show the name", WAIT_LIMIT, || {
+        let output = Command::new(&builds.nak)
+            .arg("--screenshot")
+            .arg(root.path.join("best.png"))
+            .arg(&address)
+            .env("NAK_DATA_DIR", root.path.join("data-best"))
+            .env("NAK_E2E_PAGE_TEXT", &page_text)
+            .output()
+            .unwrap();
+        output.status.success()
+            && fs::read_to_string(&page_text).is_ok_and(|text| text.contains(&format!("1. {MINES_NAME}")))
+    });
+}
+
 #[cfg(windows)]
 const TARGET_SUFFIX: &str = "pc-windows-msvc";
 #[cfg(not(windows))]
@@ -829,7 +1036,7 @@ impl Place {
 
     fn open_failed_window(&self, root: &Root, builds: &Builds, name: &str, part: &str, controls: &str) -> String {
         let mut window = self.open_updates_window(root, name, true);
-        let line = window.wait_for_line(part);
+        let line = window.wait_for_update(part);
         assert!(line.ends_with(controls), "{line}");
         drop(window);
         assert_eq!(fs::read(&self.exe).unwrap(), fs::read(&builds.v1).unwrap());
@@ -871,8 +1078,20 @@ impl Window {
         self.wait_for_line_where(|line| line.contains(part))
     }
 
+    fn wait_for_update(&mut self, part: &str) -> String {
+        self.wait_for_line_by(|line| line.contains(part), UPDATE_WAIT)
+    }
+
     fn wait_for_line_where(&mut self, is_wanted: impl Fn(&str) -> bool) -> String {
-        let line = self.wait_for_line_within(is_wanted, WAIT_LIMIT);
+        self.wait_for_line_by(is_wanted, WAIT_LIMIT)
+    }
+
+    fn wait_for_load(&mut self, is_wanted: impl Fn(&str) -> bool) -> String {
+        self.wait_for_line_by(is_wanted, LOAD_WAIT)
+    }
+
+    fn wait_for_line_by(&mut self, is_wanted: impl Fn(&str) -> bool, limit: Duration) -> String {
+        let line = self.wait_for_line_within(is_wanted, limit);
         line.unwrap_or_else(|| panic!("{} did not reach the line\n{}", self.name, self.read_log()))
     }
 
@@ -903,47 +1122,118 @@ impl Drop for Window {
     }
 }
 
-struct WireServer {
+struct ServerProcess {
     port: u16,
     child: Child,
 }
 
-impl WireServer {
-    fn start(root: &Root, nakd: &Path, name: &str, key: &Path, apps: &Path, envs: &[(&str, &str)]) -> Self {
-        let port = find_free_port();
-        let error_log = root.path.join(format!("{name}.nakd.error.log"));
-        let output_log = root.path.join(format!("{name}.nakd.output.log"));
-        let mut child = Command::new(nakd)
-            .arg("--key")
-            .arg(key)
-            .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
-            .arg(apps)
-            .env_remove("NAK_E2E_WIRE_VERSION")
-            .env_remove("NAK_E2E_ALPN")
-            .envs(envs.iter().copied())
-            .stdout(Stdio::from(fs::File::create(output_log).unwrap()))
-            .stderr(Stdio::from(fs::File::create(&error_log).unwrap()))
+impl ServerProcess {
+    // Ends the server on a timeout too, and panics with its log when it ends before it listens
+    fn spawn(mut command: Command, port: u16, error_log: &Path) -> Self {
+        let child = command
+            .stderr(Stdio::from(fs::File::create(error_log).unwrap()))
             .spawn()
             .unwrap();
+        let mut server = Self { port, child };
         let started = Instant::now();
         while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(Some(status)) = server.child.try_wait() {
                 panic!(
-                    "nakd ended with {status}\n{}",
-                    fs::read_to_string(&error_log).unwrap_or_default()
+                    "{} ended with {status}\n{}",
+                    error_log.display(),
+                    fs::read_to_string(error_log).unwrap_or_default()
                 );
             }
-            assert!(started.elapsed() < WAIT_LIMIT, "nakd did not listen on {port}");
+            assert!(
+                started.elapsed() < WAIT_LIMIT,
+                "no listener on {port}, see {}",
+                error_log.display()
+            );
             thread::sleep(POLL_WAIT);
         }
-        Self { port, child }
+        server
     }
 }
 
-impl Drop for WireServer {
+impl Drop for ServerProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+fn start_nakd(
+    root: &Root,
+    nakd: &Path,
+    name: &str,
+    key: &Path,
+    apps: &Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> ServerProcess {
+    let port = find_free_port();
+    let output_log = root.path.join(format!("{name}.nakd.output.log"));
+    let mut command = Command::new(nakd);
+    command
+        .arg("--key")
+        .arg(key)
+        .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
+        .args(args)
+        .arg(apps)
+        .env_remove("NAK_E2E_WIRE_VERSION")
+        .env_remove("NAK_E2E_ALPN")
+        .envs(envs.iter().copied())
+        .stdout(Stdio::from(fs::File::create(output_log).unwrap()));
+    ServerProcess::spawn(command, port, &root.path.join(format!("{name}.nakd.error.log")))
+}
+
+#[cfg(windows)]
+struct MinesServer {
+    server: ServerProcess,
+    log: PathBuf,
+}
+
+#[cfg(windows)]
+impl MinesServer {
+    fn start(root: &Root) -> Self {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(MINES_SERVER)
+            .join("Cargo.toml");
+        let built = Command::new(env!("CARGO"))
+            .args(["build", "--offline", "--manifest-path"])
+            .arg(&manifest)
+            .env_remove("CARGO_TARGET_DIR")
+            .status()
+            .unwrap();
+        assert!(built.success(), "the build of mines-server failed");
+        let exe = manifest
+            .with_file_name("target")
+            .join("debug")
+            .join(format!("mines-server{}", env::consts::EXE_SUFFIX));
+        let port = find_free_port();
+        let log = root.path.join("mines-server.error.log");
+        let mut command = Command::new(exe);
+        command.arg("--data").arg(root.path.join("mines-data")).args([
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--seed",
+            "7",
+        ]);
+        let server = ServerProcess::spawn(command, port, &log);
+        Self { server, log }
+    }
+
+    // A server with a seed writes the mines of each game it starts to its error log
+    fn wait_for_layout(&self) -> Vec<usize> {
+        let read = || -> Option<Vec<usize>> {
+            let log = fs::read_to_string(&self.log).ok()?;
+            let mines = log.lines().find_map(|line| line.strip_prefix("mines-server: mines "))?;
+            mines.split(',').map(|cell| cell.parse().ok()).collect()
+        };
+        wait_until("a game of mines starts", WAIT_LIMIT, || read().is_some());
+        read().unwrap()
     }
 }
 
@@ -1013,7 +1303,7 @@ impl BundleKit {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let picture = workspace.join("guests/showcase/assets").join(PICTURE_ASSET);
         fs::copy(picture, dist.join(PICTURE_ASSET)).unwrap();
-        let hello = pack_guest(&pack, &key, "hello", &apps);
+        let hello = pack_guest(&pack, &key, "guests", "hello", &apps);
         let pictures_bare = apps.join("pictures.nak");
         let pictures_one_file = apps.join("site.nak");
         pack_picture_guest(&pack, &key, &dist, &pictures_bare, false);
@@ -1181,7 +1471,7 @@ impl Server {
     }
 
     fn wait_for_request(&self, path: &str) {
-        wait_until(&format!("a request of {path}"), || {
+        wait_until(&format!("a request of {path}"), UPDATE_WAIT, || {
             self.releases
                 .0
                 .lock()
@@ -1244,6 +1534,7 @@ fn open_window(root: &Root, name: &str, mut command: Command) -> Window {
     let output = root.path.join(format!("{name}.output.log"));
     command
         .env("NAK_E2E_STATUS_LOG", &log)
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(fs::File::create(&output).unwrap()))
         .stderr(Stdio::from(
             fs::File::create(root.path.join(format!("{name}.error.log"))).unwrap(),
@@ -1313,6 +1604,17 @@ fn build_with_profile(package: &str, feature: Option<&str>, envs: &[(&str, &str)
     target.join(profile).join(name)
 }
 
+#[cfg(windows)]
+fn find_box(line: &str, name: &str, id: u64) -> Option<[i32; 4]> {
+    find_field(line, name).split(';').find_map(|entry| {
+        let (hex, sides) = entry.split_once('@')?;
+        (u64::from_str_radix(hex, 16).ok()? == id).then(|| {
+            let sides: Vec<i32> = sides.split(',').map(|side| side.parse().unwrap()).collect();
+            sides.try_into().unwrap()
+        })
+    })
+}
+
 fn find_field<'a>(line: &'a str, name: &str) -> &'a str {
     let prefix = format!("{name}=");
     (line.split('|').find_map(|field| field.strip_prefix(prefix.as_str()))).unwrap_or_default()
@@ -1331,13 +1633,13 @@ fn parse_view_rect(line: &str) -> [i32; 4] {
     sides.try_into().unwrap()
 }
 
-fn pack_guest(pack: &Path, key: &Path, name: &str, out: &Path) -> PathBuf {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+fn pack_guest(pack: &Path, key: &Path, workspace: &str, name: &str, out: &Path) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let image = out.join(format!("{name}.nak"));
     let status = Command::new(pack)
         .arg("build")
         .arg("--manifest-path")
-        .arg(workspace.join("guests").join("Cargo.toml"))
+        .arg(root.join(workspace).join("Cargo.toml"))
         .args(["-p", name, "--key"])
         .arg(key)
         .arg("--out")
@@ -1597,10 +1899,10 @@ fn read_registration_keys() -> Vec<Vec<u8>> {
     keys.to_vec()
 }
 
-fn wait_until(what: &str, is_reached: impl Fn() -> bool) {
+fn wait_until(what: &str, limit: Duration, is_reached: impl Fn() -> bool) {
     let started = Instant::now();
     while !is_reached() {
-        assert!(started.elapsed() < WAIT_LIMIT, "{what} did not happen");
+        assert!(started.elapsed() < limit, "{what} did not happen");
         thread::sleep(POLL_WAIT);
     }
 }
@@ -1609,62 +1911,80 @@ fn wait_until(what: &str, is_reached: impl Fn() -> bool) {
 fn focus_second_window(_place: &Place, _root: &Root, first: &Window, second: &mut Window) {
     focus_window(first.child.id());
     focus_window(second.child.id());
-    second.wait_for_line("card=installed 0.98.2|dot=0");
+    second.wait_for_update("card=installed 0.98.2|dot=0");
+}
+
+#[cfg(windows)]
+fn click_box(window: &Window, line: &str, id: u64, buttons: [u32; 2]) {
+    let [x, y, end_x, end_y] = find_box(line, "targets", id).expect("the window shows the tile");
+    let [x, y] = find_screen_point(window, [(x + end_x) / 2, (y + end_y) / 2]);
+    win_input::press_at(x, y, &buttons);
+}
+
+#[cfg(windows)]
+struct KeptClipboard(String);
+
+#[cfg(windows)]
+impl Drop for KeptClipboard {
+    fn drop(&mut self) {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Set-Clipboard -Value $env:NAK_E2E_CLIPBOARD",
+        ]);
+        _ = command
+            .env("NAK_E2E_CLIPBOARD", self.0.trim_end_matches(['\r', '\n']))
+            .status();
+    }
+}
+
+#[cfg(windows)]
+fn run_powershell(script: &str, value: &str) -> String {
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("NAK_E2E_CLIPBOARD", value)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{script} failed\n{stderr}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[cfg(windows)]
+fn find_screen_point(window: &Window, [x, y]: [i32; 2]) -> [i32; 2] {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+
+    let handle = win_input::find_window(window.child.id()).expect("a window of nak");
+    let mut point = POINT { x, y };
+    // @SAFETY The window handle comes from EnumWindows and the call writes one POINT into a local
+    unsafe { ClientToScreen(handle, &mut point) };
+    [point.x, point.y]
 }
 
 // Windows lets the foreground process hand the foreground to another window, so the harness joins the input of the
 // foreground thread for the call
 #[cfg(windows)]
 fn focus_window(pid: u32) {
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
-        SetForegroundWindow,
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
     };
 
-    struct Search {
-        pid: u32,
-        window: HWND,
-    }
-
-    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> i32 {
-        // @SAFETY EnumWindows passes back the pointer to the Search that focus_window owns for the whole call
-        let search = unsafe { &mut *(search as *mut Search) };
-        let mut pid = 0;
-        let mut class = [0u16; 64];
-        // @SAFETY The window handle comes from EnumWindows and the buffers outlive both calls
-        let class_len = unsafe {
-            GetWindowThreadProcessId(window, &mut pid);
-            GetClassNameW(window, class.as_mut_ptr(), class.len() as i32)
-        };
-        let class = String::from_utf16_lossy(&class[..class_len.max(0) as usize]);
-        // @SAFETY The window handle comes from EnumWindows
-        if pid == search.pid && class == "Window Class" && unsafe { IsWindowVisible(window) } != 0 {
-            search.window = window;
-            return 0;
-        }
-        1
-    }
-
-    let mut search = Search {
-        pid,
-        window: std::ptr::null_mut(),
-    };
-    // @SAFETY visit reads the Search through the pointer only while EnumWindows runs
-    unsafe { EnumWindows(Some(visit), &mut search as *mut Search as LPARAM) };
-    assert!(!search.window.is_null(), "no window of process {pid}");
+    let window = win_input::find_window(pid).unwrap_or_else(|| panic!("no window of process {pid}"));
     // @SAFETY Plain calls on a window handle that EnumWindows returned and on thread ids of this session
     let is_focused = unsafe {
         let foreground = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
         let this_thread = GetCurrentThreadId();
         let is_attached = AttachThreadInput(this_thread, foreground, 1) != 0;
-        BringWindowToTop(search.window);
-        let is_set = SetForegroundWindow(search.window) != 0;
+        BringWindowToTop(window);
+        let is_set = SetForegroundWindow(window) != 0;
         if is_attached {
             AttachThreadInput(this_thread, foreground, 0);
         }
-        is_set && GetForegroundWindow() == search.window
+        is_set && GetForegroundWindow() == window
     };
     assert!(
         is_focused,

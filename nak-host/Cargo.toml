@@ -17,6 +17,10 @@ categories = ["gui", "rendering::engine", "virtualization", "network-programming
 name = "nak"
 path = "src/main.rs"
 
+[[test]]
+name = "resize"
+required-features = ["e2e-test"]
+
 [dependencies]
 nak-abi.workspace = true
 nak-ui.workspace = true

@@ -1,5 +1,6 @@
 //! Per-View guest input queue and Frame Arena input-region writer. Packs pending text edits, watched boxes, the current
-//! route, request completions, queued input events, and held scancodes at the top of the Frame Arena before `render()`.
+//! route, request completions, queued input events, the right click and held scancodes at the top of the Frame Arena
+//! before `render()`.
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
@@ -13,13 +14,16 @@ use nak_abi::event::{
     POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, PointerEvent, TextCommittedEvent, ValueEvent,
     WheelEvent,
 };
-use nak_abi::frame::{FrameContext, HOST_INPUT_ALIGN, TextSplice, WatchEntry};
+use nak_abi::frame::{
+    FRAME_INPUT_RIGHT_CLICK, FrameContext, HOST_INPUT_ALIGN, RightClickInput, TextSplice, WatchEntry,
+};
 use nak_abi::queue::Cqe;
 use nak_abi::wire::MAX_ROUTE_BYTES;
 use nak_ui::TextSpliceInput;
 
 const CQE_BYTES: u32 = size_of::<Cqe>() as u32;
 const EVENT_BYTES: u32 = size_of::<InputEvent>() as u32;
+const RIGHT_CLICK_BYTES: u32 = size_of::<RightClickInput>() as u32;
 const SPLICE_BYTES: u32 = size_of::<TextSplice>() as u32;
 const WATCH_ENTRY_BYTES: u32 = size_of::<WatchEntry>() as u32;
 const MIN_EVENT_ROOM: u32 = 1024;
@@ -48,9 +52,12 @@ pub struct HostEnvironment {
     pub env_flags: u16,
 }
 
-/// The events of one View that wait for its next `render()`, oldest first, and the scancodes it holds down.
+/// The events of one View that wait for its next `render()`, oldest first, the scancodes it holds down and its right click.
 #[derive(Default)]
 pub struct InputQueue {
+    /// The ids of the right click, which every frame carries while one is other than 0. The first frame that carries
+    /// `right_clicked_id` clears it.
+    pub right_click: RightClickInput,
     events: VecDeque<QueuedEvent>,
     scancodes_down: [u64; 4],
 }
@@ -233,10 +240,11 @@ impl InputQueue {
 }
 
 /// The most bytes a splice inserts in one frame with an input region of `budget` bytes, `watch_count` watch entries and a
-/// route of `route_len` bytes, so `MIN_EVENT_ROOM` bytes stay for the events.
+/// route of `route_len` bytes, so `MIN_EVENT_ROOM` bytes stay for the events and a `RightClickInput` fits.
 pub fn calculate_max_inserted(budget: u32, watch_count: usize, route_len: usize) -> usize {
     let route_bytes = (route_len as u32).next_multiple_of(HOST_INPUT_ALIGN);
-    let taken = SPLICE_BYTES + WATCH_ENTRY_BYTES * watch_count as u32 + route_bytes + MIN_EVENT_ROOM;
+    let taken =
+        SPLICE_BYTES + WATCH_ENTRY_BYTES * watch_count as u32 + route_bytes + MIN_EVENT_ROOM + RIGHT_CLICK_BYTES;
     let room = budget.saturating_sub(taken);
     (room & !(HOST_INPUT_ALIGN - 1)) as usize
 }
@@ -246,7 +254,8 @@ pub fn calculate_max_inserted(budget: u32, watch_count: usize, route_len: usize)
 /// their text payloads) as fit `budget`, plus the View's held scancodes. Drained completions with non-empty bodies move
 /// into `writes`, the first one whatever its size and the rest up to `MAX_WRITEBACK_BYTES_PER_FRAME`. Unsent completions
 /// and events stay queued in order for the next frame, and oversized committed text splits on a UTF-8 character boundary.
-/// Returns whether the region carries a key or a press or release of a pointer button.
+/// The `RightClickInput` of `queue` ends the region while one of its ids is other than 0. Returns whether the region
+/// carries a key, a press or release of a pointer button or a right click.
 // @INVARIANT `splice`, `watches` and `route` fit `budget`, and every block starts 8-byte aligned, so the region ends at the
 // end of the Frame Arena. `calculate_max_inserted` leaves `MIN_EVENT_ROOM` after them, so 16 completions fit every frame
 pub fn write_input_region(
@@ -263,6 +272,13 @@ pub fn write_input_region(
 ) -> bool {
     out.clear();
     debug_assert!(route.len() <= MAX_ROUTE_BYTES, "the route fits its budget");
+    let right_click = queue.right_click;
+    let right_click_bytes = if right_click == RightClickInput::default() {
+        0
+    } else {
+        RIGHT_CLICK_BYTES
+    };
+    let budget = budget.saturating_sub(right_click_bytes);
     let splice_bytes = splice.map_or(0, |input| calculate_splice_bytes(input.inserted.len()));
     let watch_bytes = WATCH_ENTRY_BYTES * watches.len() as u32;
     let route_bytes = (route.len() as u32).next_multiple_of(HOST_INPUT_ALIGN);
@@ -304,7 +320,7 @@ pub fn write_input_region(
         break;
     }
     let event_bytes = EVENT_BYTES * events.len() as u32;
-    let total = head_bytes + event_bytes + text_bytes.next_multiple_of(HOST_INPUT_ALIGN);
+    let total = head_bytes + event_bytes + text_bytes.next_multiple_of(HOST_INPUT_ALIGN) + right_click_bytes;
     let input_base = arena_end - total;
     if let Some(input) = splice {
         out.extend_from_slice(bytemuck::bytes_of(&input.splice));
@@ -345,7 +361,12 @@ pub fn write_input_region(
     for queued in &events {
         out.extend_from_slice(queued.text.as_bytes());
     }
-    out.resize(total as usize, 0);
+    out.resize((total - right_click_bytes) as usize, 0);
+    if right_click_bytes != 0 {
+        out.extend_from_slice(bytemuck::bytes_of(&right_click));
+        context.input_flags |= FRAME_INPUT_RIGHT_CLICK;
+        queue.right_click.right_clicked_id = 0;
+    }
     context.watch_offset = if watches.is_empty() {
         0
     } else {
@@ -363,7 +384,7 @@ pub fn write_input_region(
     context.events_offset = if events.is_empty() { 0 } else { events_offset };
     context.events_count = events.len() as u32;
     context.scancodes_down = queue.scancodes_down;
-    events.iter().any(|queued| is_key_or_button(&queued.event))
+    right_click.right_clicked_id != 0 || events.iter().any(|queued| is_key_or_button(&queued.event))
 }
 
 // The first completion goes whatever its size, so a single 16 MiB answer reaches the guest in one frame
@@ -767,10 +788,10 @@ mod tests {
         assert!(!queue.has_waking_events());
     }
 
-    // Catches a splice that takes the room of the events on the smallest arena with every watch and the longest route, which
-    // would hold back every event of a frame that pastes.
+    // Catches a splice that takes the room of the events or of the right click on the smallest arena with every watch and the
+    // longest route, which would hold back every event of a frame that pastes or the right click.
     #[test]
-    fn the_largest_splice_on_the_smallest_arena_leaves_room_for_an_event_and_its_text() {
+    fn the_largest_splice_on_the_smallest_arena_leaves_room_for_an_event_and_the_right_click_at_the_end() {
         let budget = MIN_FRAME_ARENA_BYTES / MAX_HOST_INPUT_DIVISOR;
         let watch_count = calculate_max_watch_entries(MIN_FRAME_ARENA_BYTES) as usize;
         let watches = vec![WatchEntry::default(); watch_count];
@@ -785,7 +806,15 @@ mod tests {
             },
             inserted: &inserted,
         };
-        let mut queue = InputQueue::default();
+        let right_click = RightClickInput {
+            right_clicked_id: 5,
+            right_pressed_id: 5,
+            context_menu_id: 5,
+        };
+        let mut queue = InputQueue {
+            right_click,
+            ..InputQueue::default()
+        };
         queue.push_text(&"t".repeat((MIN_EVENT_ROOM - EVENT_BYTES) as usize), 0);
         let mut context = FrameContext::default();
         let mut out = Vec::new();
@@ -804,5 +833,9 @@ mod tests {
         assert!(out.len() as u32 <= budget);
         assert_eq!(context.events_count, 1);
         assert!(queue.events.is_empty());
+        assert_eq!(
+            &out[out.len() - RIGHT_CLICK_BYTES as usize..],
+            bytemuck::bytes_of(&right_click)
+        );
     }
 }

@@ -105,16 +105,19 @@ fn assert_menu_items(solver: &LayoutSolver) {
 }
 
 fn capture_context_menu(x: i32, y: i32) -> LayoutSolver {
-    let solver = capture_and_solve(|ui| {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
         let page = ui.style_page();
         ui.container(page, |ui| {
-            ui.context_menu(CONTEXT_MENU, x, y, |ui| {
+            ui.context_menu(CONTEXT_MENU, |ui| {
                 ui.menu_item(MENU_ITEMS[0], "Copy");
                 ui.menu_item(MENU_ITEMS[1], "Paste");
                 ui.menu_item(MENU_ITEMS[2], "Delete");
             });
         });
     });
+    solver.set_context_menu_point(Some([x, y]));
+    solve_view(&mut solver, ClipRect::from_viewport(0, 0, VIEW_W, VIEW_H), 0);
     let element = solver.elements()[find_element(&solver, CONTEXT_MENU)];
     assert_eq!(element.role, ROLE_MENU);
     assert!(is_top_layer(element.layout_flags));

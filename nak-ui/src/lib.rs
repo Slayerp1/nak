@@ -88,8 +88,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_abi::element::{
     A11Y_BUSY, A11Y_EXPANDABLE, A11Y_EXPANDED, A11Y_INVALID, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_SELECTED,
-    A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
-    ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START,
+    A11Y_TAKES_POINTER, A11Y_TAKES_RIGHT_CLICK, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER,
+    ALIGN_END, ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START,
     ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT,
     BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE,
     CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
@@ -109,18 +109,18 @@ use nak_abi::element::{
     IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN,
     IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
     IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK,
-    LAYER_ALIGN_START, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END, LAYER_SIDE_INLINE_START,
-    LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR, LAYOUT_NO_SELECT, LAYOUT_OPTIONAL,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK,
-    LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK, MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS,
-    MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_VIEW_PERMILLE, PLACEMENT_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y, PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER,
-    ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_CODE, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_IMAGE,
-    ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION,
-    ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE,
-    ROLE_TEXT_INPUT, ROLE_TOOLTIP, SLIDER_KEY_NONE, UiElement, WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT,
-    WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before, count_first_mask_words, read_link_block,
-    read_mask2,
+    LAYER_ALIGN_START, LAYER_AT_CONTEXT_POINT, LAYER_SIDE_BLOCK_END, LAYER_SIDE_BLOCK_START, LAYER_SIDE_INLINE_END,
+    LAYER_SIDE_INLINE_START, LAYER_SIDE_MASK, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_HIDE_SCROLLBAR,
+    LAYOUT_NO_SELECT, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM, LAYOUT_TEXT_WRAP,
+    LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, LEAF_KIND_SHIFT, LEAF_PIXELS, LEAF_TEXT_INPUT, MAIN_ALIGN_MASK,
+    MAIN_ALIGN_SHIFT, MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, MAX_HEADING_LEVEL, MAX_VIEW_PERMILLE, PLACEMENT_MASK,
+    PLACEMENT_OVERLAY, PLACEMENT_SHIFT, PLACEMENT_STICKY_X, PLACEMENT_STICKY_XY, PLACEMENT_STICKY_Y,
+    PLACEMENT_TOP_LAYER, PLACEMENT_TOP_LAYER_HOVER, ROLE_BANNER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_CODE, ROLE_DIALOG,
+    ROLE_HEADER_ROW, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_LIST, ROLE_LIST_ITEM, ROLE_LISTBOX, ROLE_MENU,
+    ROLE_MENU_ITEM, ROLE_NONE, ROLE_OPTION, ROLE_PROGRESS, ROLE_QUOTE, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_ROW,
+    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, ROLE_TEXT_INPUT, ROLE_TOOLTIP, SLIDER_KEY_NONE, UiElement,
+    WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before,
+    count_first_mask_words, read_link_block, read_mask2,
 };
 use nak_abi::frame::{FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry};
 use nak_abi::icon;
@@ -1160,15 +1160,13 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
-    /// Emits a top-layer menu (`id`, behaving like `dropdown`) anchored at logical coordinates `(x, y)` inside the
-    /// parent's inner box, flipping and clamping to stay inside the View. Emit directly under an unpadded root (such as
-    /// `style_page`) so a right-click `PointerEvent` position opens the menu directly under the pointer.
-    pub fn context_menu(&mut self, id: u64, x: i32, y: i32, children: impl FnOnce(&mut Self)) {
-        let point = Style::new().overlay().offset(x, y);
-        self.container(point, |ui| {
-            let menu = ui.style_menu(id);
-            ui.container(menu, children);
-        });
+    /// Emits a top-layer menu (`id`, behaving like `dropdown`) at the point where the Host opened the context menu of the
+    /// View (`LAYER_AT_CONTEXT_POINT`), flipped and clamped inside the View, under any parent. Write it while
+    /// `nak_sdk::Frame::is_context_menu_open` returns `true` for the element with `Style::takes_right_click`.
+    pub fn context_menu(&mut self, id: u64, children: impl FnOnce(&mut Self)) {
+        let mut menu = self.style_menu(id);
+        menu.element.layout_flags |= LAYER_AT_CONTEXT_POINT;
+        self.container(menu, children);
     }
 
     /// Emits a switch, on when `on`, with `label` to its right. A press anywhere on the row clicks `id`, and the guest
@@ -3173,6 +3171,16 @@ impl<E: Copy> Style<E> {
     /// require an `id` other than 0.
     pub const fn takes_pointer(mut self) -> Self {
         self.element.a11y_flags |= A11Y_TAKES_POINTER;
+        self
+    }
+
+    /// Declares the element as the target of a right press, of the `Menu` key and of `Shift+F10` on it or inside it
+    /// (`A11Y_TAKES_RIGHT_CLICK`), read with `nak_sdk::Frame::right_clicked_id`, `nak_sdk::Frame::right_pressed_id` and
+    /// `nak_sdk::Frame::is_context_menu_open`. Left presses, hover and drags stay with `takes_pointer` and `draggable`. A
+    /// text input inside it keeps the editing menu of the Host unless it declares the bit too, and an element with an
+    /// `id` of 0 and this bit keeps the right press from its declared ancestors.
+    pub const fn takes_right_click(mut self) -> Self {
+        self.element.a11y_flags |= A11Y_TAKES_RIGHT_CLICK;
         self
     }
 

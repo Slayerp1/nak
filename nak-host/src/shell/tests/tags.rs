@@ -311,7 +311,7 @@ fn details_toggles_on_click_and_persists_across_navigation_and_edits() {
     assert_eq!(shows(&shell), [true, false, true]);
 
     fs::write(dir.path.join("a.md"), format!("new line\n\n{body}")).unwrap();
-    shell.follow_link_target(0, Ok("/b.md".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/b.md".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "other");
     shell.navigate(0, Navigation::Back, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "new line");
@@ -346,19 +346,19 @@ fn fragment_inside_closed_details_opens_enclosing_sections() {
     let mut shell = open_page(&dir, "a.md", &source);
     assert!(!has_view_text(shell.view(0), "inner"));
     for _ in 0..2 {
-        shell.follow_link_target(0, Ok("#deep-1".to_owned()), false, 1280, 800);
+        shell.follow_link_target(0, Ok("#deep-1".to_owned()), LinkOpening::Here, 1280, 800);
         assert_shown(&mut shell);
     }
     fs::write(dir.path.join("b.md"), "other page").unwrap();
     let mut shell = open_route(&dir, "/b.md", shell);
     wait_for_text(&mut shell, &mut FrameBuffers::new(), "other page");
-    shell.follow_link_target(0, Ok("/a.md#after".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/a.md#after".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut FrameBuffers::new(), "After");
     FrameBuffers::new().draw(&mut shell);
     assert!(!has_view_text(shell.view(0), "hidden") && !has_view_text(shell.view(0), "inner"));
     shell.navigate(0, Navigation::Back, 1280, 800);
     wait_for_text(&mut shell, &mut FrameBuffers::new(), "other page");
-    shell.follow_link_target(0, Ok("/a.md#deep-1".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("/a.md#deep-1".to_owned()), LinkOpening::Here, 1280, 800);
     assert_shown(&mut shell);
     let mut shell = open_route(&dir, "/a.md#deep-1", shell);
     assert_shown(&mut shell);
@@ -367,11 +367,11 @@ fn fragment_inside_closed_details_opens_enclosing_sections() {
     buffers.draw(&mut shell);
     buffers.draw(&mut shell);
     assert!(!has_view_text(shell.view(0), "Deep 1"));
-    shell.follow_link_target(0, Ok("#deep-1".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("#deep-1".to_owned()), LinkOpening::Here, 1280, 800);
     assert_shown(&mut shell);
 
     let mut shell = open_page(&dir, "a.md", &source);
-    shell.follow_link_target(0, Ok("#deep-1".to_owned()), false, 1280, 800);
+    shell.follow_link_target(0, Ok("#deep-1".to_owned()), LinkOpening::Here, 1280, 800);
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     buffers.draw(&mut shell);
     wait_for_arrivals(&mut shell);
@@ -385,7 +385,7 @@ fn fragment_inside_closed_details_opens_enclosing_sections() {
         <details><summary>two</summary>\n\n## <a name=\"old part\"></a> Second\n\n</details>";
     for (part, shown) in [("api", [true, false]), ("old%20part", [false, true])] {
         let mut shell = open_page(&dir, "c.md", source);
-        shell.follow_link_target(0, Ok(format!("#{part}")), false, 1280, 800);
+        shell.follow_link_target(0, Ok(format!("#{part}")), LinkOpening::Here, 1280, 800);
         let heading = if shown[0] { "API" } else { "Second" };
         wait_for_text(&mut shell, &mut FrameBuffers::new(), heading);
         let is_shown = ["API", "Second"].map(|text| has_view_text(shell.view(0), text));

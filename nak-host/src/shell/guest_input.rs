@@ -287,6 +287,7 @@ fn find_named_hid_usage(named: NamedKey) -> Option<u8> {
         NamedKey::F22 => key::F22,
         NamedKey::F23 => key::F23,
         NamedKey::F24 => key::F24,
+        NamedKey::ContextMenu => key::CONTEXT_MENU,
         _ => return None,
     })
 }

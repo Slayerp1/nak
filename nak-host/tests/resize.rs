@@ -11,25 +11,24 @@
 use std::env;
 use std::fs;
 use std::path::Path;
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTBOTTOMRIGHT, HWND_TOPMOST,
-    IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_SHOWWINDOW, SendMessageW, SetWindowPos, WM_CLOSE, WM_NCHITTEST,
+    GetWindowRect, HTBOTTOMRIGHT, HWND_TOPMOST, PostMessageW, SWP_SHOWWINDOW, SendMessageW, SetWindowPos, WM_CLOSE,
+    WM_NCHITTEST,
 };
+
+use win_input::{find_window, move_pointer, send_mouse, use_physical_pixels};
+
+#[allow(dead_code, reason = "each test file sends some of the inputs")]
+mod win_input;
 
 const NAK: &str = env!("CARGO_BIN_EXE_nak");
 const ANIMATION_PACK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../animation.nak");
-const WINDOW_CLASS: &str = "Window Class";
 const WINDOW_AT: [i32; 4] = [100, 100, 900, 700];
 const WINDOW_WAIT: Duration = Duration::from_secs(20);
 const POLL_WAIT: Duration = Duration::from_millis(50);
@@ -42,7 +41,6 @@ const REST: Duration = Duration::from_millis(300);
 const SECOND_DRAG: Duration = Duration::from_millis(1000);
 const REST_GAP_US: f64 = 200_000.0;
 const MIN_RESIZES: usize = 100;
-const ABSOLUTE_RANGE: i64 = 65_536;
 
 // Catches a resize that builds a swapchain for a size, which takes 11 ms on the driver of AMD and shakes the text while the
 // window resizes.
@@ -50,11 +48,17 @@ const ABSOLUTE_RANGE: i64 = 65_536;
 #[ignore = "opens a window of nak and resizes it for 20 s"]
 fn a_resize_draws_every_size_in_the_first_swapchain() {
     let data_dir = env::temp_dir().join(format!("nak-resize-{}", process::id()));
-    let output = Command::new(NAK)
+    fs::create_dir_all(&data_dir).expect("the data folder");
+    let mut command = Command::new(NAK);
+    command
         .arg("--measure-resize")
         .env("NAK_DATA_DIR", &data_dir)
-        .output()
-        .expect("nak runs");
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = end_with_the_test(&mut command, &data_dir).spawn().expect("nak runs");
+    let stdin = child.stdin.take();
+    let output = child.wait_with_output().expect("nak exits");
+    drop(stdin);
     let _ = fs::remove_dir_all(&data_dir);
     let printed = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "nak failed: {printed}");
@@ -79,8 +83,7 @@ fn a_resize_draws_every_size_in_the_first_swapchain() {
 #[test]
 #[ignore = "opens a window of nak and drags its corner with the mouse for 3 s"]
 fn a_drag_of_the_corner_resizes_the_window_and_the_animation_goes_on_while_the_hand_rests() {
-    // @SAFETY The call takes a constant context and changes only how this process reads coordinates
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    use_physical_pixels();
     let data_dir = env::temp_dir().join(format!("nak-drag-{}", process::id()));
     fs::create_dir_all(&data_dir).expect("the data folder");
     let frame_log = data_dir.join("frames.tsv");
@@ -93,7 +96,7 @@ fn a_drag_of_the_corner_resizes_the_window_and_the_animation_goes_on_while_the_h
     if let Some(gpu) = env::var_os("NAK_TEST_GPU") {
         command.arg("--gpu").arg(gpu);
     }
-    let mut child = command.spawn().expect("nak runs");
+    let mut child = end_with_the_test(&mut command, &data_dir).spawn().expect("nak runs");
     let window = wait_for_window(child.id());
     let [x, y, width, height] = WINDOW_AT;
     // @SAFETY The window handle comes from EnumWindows for the process of the test
@@ -131,6 +134,13 @@ fn a_drag_of_the_corner_resizes_the_window_and_the_animation_goes_on_while_the_h
     assert!(rest_frames > 0, "the animation drew no frame while the hand rested");
 }
 
+// A nak with the e2e-test feature and a status log ends at the end of its stdin, which closes when this process ends
+fn end_with_the_test<'a>(command: &'a mut Command, data_dir: &Path) -> &'a mut Command {
+    command
+        .env("NAK_E2E_STATUS_LOG", data_dir.join("status.log"))
+        .stdin(Stdio::piped())
+}
+
 // The drag goes up and left from the corner and back, one pixel a move on each axis
 fn drag_corner(corner: [i32; 2], length: Duration, moves: &mut i32) {
     let started = Instant::now();
@@ -154,40 +164,6 @@ fn wait_for_window(pid: u32) -> HWND {
     }
 }
 
-fn find_window(pid: u32) -> Option<HWND> {
-    struct Search {
-        pid: u32,
-        window: HWND,
-    }
-
-    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> i32 {
-        // @SAFETY EnumWindows passes back the pointer to the Search that find_window owns for the whole call
-        let search = unsafe { &mut *(search as *mut Search) };
-        let mut pid = 0;
-        let mut class = [0u16; 64];
-        // @SAFETY The window handle comes from EnumWindows and the buffers outlive both calls
-        let class_len = unsafe {
-            GetWindowThreadProcessId(window, &mut pid);
-            GetClassNameW(window, class.as_mut_ptr(), class.len() as i32)
-        };
-        let class = String::from_utf16_lossy(&class[..class_len.max(0) as usize]);
-        // @SAFETY The window handle comes from EnumWindows
-        if pid == search.pid && class == WINDOW_CLASS && unsafe { IsWindowVisible(window) } != 0 {
-            search.window = window;
-            return 0;
-        }
-        1
-    }
-
-    let mut search = Search {
-        pid,
-        window: std::ptr::null_mut(),
-    };
-    // @SAFETY visit reads the Search through the pointer only while EnumWindows runs
-    unsafe { EnumWindows(Some(visit), &mut search as *mut Search as LPARAM) };
-    (!search.window.is_null()).then_some(search.window)
-}
-
 // The border that sizes a window on Windows 11 lies outside its visible frame, so the point comes from the hit test
 fn find_resize_corner(window: HWND) -> [i32; 2] {
     let mut rect = RECT::default();
@@ -202,43 +178,6 @@ fn find_resize_corner(window: HWND) -> [i32; 2] {
         }
     }
     panic!("no point near the bottom right corner sizes the window");
-}
-
-fn move_pointer(x: i32, y: i32) {
-    // @SAFETY GetSystemMetrics takes no pointers
-    let [left, top, width, height] = [
-        SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
-        SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN,
-    ]
-    .map(|metric| i64::from(unsafe { GetSystemMetrics(metric) }));
-    let dx = ((i64::from(x) - left) * ABSOLUTE_RANGE + width - 1) / width;
-    let dy = ((i64::from(y) - top) * ABSOLUTE_RANGE + height - 1) / height;
-    send_mouse(
-        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        dx as i32,
-        dy as i32,
-    );
-}
-
-fn send_mouse(flags: u32, dx: i32, dy: i32) {
-    let input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx,
-                dy,
-                mouseData: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    // @SAFETY SendInput reads one INPUT from a local of the size it is told
-    let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
-    assert_eq!(sent, 1, "Windows refused the mouse input");
 }
 
 // Each row of the frame log holds the time of the frame and its cause in the first two columns

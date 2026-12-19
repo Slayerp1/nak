@@ -56,6 +56,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "colors"
+version = "0.1.0"
+dependencies = [
+ "nak-sdk",
+]
+
+[[package]]
 name = "context_menu"
 version = "0.1.0"
 dependencies = [

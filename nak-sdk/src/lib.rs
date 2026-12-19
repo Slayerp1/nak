@@ -104,10 +104,11 @@ pub use nak_abi::route::decode_percent;
 pub use nak_abi::{icon, key};
 pub use nak_ui::{
     BADGE_FONT_SIZE, BADGE_PADDING_X, BUTTON_FONT_SIZE, BUTTON_HEIGHT, ButtonState, CHECKBOX_SIZE,
-    CHOICE_GROUP_SPACING, Cursor, DISABLED_ALPHA, Ext, ICON_FONT_SIZE, IntoStyle, Paint, Palette, ResizeHandle, Role,
-    SLIDER_HEIGHT, SLIDER_THUMB_SIZE, ScrollAlign, Select, SliderSteps, Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInput,
-    TextInputBuffer, TextSource, Tone, Variant, VirtualList, VirtualRows, blend_opaque, child_id, hex, id, item_id,
-    item_index, oklch, oklcha, premultiply, rgb, rgba, to_pixel, with_alpha,
+    CHOICE_GROUP_SPACING, ColorInput, ColorPicker, Cursor, DISABLED_ALPHA, Ext, HEX_COLOR_BYTES, ICON_FONT_SIZE,
+    IntoStyle, Paint, Palette, ResizeHandle, Role, SLIDER_HEIGHT, SLIDER_THUMB_SIZE, ScrollAlign, Select, SliderSteps,
+    Style, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextInput, TextInputBuffer, TextSource, Tone, Variant, VirtualList,
+    VirtualRows, blend_opaque, child_id, hex, id, item_id, item_index, oklch, oklcha, premultiply, rgb, rgba, to_pixel,
+    with_alpha,
 };
 pub use net::{navigate, replace_route};
 
@@ -655,6 +656,52 @@ impl<const N: usize> TextInputBuffer for TextBuffer<N> {
 
     fn apply_splice(&mut self, splice: &nak_abi::frame::TextSplice, inserted: &str) {
         self.apply_splice_in_frame(splice, inserted, FRAME_GEN.load(Ordering::Relaxed));
+    }
+
+    fn as_str(&self) -> &str {
+        TextBuffer::as_str(self)
+    }
+
+    fn set(&mut self, text: &str) {
+        TextBuffer::set(self, text);
+    }
+}
+
+/// Color (`0xRRGGBBAA`) and hex-field buffer for `Ui::color_picker`, stored in `App`.
+pub struct PickedColor {
+    rgba: u32,
+    hex: TextBuffer<HEX_COLOR_BYTES>,
+}
+
+impl PickedColor {
+    /// Creates the color `rgba`, a `0xRRGGBBAA`, usable in a `const` initializer of the `App`.
+    pub const fn from_rgba(rgba: u32) -> Self {
+        Self {
+            rgba,
+            hex: TextBuffer::new(),
+        }
+    }
+
+    /// The color as `0xRRGGBBAA`.
+    pub const fn rgba(&self) -> u32 {
+        self.rgba
+    }
+
+    /// Replaces the color with `rgba`. The hex field follows at the next `Ui::color_picker` unless it has the focus.
+    pub const fn set_rgba(&mut self, rgba: u32) {
+        self.rgba = rgba;
+    }
+}
+
+impl ColorInput for PickedColor {
+    type Hex = TextBuffer<HEX_COLOR_BYTES>;
+
+    fn rgba_mut(&mut self) -> &mut u32 {
+        &mut self.rgba
+    }
+
+    fn hex_mut(&mut self) -> &mut Self::Hex {
+        &mut self.hex
     }
 }
 

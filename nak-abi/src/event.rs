@@ -27,8 +27,8 @@ pub const EVENT_DROP: u16 = 8;
 /// innermost first.
 pub const EVENT_DISMISSED: u16 = 9;
 /// `InputEvent::kind` emitted when the Host changes the value of a control whose drag and keys it owns, such as a slider
-/// with an `EXT_SLIDER` block (decoded with `InputEvent::value_changed`). An input region holds at most one such event
-/// per control id.
+/// with an `EXT_SLIDER` block or a color picker part with an `EXT_COLOR_FIELD` block (decoded with
+/// `InputEvent::value_changed`). An input region holds at most one such event per control id.
 pub const EVENT_VALUE_CHANGED: u16 = 10;
 
 /// Mouse pointer device kind (`0`) in `PointerEvent`.
@@ -261,7 +261,7 @@ pub struct ValueEvent {
     pub id_low: u32,
     /// High 32 bits of the control's `u64` id.
     pub id_high: u32,
-    /// New value, in thousandths (`0..=1000`) for a slider.
+    /// New value, in thousandths (`0..=1000`) for a slider or `0xRRGGBBAA` for an `EXT_COLOR_FIELD`.
     pub value: u32,
     /// Reserved trailing payload words, always `0`.
     pub reserved: [u32; 4],

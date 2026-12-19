@@ -2,8 +2,9 @@
 #![no_main]
 
 use nak_sdk::{
-    ButtonState, Cursor, DISABLED_ID, Frame, ICON_FONT_SIZE, Paint, Palette, ScrollAlign, Style, TextBuffer, Tone, Ui,
-    Variant, VirtualList, VirtualRows, hex, icon, id, item_id, item_index, nak_main, oklch, rgb, to_pixel,
+    ButtonState, Cursor, DISABLED_ID, Frame, ICON_FONT_SIZE, Paint, Palette, PickedColor, ScrollAlign, Style,
+    TextBuffer, Tone, Ui, Variant, VirtualList, VirtualRows, hex, icon, id, item_id, item_index, nak_main, oklch, rgb,
+    to_pixel,
 };
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -104,6 +105,9 @@ const SLIDER: u64 = id("slider");
 const SLIDER_WIDTH: u16 = 240;
 const FIRST_SLIDER_PERMILLE: u16 = 300;
 const DISABLED_SLIDER_PERMILLE: u16 = 600;
+const COLOR: u64 = id("color");
+const COLOR_CARD_WIDTH: u16 = 360;
+const FIRST_COLOR: u32 = hex("#C084FC");
 const DISCLOSURE: u64 = id("disclosure");
 const DISCLOSURE_CARD_WIDTH: u16 = 320;
 const TEXT_CARD_WIDTH: u16 = 240;
@@ -386,6 +390,7 @@ struct App {
     permille            : u32,
 
     slider_permille     : u16,
+    color               : PickedColor,
     animate_on          : bool,
     last_animation_tick : u32,
 
@@ -423,6 +428,7 @@ fn init(app: &mut App) {
     app.permille = FIRST_PERMILLE;
     app.sample_px = FIRST_SAMPLE_PX;
     app.slider_permille = FIRST_SLIDER_PERMILLE;
+    app.color.set_rgba(FIRST_COLOR);
     app.read_only_text.set(READ_ONLY_TEXT);
     app.locked_name.set(LOCKED_NAME);
     app.code.set(FIRST_CODE);
@@ -760,6 +766,9 @@ fn write_widget_cards(ui: &mut Ui, app: &mut App, route: &str) {
         ui.container(card.w(TEXT_CARD_WIDTH), write_cut_texts);
         ui.container(card.w(POPUPS_CARD_WIDTH), |ui| write_popups(ui, app));
         ui.container(card.w(LINKS_CARD_WIDTH), |ui| write_links(ui, route));
+        ui.container(card.w(COLOR_CARD_WIDTH), |ui| {
+            ui.color_picker(COLOR, &mut app.color).alpha();
+        });
     });
 }
 
@@ -1578,6 +1587,7 @@ nak_main!(
         disclosure_open: false,
         permille: 0,
         slider_permille: 0,
+        color: PickedColor::from_rgba(0),
         animate_on: false,
         last_animation_tick: 0,
         modal_open: false,

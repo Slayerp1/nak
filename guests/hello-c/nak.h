@@ -227,7 +227,11 @@
 #define NAK_EXT_LABEL_FOR                4u
 #define NAK_EXT_SLIDER                   8u
 #define NAK_SLIDER_KEY_NONE              0xFFFFu
-#define NAK_EXT_MORE_BITS                15u
+#define NAK_EXT_COLOR_FIELD              16u
+#define NAK_COLOR_FIELD_SQUARE           0u
+#define NAK_COLOR_FIELD_HUE              1u
+#define NAK_COLOR_FIELD_ALPHA            2u
+#define NAK_EXT_MORE_BITS                31u
 #define NAK_BORDER_TOP                   1u
 #define NAK_BORDER_RIGHT                 2u
 #define NAK_BORDER_BOTTOM                4u
@@ -249,7 +253,8 @@
 #define NAK_EXT_LINK_BLOCK_WORDS         2u
 #define NAK_EXT_LABEL_FOR_BLOCK_WORDS    2u
 #define NAK_EXT_SLIDER_BLOCK_WORDS       2u
-#define NAK_MAX_EXT_RECORD_WORDS         36u
+#define NAK_EXT_COLOR_FIELD_BLOCK_WORDS  2u
+#define NAK_MAX_EXT_RECORD_WORDS         38u
 #define NAK_TEXT_INPUT_HEADER_BYTES      4u
 #define NAK_DISABLED_ID                  0xFFFFFFFFFFFFFFFFull
 

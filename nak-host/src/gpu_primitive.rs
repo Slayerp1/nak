@@ -20,6 +20,8 @@ pub const IMAGE_SLOT_NONE: u32 = 0xFF_FFFF;
 /// `PRIM_KIND_BOX` is. Pass 4 draws it before a picture with a `shadow_blur`, so the transparent pixels of the picture
 /// show what lies under its box.
 pub const PRIM_KIND_SHADOW: u32 = 3;
+/// A part of a color picker, the `COLOR_FIELD_*` part in bits 0 to 23 of `kind_and_offset` and its color in `bg_color`.
+pub const PRIM_KIND_COLOR_FIELD: u32 = 4;
 
 /// 48-byte GPU instance record written directly into mapped VRAM by Pass 4 of the Host layout solver. A picture is one
 /// `PRIM_KIND_IMAGE`, after a `PRIM_KIND_SHADOW` when it has a `shadow_blur`.

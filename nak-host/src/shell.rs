@@ -23,6 +23,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
+use crate::color_field::{ColorMemory, Hsv, find_place, resolve_hsv, to_hue};
 use crate::crash_report::{self, ignore_poison};
 use crate::data_dir::{CRASHES_DIR_NAME, DataDir};
 use crate::frame_log::{FrameRecord, RESERVED_FRAMES};
@@ -70,9 +71,9 @@ use devtools::{
 use edges::write_edge_boxes;
 use guest_input::{Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode};
 use nak_abi::element::{
-    CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE,
-    CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT,
-    DISABLED_ID, ROLE_LINK, ROLE_SLIDER,
+    COLOR_FIELD_HUE, COLOR_FIELD_SQUARE, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB,
+    CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER,
+    CURSOR_ROW_RESIZE, CURSOR_TEXT, DISABLED_ID, ROLE_LINK, ROLE_SLIDER,
 };
 use nak_abi::event::{
     ENV_DARK, POINTER_ACTION_CANCEL, POINTER_ACTION_DOWN, POINTER_ACTION_MOVE, POINTER_ACTION_UP, POINTER_BUTTON_BACK,
@@ -122,6 +123,8 @@ const SPINNER_STEP_US: u64 = 100_000;
 // A load of a window in app mode that ends sooner shows no spinner, so a fast link does not flash one
 const APP_SPINNER_DELAY_US: u64 = 200_000;
 const BODY_PADDING: u16 = 8;
+const COLOR_STEP: i16 = 10;
+const COLOR_PAGE_STEP: i16 = 100;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE_PX: u16 = 4;
 const RESIZE_REPEAT_INTERVAL: Duration = Duration::from_millis(120);
@@ -3799,7 +3802,7 @@ impl Shell {
             // @INVARIANT The pointer press enters the queue after any field flush so POINTER_ACTION_DOWN stays paired with
             // clicked_id on drag handles
             self.send_pointer_button(index, MouseButton::Left, true);
-            if self.find_slider(index, clicked_id).is_some() {
+            if self.find_value_control(index, clicked_id).is_some() {
                 self.mode = Mode::Dragging(Drag::Value {
                     view_index: index,
                     id: clicked_id,
@@ -3969,22 +3972,31 @@ impl Shell {
 
     // @INVARIANT A render between a press and a move can take the slider out of the frame or give its id to another
     // element, so each of the two reads the block again and a box without it gets no value
-    fn find_slider(&self, view_index: usize, id: u64) -> Option<usize> {
+    fn find_value_control(&self, view_index: usize, id: u64) -> Option<usize> {
         let solver = self.view(view_index).solver();
         let index = solver.find_focusable_index(id)?;
-        solver.find_slider_block(index).map(|_| index)
+        (solver.find_slider_block(index).is_some() || solver.find_color_block(index).is_some()).then_some(index)
     }
 
     // The Settings page shows the zoom step of a drag and applies it at the release, since a zoom moves the track
     fn move_value(&mut self, view_index: usize, id: u64) -> bool {
         self.solve_view_hit_test(view_index);
-        let Some(index) = self.find_slider(view_index, id) else {
+        let solver = self.view(view_index).solver();
+        let Some(index) = solver.find_focusable_index(id) else {
             return false;
         };
-        let solver = self.view(view_index).solver();
+        if let Some(block) = solver.find_color_block(index) {
+            let pointer = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+            let place = solver.calculate_field_permille(index, pointer);
+            let picker = self.find_picker_color(view_index, id, block);
+            return self.set_color_place(view_index, picker, place);
+        }
+        if solver.find_slider_block(index).is_none() {
+            return false;
+        }
         let permille = solver.calculate_slider_permille(index, self.input.pointer_x.into());
         if !self.view(view_index).is_settings_page() {
-            return self.send_value(view_index, id, permille);
+            return self.send_value(view_index, id, permille.into());
         }
         let dragged = find_zoom_at_permille(id, permille);
         if dragged.is_none() || dragged == self.settings.dragged_zoom {
@@ -3993,6 +4005,59 @@ impl Shell {
         self.settings.dragged_zoom = dragged;
         self.build_pages();
         true
+    }
+
+    // @INVARIANT The block of the last frame is older than a value that waits for the app, so a part starts from the
+    // waiting value of its picker when one waits
+    fn find_picker_color(&self, view_index: usize, element_id: u64, [block_rgba, part]: [u32; 2]) -> PickerColor {
+        let id = element_id.wrapping_sub(part.into());
+        let input = &self.view(view_index).input;
+        let rgba = input.queue.find_value(id).unwrap_or(block_rgba);
+        PickerColor {
+            id,
+            part,
+            rgba,
+            shown: resolve_hsv(&input.color_memory, id, rgba),
+        }
+    }
+
+    // @INVARIANT A place that leaves the bytes of the color, a hue over black, sends no event and still draws the
+    // frame again. A place that leaves the hue, the saturation and the value writes no record and sends no event,
+    // since the bytes they give can differ by a step from the bytes of a typed color
+    fn set_color_place(&mut self, view_index: usize, picker: PickerColor, [across, down]: [u16; 2]) -> bool {
+        let PickerColor { id, part, rgba, shown } = picker;
+        let mut color = shown;
+        let changed = match part {
+            COLOR_FIELD_SQUARE | COLOR_FIELD_HUE => {
+                if part == COLOR_FIELD_HUE {
+                    color.hue = to_hue(across);
+                } else {
+                    [color.saturation, color.value] = [across, MAX_PERMILLE.saturating_sub(down)];
+                }
+                if color == shown {
+                    return false;
+                }
+                self.view_mut(view_index).keep_color_memory(ColorMemory {
+                    id,
+                    hue: color.hue,
+                    saturation: color.saturation,
+                });
+                color.to_rgba() & !0xFF | rgba & 0xFF
+            }
+            _ => rgba & !0xFF | ((u32::from(across.min(MAX_PERMILLE)) * 255 + 500) / 1000),
+        };
+        if changed != rgba {
+            self.send_value(view_index, id, changed);
+        }
+        changed != rgba || color != shown
+    }
+
+    fn step_color(&mut self, view_index: usize, element_id: u64, block: [u32; 2], logical_key: &Key) -> Option<bool> {
+        let steps = find_color_step(block[1], logical_key)?;
+        let picker = self.find_picker_color(view_index, element_id, block);
+        let place = find_place(picker.shown, picker.rgba, picker.part);
+        let place = [0, 1].map(|axis| place[axis].saturating_add_signed(steps[axis]).min(MAX_PERMILLE));
+        Some(self.set_color_place(view_index, picker, place))
     }
 
     fn apply_dragged_zoom(&mut self) -> bool {
@@ -5945,7 +6010,10 @@ impl Shell {
             if view.is_settings_page() {
                 return Some(self.apply_zoom_slider_key(focused_id, permille));
             }
-            return Some(self.send_value(index, focused_id, permille));
+            return Some(self.send_value(index, focused_id, permille.into()));
+        }
+        if let Some(block) = solver.find_color_block(slider) {
+            return self.step_color(index, focused_id, block, logical_key);
         }
         // A slider an app moves by itself gets the key
         (solver.elements()[slider].role == ROLE_SLIDER)
@@ -6628,12 +6696,12 @@ impl Shell {
         released
     }
 
-    fn send_value(&mut self, index: usize, id: u64, permille: u16) -> bool {
+    fn send_value(&mut self, index: usize, id: u64, value: u32) -> bool {
         let modifiers = calculate_modifiers(self.modifiers);
         let view = self.view_mut(index);
         let accepts = view.accepts_guest_input();
         if accepts {
-            view.input.queue.push_value(id, permille.into(), modifiers);
+            view.input.queue.push_value(id, value, modifiers);
         }
         accepts
     }
@@ -6854,6 +6922,13 @@ enum Mode {
     Dragging(Drag),
     EditingAddress { edit: TextEdit, is_dragging: bool },
     Captured(Capture),
+}
+
+struct PickerColor {
+    id: u64,
+    part: u32,
+    rgba: u32,
+    shown: Hsv,
 }
 
 #[derive(Copy, Clone)]
@@ -7083,6 +7158,29 @@ fn find_slider_target([arrows, pages]: [u32; 2], logical_key: &Key) -> Option<u1
         _ => return None,
     };
     (permille <= MAX_PERMILLE).then_some(permille)
+}
+
+fn find_color_step(part: u32, logical_key: &Key) -> Option<[i16; 2]> {
+    let Key::Named(key) = logical_key else {
+        return None;
+    };
+    let end = MAX_PERMILLE as i16;
+    let (step, is_vertical) = match key {
+        NamedKey::ArrowLeft => (-COLOR_STEP, false),
+        NamedKey::ArrowRight => (COLOR_STEP, false),
+        NamedKey::Home => (-end, false),
+        NamedKey::End => (end, false),
+        NamedKey::ArrowUp => (COLOR_STEP, true),
+        NamedKey::ArrowDown => (-COLOR_STEP, true),
+        NamedKey::PageUp => (COLOR_PAGE_STEP, true),
+        NamedKey::PageDown => (-COLOR_PAGE_STEP, true),
+        _ => return None,
+    };
+    Some(if is_vertical && part == COLOR_FIELD_SQUARE {
+        [0, -step]
+    } else {
+        [step, 0]
+    })
 }
 
 fn find_pointer_button(button: MouseButton) -> Option<u8> {

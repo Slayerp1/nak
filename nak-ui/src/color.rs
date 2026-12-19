@@ -4,6 +4,9 @@ const SERIES_TERMS: u32 = 24;
 const ROOT_STEPS: u32 = 64;
 const ROOT_TOLERANCE: f64 = 1e-15;
 const SRGB_LINEAR_END: f64 = 0.003_130_8;
+/// The bytes of the longest text of a hex field of `Ui::color_picker`, `#RRGGBBAA`.
+pub const HEX_COLOR_BYTES: usize = 9;
+const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 /// The color `r`, `g`, `b` as an opaque `0xRRGGBBAA`.
 #[inline]
@@ -42,6 +45,37 @@ pub const fn hex(text: &str) -> u32 {
         6 => value << 8 | 0xFF,
         _ => value,
     }
+}
+
+pub(crate) fn parse_hex_color(text: &str, rgba: u32, has_alpha: bool) -> Option<u32> {
+    let digits = text.strip_prefix('#')?;
+    let mut value = 0;
+    for digit in digits.chars() {
+        value = value << 4 | digit.to_digit(16)?;
+    }
+    match digits.len() {
+        6 => Some(value << 8 | rgba & 0xFF),
+        8 if has_alpha => Some(value),
+        _ => None,
+    }
+}
+
+pub(crate) fn write_hex_color(rgba: u32, has_alpha: bool, text: &mut [u8; HEX_COLOR_BYTES]) -> &str {
+    let len = if has_alpha && rgba & 0xFF != 0xFF {
+        HEX_COLOR_BYTES
+    } else {
+        7
+    };
+    let mut shift = u32::BITS;
+    for byte in text.iter_mut() {
+        *byte = if shift == u32::BITS {
+            b'#'
+        } else {
+            HEX_DIGITS.get((rgba >> shift & 0xF) as usize).copied().unwrap_or(b'0')
+        };
+        shift = shift.saturating_sub(4);
+    }
+    str::from_utf8(text.get(..len).unwrap_or_default()).unwrap_or_default()
 }
 
 /// The color `oklch(l c h)` of CSS as an opaque `0xRRGGBBAA`, worked out in a `const` block so the guest does not run
@@ -199,6 +233,24 @@ mod tests {
         assert_eq!(hex("#1e1e2e80"), rgba(0x1E, 0x1E, 0x2E, 0x80));
         assert_eq!(hex("#F80"), rgb(0xFF, 0x88, 0x00));
         assert_eq!(hex("#f808"), rgba(0xFF, 0x88, 0x00, 0x88));
+    }
+
+    // Catches digits read into the wrong channel, six digits that drop the alpha of the picker, another text read as
+    // a color, eight digits read or written for a picker without alpha, and a color written in another form
+    #[test]
+    fn a_typed_hex_reads_as_its_color_in_either_case_and_any_other_text_as_none() {
+        for has_alpha in [false, true] {
+            assert_eq!(parse_hex_color("#c084fc", 0x0000_0080, has_alpha), Some(0xC084_FC80));
+        }
+        assert_eq!(parse_hex_color("#C084FC40", 0x0000_00FF, true), Some(0xC084_FC40));
+        assert_eq!(parse_hex_color("#C084FC40", 0x0000_00FF, false), None);
+        for text in ["", "#", "C084FC", "#C08", "#C084F", "#C084FC4", "#C084FG", "#+084FC"] {
+            assert_eq!(parse_hex_color(text, 0xFF, true), None, "{text}");
+        }
+        let mut text = [0; HEX_COLOR_BYTES];
+        assert_eq!(write_hex_color(0xC084_FCFF, true, &mut text), "#C084FC");
+        assert_eq!(write_hex_color(0x0A0B_0C0D, true, &mut text), "#0A0B0C0D");
+        assert_eq!(write_hex_color(0x0A0B_0C0D, false, &mut text), "#0A0B0C");
     }
 
     // Catches a matrix entry, a hue in the wrong unit or a transfer curve that drifts from the CSS conversion of OKLCH, which

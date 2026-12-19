@@ -1,5 +1,6 @@
 mod bundle;
 mod cli;
+mod color_field;
 mod console;
 mod crash_report;
 mod data_dir;

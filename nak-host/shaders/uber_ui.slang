@@ -10,7 +10,8 @@ struct GpuPrimitive {
     uint32_t shadow_blur;            // 28..32 f32 blur (px) bits in KIND 0 and 3, low 16 bits of dest_w and dest_h in KIND 2
     uint32_t clip_min_xy;            // 32..36 min_x | (min_y << 16)
     uint32_t clip_max_xy;            // 36..40 max_x | (max_y << 16)
-    uint32_t kind_and_offset;        // 40..44 (kind << 24) | atlas byte offset in KIND 1, image slot in KIND 2 or IMAGE_SLOT_NONE
+    // 40..44 (kind << 24) | atlas byte offset in KIND 1, image slot in KIND 2 or IMAGE_SLOT_NONE, part in KIND 4
+    uint32_t kind_and_offset;
     // 44..48 border width (px) in bits 0..7 and BORDER_* sides in bits 8..11 with 0 for all four, and in KIND 2 the
     // opacity in bits 12..19, the nearest sampler in bit 20 and the high 4 bits of dest_w and dest_h in bits 24..31
     uint32_t border_width_and_sides;
@@ -156,6 +157,21 @@ float4 blend_border(GpuPrimitive p, float4 card_pm, float dist, float fill_alpha
     return card_pm;
 }
 
+// Part 0 is the square over the hue in bg_color, part 1 the hues, part 2 bg_color over a checkerboard
+float4 draw_color_field(GpuPrimitive p, float2 uv) {
+    uint32_t part = p.kind_and_offset & 0x00FFFFFFu;
+    float3 color = unpack_raw(p.bg_color).rgb;
+    if (part == 0u) {
+        return float4(lerp(float3(1.0), color, uv.x) * (1.0 - uv.y), 1.0);
+    }
+    if (part == 1u) {
+        return float4(saturate(abs(frac(uv.x + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0), 1.0);
+    }
+    float2 cell = floor(uv * p.size / (p.size.y * 0.5));
+    float checker = frac((cell.x + cell.y) * 0.5) * 2.0;
+    return float4(lerp(float3(lerp(1.0, 0.8, checker)), color, uv.x), 1.0);
+}
+
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
     GpuPrimitive p = read_primitive(input.prim_idx);
@@ -195,8 +211,13 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
 
     float fill_alpha = 1.0 - smoothstep(-0.5, 0.5, dist);
 
-    // KIND 2 draws an image over bg_color in an SDF box with its border and opacity
-    if (kind == 2u) {
+    // KIND 0 passes one test here, since KIND 1 and KIND 3 returned above
+    if (kind != 0u) {
+        // Pass 4 leaves out a field with a side of 0
+        if (kind == 4u) {
+            return draw_color_field(p, input.local_center / p.size + 0.5) * fill_alpha;
+        }
+        // KIND 2 draws an image over bg_color in an SDF box with its border and opacity
         float4 image_pm = float4(0.0);
         if (fill_alpha > 0.0) {
             float4 texel = sample_image(p, input.local_center);

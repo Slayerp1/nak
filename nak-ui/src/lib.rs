@@ -91,21 +91,22 @@ use nak_abi::element::{
     A11Y_TAKES_POINTER, A11Y_TAKES_RIGHT_CLICK, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER,
     ALIGN_END, ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START,
     ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT,
-    BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE,
-    CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
-    CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
-    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE,
-    CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE,
-    CURSOR_NOT_ALLOWED, CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX,
-    DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP,
-    EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
-    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL,
-    EXT_LABEL_FOR, EXT_LABEL_FOR_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_MORE, EXT_OFFSET,
-    EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
-    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR,
-    EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_SLIDER,
-    EXT_SLIDER_BLOCK_WORDS, EXT_VIRTUAL_LIST, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
-    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
+    BORDER_RIGHT, BORDER_TOP, COLOR_FIELD_ALPHA, COLOR_FIELD_HUE, COLOR_FIELD_SQUARE, CONTAINER_COL,
+    CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS,
+    CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
+    CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
+    CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR,
+    CURSOR_DEFAULT, CURSOR_GRAB, CURSOR_GRABBING, CURSOR_MOVE, CURSOR_NESW_RESIZE, CURSOR_NOT_ALLOWED,
+    CURSOR_NWSE_RESIZE, CURSOR_POINTER, CURSOR_ROW_RESIZE, CURSOR_TEXT, DEFAULT_FONT_PX, DISABLED_ID,
+    EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_COLOR_FIELD,
+    EXT_COLOR_FIELD_BLOCK_WORDS, EXT_CQ_LERP, EXT_CQ_LERP_BLOCK_WORDS, EXT_CQ_TRACK, EXT_CQ_TRACK_BLOCK_WORDS,
+    EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE,
+    EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_LABEL_FOR_BLOCK_WORDS, EXT_LINK, EXT_LINK_BLOCK_WORDS,
+    EXT_MORE, EXT_OFFSET, EXT_OFFSET_BLOCK_WORDS, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG,
+    EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW,
+    EXT_PAINT_TEXT_COLOR, EXT_SIZING, EXT_SIZING_BLOCK_WORDS, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT,
+    EXT_SLIDER, EXT_SLIDER_BLOCK_WORDS, EXT_VIRTUAL_LIST, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_BOLD, FONT_ELLIPSIS,
+    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     IMAGE_FIT_CONTAIN, IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN,
     IMAGE_MODE_BITS, IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT,
     IMAGE_TRANSPARENCY_SHIFT, LAYER_ALIGN_CENTER, LAYER_ALIGN_END, LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK,
@@ -127,7 +128,8 @@ use nak_abi::icon;
 use nak_abi::queue::{OP_SCROLL_INTO_VIEW, SQE_SCROLL_START, Sqe};
 use nak_abi::wire::MAX_ROUTE_BYTES;
 
-pub use color::{__oklch_to_rgba, hex, rgb, rgba};
+pub use color::{__oklch_to_rgba, HEX_COLOR_BYTES, hex, rgb, rgba};
+use color::{parse_hex_color, write_hex_color};
 pub use nak_abi::id::{ID_PLAIN_MASK, child_id};
 
 /// The font size of `Ui::badge`, in pixels.
@@ -190,6 +192,15 @@ const _: () = assert!(EXT_INDEX_SLOTS.is_power_of_two() && MAX_EXT_WORDS <= EXT_
 const UNBOUNDED_END: u32 = 1 << 16;
 const BADGE_HEIGHT: u16 = 24;
 const CHECKBOX_RADIUS: u16 = 4;
+const COLOR_SQUARE_HEIGHT: u16 = 200;
+const COLOR_STRIP_HEIGHT: u16 = 14;
+const COLOR_STRIP_PADDING_Y: u16 = (COLOR_HANDLE_SIZE - COLOR_STRIP_HEIGHT) / 2;
+const COLOR_HANDLE_SIZE: u16 = 16;
+const COLOR_PART_GAP: u16 = 6;
+const COLOR_PART_RADIUS: u16 = 6;
+const COLOR_SWATCH_SIZE: u16 = 32;
+const COLOR_HEX_WIDTH: u16 = 112;
+const COLOR_HEX_ID_OFFSET: u64 = 3;
 const CHECK_MARK_FONT_SIZE: u16 = 14;
 const TEXT_FIELD_PADDING: u16 = 10;
 const TEXT_FIELD_FONT_SIZE: u16 = 14;
@@ -270,10 +281,11 @@ const MOCHA_SAPPHIRE: u32 = 0x74C7_ECFF;
 const MOCHA_GREEN: u32 = 0xA6E3_A1FF;
 const MOCHA_YELLOW: u32 = 0xF9E2_AFFF;
 const MOCHA_RED: u32 = 0xF38B_A8FF;
-// @PERF The longest record of a `Style` holds every block apart from the label block and the slider block, which
-// `Ui::label_for` and `Ui::emit_slider` write whole. A merge zeroes and copies a record of this length, and the two words
-// of the label block in it cost the virtual grid of the dashboard 32 instructions a frame
-const STYLE_RECORD_WORDS: usize = MAX_EXT_RECORD_WORDS - EXT_LABEL_FOR_BLOCK_WORDS - EXT_SLIDER_BLOCK_WORDS;
+// @PERF The longest record of a `Style` holds every block apart from the label, slider, and color field blocks, which
+// `Ui::label_for`, `Ui::emit_slider`, and `Ui::emit_color_part` write whole. A merge zeroes and copies a record of this
+// length, and the two words of the label block in it cost the virtual grid of the dashboard 32 instructions a frame
+const STYLE_RECORD_WORDS: usize =
+    MAX_EXT_RECORD_WORDS - EXT_LABEL_FOR_BLOCK_WORDS - EXT_SLIDER_BLOCK_WORDS - EXT_COLOR_FIELD_BLOCK_WORDS;
 const PRIMARY_PAINT: usize = 0;
 const SURFACE_PAINT: usize = 1;
 const TOGGLE_ON_PAINT: usize = 2;
@@ -1252,6 +1264,20 @@ impl<S: ElementSink> Ui<S> {
         }
     }
 
+    /// Emits a color picker as wide as its parent with a swatch and hex field, returning a `ColorPicker` builder that
+    /// emits on drop so `.alpha()` can be chained. The Host computes the color on press, drag, and focused keys, and
+    /// drop writes it into `color` before drawing. The picker reserves four consecutive ids (`id` square, `id + 1` hue
+    /// strip, `id + 2` alpha strip, `id + 3` hex field even without `.alpha()`), so space pickers apart and keep `id`
+    /// below `DISABLED_ID - 3`.
+    pub fn color_picker<'a, C: ColorInput>(&'a mut self, id: u64, color: &'a mut C) -> ColorPicker<'a, S, C> {
+        ColorPicker {
+            ui: self,
+            id,
+            color,
+            has_alpha: false,
+        }
+    }
+
     /// Emits a ghost header with a chevron and `label` that clicks `id`, and under it what `body` emits when
     /// `expanded`, in one column, as `<details>` holds `<summary>` and its content.
     pub fn disclosure(&mut self, id: u64, label: impl TextSource, expanded: bool, body: impl FnOnce(&mut Self)) {
@@ -2012,6 +2038,28 @@ impl<S: ElementSink> Ui<S> {
         ext_index
     }
 
+    fn emit_color_part(&mut self, id: u64, rgba: u32, part: u32) {
+        let (height, pad_y) = if part == COLOR_FIELD_SQUARE {
+            (COLOR_SQUARE_HEIGHT, COLOR_HANDLE_SIZE / 2)
+        } else {
+            (COLOR_STRIP_HEIGHT, COLOR_STRIP_PADDING_Y)
+        };
+        let ext_index = self.write_more_block(EXT_COLOR_FIELD, [rgba, part]);
+        let style = Style::new()
+            .expand_w()
+            .h(height + 2 * pad_y)
+            .pad_xy(COLOR_HANDLE_SIZE / 2, pad_y)
+            .radius(COLOR_PART_RADIUS)
+            .no_select()
+            .takes_pointer()
+            .id(id.wrapping_add(part.into()))
+            .with_role(ROLE_SLIDER)
+            .ext(ext_index);
+        let mut element = self.build_element(style);
+        element.layout_flags = with_leaf_kind(element.layout_flags, LEAF_PIXELS);
+        self.emit(element);
+    }
+
     // Kept outside `component_paints`, which a palette switch empties, since this record does not hold a color
     fn declare_disabled_cursor(&mut self) -> u32 {
         if self.disabled_cursor_ext == 0 && !self.overflow {
@@ -2049,15 +2097,15 @@ impl<S: ElementSink> Ui<S> {
 
     // @PERF Read the splice lazily when a text input renders on an edit frame so guests without text inputs omit
     // `TEXT_SPLICE_OFFSET` at link time even after `run_frame` checks `FINISH_FRAME`
-    fn apply_text_splice(&self, id: u64, buffer: &mut impl TextInputBuffer) {
+    fn apply_text_splice(&self, id: u64, buffer: &mut impl TextInputBuffer) -> bool {
         if !self.has_text_edit || id == 0 {
-            return;
+            return false;
         }
-        if let Some(input) = self.sink.read_text_splice()
-            && input.splice.field_id == id
-        {
+        let edit = self.sink.read_text_splice().filter(|input| input.splice.field_id == id);
+        if let Some(input) = &edit {
             buffer.apply_splice(&input.splice, input.inserted);
         }
+        edit.is_some()
     }
 
     fn emit_field_box(&mut self, mut style: Style, is_empty: bool, placeholder: &str) {
@@ -2393,6 +2441,24 @@ pub trait TextInputBuffer {
     /// Replaces the `removed` bytes from `start` with `inserted` once per frame, while the buffer holds `splice.base_len` bytes
     /// and the guest wrote it nowhere else in this frame.
     fn apply_splice(&mut self, splice: &TextSplice, inserted: &str);
+
+    /// The text the buffer holds.
+    fn as_str(&self) -> &str;
+
+    /// Replaces the text of the buffer with `text`.
+    fn set(&mut self, text: &str);
+}
+
+/// Color and hex-field buffer kept by an app for `Ui::color_picker`.
+pub trait ColorInput {
+    /// The buffer of the hex field.
+    type Hex: TextInputBuffer;
+
+    /// The color as `0xRRGGBBAA`.
+    fn rgba_mut(&mut self) -> &mut u32;
+
+    /// The text of the hex field.
+    fn hex_mut(&mut self) -> &mut Self::Hex;
 }
 
 /// Implemented by the Host's own sink, whose text inputs hold their text in the frame and whose boxes can take their
@@ -4279,6 +4345,75 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
 }
 
 impl<S: ElementSink, T: Copy + Into<i32>> Drop for SliderSteps<'_, S, T> {
+    fn drop(&mut self) {
+        self.write();
+    }
+}
+
+/// Builder returned by `Ui::color_picker`, emitted into the frame on drop.
+pub struct ColorPicker<'a, S: ElementSink, C: ColorInput> {
+    ui: &'a mut Ui<S>,
+    id: u64,
+    color: &'a mut C,
+    has_alpha: bool,
+}
+
+impl<S: ElementSink, C: ColorInput> ColorPicker<'_, S, C> {
+    /// Adds the alpha strip under the hue strip.
+    pub fn alpha(mut self) -> Self {
+        self.has_alpha = true;
+        self
+    }
+
+    // @INVARIANT The color and its text have no flag for which is newer. The text sets the color in the frame that
+    // brings an edit of the field, so a color the app sets while the field has the focus stays, and the text is
+    // the one written from the color after a value of the Host and while the field is without the focus
+    fn write(&mut self) {
+        let Self {
+            ui,
+            id,
+            color,
+            has_alpha,
+        } = self;
+        let hex_id = id.wrapping_add(COLOR_HEX_ID_OFFSET);
+        let changed = ui.sink.find_changed_value(*id);
+        let is_edited = ui.apply_text_splice(hex_id, color.hex_mut()) && changed.is_none();
+        let mut rgba = changed.unwrap_or(*color.rgba_mut());
+        let typed = parse_hex_color(color.hex_mut().as_str(), rgba, *has_alpha);
+        let is_typing = changed.is_none() && ui.focused_id == hex_id;
+        if is_edited && let Some(typed) = typed {
+            rgba = typed;
+        } else if !is_typing {
+            let hex = &mut [0; HEX_COLOR_BYTES];
+            let hex = write_hex_color(rgba, *has_alpha, hex);
+            if color.hex_mut().as_str() != hex {
+                color.hex_mut().set(hex);
+            }
+        }
+        *color.rgba_mut() = rgba;
+        ui.container(Style::new().expand_w().gap(COLOR_PART_GAP), |ui| {
+            ui.emit_color_part(*id, rgba, COLOR_FIELD_SQUARE);
+            ui.emit_color_part(*id, rgba, COLOR_FIELD_HUE);
+            if *has_alpha {
+                ui.emit_color_part(*id, rgba, COLOR_FIELD_ALPHA);
+            }
+            ui.row(Style::new().center_cross().gap(COLOR_PART_GAP * 2), |ui| {
+                let swatch = Style::new()
+                    .w(COLOR_SWATCH_SIZE)
+                    .h(COLOR_SWATCH_SIZE)
+                    .radius(COLOR_PART_RADIUS)
+                    .bg(rgba)
+                    .border(ui.palette.border, 1);
+                ui.element(swatch);
+                let field = ui.style_text_field(hex_id).w(COLOR_HEX_WIDTH).mono();
+                ui.text_input(field, color.hex_mut(), "")
+                    .invalid(is_typing && typed.is_none());
+            });
+        });
+    }
+}
+
+impl<S: ElementSink, C: ColorInput> Drop for ColorPicker<'_, S, C> {
     fn drop(&mut self) {
         self.write();
     }

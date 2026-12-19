@@ -189,6 +189,11 @@ impl InputQueue {
         }
     }
 
+    pub fn find_value(&self, id: u64) -> Option<u32> {
+        let mut values = self.events.iter().filter_map(|waiting| waiting.event.value_changed());
+        values.find(|waiting| waiting.id() == id).map(|waiting| waiting.value)
+    }
+
     // @INVARIANT A queue holds one value for a control at most, so a guest takes the first one it finds
     pub fn push_value(&mut self, id: u64, value: u32, modifiers: u16) {
         let change = ValueEvent {

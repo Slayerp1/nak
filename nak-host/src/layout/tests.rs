@@ -26,10 +26,11 @@ use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
     A11Y_BUSY, A11Y_DISABLED, A11Y_EXPANDABLE, A11Y_EXPANDED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED,
     BORDER_BOTTOM, BORDER_LEFT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, CURSOR_NOT_ALLOWED, CURSOR_POINTER, DIR_LTR,
-    EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_LINK, EXT_LINK_BLOCK_WORDS, EXT_SLIDER,
-    EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN, MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER,
-    ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_HEADING, ROLE_IMAGE, ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP,
-    ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, TEXT_INPUT_HEADER_BYTES, WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
+    EXT_COLOR_FIELD, EXT_COLOR_FIELD_BLOCK_WORDS, EXT_IMAGE_BLOCK_WORDS, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_LINK,
+    EXT_LINK_BLOCK_WORDS, EXT_SLIDER, EXT_VIRTUAL_LIST_BLOCK_WORDS, FONT_PX_MASK, IMAGE_FIT_CONTAIN,
+    MAX_EXT_RECORD_WORDS, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_DIALOG, ROLE_HEADING, ROLE_IMAGE,
+    ROLE_LINK, ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TABLE, TEXT_INPUT_HEADER_BYTES,
+    WATCH_NONE, WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, calculate_max_watch_entries};
 use nak_abi::icon;
@@ -2652,7 +2653,8 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     longest[height_word] = 0;
     longest.extend([MAX_VIRTUAL_PX; 2]);
     longest.extend(more);
-    assert_eq!(longest.len() + EXT_IMAGE_BLOCK_WORDS, MAX_EXT_RECORD_WORDS);
+    let other_leaf_words = EXT_IMAGE_BLOCK_WORDS + EXT_COLOR_FIELD_BLOCK_WORDS;
+    assert_eq!(longest.len() + other_leaf_words, MAX_EXT_RECORD_WORDS);
     arena.write_words(table, &longest);
     arena.ext = [table, longest.len() as u32];
     assert_eq!(
@@ -2665,7 +2667,8 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
     let mode = (IMAGE_MODE_BITS & !IMAGE_FIT_MASK) | IMAGE_FIT_NONE;
     pictured.extend([1 | 1 << 16, mode, 0, 0]);
     pictured.extend(more);
-    assert_eq!(pictured.len() + EXT_VIRTUAL_LIST_BLOCK_WORDS, MAX_EXT_RECORD_WORDS);
+    let other_words = EXT_VIRTUAL_LIST_BLOCK_WORDS + EXT_COLOR_FIELD_BLOCK_WORDS;
+    assert_eq!(pictured.len() + other_words, MAX_EXT_RECORD_WORDS);
     arena.write_words(table, &pictured);
     arena.ext = [table, pictured.len() as u32];
     let picture = UiElement {
@@ -2678,6 +2681,24 @@ fn pass0_accepts_pictures_texts_fields_and_ext_records_up_to_their_bounds() {
         arena.capture(&mut solver, &[root, plain, picture], frame_bytes_used),
         Ok(()),
         "a record with every block a picture takes, the image block at its bounds among them, at its longest"
+    );
+    let mut colored = full.to_vec();
+    colored[0] |= EXT_MORE;
+    colored.extend(more);
+    colored[full.len()] |= EXT_COLOR_FIELD;
+    colored.extend([u32::MAX, COLOR_FIELD_ALPHA]);
+    let other_words = EXT_VIRTUAL_LIST_BLOCK_WORDS + EXT_IMAGE_BLOCK_WORDS;
+    assert_eq!(colored.len() + other_words, MAX_EXT_RECORD_WORDS);
+    arena.write_words(table, &colored);
+    arena.ext = [table, colored.len() as u32];
+    let color_part = UiElement {
+        layout_flags: OVERLAY | PIXELS_LEAF,
+        ..painted
+    };
+    assert_eq!(
+        arena.capture(&mut solver, &[root, plain, color_part], frame_bytes_used),
+        Ok(()),
+        "a record with every block a part of a color picker takes, the color block at its bounds among them"
     );
     arena.ext = [0, 0];
     let aligned = UiElement {
@@ -7222,6 +7243,38 @@ pub(crate) fn build_column_root() -> UiElement {
     }
 }
 
+pub(crate) const PICKER_PARTS: [u32; 3] = [COLOR_FIELD_SQUARE, COLOR_FIELD_HUE, COLOR_FIELD_ALPHA];
+
+pub(crate) fn capture_color_picker(
+    arena: &mut TestArena,
+    solver: &mut LayoutSolver,
+    rgba: u32,
+    more_parts: &[(u32, [u16; 2])],
+) {
+    let records = PICKER_PARTS.map(|part| [EXT_MORE, EXT_COLOR_FIELD, rgba, part]);
+    let record_bytes = arena.write_ext_table(records.as_flattened());
+    let build_part = |part: u32, id: u64, [width, height]: [u16; 2]| UiElement {
+        id,
+        parent_index: 0,
+        layout_flags: PIXELS_LEAF,
+        padding: [8; 4],
+        width,
+        height,
+        ext_index: part * 4 + 1,
+        ..Default::default()
+    };
+    let mut elements = vec![UiElement {
+        parent_index: u32::MAX,
+        ..Default::default()
+    }];
+    elements.extend(PICKER_PARTS.map(|part| {
+        let height = if part == COLOR_FIELD_SQUARE { 116 } else { 30 };
+        build_part(part, 100 + u64::from(part), [216, height])
+    }));
+    elements.extend(more_parts.iter().map(|&(part, size)| build_part(part, 0, size)));
+    arena.capture(solver, &elements, record_bytes).unwrap();
+}
+
 pub(crate) fn build_encoded_picture(text_offset: u32, bytes: &[u8]) -> UiElement {
     UiElement {
         parent_index: 0,
@@ -7865,6 +7918,185 @@ fn a_slider_thumb_sits_where_its_fill_ends_and_the_pointer_there_reads_its_value
         [0, 40, 400].map(|x| solver.calculate_slider_permille(slider, x)),
         [0; 3]
     );
+}
+
+// Catches a part that draws another kind, part or color than its block gives, a handle away from its color or of
+// another size than twice the padding, a box without pixels that draws, which
+// makes the shader divide by 0, and a pointer before a part or along a side without pixels that reads past 0
+#[test]
+fn a_color_field_draws_its_part_with_its_handle_and_a_box_without_pixels_draws_neither() {
+    const RGBA: u32 = 0xCC33_CC80;
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let boxes_without_pixels = [(COLOR_FIELD_SQUARE, [16, 16]), (COLOR_FIELD_HUE, [100, 16])];
+    capture_color_picker(&mut arena, &mut solver, RGBA, &boxes_without_pixels);
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 800, 600),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
+    assert_eq!([solved.emitted_primitives, solved.dropped_primitives], [6, 0]);
+    let [square, hues, alphas] = [0, 2, 4].map(|at| {
+        let [field, handle] = [prims[at], prims[at + 1]];
+        assert_eq!(handle.kind_and_offset >> 24, PRIM_KIND_BOX);
+        assert_eq!([handle.size, [handle.radius; 2]], [[16.0; 2], [8.0; 2]]);
+        let center = [0, 1].map(|axis| (handle.pos[axis] + handle.size[axis] / 2.0 - field.pos[axis]) as i32);
+        (field, handle.bg_color, center)
+    });
+    let kinds = PICKER_PARTS.map(|part| GpuPrimitive::pack_kind_and_offset(PRIM_KIND_COLOR_FIELD, part));
+    assert_eq!([square.0, hues.0, alphas.0].map(|field| field.kind_and_offset), kinds);
+    assert_eq!([square.0.pos, square.0.size], [[8.0, 8.0], [200.0, 100.0]]);
+    assert_eq!([hues.0.pos, hues.0.size], [[8.0, 124.0], [200.0, 14.0]]);
+    assert_eq!([square.0.bg_color, alphas.0.bg_color], [0xFF00_FFFF, RGBA | 0xFF]);
+    assert_eq!([square.1, hues.1, alphas.1], [RGBA | 0xFF, 0xFF00_FFFF, RGBA | 0xFF]);
+    assert_eq!([square.2, hues.2, alphas.2], [[150, 20], [166, 7], [100, 7]]);
+
+    assert_eq!(solver.calculate_field_permille(1, [0, 0]), [0, 0]);
+    assert_eq!(solver.calculate_field_permille(1, [108, 58]), [500, 500]);
+    assert_eq!(solver.calculate_field_permille(1, [900, 900]), [1000, 1000]);
+    assert_eq!(solver.calculate_field_permille(4, [400, 400]), [0, 0]);
+    assert_eq!(solver.calculate_field_permille(5, [400, 400]), [1000, 0]);
+}
+
+// Catches a block of a color field or of a slider read from the words the conversion to a scale wrote, where the
+// sizing block of a record that overlaps it changes the part its value goes by after Pass 0 checked it
+#[test]
+fn a_value_block_under_the_sizing_block_of_another_record_reads_as_pass0_checked_it_at_a_scale() {
+    const SLIDER_WORD: u32 = 7;
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    solver.set_scale(2000);
+    let color = [EXT_MORE, EXT_COLOR_FIELD, EXT_SIZING, COLOR_FIELD_ALPHA, 0, 0, 0];
+    let slider = [EXT_MORE, EXT_SLIDER, EXT_SIZING, SLIDER_WORD, 0, 0, 0];
+    let record_bytes = arena.write_ext_table(&[color, slider].concat());
+    let build_child = |layout_flags: u32, ext_index: u32| UiElement {
+        parent_index: 0,
+        layout_flags,
+        width: 20,
+        height: 20,
+        ext_index,
+        ..Default::default()
+    };
+    let elements = [
+        build_column_root(),
+        build_child(PIXELS_LEAF, 1),
+        build_child(0, 3),
+        build_child(0, 8),
+        build_child(0, 10),
+    ];
+    arena.capture(&mut solver, &elements, record_bytes).unwrap();
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    solver.solve(
+        ClipRect::from_viewport(0, 0, 800, 600),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
+    assert_eq!(solver.find_color_block(1), Some([EXT_SIZING, COLOR_FIELD_ALPHA]));
+    assert_eq!(solver.find_slider_block(3), Some([EXT_SIZING, SLIDER_WORD]));
+}
+
+// Catches a handle drawn after its field used up the pixel budget of the frame
+#[test]
+fn a_color_field_that_uses_up_the_pixel_budget_drops_its_handle() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let record_bytes = arena.write_ext_table(&[EXT_MORE, EXT_COLOR_FIELD, 0x0000_00FF, COLOR_FIELD_SQUARE]);
+    let part = UiElement {
+        parent_index: 0,
+        layout_flags: PIXELS_LEAF | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H | PLACEMENT_OVERLAY << PLACEMENT_SHIFT,
+        ext_index: 1,
+        ..Default::default()
+    };
+    let mut elements = vec![UiElement {
+        layout_flags: CONTAINER_COL | LAYOUT_EXPAND_W | LAYOUT_EXPAND_H,
+        ..build_column_root()
+    }];
+    elements.extend([part; 2 * MAX_DRAWN_VIEW_AREAS as usize]);
+    arena.capture(&mut solver, &elements, record_bytes).unwrap();
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 640, 480),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
+    assert!(solved.is_past_pixel_budget);
+    assert_eq!(solved.emitted_primitives, 2 * MAX_DRAWN_VIEW_AREAS as usize - 1);
+    let last = prims[solved.emitted_primitives - 1];
+    assert_eq!(last.kind_and_offset >> 24, PRIM_KIND_COLOR_FIELD);
+}
+
+// Catches a handle whose place across a side of more than two million pixels is worked out in 32 bits
+#[test]
+fn a_color_field_stretched_past_two_million_pixels_places_its_handle() {
+    const TALL_BOXES: usize = 40;
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let record_bytes = arena.write_ext_table(&[EXT_MORE, EXT_COLOR_FIELD, 0x0000_00FF, COLOR_FIELD_SQUARE]);
+    let child_of = |parent_index: u32| UiElement {
+        parent_index,
+        ..Default::default()
+    };
+    let mut elements = vec![
+        child_of(u32::MAX),
+        UiElement {
+            layout_flags: CONTAINER_ROW,
+            ..child_of(0)
+        },
+        child_of(1),
+    ];
+    elements.extend(
+        [UiElement {
+            height: u16::MAX,
+            ..child_of(2)
+        }; TALL_BOXES],
+    );
+    let part = elements.len();
+    elements.push(UiElement {
+        layout_flags: PIXELS_LEAF | LAYOUT_EXPAND_H,
+        padding: [8; 4],
+        width: 100,
+        ext_index: 1,
+        ..child_of(1)
+    });
+    arena.capture(&mut solver, &elements, record_bytes).unwrap();
+    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let solved = solver.solve(
+        ClipRect::from_viewport(0, 0, 800, 600),
+        &ScrollStates::default(),
+        -1,
+        -1,
+        0,
+        None,
+        None,
+        &mut DeterministicFonts::default(),
+        &mut prims,
+    );
+    assert!(solver.node_rect(part).h > i32::MAX / 1000);
+    let drawn = &prims[..solved.emitted_primitives];
+    let field = (drawn.iter())
+        .position(|primitive| primitive.kind_and_offset >> 24 == PRIM_KIND_COLOR_FIELD)
+        .unwrap();
+    let handle_center = drawn[field + 1].pos[1] + drawn[field + 1].size[1] / 2.0;
+    assert_eq!(handle_center, drawn[field].pos[1] + drawn[field].size[1]);
 }
 
 // Catches a disclosure that writes its body while closed, puts its body beside its header inside a row, or leaves its

@@ -648,8 +648,20 @@ pub const EXT_LABEL_FOR: u32 = 1 << 2;
 pub const EXT_SLIDER: u32 = 1 << 3;
 /// Sentinel half-word in an `EXT_SLIDER` block for keys that the slider leaves to the page.
 pub const SLIDER_KEY_NONE: u16 = 0xFFFF;
+/// Set in `mask2` of an ext record on a focusable `LEAF_PIXELS` element with `A11Y_TAKES_POINTER`, with a 2-word block
+/// holding the picker's `0xRRGGBBAA` color and a `COLOR_FIELD_*` part. The Host paints the part inside its padding
+/// with a handle twice the left padding wide, and emits `EVENT_VALUE_CHANGED` with the new `0xRRGGBBAA` color under the
+/// picker's id (element id minus the part). Pass 0 refuses any other leaf kind, `EXT_IMAGE`, nonzero `text_len`, or an
+/// unknown part.
+pub const EXT_COLOR_FIELD: u32 = 1 << 4;
+/// Saturation-value square part of an `EXT_COLOR_FIELD` (saturation across, value down).
+pub const COLOR_FIELD_SQUARE: u32 = 0;
+/// Hue strip part of an `EXT_COLOR_FIELD`.
+pub const COLOR_FIELD_HUE: u32 = 1;
+/// Alpha strip part of an `EXT_COLOR_FIELD`.
+pub const COLOR_FIELD_ALPHA: u32 = 2;
 /// The bits of `mask2` the Host knows.
-pub const EXT_MORE_BITS: u32 = EXT_LINK | EXT_KEEPS_SCROLL | EXT_LABEL_FOR | EXT_SLIDER;
+pub const EXT_MORE_BITS: u32 = EXT_LINK | EXT_KEEPS_SCROLL | EXT_LABEL_FOR | EXT_SLIDER | EXT_COLOR_FIELD;
 /// Draws the top border edge (block start, `1 << 0`), matching `padding` order in `UiElement`.
 pub const BORDER_TOP: u8 = 1;
 /// Draws the right border edge (inline end in LTR, `1 << 1`).
@@ -704,12 +716,15 @@ pub const EXT_LINK_BLOCK_WORDS: usize = 2;
 pub const EXT_LABEL_FOR_BLOCK_WORDS: usize = 2;
 /// Word count (`u32`) of an `EXT_SLIDER` block in an ext record.
 pub const EXT_SLIDER_BLOCK_WORDS: usize = 2;
+/// Word count (`u32`) of an `EXT_COLOR_FIELD` block in an ext record.
+pub const EXT_COLOR_FIELD_BLOCK_WORDS: usize = 2;
 /// Maximum word count (`u32`) of a single ext record when every ext block is present.
 pub const MAX_EXT_RECORD_WORDS: usize = count_first_mask_words(EXT_MASK_BITS)
     + 1
     + EXT_LINK_BLOCK_WORDS
     + EXT_LABEL_FOR_BLOCK_WORDS
-    + EXT_SLIDER_BLOCK_WORDS;
+    + EXT_SLIDER_BLOCK_WORDS
+    + EXT_COLOR_FIELD_BLOCK_WORDS;
 /// Byte length of the leading `u32` current-length header preceding a `LEAF_TEXT_INPUT` buffer.
 pub const TEXT_INPUT_HEADER_BYTES: usize = size_of::<u32>();
 
@@ -876,6 +891,11 @@ pub const fn read_slider_block(record: &[u32]) -> Option<[u32; 2]> {
     read_more_block(record, EXT_SLIDER)
 }
 
+/// The two words of the `EXT_COLOR_FIELD` block of the ext record at the start of `record`, as `read_label_block` reads.
+pub const fn read_color_block(record: &[u32]) -> Option<[u32; 2]> {
+    read_more_block(record, EXT_COLOR_FIELD)
+}
+
 /// The words of the ext record that starts with `mask` up to its `mask2`, the mask word and one block for each
 /// component the mask names.
 // @PERF Inline on the Host, where a block lookup clears the bits from its component up and the test of the layout
@@ -919,6 +939,7 @@ const fn count_more_words(mask2: u32) -> usize {
     1 + EXT_LINK_BLOCK_WORDS * (mask2 & EXT_LINK != 0) as usize
         + EXT_LABEL_FOR_BLOCK_WORDS * (mask2 & EXT_LABEL_FOR != 0) as usize
         + EXT_SLIDER_BLOCK_WORDS * (mask2 & EXT_SLIDER != 0) as usize
+        + EXT_COLOR_FIELD_BLOCK_WORDS * (mask2 & EXT_COLOR_FIELD != 0) as usize
 }
 
 #[expect(
@@ -977,6 +998,10 @@ const _: () = {
     assert!(matches!(count_ext_record_words(&full), Some(MAX_EXT_RECORD_WORDS)));
     assert!(matches!(
         read_slider_block(&[EXT_MORE, EXT_LABEL_FOR | EXT_SLIDER, 1, 2, 3, 4]),
+        Some([3, 4])
+    ));
+    assert!(matches!(
+        read_color_block(&[EXT_MORE, EXT_SLIDER | EXT_COLOR_FIELD, 1, 2, 3, 4]),
         Some([3, 4])
     ));
     // The side and the alignment of a top layer take the four bits of the anchors of an overlay

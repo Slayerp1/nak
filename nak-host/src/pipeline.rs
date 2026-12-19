@@ -21,8 +21,8 @@ use crate::glyphs::{GLYPH_PAGE_PAIR_BYTES, HostFonts};
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE, PRIM_KIND_SHADOW};
 use crate::input_region::{InputQueue, write_input_region};
 use crate::layout::tests::{
-    PRIMITIVE_CAPACITY, TestArena, build_column_root, build_encoded_picture, build_image_record, find_element,
-    scroll_root,
+    PRIMITIVE_CAPACITY, TestArena, build_column_root, build_encoded_picture, build_image_record, capture_color_picker,
+    find_element, scroll_root,
 };
 use crate::layout::{
     ClipRect, ExtRefusal, FontMetrics, GlyphBitmaps, IdRefusal, LayoutError, LayoutSolveResult, LayoutSolver, NodeRect,
@@ -61,11 +61,12 @@ use crate::view::{
 };
 use nak_abi::element::{
     A11Y_KNOWN_BITS, A11Y_PASSWORD, A11Y_TOGGLED, ALIGN_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_RIGHT, ANCHOR_CENTER_BLOCK,
-    BORDER_BOTTOM, BORDER_LEFT, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING,
-    CQ_LERP_WIDTH, DIR_LEVEL_SIDE_RESERVED_BITS, DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_CQ_LERP, EXT_CQ_TRACK,
-    EXT_CURSOR_SHIFT, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_LINK,
-    EXT_MORE, EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING,
+    BORDER_BOTTOM, BORDER_LEFT, COLOR_FIELD_ALPHA, COLOR_FIELD_HUE, COLOR_FIELD_SQUARE, CONTAINER_MODE_MASK,
+    CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CQ_LERP_FLAGS_SHIFT,
+    CQ_LERP_FONT_SIZE, CQ_LERP_HEIGHT, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_WIDTH, DIR_LEVEL_SIDE_RESERVED_BITS,
+    DIR_RTL, DISABLED_ID, EXT_ACTIVE_PAINT, EXT_COLOR_FIELD, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_SHIFT,
+    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_KEEPS_SCROLL, EXT_LABEL_FOR, EXT_LINK, EXT_MORE,
+    EXT_MORE_BITS, EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_SIZING,
     EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_PX_MASK, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, IMAGE_FIT_FILL,
     IMAGE_FIT_NONE, IMAGE_PIXELATED, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT,
     LAYER_ALIGN_INSIDE, LAYER_AT_CONTEXT_POINT, LAYER_SIDE_INLINE_START, LAYOUT_EXPAND_H, LAYOUT_HEIGHT_PERMILLE,
@@ -1761,10 +1762,10 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         let error = invalid_pixels(l.rodata_offset, len, src_w, src_h);
         HostileImage::new(name, image, ViewError::Layout(error))
     };
-    let picture_ext = |name: &str, record: &[u32], reason| {
+    let picture_ext = |name: &str, record: &[u32], text_len: u32, reason| {
         let element = UiElement {
             ext_index: 1,
-            ..rgba(l.rodata_offset, 4)
+            ..rgba(l.rodata_offset, text_len)
         };
         let image = ext_image(table, record.len() as u32, record, &[element]);
         let error = LayoutError::InvalidElementExt { index: 0, reason };
@@ -1802,31 +1803,37 @@ fn build_pass0_rows() -> Vec<HostileImage> {
         picture_ext(
             "picture with a fit past IMAGE_FIT_NONE",
             &build_image_record(1, 1, IMAGE_FIT_NONE + 1),
+            4,
             ExtRefusal::ImageFit(IMAGE_FIT_NONE + 1),
         ),
         picture_ext(
             "picture with a free bit in its mode",
             &build_image_record(1, 1, IMAGE_PIXELATED << 3),
+            4,
             ExtRefusal::ImageModeBits(IMAGE_PIXELATED << 3),
         ),
         picture_ext(
             "picture with the source 2",
             &build_image_record(0, 0, 2 << IMAGE_SOURCE_SHIFT),
+            4,
             ExtRefusal::ImageSource(2),
         ),
         picture_ext(
             "picture with the source 3",
             &build_image_record(0, 0, 3 << IMAGE_SOURCE_SHIFT),
+            4,
             ExtRefusal::ImageSource(3),
         ),
         picture_ext(
             "picture by path with a width and no height",
             &build_image_record(1, 0, IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT),
+            4,
             ExtRefusal::ImagePathSize(1),
         ),
         picture_ext(
             "picture by path with a height and no width",
             &build_image_record(0, 1, IMAGE_SOURCE_PATH << IMAGE_SOURCE_SHIFT),
+            4,
             ExtRefusal::ImagePathSize(1 << 16),
         ),
         HostileImage::new(
@@ -1879,6 +1886,47 @@ fn build_pass0_rows() -> Vec<HostileImage> {
             &build_image_record(1, 1, 0),
             1,
             ExtRefusal::ImageOnOtherElement,
+        ),
+        ext(
+            "color block on an element that is no picture",
+            table,
+            4,
+            &[EXT_MORE, EXT_COLOR_FIELD, 0, COLOR_FIELD_SQUARE],
+            1,
+            ExtRefusal::ColorField {
+                part: COLOR_FIELD_SQUARE,
+            },
+        ),
+        picture_ext(
+            "color block with a part past the alpha strip",
+            &[EXT_MORE, EXT_COLOR_FIELD, 0, COLOR_FIELD_ALPHA + 1],
+            0,
+            ExtRefusal::ColorField {
+                part: COLOR_FIELD_ALPHA + 1,
+            },
+        ),
+        picture_ext(
+            "color block beside an image block",
+            &[
+                EXT_IMAGE | EXT_MORE,
+                1 | 1 << 16,
+                0,
+                0,
+                0,
+                EXT_COLOR_FIELD,
+                0,
+                COLOR_FIELD_HUE,
+            ],
+            0,
+            ExtRefusal::ColorField { part: COLOR_FIELD_HUE },
+        ),
+        picture_ext(
+            "color block on a picture with bytes",
+            &[EXT_MORE, EXT_COLOR_FIELD, 0, COLOR_FIELD_ALPHA],
+            4,
+            ExtRefusal::ColorField {
+                part: COLOR_FIELD_ALPHA,
+            },
         ),
         ext(
             "ext_index past the table",
@@ -4940,6 +4988,70 @@ fn pipeline_c_a_clipped_box_draws_inside_its_clip_the_pixels_of_the_whole_box() 
             }
         }
     }
+}
+
+// Catches a shader branch that mixes the square along the wrong axis or toward another color than its hue, a hue strip
+// that starts away from red or runs backward, an alpha strip without its color or its checkerboard, a part Pass 4
+// writes that the shader reads as another, and a field that draws past the box inside its padding
+#[test]
+fn pipeline_c_a_color_picker_draws_white_its_hue_and_black_at_the_corners_of_its_square() {
+    const RGBA: u32 = 0xCC33_CC80;
+    const TOLERANCE: u8 = 8;
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    capture_color_picker(&mut arena, &mut solver, RGBA, &[]);
+    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
+    let pixels = (base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
+        let solved = solver.solve(
+            ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
+            &ScrollStates::default(),
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut HostFonts::with_empty_system(),
+            &mut primitives,
+        );
+        let count = solved.emitted_primitives;
+        slot.primitives[..count].copy_from_slice(&primitives[..count]);
+        count
+    }))
+    .expect("the GPU renders the picker");
+    let read_rgb = |[x, y]: [usize; 2]| {
+        let index = (y * OFFSCREEN_EXTENT.width as usize + x) * 4;
+        [pixels[index + 2], pixels[index + 1], pixels[index]]
+    };
+    let [clear_red, clear_green, clear_blue, _] = CLEAR_RGBA;
+    let probes = [
+        ("the square without saturation at full value", [8, 8], [255, 255, 255]),
+        ("the square at its hue", [207, 8], [255, 0, 255]),
+        ("the square without value on the left", [8, 107], [0, 0, 0]),
+        ("the square without value on the right", [207, 107], [0, 0, 0]),
+        ("the hue strip at its start", [8, 131], [255, 0, 0]),
+        ("the hue strip at a third", [75, 131], [0, 255, 0]),
+        ("the hue strip at two thirds", [141, 131], [0, 0, 255]),
+        ("the hue strip at its end", [207, 131], [255, 0, 0]),
+        ("the alpha strip at its end", [207, 161], [204, 51, 204]),
+        (
+            "the padding left of the square",
+            [7, 50],
+            [clear_red, clear_green, clear_blue],
+        ),
+    ];
+    for (name, at, expected) in probes {
+        let drawn = read_rgb(at);
+        let is_near = (drawn.iter().zip(expected)).all(|(&channel, wanted)| channel.abs_diff(wanted) <= TOLERANCE);
+        assert!(is_near, "{name} at {at:?} is {drawn:?} where {expected:?} belongs");
+    }
+    let cells = [read_rgb([10, 157]), read_rgb([18, 157])];
+    assert!(
+        cells[0][0].abs_diff(cells[1][0]) > 30 && cells.iter().all(|cell| cell[0] >= 190),
+        "the two first cells of the checkerboard are {cells:?}"
+    );
 }
 
 // Catches a staging buffer that never grows past its first slot, which leaves a picture of more than 1 MiB undrawn, a

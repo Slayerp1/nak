@@ -3265,7 +3265,8 @@ fn a_picture_uploads_once_and_the_idle_frames_draw_it_from_its_image() {
     view.render(viewport, &mut FrameTimings::default());
     view.solve(wide, NO_POINTER[0], NO_POINTER[1], &mut fonts, &mut []);
     let elements = view.solver.elements();
-    let is_picture = |element: &UiElement| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF;
+    let is_picture =
+        |element: &UiElement| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF && element.text_len != 0;
     let picture = elements.iter().position(is_picture).unwrap();
     let element = elements[picture];
     let picture_y = view.solver.node_rect(picture).y;

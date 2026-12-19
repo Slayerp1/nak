@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::bundle::read_exe_stem;
+use crate::color_field::ColorMemory;
 use crate::console::{ConsoleLog, LineKind};
 use crate::encoded_images::{BrokenImage, DecodedLevels, EncodedId, EncodedImages, EncodedSource, decode_levels};
 use crate::glyphs::{HostFonts, TextMetrics};
@@ -105,6 +106,7 @@ const AVERAGED_JOBS: f64 = 8.0;
 const LOADING_STATUS: &str = "Loading";
 const NOT_LOADED_STATUS: &str = "Not loaded";
 const MAX_LEFT_EDITS: usize = 32;
+const MAX_COLOR_MEMORY: usize = 16;
 const MIN_HOLD_US: u64 = 100_000;
 const HOLD_MARGIN_US: u64 = 40_000;
 const WINDOW_APP_ID_PREFIX: &str = "nak.app.";
@@ -212,6 +214,7 @@ pub struct InputState {
     /// The innermost scroll container of the element the last press in the page or the last Tab reached, which the
     /// scroll keys move first.
     pub key_scroll_id       : Option<u64>,
+    pub color_memory        : Vec<ColorMemory>,
 }
 
 impl InputState {
@@ -1316,6 +1319,17 @@ impl View {
         self.focus_ring_index = None;
         let index = (id != 0).then(|| self.solver.find_focusable_index(id)).flatten();
         self.keep_focus_anchor(index, link_focus);
+    }
+
+    // @INVARIANT A hue over black changes no byte of the color and no field of the solve key, so the kept solve goes
+    pub fn keep_color_memory(&mut self, kept: ColorMemory) {
+        let memory = &mut self.input.color_memory;
+        memory.retain(|other| other.id != kept.id);
+        memory.push(kept);
+        if memory.len() > MAX_COLOR_MEMORY {
+            memory.remove(0);
+        }
+        self.solve_cache.forget();
     }
 
     /// Keeps the keyboard focus as the link Enter follows when the person moved it onto a link of the Host.
@@ -4150,6 +4164,7 @@ impl View {
             self.solver.set_preedit(field.edit.preedit());
         }
         self.solver.set_shown_tooltip(key.shown_tooltip);
+        self.solver.set_color_memory(&self.input.color_memory);
         let TargetSolve { mut solved, target } = self.solver.solve_with_target(
             key.view_rect,
             &self.input.scrolls,

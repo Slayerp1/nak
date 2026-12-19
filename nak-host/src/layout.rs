@@ -13,10 +13,11 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 
+use crate::color_field::{ColorMemory, Hsv, find_place, resolve_hsv};
 use crate::encoded_images::{EncodedId, EncodedImages, EncodedPicture, MAX_ENCODED_BYTES};
 use crate::gpu_primitive::{
-    GpuPrimitive, IMAGE_SLOT_NONE, MAX_IMAGE_DEST, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE,
-    PRIM_KIND_SHADOW,
+    GpuPrimitive, IMAGE_SLOT_NONE, MAX_IMAGE_DEST, PRIM_KIND_BOX, PRIM_KIND_COLOR_FIELD, PRIM_KIND_GLYPH_GRAY,
+    PRIM_KIND_IMAGE, PRIM_KIND_SHADOW,
 };
 use crate::sandbox::{AppendError, ElementCheck, ElementVisitor, ElementsRead, GuestArena};
 use crate::scale::{
@@ -36,18 +37,18 @@ use nak_abi::element::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER,
     A11Y_TAKES_RIGHT_CLICK, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
     ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START,
-    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, CONTAINER_COL, CONTAINER_MODE_MASK,
-    CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY,
-    CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT,
-    CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH,
-    CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX, DIR_AUTO, DIR_LEVEL_SIDE_RESERVED_BITS,
-    DIR_MASK, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT, EXT_BORDER_SIDES_MASK,
-    EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT, EXT_DRAG_CAPTURE,
-    EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_KEEPS_SCROLL, EXT_MORE, EXT_MORE_BITS, EXT_OFFSET,
-    EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS, EXT_PAINT_BORDER_COLOR,
-    EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR, EXT_SIZING,
-    EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
-    FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
+    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, COLOR_FIELD_ALPHA, COLOR_FIELD_HUE,
+    COLOR_FIELD_SQUARE, CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE,
+    CONTAINER_WRAP_COLUMNS, CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT,
+    CQ_LERP_FONT_SIZE, CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING,
+    CQ_LERP_RADIUS, CQ_LERP_SHADOW, CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, DEFAULT_FONT_PX,
+    DIR_AUTO, DIR_LEVEL_SIDE_RESERVED_BITS, DIR_MASK, DIR_RTL, DISABLED_ID, EXT_ACTIVE_FIELDS_SHIFT, EXT_ACTIVE_PAINT,
+    EXT_BORDER_SIDES_MASK, EXT_BORDER_SIDES_SHIFT, EXT_CQ_LERP, EXT_CQ_TRACK, EXT_CURSOR_MASK, EXT_CURSOR_SHIFT,
+    EXT_DRAG_CAPTURE, EXT_HOVER_FIELDS_SHIFT, EXT_HOVER_PAINT, EXT_IMAGE, EXT_KEEPS_SCROLL, EXT_MORE, EXT_MORE_BITS,
+    EXT_OFFSET, EXT_OFFSET_X_PERMILLE, EXT_OFFSET_Y_PERMILLE, EXT_PAINT_BG, EXT_PAINT_BLOCK_WORDS,
+    EXT_PAINT_BORDER_COLOR, EXT_PAINT_BORDER_WIDTH, EXT_PAINT_RADIUS, EXT_PAINT_SHADOW, EXT_PAINT_TEXT_COLOR,
+    EXT_SIZING, EXT_SIZING_H_WEIGHT_SHIFT, EXT_SIZING_W_WEIGHT_SHIFT, EXT_VIRTUAL_LIST, FONT_BOLD, FONT_ELLIPSIS,
+    FONT_ITALIC, FONT_MONO, FONT_PX_MASK, FONT_STRIKETHROUGH, FONT_UNDERLINE, HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT,
     IMAGE_FIT_COVER, IMAGE_FIT_FILL, IMAGE_FIT_MASK, IMAGE_FIT_NONE, IMAGE_FIT_SCALE_DOWN, IMAGE_MODE_BITS,
     IMAGE_PIXELATED, IMAGE_SOURCE_MASK, IMAGE_SOURCE_PATH, IMAGE_SOURCE_SHIFT, IMAGE_TRANSPARENCY_SHIFT,
     LAYER_ALIGN_INSIDE, LAYER_ALIGN_MASK, LAYER_AT_CONTEXT_POINT, LAYER_SIDE_BLOCK_END, LAYER_SIDE_MASK,
@@ -59,7 +60,7 @@ use nak_abi::element::{
     PLACEMENT_TOP_LAYER_HOVER, ROLE_BUTTON, ROLE_CHECKBOX, ROLE_LINK, ROLE_MENU_ITEM, ROLE_OPTION, ROLE_RADIO,
     ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_SWITCH, ROLE_TAB, ROLE_TEXT_INPUT, TEXT_INPUT_HEADER_BYTES, UiElement,
     WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, count_ext_record_words, count_ext_words_before, count_first_mask_words,
-    read_label_block, read_link_block, read_mask2, read_slider_block,
+    read_color_block, read_label_block, read_link_block, read_mask2, read_slider_block,
 };
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_OUTPUT_ACTIVE_BITS, FrameContext, WATCH_FLAG_VISIBLE, WatchEntry,
@@ -215,6 +216,9 @@ const SHADER_CLIP_RANGE: ClipRect = ClipRect {
 // on one spot costs the GPU of a View on screen a bounded time per frame
 pub(crate) const MAX_DRAWN_VIEW_AREAS: u64 = 64;
 const CARET_WIDTH_PX: u32 = 1;
+const COLOR_HANDLE_BORDER_PX: u32 = 2;
+const COLOR_HANDLE_BLUR_PX: u32 = 3;
+const COLOR_HANDLE_BORDER: u32 = 0xFFFF_FFFF;
 const FOCUS_RING_WIDTH_PX: u32 = 2;
 const FOCUS_RING_GAP_PX: u32 = 2;
 const FOCUSABLE_ROLES: [u8; 10] = [
@@ -849,6 +853,7 @@ pub enum ExtRefusal {
     KeepsScrollOnOtherElement,
     LinkFlags(u32),
     LabelTargetZero,
+    ColorField { part: u32 },
     ImageOnOtherElement,
     VirtualOnRoot,
     VirtualOnOtherContainer,
@@ -1006,6 +1011,11 @@ impl ExtRefusal {
             Self::LabelTargetZero => write!(
                 f,
                 "the label block of element {index} names the id 0, which no control has"
+            ),
+            Self::ColorField { part } => write!(
+                f,
+                "element {index} holds an EXT_COLOR_FIELD block with the part {part}, which goes on a LEAF_PIXELS \
+                 element without bytes and without an EXT_IMAGE block, with a part up to COLOR_FIELD_ALPHA"
             ),
             Self::ImageOnOtherElement => write!(
                 f,
@@ -2059,6 +2069,7 @@ pub struct LayoutSolver {
     solved_caret        : Option<ClipRect>,
     preedit             : String,
     composed            : Option<ComposedField>,
+    color_memory        : Vec<ColorMemory>,
 
     image_placements    : Vec<ImagePlacement>,
     encoded_draws       : Vec<[u32; 2]>,
@@ -2331,6 +2342,11 @@ impl LayoutSolver {
     /// The composition of the IME for the text input with focus, drawn by the next `solve` and gone after it.
     pub fn set_preedit(&mut self, preedit: &str) {
         self.preedit.replace_range(.., preedit);
+    }
+
+    pub fn set_color_memory(&mut self, memory: &[ColorMemory]) {
+        self.color_memory.clear();
+        self.color_memory.extend_from_slice(memory);
     }
 
     /// The scale the next `solve` converts the frame to before it lays it out.
@@ -2818,9 +2834,16 @@ impl LayoutSolver {
         elements.iter().position(|element| element.id == id)
     }
 
+    // @SECURITY The two blocks are read from the table Pass 0 checked. The conversion to a scale writes the sizing
+    // block of a record that overlaps another, and the part word of a color block gives the id its value goes to
     pub fn find_slider_block(&self, index: usize) -> Option<[u32; 2]> {
-        let ext_index = self.frame.elements()[index].ext_index.checked_sub(1)?;
-        read_slider_block(&self.frame.ext_words[ext_index as usize..])
+        let ext_index = self.frame.logical_elements()[index].ext_index.checked_sub(1)?;
+        read_slider_block(&self.frame.logical_ext_words()[ext_index as usize..])
+    }
+
+    pub fn find_color_block(&self, index: usize) -> Option<[u32; 2]> {
+        let ext_index = self.frame.logical_elements()[index].ext_index;
+        find_color_block(self.frame.logical_ext_words(), ext_index)
     }
 
     pub fn find_link_at(&self, pointer_x: i32, pointer_y: i32) -> Option<(usize, Result<&str, TargetError>)> {
@@ -3104,12 +3127,15 @@ impl LayoutSolver {
     /// `pointer_x` is in device pixels, and the box is the one inside the padding.
     pub fn calculate_slider_permille(&self, index: usize, pointer_x: i32) -> u16 {
         let track = self.calculate_content_rect(index);
-        let width = i64::from(track.max_x) - i64::from(track.min_x);
-        if width <= 0 {
-            return 0;
-        }
-        let offset = (i64::from(pointer_x) - i64::from(track.min_x)).clamp(0, width);
-        ((offset * i64::from(MAX_PERMILLE) + width / 2) / width) as u16
+        calculate_axis_permille(track.min_x, track.max_x, pointer_x)
+    }
+
+    pub fn calculate_field_permille(&self, index: usize, [pointer_x, pointer_y]: [i32; 2]) -> [u16; 2] {
+        let field = self.calculate_content_rect(index);
+        [
+            calculate_axis_permille(field.min_x, field.max_x, pointer_x),
+            calculate_axis_permille(field.min_y, field.max_y, pointer_y),
+        ]
     }
 
     /// The View rect of the last solve, whose origin the node rects of that solve start from.
@@ -6384,6 +6410,19 @@ impl LayoutSolver {
         dropped: &mut usize,
         remaining_pixels: &mut u64,
     ) {
+        if let Some(block) = self.find_color_block(index) {
+            self.emit_color_field(
+                index,
+                element,
+                block,
+                parent_clip,
+                out_primitives,
+                written,
+                dropped,
+                remaining_pixels,
+            );
+            return;
+        }
         let LayoutNodeScratch { x, y, w, h, .. } = self.solved_nodes()[index];
         let [size_word, mode] = self.frame.read_image_block(index);
         let dest = self.calculate_image_dest(index, element, size_word, mode);
@@ -6440,6 +6479,83 @@ impl LayoutSolver {
             *dropped += 1;
         }
         *written += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_color_field(
+        &mut self,
+        index: usize,
+        element: &UiElement,
+        [rgba, part]: [u32; 2],
+        parent_clip: ClipRect,
+        out_primitives: &mut [GpuPrimitive],
+        written: &mut usize,
+        dropped: &mut usize,
+        remaining_pixels: &mut u64,
+    ) {
+        let field = self.calculate_content_rect(index);
+        let [w, h] = [field.max_x - field.min_x, field.max_y - field.min_y];
+        // @SECURITY The shader divides the place of a fragment by the size of the field
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let hsv = resolve_hsv(&self.color_memory, element.id.wrapping_sub(part.into()), rgba);
+        let hue_rgba = Hsv {
+            saturation: MAX_PERMILLE,
+            value: MAX_PERMILLE,
+            ..hsv
+        }
+        .to_rgba();
+        let opaque = rgba | 0xFF;
+        let place = find_place(hsv, rgba, part);
+        let (field_color, handle_color) = match part {
+            COLOR_FIELD_SQUARE => (hue_rgba, opaque),
+            COLOR_FIELD_HUE => (0, hue_rgba),
+            _ => (opaque, opaque),
+        };
+        let painted = UiElement {
+            bg_color: field_color,
+            border_width: 0,
+            shadow_blur: 0,
+            ..*element
+        };
+        let scale_permille = self.frame.scale_permille();
+        let to_px = |px: u32| to_device_size(px, scale_permille).min(u8::MAX.into()) as u8;
+        let size = (2 * u32::from(element.padding[3])).min(u8::MAX.into()) as u8;
+        let handle = UiElement {
+            bg_color: handle_color,
+            border_color: COLOR_HANDLE_BORDER,
+            border_width: to_px(COLOR_HANDLE_BORDER_PX),
+            shadow_blur: to_px(COLOR_HANDLE_BLUR_PX),
+            corner_radius: u16::from(size) / 2,
+            ..UiElement::default()
+        };
+        let size = i32::from(size);
+        let find_start = |start: i32, side: i32, place: u16| {
+            let along = i64::from(side) * i64::from(place) / i64::from(MAX_PERMILLE);
+            clamp_to_i32(i64::from(start) + along - i64::from(size / 2))
+        };
+        let [x, y] = [
+            find_start(field.min_x, w, place[0]),
+            find_start(field.min_y, h, place[1]),
+        ];
+        let primitives = [
+            GpuPrimitive {
+                kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_COLOR_FIELD, part),
+                ..build_box_primitive(painted, 0, field.min_x, field.min_y, w, h, parent_clip, PRIM_KIND_BOX)
+            },
+            build_box_primitive(handle, 0, x, y, size, size, parent_clip, PRIM_KIND_BOX),
+        ];
+        for primitive in primitives {
+            if *written == out_primitives.len() || *remaining_pixels == 0 {
+                *dropped += 1;
+                return;
+            }
+            *remaining_pixels = remaining_pixels.saturating_sub(primitive.calculate_drawn_area());
+            out_primitives[*written] = primitive;
+            *written += 1;
+        }
     }
 
     // A box that every container up to the nearest scroll container holds whole casts its shadow up to that container or the
@@ -8132,6 +8248,19 @@ impl Pass0Visitor<'_> {
             }));
         }
         if leaf_kind == PIXELS_LEAF {
+            if let Some([_, part]) = find_color_block(self.ext_words, ext_index) {
+                if len != 0 {
+                    let reason = ExtRefusal::ColorField { part };
+                    return Err(LayoutError::InvalidElementExt { index, reason });
+                }
+                // @INVARIANT A leaf without pixels reads its size from the encoded picture at this place, so a place past
+                // every picture gives the part a natural size of 0 by 0 and the size its element sets
+                self.snap_text_offsets[index] = u32::MAX;
+                return Ok(Some(CapturedLeaf {
+                    text_len: 0,
+                    host_flags: LAYOUT_HOST_SIZED,
+                }));
+            }
             let block = find_layout_block(self.ext_words, ext_index, EXT_IMAGE);
             let [size_word, mode] = block.map_or([0; 2], |block| [self.ext_words[block], self.ext_words[block + 1]]);
             if is_raw_pixels(size_word, mode) {
@@ -8547,6 +8676,12 @@ fn check_layout_record(
         if read_label_block(record) == Some([0, 0]) {
             return Err(ExtRefusal::LabelTargetZero);
         }
+        // @SECURITY Pass 4 and the Shell match on the part, and the solver sizes the element as a picture without pixels
+        if let Some([_, part]) = read_color_block(record)
+            && (part > COLOR_FIELD_ALPHA || (layout_flags & LEAF_KIND_MASK) != PIXELS_LEAF || (mask & EXT_IMAGE) != 0)
+        {
+            return Err(ExtRefusal::ColorField { part });
+        }
     }
     let cursor = (mask & EXT_CURSOR_MASK) >> EXT_CURSOR_SHIFT;
     if cursor > u32::from(MAX_CURSOR) {
@@ -8767,6 +8902,10 @@ fn find_ext_refusal(ext_words: &[u32], index: usize, element: &UiElement) -> Ext
 
 fn has_keeps_scroll(ext_words: &[u32], ext_index: u32) -> bool {
     ext_index != 0 && (read_mask2(&ext_words[ext_index as usize - 1..]) & EXT_KEEPS_SCROLL) != 0
+}
+
+fn find_color_block(ext_words: &[u32], ext_index: u32) -> Option<[u32; 2]> {
+    read_color_block(&ext_words[ext_index.checked_sub(1)? as usize..])
 }
 
 fn is_host_link(element: &UiElement) -> bool {
@@ -9315,6 +9454,15 @@ fn paint_fields(
         }
         element.shadow_blur = blur.min(u8::MAX.into()) as u8;
     }
+}
+
+fn calculate_axis_permille(start: i32, end: i32, pointer: i32) -> u16 {
+    let length = i64::from(end) - i64::from(start);
+    if length <= 0 {
+        return 0;
+    }
+    let offset = (i64::from(pointer) - i64::from(start)).clamp(0, length);
+    ((offset * i64::from(MAX_PERMILLE) + length / 2) / length) as u16
 }
 
 #[inline(always)]

@@ -19,7 +19,9 @@ use crate::data_dir::{DataDirSignals, build_home_data_dir, build_portable_dir, f
 use crate::encoded_images::tests::PNG;
 use crate::encoded_images::{DecodedLevels, EncodedId, decode_levels, parse_header};
 use crate::glyphs::{GLYPH_PAGE_BYTES, GLYPH_PAGE_PAIR_BYTES, HostFonts, KEYBOARD_ICON_TEXT, SystemQuery};
-use crate::gpu_primitive::{IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
+use crate::gpu_primitive::{
+    IMAGE_SLOT_NONE, PRIM_KIND_BOX, PRIM_KIND_COLOR_FIELD, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE,
+};
 use crate::input_region::HostEnvironment;
 use crate::layout::tests::{
     SCROLLED_LIST, build_image_record, build_list_frame, collect_dot_colors, collect_subtree, collect_thumbs,
@@ -73,11 +75,11 @@ use crate::view::{
 use decode_threads::{DecodeReply, DecodeResult};
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_INVALID, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_SIDE_LEFT,
-    ALIGN_SIDE_RIGHT, CONTAINER_COL, CONTAINER_ROW, EXT_LINK, EXT_MORE, FONT_BOLD, FONT_ELLIPSIS, FONT_ITALIC,
-    FONT_MONO, HEADING_LEVEL_SHIFT, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W, LAYOUT_NO_SELECT,
-    LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY, PLACEMENT_SHIFT,
-    PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_NONE, ROLE_RADIO,
-    ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, SLIDER_KEY_NONE, UiElement, WATCH_SHIFT,
+    ALIGN_SIDE_RIGHT, COLOR_FIELD_ALPHA, CONTAINER_COL, CONTAINER_ROW, EXT_LINK, EXT_MORE, FONT_BOLD, FONT_ELLIPSIS,
+    FONT_ITALIC, FONT_MONO, HEADING_LEVEL_SHIFT, LAYER_ALIGN_INSIDE, LAYOUT_EXPAND_H, LAYOUT_EXPAND_W,
+    LAYOUT_NO_SELECT, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_WIDTH_PERMILLE, LEAF_KIND_MASK, PLACEMENT_OVERLAY,
+    PLACEMENT_SHIFT, PLACEMENT_TOP_LAYER, ROLE_BUTTON, ROLE_DIALOG, ROLE_HEADER_ROW, ROLE_HEADING, ROLE_NONE,
+    ROLE_RADIO, ROLE_RADIO_GROUP, ROLE_SLIDER, ROLE_TABLE, ROLE_TOOLTIP, SLIDER_KEY_NONE, UiElement, WATCH_SHIFT,
     WATCH_SIZE_AND_VISIBILITY,
 };
 use nak_abi::event::{
@@ -138,6 +140,10 @@ const SHOWCASE_MODAL_BACKDROP: u64 = id("modal_backdrop");
 const SHOWCASE_CONTEXT_AREA: u64 = id("context_area");
 const SHOWCASE_CONTEXT_MENU: u64 = id("context_menu");
 const SHOWCASE_SLIDER: u64 = id("slider");
+const SHOWCASE_COLOR: u64 = id("color");
+const COLOR_HUE_ID_OFFSET: u64 = COLOR_FIELD_HUE as u64;
+const COLOR_ALPHA_ID_OFFSET: u64 = COLOR_FIELD_ALPHA as u64;
+const COLOR_HEX_ID_OFFSET: u64 = 3;
 const SHOWCASE_PASSWORD: u64 = id("password");
 const SHOWCASE_SHOW_PASSWORD: u64 = id("show_password");
 const SHOWCASE_SIZE_ID_NAME: &str = "size";
@@ -8434,6 +8440,256 @@ fn a_place_of_a_slider_block_past_the_track_reads_as_a_key_left_to_the_page() {
     assert_eq!([read(NamedKey::Home), read(NamedKey::End)], [Some(0), Some(1000)]);
 }
 
+// Catches a place that gives another color, a square whose value grows downward, an event with the id of the part
+// where the app reads the id of its picker, an alpha strip that moves the color, and a text of six digits that
+// stays after the alpha strip changed the color
+#[test]
+fn a_press_in_the_square_and_a_drag_of_the_hue_strip_of_a_picker_set_its_color() {
+    let files = GuestFiles::write("color_picker", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_showcase_color(&files, &mut buffers);
+    let alpha_at_start = read_picker_rgba(&shell, SHOWCASE_COLOR) & 0xFF;
+    press_part(&mut shell, &mut buffers, SHOWCASE_COLOR, [1000, 0]);
+    let rgba = read_picker_rgba(&shell, SHOWCASE_COLOR);
+    let [red, green, blue, alpha] = rgba.to_be_bytes();
+    let ends = [red.max(green).max(blue), red.min(green).min(blue)];
+    assert_eq!((ends, u32::from(alpha)), ([255, 0], alpha_at_start), "{rgba:#010x}");
+
+    let hues = find_slider_track(&shell, SHOWCASE_COLOR + COLOR_HUE_ID_OFFSET);
+    move_across(&mut shell, hues, 900);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    move_across(&mut shell, hues, 333);
+    release_left(&mut shell);
+    draw_guest_frame(&mut shell, &mut buffers);
+    let rgba = read_picker_rgba(&shell, SHOWCASE_COLOR);
+    let [red, green, blue, _] = rgba.to_be_bytes();
+    assert!(red <= 10 && green == 255 && blue <= 10, "{rgba:#010x}");
+
+    press_part(
+        &mut shell,
+        &mut buffers,
+        SHOWCASE_COLOR + COLOR_ALPHA_ID_OFFSET,
+        [500, 500],
+    );
+    let faded = read_picker_rgba(&shell, SHOWCASE_COLOR);
+    assert_eq!(faded >> 8, rgba >> 8);
+    assert!((faded & 0xFF).abs_diff(128) <= 2, "{faded:#010x}");
+    let hex = read_view_text(&shell, SHOWCASE_COLOR + COLOR_HEX_ID_OFFSET);
+    assert_eq!(hex, format!("#{faded:08X}"));
+}
+
+// Catches a hue over black whose handle stays where the kept solve of the View drew it, since no frame of the app
+// follows
+#[test]
+fn a_black_of_a_picker_moves_the_handle_of_its_hue_by_its_keys() {
+    let files = GuestFiles::write("color_black", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_showcase_color(&files, &mut buffers);
+    press_part(&mut shell, &mut buffers, SHOWCASE_COLOR, [0, 1000]);
+    assert_eq!(read_picker_rgba(&shell, SHOWCASE_COLOR), 0x0000_00FF);
+
+    shell
+        .view_mut(0)
+        .show_keyboard_focus(SHOWCASE_COLOR + COLOR_HUE_ID_OFFSET);
+    assert_eq!(press_control_key(&mut shell, NamedKey::Home), Some(true));
+    for _ in 0..4 {
+        buffers.draw(&mut shell);
+    }
+    assert_eq!(read_handle_place(&buffers, COLOR_FIELD_HUE)[0], 0);
+    assert_eq!(press_control_key(&mut shell, NamedKey::PageUp), Some(true));
+    buffers.draw(&mut shell);
+    assert!((read_handle_place(&buffers, COLOR_FIELD_HUE)[0] - 100).abs() <= 4);
+}
+
+// Catches a hue set on a gray picker that another picker of the page takes or loses, and a picker without `.alpha()`
+// that emits an alpha strip
+#[test]
+fn two_gray_pickers_of_an_app_keep_their_own_hues() {
+    const PICKERS: [(u64, i32, usize); 2] = [(id("first"), 333, 1), (id("second"), 667, 2)];
+    let files = GuestFiles::write("color_pickers", 1);
+    let mut shell = open_workspace_guest(&files, "colors");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let solver = shell.view(0).solver();
+    let parts = (0..solver.elements().len()).filter_map(|index| solver.find_color_block(index));
+    let parts: Vec<u32> = parts.map(|[_, part]| part).collect();
+    assert_eq!(parts, [COLOR_FIELD_SQUARE, COLOR_FIELD_HUE].repeat(2));
+    for (picker, hue, _) in PICKERS {
+        press_part(&mut shell, &mut buffers, picker + COLOR_HUE_ID_OFFSET, [hue, 500]);
+        assert_eq!(read_picker_rgba(&shell, picker), 0x8080_80FF);
+    }
+    for (picker, _, channel) in PICKERS {
+        press_part(&mut shell, &mut buffers, picker, [1000, 0]);
+        let rgba = read_picker_rgba(&shell, picker);
+        let channels = rgba.to_be_bytes();
+        let is_of_its_hue = (0..3).all(|other| {
+            if other == channel {
+                channels[other] == 255
+            } else {
+                channels[other] <= 10
+            }
+        });
+        assert!(is_of_its_hue, "{rgba:#010x}");
+    }
+}
+
+// Catches a typed color that does not reach the app, its blocks or its handles, and a text that is no color that
+// changes them or leaves its field unmarked
+#[test]
+fn a_typed_hex_of_a_picker_moves_its_handles_and_a_text_that_is_no_color_leaves_them() {
+    let files = GuestFiles::write("color_hex", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_showcase_color(&files, &mut buffers);
+    let hex_field = SHOWCASE_COLOR + COLOR_HEX_ID_OFFSET;
+    let hex_at_start = format!("#{:06X}", read_picker_rgba(&shell, SHOWCASE_COLOR) >> 8);
+    assert_eq!(read_view_text(&shell, hex_field), hex_at_start);
+    assert!(shell.focus_field(0, hex_field));
+    let mut type_hex = |shell: &mut Shell, text: &str| {
+        replace_focused_text(shell, text);
+        draw_guest_frame(shell, &mut buffers);
+        let view = shell.view(0);
+        let field = view.solver().elements()[find_view_element(view, hex_field)];
+        let places = [COLOR_FIELD_SQUARE, COLOR_FIELD_HUE].map(|part| read_handle_place(&buffers, part));
+        (
+            read_picker_rgba(shell, SHOWCASE_COLOR),
+            places,
+            field.a11y_flags & A11Y_INVALID != 0,
+        )
+    };
+    let (rgba, [square, hues], is_wrong) = type_hex(&mut shell, "#00ff00");
+    assert_eq!((rgba, is_wrong), (0x00FF_00FF, false));
+    assert!((square[0] - 1000).abs() <= 4 && square[1].abs() <= 6, "{square:?}");
+    assert!((hues[0] - 333).abs() <= 4, "{hues:?}");
+
+    let (rgba, [_, kept_hues], is_wrong) = type_hex(&mut shell, "#00ff");
+    assert_eq!((rgba, kept_hues, is_wrong), (0x00FF_00FF, hues, true));
+    assert_eq!(read_view_text(&shell, hex_field), "#00ff");
+
+    shell.apply_field_key(&Key::Named(NamedKey::Escape), false);
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert_eq!(read_view_text(&shell, hex_field), "#00FF00");
+}
+
+// Catches a color the app sets while its hex field has the focus that the text of the field puts back, and eight
+// digits typed into a picker without `.alpha()` that set its color or leave its field unmarked
+#[test]
+fn a_color_an_app_sets_while_its_hex_field_has_the_focus_stays() {
+    const PICKER: u64 = id("first");
+    const SET_ON_ENTER: u32 = 0x3366_99FF;
+    let files = GuestFiles::write("color_set", 1);
+    let mut shell = open_workspace_guest(&files, "colors");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let hex_field = PICKER + COLOR_HEX_ID_OFFSET;
+    let gray = read_picker_rgba(&shell, PICKER);
+    assert!(shell.focus_field(0, hex_field));
+    replace_focused_text(&mut shell, "#00ff0080");
+    draw_guest_frame(&mut shell, &mut buffers);
+    let view = shell.view(0);
+    let field = view.solver().elements()[find_view_element(view, hex_field)];
+    assert_eq!(read_picker_rgba(&shell, PICKER), gray);
+    assert!(field.a11y_flags & A11Y_INVALID != 0);
+    replace_focused_text(&mut shell, "#00ff00");
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert_eq!(read_picker_rgba(&shell, PICKER), 0x00FF_00FF);
+    shell.apply_field_key(&Key::Named(NamedKey::Enter), false);
+    buffers.draw(&mut shell);
+    assert_eq!(read_picker_rgba(&shell, PICKER), SET_ON_ENTER);
+    assert_eq!(read_view_text(&shell, hex_field), "#00ff00");
+}
+
+// Catches a second part that starts from the color of the last frame while the value of the first waits for the app
+#[test]
+fn two_parts_of_a_picker_pressed_before_the_app_draws_both_set_its_color() {
+    let files = GuestFiles::write("color_two_parts", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_showcase_color(&files, &mut buffers);
+    click_part(&mut shell, SHOWCASE_COLOR, [1000, 0]);
+    click_part(&mut shell, SHOWCASE_COLOR + COLOR_ALPHA_ID_OFFSET, [500, 500]);
+    draw_guest_frame(&mut shell, &mut buffers);
+    let rgba = read_picker_rgba(&shell, SHOWCASE_COLOR);
+    let [red, green, blue, alpha] = rgba.to_be_bytes();
+    let ends = [red.max(green).max(blue), red.min(green).min(blue)];
+    assert!(ends == [255, 0] && alpha.abs_diff(128) <= 2, "{rgba:#010x}");
+}
+
+// Catches a key that leaves the hue, the saturation and the value of a typed color and sends the color they give,
+// which differs from the typed one by a step, and a key that leaves the alpha of a color and draws the frame again
+#[test]
+fn a_key_that_leaves_the_place_of_a_typed_color_sends_no_value() {
+    let files = GuestFiles::write("color_same_place", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_showcase_color(&files, &mut buffers);
+    assert!(shell.focus_field(0, SHOWCASE_COLOR + COLOR_HEX_ID_OFFSET));
+    replace_focused_text(&mut shell, "#004BFA");
+    draw_guest_frame(&mut shell, &mut buffers);
+    assert_eq!(read_picker_rgba(&shell, SHOWCASE_COLOR), 0x004B_FAFF);
+    shell.view_mut(0).show_keyboard_focus(SHOWCASE_COLOR);
+    assert!(!shell.view(0).has_unsent_events());
+    assert_eq!(press_control_key(&mut shell, NamedKey::End), Some(false));
+    assert!(!shell.view(0).has_unsent_events() && shell.view(0).input.color_memory.is_empty());
+    shell
+        .view_mut(0)
+        .show_keyboard_focus(SHOWCASE_COLOR + COLOR_ALPHA_ID_OFFSET);
+    assert_eq!(press_control_key(&mut shell, NamedKey::End), Some(false));
+    assert!(!shell.view(0).has_unsent_events());
+}
+
+// Catches a key of a focused part that moves the other axis, by another step or short of an end
+#[test]
+fn a_focused_part_of_a_picker_steps_by_its_keys() {
+    let files = GuestFiles::write("color_keys", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_showcase_color(&files, &mut buffers);
+    press_part(&mut shell, &mut buffers, SHOWCASE_COLOR, [500, 500]);
+    let mut press_key = |shell: &mut Shell, part: u32, key: NamedKey| {
+        assert_eq!(press_control_key(shell, key), Some(true), "{key:?}");
+        draw_guest_frame(shell, &mut buffers);
+        let view = shell.view(0);
+        let rgba = read_picker_rgba(shell, SHOWCASE_COLOR);
+        let color = resolve_hsv(&view.input.color_memory, SHOWCASE_COLOR, rgba);
+        find_place(color, rgba, part).map(i32::from)
+    };
+    let square_steps = [
+        (NamedKey::ArrowRight, [10, 0]),
+        (NamedKey::ArrowUp, [0, -10]),
+        (NamedKey::PageDown, [0, 100]),
+        (NamedKey::ArrowLeft, [-10, 0]),
+        (NamedKey::ArrowDown, [0, 10]),
+        (NamedKey::PageUp, [0, -100]),
+        (NamedKey::Home, [-1000, 0]),
+        (NamedKey::End, [1000, 0]),
+    ];
+    let mut before = [500, 500];
+    for (key, [across, down]) in square_steps {
+        let place = press_key(&mut shell, COLOR_FIELD_SQUARE, key);
+        let expected = [(before[0] + across).clamp(0, 1000), before[1] + down];
+        assert!(
+            place[0] == expected[0] && (place[1] - expected[1]).abs() <= 4,
+            "{key:?} gives {place:?} after {before:?}"
+        );
+        before = place;
+    }
+    let strip_steps = [
+        (NamedKey::Home, 0),
+        (NamedKey::ArrowUp, 10),
+        (NamedKey::ArrowRight, 20),
+        (NamedKey::PageUp, 120),
+        (NamedKey::End, 1000),
+        (NamedKey::ArrowDown, 990),
+        (NamedKey::ArrowLeft, 980),
+        (NamedKey::PageDown, 880),
+    ];
+    shell
+        .view_mut(0)
+        .show_keyboard_focus(SHOWCASE_COLOR + COLOR_HUE_ID_OFFSET);
+    for (key, expected) in strip_steps {
+        let [place, _] = press_key(&mut shell, COLOR_FIELD_HUE, key);
+        assert_eq!(place, expected, "{key:?}");
+    }
+}
+
 // Catches a focused ROLE_SLIDER whose ARIA keys (arrows, Home, End, PageUp, PageDown, including repeats) get swallowed
 // by page scroll on either axis and fail to reach the guest with focused_id set.
 #[test]
@@ -13392,6 +13648,54 @@ fn open_showcase_slider(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell
     buffers.draw(&mut shell);
     bring_view_element_into_view(&mut shell, buffers, SHOWCASE_SLIDER, [1280, 800]);
     shell
+}
+
+fn open_showcase_color(files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
+    let mut shell = open_workspace_guest(files, "showcase");
+    buffers.draw(&mut shell);
+    bring_view_element_into_view(&mut shell, buffers, SHOWCASE_COLOR, [1280, 800]);
+    shell
+}
+
+fn replace_focused_text(shell: &mut Shell, text: &str) {
+    shell.edit_focused_text(|edit| {
+        edit.select_all();
+        edit.insert(text);
+        true
+    });
+}
+
+fn click_part(shell: &mut Shell, id: u64, [across, down]: [i32; 2]) {
+    let field = find_slider_track(shell, id);
+    let x = field.min_x + (field.max_x - field.min_x) * across / 1000;
+    let y = field.min_y + (field.max_y - field.min_y) * down / 1000;
+    shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
+    press_left(shell);
+    release_left(shell);
+}
+
+fn press_part(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64, place: [i32; 2]) {
+    click_part(shell, id, place);
+    draw_guest_frame(shell, buffers);
+}
+
+fn read_picker_rgba(shell: &Shell, id: u64) -> u32 {
+    let view = shell.view(0);
+    let block = view.solver().find_color_block(find_view_element(view, id));
+    block.expect("the square of the picker holds its block")[0]
+}
+
+fn read_handle_place(buffers: &FrameBuffers, part: u32) -> [i32; 2] {
+    let kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_COLOR_FIELD, part);
+    let drawn = &buffers.primitives;
+    let at = (drawn.iter())
+        .position(|primitive| primitive.kind_and_offset == kind)
+        .expect("the frame draws the part");
+    let [field, handle] = [drawn[at], drawn[at + 1]];
+    [0, 1].map(|axis| {
+        let center = handle.pos[axis] + handle.size[axis] / 2.0 - field.pos[axis];
+        (center * 1000.0 / field.size[axis]).round() as i32
+    })
 }
 
 fn find_slider_track(shell: &Shell, id: u64) -> ClipRect {

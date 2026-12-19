@@ -8,7 +8,7 @@ const BUCKET_IDLE: Duration = Duration::from_secs(60);
 pub(crate) struct WriteBuckets {
     per_second: f64,
     burst: f64,
-    buckets: HashMap<IpAddr, Bucket>,
+    buckets: HashMap<AddressKey, Bucket>,
 }
 
 impl WriteBuckets {
@@ -23,7 +23,7 @@ impl WriteBuckets {
 
     pub(crate) fn take(&mut self, ip: IpAddr, now: Instant) -> bool {
         let burst = self.burst;
-        let bucket = self.buckets.entry(ip).or_insert(Bucket {
+        let bucket = self.buckets.entry(AddressKey::from_ip(ip)).or_insert(Bucket {
             tokens: burst,
             last: now,
         });
@@ -40,6 +40,25 @@ impl WriteBuckets {
     pub(crate) fn remove_idle(&mut self, now: Instant) {
         self.buckets
             .retain(|_, bucket| now.saturating_duration_since(bucket.last) < BUCKET_IDLE);
+    }
+}
+
+// An IPv4 address, and an IPv4 address inside IPv6, counts alone, and IPv6 counts by its /56, as nakd counts them
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AddressKey {
+    V4(u32),
+    V6Prefix(u64),
+}
+
+impl AddressKey {
+    fn from_ip(ip: IpAddr) -> AddressKey {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => AddressKey::V4(u32::from_be_bytes(v4.octets())),
+            IpAddr::V6(v6) => {
+                let [a, b, c, d, e, f, g, ..] = v6.octets();
+                AddressKey::V6Prefix(u64::from_be_bytes([a, b, c, d, e, f, g, 0]))
+            }
+        }
     }
 }
 

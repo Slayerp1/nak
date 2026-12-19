@@ -72,8 +72,8 @@ pub fn write_window_line(line: String) {
     append_changed_line(&LAST_WINDOW_LINE, line, true);
 }
 
-/// Logs the context menus of the active View and the visible parts of its elements that take the right click, in the
-/// pixels of the window, at each change.
+/// Logs the context menus of the active View and the visible parts of its elements that take the right click and of
+/// its text inputs, in the pixels of the window, at each change.
 pub fn write_menu_line(line: String) {
     append_changed_line(&LAST_MENU_LINE, line, true);
 }

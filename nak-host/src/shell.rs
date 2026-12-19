@@ -1095,6 +1095,7 @@ impl Shell {
         let solver = self.active_view().solver();
         let mut menus = String::new();
         let mut targets = String::new();
+        let mut fields = String::new();
         for index in 0..solver.count_solved_nodes().min(solver.elements().len()) {
             let element = &solver.elements()[index];
             let clip = solver.node_clip(index);
@@ -1108,9 +1109,12 @@ impl Shell {
             } else if element.a11y_flags & nak_abi::element::A11Y_TAKES_RIGHT_CLICK != 0 {
                 let [x, y, end_x, end_y] = [clip.min_x, clip.min_y, clip.max_x, clip.max_y];
                 targets.push_str(&format!("{:x}@{x},{y},{end_x},{end_y};", element.id));
+            } else if element.id != 0 && solver.find_text_input(element.id).is_some() {
+                let [x, y, end_x, end_y] = [clip.min_x, clip.min_y, clip.max_x, clip.max_y];
+                fields.push_str(&format!("{:x}@{x},{y},{end_x},{end_y};", element.id));
             }
         }
-        crate::e2e::write_menu_line(format!("menus={menus}|targets={targets}\n"));
+        crate::e2e::write_menu_line(format!("menus={menus}|targets={targets}|fields={fields}\n"));
     }
 
     #[cfg(feature = "e2e-test")]

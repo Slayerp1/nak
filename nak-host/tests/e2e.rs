@@ -44,6 +44,12 @@ const WAIT_LIMIT: Duration = Duration::from_secs(20);
 const UPDATE_WAIT: Duration = Duration::from_secs(75);
 const LOAD_WAIT: Duration = Duration::from_secs(40);
 const POLL_WAIT: Duration = Duration::from_millis(50);
+#[cfg(windows)]
+const MINES_GUEST: &str = "guests-fullstack/mines/guest";
+#[cfg(windows)]
+const MINES_SERVER: &str = "guests-fullstack/mines/server";
+#[cfg(windows)]
+const MINES_NAME: &str = "ada";
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
 const CHECK_ONLY: &str = "|install_button=0|release_page=0|check_button=1";
 const INSTALL_AND_CHECK: &str = "|install_button=1|release_page=0|check_button=1";
@@ -321,7 +327,15 @@ fn a_server_that_needs_another_nak_shows_its_banner_and_updates_opens_about_upda
         for row in &rows {
             let name = format!("{}-{transport}", row.name);
             eprintln!("{name}");
-            let server = WireServer::start(&root, &builds.nakd, &name, &key, &apps, &[(row.variable, row.value)]);
+            let server = start_nakd(
+                &root,
+                &builds.nakd,
+                &name,
+                &key,
+                &apps,
+                &[(row.variable, row.value)],
+                &[],
+            );
             let mut command = Command::new(&builds.nak);
             command
                 .arg(format!("nak://127.0.0.1:{}/", server.port))
@@ -369,8 +383,8 @@ fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_op
     fs::write(&key, TEST_SEED).unwrap();
     let apps = root.path.join("apps");
     fs::create_dir_all(&apps).unwrap();
-    let hello = pack_guest(&pack, &key, "hello", &apps);
-    let declared = pack_guest(&pack, &key, "app_mode", &apps);
+    let hello = pack_guest(&pack, &key, "guests", "hello", &apps);
+    let declared = pack_guest(&pack, &key, "guests", "app_mode", &apps);
 
     let opened = [
         ("flag", vec![OsStr::new("--app"), hello.as_os_str()]),
@@ -401,7 +415,7 @@ fn an_app_opens_without_the_bars_by_the_flag_and_by_its_file_and_a_link_to_it_op
         assert_ne!(taskbar_ids[0], taskbar_ids[1]);
     }
 
-    let server = WireServer::start(&root, &builds.nakd, "link", &key, &apps, &[]);
+    let server = start_nakd(&root, &builds.nakd, "link", &key, &apps, &[], &[]);
     let address = format!("nak://127.0.0.1:{}/app_mode", server.port);
     let mut command = Command::new(&builds.nak);
     command
@@ -708,7 +722,7 @@ fn a_right_press_opens_the_menu_at_the_pointer_and_shift_f10_the_menu_of_the_foc
     let pack = build_binary("nak-pack", None, &[]);
     let key = root.path.join("publisher.key");
     fs::write(&key, TEST_SEED).unwrap();
-    let image = pack_guest(&pack, &key, "context_menu", &root.path);
+    let image = pack_guest(&pack, &key, "guests", "context_menu", &root.path);
     let mut command = Command::new(&nak);
     command
         .arg("--app")
@@ -732,6 +746,90 @@ fn a_right_press_opens_the_menu_at_the_pointer_and_shift_f10_the_menu_of_the_foc
     window.wait_for_line_where(is_menu_at(point));
     win_input::send_keys(&[VK_SHIFT, VK_F10]);
     window.wait_for_line_where(is_menu_at([button[0], button[3]]));
+}
+
+// Catches a game of Mines whose reveal, flag or win does not end in the window, and a name the best times do not show
+#[cfg(windows)]
+#[test]
+#[ignore = "builds nak, nakd, mines-server and the Mines guest and plays a game in a window, run by hand"]
+fn a_game_of_mines_won_with_a_flag_puts_its_name_and_time_into_the_best_times() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, VK_RETURN,
+    };
+
+    win_input::use_physical_pixels();
+    let root = Root::create("mines");
+    let builds = WireBuilds::create(&root.path);
+    let pack = build_binary("nak-pack", None, &[]);
+    let key = root.path.join("publisher.key");
+    fs::write(&key, TEST_SEED).unwrap();
+    let apps = root.path.join("apps");
+    fs::create_dir_all(&apps).unwrap();
+    pack_guest(&pack, &key, MINES_GUEST, "mines", &apps);
+    let mines = MinesServer::start(&root);
+    let upstream = format!("mines=127.0.0.1:{}", mines.server.port);
+    let server = start_nakd(
+        &root,
+        &builds.nakd,
+        "mines",
+        &key,
+        &apps,
+        &[],
+        &["--upstream", &upstream, "--max-connections-per-ip", "32"],
+    );
+    let address = format!("nak://127.0.0.1:{}/mines", server.port);
+    let mut command = Command::new(&builds.nak);
+    command
+        .args(["--app", "--", &address])
+        .env("NAK_DATA_DIR", root.path.join("data"))
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "mines", command);
+    let cells: Vec<u64> = (0..81).map(|cell| nak_sdk::item_id("cell", cell)).collect();
+    let mut line = window.wait_for_line_where(|line| find_box(line, "targets", cells[80]).is_some());
+    focus_window(window.child.id());
+    click_box(&window, &line, cells[40], [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+    let layout = mines.wait_for_layout();
+    let flagged = cells[layout[0]];
+    line = window.wait_for_line_where(|line| {
+        find_box(line, "targets", flagged).is_some() && find_box(line, "targets", cells[40]).is_none()
+    });
+    click_box(&window, &line, flagged, [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+    click_box(&window, &line, flagged, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+    let is_safe = |cell: &usize| !layout.contains(cell);
+    while let Some(cell) = (0..81)
+        .filter(is_safe)
+        .map(|cell| cells[cell])
+        .find(|&id| find_box(&line, "targets", id).is_some())
+    {
+        click_box(&window, &line, cell, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+        window.wait_for_line_where(|line| {
+            find_box(line, "targets", flagged).is_some() && find_box(line, "targets", cell).is_none()
+        });
+        line = window
+            .read_log()
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("menus="))
+            .unwrap()
+            .to_owned();
+    }
+    window.wait_for_line_where(|line| find_box(line, "fields", nak_sdk::id("name")).is_some());
+    win_input::send_text(MINES_NAME);
+    win_input::send_keys(&[VK_RETURN]);
+
+    let page_text = root.path.join("best.txt");
+    wait_until("the best times show the name", WAIT_LIMIT, || {
+        let output = Command::new(&builds.nak)
+            .arg("--screenshot")
+            .arg(root.path.join("best.png"))
+            .arg(&address)
+            .env("NAK_DATA_DIR", root.path.join("data-best"))
+            .env("NAK_E2E_PAGE_TEXT", &page_text)
+            .output()
+            .unwrap();
+        output.status.success()
+            && fs::read_to_string(&page_text).is_ok_and(|text| text.contains(&format!("1. {MINES_NAME}")))
+    });
 }
 
 #[cfg(windows)]
@@ -967,47 +1065,118 @@ impl Drop for Window {
     }
 }
 
-struct WireServer {
+struct ServerProcess {
     port: u16,
     child: Child,
 }
 
-impl WireServer {
-    fn start(root: &Root, nakd: &Path, name: &str, key: &Path, apps: &Path, envs: &[(&str, &str)]) -> Self {
-        let port = find_free_port();
-        let error_log = root.path.join(format!("{name}.nakd.error.log"));
-        let output_log = root.path.join(format!("{name}.nakd.output.log"));
-        let mut child = Command::new(nakd)
-            .arg("--key")
-            .arg(key)
-            .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
-            .arg(apps)
-            .env_remove("NAK_E2E_WIRE_VERSION")
-            .env_remove("NAK_E2E_ALPN")
-            .envs(envs.iter().copied())
-            .stdout(Stdio::from(fs::File::create(output_log).unwrap()))
-            .stderr(Stdio::from(fs::File::create(&error_log).unwrap()))
+impl ServerProcess {
+    // Ends the server on a timeout too, and panics with its log when it ends before it listens
+    fn spawn(mut command: Command, port: u16, error_log: &Path) -> Self {
+        let child = command
+            .stderr(Stdio::from(fs::File::create(error_log).unwrap()))
             .spawn()
             .unwrap();
+        let mut server = Self { port, child };
         let started = Instant::now();
         while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(Some(status)) = server.child.try_wait() {
                 panic!(
-                    "nakd ended with {status}\n{}",
-                    fs::read_to_string(&error_log).unwrap_or_default()
+                    "{} ended with {status}\n{}",
+                    error_log.display(),
+                    fs::read_to_string(error_log).unwrap_or_default()
                 );
             }
-            assert!(started.elapsed() < WAIT_LIMIT, "nakd did not listen on {port}");
+            assert!(
+                started.elapsed() < WAIT_LIMIT,
+                "no listener on {port}, see {}",
+                error_log.display()
+            );
             thread::sleep(POLL_WAIT);
         }
-        Self { port, child }
+        server
     }
 }
 
-impl Drop for WireServer {
+impl Drop for ServerProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+fn start_nakd(
+    root: &Root,
+    nakd: &Path,
+    name: &str,
+    key: &Path,
+    apps: &Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> ServerProcess {
+    let port = find_free_port();
+    let output_log = root.path.join(format!("{name}.nakd.output.log"));
+    let mut command = Command::new(nakd);
+    command
+        .arg("--key")
+        .arg(key)
+        .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
+        .args(args)
+        .arg(apps)
+        .env_remove("NAK_E2E_WIRE_VERSION")
+        .env_remove("NAK_E2E_ALPN")
+        .envs(envs.iter().copied())
+        .stdout(Stdio::from(fs::File::create(output_log).unwrap()));
+    ServerProcess::spawn(command, port, &root.path.join(format!("{name}.nakd.error.log")))
+}
+
+#[cfg(windows)]
+struct MinesServer {
+    server: ServerProcess,
+    log: PathBuf,
+}
+
+#[cfg(windows)]
+impl MinesServer {
+    fn start(root: &Root) -> Self {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(MINES_SERVER)
+            .join("Cargo.toml");
+        let built = Command::new(env!("CARGO"))
+            .args(["build", "--offline", "--manifest-path"])
+            .arg(&manifest)
+            .env_remove("CARGO_TARGET_DIR")
+            .status()
+            .unwrap();
+        assert!(built.success(), "the build of mines-server failed");
+        let exe = manifest
+            .with_file_name("target")
+            .join("debug")
+            .join(format!("mines-server{}", env::consts::EXE_SUFFIX));
+        let port = find_free_port();
+        let log = root.path.join("mines-server.error.log");
+        let mut command = Command::new(exe);
+        command.arg("--data").arg(root.path.join("mines-data")).args([
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--seed",
+            "7",
+        ]);
+        let server = ServerProcess::spawn(command, port, &log);
+        Self { server, log }
+    }
+
+    // A server with a seed writes the mines of each game it starts to its error log
+    fn wait_for_layout(&self) -> Vec<usize> {
+        let read = || -> Option<Vec<usize>> {
+            let log = fs::read_to_string(&self.log).ok()?;
+            let mines = log.lines().find_map(|line| line.strip_prefix("mines-server: mines "))?;
+            mines.split(',').map(|cell| cell.parse().ok()).collect()
+        };
+        wait_until("a game of mines starts", WAIT_LIMIT, || read().is_some());
+        read().unwrap()
     }
 }
 
@@ -1077,7 +1246,7 @@ impl BundleKit {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let picture = workspace.join("guests/showcase/assets").join(PICTURE_ASSET);
         fs::copy(picture, dist.join(PICTURE_ASSET)).unwrap();
-        let hello = pack_guest(&pack, &key, "hello", &apps);
+        let hello = pack_guest(&pack, &key, "guests", "hello", &apps);
         let pictures_bare = apps.join("pictures.nak");
         let pictures_one_file = apps.join("site.nak");
         pack_picture_guest(&pack, &key, &dist, &pictures_bare, false);
@@ -1407,13 +1576,13 @@ fn parse_view_rect(line: &str) -> [i32; 4] {
     sides.try_into().unwrap()
 }
 
-fn pack_guest(pack: &Path, key: &Path, name: &str, out: &Path) -> PathBuf {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+fn pack_guest(pack: &Path, key: &Path, workspace: &str, name: &str, out: &Path) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let image = out.join(format!("{name}.nak"));
     let status = Command::new(pack)
         .arg("build")
         .arg("--manifest-path")
-        .arg(workspace.join("guests").join("Cargo.toml"))
+        .arg(root.join(workspace).join("Cargo.toml"))
         .args(["-p", name, "--key"])
         .arg(key)
         .arg("--out")
@@ -1686,6 +1855,13 @@ fn focus_second_window(_place: &Place, _root: &Root, first: &Window, second: &mu
     focus_window(first.child.id());
     focus_window(second.child.id());
     second.wait_for_update("card=installed 0.98.2|dot=0");
+}
+
+#[cfg(windows)]
+fn click_box(window: &Window, line: &str, id: u64, buttons: [u32; 2]) {
+    let [x, y, end_x, end_y] = find_box(line, "targets", id).expect("the window shows the tile");
+    let [x, y] = find_screen_point(window, [(x + end_x) / 2, (y + end_y) / 2]);
+    win_input::press_at(x, y, &buttons);
 }
 
 #[cfg(windows)]

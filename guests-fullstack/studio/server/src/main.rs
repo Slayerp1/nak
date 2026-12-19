@@ -6,6 +6,7 @@ mod proto;
 
 mod bot;
 mod filter;
+mod flags;
 mod limits;
 mod live;
 mod studio;
@@ -21,6 +22,7 @@ use nakd::{CONTENT_BYTES, Reply, Router};
 
 use crate::bot::BotMode;
 use crate::filter::Filter;
+use crate::flags::take_flag_value;
 use crate::live::{Limits, Live};
 use crate::proto::{LIVE_PATH, WRITE_PATH};
 
@@ -213,15 +215,4 @@ fn read_count(args: &mut Vec<OsString>, flag: &str, default: u32) -> Result<u32,
         Some(count) if count > 0 => Ok(count),
         _ => Err(format!("{flag} takes a whole number above 0")),
     }
-}
-
-fn take_flag_value(args: &mut Vec<OsString>, flag: &str) -> Option<OsString> {
-    let at = args.iter().position(|a| a == flag)?;
-    if at + 1 >= args.len() {
-        args.remove(at);
-        return None;
-    }
-    let value = args.remove(at + 1);
-    args.remove(at);
-    Some(value)
 }

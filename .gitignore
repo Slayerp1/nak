@@ -8,6 +8,10 @@
 /guests-fullstack/gallery/guest/target
 /guests-fullstack/gallery/data
 /guests-fullstack/gallery/site
+/guests-fullstack/mines/guest/target
+/guests-fullstack/mines/server/target
+/guests-fullstack/mines/state
+/guests-fullstack/mines/site
 /fuzz/target
 /fuzz/artifacts
 /fuzz/corpus

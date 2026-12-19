@@ -6,8 +6,8 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, SM_CXVIRTUALSCREEN,
@@ -71,24 +71,33 @@ pub fn send_mouse(flags: u32, dx: i32, dy: i32) {
 }
 
 pub fn send_keys(keys: &[u16]) {
-    let downs = keys.iter().map(|&key| (key, 0));
-    let ups = keys.iter().rev().map(|&key| (key, KEYEVENTF_KEYUP));
-    let inputs: Vec<INPUT> = downs
-        .chain(ups)
-        .map(|(key, flags)| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: key,
-                    wScan: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        })
+    let downs = keys.iter().map(|&key| create_key_input(key, 0, 0));
+    let ups = keys.iter().rev().map(|&key| create_key_input(key, 0, KEYEVENTF_KEYUP));
+    send_inputs(&downs.chain(ups).collect::<Vec<_>>());
+}
+
+// Characters reach the window as they are, whatever the layout of the keyboard
+pub fn send_text(text: &str) {
+    let inputs: Vec<INPUT> = text
+        .encode_utf16()
+        .flat_map(|unit| [0, KEYEVENTF_KEYUP].map(|up| create_key_input(0, unit, KEYEVENTF_UNICODE | up)))
         .collect();
     send_inputs(&inputs);
+}
+
+fn create_key_input(key: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
 }
 
 fn create_move(x: i32, y: i32) -> INPUT {

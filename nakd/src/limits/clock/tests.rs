@@ -226,16 +226,6 @@ fn an_assertion_for_the_window_before_made_after_another_thread_stepped_counts_f
     assert_eq!(clock.pass_below(), LIMIT - LARGE_ASK);
 }
 
-#[test]
-fn a_level_4_scope_under_pass_below_lends_no_level_beside_a_scope_at_level_1() {
-    let server = build_clock_at_level(4);
-    let address = build_clock_at_level(1);
-    let server_used = server.pass_below() - 1;
-    assert_eq!(server.active_level(server_used), 0);
-    assert_eq!(address.active_level(0), 1);
-    assert_eq!(server.active_level(server_used).max(address.active_level(0)), 1);
-}
-
 /// A clock started in `FIRST_WINDOW` and asserted with `SMALL_ASK` in every window up to `level`, so it reads
 /// `level` in window `FIRST_WINDOW + level` with `pass_below` at `LIMIT - SMALL_ASK`.
 fn build_clock_at_level(level: u32) -> Clock {

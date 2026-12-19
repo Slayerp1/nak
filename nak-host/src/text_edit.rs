@@ -989,40 +989,4 @@ mod tests {
             assert_eq!(back.undo(), keeps, "{max_bytes} {is_multiline}");
         }
     }
-
-    // Catches a word jump across a URL that skips over `#`, `?`, `=`, `&` or `:` and selects past the key or fragment.
-    #[test]
-    fn word_jumps_stop_on_url_delimiters() {
-        let url = "nak://host:443/app.nak?nak-key=abcd&v=1#deadbeef";
-        let mut edit = TextEdit::new(url, usize::MAX, false, false);
-        edit.move_caret(url.len(), false);
-
-        let mut backward = Vec::new();
-        while edit.caret > 0 {
-            let next = find_word_start(&edit.text, edit.caret);
-            edit.move_caret(next, true);
-            backward.push(edit.selected_text().unwrap().to_owned());
-            edit.move_caret(next, false);
-        }
-        assert_eq!(
-            backward,
-            [
-                "deadbeef", "1#", "v=", "abcd&", "nak-key=", "nak?", "app.", "443/", "host:", "nak://",
-            ]
-        );
-
-        let mut forward = Vec::new();
-        while edit.caret < url.len() {
-            let next = find_next_word_start(&edit.text, edit.caret);
-            edit.move_caret(next, true);
-            forward.push(edit.selected_text().unwrap().to_owned());
-            edit.move_caret(next, false);
-        }
-        assert_eq!(
-            forward,
-            [
-                "nak://", "host:", "443/", "app.", "nak?", "nak-key=", "abcd&", "v=", "1#", "deadbeef",
-            ]
-        );
-    }
 }

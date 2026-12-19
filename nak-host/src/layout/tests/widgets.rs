@@ -1,8 +1,10 @@
 use std::iter;
 
 use super::*;
-use nak_abi::element::{A11Y_SELECTED, ROLE_BANNER, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_OPTION};
-use nak_ui::{child_id, option_id, select_list_id};
+use nak_abi::element::{
+    A11Y_BUSY, A11Y_EXPANDED, A11Y_SELECTED, ROLE_BANNER, ROLE_LISTBOX, ROLE_MENU, ROLE_MENU_ITEM, ROLE_OPTION,
+};
+use nak_ui::{ButtonState, Tone, child_id, option_id, select_list_id};
 
 const VIEW_W: i32 = 800;
 const VIEW_H: i32 = 1000;
@@ -154,32 +156,22 @@ fn collect_line_colors(write: fn(&mut Ui<&mut LayoutSolver>), on_strip: bool, pr
 }
 
 #[test]
-fn a_checkbox_carries_its_role_and_state_and_takes_the_pointer_on_its_box_and_its_label() {
-    let solver = capture_and_solve(|ui| {
+fn a_checkbox_a_toggle_and_a_radio_carry_their_role_and_state_and_take_the_pointer_on_their_mark_and_their_label() {
+    let checkboxes: fn(&mut Ui<&mut LayoutSolver>) = |ui| {
         ui.container(Style::new().col().gap(8), |ui| {
             for (id, on) in CONTROL_IDS.into_iter().zip(CONTROL_STATES) {
                 ui.checkbox(id, LABEL, on);
             }
         });
-    });
-    assert_switch_rows(&solver, ROLE_CHECKBOX);
-}
-
-#[test]
-fn a_toggle_carries_its_role_and_state_and_takes_the_pointer_on_its_switch_and_its_label() {
-    let solver = capture_and_solve(|ui| {
+    };
+    let toggles: fn(&mut Ui<&mut LayoutSolver>) = |ui| {
         ui.container(Style::new().col().gap(8), |ui| {
             for (id, on) in CONTROL_IDS.into_iter().zip(CONTROL_STATES) {
                 ui.toggle(id, LABEL, on);
             }
         });
-    });
-    assert_switch_rows(&solver, ROLE_SWITCH);
-}
-
-#[test]
-fn a_radio_carries_its_state_and_takes_the_pointer_on_its_circle_and_its_label() {
-    let solver = capture_and_solve(|ui| {
+    };
+    let radios: fn(&mut Ui<&mut LayoutSolver>) = |ui| {
         ui.container(Style::new().col().gap(8), |ui| {
             for (ids, states) in CONTROL_IDS.chunks(2).zip(CONTROL_STATES.chunks(2)) {
                 ui.container(Style::new().col().radio_group(), |ui| {
@@ -189,9 +181,18 @@ fn a_radio_carries_its_state_and_takes_the_pointer_on_its_circle_and_its_label()
                 });
             }
         });
-    });
-    assert_eq!(collect_with_role(&solver, ROLE_RADIO_GROUP).len(), 2);
-    assert_switch_rows(&solver, ROLE_RADIO);
+    };
+    for (write, role) in [
+        (checkboxes, ROLE_CHECKBOX),
+        (toggles, ROLE_SWITCH),
+        (radios, ROLE_RADIO),
+    ] {
+        let solver = capture_and_solve(write);
+        assert_switch_rows(&solver, role);
+        if role == ROLE_RADIO {
+            assert_eq!(collect_with_role(&solver, ROLE_RADIO_GROUP).len(), 2);
+        }
+    }
 }
 
 #[test]
@@ -376,15 +377,11 @@ fn a_dropdown_opens_under_its_button_in_the_top_layer_and_each_item_takes_the_po
 }
 
 #[test]
-fn a_context_menu_opens_at_its_point_and_each_item_takes_the_pointer() {
+fn a_context_menu_opens_at_its_point_and_above_it_at_the_corner_of_the_view_and_each_item_takes_the_pointer() {
     let solver = capture_context_menu(120, 80);
     let rect = solver.node_rect(find_element(&solver, CONTEXT_MENU));
     assert_eq!([rect.x, rect.y], [120, 80]);
     assert_menu_items(&solver);
-}
-
-#[test]
-fn a_context_menu_at_the_corner_of_the_view_opens_above_its_point_and_stays_inside_the_view() {
     let [x, y] = [VIEW_W - 10, VIEW_H - 10];
     let solver = capture_context_menu(x, y);
     let rect = solver.node_rect(find_element(&solver, CONTEXT_MENU));

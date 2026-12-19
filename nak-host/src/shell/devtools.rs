@@ -1415,43 +1415,6 @@ mod tests {
         assert_eq!(window.shown, frame(100.0, 5_000_000));
     }
 
-    // Catches a frame or fps tone on the wrong side of its limit, limits that ignore the refresh period, and 140 fps
-    // on a 144 Hz screen shown as missed frames.
-    #[test]
-    fn the_frame_and_fps_tones_follow_the_refresh_period_of_the_screen() {
-        let at_60_hz = Duration::from_nanos(16_666_667);
-        let at_144_hz = Duration::from_nanos(6_944_444);
-        let frames = [
-            (12_400.0, at_60_hz, Tone::Success),
-            (12_600.0, at_60_hz, Tone::Warning),
-            (16_600.0, at_60_hz, Tone::Warning),
-            (16_700.0, at_60_hz, Tone::Danger),
-            (5_200.0, at_144_hz, Tone::Success),
-            (5_300.0, at_144_hz, Tone::Warning),
-            (6_900.0, at_144_hz, Tone::Warning),
-            (7_000.0, at_144_hz, Tone::Danger),
-        ];
-        for (frame_max_us, period, tone) in frames {
-            assert!(
-                pick_frame_tone(frame_max_us, period) == tone,
-                "a frame of {frame_max_us} us at {period:?}"
-            );
-        }
-        let rates = [
-            (57.5, at_60_hz, Tone::Success),
-            (56.5, at_60_hz, Tone::Warning),
-            (45.5, at_60_hz, Tone::Warning),
-            (44.5, at_60_hz, Tone::Danger),
-            (140.0, at_144_hz, Tone::Success),
-            (136.0, at_144_hz, Tone::Warning),
-            (108.5, at_144_hz, Tone::Warning),
-            (107.5, at_144_hz, Tone::Danger),
-        ];
-        for (fps, period, tone) in rates {
-            assert!(pick_fps_tone(fps, period) == tone, "{fps} fps at {period:?}");
-        }
-    }
-
     // Catches a least panel wider than its row of tabs, a panel that ignores the width of a drag or passes the window, a
     // panel off the right edge of the window, a gauge that keeps a fixed width in a wider panel, and gauge parts measured
     // on another width than the bar

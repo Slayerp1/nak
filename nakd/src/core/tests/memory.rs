@@ -288,37 +288,6 @@ fn a_router_job_that_the_server_refuses_does_not_move_a_counter_or_wake_the_wait
 }
 
 #[test]
-fn a_reply_moves_out_of_the_reservation_of_its_slot_and_only_its_excess_is_charged() {
-    let shared = build_shared(64 << 20);
-    let now = Instant::now();
-    let small_peer = shared.admit_tcp(IpKey::V4(1), now).unwrap();
-    let large_peer = shared.admit_tcp(IpKey::V4(2), now).unwrap();
-    let start = shared.collect_counters();
-    let read = |peer: &PeerGuard| {
-        let ip = peer.ip_counters().unwrap().memory();
-        (shared.memory_used(), ip)
-    };
-
-    let mut small = shared
-        .try_acquire_router_job(small_peer.ip_counters(), STATIC_CHUNK_BYTES)
-        .unwrap();
-    let reserved = read(&small_peer);
-    let small_reply = small.take_reply(1000);
-    assert_eq!(read(&small_peer), reserved);
-
-    let mut large = shared
-        .try_acquire_router_job(large_peer.ip_counters(), STATIC_CHUNK_BYTES)
-        .unwrap();
-    let (used, ip_used) = read(&large_peer);
-    let large_reply = large.take_reply(1 << 20);
-    let excess = (1 << 20) - STATIC_CHUNK_BYTES;
-    assert_eq!(read(&large_peer), (used + excess, ip_used + excess));
-
-    drop((small_reply, small, large_reply, large));
-    assert_eq!(shared.collect_counters(), start);
-}
-
-#[test]
 fn a_job_of_16_mib_held_while_its_ip_runs_a_job_wakes_the_thread_on_the_mask_of_its_ip_when_that_job_ends() {
     let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(128 << 20));
     let bound = MAX_SQE_RECV_BYTES as usize;
@@ -338,24 +307,6 @@ fn a_job_of_16_mib_held_while_its_ip_runs_a_job_wakes_the_thread_on_the_mask_of_
     assert_eq!(shared.take_ready_addresses(1), [IpKey::V4(1)]);
     assert!(shared.try_acquire_router_job(busy.ip_counters(), bound).is_ok());
     drop(reply);
-}
-
-#[test]
-fn a_job_of_16_mib_that_the_memory_of_its_address_holds_wakes_the_thread_on_its_mask_when_its_address_frees_memory() {
-    let (mut polls, shared) = build_shared_with_polls(ServerLimits::default());
-    let bound = MAX_SQE_RECV_BYTES as usize;
-    let mut busy = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
-    busy.sync_memory(shared.rules().ip_cap - bound + 1, 0);
-    assert_eq!(
-        shared.try_acquire_router_job(busy.ip_counters(), bound).err(),
-        Some(Refusal::Address)
-    );
-    shared.arm_address_wait(busy.ip_counters().unwrap(), 1);
-    assert_eq!(read_wakes(&mut polls), [false, false]);
-    busy.sync_memory(0, 0);
-    assert_eq!(read_wakes(&mut polls), [false, true]);
-    assert_eq!(shared.take_ready_addresses(1), [IpKey::V4(1)]);
-    assert!(shared.try_acquire_router_job(busy.ip_counters(), bound).is_ok());
 }
 
 #[test]

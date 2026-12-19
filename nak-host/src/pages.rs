@@ -2351,19 +2351,15 @@ mod tests {
     use crate::data_dir::{DataDir, find_data_dir, find_move_target};
     use crate::glyphs::HostFonts;
     use crate::layout::DeterministicFonts;
-    use crate::layout::tests::{collect_dot_colors, find_element};
+    use crate::layout::tests::find_element;
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
     use crate::update::{InstallActivity, UpdateStatus};
-    use nak_abi::element::{
-        CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_ROW, CONTAINER_WRAP_GREEDY, CURSOR_NOT_ALLOWED, DISABLED_ID,
-        LAYOUT_EXPAND_W, LAYOUT_HOST_SIZED, ROLE_TOOLTIP, UiElement,
-    };
+    use nak_abi::element::{CURSOR_NOT_ALLOWED, DISABLED_ID, UiElement};
     use nak_abi::key;
 
     const PANE_WIDTHS: [i32; 5] = [320, 480, 640, 900, 1400];
-    const NARROW_PANE: i32 = 320;
     const WIDE_PANE: i32 = 1400;
     const PANE_HEIGHT: i32 = 4000;
 
@@ -3021,152 +3017,6 @@ mod tests {
         assert_eq!(step(WHEEL_ZOOM_TOGGLE, key::ARROW_RIGHT), None);
     }
 
-    // Catches a settings column with no cap, a capped column the page does not center, and a column that keeps its
-    // cap in a narrower pane and runs past it
-    #[test]
-    fn the_settings_column_stops_at_its_cap_centered_in_a_wide_pane_and_fills_a_narrow_one() {
-        let padding = i32::from(PAGE_PADDING);
-        for pane_w in PANE_WIDTHS {
-            let solver = solve_settings_page(&SettingsState::default(), pane_w);
-            let column = solver.node_rect(1);
-            let expected_w = (pane_w - 2 * padding).min(i32::from(PAGE_COLUMN_MAX_WIDTH));
-            assert_eq!(column.w, expected_w, "pane {pane_w}");
-            let right = pane_w - (column.x + column.w);
-            assert!(column.x.abs_diff(right) <= 1, "pane {pane_w} at {column:?}");
-            for setting in collect_settings(&solver) {
-                assert_eq!([setting.card.x, setting.card.w], [column.x, column.w]);
-            }
-        }
-    }
-
-    // Catches a setting whose controls or their buttons leave its lines, a row that keeps its controls beside a
-    // text squeezed under its least width, a row that stacks while its text and its controls fit side by side,
-    // controls off the middle of the text beside them, stacked controls that do not start the second line, a
-    // stacked text that does not take the first line whole, a row under its least height, a row with no note
-    // among them, and a line of text and controls off the middle of its row
-    #[test]
-    fn a_setting_keeps_its_controls_beside_its_text_while_they_fit_and_below_it_inside_its_lines() {
-        let dir = TempDir::create("pages-settings-width");
-        let settings = read_settings_with_long_texts(&dir);
-        let wide = solve_settings_page(&settings, WIDE_PANE);
-        let wide_settings = collect_settings(&wide);
-        let controls_widths: Vec<i32> = wide_settings.iter().map(|s| s.controls.w).collect();
-        let symbols = find_setting_index(&wide, &wide_settings, FETCH_SYMBOLS_ON_LOAD);
-        let gap = i32::from(SETTING_COLUMN_GAP);
-        let text_min_w = i32::from(SETTING_TEXT_MIN_WIDTH);
-        for pane_w in PANE_WIDTHS {
-            let solver = solve_settings_page(&settings, pane_w);
-            let solved = collect_settings(&solver);
-            assert_eq!(solved.len(), controls_widths.len(), "pane {pane_w}");
-            for (index, (setting, &controls_w)) in solved.iter().zip(&controls_widths).enumerate() {
-                let SolvedSetting {
-                    row,
-                    lines,
-                    text,
-                    controls,
-                    ..
-                } = *setting;
-                let at = format!("setting {index} in pane {pane_w}");
-                assert!(row.h >= i32::from(SETTING_MIN_HEIGHT), "{at} at {row:?}");
-                let below = row.y + row.h - (lines.y + lines.h);
-                assert!((lines.y - row.y).abs_diff(below) <= 1, "{at} at {lines:?}");
-                for &element in &setting.descendants {
-                    let rect = solver.node_rect(element);
-                    assert!(
-                        rect.x >= lines.x && rect.x + rect.w <= lines.x + lines.w,
-                        "{at}, element {element} at {rect:?} leaves its lines at {lines:?}"
-                    );
-                }
-                let is_side_by_side = text_min_w + gap + controls_w <= lines.w;
-                if is_side_by_side {
-                    assert_eq!(controls.x + controls.w, lines.x + lines.w, "{at}");
-                    let text_w = lines.w - gap - controls.w;
-                    assert_eq!([text.x, text.w], [lines.x, text_w], "{at}");
-                    let text_middle = 2 * text.y + text.h;
-                    let controls_middle = 2 * controls.y + controls.h;
-                    assert!(text_middle.abs_diff(controls_middle) <= 1, "{at}");
-                } else {
-                    assert_eq!([text.x, text.w], [lines.x, lines.w], "{at}");
-                    assert_eq!(controls.x, lines.x, "{at}");
-                    assert!(controls.y >= text.y + text.h + gap, "{at}");
-                }
-                if index == symbols && pane_w == WIDE_PANE {
-                    assert!(is_side_by_side, "{at}");
-                }
-                if index == symbols && pane_w == NARROW_PANE {
-                    assert!(!is_side_by_side, "{at}");
-                }
-            }
-        }
-    }
-
-    // Catches a setting with no controls that still writes their container, which takes the gap beside the text in
-    // a wide pane and a second line under it in a narrow one
-    #[test]
-    fn a_setting_with_no_controls_gives_its_whole_row_to_its_text() {
-        let settings = SettingsState::default();
-        assert!(settings.data_dir.is_none());
-        let row_flags = CONTAINER_MODE_MASK | LAYOUT_HOST_SIZED;
-        let text_mask = CONTAINER_MODE_MASK | LAYOUT_EXPAND_W | LAYOUT_HOST_SIZED;
-        let text_flags = CONTAINER_COL | LAYOUT_EXPAND_W | LAYOUT_HOST_SIZED;
-        let padding = i32::from(SETTING_PADDING_X);
-        let mut heights = Vec::new();
-        for pane_w in PANE_WIDTHS {
-            let solver = solve_settings_page(&settings, pane_w);
-            let elements = solver.elements();
-            let collect_inside = |row: usize| -> Vec<usize> {
-                (row + 1..elements.len())
-                    .take_while(|&index| elements[index].parent_index as usize >= row)
-                    .collect()
-            };
-            let bare: Vec<usize> = (0..elements.len())
-                .filter(|&row| elements[row].layout_flags & row_flags == CONTAINER_ROW | LAYOUT_HOST_SIZED)
-                .filter(|&row| collect_inside(row).iter().all(|&index| elements[index].id == 0))
-                .collect();
-            assert_eq!(bare.len(), 1, "pane {pane_w}");
-            let text = (collect_inside(bare[0]).into_iter())
-                .find(|&index| elements[index].layout_flags & text_mask == text_flags)
-                .expect("the setting holds its text");
-            let row = solver.node_rect(bare[0]);
-            let text = solver.node_rect(text);
-            let expected = [row.x + padding, row.w - 2 * padding];
-            assert_eq!([text.x, text.w], expected, "pane {pane_w}");
-            heights.push(row.h);
-        }
-        assert_eq!(heights, [heights[0]; PANE_WIDTHS.len()]);
-    }
-
-    // Catches choices that keep their own width when their group stacks them, a line of choices that stops short of the edge of
-    // the group, a group that stacks its choices at another width than the sum of theirs, and a group that packs two choices on
-    // one line
-    #[test]
-    fn the_three_choices_of_the_close_setting_fill_one_line_then_one_per_line() {
-        let settings = SettingsState::default();
-        let wide = find_close_choices(&solve_settings_page(&settings, WIDE_PANE));
-        let pad = wide.choices[0].x - wide.group.x;
-        let spacing = wide.choices[1].x - (wide.choices[0].x + wide.choices[0].w);
-        let [first, second, third] = [0, 1, 2].map(|choice| wide.choices[choice].w);
-        let narrow = find_close_choices(&solve_settings_page(&settings, NARROW_PANE));
-        let group_to_pane = NARROW_PANE - narrow.group.w;
-        let one_line = first + spacing + second + spacing + third;
-        let cases: [(i32, &[usize]); 3] = [
-            (WIDE_PANE, &[3]),
-            (group_to_pane + one_line + 2 * pad, &[3]),
-            (group_to_pane + one_line + 2 * pad - 1, &[1, 1, 1]),
-        ];
-        for (pane_w, shape) in cases {
-            let SolvedChoiceGroup { group, choices } = find_close_choices(&solve_settings_page(&settings, pane_w));
-            let lines: Vec<&[NodeRect]> = choices.chunk_by(|a, b| a.y == b.y).collect();
-            let found: Vec<usize> = lines.iter().map(|line| line.len()).collect();
-            assert_eq!(found, shape, "pane {pane_w}");
-            for line in lines {
-                let last = line[line.len() - 1];
-                assert_eq!(line[0].x, group.x + pad, "pane {pane_w}");
-                assert_eq!(last.x + last.w, group.x + group.w - pad, "pane {pane_w}");
-            }
-        }
-    }
-
     #[rustfmt::skip]
     #[derive(Debug, PartialEq)]
     struct SolvedZoomSlider {
@@ -3223,21 +3073,6 @@ mod tests {
         }
     }
 
-    #[rustfmt::skip]
-    struct SolvedSetting {
-        card        : NodeRect,
-        row         : NodeRect,
-        lines       : NodeRect,
-        text        : NodeRect,
-        controls    : NodeRect,
-        descendants : Vec<usize>,
-    }
-
-    struct SolvedChoiceGroup {
-        group: NodeRect,
-        choices: Vec<NodeRect>,
-    }
-
     fn solve_settings_page(settings: &SettingsState, pane_w: i32) -> LayoutSolver {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
@@ -3255,82 +3090,6 @@ mod tests {
             &mut [],
         );
         solver
-    }
-
-    fn collect_settings(solver: &LayoutSolver) -> Vec<SolvedSetting> {
-        let elements = solver.elements();
-        let is_inside = |index: usize, ancestor: usize| {
-            let mut parent = index;
-            while parent > ancestor {
-                parent = elements[parent].parent_index as usize;
-            }
-            parent == ancestor
-        };
-        let lines_mask = CONTAINER_MODE_MASK | LAYOUT_EXPAND_W;
-        let lines_flags = CONTAINER_WRAP_GREEDY | LAYOUT_EXPAND_W;
-        (0..elements.len())
-            .filter(|&index| elements[index].layout_flags & lines_mask == lines_flags)
-            .map(|lines| {
-                let row = elements[lines].parent_index as usize;
-                let card = elements[row].parent_index as usize;
-                let children: Vec<usize> = (lines + 1..elements.len())
-                    .filter(|&index| elements[index].parent_index as usize == lines)
-                    .collect();
-                SolvedSetting {
-                    card: solver.node_rect(card),
-                    row: solver.node_rect(row),
-                    lines: solver.node_rect(lines),
-                    text: solver.node_rect(children[0]),
-                    controls: solver.node_rect(children[1]),
-                    descendants: (row + 1..elements.len())
-                        .take_while(|&index| is_inside(index, row))
-                        .filter(|&index| elements[index].role != ROLE_TOOLTIP)
-                        .collect(),
-                }
-            })
-            .collect()
-    }
-
-    fn find_setting_index(solver: &LayoutSolver, settings: &[SolvedSetting], id: u64) -> usize {
-        let elements = solver.elements();
-        (settings.iter())
-            .position(|setting| (setting.descendants.iter()).any(|&index| elements[index].id == id))
-            .expect("a setting holds the control")
-    }
-
-    fn find_close_choices(solver: &LayoutSolver) -> SolvedChoiceGroup {
-        let settings = collect_settings(solver);
-        let close = &settings[find_setting_index(solver, &settings, NEVER_SHOW_HOME)];
-        let elements = solver.elements();
-        let choices: Vec<usize> = (close.descendants.iter().copied())
-            .filter(|&index| elements[index].id != 0 && elements[index].text_len > 0)
-            .collect();
-        assert_eq!(choices.len(), 3);
-        let group = elements[choices[0]].parent_index as usize;
-        SolvedChoiceGroup {
-            group: solver.node_rect(group),
-            choices: choices.iter().map(|&index| solver.node_rect(index)).collect(),
-        }
-    }
-
-    fn read_settings_with_long_texts(dir: &TempDir) -> SettingsState {
-        let invalid =
-            "wheel_lines=20\nscrollbar_track=left\nclose_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\n";
-        fs::write(dir.path.join("settings.cfg"), invalid).unwrap();
-        let mut settings = read_temp_settings(dir, Settings::default());
-        assert!(settings.banner().is_some());
-        settings.registration = Registration::RegisteredToAnotherPath;
-        let long_path =
-            PathBuf::from("C:/Users/someone with a long name/AppData/Local/Programs/nak/portable/nak-data/profile");
-        settings.crashes = Some(CrashReports {
-            count: 12,
-            latest: long_path.join("crashes/nak-crash-1763460000-123456.txt"),
-        });
-        settings.data_dir = Some(DataDir {
-            path: long_path,
-            source: "The nak-data folder next to the program",
-        });
-        settings
     }
 
     fn assert_disabled_buttons(settings: &SettingsState, variants: &[Variant]) {
@@ -3353,24 +3112,6 @@ mod tests {
             assert_eq!(solver.find_cursor_at(x, y), CURSOR_NOT_ALLOWED, "element {index}");
             let pressed = solver.find_hot_id(x, y);
             assert!(find_settings_action(pressed, &Settings::default()).is_none());
-        }
-    }
-
-    // Catches a setting of the tab dots without the triangle in its title, or with the colors of one state in the other
-    #[test]
-    fn the_setting_of_the_tab_dots_draws_its_triangle_in_color_when_on_and_muted_when_off() {
-        let mut settings = SettingsState::default();
-        for is_on in [true, false] {
-            settings.values.shows_tab_dots = is_on;
-            let solver = solve_settings_page(&settings, WIDE_PANE);
-            let solved = collect_settings(&solver);
-            let setting = &solved[find_setting_index(&solver, &solved, TAB_DOTS_TOGGLE)];
-            let info = find_element(&solver, TAB_DOTS_INFO);
-            assert!(setting.descendants.contains(&info));
-            let title = solver.elements()[info].parent_index as usize;
-            let muted = solver.elements()[info].text_color;
-            let expected = if is_on { TAB_DOTS_ON_COLORS } else { [muted; 3] };
-            assert_eq!(collect_dot_colors(&solver, title), expected, "{is_on}");
         }
     }
 

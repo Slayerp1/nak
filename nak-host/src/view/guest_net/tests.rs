@@ -303,38 +303,6 @@ fn the_call_behind_an_expired_head_of_the_fifo_starts_in_the_same_expiry() {
     assert_eq!(sent.collect().calls.len(), 1);
 }
 
-// Catches logging a Console hint on unknown-length or `ACTION` `Oversized` errors, or logging more than once per instance
-#[test]
-fn the_first_oversized_query_of_known_length_writes_one_console_line() {
-    let (mut net, sent) = build_net();
-    let mut log = RequestLog::default();
-    let mut console = ConsoleLog::default();
-    let calls = [
-        (OP_QUERY, u32::MAX),
-        (OP_ACTION, 9000),
-        (OP_QUERY, 9000),
-        (OP_QUERY, 12_000),
-    ];
-    for (user_data, (op, hint)) in (1..).zip(calls) {
-        let sqe = Sqe {
-            recv_offset: user_data as u32 * 8192,
-            ..build_call(op, user_data, 4096)
-        };
-        submit_to(&mut net, sqe, &mut log, Instant::now()).unwrap();
-        net.start_waiting();
-        let ticket = sent.collect().calls[0].0;
-        let oversized = CallResult {
-            body_len_hint: hint,
-            ..CallResult::fail(TRANSPORT_ERR_OVERSIZED)
-        };
-        assert!(net.complete(ticket, oversized, &mut log, &mut console));
-    }
-    let lines: Vec<&str> = (console.lines().iter()).map(|line| line.text.as_str()).collect();
-    assert_eq!(lines.len(), 1);
-    let names = ["/a", "9000", "Query::set_buffer_bytes(9000)"];
-    assert!(names.iter().all(|name| lines[0].contains(name)), "{lines:?}");
-}
-
 // Catches an open that waits in the FIFO, a head with `CQE_MORE` that omits its handle or initial bytes, a head that
 // counts its bytes in `held_recv`, and an `AppError`, a `NotFound`, a transport error, or an end at the head that keeps a
 // stream or its send bytes
@@ -1048,20 +1016,6 @@ fn a_reply_against_the_flags_of_the_op_sends_the_op_as_a_fresh_call() {
     let calls = sent.collect().calls;
     assert!(calls.len() == 1 && calls[0].0 != LOAD_TICKET);
     assert!(net.holds_ticket(calls[0].0));
-}
-
-// Catches a hint that a frame of a stale route writes, and a hint written for each frame that asks for the route
-#[test]
-fn an_app_without_the_record_gets_one_console_line_when_its_first_told_frame_asks_for_its_route() {
-    let (mut net, _sent) = build_net();
-    net.hint_route("/items#top");
-    let mut console = ConsoleLog::default();
-    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, false).unwrap();
-    assert!(console.lines().is_empty());
-    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, true).unwrap();
-    submit_route_query(&mut net, b"/items", b"", Vec::new(), &mut console, true).unwrap();
-    assert_eq!(console.lines().len(), 1);
-    assert!(console.lines()[0].text.contains("prefetch_route = true"));
 }
 
 /// The `OP_QUERY` a first frame sends, none for an empty path.

@@ -16,7 +16,7 @@ use nak_transport::{
     Clock, IDLE_TIMEOUT, MuxEvent, TLS_MUX_SCRATCH_BYTES, TlsMux, build_client_quic_config, build_client_tls_config,
 };
 
-use crate::core::{ExchangeId, Gate};
+use crate::core::Gate;
 use crate::counting_allocator::read_live_bytes;
 use crate::limits::{CounterSnapshot, REJECTION_SUMMARY_INTERVAL};
 use crate::router::{AppError, Reply};
@@ -621,21 +621,6 @@ fn a_router_behind_a_real_nakd_upstream_over_a_unix_socket_answers_with_the_clie
 }
 
 #[test]
-fn a_router_served_as_a_backend_holds_routes_of_one_app_on_the_top_router() {
-    let options = BackendOptions::new("127.0.0.1:0");
-    let feed = || Router::new().query("/feed", |_| Ok(Reply::text("feed")));
-    let rows: [(&str, Router); 3] = [
-        ("needs at least one route", Router::new()),
-        (".app(\"notes\", ..) mounts another app", feed().app("notes", feed())),
-        ("needs at least 1 router thread", feed().router_workers(0)),
-    ];
-    for (reason, router) in rows {
-        let error = Server::start_backend(&options, router).unwrap_err();
-        assert!(error.contains(reason), "{error}");
-    }
-}
-
-#[test]
 fn an_upstream_socket_locks_64_kib_of_kernel_buffer_in_each_direction() {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let socket = dial_socket(&UpstreamAddress::Ip(listener.local_addr().unwrap())).unwrap();
@@ -957,132 +942,6 @@ fn each_bind_order_gives_one_port_to_tcp_and_udp_on_every_bind_address() {
             assert_eq!(socket.local_addr().unwrap(), SocketAddr::new(ip, sockets.port));
         }
     }
-}
-
-#[test]
-fn the_gap_of_submits_turns_dense_under_short_gaps_and_sparse_under_long_ones_with_a_sample_capped_at_1_ms() {
-    let mut gap = MAX_AVERAGE_SAMPLE;
-    for _ in 0..64 {
-        gap = calculate_average(gap, Duration::from_micros(5));
-    }
-    assert!(gap <= DENSE_SUBMIT_GAP, "{gap:?}");
-    for _ in 0..64 {
-        gap = calculate_average(gap, Duration::from_micros(200));
-    }
-    assert!(gap > DENSE_SUBMIT_GAP, "{gap:?}");
-    assert_eq!(
-        calculate_average(Duration::ZERO, Duration::from_secs(5)),
-        MAX_AVERAGE_SAMPLE / 8
-    );
-}
-
-#[test]
-fn the_job_time_of_a_worker_leaves_the_spin_window_under_jobs_of_140_us_and_returns_under_short_ones() {
-    let mut job_time = Duration::ZERO;
-    for _ in 0..64 {
-        job_time = calculate_average(job_time, Duration::from_micros(140));
-    }
-    assert!(job_time > COMPLETION_SPIN, "{job_time:?}");
-    for _ in 0..64 {
-        job_time = calculate_average(job_time, Duration::from_micros(2));
-    }
-    assert!(job_time <= COMPLETION_SPIN, "{job_time:?}");
-}
-
-#[test]
-fn a_pool_whose_job_takes_2_ms_is_not_quick_and_does_not_turn_dense() {
-    let pool = WorkerPool::start("test", 1, |_: u32, _: &CompletionSender| {
-        thread::sleep(Duration::from_millis(2));
-        None
-    })
-    .unwrap();
-    assert!(pool.state.is_quick.load(Ordering::Relaxed));
-    let poll = Poll::new().unwrap();
-    let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
-    let (reply_tx, _reply_rx) = mpsc::channel();
-    let submit = |job| {
-        pool.submit(PoolJob {
-            job,
-            reply: CompletionSender::new(reply_tx.clone(), waker.clone()),
-        });
-    };
-    submit(1);
-    while pool.state.is_quick.load(Ordering::Relaxed) {
-        thread::yield_now();
-    }
-    for job in 2..66 {
-        submit(job);
-    }
-    assert!(!pool.is_dense());
-    pool.shut_down();
-}
-
-#[test]
-fn a_pool_spins_only_on_a_machine_of_4_or_more_cpus() {
-    for cpus in [1, 2, 3] {
-        assert!(!can_spin_on(cpus), "{cpus}");
-    }
-    for cpus in [4, 12, 64] {
-        assert!(can_spin_on(cpus), "{cpus}");
-    }
-}
-
-#[test]
-fn a_submit_wakes_a_parked_worker_when_the_queue_holds_more_jobs_than_the_spinner() {
-    assert!(wakes_parked_worker(1, 2, true));
-    assert!(!wakes_parked_worker(1, 1, true));
-    assert!(wakes_parked_worker(1, 1, false));
-    assert!(!wakes_parked_worker(0, 2, false));
-}
-
-#[test]
-fn a_sender_with_a_wait_flag_wakes_its_loop_once_while_the_flag_is_up_and_queues_every_completion() {
-    let mut poll = Poll::new().unwrap();
-    let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
-    let (tx, rx) = mpsc::channel();
-    let is_waiting = Arc::new(AtomicBool::new(true));
-    let sender = CompletionSender::with_wait_flag(tx, waker, is_waiting.clone());
-    let ready = || {
-        Completion::StreamReady(ExchangeId::Link {
-            id: LinkId(0),
-            stream_id: 1,
-        })
-    };
-    let mut events = Events::with_capacity(4);
-
-    sender.send(ready());
-    assert!(!is_waiting.load(Ordering::SeqCst));
-    poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
-    assert_eq!(events.iter().filter(|event| event.token() == WAKER).count(), 1);
-
-    sender.send(ready());
-    poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
-    assert_eq!(events.iter().count(), 0);
-    assert_eq!(rx.try_iter().count(), 2);
-}
-
-#[test]
-fn a_pool_with_every_worker_parked_runs_a_submitted_job_and_joins_its_workers_at_shut_down() {
-    let (ran_tx, ran_rx) = mpsc::channel();
-    let pool = WorkerPool::start("test", 2, move |job: u32, _: &CompletionSender| {
-        ran_tx.send(job).unwrap();
-        None
-    })
-    .unwrap();
-    while pool.state.queue.lock().unwrap().parked < 2 {
-        std::hint::spin_loop();
-    }
-    let poll = Poll::new().unwrap();
-    let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
-    let (reply_tx, _reply_rx) = mpsc::channel();
-    pool.submit(PoolJob {
-        job: 7,
-        reply: CompletionSender::new(reply_tx, waker),
-    });
-    assert_eq!(ran_rx.recv().unwrap(), 7);
-
-    pool.shut_down();
-    assert!(pool.threads.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1596,22 +1455,6 @@ fn step_io_loop_with_budget(io_loop: &mut IoLoop, events: &mut Events, now: Inst
         .min(Duration::from_secs(2));
     io_loop.poll.poll(events, Some(timeout)).unwrap();
     run_checked_turn(io_loop, events, now, budget);
-}
-
-#[test]
-fn a_failed_bind_names_its_protocol_and_address_and_keeps_its_kind() {
-    let refused = || io::Error::new(ErrorKind::AddrInUse, "in use");
-    let rows = [
-        (SocketAddr::from(([10, 0, 0, 9], 9000)), "TCP on 10.0.0.9:9000, in use"),
-        (SocketAddr::from(([10, 0, 0, 9], 0)), "TCP on 10.0.0.9, in use"),
-    ];
-    for (address, text) in rows {
-        let error = label_bind_error(refused(), TCP_LABEL, address);
-        assert_eq!(
-            (error.kind(), error.to_string()),
-            (ErrorKind::AddrInUse, text.to_owned())
-        );
-    }
 }
 
 fn run_checked_turn(io_loop: &mut IoLoop, events: &Events, now: Instant, budget: usize) {

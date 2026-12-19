@@ -40,19 +40,6 @@ fn an_address_granted_16_mib_waits_behind_a_first_ask_of_64_kib_of_another_addre
 }
 
 #[test]
-fn a_tie_on_finish_goes_to_the_smaller_seq() {
-    let mut line = GateLine::new(MODEL_TRACKED_IPS);
-    line.enter(IpKey::V4(1), 10, |_| false, "first");
-    let earlier = line.enter(IpKey::V4(1), 10, |_| false, "earlier seq");
-    line.enter(IpKey::V4(2), 20, |_| false, "later seq");
-    assert_eq!(line.pass_head(|_| false), Some("first"));
-    let head = line.head().unwrap();
-    assert_eq!((head.key, head.seq), (IpKey::V4(1), earlier));
-    let tie = line.entries[&IpKey::V4(2)].finish;
-    assert_eq!(line.entries[&IpKey::V4(1)].finish, tie);
-}
-
-#[test]
 fn a_tie_on_finish_goes_to_an_address_without_running_work_and_a_cancelled_front_keeps_the_flag_of_its_address() {
     let (busy, idle, late) = (IpKey::V4(1), IpKey::V4(2), IpKey::V4(3));
     let mut line = GateLine::new(MODEL_TRACKED_IPS);

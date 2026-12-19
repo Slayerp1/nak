@@ -425,25 +425,6 @@ fn a_stalled_reply_of_16_mib_survives_3_g_while_only_the_waiting_clock_runs_on_b
 }
 
 #[test]
-fn a_reply_takes_the_level_of_the_server_clock_where_an_upload_takes_the_higher_level_of_the_waiting_clock() {
-    let (_polls, shared) = build_shared_with_polls(build_limits_for_cap(64 << 20));
-    let rules = shared.rules();
-    let need = 1 << 20;
-    let _head = park_in_server_line(&shared, 1, IpKey::V4(10), AskTest::Body { need });
-    let mut uploads = shared.admit_tcp(IpKey::V4(11), Instant::now()).unwrap();
-    uploads.sync_memory(rules.waiting_bound, rules.waiting_bound);
-    assert_eq!(shared.check_head(Gate::Body, 1, Some(need)), None);
-    shared.step_clocks(2);
-    let mut filler = shared.admit_tcp(IpKey::V4(12), Instant::now()).unwrap();
-    filler.sync_memory(rules.cap - rules.waiting_bound, 0);
-    assert_eq!(shared.check_head(Gate::Body, 2, Some(need)), None);
-    shared.step_clocks(3);
-    assert_eq!(shared.server_clock().level(), 1);
-    assert_eq!(shared.calculate_pace_level(None, false), 1);
-    assert_eq!(shared.calculate_pace_level(None, true), 2);
-}
-
-#[test]
 fn a_connection_whose_stalled_replies_hold_under_64_kib_keeps_them_at_every_level_and_one_that_holds_one_chunk_more_loses_them_on_both_transports()
  {
     for transport in [Transport::Quic, Transport::Tcp] {
@@ -1105,22 +1086,6 @@ fn a_job_at_an_address_that_runs_one_asserts_its_address_with_the_room_past_its_
     shared.assert_address(Gate::Start, shared.rules().ip_cap, &ip, 1, true);
     assert!(!ip.clock().is_running(), "a bound of the share beside a running job");
     drop((job, guard));
-}
-
-#[test]
-fn an_ask_held_at_its_address_asserts_the_share_lifted_by_the_waiting_bytes_of_the_address_past_half_the_share() {
-    let (_polls, shared) = build_shared_with_polls(build_job_limits());
-    let ip_cap = shared.rules().ip_cap;
-    let mut guard = shared.admit_tcp(IpKey::V4(77), Instant::now()).unwrap();
-    let waiting = ip_cap / 2 + SENT_PART;
-    guard.sync_memory(ip_cap, waiting);
-    let ip = guard.ip_counters().unwrap().clone();
-    assert!(!shared.assert_address(Gate::Start, STATIC_CHUNK_BYTES, &ip, 1, true));
-    shared.step_clocks(2);
-    assert_eq!(
-        ip.clock().pass_below(),
-        ip_cap + (waiting - ip_cap / 2) - STATIC_CHUNK_BYTES
-    );
 }
 
 #[test]

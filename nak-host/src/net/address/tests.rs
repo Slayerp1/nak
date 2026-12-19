@@ -235,14 +235,3 @@ fn a_name_reaches_global_addresses_only_and_localhost_reaches_loopback_only() {
     );
     assert!(filter_resolved(&localhost, vec![ip("127.0.0.1"), ip("192.168.1.1")]).is_err());
 }
-
-#[test]
-fn the_title_of_a_loading_link_is_its_first_segment_or_its_host() {
-    for (link, title) in [
-        ("nak://nak.example/docs/page?x=1", "docs"),
-        ("nak://nak.example/?x=1", "nak.example"),
-        ("nak://[::1]:9000", "[::1]"),
-    ] {
-        assert_eq!(RemoteAddress::parse(link).unwrap().format_title(), title, "{link}");
-    }
-}

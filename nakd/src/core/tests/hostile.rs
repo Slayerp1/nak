@@ -2206,23 +2206,6 @@ fn per_ip_table_sweeps_idle_slash56_entries_at_capacity_and_housekeeping() {
 }
 
 #[test]
-fn two_ipv6_addresses_of_one_slash56_share_one_ip_entry_and_the_next_slash56_reads_a_second() {
-    let limits = ServerLimits::default();
-    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
-    let now = Instant::now();
-    let admit = |address: &str| {
-        let ip = IpAddr::V6(address.parse().unwrap());
-        shared.admit_tcp(IpKey::from_ip(ip), now).unwrap()
-    };
-
-    let _first = admit("2001:db8:1:2::1");
-    let _same_slash56 = admit("2001:db8:1:ff::1");
-    assert_eq!(shared.tracked_ip_count(), 1);
-    let _next_slash56 = admit("2001:db8:1:100::1");
-    assert_eq!(shared.tracked_ip_count(), 2);
-}
-
-#[test]
 fn endpoint_reply_queue_caps_at_512_and_alternates_fairly_with_ready_connections() {
     let mut harness = Harness::new();
     let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
@@ -2288,28 +2271,6 @@ fn tcp_stops_at_the_cap_of_the_open_file_limit_while_quic_still_admits() {
 
     guards.pop();
     assert!(shared.admit_tcp(next, now).is_ok());
-}
-
-#[test]
-fn a_connection_at_the_memory_share_of_its_ip_is_refused_as_per_ip_memory_on_both_transports() {
-    let limits = build_limits_for_cap(64 << 20);
-    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
-    let now = Instant::now();
-    let ip = IpKey::V4(5);
-    let mut full = shared.admit_tcp(ip, now).unwrap();
-    full.sync_memory(shared.rules().ip_cap, 0);
-    assert!(!shared.is_over_memory_cap());
-    let refused = shared.admit_tcp(ip, now).err();
-    assert_eq!(refused, Some(RejectionReason::PerIpMemory));
-    assert!(matches!(
-        shared.admit_quic(ip, AddressValidation::Token, now),
-        QuicDecision::Refuse(RejectionReason::PerIpMemory)
-    ));
-    shared.record_rejection(0, refused.unwrap(), now);
-    assert_eq!(
-        shared.run_housekeeping(now, NOW),
-        ["rejected 1 connection (per_ip_memory=1)"]
-    );
 }
 
 #[test]

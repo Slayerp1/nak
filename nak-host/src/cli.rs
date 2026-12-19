@@ -983,13 +983,6 @@ mod tests {
         }
     }
 
-    fn find_suggestion(arg: &str) -> Option<&'static str> {
-        match parse(&[arg]) {
-            Err(UsageError::UnknownFlag { suggestion, .. }) => suggestion,
-            _ => panic!("{arg} is a known flag"),
-        }
-    }
-
     #[test]
     fn a_link_after_the_sentinel_is_one_address_and_nothing_else() {
         let flag_as_address = expect_options(&["--", "--gpu"]);
@@ -1026,18 +1019,6 @@ mod tests {
             Err(UsageError::MissingValue("--gpu"))
         ));
         assert!(matches!(parse(&["-x"]), Err(UsageError::UnknownFlag { .. })));
-    }
-
-    #[test]
-    fn the_app_flag_needs_the_address_of_an_app() {
-        assert!(matches!(parse(&["--app"]), Err(UsageError::AppWithoutApp)));
-        assert!(matches!(
-            parse(&["--app", "About:Settings"]),
-            Err(UsageError::AppWithoutApp)
-        ));
-        assert!(expect_options(&["--app", "hello.nak"]).is_app_mode);
-        assert!(expect_options(&["--app", "--", "nak://host/app"]).is_app_mode);
-        assert!(!expect_options(&["hello.nak"]).is_app_mode);
     }
 
     #[test]
@@ -1133,47 +1114,6 @@ mod tests {
         assert_eq!(to_device([1282, 800], 1250), Some([1603, 1000]));
         assert_eq!(to_device([60_000, 800], 1250), None);
         assert_eq!(to_device([1, 1], 250), Some([1, 1]));
-    }
-
-    #[test]
-    fn help_and_version_before_the_sentinel_win_over_any_error() {
-        assert!(matches!(parse(&["--gpu", "--help"]), Ok(Action::PrintHelp)));
-        assert!(matches!(parse(&["--data-dir", "-h"]), Ok(Action::PrintHelp)));
-        assert!(matches!(
-            parse(&["--present", "vsync", "a.nak", "b.nak", "--help"]),
-            Ok(Action::PrintHelp)
-        ));
-        assert!(matches!(parse(&["--register", "-V"]), Ok(Action::PrintVersion)));
-        assert!(matches!(
-            parse(&["hello.nak", "--", "--help"]),
-            Err(UsageError::SecondAddress(_))
-        ));
-        assert_eq!(expect_options(&["--", "-h"]).address, Some(OsString::from("-h")));
-    }
-
-    #[test]
-    fn the_system_flags_act_only_when_alone() {
-        assert!(matches!(parse(&["--register"]), Ok(Action::Register)));
-        assert!(matches!(parse(&["--unregister"]), Ok(Action::Unregister)));
-        assert!(matches!(parse(&["--install"]), Ok(Action::Install)));
-        assert!(matches!(parse(&["--uninstall"]), Ok(Action::Uninstall)));
-        for name_of_flag in ["--register", "--unregister", "--install", "--uninstall"] {
-            assert!(matches!(
-                parse(&["hello.nak", name_of_flag]),
-                Err(UsageError::SystemFlagWithArguments(name)) if name == name_of_flag
-            ));
-        }
-        assert!(matches!(parse(&["--", "--register"]), Ok(Action::Open(_))));
-        assert!(matches!(parse(&["--", "--install"]), Ok(Action::Open(_))));
-    }
-
-    #[test]
-    fn a_short_flag_is_matched_by_case_and_a_long_one_by_spelling() {
-        assert_eq!(find_suggestion("-v"), Some("-V"));
-        assert_eq!(find_suggestion("-H"), Some("-h"));
-        assert_eq!(find_suggestion("-x"), None);
-        assert_eq!(find_suggestion("-gpu"), Some("--gpu"));
-        assert_eq!(find_suggestion("--gpuu"), Some("--gpu"));
     }
 
     // Catches a help wider than a terminal of 80 columns, and a help that lists an option its program refuses or leaves

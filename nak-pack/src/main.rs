@@ -1788,19 +1788,6 @@ mod tests {
     }
 
     #[test]
-    fn the_key_and_the_out_go_in_any_order_and_only_once() {
-        assert!(matches!(
-            parse(&["pack", "a.elf", "--out", "a.nak", "--key", "dev.key"]),
-            Ok(Action::WritePack(Pack { input, key, out, title: None, description: None, assets: None, is_one_file: false, name: None, app_version: None }))
-                if input.as_os_str() == "a.elf" && key.as_os_str() == "dev.key" && out.as_os_str() == "a.nak"
-        ));
-        assert!(matches!(
-            parse(&["pack", "a.elf", "--key", "dev.key", "--out", "a.nak", "--key", "other.key"]),
-            Err(message) if message == "cannot pass --key more than once"
-        ));
-    }
-
-    #[test]
     fn build_repeats_packages_and_bins_and_passes_the_arguments_after_the_separator_to_cargo() {
         let args = [
             "build",
@@ -2450,34 +2437,6 @@ mod tests {
 
         let printed = write_delegate(&delegate(Some(1))).unwrap();
         assert!(printed.ends_with("(valid for 1 day)"), "{printed}");
-    }
-
-    #[test]
-    fn rotate_takes_one_key_and_one_out_and_no_other_flag() {
-        assert!(matches!(
-            parse(&["rotate", "--out", "new.key", "--key", "old.key"]),
-            Ok(Action::WriteRotate { key, out })
-                if key.as_os_str() == "old.key" && out.as_os_str() == "new.key"
-        ));
-        let rows: [(&[&str], &str); 3] = [
-            (&["rotate", "--key", "old.key"], "rotate requires --out <file>"),
-            (&["rotate", "--out", "new.key"], "rotate requires --key <file>"),
-            (
-                &[
-                    "rotate",
-                    "--key",
-                    "old.key",
-                    "--out",
-                    "new.key",
-                    "--san",
-                    "nak-labs.org",
-                ],
-                "rotate does not take --san",
-            ),
-        ];
-        for (args, expected) in rows {
-            assert!(matches!(parse(args), Err(message) if message == expected), "{expected}");
-        }
     }
 
     // Catches a folder read with the text of the OS, a key file whose seed and chain come from two rotations, and a

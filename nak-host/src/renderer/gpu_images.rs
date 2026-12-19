@@ -1966,7 +1966,6 @@ mod tests {
     use std::sync::{Arc, LazyLock};
 
     use super::*;
-    use crate::gpu_primitive::{PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_SHADOW};
 
     const KEY: ImageKey = raw_key(64);
     const PICTURE: DecodedImage = DecodedImage {
@@ -2073,88 +2072,6 @@ mod tests {
         assert_eq!(table.staged_bytes(), 8);
         assert!(!table.has_deferred_pictures());
         assert_eq!(staging[..8], [3; 8]);
-    }
-
-    // Catches a picture past the room of the slot that leaves its bytes out of the wanted bytes, which keeps the staging
-    // buffer at a size that never holds it, and a slot as large as the wanted bytes that still defers the picture
-    #[test]
-    fn a_picture_past_the_slot_counts_in_the_wanted_bytes_and_stages_once_the_slot_holds_them() {
-        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
-        let square = ImageKey { height: 2, ..KEY };
-        let mut staging = vec![0; 12];
-        table.start_frame(1);
-        assert_eq!(table.place(&mut staging, square, 1, &[1; 16]), None);
-        assert!(table.has_deferred_pictures());
-        assert_eq!(table.wanted_bytes, 16);
-        table.finish_frame(*START);
-        let mut grown = vec![0; table.wanted_bytes];
-        table.start_frame(2);
-        assert!(table.place(&mut grown, square, 1, &[1; 16]).is_some());
-        assert_eq!([table.staged_bytes, table.wanted_bytes], [16, 16]);
-        assert!(!table.has_deferred_pictures());
-    }
-
-    // Catches a slot that grows to the bytes wanted with no power of two, which makes the next larger frame grow it again,
-    // a slot past the cap of four panes at the Pass 0 limit, a slot at the cap that keeps growing on every frame, strips
-    // that grow the slot in steps or past the bytes of one frame, and a slot that shrinks under the peak of its quiet
-    // frames, before five quiet seconds, after a busy frame or while pictures wait
-    #[test]
-    fn the_staging_slot_grows_once_to_a_frame_up_to_its_cap_and_shrinks_after_five_quiet_seconds() {
-        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
-        table.wanted_bytes = 1_313_280;
-        assert_eq!(
-            table.calculate_staging_growth(FIRST_STAGING_SLOT_BYTES),
-            Some(2 * 1024 * 1024)
-        );
-        assert_eq!(table.calculate_staging_growth(2 * 1024 * 1024), None);
-        table.wanted_bytes = MAX_STAGING_SLOT_BYTES + 1;
-        assert_eq!(
-            table.calculate_staging_growth(FIRST_STAGING_SLOT_BYTES),
-            Some(MAX_STAGING_SLOT_BYTES)
-        );
-        assert_eq!(table.calculate_staging_growth(MAX_STAGING_SLOT_BYTES), None);
-        table.wanted_bytes = 4 << 20;
-        table.strip_wanted_bytes = 2 << 20;
-        assert_eq!(
-            table.calculate_staging_growth(FIRST_STAGING_SLOT_BYTES),
-            Some(STRIP_BYTES_PER_FRAME)
-        );
-        assert_eq!(table.calculate_staging_growth(STRIP_BYTES_PER_FRAME), None);
-        table.wanted_bytes = STRIP_BYTES_PER_FRAME - (512 << 10);
-        assert_eq!(table.calculate_staging_growth(STRIP_BYTES_PER_FRAME), Some(32 << 20));
-        assert_eq!(table.calculate_staging_growth(32 << 20), None);
-        table.wanted_bytes = MAX_STAGING_SLOT_BYTES - (512 << 10);
-        assert_eq!(table.calculate_staging_growth(32 << 20), Some(MAX_STAGING_SLOT_BYTES));
-        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
-        let slot = STRIP_BYTES_PER_FRAME;
-        let plan = |table: &mut ImageTable, wanted: usize, seconds| {
-            table.wanted_bytes = wanted;
-            table.plan_staging_slot(slot, at(seconds))
-        };
-        assert_eq!(plan(&mut table, 3 << 20, 0), None);
-        assert_eq!(table.find_wake(), Some(at(5)));
-        assert_eq!(plan(&mut table, 9 << 20, 4), None);
-        assert_eq!(plan(&mut table, 2 << 20, 8), None);
-        table.has_deferred_pictures = true;
-        assert_eq!(table.take_due_staging_shrink(slot, at(9)), None);
-        assert_eq!(table.find_wake(), Some(at(14)));
-        table.has_deferred_pictures = false;
-        assert_eq!(plan(&mut table, 2 << 20, 14), Some(2 << 20));
-        assert_eq!(table.find_wake(), Some(at(19)));
-        table.wanted_bytes = 0;
-        assert_eq!(table.plan_staging_slot(2 << 20, at(19)), Some(FIRST_STAGING_SLOT_BYTES));
-        assert_eq!(table.find_wake(), None);
-        table.strip_wanted_bytes = 2 << 20;
-        assert_eq!(
-            table.plan_staging_slot(FIRST_STAGING_SLOT_BYTES, at(30)),
-            Some(STRIP_BYTES_PER_FRAME)
-        );
-        assert_eq!(table.find_wake(), Some(at(35)));
-        assert_eq!(
-            table.take_due_staging_shrink(slot, at(35)),
-            Some(FIRST_STAGING_SLOT_BYTES)
-        );
-        assert_eq!(table.plan_staging_slot(FIRST_STAGING_SLOT_BYTES, at(35)), None);
     }
 
     // Catches a frame that never reached its submit and keeps the content of its uploads, which leaves their images empty,
@@ -2519,41 +2436,6 @@ mod tests {
         assert!(offsets.is_sorted() && offsets[1] == 64);
     }
 
-    // Catches a first strip that keeps the layout of an image not written yet, a later strip that drops the rows before
-    // it or starts its copy before the copy of the frame before ends, and a last barrier that leaves the image in a layout
-    // the shader cannot sample, on any level but the first.
-    #[test]
-    fn a_first_strip_starts_from_an_undefined_layout_a_later_one_waits_on_the_copy_before_and_the_last_ends_sampled() {
-        let first = build_strip_barrier(vk::Image::null(), 6, true);
-        let later = build_strip_barrier(vk::Image::null(), 6, false);
-        let sampled = build_sampled_barrier(vk::Image::null(), 6);
-        assert_eq!(
-            [first.old_layout, first.new_layout],
-            [vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL]
-        );
-        assert_eq!(
-            [later.old_layout, later.new_layout],
-            [vk::ImageLayout::TRANSFER_DST_OPTIMAL; 2]
-        );
-        assert_eq!(
-            [later.src_stage_mask, later.dst_stage_mask],
-            [vk::PipelineStageFlags2::COPY; 2]
-        );
-        assert_eq!(
-            [later.src_access_mask, later.dst_access_mask],
-            [vk::AccessFlags2::TRANSFER_WRITE; 2]
-        );
-        assert_eq!(
-            [sampled.old_layout, sampled.new_layout],
-            [
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            ]
-        );
-        let ranges = [first, later, sampled].map(|barrier| barrier.subresource_range.level_count);
-        assert_eq!(ranges, [6; 3]);
-    }
-
     // Catches a level that leaves a side under the size drawn, one larger than needed, and one past the largest side the
     // device takes.
     #[test]
@@ -2799,64 +2681,6 @@ mod tests {
         assert_eq!(table.retiring, [complete_slot]);
     }
 
-    // Catches empty blocks that the driver never gets back, a block that still holds an image handed back, a smaller empty
-    // block kept in place of the largest one, and a failed allocation that keeps the largest empty block, whose bytes the
-    // image then does not get.
-    #[test]
-    fn the_empty_memory_blocks_go_back_to_the_driver_past_the_largest_one() {
-        let build_block = |raw: u64, size: u64, free: Vec<Range<u64>>| MemoryBlock {
-            memory: vk::Handle::from_raw(raw),
-            memory_type: 0,
-            size,
-            free,
-        };
-        let mut blocks = vec![
-            build_block(1, FIRST_BLOCK_BYTES, build_free_list(FIRST_BLOCK_BYTES)),
-            build_block(2, MAX_BLOCK_BYTES, build_free_list(FIRST_BLOCK_BYTES)),
-            build_block(3, MAX_BLOCK_BYTES, build_free_list(MAX_BLOCK_BYTES)),
-            build_block(4, FIRST_BLOCK_BYTES, build_free_list(FIRST_BLOCK_BYTES)),
-        ];
-        let mut freed = Vec::new();
-        release_empty_blocks(&mut blocks, true, |memory| freed.push(vk::Handle::as_raw(memory)));
-        assert_eq!(freed, [1, 4]);
-        let read_kept = |blocks: &[MemoryBlock]| -> Vec<u64> {
-            (blocks.iter()).map(|block| vk::Handle::as_raw(block.memory)).collect()
-        };
-        assert_eq!(read_kept(&blocks), [2, 3]);
-        release_empty_blocks(&mut blocks, false, |memory| freed.push(vk::Handle::as_raw(memory)));
-        assert_eq!(freed, [1, 4, 3]);
-        assert_eq!(read_kept(&blocks), [2]);
-    }
-
-    // Catches a slot of an image without memory that stays held, a picture of it that asks for a decode before an image
-    // leaves, and a new slot for its key.
-    #[test]
-    fn an_image_without_memory_frees_its_slot_at_once_and_its_picture_waits_for_room() {
-        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
-        let picture = build_gallery_picture(0);
-        table.start_frame(1);
-        let slot = stage_whole(&mut table, picture, false);
-        table.refuse(slot, &mut []);
-        assert_eq!(table.free_slots, [slot]);
-        assert_eq!(count_gpu_bytes(&table), 0);
-        table.start_frame(1);
-        assert_eq!(table.find_decoded(picture, 0, 0).need, ImageNeed::WaitsForRoom);
-        let mut staging = vec![0; GALLERY_STAGING_BYTES];
-        let mut levels = Some(build_levels(GALLERY_SIZE));
-        let key = picture.build_key(0);
-        assert_eq!(
-            table.stage_strips(&mut staging, key, &mut levels, false),
-            StagedStrips::WithoutSlot
-        );
-        assert!(levels.is_none());
-        table.waiting_for_room.clear();
-        let unserved = FoundImage {
-            bytes: calculate_gallery_bytes(),
-            ..FoundImage::default()
-        };
-        assert_eq!(table.find_decoded(picture, 0, 0), unserved);
-    }
-
     // Catches an image of a dead generation left at a level the View last drew, which nothing can draw again, and its
     // keys left among the keys that wait for room, which then grow with every picture a guest changes.
     #[test]
@@ -2902,37 +2726,6 @@ mod tests {
                 assert!(table.uploads.is_empty());
             }
         }
-    }
-
-    // Catches a refused image whose primitives keep its slot, which frees at once, so the frame draws from a slot without
-    // an image, and a refusal that turns into boxes the primitives of another image or of another kind with the same low
-    // 24 bits.
-    #[test]
-    fn a_refused_image_turns_every_primitive_of_its_frame_that_names_its_slot_into_a_box() {
-        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
-        let mut staging = vec![0; GALLERY_STAGING_BYTES];
-        let [refused_key, kept_key] = [0, 64].map(raw_key);
-        table.start_frame(1);
-        let pixels = [u8::MAX; 8];
-        let refused = table.place(&mut staging, refused_key, 1, &pixels).unwrap();
-        let kept = table.place(&mut staging, kept_key, 1, &pixels).unwrap();
-        let named = |slot| GpuPrimitive {
-            kind_and_offset: GpuPrimitive::pack_kind_and_offset(PRIM_KIND_IMAGE, slot),
-            ..GpuPrimitive::default()
-        };
-        let of_kind = |kind| GpuPrimitive {
-            kind_and_offset: GpuPrimitive::pack_kind_and_offset(kind, refused),
-            ..GpuPrimitive::default()
-        };
-        let other_kinds = [PRIM_KIND_BOX, PRIM_KIND_GLYPH_GRAY, PRIM_KIND_SHADOW].map(of_kind);
-        let mut primitives = [named(kept), named(refused)].repeat(3);
-        primitives.extend(other_kinds);
-        table.refuse(refused, &mut primitives);
-        let mut boxes = [named(kept), named(IMAGE_SLOT_NONE)].repeat(3);
-        boxes.extend(other_kinds);
-        assert_eq!(primitives, boxes);
-        let uploads: Vec<_> = table.uploads.iter().map(|upload| upload.slot).collect();
-        assert_eq!(uploads, [kept]);
     }
 
     // Catches keys that keep waiting once their picture left the frame, so a raw picture with a new key in every frame

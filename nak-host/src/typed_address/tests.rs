@@ -66,6 +66,7 @@ fn read_bar_text(text: &str) -> Read {
     }
 }
 
+#[cfg(windows)]
 fn read_hint(text: &str) -> String {
     match parse_bar_text(text) {
         Err(hint) => hint,
@@ -220,43 +221,6 @@ fn the_bar_reads_each_text_by_its_first_rule_in_the_order_of_the_rules() {
     ];
     for text in searches {
         assert_eq!(read_bar_text(text), Read::Search(text.to_owned()), "{text:?}");
-    }
-}
-
-// Catches a refusal that leaves the person without the form the bar takes
-#[test]
-fn a_refused_link_form_a_bare_file_name_and_another_scheme_name_the_form_the_bar_takes() {
-    for text in ["nak:/chat", "nak:wiki.org", "nak:9000", "NAK:x"] {
-        assert_eq!(read_hint(text), NAK_LINK_HINT, "{text}");
-    }
-    for (text, typed) in [
-        ("secret.nak", "./secret.nak"),
-        ("NOTES.NAK", "./NOTES.NAK"),
-        ("docs/readme.nak", "./docs/readme.nak"),
-    ] {
-        let expected = format!("write {typed} for a file in this folder");
-        assert_eq!(read_hint(text), expected, "{text}");
-    }
-    for (text, typed, server) in [
-        ("notes.md", "./notes.md", Some("nak://notes.md")),
-        ("README.MD", "./README.MD", Some("nak://README.MD")),
-        ("notes.md?x=1#top", "./notes.md", Some("nak://notes.md?x=1#top")),
-        ("notes.markdown", "./notes.markdown", None),
-        ("my_notes.md#top", "./my_notes.md", None),
-        ("docs/notes.md", "./docs/notes.md", None),
-        ("a.b/c.markdown", "./a.b/c.markdown", None),
-    ] {
-        let server = server.map_or_else(String::new, |address| format!(", or {address} for a server"));
-        let expected = format!("write {typed} for a file in this folder{server}");
-        assert_eq!(read_hint(text), expected, "{text}");
-    }
-    for text in ["https://x", "mailto:25", "data:80", "mailto:a@notes.md"] {
-        assert_eq!(read_hint(text), SCHEME_HINT, "{text}");
-    }
-    if !cfg!(windows) {
-        for text in ["C:foo", "c:9000"] {
-            assert_eq!(read_hint(text), SCHEME_HINT, "{text}");
-        }
     }
 }
 

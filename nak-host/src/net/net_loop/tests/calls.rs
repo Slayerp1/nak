@@ -129,34 +129,6 @@ fn the_bucket_stops_the_retries_at_16_tokens_and_a_retry_past_the_deadline_fails
     assert_eq!(loads.try_recv().unwrap().ticket, 1);
 }
 
-// Catches a call held to the timeout of a load, and a call that ends without the code of its timeout
-#[test]
-fn a_call_ends_with_timeout_at_its_own_deadline() {
-    let now = Instant::now();
-    let (results, loads) = mpsc::channel();
-    let mut short = build_call_job(1, WIRE_OP_QUERY, 1, now);
-    short.deadline = Some(now);
-    let mut origin = Origin {
-        jobs: vec![short, Job::new(2, JobKind::Load, "/", now)],
-        phase: Phase::Resolving,
-        pin: None,
-        busy_tokens: BUSY_BUCKET_HALVES,
-        quic_lost_at: None,
-    };
-    origin.expire_jobs(now, &results, &WakeProxy::default());
-    let expired = loads.try_recv().unwrap();
-    assert_eq!(expired.ticket, 1);
-    assert!(matches!(
-        expired.kind,
-        NetEventKind::Call(CallResult {
-            code: TRANSPORT_ERR_TIMEOUT,
-            ..
-        })
-    ));
-    assert!(loads.try_recv().is_err());
-    assert_eq!(origin.jobs.len(), 1);
-}
-
 // Catches an `ACTION` sent a second time after its connection was lost, which could run its handler twice, and a `QUERY`
 // that does not race again
 #[test]

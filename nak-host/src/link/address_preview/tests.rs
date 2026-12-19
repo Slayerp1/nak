@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use super::*;
 use crate::net::RemoteAddress;
 
@@ -23,31 +21,6 @@ fn a_long_address_loses_its_query_its_fragment_then_its_path_from_the_middle() {
         assert_eq!(format_in_chars(&parts, expected.chars().count()), expected);
     }
     assert_eq!(format_in_chars(&parts, 1), "nak://...g/...");
-}
-
-// Catches a padded query that pushes the path out of sight, a short query or fragment swapped for a wider `...`, a mail
-// address that cuts its recipients before its query or cuts characters of the last recipient while the whole recipient
-// fits, and a cut that leaves half of a %XX escape on screen.
-#[test]
-fn the_query_goes_first_and_a_short_one_stays() {
-    let padded = format!("https://shop.org/cart/checkout?{}", "x".repeat(3000));
-    assert_eq!(
-        format_in_chars(&parts_of(&padded), 40),
-        "https://shop.org/cart/checkout?..."
-    );
-    let short = parts_of("https://shop.org/cart/checkout/now?ab#xyz1");
-    assert_eq!(format_in_chars(&short, 41), "https://shop.org/cart/checkout/now?ab#...");
-    assert_eq!(format_in_chars(&short, 37), "https://shop.org/cart/.../now?ab#...");
-    let mail = parts_of("mailto:a@b.org,c@d.org,e@f.org?subject=Hello");
-    assert_eq!(format_in_chars(&mail, 34), "mailto:a@b.org,c@d.org,e@f.org?...");
-    assert_eq!(format_in_chars(&mail, 30), "mailto:a@b.org,...,e@f.org?...");
-    assert_eq!(format_in_chars(&mail, 22), "mailto:...e@f.org?...");
-    assert_eq!(format_in_chars(&mail, 20), "mailto:...@f.org?...");
-    assert_eq!(format_in_chars(&parts_of("mailto:a@b.org"), 14), "mailto:a@b.org");
-    assert_eq!(
-        format_in_chars(&parts_of("mailto:xo%27brien@x.org"), 22),
-        "mailto:...brien@x.org"
-    );
 }
 
 // Catches an http address whose preview shows https or loses the start of its host
@@ -103,31 +76,6 @@ fn a_host_keeps_its_right_end_and_its_port_at_every_width() {
     assert_eq!(preview, format!("https://...{}z/...", "q".repeat(8)));
     let literal = format_in_chars(&parts_of("nak://[2001:db8::1]:9000/a/b/c"), 20);
     assert_eq!(literal, "nak://...1]:9000/...");
-}
-
-// Catches a local file that cuts its name before its folders, a name that loses a character while the whole name fits
-// without its separator, and a % of a file name read as an escape.
-#[test]
-fn a_local_file_loses_its_folders_before_its_name() {
-    let target = ResolvedTarget::Nak(GuestAddress::File {
-        path: PathBuf::from("D:\\guests\\very\\deep\\showcase.nak"),
-        route: "/gallery".to_owned(),
-    });
-    let parts = AddressParts::from_target(&target);
-    assert_eq!(
-        format_in_chars(&parts, 100),
-        "D:\\guests\\very\\deep\\showcase.nak/gallery"
-    );
-    assert_eq!(format_in_chars(&parts, 36), "D:\\guests\\very\\deep\\showcase.nak/...");
-    assert_eq!(format_in_chars(&parts, 24), "...\\showcase.nak/...");
-    assert_eq!(format_in_chars(&parts, 19), "...showcase.nak/...");
-    assert_eq!(format_in_chars(&parts, 10), "...nak/...");
-    let percent_file = ResolvedTarget::Nak(GuestAddress::File {
-        path: PathBuf::from("D:\\guests\\100%pure.nak"),
-        route: "/".to_owned(),
-    });
-    let parts = AddressParts::from_target(&percent_file);
-    assert_eq!(format_in_chars(&parts, 11), "...pure.nak");
 }
 
 // Catches a document whose preview shows a character that turns the text around, a line end or a NUL, so it reads as

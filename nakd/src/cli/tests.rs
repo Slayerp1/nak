@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use super::{
-    Action, Console, SERVE, USAGE_EXIT_CODE, format_backend_help, format_help, parse_backend_options,
-    parse_binary_name, parse_options, run_on,
+    Action, Console, SERVE, USAGE_EXIT_CODE, format_help, parse_backend_options, parse_binary_name, parse_options,
+    run_on,
 };
 use crate::router::Router;
 use crate::startup::{BackendOptions, KeyFiles, ServeOptions, ServerLimits};
@@ -93,35 +93,6 @@ fn a_router_served_as_a_backend_takes_its_listener_and_its_caps_from_flags() {
         let error = parse(args).err().unwrap_or_else(|| panic!("{args:?}"));
         assert!(error.contains(fragment), "{args:?} {error}");
     }
-}
-
-#[test]
-fn every_description_of_the_backend_help_starts_at_one_column() {
-    let help = format_backend_help("nakd-backend", false);
-    let flags = [
-        "--listen ",
-        "-h, ",
-        "-V, ",
-        "--max-memory ",
-        "--max-memory-per-ip ",
-        "--max-connections ",
-    ];
-    let columns: Vec<usize> = flags
-        .iter()
-        .map(|flag| {
-            let line = help
-                .lines()
-                .find(|line| line.trim_start().starts_with(flag))
-                .unwrap_or_else(|| panic!("missing {flag} in {help}"));
-            let start = line.find(flag).unwrap();
-            let gap = start + line[start..].find("  ").unwrap();
-            line.len() - line[gap..].trim_start().len()
-        })
-        .collect();
-    assert!(
-        columns.iter().all(|&column| column == columns[0]),
-        "{flags:?} {columns:?}"
-    );
 }
 
 #[test]

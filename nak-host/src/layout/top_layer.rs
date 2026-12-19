@@ -8,6 +8,7 @@ use super::{
     is_top_layer, read_size_bounds, resolve_font_size, takes_pointer,
 };
 use std::collections::HashSet;
+use std::iter;
 use std::ops::Range;
 
 use crate::layout::anchor::find_subtree_end;
@@ -86,12 +87,16 @@ pub enum GroupStep {
 
 /// A text cut by `FONT_ELLIPSIS` with `A11Y_TOOLTIP_WHEN_CUT` in the last solve, its box inside the padding from the
 /// start of its first drawn line in device pixels, its font in device pixels without `FONT_ELLIPSIS`, whether it wraps
-/// and its whole frame text.
+/// and its whole frame text. Its colors are the colors of the app as written, the color of its text, the fill of the
+/// nearest element from the text up with an opaque fill, and the border color of the nearest one with a visible border.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CutText<'a> {
     pub inner: ClipRect,
     pub font_size: u16,
     pub wraps: bool,
+    pub text_color: u32,
+    pub bg: Option<u32>,
+    pub border: Option<u32>,
     pub text: &'a str,
 }
 
@@ -414,10 +419,16 @@ impl LayoutSolver {
         let node = &self.scratch[index];
         let [top, _, _, left] = element.padding.map(i32::from);
         let [inner_end_x, inner_end_y] = [node.x + left + node.inner_w, node.y + top + node.inner_h];
+        let from_text_up = || iter::successors(Some(element), |at| elements.get(at.parent_index as usize));
         Some(CutText {
             inner: ClipRect::from_rect(start_x, top_y, inner_end_x - start_x, inner_end_y - top_y),
             font_size: resolve_font_size(element.font_size) & !FONT_ELLIPSIS,
             wraps: (element.layout_flags & LAYOUT_TEXT_WRAP) != 0,
+            text_color: element.text_color,
+            bg: from_text_up().map(|at| at.bg_color).find(|color| color & 0xFF == 0xFF),
+            border: from_text_up()
+                .find(|at| at.border_width > 0 && (at.border_color & 0xFF) != 0)
+                .map(|at| at.border_color),
             text: self.element_text(index),
         })
     }

@@ -10,6 +10,7 @@ use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
 use crate::net::RemoteAddress;
 use crate::pages::{pick_key_colors, write_key, write_key_dots};
 use crate::pins::{KeyStatus, PublisherKey, SameKey};
+use crate::renderer::CLEAR_RGBA;
 use crate::scale::{to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size};
 use crate::text_edit::TextEdit;
 use crate::view::{BarReveal, View};
@@ -109,6 +110,7 @@ const AUTOSCROLL_DOT_PX: u16 = 4;
 const CUT_TOOLTIP_PADDING_X: u16 = 6;
 const CUT_TOOLTIP_PADDING_Y: u16 = 4;
 const CUT_TOOLTIP_RADIUS: u16 = 6;
+const CUT_TOOLTIP_BORDER_ALPHA: u8 = 0x55;
 // A host of 253 bytes would push the other buttons of a banner out of a narrow pane
 const SEARCH_BUTTON_MAX_WIDTH: u16 = 320;
 const CAPTURE_HINT: &str = "Hold Esc to release the mouse";
@@ -158,6 +160,9 @@ pub(super) struct CutTip {
     pub(super) inner: ClipRect,
     pub(super) font_size: u16,
     pub(super) wraps: bool,
+    pub(super) text_color: u32,
+    pub(super) bg: Option<u32>,
+    pub(super) border: Option<u32>,
     pub(super) text: String,
 }
 
@@ -430,7 +435,9 @@ pub(super) fn write_viewport_size(ui: &mut Ui<&mut LayoutSolver>, size: &Viewpor
 // Writes the whole text of `tooltip` in place over its cut text, a panel in the top layer whose text starts where the
 // cut text starts, and returns the index of its anchor, which the solver of the tooltip shows the tooltip of
 pub(super) fn write_cut_tooltip(ui: &mut Ui<&mut LayoutSolver>, tooltip: &CutTip, scale_permille: u16) -> u32 {
-    let palette = ui.palette;
+    // @INVARIANT The tooltip belongs to the app, so its colors come from the app and the theme of nak gives it no color
+    let bg = tooltip.bg.unwrap_or(u32::from_be_bytes(CLEAR_RGBA));
+    let border_color = (tooltip.border).unwrap_or(with_alpha(tooltip.text_color, CUT_TOOLTIP_BORDER_ALPHA));
     let [pad_x, pad_y] = [CUT_TOOLTIP_PADDING_X, CUT_TOOLTIP_PADDING_Y].map(|px| to_device(px, scale_permille));
     let anchor = ClipRect::from_viewport(
         tooltip.inner.min_x - i32::from(pad_x),
@@ -456,9 +463,9 @@ pub(super) fn write_cut_tooltip(ui: &mut Ui<&mut LayoutSolver>, tooltip: &CutTip
             .when((tooltip.font_size & FONT_BOLD) != 0, Style::bold)
             .when((tooltip.font_size & FONT_ITALIC) != 0, Style::italic)
             .when((tooltip.font_size & FONT_MONO) != 0, Style::mono)
-            .bg(palette.surface)
-            .border(palette.border, border)
-            .text_color(palette.text)
+            .bg(bg)
+            .border(border_color, border)
+            .text_color(tooltip.text_color)
             .wrap()
             .when(tooltip.wraps, Style::expand_w);
         ui.device_px_text(panel, &tooltip.text);

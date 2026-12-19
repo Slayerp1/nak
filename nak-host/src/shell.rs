@@ -3418,6 +3418,9 @@ impl Shell {
                 inner,
                 font_size: cut.font_size,
                 wraps: cut.wraps,
+                text_color: cut.text_color,
+                bg: cut.bg,
+                border: cut.border,
                 text: cut.text.to_owned(),
             };
             (index, tooltip)

@@ -13230,6 +13230,7 @@ fn open_cut_text_panes(
             width: box_w,
             height: box_h,
             font_size: font_px | FONT_ELLIPSIS,
+            text_color: u32::MAX,
             a11y_flags: A11Y_TOOLTIP_WHEN_CUT,
             text_len: text.len() as u32,
             ..UiElement::default()

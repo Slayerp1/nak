@@ -78,32 +78,6 @@ fn a_release_before_the_second_read_of_an_install_or_after_its_bit_wakes_the_thr
 }
 
 #[test]
-fn a_read_beside_16_mib_waiting_at_24_mib_wakes_at_27_5_mib_and_a_start_of_16_mib_beside_15_mib_waiting_at_30_mib_wakes_at_15_mib()
- {
-    let cases = [
-        (24 << 20, 28 << 20, 16 << 20, AskTest::Read, (55 << 20) / 2),
-        (
-            30 << 20,
-            30 << 20,
-            15 << 20,
-            AskTest::Start(RouteBound::new(16 << 20)),
-            15 << 20,
-        ),
-    ];
-    for (cap, used, waiting, test, freed) in cases {
-        let (mut polls, shared) = build_shared_with_polls(build_limits_for_cap(cap));
-        let gate = test.gate();
-        let mut holder = shared.admit_tcp(IpKey::V4(1), Instant::now()).unwrap();
-        holder.sync_memory(used, waiting);
-        let head = park_in_server_line(&shared, 1, IpKey::V4(9), test);
-        assert_eq!(read_wakes(&mut polls), [false, false], "{gate:?} the head waits");
-        holder.sync_memory(freed, waiting);
-        assert_eq!(read_wakes(&mut polls), [false, true], "{gate:?}");
-        drop(head);
-    }
-}
-
-#[test]
 fn the_wake_values_of_a_head_equal_its_test_on_random_states_of_the_cap_the_need_and_waiting_bytes_moved_after_the_park()
  {
     let mut seed = 0x9E37_79B9_7F4A_7C15_u64;

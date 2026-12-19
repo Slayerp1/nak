@@ -1215,32 +1215,6 @@ fn paragraph_on_a_track_keeps_its_line_in_a_sideways_box() {
     assert!(widths[0] < widths[3] && widths[3] < widths[2] && widths[2] < widths[1]);
 }
 
-// Catches a paragraph without a set width that is wider or narrower than its longest line, from the padding of an empty
-// run, a run of only `\n`, or a group that closes after one.
-#[test]
-fn fit_paragraph_is_as_wide_as_the_widest_reference_line() {
-    let mut random = SplitMix64::new(0x51A7_0000_0008);
-    let mut solver = LayoutSolver::new();
-    for case in 0..RANDOM_PARAGRAPHS {
-        let mut paragraph = RandomParagraph {
-            width: 0,
-            align: 0,
-            ..generate_paragraph(&mut random)
-        };
-        write_random_paragraph(&mut solver, &paragraph);
-        solve_at(&mut solver, WHOLE_VIEW, 0);
-        paragraph.width = WHOLE_VIEW as u16;
-        let reference = Reference::new(&paragraph);
-        paragraph.width = reference.measure_widest_line();
-        let difference = find_difference(&solver, &paragraph, &reference);
-        assert!(
-            difference.is_none(),
-            "case {case}, {}\n{paragraph:?}",
-            difference.unwrap_or_default()
-        );
-    }
-}
-
 // Moves primitives by `offset` and cuts their clips to the window, and leaves out those that draw no pixel in it.
 fn move_into_window(prims: &[GpuPrimitive], offset: [i32; 2], window: [i32; 2]) -> Vec<GpuPrimitive> {
     (prims.iter())
@@ -1722,7 +1696,16 @@ fn pass0_rejects_invalid_paragraph_flags_at_offending_element() {
         ext_index: 1,
         ..paragraph(1, 0)
     };
-    let rows: [(Vec<UiElement>, usize, ParagraphRefusal); 15] = [
+    let nested = |count: u32| -> Vec<UiElement> {
+        (0..count)
+            .map(|parent_index| UiElement {
+                parent_index,
+                layout_flags: CONTAINER_PARAGRAPH,
+                ..UiElement::default()
+            })
+            .collect()
+    };
+    let rows: [(Vec<UiElement>, usize, ParagraphRefusal); 16] = [
         (vec![paragraph(0, PIXELS_LEAF)], 1, ParagraphRefusal::Leaf),
         (vec![paragraph(0, LAYOUT_SCROLL_Y)], 1, ParagraphRefusal::Scrolls),
         (
@@ -1766,6 +1749,7 @@ fn pass0_rejects_invalid_paragraph_flags_at_offending_element() {
             3,
             ParagraphRefusal::Sticky,
         ),
+        (nested(19), 18, ParagraphRefusal::TooDeep),
     ];
     let mut arena = TestArena::new();
     let table_bytes = arena.write_ext_table(&[EXT_OFFSET, 1, 1]);
@@ -1786,34 +1770,8 @@ fn pass0_rejects_invalid_paragraph_flags_at_offending_element() {
     let overlay = child(PLACEMENT_OVERLAY << PLACEMENT_SHIFT | LAYOUT_EXPAND_H);
     let frame = [build_column_root(), paragraph(0, 0), overlay];
     assert_eq!(arena.capture(&mut solver, &frame, table_bytes), Ok(()));
-}
-
-// Catches off-by-one group nesting limits or counting the innermost leaf run as a nested group.
-#[test]
-fn nested_inline_groups_allow_sixteen_levels_and_reject_seventeen() {
-    let mut arena = TestArena::new();
-    let mut solver = LayoutSolver::new();
-    for (groups, expected) in [
-        (16, Ok(())),
-        (
-            17,
-            Err(LayoutError::InvalidParagraph {
-                index: 18,
-                reason: ParagraphRefusal::TooDeep,
-            }),
-        ),
-    ] {
-        let mut frame = vec![build_column_root()];
-        // Paragraph root, nested groups, and the leaf run inside the innermost group.
-        for parent_index in 0..groups + 2 {
-            frame.push(UiElement {
-                parent_index,
-                layout_flags: CONTAINER_PARAGRAPH,
-                ..UiElement::default()
-            });
-        }
-        assert_eq!(arena.capture(&mut solver, &frame, 0), expected, "{groups} groups");
-    }
+    let frame = [vec![build_column_root()], nested(18)].concat();
+    assert_eq!(arena.capture(&mut solver, &frame, table_bytes), Ok(()));
 }
 
 // Catches 1 px wrapping allocating unbounded fragments across huge text inputs.

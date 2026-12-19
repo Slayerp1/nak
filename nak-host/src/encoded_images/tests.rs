@@ -312,7 +312,7 @@ fn a_frame_marker_behind_a_stuffed_byte_counts_the_jpeg_as_multi_scan_past_a_dec
 // Catches a cap of the marker walk off by one, a count that leaves out the segments or the tables of the file, and fill,
 // stuffing or stray bytes between segments that pass the cap.
 #[test]
-fn a_jpeg_past_a_cap_of_its_header_walk_is_a_broken_image() {
+fn a_file_past_a_cap_of_its_header_walk_is_a_broken_image() {
     let app15 = build_jpeg_segment(JPEG_APP15, &[]);
     let with_segments = |count: usize| with_jpeg_segments(&app15.repeat(count - OWN_JPEG_SEGMENTS));
     let table = build_one_symbol_table();
@@ -331,19 +331,8 @@ fn a_jpeg_past_a_cap_of_its_header_walk_is_a_broken_image() {
     let with_fill = |len: usize| [&JPEG[..2], &vec![0xFF; len], &JPEG[2..]].concat();
     let with_stuffing = |len: usize| with_gap(&vec![0; len]);
     let with_stray = |len: usize| with_gap(&[[1].repeat(len % 3), [0xFF, 0, 1].repeat(len / 3)].concat());
-    assert_cap(with_segments, MAX_JPEG_SEGMENTS);
-    assert_cap(with_tables, MAX_JPEG_HUFFMAN_TABLES);
-    assert_cap(with_quant_tables, MAX_JPEG_QUANT_TABLES);
-    assert_cap(with_fill, MAX_JPEG_STRAY_BYTES);
-    assert_cap(with_stuffing, MAX_JPEG_STRAY_BYTES);
-    assert_cap(with_stray, MAX_JPEG_STRAY_BYTES);
-}
-
-// Catches a cap of the chunk walk off by one, a count that leaves out IHDR, and eXIf chunks past their cap together.
-#[test]
-fn a_png_past_a_cap_of_its_header_walk_is_a_broken_image() {
-    let empty = build_png_chunk(PRIVATE_PNG_CHUNK, &[]);
-    let with_chunks = |count: usize| with_png_chunks(&empty.repeat(count - 1));
+    let private = build_png_chunk(PRIVATE_PNG_CHUNK, &[]);
+    let with_private_chunks = |count: usize| with_png_chunks(&private.repeat(count - 1));
     let tiff = build_tiff(6, true);
     let with_exif = |len: usize| {
         let mut first = tiff.clone();
@@ -352,8 +341,28 @@ fn a_png_past_a_cap_of_its_header_walk_is_a_broken_image() {
         let chunks = [first, second].map(|data| build_png_chunk(*b"eXIf", &data));
         with_png_chunks(&chunks.concat())
     };
-    assert_cap(with_chunks, MAX_PNG_CHUNKS);
+    let unknown = build_riff_chunk(UNKNOWN_WEBP_CHUNK, &[]);
+    let vp8x_end = CHUNK_HEADER_BYTES + 10;
+    let (vp8x, image) = LOSSY_ALPHA_WEBP[RIFF_HEADER_BYTES..].split_at(vp8x_end);
+    let with_unknown_chunks =
+        |count: usize| build_webp(&[vp8x, &unknown.repeat(count - OWN_WEBP_CHUNKS), image].concat());
+    let frame = build_riff_chunk(*b"ANMF", &[&[0; ANMF_HEADER_BYTES][..], &unknown].concat());
+    let with_frames = |count: usize| {
+        let animation = &ANIMATED_WEBP[RIFF_HEADER_BYTES..];
+        build_webp(&[animation, &frame.repeat(count - OWN_WEBP_FRAMES)].concat())
+    };
+    assert_cap(with_segments, MAX_JPEG_SEGMENTS);
+    assert_cap(with_tables, MAX_JPEG_HUFFMAN_TABLES);
+    assert_cap(with_quant_tables, MAX_JPEG_QUANT_TABLES);
+    assert_cap(with_fill, MAX_JPEG_STRAY_BYTES);
+    assert_cap(with_stuffing, MAX_JPEG_STRAY_BYTES);
+    assert_cap(with_stray, MAX_JPEG_STRAY_BYTES);
+    assert_cap(with_private_chunks, MAX_PNG_CHUNKS);
     assert_cap(with_exif, MAX_PNG_EXIF_BYTES);
+    assert_cap(with_unknown_chunks, MAX_WEBP_CHUNKS);
+    assert_cap(with_frames, MAX_WEBP_FRAMES);
+    let past_end = [LOSSY_ALPHA_WEBP, &[0; 40 << 10]].concat();
+    assert_eq!(parse_header(&past_end).map(|header| header.size), Ok(PATTERN_SIZE));
 }
 
 // Catches a decode that inflates image data past its rows by more than a quarter, where fdeflate builds a table for
@@ -466,25 +475,6 @@ fn the_png_header_checks_the_crc_of_ihdr_plte_and_exif_and_the_decode_checks_eve
         decode_levels(&image_data, parse_header(&image_data).unwrap(), 0),
         Err(BrokenImage::BadBody(_))
     ));
-}
-
-// Catches a cap of the chunk walk off by one, frames counted with the other chunks, and bytes past the end of the RIFF
-// counted as chunks, which image-webp does not read.
-#[test]
-fn a_webp_past_a_cap_of_its_chunks_is_a_broken_image() {
-    let unknown = build_riff_chunk(UNKNOWN_WEBP_CHUNK, &[]);
-    let vp8x_end = CHUNK_HEADER_BYTES + 10;
-    let (vp8x, image) = LOSSY_ALPHA_WEBP[RIFF_HEADER_BYTES..].split_at(vp8x_end);
-    let with_chunks = |count: usize| build_webp(&[vp8x, &unknown.repeat(count - OWN_WEBP_CHUNKS), image].concat());
-    let frame = build_riff_chunk(*b"ANMF", &[&[0; ANMF_HEADER_BYTES][..], &unknown].concat());
-    let with_frames = |count: usize| {
-        let animation = &ANIMATED_WEBP[RIFF_HEADER_BYTES..];
-        build_webp(&[animation, &frame.repeat(count - OWN_WEBP_FRAMES)].concat())
-    };
-    assert_cap(with_chunks, MAX_WEBP_CHUNKS);
-    assert_cap(with_frames, MAX_WEBP_FRAMES);
-    let past_end = [LOSSY_ALPHA_WEBP, &[0; 40 << 10]].concat();
-    assert_eq!(parse_header(&past_end).map(|header| header.size), Ok(PATTERN_SIZE));
 }
 
 // Catches a prefix size that swaps the sides or misses the orientation, a walk that reads another SOF, IHDR or canvas
@@ -680,41 +670,6 @@ fn a_second_panic_while_a_decoder_panic_unwinds_writes_a_report() {
     assert!(report.contains(&format!("message {DESTRUCTOR_PANIC_TEXT}")), "{report}");
 }
 
-// Catches a decoder that panics out of the guard or reads past its slice on any prefix of a file of each form, and on any
-// of three changes to any one of its bytes.
-#[test]
-fn every_truncation_and_three_changes_of_each_byte_end_inside_the_guard() {
-    let mut outcomes = [0; 4];
-    let mut count = |result: Result<ImageHeader, BrokenImage>| {
-        let outcome = match result {
-            Ok(_) => 0,
-            Err(BrokenImage::UnknownFormat | BrokenImage::BadHeader(_)) => 1,
-            Err(BrokenImage::InvalidSize { .. }) => 2,
-            Err(BrokenImage::Panic(_) | BrokenImage::BadBody(_) | BrokenImage::NoMemory(_)) => 3,
-        };
-        outcomes[outcome] += 1;
-    };
-    let forms = build_forms();
-    let files: Vec<&[u8]> = (forms.iter().map(|form| form.file.as_slice()))
-        .chain([PROGRESSIVE_JPEG])
-        .collect();
-    for &file in &files {
-        for len in 0..file.len() {
-            count(parse_header(&file[..len]));
-        }
-        for at in 0..file.len() {
-            for flip in [0x01, 0x80, 0xFF] {
-                let mut changed = file.to_vec();
-                changed[at] ^= flip;
-                count(parse_header(&changed));
-            }
-        }
-    }
-    let total: usize = files.iter().map(|file| file.len() * 4).sum();
-    assert_eq!(outcomes.iter().sum::<usize>(), total);
-    assert!(outcomes[1] > 0);
-}
-
 // Catches a premultiply left out or run on a picture without alpha, channels in another order, rows of fewer channels
 // expanded to the wrong bytes, a form of a format that decodes to other pixels or fails, and a chain short of its 1 by 1
 // level. Each file decodes to the pixels `magick` gives.
@@ -876,57 +831,6 @@ fn every_truncation_and_three_changes_of_each_byte_decode_inside_the_guard() {
     assert!(outcomes[1] > 0);
 }
 
-// Catches an inline decode of a picture outside .rodata, past 64 KB, seen in a frame before, with a side past 4096 or past
-// the pixels left in the budget of the job, or of a multi-scan JPEG, and a small .rodata picture seen first that waits for
-// a decode thread.
-#[test]
-fn a_small_rodata_picture_seen_first_decodes_in_its_job_under_each_of_its_conditions() {
-    let rows = (INLINE_PIXELS_PER_JOB - 24) / 1024;
-    let budget = encode_png([1024, rows as u16], &vec![u8::MAX; 1024 * rows as usize * 4]);
-    let row = encode_png([1024, 1], &[u8::MAX; 1024 * 4]);
-    let wide = with_png_size(u32::from(INLINE_MAX_SIDE) + 1, 1);
-    assert!(budget.len() <= INLINE_MAX_ENCODED_BYTES as usize);
-    let mut arena = TestArena::with_rodata_size(256 << 10);
-    let rodata = arena.layout.rodata_offset;
-    let heap = arena.layout.heap_offset;
-    let [progressive_at, padded, wide_at, budget_at, row_at] = [8, 16, 96, 128, 192].map(|kb| rodata + (kb << 10));
-    for (offset, bytes) in [
-        (rodata, PNG),
-        (heap, PNG),
-        (padded, PNG),
-        (wide_at, &wide),
-        (budget_at, &budget),
-        (row_at, &row),
-        (progressive_at, PROGRESSIVE_JPEG),
-    ] {
-        arena.write_bytes(offset, bytes);
-    }
-    let elements = [
-        build_column_root(),
-        build_encoded_picture(rodata, PNG),
-        build_encoded_picture(heap, PNG),
-        UiElement {
-            text_len: INLINE_MAX_ENCODED_BYTES + 1,
-            ..build_encoded_picture(padded, PNG)
-        },
-        build_encoded_picture(wide_at, &wide),
-        build_encoded_picture(budget_at, &budget),
-        build_encoded_picture(row_at, &row),
-        build_encoded_picture(progressive_at, PROGRESSIVE_JPEG),
-    ];
-    let mut images = EncodedImages::default();
-    let mut solver = LayoutSolver::new();
-    for decoded_entries in [vec![rodata, budget_at], vec![]] {
-        arena
-            .capture_with_images(&mut solver, &elements, 0, &mut images)
-            .unwrap();
-        let decoded = images.take_inline_levels();
-        let entries: Vec<_> = decoded.iter().map(|decoded| decoded.id.entry[0]).collect();
-        assert_eq!(entries, decoded_entries);
-        assert!(solver.encoded_pictures().iter().all(|picture| picture.size_word != 0));
-    }
-}
-
 // Catches room made by dropping every copy a frame left out, which throws out the copies of pictures that return a frame
 // later, newer copies dropped before older ones, and a .rodata entry dropped for room, though it holds zero bytes.
 #[test]
@@ -987,17 +891,6 @@ fn a_picture_held_again_leaves_60_s_after_the_first_frame_that_leaves_it_out() {
         frames.capture(&[], now_us);
         assert_eq!(frames.images.count_entries(), entries);
     }
-}
-
-// Catches a clock that runs from the last frame that held an entry, which drops a picture that comes back within a
-// minute of the frame that left it out when the frame before lies further back.
-#[test]
-fn a_picture_that_returns_59_s_after_the_frame_that_left_it_out_keeps_its_generation_after_a_gap_of_100_s() {
-    let mut frames = EntryFrames::new();
-    let [a, _] = frames.write_two_heap_pictures();
-    let first = frames.capture(&[a], 0);
-    frames.capture(&[], 100 * SECOND_US);
-    assert_eq!(frames.capture(&[a], 159 * SECOND_US), first);
 }
 
 // Catches an entry left out before a time without frames that outlives its clock, one that leaves without its

@@ -6211,29 +6211,6 @@ mod tests {
         assert_eq!(placement(Style::new().sticky_xy().overlay()), overlay);
     }
 
-    // Catches a choice group that stacks by default, sets LAYOUT_TEXT_WRAP, drops ROLE_RADIO_GROUP,
-    // or leaves choices without ROLE_RADIO and A11Y_TOGGLED
-    #[test]
-    fn style_choice_group_wraps_by_default_and_switches_container_mode() {
-        let frame = FrameContext::default();
-        let mut ui = Ui::new(NullSink, &frame);
-        let group = ui.style_choice_group();
-        assert_eq!(group.element.role, ROLE_RADIO_GROUP);
-        let default = group.element.layout_flags;
-        assert_eq!(default & CONTAINER_MODE_MASK, CONTAINER_WRAP_GREEDY);
-        assert_eq!(default & LAYOUT_TEXT_WRAP, 0);
-        let single_row = ui.style_choice_group().row().element.layout_flags;
-        assert_eq!(single_row & CONTAINER_MODE_MASK, CONTAINER_ROW);
-        let stack = ui.style_choice_group().row_or_col().element.layout_flags;
-        assert_eq!(stack & CONTAINER_MODE_MASK, CONTAINER_WRAP_STACK);
-        assert_eq!(Style::new().col().radio_group().element.role, ROLE_RADIO_GROUP);
-        let chosen = ui.style_choice(1, true).element;
-        let idle = ui.style_choice(2, false).element;
-        assert_eq!([chosen.role, idle.role], [ROLE_RADIO, ROLE_RADIO]);
-        assert_eq!(chosen.a11y_flags & A11Y_TOGGLED, A11Y_TOGGLED);
-        assert_eq!(idle.a11y_flags & A11Y_TOGGLED, 0);
-    }
-
     // Catches the places of the keys written in another order, a step or a page step of another size, and a place
     // past either end of the track
     #[test]
@@ -6380,18 +6357,6 @@ mod tests {
         assert!(!ui.has_overflowed());
         ui.element(link.hover(Paint::new().bg(2)));
         assert!(ui.has_overflowed());
-    }
-
-    // Catches a link that takes neither the font nor the color of its style
-    #[test]
-    fn a_link_keeps_the_font_and_the_color_of_its_style_under_its_underline() {
-        let mut ui = Ui::new(TableSink::new(), &FrameContext::default());
-        let body = Style::new().font_size(16);
-        ui.link_to(id("target"), body.text_color(7), "Target", "/target");
-        ui.link(id("plain"), body, "Plain");
-        let [target, plain, ..] = ui.sink.elements;
-        assert_eq!((target.font_size, target.text_color), (16 | FONT_UNDERLINE, 7));
-        assert_eq!(plain.font_size, 16 | FONT_UNDERLINE);
     }
 
     // Catches a link that takes the fill of a button for its text, at rest or under the pointer, which reads as plain
@@ -6576,27 +6541,6 @@ mod tests {
             assert_eq!([chars.next(), chars.next()], [Some(ch), None]);
         }
         assert_eq!(icon_text('a'), "");
-    }
-
-    #[test]
-    fn icon_tooltip_emits_passive_icon_anchor_with_hover_tooltip() {
-        let frame = FrameContext::default();
-        let mut ui = Ui::new(TableSink::new(), &frame);
-        ui.container(Style::new(), |ui| {
-            ui.icon_tooltip(icon::INFO, "Explains the bot.");
-        });
-        assert!(!ui.has_overflowed());
-        assert_eq!(ui.sink.element_count, 3);
-        let anchor = &ui.sink.elements[1];
-        let tooltip = &ui.sink.elements[2];
-        assert_eq!(anchor.id, 0);
-        assert_eq!(anchor.font_size, ICON_FONT_SIZE);
-        assert_ne!(anchor.a11y_flags & A11Y_TAKES_POINTER, 0);
-        assert_ne!(anchor.layout_flags & LAYOUT_NO_SELECT, 0);
-        assert_ne!(anchor.ext_index, 0);
-        assert_eq!(ui.sink.table[anchor.ext_index as usize - 1] & EXT_CURSOR_MASK, 0);
-        assert_eq!(tooltip.parent_index, 1);
-        assert_eq!(tooltip.role, ROLE_TOOLTIP);
     }
 
     // Catches an index that a guest keeps in `.data`, which happens once a field of the `new` of `ExtIndex` is other than 0

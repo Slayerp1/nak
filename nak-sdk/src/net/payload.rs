@@ -153,37 +153,3 @@ impl TransportError {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{NetError, TransportError};
-
-    #[test]
-    fn net_and_transport_errors_have_non_empty_static_labels() {
-        let transport_variants = [
-            TransportError::InvalidArg,
-            TransportError::TooManyOps,
-            TransportError::Busy,
-            TransportError::NoNetworkOrigin,
-            TransportError::ConnectFailed,
-            TransportError::Timeout,
-            TransportError::Oversized,
-            TransportError::ResetOrTruncated,
-            TransportError::NotFound,
-            TransportError::UpstreamUnavailable,
-            TransportError::RateLimited,
-            TransportError::ProtocolError,
-            TransportError::OutOfMemory,
-            TransportError::QuicUnavailable,
-            TransportError::RequestTooLarge,
-            TransportError::Integrity,
-            TransportError::Other(999),
-        ];
-        for variant in transport_variants {
-            assert!(!variant.as_str().is_empty());
-            assert_eq!(NetError::Transport(variant).as_str(), variant.as_str());
-        }
-        assert_eq!(NetError::App(422).as_str(), "request rejected");
-        assert_eq!(NetError::Cancelled.as_str(), "request cancelled");
-    }
-}

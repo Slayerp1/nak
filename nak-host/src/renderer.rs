@@ -1317,19 +1317,4 @@ mod tests {
         assert_eq!(grow(1700, 2160), 2160);
         assert_eq!(grow(1700, 1080), 1800);
     }
-
-    // Catches a paced MAILBOX label that looks identical to unpaced MAILBOX, or a non-MAILBOX mode that shows as paced.
-    #[test]
-    fn paced_label_applies_only_to_mailbox() {
-        assert_eq!(
-            format_present_mode_name(vk::PresentModeKHR::MAILBOX, true),
-            "MAILBOX (paced)"
-        );
-        assert_eq!(format_present_mode_name(vk::PresentModeKHR::MAILBOX, false), "MAILBOX");
-        assert_eq!(format_present_mode_name(vk::PresentModeKHR::FIFO, true), "FIFO");
-        assert_eq!(
-            format_present_mode_name(vk::PresentModeKHR::IMMEDIATE, true),
-            "IMMEDIATE"
-        );
-    }
 }

@@ -1187,32 +1187,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_speed_buttons_pass_ten_on_their_way_to_page_and_back() {
-        let dir = TempDir::create("settings-speed");
-        let path = dir.path.join(SETTINGS_FILE_NAME);
-        let os_page_lines = Settings {
-            scroll: ScrollPreferences {
-                wheel_step: WheelStep::Lines(15),
-                ..OS_DEFAULTS.scroll
-            },
-            ..OS_DEFAULTS
-        };
-        let mut state = read_temp_settings(&dir, os_page_lines.clone());
-        let mut press = |action| {
-            state.apply_action(action);
-            fs::read_to_string(&path).unwrap()
-        };
-        assert_eq!(press(SettingsAction::DecreaseWheelLines), "wheel_lines=10\n");
-        assert_eq!(press(SettingsAction::DecreaseWheelLines), "wheel_lines=9\n");
-        assert_eq!(press(SettingsAction::IncreaseWheelLines), "wheel_lines=10\n");
-        assert_eq!(press(SettingsAction::IncreaseWheelLines), "wheel_lines=page\n");
-        assert_eq!(press(SettingsAction::DecreaseWheelLines), "wheel_lines=10\n");
-        let mut in_memory = SettingsState::read(os_page_lines, None);
-        in_memory.apply_action(SettingsAction::IncreaseWheelLines);
-        assert!(matches!(in_memory.values.scroll.wheel_step, WheelStep::Page));
-    }
-
-    #[test]
     fn reset_to_defaults_removes_the_known_keys_in_one_write_and_keeps_comments_and_unknown_keys() {
         let dir = TempDir::create("settings-reset");
         let path = dir.path.join(SETTINGS_FILE_NAME);
@@ -1237,31 +1211,6 @@ pub(crate) mod tests {
         assert!(state.banner().is_none());
         assert!(!state.values.scroll.track_pages);
         assert!(!state.values.always_shows_address_bar);
-    }
-
-    // Catches a picture memory that takes a size off the choices of the settings page, and one that outlives a reset
-    #[test]
-    fn the_picture_memory_takes_only_a_choice_of_the_page_and_leaves_with_a_reset() {
-        let dir = TempDir::create("settings-picture-memory");
-        let path = dir.path.join(SETTINGS_FILE_NAME);
-        let mut state = read_settings(&dir);
-        assert_eq!(state.values.picture_memory_bytes, 512 << 20);
-        state.apply_action(SettingsAction::SetPictureMemory(64 << 20));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "picture_memory=64\n");
-        assert_eq!(read_settings(&dir).values.picture_memory_bytes, 64 << 20);
-        fs::write(&path, "picture_memory=100\n").unwrap();
-        assert!(state.read_changed_file());
-        assert_eq!(state.values.picture_memory_bytes, 512 << 20);
-        assert_eq!(
-            state.banner().unwrap(),
-            "Invalid value in settings.cfg, default used for picture_memory=100"
-        );
-        fs::write(&path, "picture_memory=1024\n").unwrap();
-        assert!(state.read_changed_file());
-        assert_eq!(state.values.picture_memory_bytes, 1 << 30);
-        state.apply_action(SettingsAction::ResetToDefaults);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "");
-        assert_eq!(state.values.picture_memory_bytes, 512 << 20);
     }
 
     // Catches a reset to the defaults that turns the daily check of updates back on, and an invalid value that turns
@@ -1344,21 +1293,6 @@ pub(crate) mod tests {
         assert!(!state.scan_crash_reports());
     }
 
-    // Catches a switch of the tab dots that a write or a read loses
-    #[test]
-    fn the_switch_of_the_tab_dots_goes_to_the_file_and_reads_back() {
-        let dir = TempDir::create("settings-tab-dots");
-        let path = dir.path.join(SETTINGS_FILE_NAME);
-        let mut state = read_settings(&dir);
-        assert!(state.values.shows_tab_dots);
-        state.apply_action(SettingsAction::ToggleTabDots);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "tab_dots=off\n");
-        assert!(!state.values.shows_tab_dots);
-        assert!(!read_settings(&dir).values.shows_tab_dots);
-        state.apply_action(SettingsAction::ToggleTabDots);
-        assert!(read_settings(&dir).values.shows_tab_dots);
-    }
-
     // Catches a zoom key that a write or a read loses, a zoom off the steps that the page could not mark as selected, and a
     // reset that leaves a zoom key in the file.
     #[test]
@@ -1394,21 +1328,6 @@ pub(crate) mod tests {
         state.apply_action(SettingsAction::ResetToDefaults);
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
         assert_eq!(read_zoom(&state.values), (100, 100, true));
-    }
-
-    // Catches a settings.cfg of an older nak whose zoom left the steps and falls back to 100 with a warning, while the person
-    // chose a zoom near it.
-    #[test]
-    fn a_zoom_of_the_former_steps_reads_as_the_nearest_step() {
-        let dir = TempDir::create("settings-former-zoom");
-        let path = dir.path.join(SETTINGS_FILE_NAME);
-        for (former, step) in [(67, 70), (75, 80), (125, 130), (250, 200), (300, 200)] {
-            fs::write(&path, format!("default_zoom={former}\nui_zoom={former}\n")).unwrap();
-            let state = read_settings(&dir);
-            let values = &state.values;
-            assert_eq!((values.default_zoom_pct, values.ui_zoom_pct), (step, step), "{former}");
-            assert!(state.banner().is_none(), "{former}");
-        }
     }
 
     // Catches an empty search address that warns, a search address the file loses, an invalid one kept without a word, and

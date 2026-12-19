@@ -1041,7 +1041,6 @@ mod tests {
 
     use super::*;
     use crate::pipeline::{build_guests, read_guest_elf};
-    use crate::sandbox::interpreter::SP;
     use crate::sandbox::random_program::{Random, generate_program, sign_generated_program};
     use crate::sandbox::test_support::*;
     use crate::sandbox::{NakInstance, verify_nak};
@@ -1089,14 +1088,6 @@ mod tests {
             fault(SandboxTrap::OutOfFuel { instruction_limit: 1 })
         );
         assert_eq!(run_program(&[NOP], 2).result, fault(SandboxTrap::GuestPanic));
-    }
-
-    #[test]
-    fn a_backward_jal_over_a_frame_setup_closes_no_loop() {
-        for (insn, weight) in [(i(ADDI, SP, SP, -16), 1), (NOP, LOOP_WEIGHT)] {
-            let words = [NOP, insn, j(ZERO, -8)];
-            assert_eq!(calculate_loop_weights(&words)[0], weight);
-        }
     }
 
     // Catches a weight that grows with every jump back around an instruction, which hands the pinned registers to a

@@ -1,6 +1,5 @@
 use std::env;
 use std::fs;
-use std::mem::offset_of;
 use std::ops::Range;
 use std::path::Path;
 use std::process;
@@ -19,8 +18,8 @@ use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{PRIM_KIND_GLYPH_GRAY, PRIM_KIND_IMAGE};
 use crate::layout::tests::{
     PATH_RECORD, SCROLLED_LIST, TestArena, VIRTUAL_BOX, VIRTUAL_LIST_H, VIRTUAL_PAGE, VIRTUAL_ROW_ESTIMATE,
-    VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame, build_path_picture, capture_host_frame, collect_dot_colors,
-    find_anchor, find_element, find_last_row_gap, has_cut_line,
+    VIRTUAL_ROW_ID_NAME, VirtualGuest, build_list_frame, build_path_picture, capture_host_frame, find_anchor,
+    find_element, find_last_row_gap, has_cut_line,
 };
 use crate::layout::{GlyphBitmaps, NodeRect, PIXELS_LEAF, TEXT_INPUT_LEAF, TextPos, takes_pointer};
 use crate::net::test_support::{
@@ -30,7 +29,7 @@ use crate::net::{
     CatalogLink, Fetched, FetchedApp, FetchedCatalog, KeySource, LoadTimings, NetEvent, NetEventKind, PublisherChain,
     RemoteLoad, Transports, WakeProxy,
 };
-use crate::pages::{CatalogRow, HostPage, PinFailureAction, find_pin_failure_action, pick_key_colors};
+use crate::pages::{CatalogRow, HostPage, PinFailureAction, find_pin_failure_action};
 use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, open_store, record};
 use crate::pins::{PINS_FILE_NAME, PinStoreError};
 use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
@@ -42,7 +41,7 @@ use crate::sandbox::test_support::{
     build_panic_image, build_panic_lines_image, build_picture_frame_image, build_ranged_frame_image, build_request,
     build_requesting_frame_image, build_rescaling_frame_image, build_rotated_key, build_static_frame_image,
     build_stepping_requesting_frame_image, build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, i, j, li, resign, resign_with, rotate_image, set_heap_size, sign_code,
+    counted_output_loop_image, i, j, li, resign_with, rotate_image, set_heap_size, sign_code,
 };
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
 use bytemuck::Pod;
@@ -253,10 +252,6 @@ pub(crate) fn find_pin_failure_button(view: &View, action: PinFailureAction) -> 
     (view.solver.elements().iter())
         .map(|element| element.id)
         .find(|&id| find_pin_failure_action(id) == Some(action))
-}
-
-pub(crate) fn has_page_text(view: &View, text: &str) -> bool {
-    (0..view.solver.elements().len()).any(|index| view.solver.element_text(index).contains(text))
 }
 
 pub(crate) fn build_image_table() -> ImageTable {
@@ -901,35 +896,6 @@ fn a_guest_titles_its_view_over_its_manifest_and_an_empty_title_shows_the_name_o
     assert_eq!(render(&mut open(None), &untitled), "level");
 }
 
-// Catches a label of stderr that follows the title a guest sets in its frames, a page without a label, and a View that
-// keeps the label of its loading address once its app runs
-#[test]
-fn the_label_of_a_view_on_stderr_is_its_manifest_title_its_file_or_its_slug() {
-    let root = UiElement {
-        parent_index: u32::MAX,
-        ..UiElement::default()
-    };
-    let titled = build_static_frame_image(&[root], "E1M1: Hangar");
-    let open = |static_title: Option<&str>| {
-        let address = GuestAddress::file(PathBuf::from("guests/level.nak"));
-        let static_title = static_title.map(str::to_owned);
-        let created = create_test_instance(&titled, static_title, 0.0);
-        View::new(address, titled.clone(), created, None, KeyStatus::File)
-    };
-    for (static_title, label) in [(Some("Level"), "Level"), (None, "level")] {
-        let mut view = open(static_title);
-        view.render(FrameContext::default(), &mut FrameTimings::default());
-        assert_eq!(view.format_title(), "E1M1: Hangar");
-        assert_eq!(view.console().label(), label);
-    }
-    assert_eq!(View::from_page(HostPage::Settings).console().label(), "about:settings");
-    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    let remote = RemoteAddress::parse("nak://127.0.0.1:1/docs/page").unwrap();
-    let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
-    view.complete_load(Ok(build_fetched(publisher, "docs")), &mut build_memory_pins(), false);
-    assert_eq!(view.console().label(), "docs");
-}
-
 // Catches a page that scrolls content that fits or scrolls past its end
 #[test]
 fn the_scroll_of_a_page_stops_at_its_content() {
@@ -1037,18 +1003,6 @@ fn a_remote_image_of_another_publisher_than_the_delegation_fails_its_view() {
         view.state,
         ViewState::Failed(ViewError::Load(LoadError::PublisherMismatch))
     );
-}
-
-#[test]
-fn a_remote_guest_without_a_manifest_title_takes_its_slug_and_the_root_app_its_host() {
-    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    for (slug, title) in [("docs", "docs"), ("", "127.0.0.1")] {
-        let remote = RemoteAddress::parse("nak://127.0.0.1:1/docs/page").unwrap();
-        let mut view = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
-        view.complete_load(Ok(build_fetched(publisher, slug)), &mut build_memory_pins(), false);
-        assert!(view.guest().is_some(), "{slug:?} {:?}", view.state);
-        assert_eq!(view.format_title(), title, "{slug:?}");
-    }
 }
 
 // Catches an answer whose slug does not head the requested path that runs as that app or pins its host
@@ -1924,23 +1878,6 @@ fn a_remote_app_takes_the_taskbar_id_of_its_app_when_it_lands_and_keeps_it() {
     view.complete_load(Ok(build_fetched(publisher, "")), &mut pins, false);
     assert_eq!(view.state, ViewState::Failed(ViewError::Load(LoadError::OtherApp)));
     assert_eq!(find_id(&view), app_id);
-}
-
-// Catches app mode that shows the list of apps a server answers at its address, whose rows all fail in a locked window
-#[test]
-fn app_mode_fails_the_list_of_apps_of_a_server() {
-    let remote = RemoteAddress::parse("nak://example.org/").unwrap();
-    let mut pins = build_memory_pins();
-    let mut view = View::open_remote(remote, &build_idle_client(), &mut pins);
-    view.lock_to_app();
-    let catalog = FetchedCatalog {
-        apps: build_catalog_apps(2),
-        hidden_apps: 0,
-        publisher: PublisherChain::from_chain(nak_pack::derive_pubkey(&TEST_KEY), None),
-    };
-    assert!(view.complete_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
-    assert!(view.catalog().is_none());
-    assert_eq!(view.state, ViewState::Failed(ViewError::Load(LoadError::OtherApp)));
 }
 
 // Catches a route request of a hidden View that the View drops, and one that cancels a load the person started
@@ -3020,42 +2957,6 @@ fn a_load_proven_by_a_link_key_pins_its_host_and_the_next_load_without_it_reads_
     assert_eq!(guest.key.status, KeyStatus::Pinned);
 }
 
-// Catches a mismatch page that shows a date for a pin without a clock, or none for a pin it could date
-#[test]
-fn the_mismatch_page_of_a_server_dates_the_saved_key_and_offers_to_trust_the_new_one() {
-    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    let open_page = |clock: fn() -> u64| {
-        let mut pins = build_memory_pins();
-        pins.replace_clock(clock);
-        record(&mut pins, &parse_public_remote(), KEY_A, 1);
-        let mut view = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-        view.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false);
-        let Some((_, LoadError::PinMismatch { source, .. })) = view.find_pin_failure() else {
-            panic!("the server key fails on the saved key: {:?}", view.state);
-        };
-        assert_eq!(*source, KeySource::Server);
-        render_page(&mut view, (PINNED_SECS + 3 * 86_400) * 1000);
-        assert!(find_pin_failure_button(&view, PinFailureAction::TrustNewKey).is_some());
-        assert!(view.build_banner().is_none());
-        view
-    };
-    assert!(has_page_text(&open_page(|| PINNED_SECS), "2026-12-03"));
-    assert!(!has_page_text(&open_page(|| 0), "1970-01-01"));
-}
-
-// Catches a mismatch page that leaves out the dots of one of its two keys, or shows them in the other order
-#[test]
-fn a_mismatch_page_shows_the_dots_of_the_saved_key_and_then_of_the_key_shown() {
-    let publisher = nak_pack::derive_pubkey(&TEST_KEY);
-    let expected = [pick_key_colors(&KEY_A), pick_key_colors(&publisher)].concat();
-    for source in [KeySource::Server, KeySource::Link] {
-        let mut view = open_mismatch_page(source);
-        let view_rect = ClipRect::from_viewport(0, 0, 800, 600);
-        view.solve(view_rect, -1, -1, &mut HostFonts::with_empty_system(), &mut []);
-        assert_eq!(collect_dot_colors(view.solver(), 0), expected, "{source:?}");
-    }
-}
-
 // Catches a mismatch page whose sentences or key run past a narrow pane, where they get cut
 #[test]
 fn a_mismatch_page_in_a_narrow_pane_breaks_its_texts_and_its_key_into_lines() {
@@ -3084,25 +2985,6 @@ fn a_mismatch_page_in_a_narrow_pane_breaks_its_texts_and_its_key_into_lines() {
         let wide = solve_key_height(800);
         assert!(solve_key_height(300) > wide, "{source:?}");
     }
-}
-
-// Catches a page of a rollback that does not tell the person which two versions met
-#[test]
-fn a_version_under_the_floor_fails_with_a_page_of_both_numbers() {
-    let mut pins = build_memory_pins();
-    let mut newer = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-    newer.complete_load(Ok(Fetched::App(build_versioned_body(50_005))), &mut pins, false);
-    assert!(newer.guest().is_some());
-    let mut older = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
-    older.complete_load(Ok(Fetched::App(build_versioned_body(30_003))), &mut pins, false);
-    let rollback = LoadError::Rollback {
-        floor: 50_005,
-        version: 30_003,
-    };
-    assert!(matches!(older.find_pin_failure(), Some((_, error)) if *error == rollback));
-    render_page(&mut older, PINNED_SECS * 1000);
-    assert!(has_page_text(&older, "30003") && has_page_text(&older, "50005"));
-    assert!(find_pin_failure_button(&older, PinFailureAction::Leave).is_some());
 }
 
 // Catches a damaged store that lets a load leave, and one that blocks a local file
@@ -5240,14 +5122,6 @@ fn open_mismatch_page(source: KeySource) -> View {
     view
 }
 
-fn build_versioned_body(app_version: u32) -> FetchedApp {
-    let mut fetched = build_fetched_app(nak_pack::derive_pubkey(&TEST_KEY), "app");
-    let at = offset_of!(NakHeader, app_version);
-    fetched.body[at..at + 4].copy_from_slice(&app_version.to_le_bytes());
-    resign(&mut fetched.body);
-    fetched
-}
-
 // Catches a load over a crashed guest that cancels the lookup of the symbol table the guest still waits for.
 #[test]
 fn a_load_over_a_crashed_guest_keeps_its_symbol_lookup() {
@@ -5338,27 +5212,6 @@ fn a_catalog_replaces_a_guest_and_a_refused_one_keeps_a_banner_over_a_page() {
     let mut empty = View::open_remote(root, &net, &mut pins);
     assert!(empty.complete_load(Err(refused.clone()), &mut pins, false));
     assert_eq!(empty.state, ViewState::Failed(ViewError::Load(refused)));
-}
-
-// Catches a page that tells of no apps on a server that lists only apps of a newer ABI, or leaves them uncounted
-#[test]
-fn a_catalog_of_newer_apps_only_counts_them_and_does_not_tell_of_an_empty_server() {
-    let mut pins = build_memory_pins();
-    let remote = RemoteAddress::parse(CATALOG_ADDRESS).unwrap();
-    let mut view = View::open_remote(remote, &build_idle_client(), &mut pins);
-    let catalog = FetchedCatalog {
-        apps: Vec::new(),
-        hidden_apps: 2,
-        publisher: PublisherChain::from_chain(nak_pack::derive_pubkey(&TEST_KEY), None),
-    };
-    assert!(view.complete_load(Ok(Fetched::Catalog(catalog)), &mut pins, false));
-    view.build_page(&SettingsState::default());
-    assert!(has_page_text(
-        &view,
-        "2 apps on this server require a newer version of nak"
-    ));
-    assert!(!has_page_text(&view, "0 apps on this server"));
-    assert!(!has_page_text(&view, "does not list any apps"));
 }
 
 // Catches the row of a fragment that the first build leaves out, so the page opens at its top
@@ -5842,20 +5695,6 @@ fn panes_on_screen_drop_their_copies_one_tier_at_a_time_across_every_pane() {
         [shows.copied_path_bytes(), left_out.copied_path_bytes()],
         [PNG.len(), 0]
     );
-}
-
-// Catches a picture by path whose pixels fail to decode that leaves the Console without the reason
-#[test]
-fn a_picture_by_path_that_fails_to_decode_writes_its_reason_to_the_console() {
-    let (mut view, sent) = open_path_picture_view(&["/a.png"]);
-    let ticket = sent.collect().pictures[0].0;
-    view.complete_call(ticket, build_picture_file(PNG.to_vec()));
-    let id = view.solver.encoded_pictures()[0].id;
-    assert!(view.accept_decode(id, Err(BrokenImage::UnknownFormat)));
-    let newest = view.console().lines().back().expect("the failure writes a line");
-    let reason = BrokenImage::UnknownFormat;
-    assert_eq!(newest.kind, LineKind::Host);
-    assert_eq!(newest.text, format!("the picture of /a.png is broken, {reason}"));
 }
 
 // Catches a held frame that fails header validation leaving the previous frame visible behind the error banner

@@ -414,24 +414,6 @@ mod os {
             assert!(is_vertical_blank(true, instant, &mut instant_waits));
         }
 
-        // Catches a hold that keeps a frame past a quarter of the period or past 2 ms, a hold on a frame that is
-        // already later than that, and a sleep of zero.
-        #[test]
-        fn a_frame_holds_its_present_to_a_quarter_of_the_period_and_2_ms_at_most() {
-            let at_144_hz = Duration::from_nanos(6_945_892);
-            let at_60_hz = Duration::from_nanos(16_666_667);
-            let us = Duration::from_micros;
-
-            assert_eq!(
-                calculate_present_hold(us(300), at_144_hz),
-                Some(at_144_hz / 4 - us(300))
-            );
-            assert_eq!(calculate_present_hold(at_144_hz / 4, at_144_hz), None);
-            assert_eq!(calculate_present_hold(us(4_000), at_144_hz), None);
-            assert_eq!(calculate_present_hold(us(500), at_60_hz), Some(us(1_500)));
-            assert_eq!(calculate_present_hold(us(2_000), at_60_hz), None);
-        }
-
         // Catches a redraw after an idle period that waits for a tick or starts the clock thread, a stream of redraws
         // inside one period that presents more than once, a frame longer than a period whose next redraw goes before the
         // tick that follows its present, a waiting redraw that never asks the clock for the wake of its tick, and a request

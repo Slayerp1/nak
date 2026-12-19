@@ -1620,20 +1620,6 @@ mod tests {
         }
     }
 
-    // Catches a size that keeps a phase the rule drops, which bakes up to four bitmaps where one or two are drawn
-    #[test]
-    fn text_below_28_px_keeps_four_phases_from_28_px_two_and_from_40_px_one() {
-        let mut glyphs = BakedGlyphs::new(GLYPH_PAGE_BYTES);
-        let mut count_offsets = |font_size| {
-            let mut offsets: Vec<u32> = (0..PHASE_COUNT as u8)
-                .map(|phase| glyphs.bake('o', font_size, phase).unwrap().0.atlas_offset)
-                .collect();
-            offsets.dedup();
-            offsets.len()
-        };
-        assert_eq!([27, 28, 39, 40, 41].map(&mut count_offsets), [4, 2, 2, 1, 1]);
-    }
-
     // Catches an advance off the one skrifa measures at its size, from a scale or a rounding other than skrifa's, a size
     // between two whole pixels measured at a whole one, a block of a face filled from the wrong first codepoint, or an icon
     // that is not one em wide

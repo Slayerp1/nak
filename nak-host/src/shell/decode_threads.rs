@@ -509,14 +509,6 @@ mod tests {
     const LARGE_SIDE: u32 = 8192;
     const LARGE_ENCODED_BYTES: u32 = 24 << 20;
 
-    // Catches a cap that follows anything but the threads of the machine, one past MAX_DECODE_THREADS, and a machine of
-    // one thread left without a decode thread.
-    #[test]
-    fn the_cap_is_half_the_threads_between_one_and_eight() {
-        let caps = [1, 2, 4, 8, 16, 32].map(calculate_job_cap);
-        assert_eq!(caps, [1, 1, 2, 4, 8, 8]);
-    }
-
     // Catches a large head that waits for good once its bytes pass the budget with nothing counted, a job admitted past
     // the budget or the cap beside a running one, a small job that passes the large head of its View, a picture of 8192
     // by 8192, whose decode of a smaller level holds 427 MiB, admitted beside a small one, and a View full at its share

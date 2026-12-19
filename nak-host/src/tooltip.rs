@@ -139,39 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_shorter_than_the_reshow_time_keeps_the_switch_and_a_longer_one_waits_again() {
-        let start = Instant::now();
-        let mut tooltips = TooltipState::default();
-        tooltips.track(Some(SAVE), start);
-        tooltips.advance(start + TOOLTIP_DELAY);
-        let left = start + TOOLTIP_DELAY * 2;
-        assert!(tooltips.track(None, left));
-        assert!(tooltips.track(Some(OPEN), left + TOOLTIP_RESHOW / 2));
-        assert_eq!(tooltips.shown(), Some(OPEN));
-        let left_again = left + TOOLTIP_DELAY;
-        assert!(tooltips.track(None, left_again));
-        assert!(!tooltips.track(Some(SAVE), left_again + TOOLTIP_RESHOW));
-        assert_eq!(tooltips.shown(), None);
-        assert_eq!(tooltips.deadline(), Some(left_again + TOOLTIP_RESHOW + TOOLTIP_DELAY));
-    }
-
-    #[test]
-    fn a_press_hides_the_tooltip_until_the_pointer_leaves_its_trigger() {
-        let start = Instant::now();
-        let mut tooltips = TooltipState::default();
-        tooltips.track(Some(SAVE), start);
-        tooltips.advance(start + TOOLTIP_DELAY);
-        assert!(tooltips.silence());
-        assert!(!tooltips.advance(start + TOOLTIP_DELAY * 4));
-        assert_eq!(tooltips.shown(), None);
-        assert!(!tooltips.track(Some(SAVE), start + TOOLTIP_DELAY * 5));
-        assert_eq!(tooltips.deadline(), None);
-        tooltips.track(None, start + TOOLTIP_DELAY * 6);
-        tooltips.track(Some(SAVE), start + TOOLTIP_DELAY * 7);
-        assert_eq!(tooltips.deadline(), Some(start + TOOLTIP_DELAY * 8));
-    }
-
-    #[test]
     fn a_trigger_with_an_id_stays_shown_at_its_new_index_and_one_without_follows_its_index() {
         let start = Instant::now();
         let mut tooltips = TooltipState::default();

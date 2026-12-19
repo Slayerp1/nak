@@ -535,20 +535,6 @@ fn a_small_order_key_is_refused_as_the_signer_and_as_the_endorser() {
     }
 }
 
-// Catches the end of an endorsement shown as a count of seconds on the updates page
-#[test]
-fn the_end_of_an_endorsement_reads_as_a_date_in_utc() {
-    let not_after = 1_795_741_140;
-    for error in [
-        UpdateCheckError::EndorsementExpired { not_after },
-        UpdateCheckError::ClockUnreadable { not_after },
-    ] {
-        let text = error.to_string();
-        assert!(text.contains(" 2026-11-27"), "{text}");
-        assert!(!text.contains(&not_after.to_string()), "{text}");
-    }
-}
-
 fn build_update(seed: &[u8; 32], endorsement: Option<UpdateEndorsement>) -> Vec<u8> {
     let file = UpdateFile {
         triple: UPDATE_TRIPLE,

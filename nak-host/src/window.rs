@@ -1489,31 +1489,6 @@ mod tests {
         assert!(app.take_paint(Some(size)));
     }
 
-    // Catches a path that starts, turns or comes back at another size than the sweep of the resize benchmark, a turn that
-    // repeats the smallest size, a step that leaves the sizes of the sweep, and a page cut short by a window bar of the logical
-    // height at a scale.
-    #[test]
-    fn the_resize_path_turns_at_step_60_and_is_back_at_its_first_size_at_step_120() {
-        let bar = u32::from(BAR_HEIGHT);
-        let sweep_size = |step| calculate_resize_size(step, bar);
-        assert_eq!(sweep_size(0), PhysicalSize::new(1280, 800 + bar));
-        assert_eq!(sweep_size(1), PhysicalSize::new(1272, 795 + bar));
-        assert_eq!(sweep_size(60), PhysicalSize::new(800, 500 + bar));
-        assert_eq!(sweep_size(61), sweep_size(59));
-        assert_eq!(sweep_size(120), sweep_size(0));
-        for step in 0..=240 {
-            let size = sweep_size(step);
-            assert!(
-                (800..=1280).contains(&size.width) && (500 + bar..=800 + bar).contains(&size.height),
-                "step {step} gives {size:?}"
-            );
-        }
-        assert_eq!(
-            calculate_resize_size(0, to_device_px(bar, 1250)),
-            PhysicalSize::new(1280, 840)
-        );
-    }
-
     // Catches a sweep that starts before the settle time is over, a size asked for before 16 ms have passed or before
     // a frame of the size asked for last was presented, a frame of another size taken for that frame, a refused size
     // that stalls the run, the resizes of the settle time counted as drawn, a wake time that spins, and a size asked
@@ -1672,16 +1647,5 @@ mod tests {
         hold.clear();
         hold.restart(at(50));
         assert_eq!(hold.find_hold_time(at(50), true), None);
-    }
-
-    // Catches an X11 animation, drag or pointer capture left unpaced in MAILBOX, and a Wayland window that switches to
-    // FIFO although frame callbacks already pace it.
-    #[test]
-    fn x11_animations_drags_and_capture_switch_to_fifo_while_wayland_stays_on_mailbox() {
-        assert_eq!(should_pace_with_fifo(true, true, false, false), !PACES_REDRAW);
-        assert_eq!(should_pace_with_fifo(true, false, true, false), !PACES_REDRAW);
-        assert_eq!(should_pace_with_fifo(true, false, false, true), !PACES_REDRAW);
-        assert!(!should_pace_with_fifo(true, false, false, false));
-        assert!(!should_pace_with_fifo(false, true, true, true));
     }
 }

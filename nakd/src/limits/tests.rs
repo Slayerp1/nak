@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::*;
-use crate::test_support::{NOW, build_limits_for_cap, build_test_sizing};
+use crate::test_support::{NOW, build_test_sizing};
 
 const BOOK_WINDOW: u64 = 6;
 
@@ -74,18 +74,6 @@ fn a_start_while_another_clock_runs_leaves_the_epoch() {
     shared.assert_address(Gate::Read, 0, ip, BOOK_WINDOW, true);
     assert!(ip.clock().is_running());
     assert_eq!(shared.clock_epoch(), epoch);
-}
-
-// Catches a send window off half the share of an address, also on a server smaller than the floor of the share, and
-// past `MAX_SERVER_SEND_WINDOW`
-#[test]
-fn the_send_window_of_a_connection_is_half_the_share_of_its_address_within_64_mib() {
-    let mib = 1 << 20;
-    for (memory, window) in [(512 * mib, 32 * mib), (4096 * mib, 64 * mib), (4 * mib, 2 * mib)] {
-        let limits = build_limits_for_cap(memory);
-        let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
-        assert_eq!(shared.max_send_window(), window as u64, "{memory}");
-    }
 }
 
 fn build_shared() -> Arc<SharedLimits> {

@@ -25,6 +25,7 @@
 - A bare `name.md` or `name.markdown` typed in the address bar is refused with instructions to use `./name.md` or `nak://name.md`, and Reload preserves scroll offsets
 - Cut-text tooltips now render in the colors of the app
 - A frame of an app now starts with `Palette::GRAY` in dark mode and `Palette::LIGHT` in light mode, so an app without its own palette turns light under the `Light` theme of `nak`
+- `ui.toggle` draws its off track in a mid gray with the same knob as its on state, and `ui.checkbox` and `ui.radio` draw their off state as a `bg` box with a 1 px mid gray border
 
 ### Fixed
 

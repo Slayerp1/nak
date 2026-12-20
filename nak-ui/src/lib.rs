@@ -292,7 +292,11 @@ const SURFACE_PAINT: usize = 1;
 const TOGGLE_ON_PAINT: usize = 2;
 const TOGGLE_OFF_PAINT: usize = 3;
 const LINK_PAINT: usize = 4;
-const COMPONENT_PAINTS: usize = 5;
+const BOX_OFF_PAINT: usize = 5;
+const COMPONENT_PAINTS: usize = 6;
+// The gray of a switch that is off, `text_muted` at this alpha over `bg`, at rest and under the pointer
+const SWITCH_OFF_ALPHA: u8 = 0xAD;
+const SWITCH_OFF_HOVER_ALPHA: u8 = 0xD6;
 const PAINT_FIELDS: u32 = EXT_PAINT_BG
     | EXT_PAINT_BORDER_COLOR
     | EXT_PAINT_TEXT_COLOR
@@ -1826,7 +1830,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     fn emit_toggle(&mut self, id: u64, label: WrittenText, on: bool) {
-        let paint = self.declare_switch_paint(id, on);
+        let paint = self.declare_switch_paint(id, on, true);
         self.container(paint.row.with_role(ROLE_SWITCH), |ui| {
             let track = Style::new()
                 .w(TOGGLE_WIDTH)
@@ -1852,7 +1856,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     fn emit_checkbox(&mut self, id: u64, label: WrittenText, checked: bool) {
-        let paint = self.declare_switch_paint(id, checked);
+        let paint = self.declare_switch_paint(id, checked, false);
         self.container(paint.row.with_role(ROLE_CHECKBOX), |ui| {
             let check_box = Style::new()
                 .row()
@@ -1862,6 +1866,7 @@ impl<S: ElementSink> Ui<S> {
                 .h(CHECKBOX_SIZE)
                 .radius(CHECKBOX_RADIUS)
                 .bg(paint.fill)
+                .border(paint.mark, paint.border_px)
                 .ext(paint.ext_index);
             ui.container(check_box, |ui| {
                 if checked {
@@ -1876,7 +1881,7 @@ impl<S: ElementSink> Ui<S> {
     }
 
     #[inline(always)]
-    fn declare_switch_paint(&mut self, id: u64, on: bool) -> SwitchPaint {
+    fn declare_switch_paint(&mut self, id: u64, on: bool, is_track: bool) -> SwitchPaint {
         let palette = self.palette;
         let (row_id, row_ext_index, ext_index, [fill, mark, label]) = if id == DISABLED_ID {
             let cursor_ext_index = self.declare_disabled_cursor();
@@ -1884,11 +1889,15 @@ impl<S: ElementSink> Ui<S> {
                 DISABLED_ID,
                 cursor_ext_index,
                 0,
-                pick_disabled_toggle_colors(palette, on),
+                pick_disabled_toggle_colors(palette, on, is_track),
             )
         } else {
-            let [fill, mark, hover_bg, active_bg] = pick_toggle_colors(palette, on);
-            let slot = if on { TOGGLE_ON_PAINT } else { TOGGLE_OFF_PAINT };
+            let [fill, mark, hover_bg, active_bg] = pick_toggle_colors(palette, on, is_track);
+            let slot = match (on, is_track) {
+                (true, _) => TOGGLE_ON_PAINT,
+                (false, true) => TOGGLE_OFF_PAINT,
+                (false, false) => BOX_OFF_PAINT,
+            };
             let hover = Paint::new().bg(hover_bg);
             let ext_index = self.declare_component_paint(slot, hover, Paint::new().bg(active_bg));
             (id, 0, ext_index, [fill, mark, palette.text])
@@ -1908,11 +1917,12 @@ impl<S: ElementSink> Ui<S> {
             fill,
             mark,
             label,
+            border_px: (!on && !is_track) as u8,
         }
     }
 
     fn emit_radio(&mut self, id: u64, label: WrittenText, selected: bool) {
-        let paint = self.declare_switch_paint(id, selected);
+        let paint = self.declare_switch_paint(id, selected, false);
         self.container(paint.row.with_role(ROLE_RADIO), |ui| {
             let circle = Style::new()
                 .row()
@@ -1922,6 +1932,7 @@ impl<S: ElementSink> Ui<S> {
                 .h(RADIO_SIZE)
                 .radius(RADIO_SIZE / 2)
                 .bg(paint.fill)
+                .border(paint.mark, paint.border_px)
                 .ext(paint.ext_index);
             ui.container(circle, |ui| {
                 if selected {
@@ -5253,8 +5264,8 @@ struct ValidRange {
     end: u32,
 }
 
-/// The row, the colors and the hover record of a toggle or a checkbox in one state, `fill` for the track or the box
-/// and `mark` for the knob or the check mark.
+/// The row, the colors and the hover record of a toggle, a checkbox or a radio in one state, `fill` for the track or the
+/// box and `mark` for the knob, the check mark or the dot. A box that is off draws a border of `border_px` in `mark`.
 #[rustfmt::skip]
 #[derive(Copy, Clone)]
 struct SwitchPaint {
@@ -5263,6 +5274,7 @@ struct SwitchPaint {
     fill      : u32,
     mark      : u32,
     label     : u32,
+    border_px : u8,
 }
 
 /// The record of the last style a picture by path took in a frame, as the `ext_index` of the style and of its record
@@ -5574,7 +5586,11 @@ const fn add_permille(current: u16, step: u16) -> u16 {
     }
 }
 
-const fn pick_toggle_colors(palette: &Palette, on: bool) -> [u32; 4] {
+// @PERF Stays out of line. Inlined, another choice of colors here moved the frame of the dashboard with 10,000 cards
+// from 4.07 M to 4.44 M instructions
+#[inline(never)]
+const fn pick_toggle_colors(palette: &Palette, on: bool, is_track: bool) -> [u32; 4] {
+    let off = blend_opaque(palette.bg, palette.text_muted, SWITCH_OFF_ALPHA);
     if on {
         [
             palette.primary,
@@ -5582,18 +5598,16 @@ const fn pick_toggle_colors(palette: &Palette, on: bool) -> [u32; 4] {
             palette.primary_hover,
             palette.primary_active,
         ]
+    } else if is_track {
+        let hover = blend_opaque(palette.bg, palette.text_muted, SWITCH_OFF_HOVER_ALPHA);
+        [off, palette.on_primary, hover, palette.text_muted]
     } else {
-        [
-            palette.surface_hover,
-            palette.text,
-            palette.surface_active,
-            palette.border,
-        ]
+        [palette.bg, off, palette.surface_hover, palette.surface_active]
     }
 }
 
-const fn pick_disabled_toggle_colors(palette: &Palette, on: bool) -> [u32; 3] {
-    let [track_bg, knob_bg, _, _] = pick_toggle_colors(palette, on);
+const fn pick_disabled_toggle_colors(palette: &Palette, on: bool, is_track: bool) -> [u32; 3] {
+    let [track_bg, knob_bg, _, _] = pick_toggle_colors(palette, on, is_track);
     [
         with_alpha(track_bg, DISABLED_ALPHA),
         with_alpha(knob_bg, DISABLED_ALPHA),

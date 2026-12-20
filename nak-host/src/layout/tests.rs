@@ -5451,13 +5451,14 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_palette_it_was_built
         let on_element = calculate_center(&solver, index);
         find_box(&solve_painted(&mut solver, on_element, 0), rect).bg_color
     });
+    let [primary_hover, on_hover, off_hover, other_hover] = hover_bgs;
     let expected = [
         palette.primary_hover,
         palette.primary_hover,
-        palette.surface_active,
         OTHER_PALETTE.primary_hover,
     ];
-    assert_eq!(hover_bgs, expected);
+    assert_eq!([primary_hover, on_hover, other_hover], expected);
+    assert!(off_hover != on_hover && off_hover != solver.elements()[track_off].bg_color);
 }
 
 // Catches a button or a toggle with DISABLED_ID that names a record, keeps the colors of the enabled control or

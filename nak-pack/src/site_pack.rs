@@ -1,5 +1,5 @@
 //! Packs a Markdown file or a folder of pages into one signed `.nak` file holding the viewer and every file linked
-//! from its pages. Links resolve with the same modules included by `guests/viewer`.
+//! from its pages. Links resolve with `nak-markdown`, shared with `guests/viewer` and `nak-host`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -13,6 +13,9 @@ use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
 use nak_abi::nak_file::{MAX_TITLE_BYTES, is_forbidden_metadata_char};
 use nak_abi::route::{split_route, write_encoded_file_path};
+use nak_markdown::html::{Name, Token, decode, read_tokens};
+use nak_markdown::links::{find_page_path, write_target};
+use nak_markdown::markdown::{OPTIONS, skip_front_matter};
 use nak_pack::asset_index::index_assets;
 use nak_pack::pages::{
     MAX_PAGES, MENU_FILE_NAME, OMITTED_PAGES_ROW, build_menu, build_page_list, is_document_path, read_document_title,
@@ -24,24 +27,6 @@ use crate::{
     Pack, build_index_path, build_sym_path, check_out_path, read_publisher_key, refuse_key_bytes, remove_earlier_file,
     write_one_file,
 };
-use html::{Name, Token, decode, read_tokens};
-use links::{find_page_path, write_target};
-use markdown::{OPTIONS, skip_front_matter};
-
-#[allow(
-    clippy::indexing_slicing,
-    dead_code,
-    reason = "the viewer uses all of it, and its tests cover the slices"
-)]
-mod html;
-#[allow(
-    clippy::indexing_slicing,
-    dead_code,
-    reason = "the viewer uses all of it, and its tests cover the slices"
-)]
-mod links;
-#[allow(clippy::indexing_slicing, reason = "the lines of the source add up to the slice")]
-mod markdown;
 
 const HOME_ROUTE: &str = "/";
 const MENU_ROUTE: &str = "/SUMMARY.md";

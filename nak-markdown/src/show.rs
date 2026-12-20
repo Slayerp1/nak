@@ -3,8 +3,8 @@
 use core::iter;
 use core::ops::Range;
 
-use nak_sdk::net::{NetError, TransportError};
-use nak_sdk::{Paint, Palette, Role, Style, Ui, Variant, icon, item_id};
+use nak_abi::icon;
+use nak_ui::{ElementSink, Paint, Palette, Role, Style, Ui, Variant, item_id};
 
 use crate::page::{
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_MASK, ALIGN_RIGHT, BOLD, CODE, ITALIC, Kind, LIST_LOOSE, LIST_NUMBERED, Node, Page,
@@ -45,13 +45,19 @@ const PLAIN: RunStyle = RunStyle {
 };
 
 /// `bar_height` is the height of the bar at the top of the window, where the head of a table stops.
-pub fn show_page(ui: &mut Ui, page: &Page, source: &str, toggles: &Toggles, bar_height: u32) {
+pub fn show_page<'p, S: ElementSink>(
+    ui: &mut Ui<'p, S>,
+    page: &Page,
+    source: &str,
+    toggles: &Toggles,
+    bar_height: u32,
+) {
     let mut elements = PageElements::new(ui, page, source, toggles);
     elements.bar_height = bar_height;
-    elements.show_blocks(ui, 0..page.nodes.len() as u32, 0);
+    elements.show(ui);
 }
 
-pub fn show_plain_text(ui: &mut Ui, text: &str) {
+pub fn show_plain_text<S: ElementSink>(ui: &mut Ui<'_, S>, text: &str) {
     let text = strip_line_end(text);
     let has_line_gaps = fits_line_gaps(text);
     let gap = if has_line_gaps { CODE_LINE_GAP } else { 0 };
@@ -65,23 +71,7 @@ pub fn show_plain_text(ui: &mut Ui, text: &str) {
     });
 }
 
-pub fn show_error(ui: &mut Ui, error: Option<NetError>) {
-    match error {
-        Some(NetError::Transport(TransportError::NotFound)) => {
-            show_message(ui, "This file does not exist, or nak cannot open it.");
-        }
-        Some(NetError::Transport(TransportError::Oversized)) => {
-            show_message(ui, "This file is too large. nak shows text files up to 16 MB.");
-        }
-        Some(error) => {
-            show_message(ui, "This file could not be opened.");
-            show_message(ui, error.as_str());
-        }
-        None => {}
-    }
-}
-
-pub fn show_message(ui: &mut Ui, text: &'static str) {
+pub fn show_message<S: ElementSink>(ui: &mut Ui<'_, S>, text: &'static str) {
     ui.text(TEXT.wrap(), text);
 }
 
@@ -99,17 +89,18 @@ struct RunStyle {
 }
 
 #[rustfmt::skip]
-pub struct PageElements<'a> {
-    page       : &'a Page,
-    source     : &'a str,
-    toggles    : &'a Toggles,
-    palette    : &'static Palette,
-    link       : Style,
-    bar_height : u32,
+pub struct PageElements<'a, 'p> {
+    page           : &'a Page,
+    source         : &'a str,
+    toggles        : &'a Toggles,
+    palette        : &'p Palette,
+    link           : Style,
+    bar_height     : u32,
+    shows_pictures : bool,
 }
 
-impl<'a> PageElements<'a> {
-    pub fn new(ui: &mut Ui, page: &'a Page, source: &'a str, toggles: &'a Toggles) -> Self {
+impl<'a, 'p> PageElements<'a, 'p> {
+    pub fn new<S: ElementSink>(ui: &mut Ui<'p, S>, page: &'a Page, source: &'a str, toggles: &'a Toggles) -> Self {
         let palette = ui.palette;
         let link = Style::new()
             .text_color(palette.accent)
@@ -121,10 +112,20 @@ impl<'a> PageElements<'a> {
             palette,
             link: ui.bake(link),
             bar_height: 0,
+            shows_pictures: true,
         }
     }
 
-    pub fn show_label(&self, ui: &mut Ui, size: u16, marks: u8, color: u32, range: Range<u32>) {
+    pub fn without_pictures(mut self) -> Self {
+        self.shows_pictures = false;
+        self
+    }
+
+    pub fn show(&self, ui: &mut Ui<'p, impl ElementSink>) {
+        self.show_blocks(ui, 0..self.page.nodes.len() as u32, 0);
+    }
+
+    pub fn show_label<S: ElementSink>(&self, ui: &mut Ui<'p, S>, size: u16, marks: u8, color: u32, range: Range<u32>) {
         let run_style = RunStyle {
             size,
             marks,
@@ -135,7 +136,7 @@ impl<'a> PageElements<'a> {
     }
 
     // Tight list items place inline runs alongside blocks, so group adjacent inline runs into one paragraph.
-    fn show_blocks(&self, ui: &mut Ui, range: Range<u32>, align: u8) {
+    fn show_blocks<S: ElementSink>(&self, ui: &mut Ui<'p, S>, range: Range<u32>, align: u8) {
         let mut at = range.start;
         while at < range.end {
             let node = self.node(at);
@@ -168,11 +169,11 @@ impl<'a> PageElements<'a> {
         }
     }
 
-    fn show_paragraph(&self, ui: &mut Ui, own: u8, group: u8, range: Range<u32>) {
+    fn show_paragraph<S: ElementSink>(&self, ui: &mut Ui<'p, S>, own: u8, group: u8, range: Range<u32>) {
         self.show_text(ui, align_lines(TEXT, own, group), PLAIN, range);
     }
 
-    fn show_heading(&self, ui: &mut Ui, at: u32, node: Node, is_first: bool, align: u8) {
+    fn show_heading<S: ElementSink>(&self, ui: &mut Ui<'p, S>, at: u32, node: Node, is_first: bool, align: u8) {
         let level = usize::from(node.number);
         let top = match level {
             _ if is_first => 0,
@@ -204,7 +205,7 @@ impl<'a> PageElements<'a> {
     }
 
     #[inline(never)]
-    fn show_details(&self, ui: &mut Ui, at: u32, node: Node, align: u8) {
+    fn show_details<S: ElementSink>(&self, ui: &mut Ui<'p, S>, at: u32, node: Node, align: u8) {
         let is_open = self.toggles.is_open(node);
         let chevron = if is_open {
             icon::CHEVRON_DOWN
@@ -240,7 +241,7 @@ impl<'a> PageElements<'a> {
         });
     }
 
-    fn show_list(&self, ui: &mut Ui, at: u32, node: Node) {
+    fn show_list<S: ElementSink>(&self, ui: &mut Ui<'p, S>, at: u32, node: Node) {
         let is_loose = node.number & LIST_LOOSE != 0;
         let gap = if is_loose { BLOCK_GAP } else { ITEM_GAP };
         let digits = (node.end.saturating_sub(1)).max(1).ilog10() as u16 + 1;
@@ -288,7 +289,7 @@ impl<'a> PageElements<'a> {
     }
 
     // Both states contain a text child so the baseline-aligned row aligns the checkbox with the item's first line.
-    fn show_task(&self, ui: &mut Ui, is_done: bool) {
+    fn show_task<S: ElementSink>(&self, ui: &mut Ui<'p, S>, is_done: bool) {
         let square = Style::new()
             .w(TASK_SIZE)
             .h(TASK_SIZE)
@@ -306,7 +307,7 @@ impl<'a> PageElements<'a> {
         }
     }
 
-    fn show_code(&self, ui: &mut Ui, at: u32, node: Node) {
+    fn show_code<S: ElementSink>(&self, ui: &mut Ui<'p, S>, at: u32, node: Node) {
         let frame = Style::new()
             .expand_w()
             .pad(16)
@@ -330,7 +331,7 @@ impl<'a> PageElements<'a> {
 
     // Each cell draws its right and bottom border, and the table its top and left one, so every border is one pixel.
     #[inline(never)]
-    fn show_table(&self, ui: &mut Ui, at: u32, node: Node, align: u8) {
+    fn show_table<S: ElementSink>(&self, ui: &mut Ui<'p, S>, at: u32, node: Node, align: u8) {
         let border = self.palette.border;
         let cell = ui.bake(CELL.border_right(border, 1).border_bottom(border, 1));
         let table = Style::new()
@@ -361,7 +362,7 @@ impl<'a> PageElements<'a> {
         });
     }
 
-    fn show_cells(&self, ui: &mut Ui, style: Style, is_header: bool, range: Range<u32>) {
+    fn show_cells<S: ElementSink>(&self, ui: &mut Ui<'p, S>, style: Style, is_header: bool, range: Range<u32>) {
         let (marks, default_align) = if is_header { (BOLD, ALIGN_CENTER) } else { (0, 0) };
         let run_style = RunStyle { marks, ..PLAIN };
         let mut at = range.start;
@@ -377,7 +378,7 @@ impl<'a> PageElements<'a> {
         }
     }
 
-    fn show_text(&self, ui: &mut Ui, style: Style, run_style: RunStyle, range: Range<u32>) {
+    fn show_text<S: ElementSink>(&self, ui: &mut Ui<'p, S>, style: Style, run_style: RunStyle, range: Range<u32>) {
         if range.is_empty() {
             return;
         }
@@ -402,7 +403,7 @@ impl<'a> PageElements<'a> {
         });
     }
 
-    fn show_runs(&self, ui: &mut Ui, run_style: RunStyle, range: Range<u32>) {
+    fn show_runs<S: ElementSink>(&self, ui: &mut Ui<'p, S>, run_style: RunStyle, range: Range<u32>) {
         let mut at = range.start;
         while at < range.end {
             let node_at = at;
@@ -415,6 +416,9 @@ impl<'a> PageElements<'a> {
             match node.kind {
                 Kind::Link => self.show_link(ui, run_style, node_at, text),
                 Kind::Picture => {
+                    if !self.shows_pictures {
+                        continue;
+                    }
                     let has_alt = node.next > node_at + 1;
                     let alt = has_alt.then(|| self.page.read(self.source, self.node(node_at + 1)));
                     let style = style_picture(ui, node).radius(run_style.picture_radius);
@@ -425,7 +429,7 @@ impl<'a> PageElements<'a> {
         }
     }
 
-    fn show_link(&self, ui: &mut Ui, run_style: RunStyle, at: u32, target: &str) {
+    fn show_link<S: ElementSink>(&self, ui: &mut Ui<'p, S>, run_style: RunStyle, at: u32, target: &str) {
         let link_id = item_id("/link", at);
         let end = self.node(at).next;
         let first = self.node(at + 1);
@@ -494,7 +498,7 @@ fn align_lines(style: Style, own: u8, group: u8) -> Style {
     }
 }
 
-fn style_picture(ui: &mut Ui, node: Node) -> Style {
+fn style_picture<S: ElementSink>(ui: &mut Ui<'_, S>, node: Node) -> Style {
     let style = Style::new();
     match node.marks {
         SIZE_WIDTH => style.w(node.number),
@@ -504,7 +508,7 @@ fn style_picture(ui: &mut Ui, node: Node) -> Style {
     }
 }
 
-fn show_code_text(ui: &mut Ui, style: Style, text: &str) {
+fn show_code_text<S: ElementSink>(ui: &mut Ui<'_, S>, style: Style, text: &str) {
     for lines in split_elements(text) {
         ui.paragraph(style.gap(CODE_LINE_GAP), |ui| ui.text(CODE_TEXT, lines));
     }

@@ -239,8 +239,7 @@ impl VerifiedManifest {
     ) -> Result<Self, CheckFailure> {
         let update = keys.verify(bytes, now_secs).map_err(describe_check_error)?;
         let changelog = inflate_changelog(update.changelog_zlib).map_err(describe_fetch_error)?;
-        // @SECURITY The page shows the changelog under the version of the manifest, so its text passes the grammar of
-        // CHANGELOG.md and its first release is that version
+        // The page shows the changelog under the version of the manifest, so its first release heading matches it
         let first =
             validate_changelog(&changelog).map_err(|error| build_check_failure(format!("update changelog {error}")))?;
         if first != update.version {

@@ -60,3 +60,9 @@ impl Toggles {
         self.keys[0] = key;
     }
 }
+
+impl Default for Toggles {
+    fn default() -> Self {
+        Self::new()
+    }
+}

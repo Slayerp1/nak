@@ -6,5 +6,5 @@ publish = false
 
 [dependencies]
 nak-abi = { path = "../../nak-abi" }
+nak-markdown = { path = "../../nak-markdown" }
 nak-sdk = { path = "../../nak-sdk" }
-pulldown-cmark = { git = "https://github.com/pulldown-cmark/pulldown-cmark", rev = "a9dc6d93641238c5256e6e7a6a6ed072483c6e5e", default-features = false, features = ["hashbrown"] }

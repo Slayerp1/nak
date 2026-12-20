@@ -1,5 +1,5 @@
-//! Canonical `#![no_std]` binary format for `nak`'s `update-v1` self-update manifest and the strict `CHANGELOG.md` line
-//! grammar shared by `nak-pack`, `nak-host/build.rs`, and the `about:updates` page.
+//! Canonical `#![no_std]` binary format for `nak`'s `update-v1` self-update manifest and `CHANGELOG.md` release headings
+//! shared by `nak-pack`, `nak-host/build.rs`, and the `about:updates` page.
 //!
 //! `nak` compiles two Ed25519 trust anchors (a daily release key and a cold offline backup) plus a compiled revoked-key
 //! list. A manifest is accepted when its signer is listed, or when a listed key endorsed that signer at a single level
@@ -245,42 +245,14 @@ impl fmt::Display for UpdateError {
     }
 }
 
-/// One parsed line of `CHANGELOG.md` in the strict Markdown subset shared by `nak-pack`, `nak-host/build.rs`, and
-/// `about:updates`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ChangelogLine<'a> {
-    /// Release heading `## vX.Y.Z (YYYY-MM-DD)` with a valid [`ReleaseVersion`] and calendar date.
-    Release {
-        /// Parsed release version from the heading.
-        version: ReleaseVersion,
-        /// Validated calendar date slice in `YYYY-MM-DD` form.
-        date: &'a str,
-    },
-    /// Section heading `### Title`, trimmed and free of control and bidi format characters.
-    Section(&'a str),
-    /// Bullet entry `- text`, trimmed and free of control and bidi format characters.
-    Item(&'a str),
-    /// Empty line.
-    Blank,
-}
-
-/// Grammar or structural failure returned by [`validate_changelog`], carrying 1-based line numbers where applicable.
+/// Grammar or structural failure returned by [`validate_changelog`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChangelogError {
-    /// Line did not match a release heading, section heading, bullet item, or blank line (carries the 1-based line).
-    BadLine(usize),
-    /// Section heading appeared before the first release heading (carries the 1-based line).
-    SectionOutsideRelease(usize),
-    /// Bullet item appeared before the first section heading of its release (carries the 1-based line).
-    ItemOutsideSection(usize),
-    /// Release version was equal to or greater than the preceding release heading, breaking the rule that the first
-    /// heading is always the highest version used as the manifest version (carries the 1-based line).
+    /// Release version was equal to or greater than the preceding release heading, breaking the descending order
+    /// relied on when slicing release notes (carries the 1-based line).
     VersionNotDescending(usize),
-    /// A release heading or section heading had no bullet item before the next heading or end of file (carries the
-    /// 1-based line of the empty heading).
-    HeadingWithoutItem(usize),
-    /// Document contained no release heading.
+    /// Document contained no release heading (`## vX.Y.Z (YYYY-MM-DD)`).
     NoRelease,
     /// Document exceeded [`MAX_CHANGELOG_BYTES`] (carries the byte length).
     TooLong(usize),
@@ -289,16 +261,9 @@ pub enum ChangelogError {
 impl fmt::Display for ChangelogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BadLine(line) => write!(
-                f,
-                "has line {line}, which is not a release heading, a section, an item or an empty line"
-            ),
-            Self::SectionOutsideRelease(line) => write!(f, "has a section before the first release, line {line}"),
-            Self::ItemOutsideSection(line) => write!(f, "has an item outside a section, line {line}"),
             Self::VersionNotDescending(line) => {
                 write!(f, "has a release at or above the release before it, line {line}")
             }
-            Self::HeadingWithoutItem(line) => write!(f, "has a heading without an item under it, line {line}"),
             Self::NoRelease => f.write_str("does not hold a release heading"),
             Self::TooLong(len) => write!(f, "is {len} bytes long, above {MAX_CHANGELOG_BYTES}"),
         }
@@ -485,73 +450,66 @@ pub fn validate_target(target: &UpdateTarget<'_>) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// Parses one line of `CHANGELOG.md` (with line endings already stripped) in the strict Markdown subset, returning
-/// `None` if the line falls outside the grammar or carries an invalid date, control or bidi format characters, or
-/// outer whitespace.
-pub fn parse_changelog_line(line: &str) -> Option<ChangelogLine<'_>> {
-    if line.is_empty() {
-        return Some(ChangelogLine::Blank);
-    }
-    if let Some(heading) = line.strip_prefix("## v") {
-        let (version, date) = heading.split_once(" (")?;
-        let date = date.strip_suffix(')')?;
-        let version = ReleaseVersion::parse(version)?;
-        return is_valid_date(date).then_some(ChangelogLine::Release { version, date });
-    }
-    if let Some(title) = line.strip_prefix("### ") {
-        return is_changelog_text(title).then_some(ChangelogLine::Section(title));
-    }
-    let item = line.strip_prefix("- ")?;
-    is_changelog_text(item).then_some(ChangelogLine::Item(item))
+/// Parses a release heading line `## vX.Y.Z (YYYY-MM-DD)` (with line endings already stripped).
+pub fn parse_release_heading(line: &str) -> Option<(ReleaseVersion, &str)> {
+    let heading = line.strip_prefix("## v")?;
+    let (version, date) = heading.split_once(" (")?;
+    let date = date.strip_suffix(')')?;
+    let version = ReleaseVersion::parse(version)?;
+    is_valid_date(date).then_some((version, date))
 }
 
-/// Validates an entire `CHANGELOG.md` document against [`MAX_CHANGELOG_BYTES`], structural hierarchy, non-empty
-/// headings, and strictly descending release versions, returning the first (highest) [`ReleaseVersion`].
+/// Checks that `text` is within [`MAX_CHANGELOG_BYTES`], contains at least one release heading outside fenced code
+/// blocks, and keeps release versions strictly descending, returning the first [`ReleaseVersion`].
 pub fn validate_changelog(text: &str) -> Result<ReleaseVersion, ChangelogError> {
     if text.len() > MAX_CHANGELOG_BYTES {
         return Err(ChangelogError::TooLong(text.len()));
     }
     let mut first_release = None;
     let mut last_release: Option<ReleaseVersion> = None;
-    let mut is_in_section = false;
-    let mut empty_release = None;
-    let mut empty_section = None;
-    for (line, number) in text.lines().zip(1..) {
-        match parse_changelog_line(line).ok_or(ChangelogError::BadLine(number))? {
-            ChangelogLine::Release { version, .. } => {
-                if let Some(heading) = empty_section.or(empty_release) {
-                    return Err(ChangelogError::HeadingWithoutItem(heading));
-                }
-                if last_release.is_some_and(|last| version >= last) {
-                    return Err(ChangelogError::VersionNotDescending(number));
-                }
-                first_release = first_release.or(Some(version));
-                last_release = Some(version);
-                is_in_section = false;
-                empty_release = Some(number);
+    let mut fence: Option<(u8, usize)> = None;
+    for (line, number) in text.lines().zip(1usize..) {
+        if update_fence(&mut fence, line) || fence.is_some() {
+            continue;
+        }
+        if let Some((version, _)) = parse_release_heading(line) {
+            if last_release.is_some_and(|last| version >= last) {
+                return Err(ChangelogError::VersionNotDescending(number));
             }
-            ChangelogLine::Section(_) if last_release.is_none() => {
-                return Err(ChangelogError::SectionOutsideRelease(number));
-            }
-            ChangelogLine::Section(_) => {
-                if let Some(heading) = empty_section {
-                    return Err(ChangelogError::HeadingWithoutItem(heading));
-                }
-                is_in_section = true;
-                empty_section = Some(number);
-            }
-            ChangelogLine::Item(_) if !is_in_section => return Err(ChangelogError::ItemOutsideSection(number)),
-            ChangelogLine::Item(_) => {
-                empty_release = None;
-                empty_section = None;
-            }
-            ChangelogLine::Blank => {}
+            first_release = first_release.or(Some(version));
+            last_release = Some(version);
         }
     }
-    if let Some(heading) = empty_section.or(empty_release) {
-        return Err(ChangelogError::HeadingWithoutItem(heading));
-    }
     first_release.ok_or(ChangelogError::NoRelease)
+}
+
+/// Tracks opening and closing Markdown code fences (`` ``` `` or `~~~`), returning `true` for the fence line itself.
+pub fn update_fence(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
+    let bytes = line.trim_start_matches(' ').as_bytes();
+    let Some(&marker @ (b'`' | b'~')) = bytes.first() else {
+        return false;
+    };
+    let count = bytes.iter().take_while(|&&byte| byte == marker).count();
+    if count < 3 {
+        return false;
+    }
+    match *fence {
+        None => {
+            *fence = Some((marker, count));
+            true
+        }
+        Some((open_marker, open_count)) if marker == open_marker && count >= open_count => {
+            if bytes
+                .get(count..)
+                .is_some_and(|rest| rest.iter().all(|byte| byte.is_ascii_whitespace()))
+            {
+                *fence = None;
+                return true;
+            }
+            false
+        }
+        Some(_) => false,
+    }
 }
 
 struct ByteWriter<'a> {
@@ -644,18 +602,6 @@ fn is_valid_date(date: &str) -> bool {
         _ => return false,
     };
     (1..=days_in_month).contains(&day)
-}
-
-// @SECURITY A bidi format character reorders the text around it on screen, so a line cannot show other words than
-// the bytes the release signed
-fn is_changelog_text(text: &str) -> bool {
-    let is_trimmed = text.chars().next().is_some_and(|first| !first.is_whitespace())
-        && text.chars().last().is_some_and(|last| !last.is_whitespace());
-    is_trimmed && !text.chars().any(|c| c.is_control() || is_bidi_format(c))
-}
-
-fn is_bidi_format(c: char) -> bool {
-    matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 #[cfg(test)]

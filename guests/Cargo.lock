@@ -169,6 +169,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nak-markdown"
+version = "0.1.0"
+dependencies = [
+ "nak-abi",
+ "nak-ui",
+ "pulldown-cmark",
+]
+
+[[package]]
 name = "nak-sdk"
 version = "0.1.0"
 dependencies = [
@@ -296,6 +305,6 @@ name = "viewer"
 version = "0.1.0"
 dependencies = [
  "nak-abi",
+ "nak-markdown",
  "nak-sdk",
- "pulldown-cmark",
 ]

@@ -1,7 +1,7 @@
 use core::fmt::Write;
 use core::mem;
 
-use nak_sdk::id;
+use nak_ui::id;
 
 use super::{
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, BOLD, Builder, CODE, ITALIC, Kind, MARK_COUNT, MAX_CONTAINERS, Node,

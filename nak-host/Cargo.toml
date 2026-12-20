@@ -23,6 +23,7 @@ required-features = ["e2e-test"]
 
 [dependencies]
 nak-abi.workspace = true
+nak-markdown.workspace = true
 nak-ui.workspace = true
 nak-pack.workspace = true
 nak-transport.workspace = true

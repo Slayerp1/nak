@@ -33,8 +33,11 @@ use crate::view::GuestAddress;
 use nak_abi::element::DISABLED_ID;
 use nak_abi::frame::WatchEntry;
 use nak_abi::route::split_route;
-use nak_abi::update::{ChangelogLine, ReleaseVersion, parse_changelog_line};
+use nak_abi::update::{ReleaseVersion, parse_release_heading, update_fence};
 use nak_abi::{encode_pubkey_hex, icon};
+use nak_markdown::page::Page;
+use nak_markdown::show::PageElements;
+use nak_markdown::toggles::Toggles;
 use nak_ui::{
     Ext, HEX_COLOR_BYTES, Paint, Palette, Style, TOGGLE_HEIGHT, TOGGLE_KNOB_SIZE, TOGGLE_WIDTH, Tone, Ui, Variant,
     VirtualList, VirtualRows, icon_text, id, item_id, item_index, slider_step_from_permille,
@@ -321,11 +324,8 @@ const CHECK_UPDATES_TOGGLE: u64 = id("updates_check_daily");
 const CHECK_FOR_UPDATES: u64 = id("updates_check_now");
 const INSTALL_UPDATE: u64 = id("updates_install");
 const OPEN_RELEASE_PAGE: u64 = id("updates_open_release_page");
-const CHANGELOG_GAP: u16 = 6;
-const RELEASE_BAR_PX: u8 = 3;
-const RELEASE_BAR_PADDING_Y: u16 = 4;
 const STATUS_ICON_PX: u16 = 32;
-const ITEM_MARK: &str = "\u{2022}";
+const EMPTY_TOGGLES: Toggles = Toggles::new();
 #[cfg(windows)]
 const INSTALL_NOTE: &str = "Adds a Start Menu shortcut, and the installed copy opens .nak files and nak:// links";
 #[cfg(target_os = "linux")]
@@ -1130,17 +1130,6 @@ impl SettingStyles {
     }
 }
 
-struct ReleaseNotes<'a> {
-    version: ReleaseVersion,
-    date: &'a str,
-    lines: Vec<NoteLine<'a>>,
-}
-
-enum NoteLine<'a> {
-    Section(&'a str),
-    Item(&'a str),
-}
-
 struct SettingLabel<'a> {
     text: &'a str,
     info: Option<(u64, &'a str)>,
@@ -1929,7 +1918,7 @@ fn build_updates(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
                 let line = Style::new().wrap().pad_xy(HEADING_INDENT, 0);
                 ui.text(line, "Release history is not included in this build");
             }
-            history => write_release_notes(ui, history, None),
+            history => write_release_page(ui, history, read_history_page()),
         });
     });
 }
@@ -2008,71 +1997,51 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
     });
 }
 
-// A changelog of the manifest holds every release, so the releases at or below `above` are left out
+// A changelog of the manifest holds every release, so the releases at or below `above` are left out.
 fn write_release_notes(ui: &mut Ui<&mut LayoutSolver>, changelog: &str, above: Option<ReleaseVersion>) {
-    let palette = ui.palette;
-    let release_style = Style::new().bold().font_size(LABEL_FONT_PX);
-    let muted = Style::new().text_color(palette.text_muted);
-    let item_style = Style::new().wrap().expand_w();
-    let release_block = Style::new()
-        .expand_w()
-        .gap(CHANGELOG_GAP)
-        .pad_xy(SETTING_PADDING_X, RELEASE_BAR_PADDING_Y)
-        .border_left(palette.border, RELEASE_BAR_PX);
+    let shown = slice_releases_above(changelog, above);
+    if shown.is_empty() {
+        return;
+    }
+    let page = Page::parse(shown, "/");
+    write_release_page(ui, shown, &page);
+}
+
+fn write_release_page(ui: &mut Ui<&mut LayoutSolver>, source: &str, page: &Page) {
     let column = Style::new()
         .expand_w()
         .gap(SECTION_GAP / 2)
         .pad_xy(SETTING_PADDING_X, SETTING_PADDING_Y);
     ui.container(column, |ui| {
-        for release in collect_release_notes(changelog, above) {
-            ui.container(release_block, |ui| {
-                ui.container(Style::new().row().center_cross().gap(CONTROL_GAP), |ui| {
-                    ui.text(release_style, format_args!("nak {}", release.version));
-                    ui.text(Style::new(), release.date);
-                });
-                for line in release.lines {
-                    match line {
-                        NoteLine::Section(title) => {
-                            ui.text(muted, title);
-                        }
-                        NoteLine::Item(item) => {
-                            ui.container(Style::new().row().expand_w().gap(CONTROL_GAP), |ui| {
-                                ui.text(muted, ITEM_MARK);
-                                ui.text(item_style, item);
-                            });
-                        }
-                    }
-                }
-            });
-        }
+        PageElements::new(ui, page, source, &EMPTY_TOGGLES)
+            .without_pictures()
+            .show(ui);
     });
 }
 
-fn collect_release_notes(changelog: &str, above: Option<ReleaseVersion>) -> Vec<ReleaseNotes<'_>> {
-    let mut releases: Vec<ReleaseNotes<'_>> = Vec::new();
-    let mut is_shown = false;
-    for line in changelog.lines().filter_map(parse_changelog_line) {
-        let note = match line {
-            ChangelogLine::Release { version, date } => {
-                is_shown = above.is_none_or(|above| version > above);
-                if is_shown {
-                    releases.push(ReleaseNotes {
-                        version,
-                        date,
-                        lines: Vec::new(),
-                    });
-                }
-                continue;
-            }
-            ChangelogLine::Section(title) => NoteLine::Section(title),
-            ChangelogLine::Item(item) => NoteLine::Item(item),
-            ChangelogLine::Blank => continue,
-        };
-        if let Some(release) = releases.last_mut().filter(|_| is_shown) {
-            release.lines.push(note);
+fn read_history_page() -> &'static Page {
+    static HISTORY_PAGE: OnceLock<Page> = OnceLock::new();
+    HISTORY_PAGE.get_or_init(|| Page::parse(read_history(), "/"))
+}
+
+fn slice_releases_above(changelog: &str, above: Option<ReleaseVersion>) -> &str {
+    let Some(above) = above else {
+        return changelog;
+    };
+    let mut fence = None;
+    let mut offset = 0;
+    for line in changelog.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(['\r', '\n']);
+        if !update_fence(&mut fence, stripped)
+            && fence.is_none()
+            && let Some((version, _)) = parse_release_heading(stripped)
+            && version <= above
+        {
+            return changelog[..offset].trim_end();
         }
+        offset += line.len();
     }
-    releases
+    changelog
 }
 
 fn format_install_label(is_installing: bool) -> &'static str {
@@ -3498,6 +3467,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Catches release notes that drop Markdown formatting, load pictures from a changelog, or show releases at or below `above`
+    #[test]
+    fn release_notes_render_markdown_without_pictures_and_slice_at_above() {
+        let changelog = "\
+## v0.2.0 (2026-12-20)
+
+### Major Features
+
+- **Viewer** with `code` and [link](https://example.com)
+  - Nested bullet
+  - ![ignored](local.png)
+
+## v0.1.0 (2026-12-15)
+
+- Old release
+";
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        write_release_notes(
+            &mut ui,
+            changelog,
+            Some(ReleaseVersion {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            }),
+        );
+        let texts: Vec<String> = (0..solver.elements().len())
+            .map(|index| solver.element_text(index).to_owned())
+            .collect();
+        let has_bold = (0..solver.elements().len()).any(|index| {
+            solver.element_text(index) == "Viewer"
+                && solver.elements()[index].font_size & nak_abi::element::FONT_BOLD != 0
+        });
+        let has_mono = (0..solver.elements().len()).any(|index| {
+            solver.element_text(index) == "code"
+                && solver.elements()[index].font_size & nak_abi::element::FONT_MONO != 0
+        });
+        let has_image = solver.elements().iter().any(|element| {
+            (element.layout_flags & nak_abi::element::LEAF_KIND_MASK) >> nak_abi::element::LEAF_KIND_SHIFT
+                == nak_abi::element::LEAF_PIXELS
+        });
+        assert!(has_bold, "{texts:?}");
+        assert!(has_mono, "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Nested bullet"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "Old release"), "{texts:?}");
+        assert!(!has_image);
     }
 
     // Catches a padding of the home page that grows with the width and scrolls a wide View that holds the column

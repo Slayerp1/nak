@@ -896,30 +896,25 @@ fn a_newer_manifest_read_on_focus_drops_the_refusal_and_the_failure_of_the_older
     assert!(status.can_start_install());
 }
 
-// Catches a changelog that reorders its text on the page with a bidi character, and one whose first release is another
-// version than the manifest, which the page would show as the notes of the offered version
+// Catches a changelog whose first release is another version than the manifest, which the page would show as the
+// notes of the offered version
 #[test]
-fn a_changelog_with_a_bidi_character_or_the_first_release_of_another_version_fails_the_check() {
-    let rows = [
-        format!("## v{NEWER} (2026-12-08)\n\n### Fixed\n\n- Signed by the \u{202E}yek dloc\n"),
-        format!("## v{NEWEST} (2026-12-08)\n\n### Added\n\n- In-app updates\n"),
-    ];
-    for changelog in rows {
-        let source = MemoryReleases::new(&[(MANIFEST_URL, build_manifest_with_changelog(NEWER, &changelog))]);
-        let exe = PathBuf::from("nak.exe");
-        let mut updater = build_updater(&source, build_policy(Installation::ThisCopy { exe }), None);
-        updater.start(true, Some(NOW));
-        wait_for_reply(&mut updater);
-        let status = updater.status();
-        assert_eq!(status.card, UpdateCard::Current, "{changelog:?}");
-        assert!(
-            status
-                .error
-                .as_deref()
-                .is_some_and(|error| error.starts_with("update changelog ")),
-            "{status:?}"
-        );
-    }
+fn a_changelog_whose_first_release_is_another_version_fails_the_check() {
+    let changelog = format!("## v{NEWEST} (2026-12-08)\n\n### Added\n\n- In-app updates\n");
+    let source = MemoryReleases::new(&[(MANIFEST_URL, build_manifest_with_changelog(NEWER, &changelog))]);
+    let exe = PathBuf::from("nak.exe");
+    let mut updater = build_updater(&source, build_policy(Installation::ThisCopy { exe }), None);
+    updater.start(true, Some(NOW));
+    wait_for_reply(&mut updater);
+    let status = updater.status();
+    assert_eq!(status.card, UpdateCard::Current, "{changelog:?}");
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("update changelog ")),
+        "{status:?}"
+    );
 }
 
 // Catches an error text past what update.state keeps, which one window shows whole and the next window reads cut, and a

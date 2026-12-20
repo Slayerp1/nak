@@ -251,46 +251,21 @@ fn the_signed_messages_are_their_literal_domains_followed_by_their_fields() {
 }
 
 #[test]
-fn every_kind_of_changelog_line_parses() {
+fn release_headings_parse_valid_versions_and_dates() {
     let version = |major, minor, patch| ReleaseVersion { major, minor, patch };
-    let lines = [
-        ("", ChangelogLine::Blank),
-        (
-            "## v0.1.0 (2026-12-08)",
-            ChangelogLine::Release {
-                version: version(0, 1, 0),
-                date: "2026-12-08",
-            },
-        ),
-        (
-            "## v65535.10.0 (2028-02-29)",
-            ChangelogLine::Release {
-                version: version(65535, 10, 0),
-                date: "2028-02-29",
-            },
-        ),
-        ("### Fixed", ChangelogLine::Section("Fixed")),
-        (
-            "- A `nak://` link opens in a new tab",
-            ChangelogLine::Item("A `nak://` link opens in a new tab"),
-        ),
-        (
-            "- \u{3b1}\u{3bb}\u{3bb}\u{3b1}\u{3b3}\u{3ae}",
-            ChangelogLine::Item("\u{3b1}\u{3bb}\u{3bb}\u{3b1}\u{3b3}\u{3ae}"),
-        ),
+    let valid = [
+        ("## v0.1.0 (2026-12-08)", (version(0, 1, 0), "2026-12-08")),
+        ("## v65535.10.0 (2028-02-29)", (version(65535, 10, 0), "2028-02-29")),
     ];
-    for (line, expected) in lines {
-        assert_eq!(parse_changelog_line(line), Some(expected), "{line:?}");
+    for (line, expected) in valid {
+        assert_eq!(parse_release_heading(line), Some(expected), "{line:?}");
     }
-}
-
-#[test]
-fn a_line_outside_the_changelog_grammar_fails() {
-    let lines = [
+    let invalid = [
+        "",
         " ",
         "text",
         "# Changelog",
-        "#### Deep",
+        "### Fixed",
         "## 0.1.0 (2026-12-08)",
         "## v0.1 (2026-12-08)",
         "## v0.1.0.1 (2026-12-08)",
@@ -304,28 +279,38 @@ fn a_line_outside_the_changelog_grammar_fails() {
         "## v0.1.0 (2026-1-08)",
         "## v0.1.0 (2026-12-08) ",
         "## v0.1.0 2026-12-08",
-        "### ",
-        "###Fixed",
-        "### Fixed ",
-        "- ",
-        "-item",
-        "-  item",
-        "* item",
-        "- tab\there",
-        "- carriage return\r",
-        "- right to left \u{202E}txt.exe",
-        "- isolate \u{2067}a\u{2069}",
-        "### mark\u{200F}",
-        "- arabic letter mark \u{061C}x",
     ];
-    for line in lines {
-        assert_eq!(parse_changelog_line(line), None, "{line:?}");
+    for line in invalid {
+        assert_eq!(parse_release_heading(line), None, "{line:?}");
     }
 }
 
 #[test]
-fn a_changelog_returns_its_first_release_and_refuses_a_line_out_of_place() {
-    let text = "## v0.10.0 (2027-01-10)\n\n### Added\n- One\n- Two\n\n## v0.9.0 (2026-12-08)\n### Fixed\n- Three\n";
+fn a_changelog_accepts_full_markdown_and_ignores_release_headings_in_code_fences() {
+    let text = "\
+# Changelog
+
+```md
+## v9.9.9 (2027-01-01)
+```
+
+## v0.10.0 (2027-01-10)
+
+Plain **bold** intro with `code` and a [link](https://example.com).
+
+### Major Features
+
+- **Viewer**
+  - Nested bullet
+
+| A | B |
+| - | - |
+| 1 | 2 |
+
+## v0.9.0 (2026-12-08)
+
+- Fix
+";
     let first = ReleaseVersion {
         major: 0,
         minor: 10,
@@ -333,50 +318,26 @@ fn a_changelog_returns_its_first_release_and_refuses_a_line_out_of_place() {
     };
     assert_eq!(validate_changelog(text), Ok(first));
     assert_eq!(validate_changelog(&text.replace('\n', "\r\n")), Ok(first));
-    let refused = [
-        ("", ChangelogError::NoRelease),
-        ("\n\n", ChangelogError::NoRelease),
+    for empty in [
+        "",
+        "\n\n",
+        "### Notes\n- No release yet\n",
+        "```\n## v0.1.0 (2026-12-08)\n```\n",
+    ] {
+        assert_eq!(validate_changelog(empty), Err(ChangelogError::NoRelease), "{empty:?}");
+    }
+    let bad_order = [
         (
-            "### Added\n## v0.1.0 (2026-12-08)",
-            ChangelogError::SectionOutsideRelease(1),
+            "## v0.1.0 (2026-12-09)\n- One\n## v0.1.0 (2026-12-08)\n- Two\n",
+            ChangelogError::VersionNotDescending(3),
         ),
-        ("## v0.1.0 (2026-12-08)\n- One", ChangelogError::ItemOutsideSection(2)),
         (
-            "## v0.2.0 (2027-01-10)\n### Added\n- One\n## v0.1.0 (2026-12-08)\n- Two",
-            ChangelogError::ItemOutsideSection(5),
-        ),
-        (
-            "## v0.1.0 (2026-12-09)\n### Added\n- One\n## v0.1.0 (2026-12-08)\n### Added\n- Two",
+            "## v0.9.0 (2026-12-08)\n- One\n\n## v0.10.0 (2027-01-10)\n- Two\n",
             ChangelogError::VersionNotDescending(4),
         ),
-        (
-            "## v0.9.0 (2026-12-08)\n### Added\n- One\n\n## v0.10.0 (2027-01-10)\n### Added\n- Two",
-            ChangelogError::VersionNotDescending(5),
-        ),
-        (
-            "## v0.1.0 (2026-12-08)\n### Added\n- One\nOne more",
-            ChangelogError::BadLine(4),
-        ),
-        ("## v0.1.0 (2026-12-08)\n\n", ChangelogError::HeadingWithoutItem(1)),
-        (
-            "## v0.2.0 (2027-01-10)\n## v0.1.0 (2026-12-08)\n### Added\n- One",
-            ChangelogError::HeadingWithoutItem(1),
-        ),
-        (
-            "## v0.1.0 (2026-12-08)\n### Added\n### Fixed\n- One",
-            ChangelogError::HeadingWithoutItem(2),
-        ),
-        (
-            "## v0.2.0 (2027-01-10)\n### Added\n- One\n### Fixed\n## v0.1.0 (2026-12-08)\n### Added\n- Two",
-            ChangelogError::HeadingWithoutItem(4),
-        ),
-        (
-            "## v0.1.0 (2026-12-08)\n### Added\n- One\n### Fixed\n",
-            ChangelogError::HeadingWithoutItem(4),
-        ),
     ];
-    for (text, expected) in refused {
-        assert_eq!(validate_changelog(text), Err(expected), "{text:?}");
+    for (bad, expected) in bad_order {
+        assert_eq!(validate_changelog(bad), Err(expected), "{bad:?}");
     }
 }
 

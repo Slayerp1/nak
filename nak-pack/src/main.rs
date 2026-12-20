@@ -2685,12 +2685,12 @@ mod tests {
         assert!(unnamed.ends_with("is not named nak-<target>.zlib"), "{unnamed}");
         fs::write(
             at("CHANGELOG.md"),
-            "## v0.2.0 (2026-12-08)\n- An item outside a section\n",
+            "## v0.2.0 (2026-12-08)\n- New\n\n## v0.2.0 (2026-12-01)\n- Old\n",
         )
         .unwrap();
         assert_eq!(
             sign_update(vec![zlib_path.clone()], "0.2.0", None, "missing.key"),
-            Err("the changelog has an item outside a section, line 2".to_owned())
+            Err("the changelog has a release at or above the release before it, line 4".to_owned())
         );
         fs::write(at("CHANGELOG.md"), "é".repeat(MAX_CHANGELOG_BYTES / 2 + 1)).unwrap();
         assert_eq!(

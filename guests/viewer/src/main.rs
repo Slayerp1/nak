@@ -11,6 +11,10 @@ use core::mem;
 use nak_abi::id::id;
 use nak_abi::route::{RouteParts, split_route};
 use nak_abi::wire::{CONTENT_UTF8, MAX_ROUTE_BYTES};
+use nak_markdown::links::find_page_path;
+use nak_markdown::page::Page;
+use nak_markdown::show::{BLOCK_GAP, fits_line_gaps, show_message, show_page, show_plain_text};
+use nak_markdown::toggles::Toggles;
 use nak_sdk::net::{NetError, Query, TransportError};
 use nak_sdk::{
     FRAME_INPUT_FILES_CHANGED, Frame, MIB, Palette, ScrollAlign, Style, TextBuffer, Ui, VirtualRows, nak_main,
@@ -18,23 +22,10 @@ use nak_sdk::{
 };
 
 use arena::{ARENA, ARENA_BYTES};
-use links::find_page_path;
 use menu::{MENU_BAR, MENU_BUTTON, MENU_ID, MENU_LIST, MENU_PATH, Menu};
-use page::Page;
-use show::{BLOCK_GAP, fits_line_gaps, show_error, show_message, show_page, show_plain_text};
-use toggles::Toggles;
 
 mod arena;
-#[path = "../../../nak-pack/src/site_pack/html.rs"]
-mod html;
-#[path = "../../../nak-pack/src/site_pack/links.rs"]
-mod links;
-#[path = "../../../nak-pack/src/site_pack/markdown.rs"]
-mod markdown;
 mod menu;
-mod page;
-mod show;
-mod toggles;
 mod weights;
 
 const MAX_FILE_BYTES: u32 = 16 * MIB;
@@ -351,6 +342,22 @@ fn is_markdown_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or_default();
     (name.rsplit_once('.'))
         .is_some_and(|(_, end)| (DOCUMENT_EXTENSIONS.iter()).any(|known| end.eq_ignore_ascii_case(known)))
+}
+
+fn show_error(ui: &mut Ui, error: Option<NetError>) {
+    match error {
+        Some(NetError::Transport(TransportError::NotFound)) => {
+            show_message(ui, "This file does not exist, or nak cannot open it.");
+        }
+        Some(NetError::Transport(TransportError::Oversized)) => {
+            show_message(ui, "This file is too large. nak shows text files up to 16 MB.");
+        }
+        Some(error) => {
+            show_message(ui, "This file could not be opened.");
+            show_message(ui, error.as_str());
+        }
+        None => {}
+    }
 }
 
 // Static files arrive as `CONTENT_BYTES`, backend pages as `CONTENT_UTF8`.

@@ -6,12 +6,11 @@ use core::fmt::Write;
 use core::ops::Range;
 
 use nak_abi::route::split_route;
+use nak_markdown::links::can_open;
+use nak_markdown::page::{BOLD, Kind, Page};
+use nak_markdown::show::{BLOCK_GAP, PageElements, TEXT_SIZE};
+use nak_markdown::toggles::Toggles;
 use nak_sdk::{Ext, Paint, Style, Ui, Variant, VirtualList, VirtualRows, icon, id, item_id};
-
-use crate::links::can_open;
-use crate::page::{BOLD, Kind, Page};
-use crate::show::{BLOCK_GAP, PageElements, TEXT_SIZE};
-use crate::toggles::Toggles;
 
 pub const MENU_PATH: &str = "/SUMMARY.md";
 pub const MENU_ID: u64 = id("/menu_box");
@@ -165,7 +164,7 @@ impl Menu {
     fn show_row(
         &self,
         ui: &mut Ui,
-        elements: &PageElements<'_>,
+        elements: &PageElements<'_, 'static>,
         source: &str,
         at: u32,
         row: Style,

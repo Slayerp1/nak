@@ -8,7 +8,7 @@ use core::mem;
 use core::ops::Range;
 
 use nak_abi::wire::MAX_ROUTE_BYTES;
-use nak_sdk::id;
+use nak_ui::id;
 use pulldown_cmark::{Alignment, BlockQuoteKind, Event, LinkType, Parser, Tag, TagEnd};
 
 use crate::links::{WWW_SCHEME, find_web_address, write_email_target, write_picture_path, write_target};

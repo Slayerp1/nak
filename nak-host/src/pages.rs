@@ -21,8 +21,8 @@ use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date, form
 use crate::scale::{ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{
-    CloseLastView, DEFAULT_DRAFT_NAME, DraftLit, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL,
-    SaveTarget, Settings, SettingsAction, SettingsState, StoredDraft,
+    CloseLastView, DraftLit, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, SaveTarget, Settings,
+    SettingsAction, SettingsState, StoredDraft,
 };
 use crate::theme::{
     COLOR_NOTES, GRAYS, LowContrast, MAX_NAME_BYTES, MIN_TEXT_CONTRAST, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, Theme,
@@ -49,6 +49,8 @@ pub const DRAFT_PICKER_ROOM: u64 = id("themes_picker_room");
 pub const DRAFT_NAME: u64 = id("themes_name");
 pub const DRAFT_MESSAGE: u64 = id("themes_message");
 pub const DRAFT_PANE_TABS: u64 = item_id(DRAFT_PANE_ID_NAME, 4);
+pub const DRAFT_PANE_ACTIVE_TAB: u64 = item_id(DRAFT_PANE_ID_NAME, 0);
+pub const DRAFT_PANE_OTHER_TAB: u64 = item_id(DRAFT_PANE_ID_NAME, 2);
 pub const DRAFT_PANE_LINK: u64 = item_id(DRAFT_PANE_ID_NAME, 11);
 pub const DRAFT_SWATCH_ID_NAME: &str = "themes_swatch";
 pub const SETTINGS_CARDS: ThemeCardIds = ThemeCardIds {
@@ -269,53 +271,39 @@ const DRAFT_CARD_PADDING: u16 = 12;
 const DRAFT_LIST: u64 = id("themes_list");
 // The colors each part of the preview draws with, as keys of `Theme::list_colors`. The place of a part here is the
 // number of its id, and the last one is the pane under the parts
-const DRAFT_PARTS: [&[&str]; 13] = [
-    &[
-        "bar",
-        "active_tab",
-        "surface_hover",
-        "surface_active",
-        "text",
-        "text_muted",
-    ],
+const DRAFT_PARTS: [&[&str]; 33] = [
+    &["bar"],
+    &["active_tab", "text", "surface_hover", "surface_active"],
+    &["surface_hover", "surface_active", "text_muted", "text"],
     &["bar", "address_field", "text"],
-    &["surface", "accent", "success", "warning", "danger", "text"],
-    &["accent", "accent_hover", "text", "text_muted"],
-    &[
-        "primary",
-        "primary_hover",
-        "primary_active",
-        "on_primary",
-        "surface",
-        "surface_hover",
-        "surface_active",
-        "border",
-        "text",
-    ],
-    &[
-        "primary",
-        "primary_hover",
-        "primary_active",
-        "on_primary",
-        "bg",
-        "text_muted",
-        "text",
-    ],
+    &["surface", "accent", "text"],
+    &["surface", "success", "text"],
+    &["surface", "warning", "text"],
+    &["surface", "danger", "text"],
+    &["accent"],
+    &["text"],
+    &["text_muted"],
+    &["accent", "accent_hover"],
+    &["primary", "primary_hover", "primary_active", "on_primary"],
+    &["surface", "surface_hover", "surface_active", "border", "text"],
+    &["surface_hover", "surface_active", "text"],
+    &["primary", "primary_hover", "primary_active", "on_primary", "text"],
+    &["bg", "text_muted", "on_primary", "text"],
+    &["primary", "primary_hover", "primary_active", "on_primary", "text"],
     &["surface", "border", "text"],
-    &["accent", "success", "warning", "danger"],
+    &["accent"],
+    &["success"],
+    &["warning"],
+    &["danger"],
     &["surface_hover", "accent"],
-    &["card", "border", "text", "text_muted"],
-    &["selection", "focus_ring", "text"],
-    &[
-        "primary",
-        "primary_hover",
-        "primary_active",
-        "on_primary",
-        "surface_hover",
-        "surface_active",
-        "text",
-        "text_muted",
-    ],
+    &["card", "border"],
+    &["text"],
+    &["text_muted"],
+    &["selection", "text"],
+    &["focus_ring", "text"],
+    &["primary", "on_primary", "text_muted", "text"],
+    &["primary_hover", "on_primary", "surface_hover", "text_muted", "text"],
+    &["primary_active", "on_primary", "surface_active", "text_muted", "text"],
     &["bg"],
 ];
 const DRAFT_PANE_PART: usize = DRAFT_PARTS.len() - 1;
@@ -935,11 +923,14 @@ pub fn find_pin_failure_action(id: u64) -> Option<PinFailureAction> {
     }
 }
 
+// A Replace leaves the colors saved, so Save is disabled and the focus leaves the page controls
 pub fn find_replace_focus(settings: &SettingsState) -> u64 {
     if settings.is_replacing() {
         DRAFT_REPLACE_CANCEL
-    } else {
+    } else if settings.has_unsaved_colors() {
         DRAFT_SAVE
+    } else {
+        0
     }
 }
 
@@ -1800,10 +1791,18 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
         );
         ui.container(Style::new().expand_w().gap(CONTROL_GAP), |ui| {
             ui.row(Style::new().wrap().center_cross().expand_w().gap(CONTROL_GAP), |ui| {
-                let name = edited.map_or(DEFAULT_DRAFT_NAME, |edited| edited.name.as_str());
+                let copy_name;
+                let name = match edited {
+                    Some(edited) => edited.name.as_str(),
+                    None => {
+                        copy_name = settings.picked_theme().format_copy_name();
+                        copy_name.as_str()
+                    }
+                };
                 let field = ui.style_text_field(DRAFT_NAME).min_w(DRAFT_NAME_MIN_WIDTH);
                 ui.host_text_field(field.max_w(DRAFT_COLUMN_WIDTH), name, MAX_NAME_BYTES as u32, "Name");
-                ui.button(DRAFT_SAVE, "Save", Variant::Primary);
+                let save = disable_id_if(DRAFT_SAVE, !settings.has_unsaved_colors());
+                ui.button(save, "Save", Variant::Primary);
                 if let Some(start) = overwritten {
                     ui.button(
                         DRAFT_OVERWRITE,
@@ -2263,7 +2262,7 @@ fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction
     match id {
         DRAFT_FOR_NAK => (!is_for_nak).then_some(SettingsAction::SetDraftForNak(true)),
         DRAFT_FOR_APP => is_for_nak.then_some(SettingsAction::SetDraftForNak(false)),
-        DRAFT_SAVE => Some(SettingsAction::SaveDraft),
+        DRAFT_SAVE => settings.has_unsaved_colors().then_some(SettingsAction::SaveDraft),
         DRAFT_OVERWRITE => settings
             .find_overwritten_theme()
             .map(|_| SettingsAction::OverwriteDraft),
@@ -2356,9 +2355,8 @@ fn write_theme_preview<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, theme: &'p Theme,
         if is_lit { page_palette.accent } else { 0 }
     };
     // The ring has its width while it is off too, so a part under it keeps its place
-    let style_part = |part: usize| {
+    let style_item = |part: usize| {
         Style::new()
-            .expand_w()
             .gap(ROW_GAP)
             .pad(DRAFT_ROW_PADDING)
             .radius(DRAFT_ROW_RADIUS)
@@ -2366,6 +2364,7 @@ fn write_theme_preview<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, theme: &'p Theme,
             .id(item_id(DRAFT_PART_ID_NAME, part as u32))
             .takes_pointer()
     };
+    let style_part = |part: usize| style_item(part).expand_w();
     let pane_ring = match pick_ring(DRAFT_PANE_PART) {
         0 => page_palette.surface_hover,
         ring => ring,
@@ -2387,13 +2386,24 @@ fn write_theme_preview<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, theme: &'p Theme,
             .bg(theme.bar);
         ui.container(style_part(0), |ui| {
             ui.container(bar.wrap().id(DRAFT_PANE_TABS), |ui| {
-                let [tab, close] = [0, 1].map(|part| item_id(DRAFT_PANE_ID_NAME, part));
-                ui.tab(tab, close, "Active tab", DRAFT_TAB_WIDTH, Some(theme.active_tab), None);
-                let [tab, close] = [2, 3].map(|part| item_id(DRAFT_PANE_ID_NAME, part));
-                ui.tab(tab, close, "Other tab", DRAFT_TAB_WIDTH, None, None);
+                ui.container(style_item(1), |ui| {
+                    let close = item_id(DRAFT_PANE_ID_NAME, 1);
+                    ui.tab(
+                        DRAFT_PANE_ACTIVE_TAB,
+                        close,
+                        "Active tab",
+                        DRAFT_TAB_WIDTH,
+                        Some(theme.active_tab),
+                        None,
+                    );
+                });
+                ui.container(style_item(2), |ui| {
+                    let close = item_id(DRAFT_PANE_ID_NAME, 3);
+                    ui.tab(DRAFT_PANE_OTHER_TAB, close, "Other tab", DRAFT_TAB_WIDTH, None, None);
+                });
             });
         });
-        ui.container(style_part(1), |ui| {
+        ui.container(style_part(3), |ui| {
             ui.container(bar, |ui| {
                 let address = Style::new()
                     .expand_w()
@@ -2403,64 +2413,76 @@ fn write_theme_preview<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, theme: &'p Theme,
                 ui.text(address, "nak://example.org");
             });
         });
-        ui.container(style_part(2), |ui| {
-            for (tone, label) in DRAFT_PANE_TONES {
-                ui.banner(tone, label, |_| {});
+        for (part, (tone, label)) in (4..).zip(DRAFT_PANE_TONES) {
+            ui.container(style_part(part), |ui| ui.banner(tone, label, |_| {}));
+        }
+        let title = Style::new().font_size(HEADING_FONT_PX).text_color(palette.accent);
+        ui.container(style_part(8), |ui| ui.text(title, "Title"));
+        ui.container(style_part(9), |ui| ui.text(Style::new(), "Text of a page"));
+        ui.container(style_part(10), |ui| ui.text(ui.style_text_muted(), "Muted text"));
+        ui.container(style_part(11), |ui| ui.link(DRAFT_PANE_LINK, Style::new(), "Link"));
+        ui.row(Style::new().wrap().center_cross(), |ui| {
+            let buttons = [
+                ("Primary", Variant::Primary),
+                ("Secondary", Variant::Secondary),
+                ("Ghost", Variant::Ghost),
+            ];
+            for (part, (label, variant)) in (12..).zip(buttons) {
+                let id = item_id(DRAFT_PANE_ID_NAME, part as u32 - 7);
+                ui.container(style_item(part), |ui| ui.button(id, label, variant));
             }
         });
-        ui.container(style_part(3), |ui| {
-            ui.text(
-                Style::new().font_size(HEADING_FONT_PX).text_color(palette.accent),
-                "Title",
-            );
-            ui.text(Style::new(), "Text of a page");
-            ui.text(ui.style_text_muted(), "Muted text");
-            ui.link(DRAFT_PANE_LINK, Style::new(), "Link");
-        });
-        ui.container(style_part(4).row().wrap().center_cross().gap(CONTROL_GAP), |ui| {
-            ui.button(item_id(DRAFT_PANE_ID_NAME, 5), "Primary", Variant::Primary);
-            ui.button(item_id(DRAFT_PANE_ID_NAME, 6), "Secondary", Variant::Secondary);
-            ui.button(item_id(DRAFT_PANE_ID_NAME, 7), "Ghost", Variant::Ghost);
-        });
-        ui.container(style_part(5).row().wrap().center_cross().gap(COLUMN_GAP), |ui| {
-            ui.toggle(item_id(DRAFT_PANE_ID_NAME, 8), "On", true);
-            ui.toggle(item_id(DRAFT_PANE_ID_NAME, 9), "Off", false);
-            ui.checkbox(item_id(DRAFT_PANE_ID_NAME, 10), "Checked", true);
-        });
-        ui.container(style_part(6), |ui| {
-            ui.text(ui.style_text_field(0).max_w(DRAFT_COLUMN_WIDTH), "Text field");
-        });
-        ui.container(style_part(7).row().wrap().center_cross().gap(CONTROL_GAP), |ui| {
-            for (tone, label) in DRAFT_PANE_TONES {
-                ui.badge(label, tone);
-            }
-        });
-        ui.container(style_part(8), |ui| ui.progress_bar(DRAFT_PROGRESS_PERMILLE, Tone::Info));
-        ui.container(style_part(9), |ui| {
-            let card = ui.style_panel().expand_w().pad(DRAFT_CARD_PADDING).gap(ROW_GAP);
-            ui.container(card, |ui| {
-                ui.text(Style::new(), "Card");
-                ui.separator();
-                ui.text(ui.style_text_muted(), "A line under a separator");
+        ui.row(Style::new().wrap().center_cross(), |ui| {
+            ui.container(style_item(15), |ui| {
+                ui.toggle(item_id(DRAFT_PANE_ID_NAME, 8), "On", true)
+            });
+            ui.container(style_item(16), |ui| {
+                ui.toggle(item_id(DRAFT_PANE_ID_NAME, 9), "Off", false)
+            });
+            ui.container(style_item(17), |ui| {
+                ui.checkbox(item_id(DRAFT_PANE_ID_NAME, 10), "Checked", true)
             });
         });
-        ui.container(style_part(10).row().wrap().center_cross().gap(COLUMN_GAP), |ui| {
+        ui.container(style_part(18), |ui| {
+            ui.text(ui.style_text_field(0).max_w(DRAFT_COLUMN_WIDTH), "Text field");
+        });
+        ui.row(Style::new().wrap().center_cross(), |ui| {
+            for (part, (tone, label)) in (19..).zip(DRAFT_PANE_TONES) {
+                ui.container(style_item(part), |ui| ui.badge(label, tone));
+            }
+        });
+        ui.container(style_part(23), |ui| {
+            ui.progress_bar(DRAFT_PROGRESS_PERMILLE, Tone::Info)
+        });
+        ui.container(style_part(24), |ui| {
+            let card = ui.style_panel().expand_w().pad(DRAFT_CARD_PADDING).gap(ROW_GAP);
+            ui.container(card, |ui| {
+                ui.container(style_part(25), |ui| ui.text(Style::new(), "Card"));
+                ui.separator();
+                ui.container(style_part(26), |ui| {
+                    ui.text(ui.style_text_muted(), "A line under a separator")
+                });
+            });
+        });
+        ui.row(Style::new().wrap().center_cross(), |ui| {
             let selected = Style::new().pad_xy(KEY_LINE_GAP, KEY_DOT_GAP).bg(theme.selection);
-            ui.text(selected, "Selected text");
+            ui.container(style_item(27), |ui| ui.text(selected, "Selected text"));
             let ring = Style::new()
                 .pad_xy(DRAFT_CARD_PADDING, KEY_LINE_GAP)
                 .radius(CARD_RADIUS)
                 .border(theme.focus_ring, THEME_CARD_BORDER);
-            ui.container(ring, |ui| ui.text(Style::new(), "Focus ring"));
+            ui.container(style_item(28), |ui| {
+                ui.container(ring, |ui| ui.text(Style::new(), "Focus ring"));
+            });
         });
-        ui.container(style_part(11).row().wrap().gap(COLUMN_GAP), |ui| {
+        ui.row(Style::new().wrap(), |ui| {
             let states = [
                 ("Rest", palette.primary, 0),
                 ("Hovered", palette.primary_hover, palette.surface_hover),
                 ("Pressed", palette.primary_active, palette.surface_active),
             ];
-            for (label, primary, row) in states {
-                ui.container(Style::new().w(DRAFT_STATE_WIDTH).gap(CONTROL_GAP), |ui| {
+            for (part, (label, primary, row)) in (29..).zip(states) {
+                ui.container(style_item(part).w(DRAFT_STATE_WIDTH).gap(CONTROL_GAP), |ui| {
                     ui.text(ui.style_text_muted(), label);
                     let button = ui.style_button(0, Variant::Primary).bg(primary);
                     ui.text(button, "Button");

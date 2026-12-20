@@ -2,8 +2,9 @@ use super::documents::{wait_for_text, wait_until};
 use super::*;
 use crate::data_dir::{DRAFTS_DIR_NAME, THEMES_DIR_NAME};
 use crate::pages::{
-    DRAFT_CARD_ID_NAME, DRAFT_MESSAGE, DRAFT_NAME, DRAFT_PANE, DRAFT_PANE_LINK, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM,
-    DRAFT_STARTS, DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR, SETTINGS_CARDS, ThemeCardIds, find_draft_lit,
+    DRAFT_CARD_ID_NAME, DRAFT_MESSAGE, DRAFT_NAME, DRAFT_PANE, DRAFT_PANE_ACTIVE_TAB, DRAFT_PANE_LINK,
+    DRAFT_PANE_OTHER_TAB, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM, DRAFT_STARTS, DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR,
+    SETTINGS_CARDS, ThemeCardIds, find_draft_lit,
 };
 use crate::settings::DraftLit;
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
@@ -528,7 +529,7 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
         format!("#{:06X}", bar >> 8)
     );
 
-    // The window has the picked theme while no View shows the Themes page, and the theme under edit once one does
+    // The window has the picked theme while the Themes page is out of the front, and the theme under edit once it is back
     click_view_element(&mut shell, &mut buffers, bg_field);
     replace_focused_text(&mut shell, "#12");
     open_through_bar(&mut shell, "about:settings");
@@ -614,11 +615,13 @@ fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_o
     // Another window wrote this file after the last scan of this one
     let from_another_window = DUSK_FILE.replace("name=Dusk", "name=Νύχτα");
     write_theme_file(&dir, "theme.theme", from_another_window.as_bytes());
-    for (name, line, asks) in [
-        ("Νύχτα", "theme.theme", true),
-        ("Νύχτα", "theme.theme", true),
-        ("Ήλιος", "theme-2.theme", false),
+    // A Save leaves the colors saved, so each Save follows a change of the card color
+    for (name, line, asks, card) in [
+        ("Νύχτα", "theme.theme", true, "#181818"),
+        ("Νύχτα", "theme.theme", true, "#191919"),
+        ("Ήλιος", "theme-2.theme", false, "#1A1A1A"),
     ] {
+        type_color(&mut shell, &mut buffers, find_slot("card"), card);
         type_into(&mut shell, &mut buffers, DRAFT_NAME, name);
         click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
         let confirm = find_settings_button(shell.view(0), &shell.settings, SettingsAction::ConfirmReplace);
@@ -636,6 +639,7 @@ fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_o
     let cards = shell.settings.file_themes.iter().map(|theme| (theme.id, theme.name));
     assert_eq!(cards.collect::<Vec<_>>(), [("theme-2", "Ήλιος"), ("theme", "Νύχτα")]);
     assert!(has_view_text(shell.view(0), "Νύχτα"));
+    type_color(&mut shell, &mut buffers, find_slot("card"), "#1B1B1B");
     type_into(&mut shell, &mut buffers, DRAFT_NAME, "Night Sky 2");
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
     let (line, color) = read_draft_message(&shell);
@@ -644,22 +648,28 @@ fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_o
     assert!(file.starts_with("name=Night Sky 2\nbg=#101820\n") && file.lines().count() == 1 + THEME_SLOTS);
     let saved = shell.settings.file_themes[0];
     assert_eq!((saved.id, saved.name), ("night-sky-2", "Night Sky 2"));
+    let name_field = find_view_element(shell.view(0), DRAFT_NAME);
+    assert_eq!(shell.view(0).solver().element_text(name_field), "Night Sky 2 copy");
     assert_eq!([saved.palette.bg, saved.palette.text], [0x1018_20FF, 0xE0E8_F0FF]);
     click_draft_control(&mut shell, &mut buffers, SettingsAction::CopyDraft);
-    assert_eq!(take_copied_text(), Some(file));
+    let copied = file.replacen("name=Night Sky 2\n", "name=Night Sky 2 copy\n", 1);
+    assert_eq!(take_copied_text(), Some(copied));
     assert_eq!(read_draft_message(&shell).0, "Copied the theme file text");
 
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     click_draft_control(&mut shell, &mut buffers, SettingsAction::CopyDraft);
     let code = take_copied_text().unwrap();
     assert!(
-        code.starts_with("const NIGHT_SKY_2: Palette = Palette {\n    bg: 0x1018_20FF,\n") && code.ends_with("\n};\n")
+        code.starts_with("const NIGHT_SKY_2_COPY: Palette = Palette {\n    bg: 0x1018_20FF,\n")
+            && code.ends_with("\n};\n")
     );
     assert_eq!(code.lines().count(), PALETTE_SLOTS + 2);
     for (key, rgba) in saved.list_colors().into_iter().take(PALETTE_SLOTS) {
         let field = format!("\n    {key}: 0x{:04X}_{:04X},\n", rgba >> 16, rgba & 0xFFFF);
         assert!(code.contains(&field), "{key}");
     }
+    type_color(&mut shell, &mut buffers, find_slot("card"), "#182028");
+    type_into(&mut shell, &mut buffers, DRAFT_NAME, "Night Sky 2");
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
     click_draft_control(&mut shell, &mut buffers, SettingsAction::ConfirmReplace);
     assert_eq!(
@@ -750,7 +760,8 @@ fn overwrite_and_a_save_over_a_file_write_only_after_replace_in_their_dialog() {
     click_view_element(&mut shell, &mut buffers, overwrite);
     buffers.draw(&mut shell);
     click_draft_control(&mut shell, &mut buffers, SettingsAction::ConfirmReplace);
-    assert_eq!(shell.view(0).input.keyboard_focus, save);
+    assert_eq!(shell.view(0).input.keyboard_focus, 0);
+    assert!(find_settings_button(shell.view(0), &shell.settings, SettingsAction::SaveDraft).is_none());
     assert!(read_file().starts_with("name=Dusk\nbg=#203040\n"));
     let files: Vec<String> = (fs::read_dir(dir.path.join(THEMES_DIR_NAME)).unwrap())
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -886,15 +897,14 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&SLATE));
     assert_eq!(read_color(&shell, bg_slot), format_bg(&SLATE));
     assert!(has_start_ring(&shell, &SLATE) && !read_draft_card(&shell, SLATE.id).unwrap().has_ring);
-    // The editor shows Slate itself, so its mode, its name and its Save leave the draft of Slate as it is
+    // The editor shows Slate itself, so its mode and its name leave the draft of Slate as it is, and Save is disabled
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     type_into(&mut shell, &mut buffers, DRAFT_NAME, "Kept");
-    click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
-    assert!(dir.path.join(THEMES_DIR_NAME).join("kept.theme").exists());
+    assert!(find_settings_button(shell.view(0), &shell.settings, SettingsAction::SaveDraft).is_none());
     assert!(
         fs::read_to_string(&slate_file)
             .unwrap()
-            .starts_with("name=My theme\nbg=#101820\n")
+            .starts_with("name=Slate copy\nbg=#101820\n")
     );
     click_draft_control(&mut shell, &mut buffers, SettingsAction::OpenDraft(SLATE.id));
     assert_eq!(read_color(&shell, bg_slot), "#101820");
@@ -920,7 +930,7 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     type_into(&mut shell, &mut buffers, DRAFT_NAME, "Paper");
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&SLATE));
-    assert_eq!(read_name(&shell), "My theme");
+    assert_eq!(read_name(&shell), "Slate copy");
     // A draft file that a person cut short still comes back, with the colors of its theme where it has none
     fs::write(drafts_dir.join("mocha.theme"), "bg=#202020\ntext=no color\n").unwrap();
 
@@ -968,7 +978,7 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     click_draft_control(&mut next_run, &mut buffers, SettingsAction::OpenDraft(SLATE.id));
     click_draft_control(&mut next_run, &mut buffers, SettingsAction::SaveDraft);
     assert!(read_draft_card(&next_run, SLATE.id).is_none() && !slate_file.exists());
-    assert_eq!(next_run.settings.draft_start_id(), "my-theme");
+    assert_eq!(next_run.settings.draft_start_id(), "slate-copy");
     assert_eq!(read_color(&next_run, bg_slot), "#101820");
 
     // A file stands where the drafts folder goes, so the write of a draft fails
@@ -984,12 +994,12 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     assert!(read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     assert_eq!(read_color(&shell, bg_slot), "#101820");
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
-    assert!(blocked.path.join(THEMES_DIR_NAME).join("my-theme.theme").exists());
+    assert!(blocked.path.join(THEMES_DIR_NAME).join("slate-copy.theme").exists());
     type_bg(&mut shell, &mut buffers, "#102030");
     assert!(read_draft_message(&shell).0.starts_with("Draft not saved: "));
     fs::remove_file(&blocker).unwrap();
     type_bg(&mut shell, &mut buffers, "#203040");
-    assert!(read_draft_message(&shell).0.is_empty() && blocker.join("my-theme.theme").exists());
+    assert!(read_draft_message(&shell).0.is_empty() && blocker.join("slate-copy.theme").exists());
 
     // A window that starts with no data folder takes the held one at the answer of the person, with its drafts
     let held = TempDir::create("shell-theme-drafts-held");
@@ -1055,7 +1065,7 @@ fn ctrl_z_and_ctrl_y_step_the_theme_under_edit_change_by_change_after_the_text_o
     assert_eq!(read_color(&shell, bg_slot), dragged);
     assert!(read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     assert!(step(&mut shell, &mut buffers, false));
-    assert!(read_color(&shell, bg_slot) == "#101820" && has_draft(&shell, "name=My theme\nbg=#101820\n"));
+    assert!(read_color(&shell, bg_slot) == "#101820" && has_draft(&shell, "name=Slate copy\nbg=#101820\n"));
     assert!(step(&mut shell, &mut buffers, false));
     assert_eq!(read_color(&shell, bg_slot), slate_bg);
     assert!(read_draft_card(&shell, SLATE.id).is_none() && !slate_file.exists());
@@ -1063,7 +1073,7 @@ fn ctrl_z_and_ctrl_y_step_the_theme_under_edit_change_by_change_after_the_text_o
     assert!(!step(&mut shell, &mut buffers, false));
 
     assert!(step(&mut shell, &mut buffers, true));
-    assert!(read_color(&shell, bg_slot) == "#101820" && has_draft(&shell, "name=My theme\nbg=#101820\n"));
+    assert!(read_color(&shell, bg_slot) == "#101820" && has_draft(&shell, "name=Slate copy\nbg=#101820\n"));
     assert!(read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     assert!(step(&mut shell, &mut buffers, true) && step(&mut shell, &mut buffers, true));
     assert!(!step(&mut shell, &mut buffers, true));
@@ -1116,7 +1126,7 @@ fn ctrl_z_and_ctrl_y_step_the_theme_under_edit_change_by_change_after_the_text_o
 
     // A change on Slate itself takes the place of its draft, and the step back puts that draft back
     type_color(&mut shell, &mut buffers, bg_slot, "#303840");
-    assert!(has_draft(&shell, "name=My theme\nbg=#303840\n"));
+    assert!(has_draft(&shell, "name=Slate copy\nbg=#303840\n"));
     shell.focus_field(0, 0);
     buffers.draw(&mut shell);
     assert!(step(&mut shell, &mut buffers, false));
@@ -1413,12 +1423,28 @@ fn the_pointer_on_a_part_of_the_preview_lights_the_rows_of_its_colors_and_a_row_
         [DRAFT_PANE, DRAFT_PANE_TABS, DRAFT_PANE_LINK].map(|id| find_part(&shell, id));
     assert!(list_lit_rows(&shell).is_empty() && pane_part != tabs_part);
 
-    point_at(&mut shell, &mut buffers, DRAFT_PANE_TABS);
+    point_at(&mut shell, &mut buffers, DRAFT_PANE_ACTIVE_TAB);
     let lit = list_lit_rows(&shell);
     assert!(
-        lit.contains(&bar_slot) && lit.contains(&tab_slot) && !lit.contains(&danger_slot),
+        lit.contains(&tab_slot) && !lit.contains(&bar_slot) && !lit.contains(&danger_slot),
         "{lit:?}"
     );
+    // The button of the column «Rest» keeps the fill of its state under the pointer
+    let read_rest_button = |shell: &Shell| {
+        let solver = shell.view(0).solver();
+        let index = (0..solver.elements().len())
+            .find(|&index| solver.element_text(index) == "Button")
+            .unwrap();
+        (solver.elements()[index].id, solver.elements()[index].bg_color)
+    };
+    let (rest_button, _) = read_rest_button(&shell);
+    point_at(&mut shell, &mut buffers, rest_button);
+    assert_eq!(read_rest_button(&shell).1, SLATE.palette.primary);
+    let text_slot = find_slot("text");
+    point_at(&mut shell, &mut buffers, DRAFT_PANE_OTHER_TAB);
+    let lit = list_lit_rows(&shell);
+    assert!(lit.contains(&text_slot) && !lit.contains(&tab_slot), "{lit:?}");
+    point_at(&mut shell, &mut buffers, DRAFT_PANE_ACTIVE_TAB);
     assert!(list_ringed_parts(&shell).is_empty() && shell.has_new_draft_lit);
     buffers.draw(&mut shell);
     assert!(!shell.has_new_draft_lit);
@@ -1484,6 +1510,50 @@ fn the_pointer_on_a_part_of_the_preview_lights_the_rows_of_its_colors_and_a_row_
     open_through_bar(&mut shell, "about:settings");
     buffers.draw(&mut shell);
     assert!(shell.settings.draft_lit.is_none());
+}
+
+// Catches a window that keeps the theme under edit while another tab is in front, so a card of Settings there leaves
+// the colors on screen as they were, and a return to the editor that leaves the picked theme on the window
+#[test]
+fn the_window_shows_the_theme_under_edit_only_while_the_editor_tab_is_in_front() {
+    const EDITED_BAR: u32 = 0x2030_40FF;
+    let dir = TempDir::create("shell-theme-window-tab");
+    let mut shell = open_settings(&dir);
+    open_through_bar(&mut shell, "about:themes");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    type_color(&mut shell, &mut buffers, find_slot("bar"), "#203040");
+    assert_eq!(read_bar_and_page(&shell)[0], EDITED_BAR);
+
+    shell.open_tab(Ok(View::from_page(HostPage::Settings)), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], SLATE.bar);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetTheme(LIGHT.id));
+    assert_eq!(read_bar_and_page(&shell)[0], LIGHT.bar);
+
+    shell.select_tab(0);
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], EDITED_BAR);
+
+    // A drag on the picker of the editor pane, which the press makes active, shows the draft from its first frame
+    click_draft_control(
+        &mut shell,
+        &mut buffers,
+        SettingsAction::PickDraftColor(find_slot("bg")),
+    );
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], LIGHT.bar);
+    let square = find_picker_part(&shell, COLOR_FIELD_SQUARE).unwrap();
+    bring_view_element_into_view(&mut shell, &mut buffers, square, [1280, 800]);
+    move_into_part(&mut shell, square, [300, 300]);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    move_into_part(&mut shell, square, [600, 500]);
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], EDITED_BAR);
+    release_left(&mut shell);
 }
 
 // The Settings page in a Shell that reads its settings from `dir`, as a run of nak on that data folder

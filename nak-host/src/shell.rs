@@ -5757,9 +5757,8 @@ impl Shell {
         }
     }
 
-    // @INVARIANT The whole window shows the theme under edit, and a row shows a typed text or the Replace dialog, only
-    // while a View shows the Themes page, so a closed editor tab leaves none behind and an opened one puts the theme on
-    // the window
+    // @INVARIANT A row shows a typed text, and the Replace dialog stays, only while a View shows the Themes page, so a
+    // closed editor tab leaves neither behind
     fn follow_themes_page(&mut self) {
         if !self.has_themes_page()
             && let Some(draft) = &mut self.settings.theme_draft
@@ -5811,11 +5810,11 @@ impl Shell {
         }
     }
 
-    // The whole window takes the theme under edit in the mode «Theme for nak», and the picked theme in the mode
-    // «Palette for an app» and with no Themes page
+    // @INVARIANT The whole window takes the theme under edit in nak mode while the active View of the active tab
+    // shows the Themes page, so a press on a card of Settings in another tab or pane shows the picked theme
     fn follow_draft_theme(&mut self) -> bool {
-        let has_page = self.has_themes_page();
-        let has_new_theme = self.settings.follow_edited_theme(has_page);
+        let is_editor_active = self.view(self.tab().active_view).is_themes_page();
+        let has_new_theme = self.settings.follow_edited_theme(is_editor_active);
         if has_new_theme {
             self.rebuild_from_settings();
         }

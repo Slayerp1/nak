@@ -79,7 +79,6 @@ const BYTES_PER_MIB: usize = 1 << 20;
 const DEFAULT_PICTURE_MEMORY_BYTES: usize = 512 << 20;
 /// The value of `theme` an older nak wrote for the theme of the OS, read as the default theme.
 const FORMER_SYSTEM_THEME: &str = "system";
-pub const DEFAULT_DRAFT_NAME: &str = "My theme";
 const UNNAMED_THEME_ID: &str = "theme";
 const UNNAMED_THEME_IDS: u32 = 1000;
 const MAX_DRAFT_ENTRIES: usize = 2 * MAX_THEME_FILES;
@@ -268,7 +267,7 @@ impl StoredDraft {
     fn from_theme(start: &'static Theme, is_for_nak: bool) -> Self {
         Self {
             start_id: start.id,
-            name: DEFAULT_DRAFT_NAME.to_owned(),
+            name: start.format_copy_name(),
             theme: Theme {
                 id: "",
                 name: "",
@@ -464,6 +463,15 @@ impl SettingsState {
         let edited = self.find_edited_draft().filter(|edited| edited.is_for_nak)?;
         let start = self.file_themes.iter().find(|theme| theme.id == edited.start_id)?;
         edited.differs_from(start).then_some(*start)
+    }
+
+    /// Whether the theme under edit differs from the theme it started from, enabling Save.
+    pub fn has_unsaved_colors(&self) -> bool {
+        let edited = self.find_edited_draft();
+        edited.is_some_and(|edited| {
+            self.find_theme(edited.start_id)
+                .is_none_or(|start| edited.differs_from(start))
+        })
     }
 
     pub fn is_replacing(&self) -> bool {
@@ -782,16 +790,16 @@ impl SettingsState {
         }
     }
 
-    /// Puts the theme the editor shows on the whole window while a View shows the Themes page (`is_page_open`) and the
-    /// editor is in the mode «Theme for nak». In the mode «Palette for an app» and with no Themes page the window has
-    /// the picked theme. A drag of the picker reaches the window at its release, when `settle_draft` runs. Returns
+    /// Puts the theme the editor shows on the whole window while the active View of the active tab shows the Themes page
+    /// (`is_editor_active`) and the editor is in the mode «Theme for nak». Otherwise the window has the picked theme. A drag of the picker reaches the window at its release, when `settle_draft` runs. Returns
     /// whether the theme of the window changed.
-    pub fn follow_edited_theme(&mut self, is_page_open: bool) -> bool {
+    pub fn follow_edited_theme(&mut self, is_editor_active: bool) -> bool {
         let is_in_drag = self.theme_draft.as_ref().is_some_and(|draft| draft.has_change);
-        if is_page_open && is_in_drag {
+        // A drag that starts in a pane the press made active puts the draft on the window at once
+        if is_editor_active && is_in_drag && self.window_draft.is_some() {
             return false;
         }
-        let edited = is_page_open.then(|| self.find_edited_draft()).flatten();
+        let edited = is_editor_active.then(|| self.find_edited_draft()).flatten();
         let shown = edited.filter(|edited| edited.is_for_nak).map(|edited| Theme {
             id: "",
             name: "",
@@ -1089,10 +1097,12 @@ impl SettingsState {
         let text = self.format_saved_text(target)?;
         self.write_data_file(THEMES_DIR_NAME, &target.file_name, text)?;
         self.scan_theme_files();
-        // The saved theme is the one under edit now, so a stored draft the editor showed leaves
+        // The saved theme is the one under edit now, so a stored draft the editor showed leaves, and the next Save makes a
+        // copy of it
         let saved = find_theme(&self.file_themes, &target.id);
         if let (Some(saved), Some(draft)) = (saved, &mut self.theme_draft) {
             let left = mem::replace(&mut draft.edited.start_id, saved.id);
+            draft.edited.name = saved.format_copy_name();
             self.record_draft_step(if is_shown {
                 StepSource::Removed(left)
             } else {
@@ -1202,12 +1212,8 @@ impl SettingsState {
         self.put_stored_draft(start_id, draft.map(StepDraft::to_stored));
     }
 
-    // Whether the theme under edit has other colors than the theme it started from
     fn is_draft_changed(&self) -> bool {
-        let Some(draft) = &self.theme_draft else {
-            return false;
-        };
-        (self.find_theme(draft.edited.start_id)).is_none_or(|start| draft.edited.differs_from(start))
+        self.theme_draft.is_some() && self.has_unsaved_colors()
     }
 
     // Writes or removes the stored draft of one theme, in `stored_drafts` and in the drafts folder alike

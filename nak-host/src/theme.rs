@@ -67,6 +67,7 @@ static EMBER: Theme = Theme {
 const NAME_KEY: &str = "name";
 const DEVICE_NAMES: [&str; 4] = ["con", "prn", "aux", "nul"];
 pub const MAX_NAME_BYTES: usize = 64;
+const COPY_SUFFIX: &str = " copy";
 const NAK_COLORS: usize = 6;
 const DEFAULT_SCROLLBAR: u32 = 0xA6AD_C8FF;
 const CHANNEL_MAX: u32 = 255;
@@ -162,6 +163,15 @@ impl Theme {
     pub const fn thumb_fill(&self, is_hot: bool) -> u32 {
         let alpha = (self.scrollbar & CHANNEL_MAX) as u8;
         with_alpha(self.scrollbar, if is_hot { alpha } else { alpha.div_ceil(2) })
+    }
+
+    /// Default name for a copy of this theme, trimmed on a UTF-8 boundary to fit `MAX_NAME_BYTES`.
+    pub fn format_copy_name(&self) -> String {
+        let mut end = self.name.len().min(MAX_NAME_BYTES - COPY_SUFFIX.len());
+        while !self.name.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{COPY_SUFFIX}", self.name[..end].trim_end())
     }
 
     pub fn env_flags(&self) -> u16 {
@@ -525,5 +535,17 @@ pub(crate) mod tests {
             let low: Vec<_> = low.iter().flatten().map(|low| (low.key, low.on, low.ratio)).collect();
             assert!(low.is_empty(), "{} {low:?}", theme.id);
         }
+    }
+
+    // Catches a copy name past the limit of a theme file, which Save would refuse, and a cut inside a character
+    #[test]
+    fn the_name_of_a_copy_fits_the_name_limit_and_cuts_on_a_character() {
+        assert_eq!(SLATE.format_copy_name(), "Slate copy");
+        let long_name = "ά".repeat(MAX_NAME_BYTES / 2);
+        let theme = Theme {
+            name: long_name.leak(),
+            ..SLATE
+        };
+        assert_eq!(theme.format_copy_name(), format!("{} copy", "ά".repeat(29)));
     }
 }

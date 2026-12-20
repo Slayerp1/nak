@@ -66,7 +66,7 @@ The theme a person picks in `about:settings` colors only `nak` (its tabs, bars, 
 
 ### One Palette for the App
 
-Every frame starts with `ui.palette` set to `&Palette::GRAY` (a dark gray palette with white buttons and blue links). Assign another `&'static Palette` at the top of `render()` to recolor every widget emitted after it.
+Every frame starts with `ui.palette` set to `&Palette::GRAY` in dark mode (a dark gray palette with white buttons and blue links) and to `&Palette::LIGHT` in light mode. Dark mode is `frame.uses_dark_mode()`, which follows the theme picked in `nak` settings. Assign another `&'static Palette` at the top of `render()` to recolor every widget emitted after it.
 
 Built-in constants on `Palette` are `GRAY`, `GRAY_STEEL`, `GRAY_TEAL`, `GRAY_AMBER`, `SLATE`, `MOCHA`, and `LIGHT`. Struct update syntax builds a custom variation in a `const`:
 
@@ -109,7 +109,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 
 ### Following the Person With `uses_dark_mode()`
 
-`frame.uses_dark_mode()` returns the dark preference reported by `nak` without looping over `EVENT_ENVIRONMENT`. That flag follows the theme picked in `about:settings`, or the OS dark setting when the theme is `System`.
+`frame.uses_dark_mode()` returns the dark preference reported by `nak` without looping over `EVENT_ENVIRONMENT`. That flag follows the theme picked in `about:settings`.
 
 An app with its own toggle can initialize from the preference on the first frame and let the toggle take over after that:
 
@@ -126,7 +126,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 }
 ```
 
-An app without a toggle can read `frame.uses_dark_mode()` on every frame so it updates whenever the theme or OS setting changes:
+An app without a toggle can read `frame.uses_dark_mode()` on every frame so it updates whenever the theme changes:
 
 ```rust
 fn render(frame: &Frame, ui: &mut Ui) {

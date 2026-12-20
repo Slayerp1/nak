@@ -19,11 +19,12 @@
 - `ABI_VERSION` bumped to 2 (v0.1.0 apps continue to run), and every render now runs under the same 160 M instruction limit (hot-frame throttling counts 3 consecutive frames above 31.5 M instructions within 1 second of each other)
 - `ui.slider(id, &mut permille)` and `ui.slider_steps(id, &mut index, &values)` are now owned by the Host, and `frame.find_changed_value(id)` with `EVENT_VALUE_CHANGED` replaces `frame.update_slider`, `frame.update_slider_steps` and the four `slider_*_from_*` helpers
 - `nak_ui::TextInputBuffer` adds two required methods, `as_str` and `set`, so external implementors must add them
-- App palettes are now named `Palette` with a separate `accent` and `accent_hover` color for links, `Tone::Info`, and focus rings, and apps default to `Palette::GRAY` (with `GRAY_STEEL`, `GRAY_TEAL`, `GRAY_AMBER`, `SLATE`, `MOCHA`, and `LIGHT`)
+- App palettes are now named `Palette` with a separate `accent` and `accent_hover` color for links, `Tone::Info`, and focus rings, and the built-in palettes `GRAY`, `GRAY_STEEL`, `GRAY_TEAL`, `GRAY_AMBER`, `SLATE`, `MOCHA` and `LIGHT`
 - Shorter `nak-ui` and `nak-sdk` calls. `ui.span` is removed (text directly inside a paragraph flows), `link`, `link_to`, and `style_link` take styles consistently, `style_alt` is removed (image calls take `alt` last), `title_copy` and `read_input_text` are removed in favor of `TextSource`, `frame.committed_text`, and `frame.locale`, and `icon_text`, `option_id`, and `select_list_id` are no longer re-exported from `nak-sdk`
 - Pressing a modal backdrop emits `is_dismissed(backdrop)` like `Esc`, `PointerEvent::button` now carries the `POINTER_BUTTON_*` bitmask, and `PointerEvent::x()` and `y()` round down
 - A bare `name.md` or `name.markdown` typed in the address bar is refused with instructions to use `./name.md` or `nak://name.md`, and Reload preserves scroll offsets
 - Cut-text tooltips now render in the colors of the app
+- A frame of an app now starts with `Palette::GRAY` in dark mode and `Palette::LIGHT` in light mode, so an app without its own palette turns light under the `Light` theme of `nak`
 
 ### Fixed
 

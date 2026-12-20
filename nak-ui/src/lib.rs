@@ -123,6 +123,7 @@ use nak_abi::element::{
     WATCH_MASK, WATCH_SCROLL, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_ext_record_words, count_ext_words_before,
     count_first_mask_words, read_link_block, read_mask2,
 };
+use nak_abi::event::ENV_DARK;
 use nak_abi::frame::{FRAME_HOVER_IDS, FRAME_INPUT_TEXT_EDITED, FrameContext, TextSplice, WatchEntry};
 use nak_abi::icon;
 use nak_abi::queue::{OP_SCROLL_INTO_VIEW, SQE_SCROLL_START, Sqe};
@@ -320,8 +321,9 @@ const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 // into the caller, while `"z"` keeps them as calls and multiplies frame instructions.
 #[rustfmt::skip]
 pub struct Ui<S> {
-    /// The colors the components take, `Palette::GRAY` at the start of every frame. A guest that sets another
-    /// `&'static Palette` changes the components written after it.
+    /// The colors the components take. A frame starts with `Palette::GRAY` in dark mode (`ENV_DARK` of the frame) and
+    /// with `Palette::LIGHT` in light mode. A guest that sets another `&'static Palette` changes the components written
+    /// after it.
     pub palette          : &'static Palette,
 
     sink                 : S,
@@ -359,7 +361,11 @@ impl<S: ElementSink> Ui<S> {
     #[doc(hidden)]
     pub fn new(sink: S, frame: &FrameContext) -> Self {
         let clear_disabled = |id| if id == DISABLED_ID { 0 } else { id };
-        let palette = &Palette::GRAY;
+        let palette = if frame.env_flags & ENV_DARK != 0 {
+            &Palette::GRAY
+        } else {
+            &Palette::LIGHT
+        };
         Self {
             palette,
             sink,
@@ -4850,7 +4856,7 @@ impl Palette {
         danger: MOCHA_RED,
     };
 
-    /// A dark gray palette with white buttons and blue links, the default of every frame.
+    /// A dark gray palette with white buttons and blue links, the start palette of a frame in dark mode.
     pub const GRAY: Self = Self {
         bg: 0x1616_16FF,
         card: 0x2C2C_2CFF,
@@ -4914,7 +4920,7 @@ impl Palette {
         ..Self::MOCHA
     };
 
-    /// A light palette on a white page with blue buttons and blue links.
+    /// A light palette on a white page with blue buttons and blue links, the start palette of a frame in light mode.
     pub const LIGHT: Self = Self {
         bg: 0xFFFF_FFFF,
         card: 0xF6F8_FAFF,

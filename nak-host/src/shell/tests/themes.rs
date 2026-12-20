@@ -4,11 +4,13 @@ use crate::data_dir::THEMES_DIR_NAME;
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
 use crate::theme::tests::DUSK_FILE;
 use crate::theme::{LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, SLATE};
+use nak_ui::Palette;
 
 // Catches a click on a theme card that leaves the bar or the page in the old theme, changes the ring of the app beside it,
-// or is not kept for the next run, and an address field of Slate that takes the fill of the bar behind it
+// leaves that app on the dark palette its frames started with, or is not kept for the next run, and an address field of
+// Slate that takes the fill of the bar behind it
 #[test]
-fn a_click_on_a_theme_card_colors_nak_at_once_leaves_the_app_beside_it_and_stays_for_the_next_run() {
+fn a_click_on_a_theme_card_colors_nak_at_once_turns_the_app_beside_it_light_and_stays_for_the_next_run() {
     let dir = TempDir::create("shell-theme-click");
     let files = GuestFiles::write("theme_click", 1);
     fs::write(&files.paths[0], pack_guest("counter", &TEST_KEY)).unwrap();
@@ -27,6 +29,7 @@ fn a_click_on_a_theme_card_colors_nak_at_once_leaves_the_app_beside_it_and_stays
         colors
     };
     let app_ring = read_app_ring(&shell);
+    assert_eq!(shell.view(1).background_color(), Some(Palette::GRAY.bg));
     let [bar, page] = read_bar_and_page(&shell);
     let field = find_shell_index(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     assert_ne!(shell.shell_solver.elements()[field].bg_color, bar);
@@ -44,6 +47,9 @@ fn a_click_on_a_theme_card_colors_nak_at_once_leaves_the_app_beside_it_and_stays
     assert_eq!(light_bar, LIGHT.bar);
     assert!(light_bar != bar && light_page != page);
     assert_eq!(read_app_ring(&shell), app_ring);
+    wait_for_arrivals(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.view(1).background_color(), Some(Palette::LIGHT.bg));
     assert_eq!(
         fs::read_to_string(dir.path.join("settings.cfg")).unwrap(),
         "theme=light\n"

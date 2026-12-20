@@ -734,8 +734,7 @@ impl Frame {
         FRAME_GEN.load(Ordering::Relaxed) == 1
     }
 
-    /// Whether dark mode is active, `ENV_DARK` of this frame. Follows the theme picked in `nak` settings, or the OS dark
-    /// setting under `System`.
+    /// Whether dark mode is active, `ENV_DARK` of this frame. Follows the theme picked in `nak` settings.
     #[inline]
     pub fn uses_dark_mode(&self) -> bool {
         self.0.env_flags & ENV_DARK != 0

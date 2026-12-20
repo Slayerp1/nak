@@ -89,15 +89,16 @@ pub enum GroupStep {
 /// start of its first drawn line in device pixels, its font in device pixels without `FONT_ELLIPSIS`, whether it wraps
 /// and its whole frame text. Its colors are the colors of the app as written, the color of its text, the fill of the
 /// nearest element from the text up with an opaque fill, and the border color of the nearest one with a visible border.
+#[rustfmt::skip]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CutText<'a> {
-    pub inner: ClipRect,
-    pub font_size: u16,
-    pub wraps: bool,
-    pub text_color: u32,
-    pub bg: Option<u32>,
-    pub border: Option<u32>,
-    pub text: &'a str,
+    pub inner      : ClipRect,
+    pub font_size  : u16,
+    pub wraps      : bool,
+    pub text_color : u32,
+    pub bg         : Option<u32>,
+    pub border     : Option<u32>,
+    pub text       : &'a str,
 }
 
 /// A top layer of a frame, its index and the index of its anchor, whether it shows on hover, whether the last place pass

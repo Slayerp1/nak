@@ -156,14 +156,15 @@ impl MenuEntry {
 
 /// The whole text of a cut text of a View, the box inside its padding in device pixels cut to the View and placed from its
 /// top left corner, its font in device pixels and whether it wraps, which the shell writes in place over it.
+#[rustfmt::skip]
 pub(super) struct CutTip {
-    pub(super) inner: ClipRect,
-    pub(super) font_size: u16,
-    pub(super) wraps: bool,
-    pub(super) text_color: u32,
-    pub(super) bg: Option<u32>,
-    pub(super) border: Option<u32>,
-    pub(super) text: String,
+    pub(super) inner      : ClipRect,
+    pub(super) font_size  : u16,
+    pub(super) wraps      : bool,
+    pub(super) text_color : u32,
+    pub(super) bg         : Option<u32>,
+    pub(super) border     : Option<u32>,
+    pub(super) text       : String,
 }
 
 /// The tooltips of the bars of a shell frame, the anchor of each and the id of the one the shell shows. The shell builds its

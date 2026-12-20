@@ -178,6 +178,8 @@ pub const SLIDER_THUMB_SIZE: u16 = 16;
 pub const TOGGLE_HEIGHT: u16 = 22;
 /// The width of the switch of `Ui::toggle`, in pixels.
 pub const TOGGLE_WIDTH: u16 = 40;
+/// The width and the height of the knob inside the switch of `Ui::toggle`, in pixels.
+pub const TOGGLE_KNOB_SIZE: u16 = 16;
 /// The most decimal digits of a `u32`, the room a sink needs for a number.
 #[doc(hidden)]
 pub const U32_DIGITS: usize = 10;
@@ -1858,7 +1860,7 @@ impl<'p, S: ElementSink> Ui<'p, S> {
             let track = Style::new()
                 .w(TOGGLE_WIDTH)
                 .h(TOGGLE_HEIGHT)
-                .pad(3)
+                .pad((TOGGLE_HEIGHT - TOGGLE_KNOB_SIZE) / 2)
                 .radius(TOGGLE_HEIGHT / 2)
                 .bg(paint.fill)
                 .ext(paint.ext_index);
@@ -1866,9 +1868,9 @@ impl<'p, S: ElementSink> Ui<'p, S> {
                 let knob = Style::new()
                     .overlay()
                     .anchor_center_y()
-                    .w(16)
-                    .h(16)
-                    .radius(8)
+                    .w(TOGGLE_KNOB_SIZE)
+                    .h(TOGGLE_KNOB_SIZE)
+                    .radius(TOGGLE_KNOB_SIZE / 2)
                     .bg(paint.mark);
                 ui.element(if on { knob.anchor_right() } else { knob });
             });

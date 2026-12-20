@@ -42,7 +42,7 @@ use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
-    DRAFT_NAME, HostPage, PinFailureAction, SEARCH_ENGINE_ROW, find_draft_field, find_opened_page,
+    DRAFT_NAME, HostPage, PinFailureAction, SEARCH_ENGINE_ROW, find_draft_field, find_draft_lit, find_opened_page,
     find_pin_failure_action, find_settings_action, find_zoom_at_permille, is_search_url_field, is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
@@ -298,6 +298,8 @@ pub struct Shell {
     frame_log              : Option<Vec<FrameRecord>>,
     decoders               : DecodeThreads,
     has_deferred_pictures  : bool,
+    /// Whether the last frame changed the lit rows and parts of the Themes page, which the next frame draws.
+    has_new_draft_lit      : bool,
     has_stopped_fetches    : bool,
 
     is_window_hidden       : bool,
@@ -387,6 +389,7 @@ impl Shell {
             frame_log: None,
             decoders: DecodeThreads::new(Arc::clone(&wake)),
             has_deferred_pictures: false,
+            has_new_draft_lit: false,
             has_stopped_fetches: false,
             is_window_hidden: false,
             hidden_budgets: HashMap::new(),
@@ -741,6 +744,7 @@ impl Shell {
             || self.fonts.glyphs.has_missing_glyphs()
             || self.fonts.deferred_query_count() != 0
             || self.has_deferred_pictures
+            || self.has_new_draft_lit
             || (0..self.tab().views.len()).any(|index| {
                 let view = self.view(index);
                 view.has_returned_job()
@@ -902,9 +906,7 @@ impl Shell {
         if self.settings.search_draft.is_some() {
             self.settle_search_draft();
         }
-        if self.settings.theme_draft.is_some() {
-            self.end_stray_theme_draft();
-        }
+        self.follow_themes_page();
         self.refresh_utc_offset();
         self.frame_started = Instant::now();
         let clock_us = self.calculate_clock_us(self.frame_started);
@@ -1029,6 +1031,7 @@ impl Shell {
             self.end_drag();
         }
         self.update_inspected_element();
+        self.has_new_draft_lit = self.follow_draft_highlight(pointer_view);
         let tooltip_solved = self.solve_cut_tooltip(&rects, &mut slot.primitives[view_primitives..view_capacity]);
         view_primitives += tooltip_solved.emitted_primitives;
         view_dropped += tooltip_solved.dropped_primitives;
@@ -5749,23 +5752,47 @@ impl Shell {
     }
 
     // @INVARIANT The whole window shows the theme under edit, and a row shows a typed text, only while a View shows the
-    // Themes page, so a closed editor tab leaves neither behind
-    fn end_stray_theme_draft(&mut self) {
-        if (self.tabs.iter().flat_map(|tab| &tab.views)).any(View::is_themes_page) {
-            return;
-        }
-        if let Some(draft) = &mut self.settings.theme_draft {
+    // Themes page, so a closed editor tab leaves neither behind and an opened one puts the theme on the window
+    fn follow_themes_page(&mut self) {
+        if !self.has_themes_page()
+            && let Some(draft) = &mut self.settings.theme_draft
+        {
             draft.typed = None;
         }
-        self.hide_theme_draft();
+        self.follow_draft_theme();
     }
 
-    fn hide_theme_draft(&mut self) -> bool {
-        let was_on_window = self.settings.hide_draft();
-        if was_on_window {
-            self.rebuild_from_settings();
+    fn has_themes_page(&self) -> bool {
+        (self.tabs.iter().flat_map(|tab| &tab.views)).any(View::is_themes_page)
+    }
+
+    // The part of the preview or the row of a color under the pointer of the Themes page lights the rows or the parts
+    // that share its colors. It runs once a frame on the solved Views, so a scroll, a key and a change of the tab move
+    // the lit set as a pointer move does. Returns whether the lit set changed, the one case that builds the Themes
+    // pages again
+    fn follow_draft_highlight(&mut self, pointer_view: Option<usize>) -> bool {
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        let last = self.settings.draft_lit;
+        let page = pointer_view
+            .map(|index| self.view(index))
+            .filter(|view| view.is_themes_page());
+        let lit = page.and_then(|view| {
+            let hover_ids = view.collect_hover_ids(pointer_x, pointer_y);
+            hover_ids.into_iter().find_map(|id| find_draft_lit(id, last))
+        });
+        if lit == last {
+            return false;
         }
-        was_on_window
+        self.settings.draft_lit = lit;
+        let views = self.tabs.iter_mut().flat_map(|tab| &mut tab.views);
+        for view in views.filter(|view| view.is_themes_page()) {
+            view.build_page(&self.settings);
+        }
+        // The pages solve again here, so a press before the next frame reads the boxes of the new page
+        for index in 0..self.tab().views.len() {
+            self.solve_view_hit_test(index);
+        }
+        true
     }
 
     // The whole window takes the colors of the theme under edit when an edit ends, a drag at its release
@@ -5776,8 +5803,11 @@ impl Shell {
         }
     }
 
+    // The whole window takes the theme under edit in the mode «Theme for nak», and the picked theme in the mode
+    // «Palette for an app» and with no Themes page
     fn follow_draft_theme(&mut self) -> bool {
-        let has_new_theme = !ptr::eq(self.settings.theme(), self.shell_solver.theme());
+        let has_page = self.has_themes_page();
+        let has_new_theme = self.settings.follow_edited_theme(has_page);
         if has_new_theme {
             self.rebuild_from_settings();
         }
@@ -6405,11 +6435,7 @@ impl Shell {
 
     fn apply_escape(&mut self) -> bool {
         if self.open_popover.is_none() && self.address_edit().is_none() {
-            // A focused field takes Esc for its blur and an app takes it as a key, so only a page of nak with no field
-            // in edit gives Esc to the theme under edit
-            let view = self.active_view();
-            let hides_draft = view.is_host_page() && view.input.field_edit.is_none();
-            return self.dismiss_innermost_layer() || hides_draft && self.hide_theme_draft();
+            return self.dismiss_innermost_layer();
         }
         if matches!(self.open_popover, Some(ShellPopover::Context(_))) {
             return self.close_popover();

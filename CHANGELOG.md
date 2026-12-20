@@ -15,11 +15,13 @@
 - `Query::take_changed` for reacting to refreshed responses even when the payload length stays the same
 - `nak --screenshot` accepts `--with-bars` to include the tab bar and address bar, and `--theme <id>` to pick the theme
 - `Gray Steel`, `Gray Teal`, and `Gray Amber` variations of the `Gray` theme, picked with the dots on the `Gray` card, and a `scrollbar` color in themes and theme files for the scrollbar thumb of `nak` pages
+- `TOGGLE_KNOB_SIZE` in `nak-ui`, the size of the knob of `ui.toggle`
+- Theme editor preview highlights the colors used by the hovered part (and the parts using a hovered color row), with a button, switch, and list row shown at rest, hovered, and pressed
 - Contrast warnings in the theme editor and Settings for colors below WCAG 2 minimum contrast
 - `Style::selects_on_focus` (`A11Y_SELECTS_ON_FOCUS`) to select all text in a field on the press that focuses it, used by the hex field of `ui.color_picker`
 - `Ctrl+Z` and `Ctrl+Y` (`Ctrl+Shift+Z`) in the theme editor step back and forward through the last 60 color changes, mode switches, saves, and card presses
 - Theme editor drafts saved to `<data folder>/drafts/` across restarts as `<name> · Draft *` cards until saved or deleted with `x`
-- Theme editor at `about:themes` (opened from Appearance in Settings) with a color list, a color picker, a live preview pane, a button that shows the draft on the whole window until `Esc`, `Save` to `<data folder>/themes/<id>.theme`, and `Copy` of the file text or a Rust `const` `Palette`
+- Theme editor at `about:themes` (opened from Appearance in Settings) with a color list, a color picker, a live preview pane, the theme under edit shown on the whole window, `Save` to `<data folder>/themes/<id>.theme`, and `Copy` of the file text or a Rust `const` `Palette`
 
 ### Changed
 

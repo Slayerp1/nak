@@ -3,8 +3,9 @@ use super::*;
 use crate::data_dir::{DRAFTS_DIR_NAME, THEMES_DIR_NAME};
 use crate::pages::{
     DRAFT_CARD_ID_NAME, DRAFT_MESSAGE, DRAFT_NAME, DRAFT_PANE, DRAFT_PANE_LINK, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM,
-    DRAFT_STARTS, DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR, SETTINGS_CARDS, ThemeCardIds,
+    DRAFT_STARTS, DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR, SETTINGS_CARDS, ThemeCardIds, find_draft_lit,
 };
+use crate::settings::DraftLit;
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
 use crate::theme::{
     COLOR_NOTES, GRAYS, LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MIN_TEXT_CONTRAST, PALETTE_SLOTS, THEME_SLOTS,
@@ -308,13 +309,15 @@ fn a_wrong_or_deleted_theme_file_leaves_the_default_theme_and_a_line_that_names_
     );
 }
 
-// Catches an edit of the picker or of a hex field that misses the row, the picker or the preview pane, an edit or a drag
-// that reaches the window before its end or without the button, a text that is no color of its row that changes the draft
-// or leaves its field unmarked, a draft that writes the settings file or changes the ring of the app beside the page, an Esc
-// the draft takes from a focused field or from an app, a draft left on the window by a gone page, a pick or a reset, a field
-// that keeps the focus in a tab left for another, a hue one row hands to the next, and a page wider than a View of 300 px
+// Catches an edit of the picker or of a hex field that misses the row, the picker or the preview pane, a drag that
+// reaches the window before its release, a card, a typed color, a key or a mode switch that the window misses in the
+// mode «Theme for nak», a window that follows the theme under edit in the mode «Palette for an app» or with no Themes
+// page, a Themes page opened again that leaves the window on the picked theme, a text that is no color of its row that
+// changes the draft or leaves its field unmarked, a draft that writes the settings file or changes the ring of the app
+// beside the page, a field that keeps the focus in a tab left for another, a hue one row hands to the next, and a page
+// wider than a View of 300 px
 #[test]
-fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_the_window_until_esc() {
+fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_the_window_in_the_mode_for_nak() {
     let dir = TempDir::create("shell-theme-editor");
     let files = GuestFiles::write("theme_editor", 1);
     fs::write(&files.paths[0], pack_guest("counter", &TEST_KEY)).unwrap();
@@ -352,11 +355,12 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
 
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(dusk));
     assert!(read_pane(&shell).tabs == dusk.bar && dusk.bar != dusk.palette.bg);
+    assert!(read_bar_and_page(&shell)[0] == dusk.bar && dusk.bar != window[0]);
     click_draft_control(&mut shell, &mut buffers, SettingsAction::PickDraftColor(accent_slot));
     assert_eq!(read_picker_color(&shell), dusk.palette.accent);
     assert!(find_picker_part(&shell, COLOR_FIELD_ALPHA).is_some());
     let picker_room = measure_picker_room(&shell);
-    let page_accent = picked_theme.palette.accent;
+    let page_accent = dusk.palette.accent;
     let borders = [accent_slot, bg_slot].map(|slot| read_draft_row(shell.view(0), slot).border);
     assert!(borders[0] == page_accent && borders[1] != page_accent);
 
@@ -376,9 +380,13 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
         let row = read_draft_row(shell.view(0), accent_slot);
         assert_eq!((row.swatch, row.text), (rgba, format!("#{:06X}", rgba >> 8)));
         assert_eq!(read_pane(&shell).link, rgba);
-        assert_eq!(read_bar_and_page(&shell), window);
+        // The page draws the border of its picked row with the accent of the window, which waits for the release
+        assert_eq!(row.border, page_accent);
     }
     release_left(&mut shell);
+    buffers.draw(&mut shell);
+    let page_accent = dragged[3];
+    assert_eq!(read_draft_row(shell.view(0), accent_slot).border, page_accent);
 
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     shell.navigate(2, Navigation::Open(themes_page.clone()), 1280, 800);
@@ -399,23 +407,19 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
         replace_focused_text(&mut shell, wrong);
         buffers.draw(&mut shell);
         let row = read_draft_row(shell.view(0), bg_slot);
-        assert_eq!(
-            (row.text.as_str(), row.field_border),
-            (wrong, picked_theme.palette.danger)
-        );
+        assert_eq!((row.text.as_str(), row.field_border), (wrong, dusk.palette.danger));
         assert_eq!(read_pane(&shell).root, 0x1020_30FF, "{wrong}");
     }
     let bar_field = read_draft_row(shell.view(0), bar_slot).field;
     click_view_element(&mut shell, &mut buffers, bar_field);
     buffers.draw(&mut shell);
     let row = read_draft_row(shell.view(0), bg_slot);
-    assert!(row.text == "#102030" && row.field_border != picked_theme.palette.danger);
+    assert!(row.text == "#102030" && row.field_border != dusk.palette.danger);
     let row = read_draft_row(shell.view(0), bar_slot);
     assert_eq!(row.text, format!("#{:06X}", row.swatch >> 8));
     replace_focused_text(&mut shell, "#40506080");
     buffers.draw(&mut shell);
     assert_eq!(read_pane(&shell).tabs, 0x4050_6080);
-    assert_eq!(read_bar_and_page(&shell), window);
 
     assert_eq!(text_slot, border_slot + 1);
     let [border_field, text_field] = [border_slot, text_slot].map(|slot| read_draft_row(shell.view(0), slot).field);
@@ -444,7 +448,6 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
             .all(|part| !border_parts.contains(&Some(*part)))
     );
 
-    click_draft_control(&mut shell, &mut buffers, SettingsAction::ToggleDraftOnWindow);
     assert_eq!(read_bar_and_page(&shell), [0x4050_6080, dusk.palette.surface]);
     assert_eq!(read_app_ring(&shell), app_ring);
     click_view_element(&mut shell, &mut buffers, bar_field);
@@ -473,9 +476,12 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
 
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     assert_eq!(count_rows(&shell), PALETTE_SLOTS);
-    assert_eq!(read_draft_row(shell.view(0), bg_slot).border, dragged[3]);
+    assert_eq!(
+        read_draft_row(shell.view(0), bg_slot).border,
+        picked_theme.palette.accent
+    );
     assert_eq!(read_picker_color(&shell), 0x1020_30FF);
-    assert_eq!(read_bar_and_page(&shell)[0], 0x1020_30FF);
+    assert_eq!(read_bar_and_page(&shell), window);
     // A second View on the page can change the draft while a text is typed in this one, as the direct calls do here
     click_view_element(&mut shell, &mut buffers, bg_field);
     replace_focused_text(&mut shell, "#12");
@@ -483,60 +489,57 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
     buffers.draw(&mut shell);
     assert_eq!(count_rows(&shell), THEME_SLOTS);
     assert_eq!(read_draft_row(shell.view(0), bg_slot).text, "#102030");
+    assert_eq!(read_bar_and_page(&shell)[0], 0x1020_30FF);
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     click_view_element(&mut shell, &mut buffers, bg_field);
     replace_focused_text(&mut shell, "#12");
     shell.apply_settings_action(0, SettingsAction::StartDraft(dusk), 1280, 800);
     buffers.draw(&mut shell);
-    assert_eq!(read_bar_and_page(&shell)[0], dusk.palette.bg);
+    assert_eq!(read_bar_and_page(&shell), window);
     let dusk_bg = format!("#{:06X}", dusk.palette.bg >> 8);
     assert_eq!(read_draft_row(shell.view(0), bg_slot).text, dusk_bg);
+    // The app beside the page gets the dark flag of the theme of the window, so a light theme under edit reaches it
+    // only in the mode «Theme for nak»
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&LIGHT));
+    wait_for_arrivals(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.view(1).background_color(), Some(Palette::GRAY.bg));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(true));
     wait_for_arrivals(&mut shell);
     buffers.draw(&mut shell);
     assert_eq!(shell.view(1).background_color(), Some(Palette::LIGHT.bg));
     click_view_element(&mut shell, &mut buffers, bg_field);
     replace_focused_text(&mut shell, "#101418");
     buffers.draw(&mut shell);
-    assert_eq!(read_bar_and_page(&shell)[0], 0x1014_18FF);
     wait_for_arrivals(&mut shell);
     buffers.draw(&mut shell);
     assert_eq!(shell.view(1).background_color(), Some(Palette::GRAY.bg));
+    click_view_element(&mut shell, &mut buffers, bar_field);
+    replace_focused_text(&mut shell, "#405060");
+    buffers.draw(&mut shell);
     let hues = find_picker_part(&shell, COLOR_FIELD_HUE).unwrap();
     shell.view_mut(0).show_keyboard_focus(hues);
     assert_eq!(press_control_key(&mut shell, NamedKey::PageUp), Some(true));
     buffers.draw(&mut shell);
     let bar = read_picker_color(&shell);
-    assert!(bar != 0x1014_18FF && read_bar_and_page(&shell)[0] == bar);
+    assert!(bar != 0x4050_60FF && read_bar_and_page(&shell)[0] == bar);
     assert_eq!(
-        read_draft_row(shell.view(0), bg_slot).text,
+        read_draft_row(shell.view(0), bar_slot).text,
         format!("#{:06X}", bar >> 8)
     );
 
-    let app_pane = shell.calculate_view_rects()[1];
-    let app_center = [app_pane.min_x + app_pane.max_x, app_pane.min_y + app_pane.max_y].map(|sum| sum / 2);
-    click_at(&mut shell, &mut buffers, app_center[0], app_center[1]);
-    assert!(!shell.apply_escape());
-    // The router of the keys gives Esc to the window first and to the focused field after it
-    click_view_element(&mut shell, &mut buffers, bg_field);
-    assert!(!shell.apply_escape());
-    shell.apply_field_key(&Key::Named(NamedKey::Escape), false);
-    assert!(shell.apply_escape());
-    buffers.draw(&mut shell);
-    assert_eq!(read_bar_and_page(&shell), window);
-    assert_eq!(read_pane(&shell).tabs, bar);
-
+    // The window has the picked theme while no View shows the Themes page, and the theme under edit once one does
     click_view_element(&mut shell, &mut buffers, bg_field);
     replace_focused_text(&mut shell, "#12");
     open_through_bar(&mut shell, "about:settings");
     buffers.draw(&mut shell);
     assert!(!dir.path.join("settings.cfg").exists());
+    assert_eq!(read_bar_and_page(&shell)[0], window[0]);
     click_view_element(&mut shell, &mut buffers, OPEN_THEME_EDITOR);
     buffers.draw(&mut shell);
     assert!(shell.tabs.len() == 2 && shell.view(0).is_themes_page());
     let row = read_draft_row(shell.view(0), bg_slot);
     assert_eq!(row.text, format!("#{:06X}", row.swatch >> 8));
-    click_draft_control(&mut shell, &mut buffers, SettingsAction::ToggleDraftOnWindow);
     assert_eq!(read_bar_and_page(&shell)[0], bar);
     open_through_bar(&mut shell, "about:settings");
     buffers.draw(&mut shell);
@@ -555,16 +558,15 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
     buffers.draw(&mut shell);
     assert_ne!(read_draft_row(shell.view(0), accent_slot).swatch, 0xABCD_EFFF);
 
-    click_draft_control(&mut shell, &mut buffers, SettingsAction::ToggleDraftOnWindow);
+    // A theme picked in Settings is on the window once the editor is in the mode «Palette for an app»
     shell.apply_settings_action(0, SettingsAction::SetTheme(LIGHT.id), 1280, 800);
     buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], bar);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     assert_eq!(read_bar_and_page(&shell)[0], LIGHT.bar);
-    assert_eq!(read_pane(&shell).tabs, bar);
-    click_draft_control(&mut shell, &mut buffers, SettingsAction::ToggleDraftOnWindow);
     shell.apply_settings_action(0, SettingsAction::ResetToDefaults, 1280, 800);
     buffers.draw(&mut shell);
     assert_eq!(read_bar_and_page(&shell)[0], window[0]);
-    assert_eq!(read_pane(&shell).tabs, bar);
 
     buffers.draw_at(&mut shell, 300, 800);
     let solver = shell.view(0).solver();
@@ -686,10 +688,9 @@ fn a_gray_dot_picks_its_variation_in_settings_and_starts_a_draft_in_the_editor_w
     let [gray, teal, amber] = ["gray", "gray_teal", "gray_amber"].map(find_place);
 
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetTheme(GRAYS[amber].id));
-    let accent = shell.settings.theme().palette.accent;
-    let card = read_theme_card(shell.view(0), &SETTINGS_CARDS, &GRAYS[gray], accent);
+    let card = read_theme_card(shell.view(0), &SETTINGS_CARDS, &GRAYS[gray]);
     assert_eq!((card.name.as_str(), card.has_ring), (GRAYS[amber].name, true));
-    let dots = read_gray_dots(shell.view(0), &SETTINGS_CARDS, accent);
+    let dots = read_gray_dots(shell.view(0), &SETTINGS_CARDS);
     assert_eq!([dots.ringed, dots.smaller], [vec![amber], vec![amber]]);
     let sets_gray = |element: &&UiElement| {
         find_settings_action(element.id, &shell.settings) == Some(SettingsAction::SetTheme(GRAYS[gray].id))
@@ -698,7 +699,7 @@ fn a_gray_dot_picks_its_variation_in_settings_and_starts_a_draft_in_the_editor_w
 
     open_through_bar(&mut shell, "about:themes");
     buffers.draw(&mut shell);
-    let read_start = |shell: &Shell, theme: &Theme| read_theme_card(shell.view(0), &DRAFT_STARTS, theme, accent);
+    let read_start = |shell: &Shell, theme: &Theme| read_theme_card(shell.view(0), &DRAFT_STARTS, theme);
     let card = read_start(&shell, &GRAYS[gray]);
     assert_eq!((card.name.as_str(), card.has_ring), (GRAYS[amber].name, true));
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&GRAYS[teal]));
@@ -749,8 +750,9 @@ fn the_thumb_of_a_page_of_nak_takes_the_scrollbar_color_of_the_theme_and_the_sol
 // Catches a change with no draft card or file, a card of a theme that opens its draft, drops it or keeps the name of
 // another draft, a mode switch or a Save on a theme that removes the draft the editor does not show, a draft card
 // that does not bring its colors back, a draft the next run or a held data folder does not give or gives only when
-// whole, a draft card in Settings, an x or a Save that leaves its draft behind or moves the editor from another
-// theme, and a failed write that takes the draft from the editor, blocks Save or keeps its line past the next write
+// whole, a draft of the next run that the window does not show, a draft card in Settings, an x or a Save that leaves
+// its draft behind or moves the editor from another theme, and a failed write that takes the draft from the editor,
+// blocks Save or keeps its line past the next write
 #[test]
 fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_x_or_a_save() {
     let dir = TempDir::create("shell-theme-drafts");
@@ -771,19 +773,18 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
             .element_text(find_view_element(page, DRAFT_NAME))
             .to_owned()
     };
-    let has_start_ring =
-        |shell: &Shell, theme: &Theme| read_theme_card(shell.view(0), &DRAFT_STARTS, theme, accent).has_ring;
+    let has_start_ring = |shell: &Shell, theme: &Theme| read_theme_card(shell.view(0), &DRAFT_STARTS, theme).has_ring;
     let format_bg = |theme: &Theme| format!("#{:06X}", theme.palette.bg >> 8);
 
     type_bg(&mut shell, &mut buffers, "#101820");
     assert!(fs::read_to_string(&slate_file).unwrap().contains("\nbg=#101820\n"));
-    let card = read_draft_card(&shell, SLATE.id, accent).unwrap();
+    let card = read_draft_card(&shell, SLATE.id).unwrap();
     assert_eq!((card.name.as_str(), card.has_ring), ("Slate \u{b7} Draft *", true));
     assert!(!has_start_ring(&shell, &SLATE));
 
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&SLATE));
     assert_eq!(read_color(&shell, bg_slot), format_bg(&SLATE));
-    assert!(has_start_ring(&shell, &SLATE) && !read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(has_start_ring(&shell, &SLATE) && !read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     // The editor shows Slate itself, so its mode, its name and its Save leave the draft of Slate as it is
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     type_into(&mut shell, &mut buffers, DRAFT_NAME, "Kept");
@@ -796,7 +797,7 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     );
     click_draft_control(&mut shell, &mut buffers, SettingsAction::OpenDraft(SLATE.id));
     assert_eq!(read_color(&shell, bg_slot), "#101820");
-    assert!(!has_start_ring(&shell, &SLATE) && read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(!has_start_ring(&shell, &SLATE) && read_draft_card(&shell, SLATE.id).unwrap().has_ring);
 
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&LIGHT));
     let square = find_picker_part(&shell, COLOR_FIELD_SQUARE).unwrap();
@@ -807,13 +808,13 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     buffers.draw(&mut shell);
     move_into_part(&mut shell, square, [600, 500]);
     buffers.draw(&mut shell);
-    assert!(read_draft_card(&shell, LIGHT.id, accent).is_none() && !light_file.exists());
+    assert!(read_draft_card(&shell, LIGHT.id).is_none() && !light_file.exists());
     release_left(&mut shell);
     buffers.draw(&mut shell);
-    assert!(read_draft_card(&shell, LIGHT.id, accent).unwrap().has_ring && light_file.exists());
-    assert!(!read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(read_draft_card(&shell, LIGHT.id).unwrap().has_ring && light_file.exists());
+    assert!(!read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     type_bg(&mut shell, &mut buffers, &format_bg(&LIGHT));
-    assert!(read_draft_card(&shell, LIGHT.id, accent).is_none() && !light_file.exists());
+    assert!(read_draft_card(&shell, LIGHT.id).is_none() && !light_file.exists());
     type_bg(&mut shell, &mut buffers, "#F0F0F0");
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     type_into(&mut shell, &mut buffers, DRAFT_NAME, "Paper");
@@ -828,9 +829,11 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     open_through_bar(&mut next_run, "about:themes");
     buffers.draw(&mut next_run);
     for id in [SLATE.id, LIGHT.id, "mocha"] {
-        assert!(read_draft_card(&next_run, id, accent).is_some(), "{id}");
+        assert!(read_draft_card(&next_run, id).is_some(), "{id}");
     }
     assert_eq!(read_color(&next_run, bg_slot), "#101820");
+    // The editor opens on the stored draft of the picked theme, and the window has its colors in the first frame
+    assert_eq!(next_run.settings.theme().palette.bg, 0x1018_20FF);
     // The picked row is one of the six of nak, which the palette mode of the Light draft does not show
     click_draft_control(
         &mut next_run,
@@ -852,18 +855,18 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     let read_bg_and_text = |shell: &Shell| [bg_slot, text_slot].map(|slot| read_color(shell, slot));
     assert_eq!(read_bg_and_text(&next_run), ["#202020".to_owned(), mocha_text.clone()]);
     click_draft_control(&mut next_run, &mut buffers, SettingsAction::DeleteDraft(LIGHT.id));
-    assert!(read_draft_card(&next_run, LIGHT.id, accent).is_none() && !light_file.exists());
+    assert!(read_draft_card(&next_run, LIGHT.id).is_none() && !light_file.exists());
     assert_eq!(read_bg_and_text(&next_run), ["#202020".to_owned(), mocha_text]);
-    assert!(read_draft_card(&next_run, "mocha", accent).unwrap().has_ring);
+    assert!(read_draft_card(&next_run, "mocha").unwrap().has_ring);
 
     click_draft_control(&mut next_run, &mut buffers, SettingsAction::DeleteDraft("mocha"));
-    assert!(read_draft_card(&next_run, "mocha", accent).is_none() && !drafts_dir.join("mocha.theme").exists());
+    assert!(read_draft_card(&next_run, "mocha").is_none() && !drafts_dir.join("mocha.theme").exists());
     assert_eq!(read_color(&next_run, bg_slot), format_bg(mocha));
     assert!(has_start_ring(&next_run, mocha));
 
     click_draft_control(&mut next_run, &mut buffers, SettingsAction::OpenDraft(SLATE.id));
     click_draft_control(&mut next_run, &mut buffers, SettingsAction::SaveDraft);
-    assert!(read_draft_card(&next_run, SLATE.id, accent).is_none() && !slate_file.exists());
+    assert!(read_draft_card(&next_run, SLATE.id).is_none() && !slate_file.exists());
     assert_eq!(next_run.settings.draft_start_id(), "my-theme");
     assert_eq!(read_color(&next_run, bg_slot), "#101820");
 
@@ -877,7 +880,7 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     type_bg(&mut shell, &mut buffers, "#101820");
     let (line, color) = read_draft_message(&shell);
     assert!(line.starts_with("Draft not saved: ") && color == SLATE.palette.danger);
-    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     assert_eq!(read_color(&shell, bg_slot), "#101820");
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
     assert!(blocked.path.join(THEMES_DIR_NAME).join("my-theme.theme").exists());
@@ -899,7 +902,7 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     click_view_element(&mut shell, &mut buffers, id("held_data_dir_use"));
     open_through_bar(&mut shell, "about:themes");
     buffers.draw(&mut shell);
-    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     assert_eq!(read_color(&shell, bg_slot), "#303030");
 }
 
@@ -916,7 +919,6 @@ fn ctrl_z_and_ctrl_y_step_the_theme_under_edit_change_by_change_after_the_text_o
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     let slate_file = dir.path.join(DRAFTS_DIR_NAME).join("slate.theme");
-    let accent = SLATE.palette.accent;
     let [bg_slot, text_slot, selection_slot] = ["bg", "text", "selection"].map(find_slot);
     let read_color = |shell: &Shell, slot: usize| read_draft_row(shell.view(0), slot).text;
     let step = |shell: &mut Shell, buffers: &mut FrameBuffers, is_redo: bool| {
@@ -936,7 +938,7 @@ fn ctrl_z_and_ctrl_y_step_the_theme_under_edit_change_by_change_after_the_text_o
     };
     let has_draft = |shell: &Shell, start: &str| {
         let file = fs::read_to_string(&slate_file).unwrap_or_default();
-        read_draft_card(shell, SLATE.id, accent).is_some() && file.starts_with(start)
+        read_draft_card(shell, SLATE.id).is_some() && file.starts_with(start)
     };
     let slate_bg = read_color(&shell, bg_slot);
 
@@ -950,21 +952,21 @@ fn ctrl_z_and_ctrl_y_step_the_theme_under_edit_change_by_change_after_the_text_o
 
     assert!(step(&mut shell, &mut buffers, false));
     assert_eq!(read_color(&shell, bg_slot), dragged);
-    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     assert!(step(&mut shell, &mut buffers, false));
     assert!(read_color(&shell, bg_slot) == "#101820" && has_draft(&shell, "name=My theme\nbg=#101820\n"));
     assert!(step(&mut shell, &mut buffers, false));
     assert_eq!(read_color(&shell, bg_slot), slate_bg);
-    assert!(read_draft_card(&shell, SLATE.id, accent).is_none() && !slate_file.exists());
-    assert!(read_theme_card(shell.view(0), &DRAFT_STARTS, &SLATE, accent).has_ring);
+    assert!(read_draft_card(&shell, SLATE.id).is_none() && !slate_file.exists());
+    assert!(read_theme_card(shell.view(0), &DRAFT_STARTS, &SLATE).has_ring);
     assert!(!step(&mut shell, &mut buffers, false));
 
     assert!(step(&mut shell, &mut buffers, true));
     assert!(read_color(&shell, bg_slot) == "#101820" && has_draft(&shell, "name=My theme\nbg=#101820\n"));
-    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     assert!(step(&mut shell, &mut buffers, true) && step(&mut shell, &mut buffers, true));
     assert!(!step(&mut shell, &mut buffers, true));
-    assert!(read_theme_card(shell.view(0), &DRAFT_STARTS, &LIGHT, accent).has_ring);
+    assert!(read_theme_card(shell.view(0), &DRAFT_STARTS, &LIGHT).has_ring);
     assert!(step(&mut shell, &mut buffers, false));
     type_color(&mut shell, &mut buffers, bg_slot, "#202830");
     assert!(!step(&mut shell, &mut buffers, true));
@@ -1007,7 +1009,7 @@ fn ctrl_z_and_ctrl_y_step_the_theme_under_edit_change_by_change_after_the_text_o
     assert!(read_color(&shell, bg_slot) == dragged && has_draft(&shell, &paper));
     let page = shell.view(0);
     assert_eq!(page.solver().element_text(find_view_element(page, DRAFT_NAME)), "Paper");
-    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(read_draft_card(&shell, SLATE.id).unwrap().has_ring);
     assert!(step(&mut shell, &mut buffers, true));
     assert!(read_color(&shell, bg_slot) == slate_bg && has_draft(&shell, &paper));
 
@@ -1241,6 +1243,148 @@ fn read_row_lines(view: &View, slot: usize, color: u32) -> Vec<String> {
     lines.map(|line| solver.element_text(line).to_owned()).collect()
 }
 
+// Catches a part of the preview that lights no row of its colors or a row of another color, a pane that lights more
+// than `bg` or gets no ring from it, a row that rings no part or a part without its color, rings that go off between
+// two rows of the list, a lit set that a scroll, a pointer that left or another page in the tab leaves as it was, and
+// a page built again in a frame with the pointer on the same part
+#[test]
+fn the_pointer_on_a_part_of_the_preview_lights_the_rows_of_its_colors_and_a_row_rings_its_parts() {
+    // A place inside the ring and the padding of the pane, left of its parts
+    const PANE_EDGE_PX: i32 = 5;
+    let dir = TempDir::create("shell-theme-highlight");
+    let mut shell = open_settings(&dir);
+    open_through_bar(&mut shell, "about:themes");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let [
+        bg_slot,
+        bar_slot,
+        tab_slot,
+        accent_slot,
+        hover_slot,
+        success_slot,
+        danger_slot,
+    ] = ["bg", "bar", "active_tab", "accent", "accent_hover", "success", "danger"].map(find_slot);
+    let point_to = |shell: &mut Shell, buffers: &mut FrameBuffers, [x, y]: [i32; 2]| {
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        buffers.draw(shell);
+    };
+    let point_at = |shell: &mut Shell, buffers: &mut FrameBuffers, id: u64| {
+        let place = bring_view_element_into_view(shell, buffers, id, [1280, 800]);
+        point_to(shell, buffers, place);
+    };
+    let find_swatch = |shell: &Shell, slot: usize| {
+        let view = shell.view(0);
+        let swatch = find_view_element(view, item_id(DRAFT_SWATCH_ID_NAME, slot as u32));
+        let rect = view.solver().node_rect(swatch);
+        [rect.x + rect.w / 2, rect.y + rect.h / 2]
+    };
+    let list_lit_rows = |shell: &Shell| {
+        let rows = (0..THEME_SLOTS).filter(|&slot| read_draft_row(shell.view(0), slot).fill != 0);
+        rows.collect::<Vec<_>>()
+    };
+    let find_part_of = |id: u64| find_draft_lit(id, None).filter(|lit| matches!(lit, DraftLit::Part(_)));
+    // The border color of each part of the preview and of the pane, in the order of the page
+    let read_rings = |shell: &Shell| {
+        let elements = shell.view(0).solver().elements().iter();
+        let rings = elements.filter_map(|part| Some((find_part_of(part.id)?, part.border_color)));
+        rings.collect::<Vec<_>>()
+    };
+    // The first part of the preview around the element `id`
+    let find_part = |shell: &Shell, id: u64| {
+        let elements = shell.view(0).solver().elements();
+        let mut at = find_view_element(shell.view(0), id);
+        loop {
+            if let Some(part) = find_part_of(elements[at].id) {
+                return part;
+            }
+            at = elements[at].parent_index as usize;
+        }
+    };
+    let at_rest = read_rings(&shell);
+    // The parts whose border has another color than with the pointer off the page
+    let list_ringed_parts = |shell: &Shell| {
+        let rings = read_rings(shell).into_iter().zip(&at_rest);
+        let ringed = rings.filter(|((_, ring), (_, rest))| ring != rest);
+        ringed.map(|((part, _), _)| part).collect::<Vec<_>>()
+    };
+    let [pane_part, tabs_part, texts_part] =
+        [DRAFT_PANE, DRAFT_PANE_TABS, DRAFT_PANE_LINK].map(|id| find_part(&shell, id));
+    assert!(list_lit_rows(&shell).is_empty() && pane_part != tabs_part);
+
+    point_at(&mut shell, &mut buffers, DRAFT_PANE_TABS);
+    let lit = list_lit_rows(&shell);
+    assert!(
+        lit.contains(&bar_slot) && lit.contains(&tab_slot) && !lit.contains(&danger_slot),
+        "{lit:?}"
+    );
+    assert!(list_ringed_parts(&shell).is_empty() && shell.has_new_draft_lit);
+    buffers.draw(&mut shell);
+    assert!(!shell.has_new_draft_lit);
+
+    // The edge of the pane beside the tabs has no part over it, so the pointer is on the pane itself
+    let [_, tabs_y] = bring_view_element_into_view(&mut shell, &mut buffers, DRAFT_PANE_TABS, [1280, 800]);
+    let page = shell.view(0);
+    let pane = page.solver().node_rect(find_view_element(page, DRAFT_PANE));
+    point_to(&mut shell, &mut buffers, [pane.x + PANE_EDGE_PX, tabs_y]);
+    assert_eq!(list_lit_rows(&shell), [bg_slot]);
+    point_at(&mut shell, &mut buffers, DRAFT_PANE_LINK);
+    let lit = list_lit_rows(&shell);
+    assert!(lit.contains(&accent_slot) && !lit.contains(&bar_slot), "{lit:?}");
+
+    point_at(&mut shell, &mut buffers, item_id(DRAFT_SWATCH_ID_NAME, bg_slot as u32));
+    let ringed = list_ringed_parts(&shell);
+    assert!(
+        ringed.contains(&pane_part) && !ringed.contains(&tabs_part),
+        "{ringed:?}"
+    );
+    assert!(list_lit_rows(&shell).is_empty());
+    point_at(&mut shell, &mut buffers, item_id(DRAFT_SWATCH_ID_NAME, bar_slot as u32));
+    let ringed = list_ringed_parts(&shell);
+    assert!(
+        ringed.contains(&tabs_part) && !ringed.contains(&texts_part),
+        "{ringed:?}"
+    );
+
+    // The rows scroll under a pointer that stays where it is, and the frame of the scroll moves the rings
+    point_at(
+        &mut shell,
+        &mut buffers,
+        item_id(DRAFT_SWATCH_ID_NAME, success_slot as u32),
+    );
+    let on_success = list_ringed_parts(&shell);
+    assert!(
+        !on_success.is_empty() && !on_success.contains(&texts_part),
+        "{on_success:?}"
+    );
+    let [x, y] = find_swatch(&shell, success_slot);
+    let row_step = y - find_swatch(&shell, hover_slot)[1];
+    let wheel = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, f64::from(row_step)));
+    assert!(shell.scroll(wheel, Instant::now()));
+    buffers.draw(&mut shell);
+    assert_eq!(find_swatch(&shell, hover_slot), [x, y]);
+    assert_eq!(shell.settings.draft_lit, Some(DraftLit::Row(hover_slot)));
+    let on_hover = list_ringed_parts(&shell);
+    assert!(on_hover.contains(&texts_part), "{on_hover:?}");
+
+    // The label «Only nak» sits in the list between two rows, and the rings of the last row stay on over it
+    let between = (find_swatch(&shell, danger_slot)[1] + find_swatch(&shell, bar_slot)[1]) / 2;
+    point_to(&mut shell, &mut buffers, [x, between]);
+    assert_eq!(shell.settings.draft_lit, Some(DraftLit::Row(hover_slot)));
+    assert_eq!(list_ringed_parts(&shell), on_hover);
+
+    shell.record_pointer_left();
+    buffers.draw(&mut shell);
+    assert!(list_lit_rows(&shell).is_empty() && list_ringed_parts(&shell).is_empty());
+
+    // The tab goes to another page with the pointer still on a part, and the lit set ends with the Themes page
+    point_at(&mut shell, &mut buffers, DRAFT_PANE_LINK);
+    assert!(shell.settings.draft_lit.is_some());
+    open_through_bar(&mut shell, "about:settings");
+    buffers.draw(&mut shell);
+    assert!(shell.settings.draft_lit.is_none());
+}
+
 // The Settings page in a Shell that reads its settings from `dir`, as a run of nak on that data folder
 fn open_settings(dir: &TempDir) -> Shell {
     let mut shell = Shell::new(View::from_page(HostPage::Settings));
@@ -1266,6 +1410,7 @@ fn read_bar_and_page(shell: &Shell) -> [u32; 2] {
 #[rustfmt::skip]
 struct DraftRow {
     border       : u32,
+    fill         : u32,
     swatch       : u32,
     field        : u64,
     field_border : u32,
@@ -1287,6 +1432,7 @@ fn read_draft_row(view: &View, slot: usize) -> DraftRow {
     let swatch = find_view_element(view, item_id(DRAFT_SWATCH_ID_NAME, slot as u32));
     DraftRow {
         border: elements[elements[field].parent_index as usize].border_color,
+        fill: elements[elements[field].parent_index as usize].bg_color,
         swatch: elements[swatch].bg_color,
         field: elements[field].id,
         field_border: elements[field].border_color,
@@ -1357,29 +1503,23 @@ struct GrayDots {
     smaller: Vec<usize>,
 }
 
-// The card of `theme` on the page with the id names `ids`, where `accent` is the color of the ring
-fn read_theme_card(view: &View, ids: &ThemeCardIds, theme: &Theme, accent: u32) -> ThemeCard {
+// The card of `theme` on the page with the id names `ids`
+fn read_theme_card(view: &View, ids: &ThemeCardIds, theme: &Theme) -> ThemeCard {
     let place = THEMES.iter().position(|card| card.id == theme.id);
-    read_card(
-        view,
-        item_id(ids.card, place.expect("the theme has a card") as u32),
-        accent,
-    )
+    read_card(view, item_id(ids.card, place.expect("the theme has a card") as u32))
 }
 
 // The card of the stored draft that started from the theme `start_id`
-fn read_draft_card(shell: &Shell, start_id: &str, accent: u32) -> Option<ThemeCard> {
+fn read_draft_card(shell: &Shell, start_id: &str) -> Option<ThemeCard> {
     let drafts = shell.settings.stored_drafts.iter();
     let place = { drafts }.position(|stored| stored.start_id == start_id)?;
-    Some(read_card(
-        shell.view(0),
-        item_id(DRAFT_CARD_ID_NAME, place as u32),
-        accent,
-    ))
+    Some(read_card(shell.view(0), item_id(DRAFT_CARD_ID_NAME, place as u32)))
 }
 
-fn read_card(view: &View, id: u64, accent: u32) -> ThemeCard {
+// The ring of a card has the accent of the theme the page draws with, which in the editor is the theme under edit
+fn read_card(view: &View, id: u64) -> ThemeCard {
     let solver = view.solver();
+    let accent = solver.theme().palette.accent;
     let card = find_view_element(view, id);
     let texts = (card + 1..solver.elements().len()).map(|index| solver.element_text(index));
     ThemeCard {
@@ -1388,8 +1528,9 @@ fn read_card(view: &View, id: u64, accent: u32) -> ThemeCard {
     }
 }
 
-fn read_gray_dots(view: &View, ids: &ThemeCardIds, accent: u32) -> GrayDots {
+fn read_gray_dots(view: &View, ids: &ThemeCardIds) -> GrayDots {
     let solver = view.solver();
+    let accent = solver.theme().palette.accent;
     let cells: Vec<usize> = (0..GRAYS.len() as u32)
         .map(|dot| find_view_element(view, item_id(ids.dot, dot)))
         .collect();

@@ -7,6 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::ptr;
 
 use nak_abi::nak_file::is_forbidden_metadata_char;
 
@@ -175,7 +176,6 @@ pub enum SettingsAction {
     PickDraftColor(usize),
     StartDraft(&'static Theme),
     SetDraftForNak(bool),
-    ToggleDraftOnWindow,
     /// The id of the theme the draft started from.
     DeleteDraft(&'static str),
     /// The id of the theme the draft started from.
@@ -219,8 +219,6 @@ pub struct ThemeDraft {
     pub edited     : StoredDraft,
     /// The row the picker edits, an index of `Theme::list_colors`.
     pub picked     : usize,
-    /// The kept value the whole window shows, or `None` while the window shows the picked theme.
-    pub on_window  : Option<&'static Theme>,
     /// The text as typed in the field of the picked row while that field has the focus, which may be no color.
     pub typed      : Option<String>,
     /// The result of the last Save or Copy, or the failure of the last write of a draft.
@@ -301,6 +299,15 @@ pub enum StepSource {
     Removed(&'static str),
 }
 
+/// The part of the preview or the row of the color list under the pointer on the Themes page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftLit {
+    /// The number of a part of the preview. The rows of its colors get a fill.
+    Part(usize),
+    /// A row of `Theme::list_colors`. The parts of the preview that draw with its color get a ring.
+    Row(usize),
+}
+
 pub struct DraftMessage {
     pub text: String,
     pub is_refusal: bool,
@@ -359,6 +366,7 @@ pub struct SettingsState {
     pub theme_draft     : Option<ThemeDraft>,
     /// The drafts of the drafts folder, one per theme a draft started from.
     pub stored_drafts   : Vec<StoredDraft>,
+    pub draft_lit       : Option<DraftLit>,
 
     pub data_dir        : Option<DataDir>,
     pub move_target     : Option<DataDir>,
@@ -384,6 +392,8 @@ pub struct SettingsState {
     // @INVARIANT One address per distinct value of a theme file. The Shell sees no theme change after rescanning
     // unchanged files, and such a scan leaks no bytes
     kept_themes    : Vec<&'static Theme>,
+    /// The kept value of the theme under edit while the whole window shows it, set by `follow_edited_theme`.
+    window_draft   : Option<&'static Theme>,
     theme_listing  : Vec<ThemeFile>,
     os_defaults    : Settings,
     seen_file      : SeenFile,
@@ -406,10 +416,9 @@ impl SettingsState {
         state
     }
 
-    /// The theme nak draws with, the draft on the window, else the picked one, else Slate.
+    /// The theme nak draws with, the theme under edit while the window shows it, else the picked one, else Slate.
     pub fn theme(&self) -> &'static Theme {
-        let draft = self.theme_draft.as_ref().and_then(|draft| draft.on_window);
-        draft.or(self.values.theme).unwrap_or_default()
+        self.window_draft.or(self.values.theme).unwrap_or_default()
     }
 
     /// The theme whose card has the ring in Settings.
@@ -475,10 +484,7 @@ impl SettingsState {
                 self.write_key(CLOSE_LAST_VIEW_KEY, HOME_ON_EVERY_TAB);
             }
             SettingsAction::NeverShowHome => self.write_key(CLOSE_LAST_VIEW_KEY, CLOSE),
-            SettingsAction::SetTheme(id) => {
-                self.hide_draft();
-                self.write_key(THEME_KEY, id);
-            }
+            SettingsAction::SetTheme(id) => self.write_key(THEME_KEY, id),
             SettingsAction::PickDraftColor(slot) => {
                 let draft = self.start_draft();
                 draft.picked = slot;
@@ -497,7 +503,6 @@ impl SettingsState {
                     self.start_draft().open(StoredDraft::from_theme(start, is_for_nak));
                 }
                 self.record_draft_step(StepSource::Removed(start_id));
-                self.update_window_theme();
             }
             SettingsAction::SetDraftForNak(is_for_nak) => {
                 let is_shown = self.shows_stored_draft();
@@ -511,14 +516,6 @@ impl SettingsState {
                     false => StepSource::Shown,
                 };
                 self.record_draft_step(source);
-                self.update_window_theme();
-            }
-            SettingsAction::ToggleDraftOnWindow => {
-                self.start_draft();
-                if let Some(draft) = &mut self.theme_draft {
-                    let keep = || keep_theme("", "", draft.edited.theme, &mut self.kept_themes);
-                    draft.on_window = draft.on_window.is_none().then(keep);
-                }
             }
             SettingsAction::SaveDraft => {
                 let message = match self.save_draft() {
@@ -607,7 +604,6 @@ impl SettingsState {
             }
             SettingsAction::ResetToDefaults => {
                 self.search_draft = None;
-                self.hide_draft();
                 self.write_keys(&KNOWN_KEYS.map(|key| KeyChange { key, value: None }));
             }
             SettingsAction::ToggleCheckUpdates => {
@@ -712,14 +708,13 @@ impl SettingsState {
         had_text || has_new_pick
     }
 
-    /// Makes a changed theme under edit a step of the history, and updates the kept theme shown on the whole window when
-    /// the draft is on the window. Returns whether a change was there, which the draft cards of the page show.
+    /// Makes a changed theme under edit a step of the history. Returns whether a change was there, which the draft cards
+    /// of the page show.
     pub fn settle_draft(&mut self, source: StepSource) -> bool {
         let has_change = (self.theme_draft.as_mut()).is_some_and(|draft| mem::take(&mut draft.has_change));
         if has_change {
             self.record_draft_step(source);
         }
-        self.update_window_theme();
         has_change
     }
 
@@ -745,7 +740,6 @@ impl SettingsState {
             draft.open(shown);
         }
         self.put_step_draft(&crossed, is_redo);
-        self.update_window_theme();
         true
     }
 
@@ -758,8 +752,29 @@ impl SettingsState {
         }
     }
 
-    pub fn hide_draft(&mut self) -> bool {
-        (self.theme_draft.as_mut()).is_some_and(|draft| draft.on_window.take().is_some())
+    /// Puts the theme the editor shows on the whole window while a View shows the Themes page (`is_page_open`) and the
+    /// editor is in the mode «Theme for nak». In the mode «Palette for an app» and with no Themes page the window has
+    /// the picked theme. A drag of the picker reaches the window at its release, when `settle_draft` runs. Returns
+    /// whether the theme of the window changed.
+    pub fn follow_edited_theme(&mut self, is_page_open: bool) -> bool {
+        let is_in_drag = self.theme_draft.as_ref().is_some_and(|draft| draft.has_change);
+        if is_page_open && is_in_drag {
+            return false;
+        }
+        let edited = is_page_open.then(|| self.find_edited_draft()).flatten();
+        let shown = edited.filter(|edited| edited.is_for_nak).map(|edited| Theme {
+            id: "",
+            name: "",
+            ..edited.theme
+        });
+        // @PERF A frame of an open editor finds the theme of the window unchanged here, with no search of the kept list
+        let shown = shown.map(|theme| match self.window_draft {
+            Some(kept) if *kept == theme => kept,
+            _ => keep_theme("", "", theme, &mut self.kept_themes),
+        });
+        let has_changed = shown.map(ptr::from_ref) != self.window_draft.map(ptr::from_ref);
+        self.window_draft = shown;
+        has_changed
     }
 
     /// An empty text removes the key.
@@ -1064,16 +1079,6 @@ impl SettingsState {
     fn open_draft(&mut self, edited: StoredDraft) {
         self.start_draft().open(edited);
         self.record_draft_step(StepSource::Shown);
-        self.update_window_theme();
-    }
-
-    // The kept theme the whole window shows follows the theme under edit while the draft is on the window
-    fn update_window_theme(&mut self) {
-        if let Some(draft) = &mut self.theme_draft
-            && draft.on_window.is_some()
-        {
-            draft.on_window = Some(keep_theme("", "", draft.edited.theme, &mut self.kept_themes));
-        }
     }
 
     // @INVARIANT A change makes the theme under edit the stored draft of the theme it started from while its colors
@@ -1182,7 +1187,6 @@ impl SettingsState {
             ThemeDraft {
                 edited,
                 picked: 0,
-                on_window: None,
                 typed: None,
                 message: None,
                 has_change: false,

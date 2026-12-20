@@ -155,7 +155,7 @@ impl Default for &Theme {
 pub fn parse_theme_file(id: &str, text: &str, kept: &mut Vec<&'static Theme>) -> Result<&'static Theme, String> {
     let lines = split_lines(text);
     let name = find_value(&lines, NAME_KEY).unwrap_or_default();
-    if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(is_forbidden_metadata_char) {
+    if !is_theme_name(name) {
         return Err(format!(
             "display name must be 1 to {MAX_NAME_BYTES} bytes of plain text"
         ));
@@ -245,6 +245,10 @@ pub fn build_theme_id(name: &str) -> Result<String, String> {
         true => Err(format!("Windows reserves the file name {id} for a device")),
         false => Ok(id),
     }
+}
+
+pub fn is_theme_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(is_forbidden_metadata_char)
 }
 
 pub fn find_theme_name(text: &str) -> Option<&str> {

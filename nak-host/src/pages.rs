@@ -22,7 +22,7 @@ use crate::scale::{ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{
     CloseLastView, DEFAULT_DRAFT_NAME, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, Settings,
-    SettingsAction, SettingsState,
+    SettingsAction, SettingsState, StoredDraft,
 };
 use crate::theme::{
     COLOR_NOTES, GRAYS, MAX_NAME_BYTES, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, Theme, format_color, parse_typed_color,
@@ -35,8 +35,8 @@ use nak_abi::route::split_route;
 use nak_abi::update::{ChangelogLine, ReleaseVersion, parse_changelog_line};
 use nak_abi::{encode_pubkey_hex, icon};
 use nak_ui::{
-    Ext, HEX_COLOR_BYTES, Paint, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id,
-    item_id, item_index, slider_step_from_permille,
+    Ext, HEX_COLOR_BYTES, Paint, Palette, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text,
+    id, item_id, item_index, slider_step_from_permille,
 };
 
 pub const ABOUT_SCHEME: &str = "about:";
@@ -58,6 +58,7 @@ pub const DRAFT_STARTS: ThemeCardIds = ThemeCardIds {
     card: "themes_start",
     dot: "themes_start_dot",
 };
+pub const DRAFT_CARD_ID_NAME: &str = "themes_draft";
 const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const SETTINGS_ADDRESS: &str = "about:settings";
@@ -218,6 +219,7 @@ const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
 const THEME_CARD_WIDTH: u16 = 124;
 const THEME_CARD_HEIGHT: u16 = 72;
+const DRAFT_DELETE_SIZE: u16 = 20;
 const GRAY_DOT_SIZE: u16 = 14;
 const GRAY_DOT_CELL: u16 = 18;
 const GRAY_DOT_GAP: u16 = 2;
@@ -230,6 +232,7 @@ const THEME_SWATCH_SIZE: u16 = 16;
 const THEME_SWATCH_GAP: u16 = 4;
 const THEME_SWATCH_RADIUS: u16 = 4;
 const THEMES_PAGE_MAX_WIDTH: u16 = 1232;
+const DRAFT_DELETE_ID_NAME: &str = "themes_draft_delete";
 const DRAFT_ROW_ID_NAME: &str = "themes_row";
 const DRAFT_FIELD_ID_NAME: &str = "themes_color";
 const DRAFT_INFO_ID_NAME: &str = "themes_info";
@@ -1678,9 +1681,10 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
 
 fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsState) {
     let draft = settings.theme_draft.as_ref();
-    let theme: &'p Theme = draft.map_or(settings.theme(), |draft| &draft.theme);
+    let edited = settings.find_edited_draft();
+    let theme: &'p Theme = edited.map_or(settings.theme(), |edited| &edited.theme);
     let picked = draft.map_or(0, |draft| draft.picked);
-    let is_for_nak = draft.is_none_or(|draft| draft.is_for_nak);
+    let is_for_nak = edited.is_none_or(|edited| edited.is_for_nak);
     let is_on_window = draft.is_some_and(|draft| draft.on_window.is_some());
     let typed = draft.and_then(|draft| draft.typed.as_deref());
     let colors = theme.list_colors();
@@ -1689,7 +1693,13 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
         ui.container(Style::new().expand_w().gap(HEADING_GAP), |ui| {
             ui.text(Style::new().font_size(LABEL_FONT_PX), "Start from");
             ui.row(Style::new().wrap().expand_w().gap(CONTROL_GAP), |ui| {
-                write_theme_cards(ui, &DRAFT_STARTS, settings, settings.draft_start_id());
+                write_theme_cards(
+                    ui,
+                    &DRAFT_STARTS,
+                    settings,
+                    settings.draft_start_id(),
+                    &settings.stored_drafts,
+                );
             });
         });
         let modes = [
@@ -1706,7 +1716,7 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
         );
         ui.container(Style::new().expand_w().gap(CONTROL_GAP), |ui| {
             ui.row(Style::new().wrap().center_cross().expand_w().gap(CONTROL_GAP), |ui| {
-                let name = draft.map_or(DEFAULT_DRAFT_NAME, |draft| &draft.name);
+                let name = edited.map_or(DEFAULT_DRAFT_NAME, |edited| edited.name.as_str());
                 let field = ui.style_text_field(DRAFT_NAME).min_w(DRAFT_NAME_MIN_WIDTH);
                 ui.host_text_field(field.max_w(DRAFT_COLUMN_WIDTH), name, MAX_NAME_BYTES as u32, "Name");
                 ui.button(DRAFT_SAVE, "Save", Variant::Primary);
@@ -1963,7 +1973,7 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
         write_setting(ui, styles, "Theme", &["Apps keep their own colors"], |ui| {
             // The cards get a row with no centering, so the taller Gray card keeps its top in line with the others
             ui.row(Style::new().wrap().gap(CONTROL_GAP), |ui| {
-                write_theme_cards(ui, &SETTINGS_CARDS, settings, settings.picked_theme().id);
+                write_theme_cards(ui, &SETTINGS_CARDS, settings, settings.picked_theme().id, &[]);
             });
             let refusal_style = Style::new().wrap().expand_w().text_color(ui.palette.danger);
             for refusal in &settings.refused_themes {
@@ -1984,34 +1994,27 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
 }
 
 // A card shows the page, the panel, the button, the link and the text of its theme, with the ring on the card of
-// `picked_id`. The Gray card stands for Gray or the variation `picked_id` names, and has a dot for each of the four
-fn write_theme_cards(ui: &mut Ui<&mut LayoutSolver>, ids: &ThemeCardIds, settings: &SettingsState, picked_id: &str) {
+// `picked_id`. The Gray card stands for Gray or the variation `picked_id` names, and has a dot for each of the four.
+// A draft of `drafts` has its card after the card of the theme it started from, and takes the ring from that card
+fn write_theme_cards(
+    ui: &mut Ui<&mut LayoutSolver>,
+    ids: &ThemeCardIds,
+    settings: &SettingsState,
+    picked_id: &str,
+    drafts: &[StoredDraft],
+) {
     let palette = ui.palette;
-    let ring = |is_picked| if is_picked { palette.accent } else { palette.border };
+    let has_picked_draft = !drafts.is_empty() && settings.shows_stored_draft();
     for (card, theme) in (0..).zip(settings.list_theme_cards()) {
         let has_dots = ptr::eq(theme, &GRAYS[0]);
         let shown = find_card_theme(theme, picked_id);
-        let is_picked = shown.id == picked_id;
-        let style = (ui.style_button(item_id(ids.card, card), Variant::Secondary))
-            .col()
+        let is_picked = shown.id == picked_id && !has_picked_draft;
+        let style = (style_theme_card(ui, item_id(ids.card, card), is_picked))
             .w(THEME_CARD_WIDTH)
-            .h(if has_dots { GRAY_CARD_HEIGHT } else { THEME_CARD_HEIGHT })
-            .pad(THEME_CARD_PADDING)
-            .gap(CONTROL_GAP)
-            .border(ring(is_picked), THEME_CARD_BORDER)
-            .selected(is_picked);
+            .h(if has_dots { GRAY_CARD_HEIGHT } else { THEME_CARD_HEIGHT });
         ui.container(style, |ui| {
             ui.text(Style::new().ellipsis(), shown.name);
-            ui.row(Style::new().gap(THEME_SWATCH_GAP), |ui| {
-                let shown = &shown.palette;
-                for color in [shown.bg, shown.card, shown.primary, shown.accent, shown.text] {
-                    let swatch = Style::new()
-                        .w(THEME_SWATCH_SIZE)
-                        .h(THEME_SWATCH_SIZE)
-                        .radius(THEME_SWATCH_RADIUS);
-                    ui.element(swatch.bg(color).border(palette.border, 1));
-                }
-            });
+            write_theme_swatches(ui, &shown.palette);
             if !has_dots {
                 return;
             }
@@ -2037,7 +2040,53 @@ fn write_theme_cards(ui: &mut Ui<&mut LayoutSolver>, ids: &ThemeCardIds, setting
                 }
             });
         });
+        for (place, stored) in (0..).zip(drafts) {
+            let start = find_card_theme(theme, stored.start_id);
+            if start.id != stored.start_id {
+                continue;
+            }
+            let card = item_id(DRAFT_CARD_ID_NAME, place);
+            let is_picked = has_picked_draft && start.id == picked_id;
+            let style = style_theme_card(ui, card, is_picked).min_w(THEME_CARD_WIDTH);
+            ui.container(style.h(THEME_CARD_HEIGHT), |ui| {
+                ui.row(Style::new().center_cross().gap(CONTROL_GAP), |ui| {
+                    ui.text(Style::new(), format_args!("{} \u{b7} Draft *", start.name));
+                    let delete = (ui.style_button(item_id(DRAFT_DELETE_ID_NAME, place), Variant::Ghost))
+                        .w(DRAFT_DELETE_SIZE)
+                        .h(DRAFT_DELETE_SIZE)
+                        .pad(0)
+                        .font_size(STEP_FONT_PX);
+                    ui.text(delete, icon_text(icon::CLOSE));
+                    ui.tooltip("Delete draft");
+                });
+                write_theme_swatches(ui, &stored.theme.palette);
+            });
+        }
     }
+}
+
+fn style_theme_card(ui: &mut Ui<&mut LayoutSolver>, id: u64, is_picked: bool) -> Style {
+    let palette = ui.palette;
+    let border = if is_picked { palette.accent } else { palette.border };
+    (ui.style_button(id, Variant::Secondary))
+        .col()
+        .pad(THEME_CARD_PADDING)
+        .gap(CONTROL_GAP)
+        .border(border, THEME_CARD_BORDER)
+        .selected(is_picked)
+}
+
+fn write_theme_swatches(ui: &mut Ui<&mut LayoutSolver>, shown: &Palette) {
+    let border = ui.palette.border;
+    ui.row(Style::new().gap(THEME_SWATCH_GAP), |ui| {
+        for color in [shown.bg, shown.card, shown.primary, shown.accent, shown.text] {
+            let swatch = Style::new()
+                .w(THEME_SWATCH_SIZE)
+                .h(THEME_SWATCH_SIZE)
+                .radius(THEME_SWATCH_RADIUS);
+            ui.element(swatch.bg(color).border(border, 1));
+        }
+    });
 }
 
 // The theme the card of `theme` stands for
@@ -2062,7 +2111,14 @@ fn find_clicked_theme(
 
 fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction> {
     let draft = settings.theme_draft.as_ref();
-    let is_for_nak = draft.is_none_or(|draft| draft.is_for_nak);
+    let is_for_nak = (settings.find_edited_draft()).is_none_or(|edited| edited.is_for_nak);
+    let find_stored_draft = |id_name: &str| settings.stored_drafts.get(item_index(id, id_name)? as usize);
+    if let Some(stored) = find_stored_draft(DRAFT_DELETE_ID_NAME) {
+        return Some(SettingsAction::DeleteDraft(stored.start_id));
+    }
+    if let Some(stored) = find_stored_draft(DRAFT_CARD_ID_NAME) {
+        return Some(SettingsAction::OpenDraft(stored.start_id));
+    }
     if let Some(slot) = item_index(id, DRAFT_ROW_ID_NAME) {
         let slot = slot as usize;
         return (slot != draft.map_or(0, |draft| draft.picked)).then_some(SettingsAction::PickDraftColor(slot));

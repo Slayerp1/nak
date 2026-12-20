@@ -1,9 +1,9 @@
 use super::documents::{wait_for_text, wait_until};
 use super::*;
-use crate::data_dir::THEMES_DIR_NAME;
+use crate::data_dir::{DRAFTS_DIR_NAME, THEMES_DIR_NAME};
 use crate::pages::{
-    DRAFT_MESSAGE, DRAFT_NAME, DRAFT_PANE, DRAFT_PANE_LINK, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM, DRAFT_STARTS,
-    DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR, SETTINGS_CARDS, ThemeCardIds,
+    DRAFT_CARD_ID_NAME, DRAFT_MESSAGE, DRAFT_NAME, DRAFT_PANE, DRAFT_PANE_LINK, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM,
+    DRAFT_STARTS, DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR, SETTINGS_CARDS, ThemeCardIds,
 };
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
 use crate::theme::tests::DUSK_FILE;
@@ -756,6 +756,174 @@ fn the_thumb_of_a_page_of_nak_takes_the_scrollbar_color_of_the_theme_and_the_sol
     assert_eq!(remote.solver().theme().id, SLATE.id);
 }
 
+// Catches a change with no draft card or file, a card of a theme that opens its draft, drops it or keeps the name of
+// another draft, a mode switch or a Save on a theme that removes the draft the editor does not show, a draft card
+// that does not bring its colors back, a draft the next run or a held data folder does not give or gives only when
+// whole, a draft card in Settings, an x or a Save that leaves its draft behind or moves the editor from another
+// theme, and a failed write that takes the draft from the editor, blocks Save or keeps its line past the next write
+#[test]
+fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_x_or_a_save() {
+    let dir = TempDir::create("shell-theme-drafts");
+    let mut shell = open_settings(&dir);
+    open_through_bar(&mut shell, "about:themes");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let drafts_dir = dir.path.join(DRAFTS_DIR_NAME);
+    let slate_file = drafts_dir.join("slate.theme");
+    let light_file = drafts_dir.join("light.theme");
+    let accent = SLATE.palette.accent;
+    let [bg_slot, text_slot] = ["bg", "text"].map(|key| {
+        let colors = SLATE.list_colors();
+        colors.iter().position(|&(slot, _)| slot == key).unwrap()
+    });
+    let type_into = |shell: &mut Shell, buffers: &mut FrameBuffers, field: u64, text: &str| {
+        click_view_element(shell, buffers, field);
+        replace_focused_text(shell, text);
+        buffers.draw(shell);
+    };
+    let type_bg = |shell: &mut Shell, buffers: &mut FrameBuffers, text: &str| {
+        let field = read_draft_row(shell.view(0), bg_slot).field;
+        type_into(shell, buffers, field, text);
+    };
+    let read_color = |shell: &Shell, slot: usize| read_draft_row(shell.view(0), slot).text;
+    let read_name = |shell: &Shell| {
+        let page = shell.view(0);
+        page.solver()
+            .element_text(find_view_element(page, DRAFT_NAME))
+            .to_owned()
+    };
+    let has_start_ring =
+        |shell: &Shell, theme: &Theme| read_theme_card(shell.view(0), &DRAFT_STARTS, theme, accent).has_ring;
+    let format_bg = |theme: &Theme| format!("#{:06X}", theme.palette.bg >> 8);
+
+    type_bg(&mut shell, &mut buffers, "#101820");
+    assert!(fs::read_to_string(&slate_file).unwrap().contains("\nbg=#101820\n"));
+    let card = read_draft_card(&shell, SLATE.id, accent).unwrap();
+    assert_eq!((card.name.as_str(), card.has_ring), ("Slate \u{b7} Draft *", true));
+    assert!(!has_start_ring(&shell, &SLATE));
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&SLATE));
+    assert_eq!(read_color(&shell, bg_slot), format_bg(&SLATE));
+    assert!(has_start_ring(&shell, &SLATE) && !read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    // The editor shows Slate itself, so its mode, its name and its Save leave the draft of Slate as it is
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
+    type_into(&mut shell, &mut buffers, DRAFT_NAME, "Kept");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+    assert!(dir.path.join(THEMES_DIR_NAME).join("kept.theme").exists());
+    assert!(
+        fs::read_to_string(&slate_file)
+            .unwrap()
+            .starts_with("name=My theme\nbg=#101820\n")
+    );
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::OpenDraft(SLATE.id));
+    assert_eq!(read_color(&shell, bg_slot), "#101820");
+    assert!(!has_start_ring(&shell, &SLATE) && read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&LIGHT));
+    let square = find_picker_part(&shell, COLOR_FIELD_SQUARE).unwrap();
+    bring_view_element_into_view(&mut shell, &mut buffers, square, [1280, 800]);
+    move_into_part(&mut shell, square, [300, 300]);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    move_into_part(&mut shell, square, [600, 500]);
+    buffers.draw(&mut shell);
+    assert!(read_draft_card(&shell, LIGHT.id, accent).is_none() && !light_file.exists());
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    assert!(read_draft_card(&shell, LIGHT.id, accent).unwrap().has_ring && light_file.exists());
+    assert!(!read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    type_bg(&mut shell, &mut buffers, &format_bg(&LIGHT));
+    assert!(read_draft_card(&shell, LIGHT.id, accent).is_none() && !light_file.exists());
+    type_bg(&mut shell, &mut buffers, "#F0F0F0");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
+    type_into(&mut shell, &mut buffers, DRAFT_NAME, "Paper");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&SLATE));
+    assert_eq!(read_name(&shell), "My theme");
+    // A draft file that a person cut short still comes back, with the colors of its theme where it has none
+    fs::write(drafts_dir.join("mocha.theme"), "bg=#202020\ntext=no color\n").unwrap();
+
+    let mut next_run = open_settings(&dir);
+    buffers.draw(&mut next_run);
+    assert!(!has_view_element(next_run.view(0), item_id(DRAFT_CARD_ID_NAME, 0)));
+    open_through_bar(&mut next_run, "about:themes");
+    buffers.draw(&mut next_run);
+    for id in [SLATE.id, LIGHT.id, "mocha"] {
+        assert!(read_draft_card(&next_run, id, accent).is_some(), "{id}");
+    }
+    assert_eq!(read_color(&next_run, bg_slot), "#101820");
+    // The picked row is one of the six of nak, which the palette mode of the Light draft does not show
+    click_draft_control(
+        &mut next_run,
+        &mut buffers,
+        SettingsAction::PickDraftColor(THEME_SLOTS - 1),
+    );
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::OpenDraft(LIGHT.id));
+    assert_eq!(read_name(&next_run), "Paper");
+    let fields = next_run.view(0).solver().elements().iter();
+    assert_eq!(
+        { fields }.filter(|field| find_draft_field(field.id).is_some()).count(),
+        PALETTE_SLOTS
+    );
+    assert!((0..PALETTE_SLOTS).any(|slot| read_draft_row(next_run.view(0), slot).border == accent));
+
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::OpenDraft("mocha"));
+    let mocha = next_run.settings.find_theme("mocha").unwrap();
+    let mocha_text = format!("#{:06X}", mocha.palette.text >> 8);
+    let read_bg_and_text = |shell: &Shell| [bg_slot, text_slot].map(|slot| read_color(shell, slot));
+    assert_eq!(read_bg_and_text(&next_run), ["#202020".to_owned(), mocha_text.clone()]);
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::DeleteDraft(LIGHT.id));
+    assert!(read_draft_card(&next_run, LIGHT.id, accent).is_none() && !light_file.exists());
+    assert_eq!(read_bg_and_text(&next_run), ["#202020".to_owned(), mocha_text]);
+    assert!(read_draft_card(&next_run, "mocha", accent).unwrap().has_ring);
+
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::DeleteDraft("mocha"));
+    assert!(read_draft_card(&next_run, "mocha", accent).is_none() && !drafts_dir.join("mocha.theme").exists());
+    assert_eq!(read_color(&next_run, bg_slot), format_bg(mocha));
+    assert!(has_start_ring(&next_run, mocha));
+
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::OpenDraft(SLATE.id));
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::SaveDraft);
+    assert!(read_draft_card(&next_run, SLATE.id, accent).is_none() && !slate_file.exists());
+    assert_eq!(next_run.settings.draft_start_id(), "my-theme");
+    assert_eq!(read_color(&next_run, bg_slot), "#101820");
+
+    // A file stands where the drafts folder goes, so the write of a draft fails
+    let blocked = TempDir::create("shell-theme-drafts-blocked");
+    let blocker = blocked.path.join(DRAFTS_DIR_NAME);
+    fs::write(&blocker, "").unwrap();
+    let mut shell = open_settings(&blocked);
+    open_through_bar(&mut shell, "about:themes");
+    buffers.draw(&mut shell);
+    type_bg(&mut shell, &mut buffers, "#101820");
+    let (line, color) = read_draft_message(&shell);
+    assert!(line.starts_with("Draft not saved: ") && color == SLATE.palette.danger);
+    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert_eq!(read_color(&shell, bg_slot), "#101820");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+    assert!(blocked.path.join(THEMES_DIR_NAME).join("my-theme.theme").exists());
+    type_bg(&mut shell, &mut buffers, "#102030");
+    assert!(read_draft_message(&shell).0.starts_with("Draft not saved: "));
+    fs::remove_file(&blocker).unwrap();
+    type_bg(&mut shell, &mut buffers, "#203040");
+    assert!(read_draft_message(&shell).0.is_empty() && blocker.join("my-theme.theme").exists());
+
+    // A window that starts with no data folder takes the held one at the answer of the person, with its drafts
+    let held = TempDir::create("shell-theme-drafts-held");
+    let program = held.path.join("program");
+    let held_drafts = build_portable_dir(&program).join(DRAFTS_DIR_NAME);
+    fs::create_dir_all(&held_drafts).unwrap();
+    fs::write(held_drafts.join("slate.theme"), "bg=#303030\n").unwrap();
+    let mut shell = open_held_data_dir(&program, &held.path.join("home"));
+    shell.render_opening_frame(1280, 800);
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, id("held_data_dir_use"));
+    open_through_bar(&mut shell, "about:themes");
+    buffers.draw(&mut shell);
+    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert_eq!(read_color(&shell, bg_slot), "#303030");
+}
+
 // The Settings page in a Shell that reads its settings from `dir`, as a run of nak on that data folder
 fn open_settings(dir: &TempDir) -> Shell {
     let mut shell = Shell::new(View::from_page(HostPage::Settings));
@@ -875,10 +1043,31 @@ struct GrayDots {
 // The card of `theme` on the page with the id names `ids`, where `accent` is the color of the ring
 fn read_theme_card(view: &View, ids: &ThemeCardIds, theme: &Theme, accent: u32) -> ThemeCard {
     let place = THEMES.iter().position(|card| card.id == theme.id);
-    let card = find_view_element(view, item_id(ids.card, place.expect("the theme has a card") as u32));
+    read_card(
+        view,
+        item_id(ids.card, place.expect("the theme has a card") as u32),
+        accent,
+    )
+}
+
+// The card of the stored draft that started from the theme `start_id`
+fn read_draft_card(shell: &Shell, start_id: &str, accent: u32) -> Option<ThemeCard> {
+    let drafts = shell.settings.stored_drafts.iter();
+    let place = { drafts }.position(|stored| stored.start_id == start_id)?;
+    Some(read_card(
+        shell.view(0),
+        item_id(DRAFT_CARD_ID_NAME, place as u32),
+        accent,
+    ))
+}
+
+fn read_card(view: &View, id: u64, accent: u32) -> ThemeCard {
+    let solver = view.solver();
+    let card = find_view_element(view, id);
+    let texts = (card + 1..solver.elements().len()).map(|index| solver.element_text(index));
     ThemeCard {
-        name: view.solver().element_text(card + 1).to_owned(),
-        has_ring: view.solver().elements()[card].border_color == accent,
+        name: { texts }.find(|text| !text.is_empty()).unwrap_or_default().to_owned(),
+        has_ring: solver.elements()[card].border_color == accent,
     }
 }
 

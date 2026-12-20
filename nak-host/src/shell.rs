@@ -5734,8 +5734,10 @@ impl Shell {
 
     // The whole window takes the colors of the theme under edit when an edit ends, a drag at its release
     fn settle_theme_draft(&mut self) {
-        self.settings.settle_draft();
-        self.follow_draft_theme();
+        let has_stored = self.settings.settle_draft();
+        if !self.follow_draft_theme() && has_stored {
+            self.build_pages();
+        }
     }
 
     fn follow_draft_theme(&mut self) -> bool {

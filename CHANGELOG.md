@@ -15,6 +15,7 @@
 - `Query::take_changed` for reacting to refreshed responses even when the payload length stays the same
 - `nak --screenshot` accepts `--with-bars` to include the tab bar and address bar, and `--theme <id>` to pick the theme
 - `Gray Steel`, `Gray Teal`, and `Gray Amber` variations of the `Gray` theme, picked with the dots on the `Gray` card, and a `scrollbar` color in themes and theme files for the scrollbar thumb of `nak` pages
+- Theme editor drafts saved to `<data folder>/drafts/` across restarts as `<name> · Draft *` cards until saved or deleted with `x`
 - Theme editor at `about:themes` (opened from Appearance in Settings) with a color list, a color picker, a live preview pane, a button that shows the draft on the whole window until `Esc`, `Save` to `<data folder>/themes/<id>.theme`, and `Copy` of the file text or a Rust `const` `Palette`
 
 ### Changed

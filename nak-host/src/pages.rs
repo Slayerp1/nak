@@ -20,10 +20,13 @@ use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date, form
 use crate::scale::{ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{
-    CloseLastView, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction,
-    SettingsState,
+    CloseLastView, DEFAULT_DRAFT_NAME, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, Settings,
+    SettingsAction, SettingsState,
 };
-use crate::theme::{GRAY_VARIATIONS, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, THEMES, Theme, parse_typed_color};
+use crate::theme::{
+    GRAY_VARIATIONS, MAX_NAME_BYTES, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, THEMES, Theme, format_color,
+    parse_typed_color,
+};
 use crate::update::{InstallActivity, UpdateCard, UpdateStatus, read_history};
 use crate::view::GuestAddress;
 use nak_abi::element::DISABLED_ID;
@@ -42,6 +45,8 @@ pub const OPEN_KEYBOARD_SHORTCUTS: u64 = id("open_keyboard_shortcuts");
 pub const OPEN_THEME_EDITOR: u64 = id("open_theme_editor");
 pub const DRAFT_PANE: u64 = id(DRAFT_PANE_ID_NAME);
 pub const DRAFT_PICKER_ROOM: u64 = id("themes_picker_room");
+pub const DRAFT_NAME: u64 = id("themes_name");
+pub const DRAFT_MESSAGE: u64 = id("themes_message");
 pub const DRAFT_PANE_TABS: u64 = item_id(DRAFT_PANE_ID_NAME, 4);
 pub const DRAFT_PANE_LINK: u64 = item_id(DRAFT_PANE_ID_NAME, 11);
 pub const DRAFT_SWATCH_ID_NAME: &str = "themes_swatch";
@@ -219,6 +224,10 @@ const DRAFT_PANE_ID_NAME: &str = "themes_pane";
 const DRAFT_FOR_NAK: u64 = id("themes_for_nak");
 const DRAFT_FOR_APP: u64 = id("themes_for_app");
 const DRAFT_ON_WINDOW: u64 = id("themes_on_window");
+const DRAFT_SAVE: u64 = id("themes_save");
+const DRAFT_COPY: u64 = id("themes_copy");
+const DRAFT_NAME_MIN_WIDTH: u16 = 160;
+const DRAFT_MESSAGE_HEIGHT: u16 = 20;
 const DRAFT_PICKER_ID_NAME: &str = "themes_picker";
 const DRAFT_PICKER_PARTS: u32 = 3;
 const DRAFT_COLUMN_WIDTH: u16 = 320;
@@ -1681,6 +1690,33 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
                 is_selected: for_nak == is_for_nak,
             }),
         );
+        ui.container(Style::new().expand_w().gap(CONTROL_GAP), |ui| {
+            ui.row(Style::new().wrap().center_cross().expand_w().gap(CONTROL_GAP), |ui| {
+                let name = draft.map_or(DEFAULT_DRAFT_NAME, |draft| &draft.name);
+                let field = ui.style_text_field(DRAFT_NAME).min_w(DRAFT_NAME_MIN_WIDTH);
+                ui.host_text_field(field.max_w(DRAFT_COLUMN_WIDTH), name, MAX_NAME_BYTES as u32, "Name");
+                ui.button(DRAFT_SAVE, "Save", Variant::Primary);
+                let copy = if is_for_nak { "Copy file text" } else { "Copy Rust code" };
+                ui.button(DRAFT_COPY, copy, Variant::Secondary);
+            });
+            // The line keeps its height with no message, so a Save moves no row under it
+            let message = draft.and_then(|draft| draft.message.as_ref());
+            let is_refusal = message.is_some_and(|message| message.is_refusal);
+            let color = if is_refusal {
+                ui.palette.danger
+            } else {
+                ui.palette.text_muted
+            };
+            let line = Style::new()
+                .expand_w()
+                .tooltip_when_cut()
+                .text_color(color)
+                .id(DRAFT_MESSAGE);
+            ui.text(
+                line.min_h(DRAFT_MESSAGE_HEIGHT),
+                message.map_or("", |message| &message.text),
+            );
+        });
         ui.row(Style::new().wrap().expand_w().gap(SETTING_COLUMN_GAP), |ui| {
             let list = Style::new().expand_w().gap(DRAFT_ROW_GAP);
             ui.container(list.min_w(DRAFT_COLUMN_MIN_WIDTH).max_w(DRAFT_COLUMN_WIDTH), |ui| {
@@ -1981,6 +2017,8 @@ fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction
         DRAFT_FOR_NAK => (!is_for_nak).then_some(SettingsAction::SetDraftForNak(true)),
         DRAFT_FOR_APP => is_for_nak.then_some(SettingsAction::SetDraftForNak(false)),
         DRAFT_ON_WINDOW => Some(SettingsAction::ToggleDraftOnWindow),
+        DRAFT_SAVE => Some(SettingsAction::SaveDraft),
+        DRAFT_COPY => Some(SettingsAction::CopyDraft),
         _ => None,
     }
 }
@@ -2027,14 +2065,6 @@ fn write_draft_row(
             "",
         );
     });
-}
-
-fn format_color(rgba: u32) -> String {
-    if rgba & 0xFF == 0xFF {
-        format!("#{:06X}", rgba >> 8)
-    } else {
-        format!("#{rgba:08X}")
-    }
 }
 
 // @INVARIANT The pane draws with the palette of the theme under edit and gives the page its palette back, so the rest

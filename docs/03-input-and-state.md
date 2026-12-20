@@ -62,7 +62,7 @@ Attach `Style::watch_size_and_visibility()` or `Style::watch_scroll()` to an ele
 
 ## Colors, Palettes, and Dark Mode
 
-The theme a person picks in `about:settings` colors only `nak` (its tabs, bars, built-in pages, and DevTools). An app keeps the colors it emits, so a person cannot accidentally turn a carefully tuned app unreadable. `about:themes` (opened from Appearance in `about:settings`) previews custom colors live on a sample pane or across the whole window until `Esc`, and switches between editing a full `nak` theme and a 17-color app palette.
+The theme a person picks in `about:settings` colors only `nak` (its tabs, bars, built-in pages, and DevTools). An app keeps the colors it emits, so a person cannot accidentally turn a carefully tuned app unreadable. `about:themes` (opened from Appearance in `about:settings`) previews custom colors live on a sample pane or across the whole window until `Esc`, and switches between editing a full `nak` theme and a 17-color app palette. `Save` writes the colors to `<data folder>/themes/<id>.theme`, which gets a card under Appearance, and `Copy` puts either the theme file text or, in palette mode, a Rust `const` `Palette` on the clipboard.
 
 ### One Palette for the App
 

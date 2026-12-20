@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io::ErrorKind;
 use std::mem;
 use std::path::{Path, PathBuf};
 
@@ -20,8 +21,9 @@ use crate::os::install::{InstallChoices, InstallRequest, Installation, read_inst
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
 use crate::theme::{
-    MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, PALETTE_SLOTS, THEME_FILE_SUFFIX, THEMES, Theme,
-    keep_theme, parse_theme_file, parse_typed_color,
+    MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, PALETTE_SLOTS, THEME_FILE_SUFFIX, THEME_SLOTS,
+    THEMES, Theme, build_theme_id, find_theme_name, format_palette_const, format_theme_file, keep_theme,
+    parse_theme_file, parse_typed_color,
 };
 use crate::update::UpdateStatus;
 
@@ -75,6 +77,9 @@ const BYTES_PER_MIB: usize = 1 << 20;
 const DEFAULT_PICTURE_MEMORY_BYTES: usize = 512 << 20;
 /// The value of `theme` an older nak wrote for the theme of the OS, read as the default theme.
 const FORMER_SYSTEM_THEME: &str = "system";
+pub const DEFAULT_DRAFT_NAME: &str = "My theme";
+const UNNAMED_THEME_ID: &str = "theme";
+const UNNAMED_THEME_IDS: u32 = 1000;
 /// The zooms an older nak wrote to settings.cfg that left `ZOOM_STEPS` on 2026-12-02, read as the nearest step.
 const FORMER_ZOOM_STEPS: [u16; 5] = [67, 75, 125, 250, 300];
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -167,6 +172,9 @@ pub enum SettingsAction {
     StartDraft(&'static Theme),
     SetDraftForNak(bool),
     ToggleDraftOnWindow,
+    SaveDraft,
+    /// The Shell puts `SettingsState::format_draft` on the clipboard.
+    CopyDraft,
     Register,
     Unregister,
     Install,
@@ -208,6 +216,14 @@ pub struct ThemeDraft {
     pub on_window  : Option<&'static Theme>,
     /// The text as typed in the field of the picked row while that field has the focus, which may be no color.
     pub typed      : Option<String>,
+    pub name       : String,
+    /// The result of the last Save or Copy.
+    pub message    : Option<DraftMessage>,
+}
+
+pub struct DraftMessage {
+    pub text: String,
+    pub is_refusal: bool,
 }
 
 #[rustfmt::skip]
@@ -379,6 +395,31 @@ impl SettingsState {
                     let keep = || keep_theme("", "", draft.theme, &mut self.kept_themes);
                     draft.on_window = draft.on_window.is_none().then(keep);
                 }
+            }
+            SettingsAction::SaveDraft => {
+                let message = match self.write_draft_file() {
+                    Ok(file_name) => DraftMessage {
+                        text: format!("Saved as {file_name} in the themes folder"),
+                        is_refusal: false,
+                    },
+                    Err(reason) => DraftMessage {
+                        text: format!("Not saved: {reason}"),
+                        is_refusal: true,
+                    },
+                };
+                self.start_draft().message = Some(message);
+            }
+            SettingsAction::CopyDraft => {
+                let draft = self.start_draft();
+                let copied = if draft.is_for_nak {
+                    "the theme file text"
+                } else {
+                    "the palette as Rust code"
+                };
+                draft.message = Some(DraftMessage {
+                    text: format!("Copied {copied}"),
+                    is_refusal: false,
+                });
             }
             SettingsAction::AutoHideAddressBar => self.write_key(ADDRESS_BAR_KEY, AUTO_HIDE),
             SettingsAction::AlwaysShowAddressBar => self.write_key(ADDRESS_BAR_KEY, ALWAYS),
@@ -552,6 +593,19 @@ impl SettingsState {
         }
     }
 
+    pub fn edit_draft_name(&mut self, text: String) {
+        self.start_draft().name = text;
+    }
+
+    /// The text Copy puts on the clipboard, the theme file of the draft or the Rust constant of its palette.
+    pub fn format_draft(&mut self) -> String {
+        let draft = self.start_draft();
+        match draft.is_for_nak {
+            true => format_theme_file(draft.name.trim(), &draft.theme, THEME_SLOTS),
+            false => format_palette_const(&draft.name, &draft.theme),
+        }
+    }
+
     pub fn hide_draft(&mut self) -> bool {
         (self.theme_draft.as_mut()).is_some_and(|draft| draft.on_window.take().is_some())
     }
@@ -640,7 +694,7 @@ impl SettingsState {
                 if id.is_empty() || !id.bytes().all(is_id_byte) {
                     return Err("file name accepts only letters, digits, - and _".to_owned());
                 }
-                if id == FORMER_SYSTEM_THEME || THEMES.iter().any(|theme| theme.id == id) {
+                if is_builtin_id(&id) {
                     return Err("id matches a built-in theme".to_owned());
                 }
                 if themes.iter().any(|theme| theme.id == id) {
@@ -737,6 +791,60 @@ impl SettingsState {
         Ok(())
     }
 
+    // @INVARIANT `parse_theme_file` reads the text before the write, so Save refuses what the scan of the folder would
+    // skip and every saved file passes the rules of the scan
+    fn write_draft_file(&mut self) -> Result<String, String> {
+        let draft = self.start_draft();
+        let slots = if draft.is_for_nak { THEME_SLOTS } else { PALETTE_SLOTS };
+        let name = draft.name.trim().to_owned();
+        if name.is_empty() {
+            return Err("the name is empty".to_owned());
+        }
+        let text = format_theme_file(&name, &draft.theme, slots);
+        let data_dir = self.data_dir.as_ref().ok_or("nak found no data folder")?;
+        let dir = data_dir.path.join(THEMES_DIR_NAME);
+        let mut id = build_theme_id(&name)?;
+        // A name with no ASCII letter, digit, or `_` takes `theme`, `theme-2`, and on, using the first id whose file
+        // holds this name already or does not exist, so a second Save of the name writes over its file
+        if id.is_empty() {
+            let mut ids = (1..=UNNAMED_THEME_IDS).map(|number| match number {
+                1 => UNNAMED_THEME_ID.to_owned(),
+                _ => format!("{UNNAMED_THEME_ID}-{number}"),
+            });
+            // @INVARIANT The name is read from the file, since the themes of the last scan lack a file another window
+            // wrote after it and every file past the 64 a scan reads
+            let is_free = |id: &String| {
+                let path = dir.join(format!("{id}{THEME_FILE_SUFFIX}"));
+                match read_stamped_file(&path, MAX_THEME_FILE_BYTES as u64) {
+                    Ok(Some((bytes, _))) => {
+                        str::from_utf8(&bytes).is_ok_and(|held| find_theme_name(held) == Some(&name))
+                    }
+                    Ok(None) => true,
+                    Err(_) => false,
+                }
+            };
+            id = ids
+                .find(is_free)
+                .ok_or("the themes folder has no free file name for this name")?;
+        }
+        if is_builtin_id(&id) {
+            return Err(format!("{id} is the id of a built-in theme"));
+        }
+        parse_theme_file(&id, &text, &mut self.kept_themes)?;
+        data_dir.create_unless_portable()?;
+        // The folder of the themes is made without its parents, so a `nak-data` folder that was moved away stays away
+        match fs::create_dir(&dir) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+                return Err(format_file_error("create", &dir, &error));
+            }
+            _ => {}
+        }
+        let file_name = format!("{id}{THEME_FILE_SUFFIX}");
+        update_atomically(&dir, &file_name, false, |_| Ok(text.into_bytes()))?;
+        self.scan_theme_files();
+        Ok(file_name)
+    }
+
     fn start_draft(&mut self) -> &mut ThemeDraft {
         let picked_theme = self.values.theme;
         self.theme_draft.get_or_insert_with(|| ThemeDraft {
@@ -749,6 +857,8 @@ impl SettingsState {
             is_for_nak: true,
             on_window: None,
             typed: None,
+            name: DEFAULT_DRAFT_NAME.to_owned(),
+            message: None,
         })
     }
 
@@ -959,6 +1069,11 @@ impl SettingsState {
         let data_dir = self.data_dir.as_ref().filter(|data_dir| data_dir.is_portable())?;
         Some(&data_dir.path)
     }
+}
+
+// The ids `settings.cfg` reads as a theme of nak, the one an older nak wrote for the theme of the OS included
+fn is_builtin_id(id: &str) -> bool {
+    id == FORMER_SYSTEM_THEME || THEMES.iter().any(|theme| theme.id == id)
 }
 
 pub fn write_first_run_answer(dir: &Path) -> Result<(), String> {

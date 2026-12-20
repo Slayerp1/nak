@@ -42,8 +42,8 @@ use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
-    HostPage, PinFailureAction, SEARCH_ENGINE_ROW, find_draft_field, find_opened_page, find_pin_failure_action,
-    find_settings_action, find_zoom_at_permille, is_search_url_field, is_selected_setting,
+    DRAFT_NAME, HostPage, PinFailureAction, SEARCH_ENGINE_ROW, find_draft_field, find_opened_page,
+    find_pin_failure_action, find_settings_action, find_zoom_at_permille, is_search_url_field, is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
@@ -5123,6 +5123,9 @@ impl Shell {
         if waits_for_updater && self.updater.is_busy() {
             return;
         }
+        if action == SettingsAction::CopyDraft {
+            write_clipboard(&self.settings.format_draft());
+        }
         let has_update_change = match action {
             SettingsAction::CheckForUpdates => Some(self.updater.check_now(read_unix_secs())),
             SettingsAction::InstallUpdate => Some(self.updater.install_update()),
@@ -5668,7 +5671,10 @@ impl Shell {
             self.settings.search_draft = Some(SearchDraft { text, refusal: None });
             self.build_pages();
         } else if view.is_themes_page() {
-            self.settings.edit_draft_color(text);
+            match view.input.field_edit.as_ref().map(|field| field.id) {
+                Some(DRAFT_NAME) => self.settings.edit_draft_name(text),
+                _ => self.settings.edit_draft_color(text),
+            }
             if !self.follow_draft_theme() {
                 self.build_pages();
             }

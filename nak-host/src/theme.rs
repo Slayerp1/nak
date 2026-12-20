@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::fmt::{self, Write};
 
 use nak_abi::nak_file::is_forbidden_metadata_char;
 use nak_ui::{Palette, SELECTION_ALPHA, with_alpha};
@@ -29,7 +29,8 @@ pub const THEME_SLOTS: usize = PALETTE_SLOTS + NAK_COLORS;
 static MOCHA: Theme = Theme::new("mocha", "Mocha", true, Palette::MOCHA);
 static GRAY: Theme = Theme::new("gray", "Gray", true, Palette::GRAY);
 const NAME_KEY: &str = "name";
-const MAX_NAME_BYTES: usize = 64;
+const DEVICE_NAMES: [&str; 4] = ["con", "prn", "aux", "nul"];
+pub const MAX_NAME_BYTES: usize = 64;
 const NAK_COLORS: usize = 5;
 const CHANNEL_MAX: u32 = 255;
 const OPAQUE_TEXT_LEN: usize = "#RRGGBB".len();
@@ -162,6 +163,59 @@ pub fn keep_theme(id: &str, name: &str, theme: Theme, kept: &mut Vec<&'static Th
     }));
     kept.push(theme);
     theme
+}
+
+/// Formats the first `slots` colors of `theme` as a theme file named `name` that `parse_theme_file` accepts.
+pub fn format_theme_file(name: &str, theme: &Theme, slots: usize) -> String {
+    let mut text = format!("{NAME_KEY}={name}\n");
+    for (key, rgba) in theme.list_colors().into_iter().take(slots) {
+        let _ = writeln!(text, "{key}={}", format_color(rgba));
+    }
+    text
+}
+
+/// Formats the 17-color palette of `theme` as a Rust `const` named from the ASCII letters and digits of `name`.
+pub fn format_palette_const(name: &str, theme: &Theme) -> String {
+    let words = name.split(|letter: char| !letter.is_ascii_alphanumeric());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    let mut const_name = words.join("_").to_ascii_uppercase();
+    if !const_name.starts_with(|first: char| first.is_ascii_alphabetic()) {
+        const_name = format!("PALETTE_{const_name}");
+    }
+    let mut text = format!("const {}: Palette = Palette {{\n", const_name.trim_end_matches('_'));
+    for (key, rgba) in theme.list_colors().into_iter().take(PALETTE_SLOTS) {
+        let _ = writeln!(text, "    {key}: 0x{:04X}_{:04X},", rgba >> 16, rgba & 0xFFFF);
+    }
+    text + "};\n"
+}
+
+/// Returns the file id for a theme named `name`, or the reason that name is refused. The id keeps ASCII letters `a` to
+/// `z`, digits, and `_` in lower case, with one `-` for each run of other characters between them, and is empty when
+/// the name has none of them (for example, a Greek name).
+pub fn build_theme_id(name: &str) -> Result<String, String> {
+    let lower = name.to_ascii_lowercase();
+    let parts = lower.split(|letter: char| !matches!(letter, 'a'..='z' | '0'..='9' | '_'));
+    let id = parts.filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-");
+    let port = id.strip_prefix("com").or_else(|| id.strip_prefix("lpt"));
+    let is_device =
+        DEVICE_NAMES.contains(&id.as_str()) || port.is_some_and(|port| matches!(port.as_bytes(), [b'1'..=b'9']));
+    match is_device {
+        true => Err(format!("Windows reserves the file name {id} for a device")),
+        false => Ok(id),
+    }
+}
+
+pub fn find_theme_name(text: &str) -> Option<&str> {
+    find_value(&split_lines(text), NAME_KEY)
+}
+
+/// `#RRGGBB` for an opaque color and `#RRGGBBAA` for any other.
+pub fn format_color(rgba: u32) -> String {
+    if rgba & CHANNEL_MAX == CHANNEL_MAX {
+        format!("#{:06X}", rgba >> 8)
+    } else {
+        format!("#{rgba:08X}")
+    }
 }
 
 /// Parses `#RRGGBB` for keys in `OPAQUE_KEYS`, and `#RRGGBB` or `#RRGGBBAA` for all other keys.

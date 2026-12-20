@@ -2,7 +2,8 @@ use super::documents::{wait_for_text, wait_until};
 use super::*;
 use crate::data_dir::THEMES_DIR_NAME;
 use crate::pages::{
-    DRAFT_PANE, DRAFT_PANE_LINK, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM, DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR,
+    DRAFT_MESSAGE, DRAFT_NAME, DRAFT_PANE, DRAFT_PANE_LINK, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM, DRAFT_SWATCH_ID_NAME,
+    OPEN_THEME_EDITOR,
 };
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
 use crate::theme::tests::DUSK_FILE;
@@ -573,6 +574,111 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
     assert_eq!((1..solver.elements().len()).filter(passes_parent).count(), 0);
 }
 
+// Catches a Save that a refused name or a rule of a theme file does not stop, a refusal with no line or that blocks the
+// next Save, a saved file the scan skips or with other colors than the draft, a saved theme with no card or that the next
+// run does not read, and a Copy that gives another text than the file or a constant with other colors than the draft
+#[test]
+fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_or_a_rust_palette() {
+    let dir = TempDir::create("shell-theme-save");
+    let mut shell = open_settings(&dir);
+    open_through_bar(&mut shell, "about:themes");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let saved_path = dir.path.join(THEMES_DIR_NAME).join("night-sky-2.theme");
+    let danger = shell.settings.theme().palette.danger;
+    let colors = SLATE.list_colors();
+    let [bg_field, text_field] = ["bg", "text"].map(|key| {
+        let slot = colors.iter().position(|&(slot, _)| slot == key).unwrap();
+        read_draft_row(shell.view(0), slot).field
+    });
+    let type_into = |shell: &mut Shell, buffers: &mut FrameBuffers, field: u64, text: &str| {
+        click_view_element(shell, buffers, field);
+        replace_focused_text(shell, text);
+        buffers.draw(shell);
+    };
+    type_into(&mut shell, &mut buffers, bg_field, "#101820");
+    type_into(&mut shell, &mut buffers, text_field, "#202830");
+
+    #[rustfmt::skip]
+    let refused = [
+        ("Night Sky 2", "Not saved: text contrast against bg is below 3 to 1"),
+        ("Slate",       "Not saved: slate is the id of a built-in theme"),
+        ("System",      "Not saved: system is the id of a built-in theme"),
+        ("LPT1",        "Not saved: Windows reserves the file name lpt1 for a device"),
+        ("",            "Not saved: the name is empty"),
+    ];
+    for (name, line) in refused {
+        type_into(&mut shell, &mut buffers, DRAFT_NAME, name);
+        click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+        assert_eq!(read_draft_message(&shell), (line.to_owned(), danger));
+        assert!(!dir.path.join(THEMES_DIR_NAME).exists(), "{name}");
+    }
+
+    type_into(&mut shell, &mut buffers, text_field, "#E0E8F0");
+    // Another window wrote this file after the last scan of this one
+    let from_another_window = DUSK_FILE.replace("name=Dusk", "name=Νύχτα");
+    write_theme_file(&dir, "theme.theme", from_another_window.as_bytes());
+    for (name, line) in [
+        ("Νύχτα", "theme.theme"),
+        ("Νύχτα", "theme.theme"),
+        ("Ήλιος", "theme-2.theme"),
+    ] {
+        type_into(&mut shell, &mut buffers, DRAFT_NAME, name);
+        click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+        assert_eq!(
+            read_draft_message(&shell).0,
+            format!("Saved as {line} in the themes folder")
+        );
+    }
+    let night = fs::read_to_string(dir.path.join(THEMES_DIR_NAME).join("theme.theme")).unwrap();
+    assert!(night.starts_with("name=Νύχτα\nbg=#101820\n"));
+    let cards = shell.settings.file_themes.iter().map(|theme| (theme.id, theme.name));
+    assert_eq!(cards.collect::<Vec<_>>(), [("theme-2", "Ήλιος"), ("theme", "Νύχτα")]);
+    assert!(has_view_text(shell.view(0), "Νύχτα"));
+    type_into(&mut shell, &mut buffers, DRAFT_NAME, "Night Sky 2");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+    let (line, color) = read_draft_message(&shell);
+    assert!(line == "Saved as night-sky-2.theme in the themes folder" && color != danger);
+    let file = fs::read_to_string(&saved_path).unwrap();
+    assert!(file.starts_with("name=Night Sky 2\nbg=#101820\n") && file.lines().count() == 1 + THEME_SLOTS);
+    let saved = shell.settings.file_themes[0];
+    assert_eq!((saved.id, saved.name), ("night-sky-2", "Night Sky 2"));
+    assert_eq!([saved.palette.bg, saved.palette.text], [0x1018_20FF, 0xE0E8_F0FF]);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::CopyDraft);
+    assert_eq!(take_copied_text(), Some(file));
+    assert_eq!(read_draft_message(&shell).0, "Copied the theme file text");
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::CopyDraft);
+    let code = take_copied_text().unwrap();
+    assert!(
+        code.starts_with("const NIGHT_SKY_2: Palette = Palette {\n    bg: 0x1018_20FF,\n") && code.ends_with("\n};\n")
+    );
+    assert_eq!(code.lines().count(), PALETTE_SLOTS + 2);
+    for (key, rgba) in saved.list_colors().into_iter().take(PALETTE_SLOTS) {
+        let field = format!("\n    {key}: 0x{:04X}_{:04X},\n", rgba >> 16, rgba & 0xFFFF);
+        assert!(code.contains(&field), "{key}");
+    }
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+    assert_eq!(
+        fs::read_to_string(&saved_path).unwrap().lines().count(),
+        1 + PALETTE_SLOTS
+    );
+
+    open_through_bar(&mut shell, "about:settings");
+    buffers.draw(&mut shell);
+    let saved = shell.settings.file_themes[0];
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetTheme(saved.id));
+    assert_eq!(read_bar_and_page(&shell), [0x1018_20FF, saved.palette.surface]);
+    assert_eq!(
+        fs::read_to_string(dir.path.join("settings.cfg")).unwrap(),
+        "theme=night-sky-2\n"
+    );
+    let mut next_run = open_settings(&dir);
+    buffers.draw(&mut next_run);
+    assert_eq!(read_bar_and_page(&next_run), [0x1018_20FF, saved.palette.surface]);
+}
+
 // The Settings page in a Shell that reads its settings from `dir`, as a run of nak on that data folder
 fn open_settings(dir: &TempDir) -> Shell {
     let mut shell = Shell::new(View::from_page(HostPage::Settings));
@@ -666,4 +772,13 @@ fn read_app_ring(shell: &Shell) -> Vec<u32> {
     let rect = shell.calculate_view_rects()[1];
     (shell.view(1).solver()).for_each_focus_ring(button, rect, &mut |ring| colors.push(ring.border_color));
     colors
+}
+
+fn read_draft_message(shell: &Shell) -> (String, u32) {
+    let view = shell.view(0);
+    let line = find_view_element(view, DRAFT_MESSAGE);
+    (
+        view.solver().element_text(line).to_owned(),
+        view.solver().elements()[line].text_color,
+    )
 }

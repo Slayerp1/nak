@@ -169,6 +169,8 @@ const OFF_GRID_SCROLL_Y: i32 = 151;
 const HOVER_SCROLL_PX: i32 = 60;
 const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
 const LOAD_WAIT: Duration = Duration::from_secs(10);
+// A guard against a hang only, since a file of 64 MiB over loopback took past 10 s on a loaded Windows runner of CI
+const LARGE_LOAD_WAIT: Duration = Duration::from_secs(120);
 const CACHE_IDLE_FRAMES: usize = 5;
 const MAX_FAULT_DRAWS: usize = 4;
 const CRASH_PANIC: u64 = id("panic");
@@ -14451,7 +14453,7 @@ fn a_picture_memory_chosen_on_the_settings_page_drops_a_hidden_copy_past_it() {
     shell.loads = loads;
     shell.set_settings(read_temp_settings(&dir, Settings::default()));
     let mut buffers = FrameBuffers::new();
-    let give_up = Instant::now() + LOAD_WAIT;
+    let give_up = Instant::now() + LARGE_LOAD_WAIT;
     while shell.view(0).copied_path_bytes() != file_len || shell.view(0).count_pinned_path_bytes() > 0 {
         assert!(
             Instant::now() < give_up,

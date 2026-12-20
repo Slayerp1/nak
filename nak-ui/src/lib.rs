@@ -1415,7 +1415,8 @@ impl<'p, S: ElementSink> Ui<'p, S> {
     /// then `ui.text(style, label)`.
     /// The Host paints the hover and the pressed `bg` of the variant, and `.hover(Paint::NONE)` and `.active(Paint::NONE)`
     /// remove them from a button with another `bg`.
-    /// Passing `DISABLED_ID` gives a disabled button of the same size in the colors of its variant at `DISABLED_ALPHA`. The Host
+    /// Passing `DISABLED_ID` gives a disabled button of the same size in the colors of its variant at `DISABLED_ALPHA`, with
+    /// `Variant::Primary` in the colors of `Variant::Secondary`, since its label would not read on a faded fill. The Host
     /// shows the `NotAllowed` cursor over it without a hover or a pressed paint, and a press on it clicks nothing, the card
     /// around it included.
     pub fn style_button(&mut self, id: u64, variant: Variant) -> Style {
@@ -5577,10 +5578,7 @@ fn merge_weights(base_word: u32, grow: u16) -> u32 {
 const fn style_disabled_button(palette: &Palette, variant: Variant) -> Style {
     let style = BUTTON_STYLE.id(DISABLED_ID);
     match variant {
-        Variant::Primary => style
-            .bg(with_alpha(palette.primary, DISABLED_ALPHA))
-            .text_color(with_alpha(palette.on_primary, DISABLED_ALPHA)),
-        Variant::Secondary => style
+        Variant::Primary | Variant::Secondary => style
             .bg(with_alpha(palette.surface, DISABLED_ALPHA))
             .text_color(with_alpha(palette.text, DISABLED_ALPHA))
             .border(with_alpha(palette.border, DISABLED_ALPHA), 1),

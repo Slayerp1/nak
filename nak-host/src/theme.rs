@@ -537,6 +537,24 @@ pub(crate) mod tests {
         }
     }
 
+    // Catches a disabled primary button whose label does not read on its own fill on a page of nak, as the faded fill of
+    // `primary` under the faded `on_primary` did at about 1.4 to 1
+    #[test]
+    fn the_label_of_a_disabled_primary_button_reads_on_its_fill_under_every_theme() {
+        for theme in THEMES.iter().copied().chain(&GRAYS) {
+            let mut solver = crate::layout::LayoutSolver::new();
+            solver.set_theme(theme);
+            let mut ui = solver.begin_host_frame(0);
+            let button = ui.style_button(nak_abi::element::DISABLED_ID, nak_ui::Variant::Primary);
+            ui.element(button);
+            let element = solver.elements()[0];
+            let fill = blend_opaque(theme.palette.surface, element.bg_color, element.bg_color as u8);
+            let label = blend_opaque(fill, element.text_color, element.text_color as u8);
+            let ratio = calculate_contrast(label, fill);
+            assert!(ratio >= 2.0, "{} {ratio}", theme.id);
+        }
+    }
+
     // Catches a copy name past the limit of a theme file, which Save would refuse, and a cut inside a character
     #[test]
     fn the_name_of_a_copy_fits_the_name_limit_and_cuts_on_a_character() {

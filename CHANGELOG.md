@@ -27,6 +27,8 @@
 
 ### Changed
 
+- A disabled `Variant::Primary` button takes the faded colors of a disabled `Variant::Secondary`, so its label reads on its fill
+
 - `ABI_VERSION` bumped to 2 (v0.1.0 apps continue to run), and every render now runs under the same 160 M instruction limit (hot-frame throttling counts 3 consecutive frames above 31.5 M instructions within 1 second of each other)
 - `ui.slider(id, &mut permille)` and `ui.slider_steps(id, &mut index, &values)` are now owned by the Host, and `frame.find_changed_value(id)` with `EVENT_VALUE_CHANGED` replaces `frame.update_slider`, `frame.update_slider_steps` and the four `slider_*_from_*` helpers
 - `nak_ui::TextInputBuffer` adds two required methods, `as_str` and `set`, so external implementors must add them

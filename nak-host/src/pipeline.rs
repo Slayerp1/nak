@@ -46,10 +46,10 @@ use crate::sandbox::test_support::{
     resign, ret, s, set_heap_size, sign_code, signed_image, test_header, u,
 };
 use crate::sandbox::{GuestFault, MAX_FRAME_INSTRUCTIONS, NakInstance, NakVerifyError, SandboxTrap, verify_nak};
-use crate::screenshot::{PageSize, wait_for_load, write_screenshot};
+use crate::screenshot::{PageSize, wait_for_load, write_screenshot, write_window_screenshot};
 use crate::scroll::{HORIZONTAL, ScrollStates, VERTICAL};
 use crate::settings::SettingsState;
-use crate::shell::HiddenBudget;
+use crate::shell::{HiddenBudget, Shell};
 use crate::view::RequestRow;
 use crate::view::history::{HistoryWrite, ViewAddress};
 use crate::view::image_decodes::ImageDecodes;
@@ -5783,6 +5783,36 @@ fn pipeline_c_a_screenshot_waits_for_the_pictures_by_path_of_its_page() {
     }
     assert_eq!(view.collect_picture_sizes(), [size_word]);
     assert!(!view.waits_for_network());
+}
+
+// Catches a window screenshot that draws again without end once a picture by path has its size from the prefix and
+// its body does not arrive
+#[test]
+fn pipeline_c_a_window_screenshot_ends_with_a_picture_by_path_whose_body_does_not_arrive() {
+    let Some(mut base) = open_test_gpu() else {
+        return;
+    };
+    let (view, sent) = open_path_picture_view(&["/a.png"]);
+    let (results, loads) = mpsc::channel();
+    let ticket = sent.collect().pictures[0].0;
+    let kind = NetEventKind::PicturePrefix(PNG.to_vec());
+    results.send(NetEvent { ticket, kind }).unwrap();
+    drop(results);
+    let dir = TempDir::create("pipeline-window-prefix-screenshot");
+    let mut shell = Shell::new(view);
+    shell.hold_for_picture();
+    write_window_screenshot(
+        &mut shell,
+        &mut base,
+        &loads,
+        ENCODED_PAGE,
+        DEFAULT_SCALE_PERMILLE,
+        &dir.path.join("prefix.png"),
+    )
+    .expect("the window screenshot is written");
+    drop(base);
+    let size_word = parse_header(PNG).unwrap().to_size_word();
+    assert_eq!(shell.active_view_mut().collect_picture_sizes(), [size_word]);
 }
 
 // Catches a screenshot of a folder that draws its page before the picture by path of its folder arrives, and a picture

@@ -238,6 +238,7 @@ pub struct Shell {
     pointer_view           : Option<usize>,
     body_rect              : ClipRect,
     is_app_mode            : bool,
+    is_picture             : bool,
     allows_devtools        : bool,
     has_shown_capture_hint : bool,
 
@@ -321,6 +322,7 @@ impl Shell {
             pointer_view: None,
             body_rect: ClipRect::default(),
             is_app_mode: false,
+            is_picture: false,
             allows_devtools: true,
             has_shown_capture_hint: false,
             display_scale_permille: DEFAULT_SCALE_PERMILLE,
@@ -423,6 +425,12 @@ impl Shell {
         self.allows_devtools = allows_devtools;
     }
 
+    /// Holds the wall clock of the apps at 0 and shows the address bar of every View, so a picture of the window has the
+    /// same pixels on every run and the pointer that reveals the bar is not needed.
+    pub fn hold_for_picture(&mut self) {
+        self.is_picture = true;
+    }
+
     /// The taskbar button of a window in app mode, which groups the windows of one app apart from the windows of nak.
     pub fn find_taskbar_app(&self) -> Option<TaskbarApp> {
         self.active_view().find_taskbar_app()
@@ -430,6 +438,11 @@ impl Shell {
 
     pub fn taskbar_app_id(&self) -> Option<&str> {
         self.active_view().taskbar_app_id()
+    }
+
+    pub(crate) fn active_view_mut(&mut self) -> &mut View {
+        let index = self.tab().active_view;
+        self.view_mut(index)
     }
 
     /// The logical height of the window bar, which app mode leaves out.
@@ -2422,7 +2435,7 @@ impl Shell {
             pointer_x: NO_POINTER,
             pointer_y: NO_POINTER,
             timestamp_us: self.calculate_clock_us(Instant::now()),
-            wall_clock_ms: read_wall_clock_ms(),
+            wall_clock_ms: self.read_wall_clock_ms(),
             ..FrameContext::default()
         };
         let view = &mut self.tabs[self.active].views[index];
@@ -2492,7 +2505,7 @@ impl Shell {
                 }
                 let wall_clock_ms = *wall_clock_ms.get_or_insert_with(|| {
                     has_new_offset = self.refresh_utc_offset();
-                    read_wall_clock_ms()
+                    self.read_wall_clock_ms()
                 });
                 let view = &mut self.tabs[tab_index].views[index];
                 if let Some(job) = view.dispatch_hidden_render(now_us, wall_clock_ms) {
@@ -3212,7 +3225,7 @@ impl Shell {
         let revealed_view = self.revealed_view;
         let has_settings_warning = self.settings.banner().is_some();
         let has_update_dot = self.settings.update.has_dot();
-        let always_shows_address_bar = self.settings.values.always_shows_address_bar;
+        let always_shows_address_bar = self.shows_address_bars();
         let shows_tab_dots = self.settings.values.shows_tab_dots;
         let has_search_engine = self.settings.values.search_url.is_some();
         let default_zoom_pct = self.settings.values.default_zoom_pct;
@@ -5271,8 +5284,7 @@ impl Shell {
 
     // A guest gets the dark flag of the active theme, so the dark setting of the OS does not write over a picked theme
     fn push_environment(&mut self, mut environment: HostEnvironment) -> bool {
-        let dark_flag = if self.settings.theme().is_dark { ENV_DARK } else { 0 };
-        environment.env_flags = environment.env_flags & !ENV_DARK | dark_flag;
+        environment.env_flags = environment.env_flags & !ENV_DARK | self.settings.theme().env_flags();
         if environment == self.environment {
             return false;
         }
@@ -6271,7 +6283,7 @@ impl Shell {
     }
 
     fn calculate_view_rect(&self, mut pane: ClipRect, view: &View) -> ClipRect {
-        if !self.is_app_mode && is_bar_always_shown(view, self.settings.values.always_shows_address_bar) {
+        if !self.is_app_mode && is_bar_always_shown(view, self.shows_address_bars()) {
             pane.min_y = (pane.min_y + self.to_device(BAR_HEIGHT)).min(pane.max_y);
         }
         pane
@@ -6329,7 +6341,7 @@ impl Shell {
             }
             index
         };
-        let always_shows_address_bar = self.settings.values.always_shows_address_bar;
+        let always_shows_address_bar = self.shows_address_bars();
         (!is_bar_always_shown(&tab.views[index], always_shows_address_bar)).then_some(index)
     }
 
@@ -6943,13 +6955,25 @@ impl Shell {
             timestamp_us: self.calculate_clock_us(Instant::now()),
             input_flags: view.input.input_flags,
             modifiers: calculate_modifiers(self.modifiers),
-            wall_clock_ms: read_wall_clock_ms(),
+            wall_clock_ms: self.read_wall_clock_ms(),
             ..FrameContext::default()
         }
     }
 
     fn calculate_clock_us(&self, instant: Instant) -> u64 {
         instant.saturating_duration_since(self.started).as_millis() as u64 * 1000
+    }
+
+    fn read_wall_clock_ms(&self) -> u64 {
+        if self.is_picture {
+            return 0;
+        }
+        let since_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        since_epoch.map_or(0, |elapsed| elapsed.as_millis() as u64)
+    }
+
+    fn shows_address_bars(&self) -> bool {
+        self.settings.values.always_shows_address_bar || self.is_picture
     }
 }
 
@@ -7282,11 +7306,6 @@ fn place_margin_turns(view_count: usize, first: usize, mut place: impl FnMut(usi
             return;
         }
     }
-}
-
-fn read_wall_clock_ms() -> u64 {
-    let since_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    since_epoch.map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 fn is_modifier_key(key: &Key) -> bool {

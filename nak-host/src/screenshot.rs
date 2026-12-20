@@ -17,6 +17,7 @@ use crate::pins::PinStore;
 use crate::renderer::{FrameSlot, ImageTable, VulkanBase};
 use crate::scale::to_logical_size;
 use crate::settings::SettingsState;
+use crate::shell::Shell;
 use crate::view::path_images::CopyHeader;
 use crate::view::{FrameTimings, NO_POINTER, View, limit_path_copies};
 use nak_abi::frame::{DEFAULT_SCALE_PERMILLE, FrameContext};
@@ -87,11 +88,41 @@ pub fn write_screenshot(
     scale_permille: u16,
     path: &Path,
 ) -> Result<(), String> {
+    write_scene(
+        Scene::Page(view, settings),
+        base,
+        loads,
+        page_size,
+        scale_permille,
+        path,
+    )
+}
+
+/// Writes the opening frame of `shell` with its bars around the page, sized to `window_size`. Network events for
+/// the active page are read from `loads`.
+pub fn write_window_screenshot(
+    shell: &mut Shell,
+    base: &mut VulkanBase,
+    loads: &Receiver<NetEvent>,
+    window_size: PageSize,
+    scale_permille: u16,
+    path: &Path,
+) -> Result<(), String> {
+    write_scene(Scene::Window(shell), base, loads, window_size, scale_permille, path)
+}
+
+fn write_scene(
+    mut scene: Scene<'_>,
+    base: &mut VulkanBase,
+    loads: &Receiver<NetEvent>,
+    page_size: PageSize,
+    scale_permille: u16,
+    path: &Path,
+) -> Result<(), String> {
     let PageSize { width, height } = page_size;
     let size = page_size
         .to_device(scale_permille)
         .ok_or_else(|| format!("the page of {width}x{height} passes 65535 device pixels on a side at this scale"))?;
-    view.set_scale(scale_permille);
     let [viewport_width, viewport_height] =
         [size.width, size.height].map(|side| to_logical_size(side.into(), scale_permille).min(u16::MAX.into()) as u16);
     let context = FrameContext {
@@ -104,9 +135,23 @@ pub fn write_screenshot(
     };
     let mut timings = FrameTimings::default();
     let mut fonts = HostFonts::new();
-    // @INVARIANT A screenshot gets the environment of no user, so the same page gives the same picture on every machine
-    view.start_guest_input(&HostEnvironment::default());
-    view.render_without_hold(context, true, settings, &mut timings);
+    match &mut scene {
+        Scene::Page(view, settings) => {
+            view.set_scale(scale_permille);
+            // @INVARIANT A screenshot gets the environment of no user apart from the dark flag of its theme, so the same
+            // arguments and the same data folder give the same picture on every machine
+            let environment = HostEnvironment {
+                env_flags: settings.theme().env_flags(),
+                ..HostEnvironment::default()
+            };
+            view.start_guest_input(&environment);
+            view.render_without_hold(context, true, settings, &mut timings);
+        }
+        Scene::Window(shell) => {
+            shell.set_scale(scale_permille);
+            shell.render_opening_frame(size.width.into(), size.height.into());
+        }
+    }
     let extent = vk::Extent2D {
         width: size.width.into(),
         height: size.height.into(),
@@ -117,6 +162,7 @@ pub fn write_screenshot(
     let settle_until = Instant::now() + SETTLE_WAIT;
     let mut is_connected = true;
     loop {
+        let view = scene.view_mut();
         if let Some(banner) = view.build_banner() {
             if view.has_failed_load() {
                 return Err(banner.text);
@@ -124,31 +170,50 @@ pub fn write_screenshot(
             return Err(format!("{}: {}", view.format_address(), banner.text));
         }
         pixels = base
-            .render_offscreen(RING_SLOT, extent, |slot| {
-                let FrameSlot {
-                    primitives,
-                    glyph_pages,
-                    images,
-                    staging,
-                    frame,
-                    ..
-                } = slot;
-                fonts.start_frame(frame, None);
-                view.input.scrolls.draws_scrollbars = false;
-                let solved = solve_and_decode_pictures(view, page_rect, &mut fonts, images, staging, primitives);
-                view.place_images(images, staging, primitives);
-                view.stage_decoded_images(images, staging, primitives);
-                let may_start = limit_path_copies(&mut [&mut *view], settings.values.picture_memory_bytes);
-                view.start_picture_fetches(Instant::now(), may_start);
-                has_deferred_pictures = images.has_deferred_pictures();
-                fonts.glyphs.write_staged(glyph_pages);
-                solved.emitted_primitives
+            .render_offscreen(RING_SLOT, extent, |mut slot| match &mut scene {
+                Scene::Page(view, settings) => {
+                    let FrameSlot {
+                        primitives,
+                        glyph_pages,
+                        images,
+                        staging,
+                        frame,
+                        ..
+                    } = slot;
+                    fonts.start_frame(frame, None);
+                    view.input.scrolls.draws_scrollbars = false;
+                    let solved = solve_and_decode_pictures(view, page_rect, &mut fonts, images, staging, primitives);
+                    view.place_images(images, staging, primitives);
+                    view.stage_decoded_images(images, staging, primitives);
+                    let may_start = limit_path_copies(&mut [&mut **view], settings.values.picture_memory_bytes);
+                    view.start_picture_fetches(Instant::now(), may_start);
+                    has_deferred_pictures = images.has_deferred_pictures();
+                    fonts.glyphs.write_staged(glyph_pages);
+                    solved.emitted_primitives
+                }
+                Scene::Window(shell) => {
+                    let primitive_count = shell.render_frame(&mut slot).primitive_count;
+                    // The decode threads of the Shell answer at their own pace, so the picture decodes its requests on
+                    // this thread like the picture of a page. A picture by path whose body has not arrived has a
+                    // request without a source, and a frame drawn again does not bring the body
+                    let view = shell.active_view_mut();
+                    let requests = view.decode_requests();
+                    let has_sources = requests
+                        .iter()
+                        .any(|request| view.find_decode_source(request).is_some());
+                    view.decode_requested_pictures();
+                    has_deferred_pictures = slot.images.has_deferred_pictures() || has_sources;
+                    primitive_count
+                }
             })
             .map_err(|error| format!("cannot draw the page, {error}"))?;
+        let view = scene.view_mut();
         let now = Instant::now();
         match find_settle(view, has_deferred_pictures, is_connected, now, settle_until) {
             Settle::Render => {
-                view.render_without_hold(context, false, settings, &mut timings);
+                if let Scene::Page(view, settings) = &mut scene {
+                    view.render_without_hold(context, false, settings, &mut timings);
+                }
             }
             Settle::Wait => is_connected = take_network_events(view, loads, now, settle_until),
             Settle::Draw => {}
@@ -156,7 +221,7 @@ pub fn write_screenshot(
         }
     }
     #[cfg(debug_assertions)]
-    write_page_text(view)?;
+    write_page_text(scene.view_mut())?;
     let png =
         encode_png(size, &convert_bgra_to_rgb(&pixels)).map_err(|error| format!("cannot encode the PNG, {error}"))?;
     fs::write(path, png).map_err(|error| format!("cannot write {}: {error}", path.display()))
@@ -174,6 +239,20 @@ fn write_page_text(view: &View) -> Result<(), String> {
         .filter(|text| !text.is_empty())
         .collect();
     fs::write(path, texts.join("\n")).map_err(|error| format!("cannot write the text of the page, {error}"))
+}
+
+enum Scene<'a> {
+    Page(&'a mut View, &'a SettingsState),
+    Window(&'a mut Shell),
+}
+
+impl Scene<'_> {
+    fn view_mut(&mut self) -> &mut View {
+        match self {
+            Self::Page(view, _) => view,
+            Self::Window(shell) => shell.active_view_mut(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

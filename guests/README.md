@@ -50,7 +50,7 @@ cargo run --release -p nak-host -- showcase.nak
 
 - **C99 (`hello-c`):** build with `make -C guests/hello-c` (requires `zig cc` and `nak-pack`).
 - **DOOM (`doom`):** see [`guests/doom/README.md`](doom/README.md) (requires `zig cc` and `DOOM_DIR`).
-- **Offline screenshots:** run `nak --screenshot out.png --size 800x500 showcase.nak`.
+- **Offline screenshots:** run `nak --screenshot out.png --size 800x500 showcase.nak`. Add `--with-bars` for the whole window and `--theme <id>` to pick a theme.
 
 ## Markdown Viewer
 

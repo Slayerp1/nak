@@ -30,13 +30,17 @@ impl TestFolder {
     }
 
     /// The data folder that every draw of this folder shares.
-    fn data_path(&self) -> PathBuf {
+    pub fn data_path(&self) -> PathBuf {
         format!("{}-data", self.path.display()).into()
     }
 
     /// The page that nak draws for `address` with this folder as its working folder, or the error it ends with. A computer
     /// without a GPU that runs nak gives `None`.
     pub fn draw(&self, address: &str) -> Option<Result<Page, String>> {
+        self.draw_with(address, &["--size", "320x200"])
+    }
+
+    pub fn draw_with(&self, address: &str, args: &[&str]) -> Option<Result<Page, String>> {
         let out = PathBuf::from(format!("{}-out", self.path.display()));
         fs::create_dir_all(&out).unwrap();
         let [png, text] = ["page.png", "page.txt"].map(|name| out.join(name));
@@ -44,7 +48,7 @@ impl TestFolder {
             .current_dir(&self.path)
             .arg("--screenshot")
             .arg(&png)
-            .args(["--size", "320x200"])
+            .args(args)
             .arg(address)
             .env("NAK_DATA_DIR", self.data_path())
             .env("NAK_E2E_PAGE_TEXT", &text)

@@ -33,9 +33,10 @@ use crate::pins::PinStore;
 use crate::renderer::{RendererError, VulkanBase};
 use crate::sandbox;
 use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE};
-use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screenshot};
+use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screenshot, write_window_screenshot};
 use crate::settings::{FirstRun, HeldDataDir, Settings, SettingsState, write_first_run_answer};
 use crate::shell::Shell;
+use crate::theme::THEMES;
 use crate::typed_address::{make_absolute, parse_command_line_address};
 use crate::update::UpdatePolicy;
 use crate::view::history::ViewAddress;
@@ -67,24 +68,29 @@ const WINDOW_FLAGS: [FlagId; 5] = [
     FlagId::DevTools,
 ];
 const BUNDLE_ONLY_FLAGS: [FlagId; 2] = [FlagId::DevTools, FlagId::Licenses];
-const BUNDLE_REFUSED_FLAGS: [FlagId; 6] = [
+const BUNDLE_REFUSED_FLAGS: [FlagId; 8] = [
     FlagId::App,
     FlagId::DataDir,
     FlagId::Register,
     FlagId::Unregister,
     FlagId::Install,
     FlagId::Uninstall,
+    FlagId::WithBars,
+    FlagId::Theme,
 ];
+const SCREENSHOT_FLAGS: [FlagId; 3] = [FlagId::Size, FlagId::WithBars, FlagId::Theme];
 #[rustfmt::skip]
-const FLAGS: [Flag; 20] = [
+const FLAGS: [Flag; 22] = [
     Flag { id: FlagId::App,            name: "--app",             short_name: None,       placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "open the app in a window without the bars of nak" },
     Flag { id: FlagId::DataDir,        name: "--data-dir",        short_name: None,       placeholder: Some("<path>"),   section: "OPTIONS",     is_experimental: false, description: "keep settings and data here (or NAK_DATA_DIR)" },
     Flag { id: FlagId::DevTools,       name: "--devtools",        short_name: None,       placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "allow F12 to open DevTools" },
     Flag { id: FlagId::Help,           name: "--help",            short_name: Some("-h"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print this help" },
     Flag { id: FlagId::Licenses,       name: "--licenses",        short_name: None,       placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print the licenses of nak, its fonts and its crates" },
     Flag { id: FlagId::Screenshot,     name: "--screenshot",      short_name: None,       placeholder: Some("<png>"),    section: "OPTIONS",     is_experimental: false, description: "write the first frame to <png>, then exit" },
-    Flag { id: FlagId::Size,           name: "--size",            short_name: None,       placeholder: Some("<W>x<H>"),  section: "OPTIONS",     is_experimental: false, description: "the page size of --screenshot, 1280x800 by default" },
+    Flag { id: FlagId::Size,           name: "--size",            short_name: None,       placeholder: Some("<W>x<H>"),  section: "OPTIONS",     is_experimental: false, description: "the size of --screenshot, 1280x800 by default" },
     Flag { id: FlagId::Scale,          name: "--scale",           short_name: None,       placeholder: Some("<factor>"), section: "OPTIONS",     is_experimental: false, description: "the display scale, the system's (1 for --screenshot)" },
+    Flag { id: FlagId::WithBars,       name: "--with-bars",       short_name: None,       placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "draw the tab bar and the address bar in --screenshot" },
+    Flag { id: FlagId::Theme,          name: "--theme",           short_name: None,       placeholder: Some("<id>"),     section: "OPTIONS",     is_experimental: false, description: "theme id for --screenshot, the saved one by default" },
     Flag { id: FlagId::Version,        name: "--version",         short_name: Some("-V"), placeholder: None,             section: "OPTIONS",     is_experimental: false, description: "print the version" },
     Flag { id: FlagId::Register,       name: "--register",        short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "open .nak files and nak:// links with this nak" },
     Flag { id: FlagId::Unregister,     name: "--unregister",      short_name: None,       placeholder: None,             section: "SYSTEM",      is_experimental: false, description: "undo --register" },
@@ -362,6 +368,18 @@ fn run_screenshot(
         None => resolve_window_data_dir(options.data_dir.as_deref()).data_dir,
     };
     let mut pins = PinStore::new(data_dir.clone(), WakeProxy::default());
+    let mut settings = read_settings(data_dir);
+    if let Some(theme_id) = &options.theme_id {
+        let theme = settings.find_theme(theme_id).ok_or_else(|| {
+            let ids: Vec<&str> = THEMES
+                .iter()
+                .chain(&settings.file_themes)
+                .map(|theme| theme.id)
+                .collect();
+            format!("--theme takes {}, got '{theme_id}'", ids.join(", "))
+        })?;
+        settings.values.theme = Some(theme);
+    }
     let mut view = match address {
         None => View::from_page(HostPage::Home),
         Some(ViewAddress::Page(page)) => View::from_page(page),
@@ -378,13 +396,18 @@ fn run_screenshot(
     let name_of_gpu = options.name_of_gpu.as_deref();
     let mut base = create_vulkan_base(validation, name_of_gpu, has_display_filter, &mut timer)
         .map_err(|error| error.to_string())?;
-    let mut settings = read_settings(data_dir);
-    if view.is_settings_page() {
-        settings.scan_crash_reports();
-    }
     wait_for_load(&mut view, &loads, &mut pins);
     let size = options.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
     let scale_permille = options.scale_permille.unwrap_or(DEFAULT_SCALE_PERMILLE);
+    if options.with_bars {
+        let mut shell = Shell::new(view);
+        shell.hold_for_picture();
+        shell.set_settings(settings);
+        return write_window_screenshot(&mut shell, &mut base, &loads, size, scale_permille, png_path);
+    }
+    if view.is_settings_page() {
+        settings.scan_crash_reports();
+    }
     write_screenshot(&mut view, &mut base, &settings, &loads, size, scale_permille, png_path)
 }
 
@@ -491,6 +514,8 @@ struct Options {
     screenshot       : Option<PathBuf>,
     page_size        : Option<PageSize>,
     scale_permille   : Option<u16>,
+    with_bars        : bool,
+    theme_id         : Option<String>,
 }
 
 struct WindowDataDir {
@@ -524,9 +549,10 @@ enum UsageError {
     RepeatedFlag(&'static str),
     SystemFlagWithArguments(&'static str),
     UnsafeAddress(OsString),
-    SizeWithoutScreenshot,
+    FlagWithoutScreenshot(&'static str),
     WindowFlagWithScreenshot(&'static str),
     AppWithoutApp,
+    AppWithBars,
     AddressInBundle(OsString),
     FlagOfNak(&'static str),
     FlagOfBundle(&'static str),
@@ -556,13 +582,14 @@ impl fmt::Display for UsageError {
             Self::UnsafeAddress(arg) => {
                 write!(f, "the address {arg:?} holds a quote or a control character")
             }
-            Self::SizeWithoutScreenshot => f.write_str("--size works only with --screenshot"),
+            Self::FlagWithoutScreenshot(name_of_flag) => write!(f, "{name_of_flag} works only with --screenshot"),
             Self::WindowFlagWithScreenshot(name_of_flag) => {
                 write!(f, "{name_of_flag} needs a window, and --screenshot opens none")
             }
             Self::AppWithoutApp => {
                 f.write_str("--app needs the address of an app, a .nak file, a folder or a nak:// link")
             }
+            Self::AppWithBars => f.write_str("--app opens the app without the bars that --with-bars draws"),
             Self::AddressInBundle(arg) => write!(
                 f,
                 "this program runs the app it holds and does not open '{}'",
@@ -598,6 +625,8 @@ enum FlagId {
     Screenshot,
     Size,
     Scale,
+    WithBars,
+    Theme,
 }
 
 #[rustfmt::skip]
@@ -683,19 +712,24 @@ fn is_flag_available(flag: &Flag, is_bundle: bool) -> bool {
 fn find_app_conflict(options: &Options) -> Option<UsageError> {
     let address = options.address.as_deref();
     let is_page = address.is_some_and(|arg| matches!(parse_command_line_address(arg), Ok(ViewAddress::Page(_))));
+    if options.is_app_mode && options.with_bars {
+        return Some(UsageError::AppWithBars);
+    }
     (options.is_app_mode && (address.is_none() || is_page)).then_some(UsageError::AppWithoutApp)
 }
 
 fn find_screenshot_conflict(given_flags: &[FlagId]) -> Option<UsageError> {
-    if !given_flags.contains(&FlagId::Screenshot) {
-        return given_flags
-            .contains(&FlagId::Size)
-            .then_some(UsageError::SizeWithoutScreenshot);
+    let find_given = |refused: &[FlagId]| {
+        let given = FLAGS
+            .iter()
+            .find(|flag| refused.contains(&flag.id) && given_flags.contains(&flag.id));
+        given.map(|flag| flag.name)
+    };
+    if given_flags.contains(&FlagId::Screenshot) {
+        find_given(&WINDOW_FLAGS).map(UsageError::WindowFlagWithScreenshot)
+    } else {
+        find_given(&SCREENSHOT_FLAGS).map(UsageError::FlagWithoutScreenshot)
     }
-    let window_flag = FLAGS
-        .iter()
-        .find(|flag| WINDOW_FLAGS.contains(&flag.id) && given_flags.contains(&flag.id))?;
-    Some(UsageError::WindowFlagWithScreenshot(window_flag.name))
 }
 
 fn is_flag(arg: &OsStr) -> bool {
@@ -809,6 +843,8 @@ fn apply_flag(
             };
             options.scale_permille = Some(permille as u16);
         }
+        FlagId::WithBars => options.with_bars = true,
+        FlagId::Theme => options.theme_id = Some(value?.to_string_lossy().into_owned()),
     }
     Ok(None)
 }
@@ -1050,8 +1086,9 @@ mod tests {
         ));
     }
 
-    // Catches a page size with a zero side, a missing side or a side past u16 that the parser takes, and a page
-    // size or a window flag that a screenshot run drops without a word
+    // Catches a page size with a zero side, a missing side or a side past u16 that the parser takes, a window flag that a
+    // screenshot run drops without a word, a page size, the bars or a theme that a run with a window drops, and bars drawn
+    // around an app that --app opens without them
     #[test]
     fn a_screenshot_takes_a_page_size_and_refuses_the_flags_of_a_window() {
         let options = expect_options(&["--screenshot", "page.png", "--size", "640x480", "hello.nak"]);
@@ -1076,9 +1113,15 @@ mod tests {
                 "{size}"
             );
         }
+        for args in [&["--size", "640x480"][..], &["--with-bars"], &["--theme", "light"]] {
+            assert!(
+                matches!(parse(args), Err(UsageError::FlagWithoutScreenshot(name)) if name == args[0]),
+                "{args:?}"
+            );
+        }
         assert!(matches!(
-            parse(&["--size", "640x480", "hello.nak"]),
-            Err(UsageError::SizeWithoutScreenshot)
+            parse(&["--app", "--screenshot", "page.png", "--with-bars", "hello.nak"]),
+            Err(UsageError::AppWithBars)
         ));
         assert!(matches!(
             parse(&["--measure-startup", "--screenshot", "page.png"]),
@@ -1170,6 +1213,8 @@ mod tests {
             &["--unregister"],
             &["--app"],
             &["--data-dir", "profile"],
+            &["--with-bars"],
+            &["--theme", "light"],
         ] {
             assert!(
                 matches!(parse_in_bundle(args), Err(UsageError::FlagOfNak(name)) if name == args[0]),

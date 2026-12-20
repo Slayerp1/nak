@@ -13,6 +13,7 @@
 - `mines` example full-stack game with server-tracked best times and right-click flagging
 - `http://` links open in the system browser after showing the unencrypted scheme in the link preview
 - `Query::take_changed` for reacting to refreshed responses even when the payload length stays the same
+- `nak --screenshot` accepts `--with-bars` to include the tab bar and address bar, and `--theme <id>` to pick the theme
 - Theme editor at `about:themes` (opened from Appearance in Settings) with a color list, a color picker, a live preview pane, a button that shows the draft on the whole window until `Esc`, `Save` to `<data folder>/themes/<id>.theme`, and `Copy` of the file text or a Rust `const` `Palette`
 
 ### Changed
@@ -26,6 +27,7 @@
 - A bare `name.md` or `name.markdown` typed in the address bar is refused with instructions to use `./name.md` or `nak://name.md`, and Reload preserves scroll offsets
 - Cut-text tooltips now render in the colors of the app
 - A frame of an app now starts with `Palette::GRAY` in dark mode and `Palette::LIGHT` in light mode, so an app without its own palette turns light under the `Light` theme of `nak`
+- Apps rendered by `--screenshot` follow the dark mode of the active `nak` theme, as in a window, so an app without its own palette draws dark under the default `Slate`
 - `ui.toggle` draws its off track in a mid gray with the same knob as its on state, and `ui.checkbox` and `ui.radio` draw their off state as a `bg` box with a 1 px mid gray border
 - `nak_ui::Ui` takes a lifetime for its palette (`Ui<'p, S>`), and the builders `SliderSteps`, `ColorPicker`, `TextInput`, `Select`, and `ResizeHandle` carry it (`nak_sdk::Ui` and app code are unchanged)
 

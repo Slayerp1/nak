@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Write};
 
+use nak_abi::event::ENV_DARK;
 use nak_abi::nak_file::is_forbidden_metadata_char;
 use nak_ui::{Palette, SELECTION_ALPHA, with_alpha};
 
@@ -68,6 +69,10 @@ impl Theme {
             *color = rgba;
         }
         self.is_dark = is_dark_fill(self.palette.bg);
+    }
+
+    pub fn env_flags(&self) -> u16 {
+        if self.is_dark { ENV_DARK } else { 0 }
     }
 
     pub fn follow_palette(&mut self) {

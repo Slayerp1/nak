@@ -338,6 +338,10 @@ impl SettingsState {
         draft.or(self.values.theme).unwrap_or_default()
     }
 
+    pub fn find_theme(&self, id: &str) -> Option<&'static Theme> {
+        find_theme(&self.file_themes, id)
+    }
+
     pub fn apply_action(&mut self, action: SettingsAction) {
         let scroll = self.values.scroll;
         match action {
@@ -1190,11 +1194,15 @@ fn apply_value(values: &mut Settings, key: &str, value: &str, file_themes: &[&'s
         }
         PICTURE_MEMORY_KEY => values.picture_memory_bytes = parse_picture_memory(value)?,
         THEME_KEY if value == FORMER_SYSTEM_THEME => values.theme = None,
-        THEME_KEY => values.theme = Some(*(THEMES.iter().chain(file_themes)).find(|theme| theme.id == value)?),
+        THEME_KEY => values.theme = Some(find_theme(file_themes, value)?),
         CHECK_UPDATES_KEY => values.checks_updates = parse_choice(value, OFF, ON)?,
         _ => {}
     }
     Some(())
+}
+
+fn find_theme(file_themes: &[&'static Theme], id: &str) -> Option<&'static Theme> {
+    THEMES.iter().chain(file_themes).copied().find(|theme| theme.id == id)
 }
 
 fn parse_choice(value: &str, word_of_false: &str, word_of_true: &str) -> Option<bool> {

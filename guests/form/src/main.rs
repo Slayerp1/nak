@@ -38,22 +38,22 @@ const NO_ERRORS: Errors = Errors {
 // .nak
 #[rustfmt::skip]
 struct App {
-    name           : TextBuffer<NAME_BYTES>,
-    email          : TextBuffer<NAME_BYTES>,
-    password       : TextBuffer<PASSWORD_BYTES>,
-    message        : TextBuffer<MESSAGE_BYTES>,
-    country        : usize,
-    country_open   : bool,
-    plan           : u32,
-    terms          : bool,
-    newsletter     : bool,
-    shows_errors   : bool,
-    focus_on       : u64,
-    sending_until  : u64,
-    sent_count     : u32,
-    sent_name      : TextBuffer<NAME_BYTES>,
-    sent_email     : TextBuffer<NAME_BYTES>,
-    sent_plan      : u32,
+    name          : TextBuffer<NAME_BYTES>,
+    email         : TextBuffer<NAME_BYTES>,
+    password      : TextBuffer<PASSWORD_BYTES>,
+    message       : TextBuffer<MESSAGE_BYTES>,
+    country       : usize,
+    country_open  : bool,
+    plan          : u32,
+    terms         : bool,
+    newsletter    : bool,
+    shows_errors  : bool,
+    focus_on      : u64,
+    sending_until : u64,
+    sent_count    : u32,
+    sent_name     : TextBuffer<NAME_BYTES>,
+    sent_email    : TextBuffer<NAME_BYTES>,
+    sent_plan     : u32,
 }
 
 #[rustfmt::skip]

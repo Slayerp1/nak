@@ -14,7 +14,7 @@ use crate::scale::{to_device_px, to_device_size};
 
 use crate::scroll::{
     HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX,
-    ScrollStates, ScrollThumb, Scrollbar, THUMB_HOT_FILL, THUMB_REST_FILL, VERTICAL, calculate_scroll_thumb,
+    ScrollStates, ScrollThumb, Scrollbar, VERTICAL, calculate_scroll_thumb,
 };
 use nak_abi::element::{
     BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, CONTAINER_COL, CONTAINER_ROW, DISABLED_ID, EXT_VIRTUAL_LIST,
@@ -729,12 +729,14 @@ impl LayoutSolver {
             let Some(thumb) = thumb else {
                 continue;
             };
-            let [thumb_px, fill] = if record.active_bars[axis] {
-                [SCROLLBAR_HOT_THUMB_PX.into(), THUMB_HOT_FILL]
+            let is_hot = record.active_bars[axis];
+            let thumb_px = if is_hot {
+                SCROLLBAR_HOT_THUMB_PX
             } else {
-                [SCROLLBAR_THUMB_PX.into(), THUMB_REST_FILL]
+                SCROLLBAR_THUMB_PX
             };
-            let thickness = to_device_size(thumb_px, chrome_scale) as i32;
+            let fill = self.theme.thumb_fill(is_hot);
+            let thickness = to_device_size(thumb_px.into(), chrome_scale) as i32;
             let [across_start, across_end] = band.span(1 - axis);
             let across = across_start + (across_end - across_start - thickness) / 2;
             let along = start + thumb.offset;

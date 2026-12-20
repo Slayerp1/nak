@@ -14,12 +14,11 @@ use crate::pipeline::filter_primitives;
 use crate::renderer::{ImageTable, MAX_KEPT_BYTES};
 use crate::sandbox::test_support::test_header;
 use crate::scale::{CQ_PROGRESS_ONE, ZOOM_STEPS, compose_scale};
-use crate::scroll::{
-    HORIZONTAL, LANDED_AXIS, SavedScroll, ScrollOffset, ScrollTarget, THUMB_HOT_FILL, THUMB_REST_FILL, VERTICAL,
-};
+use crate::scroll::{HORIZONTAL, LANDED_AXIS, SavedScroll, ScrollOffset, ScrollTarget, VERTICAL};
 use crate::settings::SettingsState;
 use crate::sim_world::SplitMix64;
 use crate::text_edit::TextEdit;
+use crate::theme::SLATE;
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, EXT_COLOR_FIELD,
@@ -319,9 +318,9 @@ pub(crate) fn build_list_frame(rows: usize, has_list: bool, root_flags: u32, lis
     elements
 }
 
-/// The thumbs of `prims` that start inside `rect`, found by their colors at rest and in the hover.
+/// The thumbs of `prims` that start inside `rect`, found by their colors under Slate at rest and in the hover.
 pub(crate) fn collect_thumbs(prims: &[GpuPrimitive], rect: NodeRect) -> Vec<GpuPrimitive> {
-    let fills = [THUMB_REST_FILL, THUMB_HOT_FILL];
+    let fills = [false, true].map(|is_hot| SLATE.thumb_fill(is_hot));
     (prims.iter().copied())
         .filter(|primitive| {
             let [x, y] = primitive.pos.map(|at| at as i32);

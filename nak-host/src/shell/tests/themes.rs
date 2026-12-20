@@ -2,13 +2,15 @@ use super::documents::{wait_for_text, wait_until};
 use super::*;
 use crate::data_dir::THEMES_DIR_NAME;
 use crate::pages::{
-    DRAFT_MESSAGE, DRAFT_NAME, DRAFT_PANE, DRAFT_PANE_LINK, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM, DRAFT_SWATCH_ID_NAME,
-    OPEN_THEME_EDITOR,
+    DRAFT_MESSAGE, DRAFT_NAME, DRAFT_PANE, DRAFT_PANE_LINK, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM, DRAFT_STARTS,
+    DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR, SETTINGS_CARDS, ThemeCardIds,
 };
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
 use crate::theme::tests::DUSK_FILE;
-use crate::theme::{LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, PALETTE_SLOTS, SLATE, THEME_SLOTS};
-use nak_ui::Palette;
+use crate::theme::{
+    COLOR_NOTES, GRAYS, LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, PALETTE_SLOTS, THEME_SLOTS, THEMES,
+};
+use nak_ui::{Palette, with_alpha};
 
 // Catches a click on a theme card that leaves the bar or the page in the old theme, changes the ring of the app beside it,
 // leaves that app on the dark palette its frames started with, or is not kept for the next run, and an address field of
@@ -344,6 +346,7 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
         fields.filter(|field| find_draft_field(field.id).is_some()).count()
     };
     assert_eq!(count_rows(&shell), THEME_SLOTS);
+    assert!(COLOR_NOTES.iter().all(|note| has_view_text(shell.view(0), note)));
     let colors = dusk.list_colors();
     let [bg_slot, accent_slot, bar_slot, border_slot, text_slot] =
         ["bg", "accent", "bar", "border", "text"].map(|key| colors.iter().position(|&(slot, _)| slot == key).unwrap());
@@ -569,7 +572,8 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
     let passes_parent = |index: &usize| {
         let [own, parent] =
             [*index, solver.elements()[*index].parent_index as usize].map(|box_index| solver.node_rect(box_index));
-        own.x < parent.x || own.x + own.w > parent.x + parent.w
+        let is_layer = solver.elements()[*index].role == ROLE_TOOLTIP;
+        !is_layer && (own.x < parent.x || own.x + own.w > parent.x + parent.w)
     };
     assert_eq!((1..solver.elements().len()).filter(passes_parent).count(), 0);
 }
@@ -679,6 +683,79 @@ fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_o
     assert_eq!(read_bar_and_page(&next_run), [0x1018_20FF, saved.palette.surface]);
 }
 
+// Catches a dot that picks or starts from another theme than its variation, a picked dot with no ring or with the fill of
+// the others, a card that sets Gray under a picked variation, and a card of the editor with no ring on the theme the
+// draft started from
+#[test]
+fn a_gray_dot_picks_its_variation_in_settings_and_starts_a_draft_in_the_editor_with_the_ring_on_its_card() {
+    let dir = TempDir::create("shell-theme-dots");
+    let mut shell = open_settings(&dir);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let find_place = |id: &str| GRAYS.iter().position(|gray| gray.id == id).unwrap();
+    let [gray, teal, amber] = ["gray", "gray_teal", "gray_amber"].map(find_place);
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetTheme(GRAYS[amber].id));
+    let accent = shell.settings.theme().palette.accent;
+    let card = read_theme_card(shell.view(0), &SETTINGS_CARDS, &GRAYS[gray], accent);
+    assert_eq!((card.name.as_str(), card.has_ring), (GRAYS[amber].name, true));
+    let dots = read_gray_dots(shell.view(0), &SETTINGS_CARDS, accent);
+    assert_eq!([dots.ringed, dots.smaller], [vec![amber], vec![amber]]);
+    let sets_gray = |element: &&UiElement| {
+        find_settings_action(element.id, &shell.settings) == Some(SettingsAction::SetTheme(GRAYS[gray].id))
+    };
+    assert_eq!(shell.view(0).solver().elements().iter().filter(sets_gray).count(), 1);
+
+    open_through_bar(&mut shell, "about:themes");
+    buffers.draw(&mut shell);
+    let read_start = |shell: &Shell, theme: &Theme| read_theme_card(shell.view(0), &DRAFT_STARTS, theme, accent);
+    let card = read_start(&shell, &GRAYS[gray]);
+    assert_eq!((card.name.as_str(), card.has_ring), (GRAYS[amber].name, true));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&GRAYS[teal]));
+    let card = read_start(&shell, &GRAYS[gray]);
+    assert_eq!((card.name.as_str(), card.has_ring), (GRAYS[teal].name, true));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&LIGHT));
+    assert!(read_start(&shell, &LIGHT).has_ring);
+    let card = read_start(&shell, &GRAYS[gray]);
+    assert_eq!((card.name.as_str(), card.has_ring), (GRAYS[gray].name, false));
+}
+
+// Catches a thumb of a page of nak that keeps one color under every theme, its whole alpha at rest or the rest fill under
+// the pointer, and an app whose solver has the theme of the person after its load
+#[test]
+fn the_thumb_of_a_page_of_nak_takes_the_scrollbar_color_of_the_theme_and_the_solver_of_an_app_keeps_slate() {
+    let dir = TempDir::create("shell-theme-thumb");
+    write_theme_file(&dir, "dusk.theme", DUSK_FILE.as_bytes());
+    fs::write(dir.path.join("settings.cfg"), "theme=dusk\n").unwrap();
+    let mut shell = open_settings(&dir);
+    let dusk = shell.settings.theme();
+    let mut buffers = FrameBuffers::new();
+    // A window this short makes every page of nak scroll
+    buffers.draw_at(&mut shell, 1280, 400);
+    let rect = shell.calculate_view_rects()[0];
+    let fill_at_rest = find_thumb_under(dusk, &buffers, rect).unwrap().bg_color;
+    assert_eq!(fill_at_rest, with_alpha(dusk.scrollbar, 0x61));
+    let thumb = read_scroll_thumb(&shell, 0);
+    let on_thumb = [
+        rect.max_x - i32::from(SCROLLBAR_BAND_PX) / 2,
+        rect.min_y + thumb.offset + thumb.length / 2,
+    ];
+    shell.apply_pointer_move(PhysicalPosition::new(on_thumb[0].into(), on_thumb[1].into()));
+    buffers.draw_at(&mut shell, 1280, 400);
+    assert_eq!(find_thumb_under(dusk, &buffers, rect).unwrap().bg_color, dusk.scrollbar);
+
+    let mut remote = View::open_remote(parse_public_remote(), &shell.net, &mut shell.pins);
+    remote.build_page(&shell.settings);
+    assert_eq!(remote.solver().theme().id, dusk.id);
+    let fetched = FetchedApp {
+        body: pack_guest("hello", &TEST_KEY),
+        ..build_fetched_app(nak_pack::derive_pubkey(&TEST_KEY), "app")
+    };
+    remote.complete_load(Ok(Fetched::App(fetched)), &mut shell.pins, false);
+    remote.build_page(&shell.settings);
+    assert_eq!(remote.solver().theme().id, SLATE.id);
+}
+
 // The Settings page in a Shell that reads its settings from `dir`, as a run of nak on that data folder
 fn open_settings(dir: &TempDir) -> Shell {
     let mut shell = Shell::new(View::from_page(HostPage::Settings));
@@ -781,4 +858,45 @@ fn read_draft_message(shell: &Shell) -> (String, u32) {
         view.solver().element_text(line).to_owned(),
         view.solver().elements()[line].text_color,
     )
+}
+
+struct ThemeCard {
+    name: String,
+    has_ring: bool,
+}
+
+struct GrayDots {
+    /// The places in `GRAYS` of the dots whose cell has the border of the ring.
+    ringed: Vec<usize>,
+    /// The places in `GRAYS` of the dots whose fill is narrower than the widest fill.
+    smaller: Vec<usize>,
+}
+
+// The card of `theme` on the page with the id names `ids`, where `accent` is the color of the ring
+fn read_theme_card(view: &View, ids: &ThemeCardIds, theme: &Theme, accent: u32) -> ThemeCard {
+    let place = THEMES.iter().position(|card| card.id == theme.id);
+    let card = find_view_element(view, item_id(ids.card, place.expect("the theme has a card") as u32));
+    ThemeCard {
+        name: view.solver().element_text(card + 1).to_owned(),
+        has_ring: view.solver().elements()[card].border_color == accent,
+    }
+}
+
+fn read_gray_dots(view: &View, ids: &ThemeCardIds, accent: u32) -> GrayDots {
+    let solver = view.solver();
+    let cells: Vec<usize> = (0..GRAYS.len() as u32)
+        .map(|dot| find_view_element(view, item_id(ids.dot, dot)))
+        .collect();
+    let has_ring = |cell: usize| {
+        let cell = &solver.elements()[cell];
+        cell.border_color == accent && cell.border_width != 0
+    };
+    let measure_fill = |cell: usize| solver.node_rect(cell + 1).w;
+    let widest = cells.iter().map(|&cell| measure_fill(cell)).max();
+    let list_places =
+        |is_listed: &dyn Fn(usize) -> bool| (0..cells.len()).filter(|&place| is_listed(cells[place])).collect();
+    GrayDots {
+        ringed: list_places(&has_ring),
+        smaller: list_places(&|cell| Some(measure_fill(cell)) < widest),
+    }
 }

@@ -36,7 +36,6 @@ use crate::scale::{MAX_SCALE_PERMILLE, MIN_SCALE_PERMILLE};
 use crate::screenshot::{DEFAULT_PAGE_SIZE, PageSize, wait_for_load, write_screenshot, write_window_screenshot};
 use crate::settings::{FirstRun, HeldDataDir, Settings, SettingsState, write_first_run_answer};
 use crate::shell::Shell;
-use crate::theme::THEMES;
 use crate::typed_address::{make_absolute, parse_command_line_address};
 use crate::update::UpdatePolicy;
 use crate::view::history::ViewAddress;
@@ -371,11 +370,7 @@ fn run_screenshot(
     let mut settings = read_settings(data_dir);
     if let Some(theme_id) = &options.theme_id {
         let theme = settings.find_theme(theme_id).ok_or_else(|| {
-            let ids: Vec<&str> = THEMES
-                .iter()
-                .chain(&settings.file_themes)
-                .map(|theme| theme.id)
-                .collect();
+            let ids: Vec<&str> = settings.list_themes().map(|theme| theme.id).collect();
             format!("--theme takes {}, got '{theme_id}'", ids.join(", "))
         })?;
         settings.values.theme = Some(theme);

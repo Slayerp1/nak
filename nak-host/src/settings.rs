@@ -21,7 +21,7 @@ use crate::os::install::{InstallChoices, InstallRequest, Installation, read_inst
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
 use crate::theme::{
-    MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, PALETTE_SLOTS, THEME_FILE_SUFFIX, THEME_SLOTS,
+    GRAYS, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, PALETTE_SLOTS, THEME_FILE_SUFFIX, THEME_SLOTS,
     THEMES, Theme, build_theme_id, find_theme_name, format_palette_const, format_theme_file, keep_theme,
     parse_theme_file, parse_typed_color,
 };
@@ -166,7 +166,7 @@ pub enum SettingsAction {
     SetUiZoom(u16),
     ToggleWheelZoom,
     ToggleTabDots,
-    /// The id of a theme of `THEMES` or of a theme file.
+    /// The id of a theme of nak or of a theme file.
     SetTheme(&'static str),
     PickDraftColor(usize),
     StartDraft(&'static Theme),
@@ -210,13 +210,15 @@ pub struct ThemeDraft {
     pub theme      : Theme,
     /// The row the picker edits, an index of `Theme::list_colors`.
     pub picked     : usize,
-    /// When `false`, the editor shows only the 17 app palette colors and derives the five colors of nak from them.
+    /// When `false`, the editor shows only the 17 app palette colors and gives the colors of nak the values of `Theme::new`.
     pub is_for_nak : bool,
     /// The kept value the whole window shows, or `None` while the window shows the picked theme.
     pub on_window  : Option<&'static Theme>,
     /// The text as typed in the field of the picked row while that field has the focus, which may be no color.
     pub typed      : Option<String>,
     pub name       : String,
+    /// The id of the theme whose colors the draft started from.
+    pub start_id   : &'static str,
     /// The result of the last Save or Copy.
     pub message    : Option<DraftMessage>,
 }
@@ -309,7 +311,7 @@ pub struct SettingsState {
 }
 
 impl ThemeDraft {
-    // The palette of an app has no row for the five colors of nak, so they follow their slots and the pick leaves them
+    // The palette of an app has no row for the colors of nak, so they follow the palette and the pick leaves them
     fn follow_mode(&mut self) {
         if !self.is_for_nak {
             self.theme.follow_palette();
@@ -336,6 +338,25 @@ impl SettingsState {
     pub fn theme(&self) -> &'static Theme {
         let draft = self.theme_draft.as_ref().and_then(|draft| draft.on_window);
         draft.or(self.values.theme).unwrap_or_default()
+    }
+
+    /// The theme whose card has the ring in Settings.
+    pub fn picked_theme(&self) -> &'static Theme {
+        self.values.theme.unwrap_or_default()
+    }
+
+    /// The id of the theme whose card has the ring in the editor.
+    pub fn draft_start_id(&self) -> &'static str {
+        (self.theme_draft.as_ref()).map_or(self.picked_theme().id, |draft| draft.start_id)
+    }
+
+    /// The themes with a card in Settings and in the editor, in the order of their cards.
+    pub fn list_theme_cards(&self) -> impl Iterator<Item = &'static Theme> {
+        list_theme_cards(&self.file_themes)
+    }
+
+    pub fn list_themes(&self) -> impl Iterator<Item = &'static Theme> {
+        list_themes(&self.file_themes)
     }
 
     pub fn find_theme(&self, id: &str) -> Option<&'static Theme> {
@@ -382,6 +403,7 @@ impl SettingsState {
                     name: "",
                     ..*start
                 };
+                draft.start_id = start.id;
                 draft.typed = None;
                 draft.follow_mode();
                 self.settle_draft();
@@ -850,13 +872,14 @@ impl SettingsState {
     }
 
     fn start_draft(&mut self) -> &mut ThemeDraft {
-        let picked_theme = self.values.theme;
+        let picked_theme = self.picked_theme();
         self.theme_draft.get_or_insert_with(|| ThemeDraft {
             theme: Theme {
                 id: "",
                 name: "",
-                ..*picked_theme.unwrap_or_default()
+                ..*picked_theme
             },
+            start_id: picked_theme.id,
             picked: 0,
             is_for_nak: true,
             on_window: None,
@@ -1077,7 +1100,7 @@ impl SettingsState {
 
 // The ids `settings.cfg` reads as a theme of nak, the one an older nak wrote for the theme of the OS included
 fn is_builtin_id(id: &str) -> bool {
-    id == FORMER_SYSTEM_THEME || THEMES.iter().any(|theme| theme.id == id)
+    id == FORMER_SYSTEM_THEME || find_theme(&[], id).is_some()
 }
 
 pub fn write_first_run_answer(dir: &Path) -> Result<(), String> {
@@ -1202,7 +1225,16 @@ fn apply_value(values: &mut Settings, key: &str, value: &str, file_themes: &[&'s
 }
 
 fn find_theme(file_themes: &[&'static Theme], id: &str) -> Option<&'static Theme> {
-    THEMES.iter().chain(file_themes).copied().find(|theme| theme.id == id)
+    list_themes(file_themes).find(|theme| theme.id == id)
+}
+
+// Every theme `settings.cfg` and `--theme` can name
+fn list_themes(file_themes: &[&'static Theme]) -> impl Iterator<Item = &'static Theme> {
+    list_theme_cards(file_themes).chain(&GRAYS[1..])
+}
+
+fn list_theme_cards(file_themes: &[&'static Theme]) -> impl Iterator<Item = &'static Theme> {
+    THEMES.iter().chain(file_themes).copied()
 }
 
 fn parse_choice(value: &str, word_of_false: &str, word_of_true: &str) -> Option<bool> {

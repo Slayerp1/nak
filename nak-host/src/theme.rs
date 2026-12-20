@@ -15,9 +15,10 @@ pub const MAX_THEME_FILES: usize = 64;
 pub static SLATE: Theme = Theme::new("slate", "Slate", true, Palette::SLATE);
 pub static LIGHT: Theme = Theme::new("light", "Light", false, Palette::LIGHT);
 /// The themes a person picks from in Settings, in the order of their cards.
-pub static THEMES: [&Theme; 4] = [&SLATE, &MOCHA, &GRAY, &LIGHT];
-/// The gray palettes of `nak-ui` with alternate accent colors, offered in the editor after `THEMES`.
-pub static GRAY_VARIATIONS: [Theme; 3] = [
+pub static THEMES: [&Theme; 4] = [&SLATE, &MOCHA, &GRAYS[0], &LIGHT];
+/// Gray and its variations with other accent colors, in the order of the dots of the Gray card.
+pub static GRAYS: [Theme; 4] = [
+    Theme::new("gray", "Gray", true, Palette::GRAY),
     Theme::new("gray_steel", "Gray Steel", true, Palette::GRAY_STEEL),
     Theme::new("gray_teal", "Gray Teal", true, Palette::GRAY_TEAL),
     Theme::new("gray_amber", "Gray Amber", true, Palette::GRAY_AMBER),
@@ -27,12 +28,38 @@ pub static GRAY_VARIATIONS: [Theme; 3] = [
 pub const OPAQUE_KEYS: [&str; 4] = ["bg", "card", "surface", "text"];
 pub const PALETTE_SLOTS: usize = 17;
 pub const THEME_SLOTS: usize = PALETTE_SLOTS + NAK_COLORS;
+/// A note on the parts each color paints, in the order of `Theme::list_colors`.
+pub const COLOR_NOTES: [&str; THEME_SLOTS] = [
+    "Window and page background in an app, and the tab and address bar fill in nak unless set",
+    "Raised panels and cards inside a page, in nak and in apps",
+    "Input fields, secondary buttons, nak pages, and the active tab and address field unless set",
+    "Fill of a hovered secondary button, ghost button, menu item or list row",
+    "Fill of a pressed secondary button, ghost button, unchecked checkbox or radio, and selected list option",
+    "Lines around cards, inputs, buttons and dividers, in nak and in apps",
+    "Main body text and labels, in nak and in apps",
+    "Hints, placeholders, disabled text and quiet icons, in nak and in apps",
+    "Fill of primary buttons, checked controls and active choices, in nak and in apps",
+    "Fill of a hovered primary button or active choice, in nak and in apps",
+    "Fill of a pressed primary button or active choice, in nak and in apps",
+    "Text and icons drawn over primary buttons and checked controls",
+    "Links, info highlights, and selection and focus ring unless set, in nak and in apps",
+    "Color of a hovered link, in nak and in apps",
+    "Positive badges, banners and status text, in nak and in apps",
+    "Caution badges, banners and status text, in nak and in apps",
+    "Error badges, banners, refusal messages and destructive actions, in nak and in apps",
+    "Background of the tab bar and the address bar of nak",
+    "Fill of the selected tab in the tab bar of nak",
+    "Fill of the address field of nak",
+    "Fill behind selected text in the pages of nak and in the address bar",
+    "Outline around the control with the keyboard focus in the pages of nak",
+    "Thumb of a scrollbar in the pages of nak, drawn at half opacity at rest",
+];
 static MOCHA: Theme = Theme::new("mocha", "Mocha", true, Palette::MOCHA);
-static GRAY: Theme = Theme::new("gray", "Gray", true, Palette::GRAY);
 const NAME_KEY: &str = "name";
 const DEVICE_NAMES: [&str; 4] = ["con", "prn", "aux", "nul"];
 pub const MAX_NAME_BYTES: usize = 64;
-const NAK_COLORS: usize = 5;
+const NAK_COLORS: usize = 6;
+const DEFAULT_SCROLLBAR: u32 = 0xA6AD_C8FF;
 const CHANNEL_MAX: u32 = 255;
 const OPAQUE_TEXT_LEN: usize = "#RRGGBB".len();
 const MIN_TEXT_CONTRAST: f32 = 3.0;
@@ -55,6 +82,8 @@ pub struct Theme {
     /// The fill behind selected text.
     pub selection     : u32,
     pub focus_ring    : u32,
+    /// The thumb of a scrollbar under the pointer.
+    pub scrollbar     : u32,
 }
 
 impl Theme {
@@ -71,6 +100,12 @@ impl Theme {
         self.is_dark = is_dark_fill(self.palette.bg);
     }
 
+    /// The fill of a scrollbar thumb, which draws at half of its alpha while the pointer is away from its bar.
+    pub const fn thumb_fill(&self, is_hot: bool) -> u32 {
+        let alpha = (self.scrollbar & CHANNEL_MAX) as u8;
+        with_alpha(self.scrollbar, if is_hot { alpha } else { alpha.div_ceil(2) })
+    }
+
     pub fn env_flags(&self) -> u16 {
         if self.is_dark { ENV_DARK } else { 0 }
     }
@@ -79,7 +114,8 @@ impl Theme {
         *self = Self::new(self.id, self.name, self.is_dark, self.palette);
     }
 
-    // The colors that only nak has start from the slots of the palette that the shell read before it had themes
+    // The colors that only nak has start from the slots of the palette that the shell read before it had themes, and
+    // the thumb from the color it had under every theme
     const fn new(id: &'static str, name: &'static str, is_dark: bool, palette: Palette) -> Self {
         Self {
             id,
@@ -90,6 +126,7 @@ impl Theme {
             address_field: palette.surface,
             selection: with_alpha(palette.accent, SELECTION_ALPHA),
             focus_ring: palette.accent,
+            scrollbar: DEFAULT_SCROLLBAR,
             palette,
         }
     }
@@ -112,7 +149,7 @@ impl Default for &Theme {
     }
 }
 
-/// The theme from `<id>.theme`, or the reason the file is refused. An omitted nak color falls back to its palette slot.
+/// The theme from `<id>.theme`, or the reason the file is refused. An omitted nak color keeps the value of `Theme::new`.
 // @INVARIANT A theme equal in every field to one in `kept` reuses that entry, so rescanning unchanged files keeps the
 // address the Shell compares
 pub fn parse_theme_file(id: &str, text: &str, kept: &mut Vec<&'static Theme>) -> Result<&'static Theme, String> {
@@ -241,6 +278,7 @@ fn theme_slots(theme: &mut Theme) -> [(&'static str, &mut u32); THEME_SLOTS] {
         address_field,
         selection,
         focus_ring,
+        scrollbar,
     } = theme;
     #[rustfmt::skip]
     let Palette {
@@ -271,6 +309,7 @@ fn theme_slots(theme: &mut Theme) -> [(&'static str, &mut u32); THEME_SLOTS] {
         ("address_field",  address_field),
         ("selection",      selection),
         ("focus_ring",     focus_ring),
+        ("scrollbar",      scrollbar),
     ];
     slots
 }
@@ -339,7 +378,8 @@ pub(crate) mod tests {
         active_tab=#1A2230\n\
         address_field=#222C3E\n\
         selection=#F0B04055\n\
-        focus_ring=#FFD080\n";
+        focus_ring=#FFD080\n\
+        scrollbar=#F0B040C1\n";
     const DUSK: Theme = Theme {
         id: "dusk",
         name: "Dusk",
@@ -368,9 +408,10 @@ pub(crate) mod tests {
         address_field: hex("#222C3E"),
         selection: hex("#F0B04055"),
         focus_ring: hex("#FFD080"),
+        scrollbar: hex("#F0B040C1"),
     };
 
-    // Catches a color read into the wrong field, an omitted nak color that does not follow its palette slot, a light
+    // Catches a color read into the wrong field, an omitted nak color that does not take its default, a light
     // page counted as dark, a duplicate address for the same file, and an invalid color, non-opaque page color,
     // low-contrast text or invalid name that passes
     #[test]

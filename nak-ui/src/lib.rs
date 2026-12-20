@@ -1491,7 +1491,7 @@ impl<'p, S: ElementSink> Ui<'p, S> {
             .pad(CHOICE_GROUP_SPACING)
             .radius(CHOICE_GROUP_RADIUS)
             .bg(self.palette.bg)
-            .border(self.palette.surface_active, 1)
+            .border(self.palette.border, 1)
             .radio_group();
         // Set the container mode directly without LAYOUT_TEXT_WRAP so `.row()` switches cleanly to a single row.
         style.element.layout_flags = with_container_mode(style.element.layout_flags, CONTAINER_WRAP_GREEDY);

@@ -56,11 +56,12 @@ use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, rescale_device_px, to_logical_s
 use crate::screenshot::solve_and_decode_pictures;
 use crate::scroll::{
     DEFAULT_WHEEL_LINES, SCROLLBAR_BAND_PX, SCROLLBAR_HOT_THUMB_PX, SCROLLBAR_THUMB_PX, SavedScroll, ScrollPreferences,
-    ScrollTarget, ScrollThumb, THUMB_HOT_FILL, THUMB_REST_FILL,
+    ScrollTarget, ScrollThumb,
 };
 use crate::settings::tests::read_temp_settings;
 use crate::settings::{FirstRun, HeldDataDir, Settings, SettingsAction, SettingsState};
 use crate::sim_world::network::{Answer, SimNet};
+use crate::theme::{SLATE, Theme};
 use crate::tooltip::TOOLTIP_DELAY;
 use crate::view::path_images::MAX_PICTURE_FILE_BYTES;
 use crate::view::tests::{
@@ -13994,17 +13995,20 @@ fn find_settings_button(view: &View, settings: &SettingsState, action: SettingsA
         .find(|&id| find_settings_action(id, settings) == Some(action))
 }
 
-// The thumb a View drew inside `rect`, found by its colors at rest and in the hover
+// The thumb a View of an app or of a page under Slate drew inside `rect`
 fn find_painted_thumb(buffers: &FrameBuffers, rect: ClipRect) -> GpuPrimitive {
-    let fills = [THUMB_REST_FILL, THUMB_HOT_FILL];
-    (buffers.primitives.iter().copied())
-        .find(|primitive| {
-            let x = primitive.pos[0] as i32;
-            primitive.kind_and_offset >> 24 == PRIM_KIND_BOX
-                && fills.contains(&primitive.bg_color)
-                && (rect.min_x..rect.max_x).contains(&x)
-        })
-        .expect("the View draws a thumb")
+    find_thumb_under(&SLATE, buffers, rect).expect("the View draws a thumb")
+}
+
+// The thumb a View drew inside `rect`, found by the colors of a thumb under `theme` at rest and in the hover
+fn find_thumb_under(theme: &Theme, buffers: &FrameBuffers, rect: ClipRect) -> Option<GpuPrimitive> {
+    let fills = [false, true].map(|is_hot| theme.thumb_fill(is_hot));
+    (buffers.primitives.iter().copied()).find(|primitive| {
+        let x = primitive.pos[0] as i32;
+        primitive.kind_and_offset >> 24 == PRIM_KIND_BOX
+            && fills.contains(&primitive.bg_color)
+            && (rect.min_x..rect.max_x).contains(&x)
+    })
 }
 
 fn read_scroll_thumb(shell: &Shell, index: usize) -> ScrollThumb {

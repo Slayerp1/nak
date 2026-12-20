@@ -14,6 +14,7 @@
 - `http://` links open in the system browser after showing the unencrypted scheme in the link preview
 - `Query::take_changed` for reacting to refreshed responses even when the payload length stays the same
 - `nak --screenshot` accepts `--with-bars` to include the tab bar and address bar, and `--theme <id>` to pick the theme
+- `Gray Steel`, `Gray Teal`, and `Gray Amber` variations of the `Gray` theme, picked with the dots on the `Gray` card, and a `scrollbar` color in themes and theme files for the scrollbar thumb of `nak` pages
 - Theme editor at `about:themes` (opened from Appearance in Settings) with a color list, a color picker, a live preview pane, a button that shows the draft on the whole window until `Esc`, `Save` to `<data folder>/themes/<id>.theme`, and `Copy` of the file text or a Rust `const` `Palette`
 
 ### Changed
@@ -26,6 +27,7 @@
 - Pressing a modal backdrop emits `is_dismissed(backdrop)` like `Esc`, `PointerEvent::button` now carries the `POINTER_BUTTON_*` bitmask, and `PointerEvent::x()` and `y()` round down
 - A bare `name.md` or `name.markdown` typed in the address bar is refused with instructions to use `./name.md` or `nak://name.md`, and Reload preserves scroll offsets
 - Cut-text tooltips now render in the colors of the app
+- The border of a choice group (`ui.style_choice_group`) now takes `palette.border`, and `palette.surface_active` stays for pressed and selected fills
 - A frame of an app now starts with `Palette::GRAY` in dark mode and `Palette::LIGHT` in light mode, so an app without its own palette turns light under the `Light` theme of `nak`
 - Apps rendered by `--screenshot` follow the dark mode of the active `nak` theme, as in a window, so an app without its own palette draws dark under the default `Slate`
 - `ui.toggle` draws its off track in a mid gray with the same knob as its on state, and `ui.checkbox` and `ui.radio` draw their off state as a `bg` box with a 1 px mid gray border

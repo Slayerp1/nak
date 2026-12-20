@@ -3,6 +3,7 @@
 use std::array;
 use std::cmp::Ordering;
 use std::path::PathBuf;
+use std::ptr;
 use std::sync::OnceLock;
 
 use miniz_oxide::inflate::decompress_to_vec_zlib;
@@ -24,8 +25,7 @@ use crate::settings::{
     SettingsAction, SettingsState,
 };
 use crate::theme::{
-    GRAY_VARIATIONS, MAX_NAME_BYTES, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, THEMES, Theme, format_color,
-    parse_typed_color,
+    COLOR_NOTES, GRAYS, MAX_NAME_BYTES, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, Theme, format_color, parse_typed_color,
 };
 use crate::update::{InstallActivity, UpdateCard, UpdateStatus, read_history};
 use crate::view::GuestAddress;
@@ -50,6 +50,14 @@ pub const DRAFT_MESSAGE: u64 = id("themes_message");
 pub const DRAFT_PANE_TABS: u64 = item_id(DRAFT_PANE_ID_NAME, 4);
 pub const DRAFT_PANE_LINK: u64 = item_id(DRAFT_PANE_ID_NAME, 11);
 pub const DRAFT_SWATCH_ID_NAME: &str = "themes_swatch";
+pub const SETTINGS_CARDS: ThemeCardIds = ThemeCardIds {
+    card: "settings_theme",
+    dot: "settings_theme_dot",
+};
+pub const DRAFT_STARTS: ThemeCardIds = ThemeCardIds {
+    card: "themes_start",
+    dot: "themes_start_dot",
+};
 const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const SETTINGS_ADDRESS: &str = "about:settings";
@@ -208,9 +216,14 @@ const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
-const THEME_CARD_ID_NAME: &str = "settings_theme";
 const THEME_CARD_WIDTH: u16 = 124;
 const THEME_CARD_HEIGHT: u16 = 72;
+const GRAY_DOT_SIZE: u16 = 14;
+const GRAY_DOT_CELL: u16 = 18;
+const GRAY_DOT_GAP: u16 = 2;
+const GRAY_DOT_RING_GAP: u16 = 2;
+const GRAY_DOT_PICKED_SIZE: u16 = GRAY_DOT_CELL - 2 * (THEME_CARD_BORDER as u16 + GRAY_DOT_RING_GAP);
+const GRAY_CARD_HEIGHT: u16 = THEME_CARD_HEIGHT + CONTROL_GAP + GRAY_DOT_CELL;
 const THEME_CARD_PADDING: u16 = 10;
 const THEME_CARD_BORDER: u8 = 2;
 const THEME_SWATCH_SIZE: u16 = 16;
@@ -219,7 +232,7 @@ const THEME_SWATCH_RADIUS: u16 = 4;
 const THEMES_PAGE_MAX_WIDTH: u16 = 1232;
 const DRAFT_ROW_ID_NAME: &str = "themes_row";
 const DRAFT_FIELD_ID_NAME: &str = "themes_color";
-const DRAFT_START_ID_NAME: &str = "themes_start";
+const DRAFT_INFO_ID_NAME: &str = "themes_info";
 const DRAFT_PANE_ID_NAME: &str = "themes_pane";
 const DRAFT_FOR_NAK: u64 = id("themes_for_nak");
 const DRAFT_FOR_APP: u64 = id("themes_for_app");
@@ -381,6 +394,12 @@ const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
         ],
     },
 ];
+
+/// The id names of the theme cards of a page and of the dots inside its Gray card.
+pub struct ThemeCardIds {
+    pub card: &'static str,
+    pub dot: &'static str,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PinFailureAction {
@@ -892,11 +911,8 @@ pub fn find_settings_action(id: u64, settings: &SettingsState) -> Option<Setting
         CHECK_UPDATES_TOGGLE => SettingsAction::ToggleCheckUpdates,
         CHECK_FOR_UPDATES => SettingsAction::CheckForUpdates,
         INSTALL_UPDATE => SettingsAction::InstallUpdate,
-        _ => match item_index(id, THEME_CARD_ID_NAME) {
-            Some(card) => {
-                let mut themes = THEMES.iter().chain(&settings.file_themes);
-                SettingsAction::SetTheme(themes.nth(card as usize)?.id)
-            }
+        _ => match find_clicked_theme(id, &SETTINGS_CARDS, settings, settings.picked_theme().id) {
+            Some(theme) => SettingsAction::SetTheme(theme.id),
             None => {
                 let step = PICTURE_MEMORY_CHOICES.iter().position(|&choice| choice == id)?;
                 SettingsAction::SetPictureMemory(PICTURE_MEMORY_STEPS[step])
@@ -1673,9 +1689,7 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
         ui.container(Style::new().expand_w().gap(HEADING_GAP), |ui| {
             ui.text(Style::new().font_size(LABEL_FONT_PX), "Start from");
             ui.row(Style::new().wrap().expand_w().gap(CONTROL_GAP), |ui| {
-                for (card, start) in (0..).zip(list_draft_starts(settings)) {
-                    write_theme_card(ui, item_id(DRAFT_START_ID_NAME, card), start, false);
-                }
+                write_theme_cards(ui, &DRAFT_STARTS, settings, settings.draft_start_id());
             });
         });
         let modes = [
@@ -1862,7 +1876,7 @@ fn write_release_notes(ui: &mut Ui<&mut LayoutSolver>, changelog: &str, above: O
         .expand_w()
         .gap(CHANGELOG_GAP)
         .pad_xy(SETTING_PADDING_X, RELEASE_BAR_PADDING_Y)
-        .border_left(palette.surface_active, RELEASE_BAR_PX);
+        .border_left(palette.border, RELEASE_BAR_PX);
     let column = Style::new()
         .expand_w()
         .gap(SECTION_GAP / 2)
@@ -1945,13 +1959,12 @@ fn write_page_column<'p>(
 }
 
 fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
-    let values = &settings.values;
     write_section(ui, "Appearance", |ui| {
         write_setting(ui, styles, "Theme", &["Apps keep their own colors"], |ui| {
-            for (card, theme) in (0..).zip(THEMES.iter().chain(&settings.file_themes)) {
-                let is_picked = is_selected_setting(SettingsAction::SetTheme(theme.id), values);
-                write_theme_card(ui, item_id(THEME_CARD_ID_NAME, card), theme, is_picked);
-            }
+            // The cards get a row with no centering, so the taller Gray card keeps its top in line with the others
+            ui.row(Style::new().wrap().gap(CONTROL_GAP), |ui| {
+                write_theme_cards(ui, &SETTINGS_CARDS, settings, settings.picked_theme().id);
+            });
             let refusal_style = Style::new().wrap().expand_w().text_color(ui.palette.danger);
             for refusal in &settings.refused_themes {
                 ui.text(refusal_style, refusal.as_str());
@@ -1970,35 +1983,81 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
     });
 }
 
-// A card shows the page, the panel, the button, the link and the text of `theme`
-fn write_theme_card(ui: &mut Ui<&mut LayoutSolver>, id: u64, theme: &Theme, is_picked: bool) {
+// A card shows the page, the panel, the button, the link and the text of its theme, with the ring on the card of
+// `picked_id`. The Gray card stands for Gray or the variation `picked_id` names, and has a dot for each of the four
+fn write_theme_cards(ui: &mut Ui<&mut LayoutSolver>, ids: &ThemeCardIds, settings: &SettingsState, picked_id: &str) {
     let palette = ui.palette;
-    let border = if is_picked { palette.accent } else { palette.border };
-    let style = (ui.style_button(id, Variant::Secondary))
-        .col()
-        .w(THEME_CARD_WIDTH)
-        .h(THEME_CARD_HEIGHT)
-        .pad(THEME_CARD_PADDING)
-        .gap(CONTROL_GAP)
-        .border(border, THEME_CARD_BORDER)
-        .selected(is_picked);
-    ui.container(style, |ui| {
-        ui.text(Style::new().ellipsis(), theme.name);
-        ui.row(Style::new().gap(THEME_SWATCH_GAP), |ui| {
-            let shown = &theme.palette;
-            for color in [shown.bg, shown.card, shown.primary, shown.accent, shown.text] {
-                let swatch = Style::new()
-                    .w(THEME_SWATCH_SIZE)
-                    .h(THEME_SWATCH_SIZE)
-                    .radius(THEME_SWATCH_RADIUS);
-                ui.element(swatch.bg(color).border(palette.border, 1));
+    let ring = |is_picked| if is_picked { palette.accent } else { palette.border };
+    for (card, theme) in (0..).zip(settings.list_theme_cards()) {
+        let has_dots = ptr::eq(theme, &GRAYS[0]);
+        let shown = find_card_theme(theme, picked_id);
+        let is_picked = shown.id == picked_id;
+        let style = (ui.style_button(item_id(ids.card, card), Variant::Secondary))
+            .col()
+            .w(THEME_CARD_WIDTH)
+            .h(if has_dots { GRAY_CARD_HEIGHT } else { THEME_CARD_HEIGHT })
+            .pad(THEME_CARD_PADDING)
+            .gap(CONTROL_GAP)
+            .border(ring(is_picked), THEME_CARD_BORDER)
+            .selected(is_picked);
+        ui.container(style, |ui| {
+            ui.text(Style::new().ellipsis(), shown.name);
+            ui.row(Style::new().gap(THEME_SWATCH_GAP), |ui| {
+                let shown = &shown.palette;
+                for color in [shown.bg, shown.card, shown.primary, shown.accent, shown.text] {
+                    let swatch = Style::new()
+                        .w(THEME_SWATCH_SIZE)
+                        .h(THEME_SWATCH_SIZE)
+                        .radius(THEME_SWATCH_RADIUS);
+                    ui.element(swatch.bg(color).border(palette.border, 1));
+                }
+            });
+            if !has_dots {
+                return;
             }
+            ui.row(Style::new().gap(GRAY_DOT_GAP), |ui| {
+                for (dot, gray) in (0..).zip(&GRAYS) {
+                    let is_picked = gray.id == picked_id;
+                    // Each dot has a cell of one size, so a pick moves no dot. The cell of the picked dot is a ring with a
+                    // gap around a smaller fill, since under a variation the accent of the page is the color of its dot
+                    let cell = (ui.style_button(item_id(ids.dot, dot), Variant::Ghost))
+                        .w(GRAY_DOT_CELL)
+                        .h(GRAY_DOT_CELL)
+                        .pad(0)
+                        .radius(GRAY_DOT_CELL / 2)
+                        .border(palette.accent, if is_picked { THEME_CARD_BORDER } else { 0 })
+                        .selected(is_picked);
+                    let size = if is_picked { GRAY_DOT_PICKED_SIZE } else { GRAY_DOT_SIZE };
+                    ui.container(cell, |ui| {
+                        let fill = Style::new().w(size).h(size).radius(size / 2).bg(gray.palette.primary);
+                        // The card around the dots has the hover fill of the cell, so the dot under the pointer shows it
+                        let hover = Paint::new().border(palette.text, 1);
+                        ui.element(fill.border(palette.border, 1).hover(hover));
+                    });
+                }
+            });
         });
-    });
+    }
 }
 
-fn list_draft_starts(settings: &SettingsState) -> impl Iterator<Item = &'static Theme> {
-    (THEMES.iter().copied().chain(&GRAY_VARIATIONS)).chain(settings.file_themes.iter().copied())
+// The theme the card of `theme` stands for
+fn find_card_theme(theme: &'static Theme, picked_id: &str) -> &'static Theme {
+    let variation = GRAYS.iter().find(|gray| gray.id == picked_id);
+    (variation.filter(|_| ptr::eq(theme, &GRAYS[0]))).unwrap_or(theme)
+}
+
+// The theme a click on the card or the dot `id` of a page picks
+fn find_clicked_theme(
+    id: u64,
+    ids: &ThemeCardIds,
+    settings: &SettingsState,
+    picked_id: &str,
+) -> Option<&'static Theme> {
+    if let Some(dot) = item_index(id, ids.dot) {
+        return GRAYS.get(dot as usize);
+    }
+    let theme = (settings.list_theme_cards()).nth(item_index(id, ids.card)? as usize)?;
+    Some(find_card_theme(theme, picked_id))
 }
 
 fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction> {
@@ -2008,10 +2067,8 @@ fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction
         let slot = slot as usize;
         return (slot != draft.map_or(0, |draft| draft.picked)).then_some(SettingsAction::PickDraftColor(slot));
     }
-    if let Some(card) = item_index(id, DRAFT_START_ID_NAME) {
-        return list_draft_starts(settings)
-            .nth(card as usize)
-            .map(SettingsAction::StartDraft);
+    if let Some(start) = find_clicked_theme(id, &DRAFT_STARTS, settings, settings.draft_start_id()) {
+        return Some(SettingsAction::StartDraft(start));
     }
     match id {
         DRAFT_FOR_NAK => (!is_for_nak).then_some(SettingsAction::SetDraftForNak(true)),
@@ -2046,6 +2103,7 @@ fn write_draft_row(
         .selected(is_picked);
     ui.container(row, |ui| {
         ui.text(Style::new().mono().expand_w().ellipsis(), key);
+        write_info_icon(ui, item_id(DRAFT_INFO_ID_NAME, slot as u32), COLOR_NOTES[slot]);
         let swatch = Style::new()
             .w(DRAFT_SWATCH_SIZE)
             .h(DRAFT_SWATCH_SIZE)
@@ -2579,12 +2637,7 @@ fn write_setting_text(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, lab
                 }
                 ui.text(label_style, label.text);
                 if let Some((info_id, info)) = label.info {
-                    let icon_style = Style::new()
-                        .id(info_id)
-                        .font_size(LABEL_FONT_PX)
-                        .text_color(ui.palette.text_muted);
-                    ui.text(icon_style, icon_text(icon::INFO));
-                    ui.tooltip(info);
+                    write_info_icon(ui, info_id, info);
                 }
             });
         }
@@ -2593,6 +2646,15 @@ fn write_setting_text(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, lab
             ui.text(note_style, *note);
         }
     });
+}
+
+fn write_info_icon(ui: &mut Ui<&mut LayoutSolver>, id: u64, info: &str) {
+    let icon_style = Style::new()
+        .id(id)
+        .font_size(LABEL_FONT_PX)
+        .text_color(ui.palette.text_muted);
+    ui.text(icon_style, icon_text(icon::INFO));
+    ui.tooltip(info);
 }
 
 fn write_dot_triangle(ui: &mut Ui<&mut LayoutSolver>, [top, left, right]: [u32; 3]) {
@@ -2650,11 +2712,11 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
         .pad(1)
         .radius(STEPPER_RADIUS)
         .bg(palette.bg)
-        .border(palette.surface_active, 1);
+        .border(palette.border, 1);
     ui.container(stepper, |ui| {
         let can_decrease = !matches!(wheel_step, WheelStep::Lines(0 | 1));
         write_step_button(ui, DECREASE_WHEEL_LINES, icon::MINUS, can_decrease);
-        let divider = Style::new().w(1).h(STEP_BUTTON_HEIGHT).bg(palette.surface_active);
+        let divider = Style::new().w(1).h(STEP_BUTTON_HEIGHT).bg(palette.border);
         ui.element(divider);
         let value = Style::new()
             .w(STEP_VALUE_WIDTH)
@@ -2717,6 +2779,7 @@ mod tests {
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
+    use crate::theme::LIGHT;
     use crate::update::{InstallActivity, UpdateStatus};
     use nak_abi::element::{CURSOR_NOT_ALLOWED, DISABLED_ID, UiElement};
 
@@ -3177,13 +3240,18 @@ mod tests {
     // that lands on an id with an action
     #[test]
     fn a_settings_button_carries_its_action_only_while_the_action_can_change_something() {
-        let collect_actions = |settings: &SettingsState| -> Vec<SettingsAction> {
+        // The cards of the themes are compared apart, so a new card or dot leaves the list of the other buttons as it is
+        let collect_split = |settings: &SettingsState| -> [Vec<SettingsAction>; 2] {
             let mut solver = LayoutSolver::new();
             let mut ui = solver.begin_host_frame(0);
             HostPage::Settings.build(&mut ui, settings);
-            (solver.elements().iter())
-                .filter_map(|element| find_settings_action(element.id, settings))
-                .collect()
+            let actions = (solver.elements().iter()).filter_map(|element| find_settings_action(element.id, settings));
+            let (themes, others) = actions.partition(|action| matches!(action, SettingsAction::SetTheme(_)));
+            [themes, others]
+        };
+        let collect_actions = |settings: &SettingsState| {
+            let [_, others] = collect_split(settings);
+            others
         };
         let collect_memory_choices = |selected: usize| -> Vec<SettingsAction> {
             (PICTURE_MEMORY_STEPS.into_iter())
@@ -3204,12 +3272,11 @@ mod tests {
             SettingsAction::ToggleTabDots,
             SettingsAction::FetchSymbolsOnLoad,
         ];
-        let picked = settings.theme().id;
-        let themes: Vec<SettingsAction> = (THEMES.iter().filter(|theme| theme.id != picked))
-            .map(|theme| SettingsAction::SetTheme(theme.id))
-            .collect();
-        let expected: Vec<SettingsAction> = (themes.iter().copied())
-            .chain([SettingsAction::ToggleSmoothScroll])
+        let [themes, _] = collect_split(&settings);
+        assert!(themes.contains(&SettingsAction::SetTheme(LIGHT.id)));
+        assert!(!themes.contains(&SettingsAction::SetTheme(settings.theme().id)));
+        let expected: Vec<SettingsAction> = [SettingsAction::ToggleSmoothScroll]
+            .into_iter()
             .chain(scroll_at_start)
             .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_start)
@@ -3252,8 +3319,8 @@ mod tests {
             SettingsAction::OpenCrashReports,
             SettingsAction::OpenDataDir,
         ];
-        let expected: Vec<SettingsAction> = (themes.iter().copied())
-            .chain([SettingsAction::ToggleSmoothScroll])
+        let expected: Vec<SettingsAction> = [SettingsAction::ToggleSmoothScroll]
+            .into_iter()
             .chain(scroll_at_page)
             .chain([SettingsAction::ToggleWheelZoom])
             .chain(at_page)

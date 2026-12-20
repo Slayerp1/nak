@@ -4984,6 +4984,27 @@ impl Palette {
         danger: 0xCF22_2EFF,
     };
 
+    /// A dark palette on warm brown fills with amber buttons and amber links.
+    pub const EMBER: Self = Self {
+        bg: 0x1C12_12FF,
+        card: 0x3428_26FF,
+        surface: 0x1F15_13FF,
+        surface_hover: 0x5F3F_3FFF,
+        surface_active: 0x774D_49FF,
+        border: 0x7269_67FF,
+        text: 0xE6E6_E6FF,
+        text_muted: 0xA096_96FF,
+        primary: 0xD8A3_60FF,
+        primary_hover: 0xE6B7_79FF,
+        primary_active: 0xC18A_46FF,
+        on_primary: 0x1616_16FF,
+        accent: 0xD8A3_60FF,
+        accent_hover: 0xE6B7_79FF,
+        success: 0x5AB2_46FF,
+        warning: 0xDFC6_53FF,
+        danger: 0xDF63_63FF,
+    };
+
     /// The color of `tone` in this palette, `text_muted` for `Tone::Neutral`.
     pub fn tone_color(&self, tone: Tone) -> u32 {
         match tone {

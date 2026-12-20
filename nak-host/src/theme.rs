@@ -17,7 +17,7 @@ pub const MIN_TEXT_CONTRAST: f32 = 3.0;
 pub static SLATE: Theme = Theme::new("slate", "Slate", true, Palette::SLATE);
 pub static LIGHT: Theme = Theme::new("light", "Light", false, Palette::LIGHT);
 /// The themes a person picks from in Settings, in the order of their cards.
-pub static THEMES: [&Theme; 4] = [&SLATE, &MOCHA, &GRAYS[0], &LIGHT];
+pub static THEMES: [&Theme; 5] = [&SLATE, &MOCHA, &GRAYS[0], &EMBER, &LIGHT];
 /// Gray and its variations with other accent colors, in the order of the dots of the Gray card.
 pub static GRAYS: [Theme; 4] = [
     Theme::new("gray", "Gray", true, Palette::GRAY),
@@ -57,6 +57,13 @@ pub const COLOR_NOTES: [&str; THEME_SLOTS] = [
     "Thumb of a scrollbar in the pages of nak, drawn at half opacity at rest",
 ];
 static MOCHA: Theme = Theme::new("mocha", "Mocha", true, Palette::MOCHA);
+static EMBER: Theme = Theme {
+    bar: 0x2614_14FF,
+    active_tab: 0x482C_2CFF,
+    address_field: 0x3825_22FF,
+    scrollbar: 0xA096_96FF,
+    ..Theme::new("ember", "Ember", true, Palette::EMBER)
+};
 const NAME_KEY: &str = "name";
 const DEVICE_NAMES: [&str; 4] = ["con", "prn", "aux", "nul"];
 pub const MAX_NAME_BYTES: usize = 64;

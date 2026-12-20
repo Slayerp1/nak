@@ -69,7 +69,7 @@ The theme a person picks in `about:settings` colors only `nak` (its tabs, bars, 
 
 Every frame starts with `ui.palette` set to `&Palette::GRAY` in dark mode (a dark gray palette with white buttons and blue links) and to `&Palette::LIGHT` in light mode. Dark mode is `frame.uses_dark_mode()`, which follows the theme picked in `nak` settings. Assign another `&'static Palette` at the top of `render()` to recolor every widget emitted after it.
 
-Built-in constants on `Palette` are `GRAY`, `GRAY_STEEL`, `GRAY_TEAL`, `GRAY_AMBER`, `SLATE`, `MOCHA`, and `LIGHT`. Struct update syntax builds a custom variation in a `const`:
+Built-in constants on `Palette` are `GRAY`, `GRAY_STEEL`, `GRAY_TEAL`, `GRAY_AMBER`, `SLATE`, `MOCHA`, `EMBER`, and `LIGHT`. Struct update syntax builds a custom variation in a `const`:
 
 ```rust
 use nak_sdk::{Frame, Palette, Ui, hex};

@@ -688,22 +688,21 @@ fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_o
 #[test]
 fn overwrite_and_a_save_over_a_file_write_only_after_replace_in_their_dialog() {
     let dir = TempDir::create("shell-theme-overwrite");
-    let ember = DUSK_FILE.replace("name=Dusk", "name=Ember");
-    write_theme_file(&dir, "Ember.theme", ember.as_bytes());
+    write_theme_file(&dir, "Dusk.theme", DUSK_FILE.as_bytes());
     let mut shell = open_settings(&dir);
     open_through_bar(&mut shell, "about:themes");
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
-    let ember_path = dir.path.join(THEMES_DIR_NAME).join("Ember.theme");
+    let dusk_path = dir.path.join(THEMES_DIR_NAME).join("Dusk.theme");
     let find_button = |shell: &Shell, action| find_settings_button(shell.view(0), &shell.settings, action);
-    let read_file = || fs::read_to_string(&ember_path).unwrap();
+    let read_file = || fs::read_to_string(&dusk_path).unwrap();
 
-    let start = shell.settings.find_theme("ember").unwrap();
+    let start = shell.settings.find_theme("dusk").unwrap();
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(start));
     assert!(find_button(&shell, SettingsAction::OverwriteDraft).is_none());
     type_color(&mut shell, &mut buffers, find_slot("bg"), "#203040");
     let overwrite = find_button(&shell, SettingsAction::OverwriteDraft).unwrap();
-    assert!(has_view_text(shell.view(0), "Overwrite Ember"));
+    assert!(has_view_text(shell.view(0), "Overwrite Dusk"));
 
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     assert!(find_button(&shell, SettingsAction::OverwriteDraft).is_none());
@@ -727,7 +726,7 @@ fn overwrite_and_a_save_over_a_file_write_only_after_replace_in_their_dialog() {
         buffers.draw(&mut shell);
         assert!(has_view_text(
             shell.view(0),
-            "Do you want to overwrite the theme \"Ember\"?"
+            "Do you want to overwrite the theme \"Dusk\"?"
         ));
         assert_eq!(shell.view(0).input.keyboard_focus, find_cancel(&shell));
         assert!(!shell.step_history(false));
@@ -743,7 +742,7 @@ fn overwrite_and_a_save_over_a_file_write_only_after_replace_in_their_dialog() {
         buffers.draw(&mut shell);
         assert!(find_button(&shell, SettingsAction::ConfirmReplace).is_none());
         assert_eq!(shell.view(0).input.keyboard_focus, save);
-        assert_eq!(read_file(), ember);
+        assert_eq!(read_file(), DUSK_FILE);
         assert_eq!(read_draft_row(shell.view(0), find_slot("bg")).text, "#203040");
         assert_eq!(read_draft_message(&shell).0, "");
     }
@@ -752,32 +751,29 @@ fn overwrite_and_a_save_over_a_file_write_only_after_replace_in_their_dialog() {
     buffers.draw(&mut shell);
     click_draft_control(&mut shell, &mut buffers, SettingsAction::ConfirmReplace);
     assert_eq!(shell.view(0).input.keyboard_focus, save);
-    assert!(read_file().starts_with("name=Ember\nbg=#203040\n"));
+    assert!(read_file().starts_with("name=Dusk\nbg=#203040\n"));
     let files: Vec<String> = (fs::read_dir(dir.path.join(THEMES_DIR_NAME)).unwrap())
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name.ends_with(".theme"))
         .collect();
-    assert_eq!(files, ["Ember.theme"]);
-    assert_eq!(
-        read_draft_message(&shell).0,
-        "Saved as Ember.theme in the themes folder"
-    );
-    assert!(read_draft_card(&shell, "ember").is_none());
+    assert_eq!(files, ["Dusk.theme"]);
+    assert_eq!(read_draft_message(&shell).0, "Saved as Dusk.theme in the themes folder");
+    assert!(read_draft_card(&shell, "dusk").is_none());
     assert!(find_button(&shell, SettingsAction::OverwriteDraft).is_none());
     assert!(shell.step_history(false));
     buffers.draw(&mut shell);
-    assert!(read_draft_card(&shell, "ember").is_some());
+    assert!(read_draft_card(&shell, "dusk").is_some());
     assert!(shell.step_history(true));
     buffers.draw(&mut shell);
-    assert!(read_draft_card(&shell, "ember").is_none());
+    assert!(read_draft_card(&shell, "dusk").is_none());
 
     type_color(&mut shell, &mut buffers, find_slot("bg"), "#304050");
-    type_into(&mut shell, &mut buffers, DRAFT_NAME, "ember");
+    type_into(&mut shell, &mut buffers, DRAFT_NAME, "dusk");
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
     assert!(find_button(&shell, SettingsAction::ConfirmReplace).is_some());
-    assert!(read_file().starts_with("name=Ember\nbg=#203040\n"));
+    assert!(read_file().starts_with("name=Dusk\nbg=#203040\n"));
     click_draft_control(&mut shell, &mut buffers, SettingsAction::ConfirmReplace);
-    assert!(read_file().starts_with("name=ember\nbg=#304050\n"));
+    assert!(read_file().starts_with("name=dusk\nbg=#304050\n"));
 }
 
 // Catches a dot that picks or starts from another theme than its variation, a picked dot with no ring or with the fill of

@@ -216,7 +216,7 @@ jobs:
         run: python3 scripts/licenses.py --check
 
       - name: Package the crates for crates.io
-        run: cargo publish --dry-run --locked -p nak-abi -p nak-ui -p nak-sdk -p nak-pack
+        run: cargo publish --dry-run --locked -p nak-abi -p nak-ui -p nak-markdown -p nak-sdk -p nak-pack
 
       - name: Advisories
         run: |

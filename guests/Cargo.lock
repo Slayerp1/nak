@@ -307,4 +307,5 @@ dependencies = [
  "nak-abi",
  "nak-markdown",
  "nak-sdk",
+ "pulldown-cmark",
 ]

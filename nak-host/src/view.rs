@@ -800,6 +800,10 @@ impl View {
         matches!(self.source, ViewSource::Page(HostPage::Settings))
     }
 
+    pub fn is_themes_page(&self) -> bool {
+        matches!(self.source, ViewSource::Page(HostPage::Themes))
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self.state, ViewState::Running { .. })
     }
@@ -4111,7 +4115,7 @@ impl View {
 
     // A page of the Host is built whole, with the field that has the focus, so its placeholder hides as the field of a
     // guest does, and the edit of that field takes the text the page holds now
-    fn write_host_frame(&mut self, build: impl FnOnce(&ViewSource, &mut Ui<&mut LayoutSolver>)) {
+    fn write_host_frame<'p>(&mut self, build: impl FnOnce(&ViewSource, &mut Ui<'p, &mut LayoutSolver>)) {
         self.has_unsolved_frame = true;
         self.solve_cache.forget();
         let focused_id = self.input.field_edit.as_ref().map_or(0, |field| field.id);

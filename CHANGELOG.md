@@ -13,6 +13,7 @@
 - `mines` example full-stack game with server-tracked best times and right-click flagging
 - `http://` links open in the system browser after showing the unencrypted scheme in the link preview
 - `Query::take_changed` for reacting to refreshed responses even when the payload length stays the same
+- Theme editor at `about:themes` (opened from Appearance in Settings) with a list of the colors of a theme, a color picker, a live preview pane, and a button that shows the theme under edit on the whole window until `Esc`
 
 ### Changed
 

@@ -1,9 +1,12 @@
 use super::documents::{wait_for_text, wait_until};
 use super::*;
 use crate::data_dir::THEMES_DIR_NAME;
+use crate::pages::{
+    DRAFT_PANE, DRAFT_PANE_LINK, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM, DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR,
+};
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
 use crate::theme::tests::DUSK_FILE;
-use crate::theme::{LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, SLATE};
+use crate::theme::{LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, PALETTE_SLOTS, SLATE, THEME_SLOTS};
 use nak_ui::Palette;
 
 // Catches a click on a theme card that leaves the bar or the page in the old theme, changes the ring of the app beside it,
@@ -21,13 +24,6 @@ fn a_click_on_a_theme_card_colors_nak_at_once_turns_the_app_beside_it_light_and_
     shell.load_into_view(1, app, HistoryWrite::Push, 1280, 800);
     let mut buffers = FrameBuffers::new();
     wait_until(&mut shell, &mut buffers, 1, "Counter", |text| text == "Counter");
-    let read_app_ring = |shell: &Shell| {
-        let button = find_view_element(shell.view(1), id("plus"));
-        let mut colors = Vec::new();
-        let rect = shell.calculate_view_rects()[1];
-        (shell.view(1).solver()).for_each_focus_ring(button, rect, &mut |ring| colors.push(ring.border_color));
-        colors
-    };
     let app_ring = read_app_ring(&shell);
     assert_eq!(shell.view(1).background_color(), Some(Palette::GRAY.bg));
     let [bar, page] = read_bar_and_page(&shell);
@@ -309,6 +305,274 @@ fn a_wrong_or_deleted_theme_file_leaves_the_default_theme_and_a_line_that_names_
     );
 }
 
+// Catches an edit of the picker or of a hex field that misses the row, the picker or the preview pane, an edit or a drag
+// that reaches the window before its end or without the button, a text that is no color of its row that changes the draft
+// or leaves its field unmarked, a draft that writes the settings file or changes the ring of the app beside the page, an Esc
+// the draft takes from a focused field or from an app, a draft left on the window by a gone page, a pick or a reset, a field
+// that keeps the focus in a tab left for another, a hue one row hands to the next, and a page wider than a View of 300 px
+#[test]
+fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_the_window_until_esc() {
+    let dir = TempDir::create("shell-theme-editor");
+    let files = GuestFiles::write("theme_editor", 1);
+    fs::write(&files.paths[0], pack_guest("counter", &TEST_KEY)).unwrap();
+    let mut shell = open_settings(&dir);
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    let app = View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client());
+    shell.load_into_view(1, app, HistoryWrite::Push, 1280, 800);
+    let mut buffers = FrameBuffers::new();
+    wait_until(&mut shell, &mut buffers, 1, "Counter", |text| text == "Counter");
+    let app_ring = read_app_ring(&shell);
+    let picked_theme = shell.settings.theme();
+    let window = read_bar_and_page(&shell);
+    let themes_page = shell.resolve_bar_text("about:themes").unwrap().unwrap();
+
+    write_theme_file(&dir, "dusk.theme", DUSK_FILE.as_bytes());
+    shell.navigate(0, Navigation::Open(themes_page.clone()), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.view(0).format_title(), "Themes");
+    assert_eq!(shell.settings.file_themes.len(), 1);
+    let dusk = shell.settings.file_themes[0];
+    write_theme_file(&dir, "late.theme", DUSK_FILE.as_bytes());
+    shell.refresh_settings();
+    buffers.draw(&mut shell);
+    let late = (shell.settings.file_themes.iter().copied()).find(|late| late.id == "late");
+    let late_card = SettingsAction::StartDraft(late.expect("the scan lists the late file"));
+    assert!(find_settings_button(shell.view(0), &shell.settings, late_card).is_some());
+    let count_rows = |shell: &Shell| {
+        let fields = shell.view(0).solver().elements().iter();
+        fields.filter(|field| find_draft_field(field.id).is_some()).count()
+    };
+    assert_eq!(count_rows(&shell), THEME_SLOTS);
+    let colors = dusk.list_colors();
+    let [bg_slot, accent_slot, bar_slot, border_slot, text_slot] =
+        ["bg", "accent", "bar", "border", "text"].map(|key| colors.iter().position(|&(slot, _)| slot == key).unwrap());
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(dusk));
+    assert!(read_pane(&shell).tabs == dusk.bar && dusk.bar != dusk.palette.bg);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::PickDraftColor(accent_slot));
+    assert_eq!(read_picker_color(&shell), dusk.palette.accent);
+    assert!(find_picker_part(&shell, COLOR_FIELD_ALPHA).is_some());
+    let picker_room = measure_picker_room(&shell);
+    let page_accent = picked_theme.palette.accent;
+    let borders = [accent_slot, bg_slot].map(|slot| read_draft_row(shell.view(0), slot).border);
+    assert!(borders[0] == page_accent && borders[1] != page_accent);
+
+    let mut dragged = vec![dusk.palette.accent];
+    let square = find_picker_part(&shell, COLOR_FIELD_SQUARE).unwrap();
+    bring_view_element_into_view(&mut shell, &mut buffers, square, [1280, 800]);
+    for place in [[500, 500], [200, 300], [800, 100]] {
+        move_into_part(&mut shell, square, place);
+        if dragged.len() == 1 {
+            buffers.draw(&mut shell);
+            press_left(&mut shell);
+        }
+        buffers.draw(&mut shell);
+        let rgba = read_picker_color(&shell);
+        assert!(!dragged.contains(&rgba), "{rgba:#010x}");
+        dragged.push(rgba);
+        let row = read_draft_row(shell.view(0), accent_slot);
+        assert_eq!((row.swatch, row.text), (rgba, format!("#{:06X}", rgba >> 8)));
+        assert_eq!(read_pane(&shell).link, rgba);
+        assert_eq!(read_bar_and_page(&shell), window);
+    }
+    release_left(&mut shell);
+
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    shell.navigate(2, Navigation::Open(themes_page.clone()), 1280, 800);
+    buffers.draw(&mut shell);
+    let bg_field = read_draft_row(shell.view(0), bg_slot).field;
+    click_view_element(&mut shell, &mut buffers, bg_field);
+    buffers.draw(&mut shell);
+    let borders = [0, 2].map(|view| read_draft_row(shell.view(view), bg_slot).border);
+    assert_eq!(borders, [page_accent; 2]);
+    shell.close_view(2, 1280, 800);
+    replace_focused_text(&mut shell, "#102030");
+    buffers.draw(&mut shell);
+    assert_eq!(read_picker_color(&shell), 0x1020_30FF);
+    assert!(find_picker_part(&shell, COLOR_FIELD_ALPHA).is_none());
+    assert_eq!(measure_picker_room(&shell), picker_room);
+    assert_eq!(read_pane(&shell).root, 0x1020_30FF);
+    for wrong in ["#12", "#10203040", "#102030FF", "102030"] {
+        replace_focused_text(&mut shell, wrong);
+        buffers.draw(&mut shell);
+        let row = read_draft_row(shell.view(0), bg_slot);
+        assert_eq!(
+            (row.text.as_str(), row.field_border),
+            (wrong, picked_theme.palette.danger)
+        );
+        assert_eq!(read_pane(&shell).root, 0x1020_30FF, "{wrong}");
+    }
+    let bar_field = read_draft_row(shell.view(0), bar_slot).field;
+    click_view_element(&mut shell, &mut buffers, bar_field);
+    buffers.draw(&mut shell);
+    let row = read_draft_row(shell.view(0), bg_slot);
+    assert!(row.text == "#102030" && row.field_border != picked_theme.palette.danger);
+    let row = read_draft_row(shell.view(0), bar_slot);
+    assert_eq!(row.text, format!("#{:06X}", row.swatch >> 8));
+    replace_focused_text(&mut shell, "#40506080");
+    buffers.draw(&mut shell);
+    assert_eq!(read_pane(&shell).tabs, 0x4050_6080);
+    assert_eq!(read_bar_and_page(&shell), window);
+
+    assert_eq!(text_slot, border_slot + 1);
+    let [border_field, text_field] = [border_slot, text_slot].map(|slot| read_draft_row(shell.view(0), slot).field);
+    let list_parts = |shell: &Shell| {
+        [COLOR_FIELD_SQUARE, COLOR_FIELD_HUE, COLOR_FIELD_ALPHA].map(|part| find_picker_part(shell, part))
+    };
+    click_view_element(&mut shell, &mut buffers, border_field);
+    replace_focused_text(&mut shell, "#000000");
+    buffers.draw(&mut shell);
+    assert_eq!(read_draft_row(shell.view(0), bar_slot).text, "#40506080");
+    let border_parts = list_parts(&shell);
+    let hues = border_parts[1].unwrap();
+    bring_view_element_into_view(&mut shell, &mut buffers, hues, [1280, 800]);
+    click_part(&mut shell, hues, [600, 500]);
+    buffers.draw(&mut shell);
+    assert!((read_handle_place(&buffers, COLOR_FIELD_HUE)[0] - 600).abs() < 20);
+    click_view_element(&mut shell, &mut buffers, text_field);
+    replace_focused_text(&mut shell, "#808080");
+    buffers.draw(&mut shell);
+    assert!(read_handle_place(&buffers, COLOR_FIELD_HUE)[0] < 20);
+    let text_parts = list_parts(&shell);
+    assert!(
+        text_parts
+            .iter()
+            .flatten()
+            .all(|part| !border_parts.contains(&Some(*part)))
+    );
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::ToggleDraftOnWindow);
+    assert_eq!(read_bar_and_page(&shell), [0x4050_6080, dusk.palette.surface]);
+    assert_eq!(read_app_ring(&shell), app_ring);
+    click_view_element(&mut shell, &mut buffers, bar_field);
+    let square = find_picker_part(&shell, COLOR_FIELD_SQUARE).unwrap();
+    bring_view_element_into_view(&mut shell, &mut buffers, square, [1280, 800]);
+    move_into_part(&mut shell, square, [300, 300]);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    let held = read_picker_color(&shell);
+    assert!(held != 0x4050_6080 && read_pane(&shell).tabs == held);
+    move_into_part(&mut shell, square, [700, 600]);
+    buffers.draw(&mut shell);
+    let bar = read_picker_color(&shell);
+    assert!(bar != held && read_pane(&shell).tabs == bar);
+    assert_eq!(read_bar_and_page(&shell)[0], 0x4050_6080);
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], bar);
+    let hues = find_picker_part(&shell, COLOR_FIELD_HUE).unwrap();
+    shell.view_mut(0).show_keyboard_focus(hues);
+    assert_eq!(press_control_key(&mut shell, NamedKey::PageUp), Some(true));
+    buffers.draw(&mut shell);
+    let stepped = read_picker_color(&shell);
+    assert!(stepped != bar && read_bar_and_page(&shell)[0] == stepped);
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
+    assert_eq!(count_rows(&shell), PALETTE_SLOTS);
+    assert_eq!(read_draft_row(shell.view(0), bg_slot).border, dragged[3]);
+    assert_eq!(read_picker_color(&shell), 0x1020_30FF);
+    assert_eq!(read_bar_and_page(&shell)[0], 0x1020_30FF);
+    // A second View on the page can change the draft while a text is typed in this one, as the direct calls do here
+    click_view_element(&mut shell, &mut buffers, bg_field);
+    replace_focused_text(&mut shell, "#12");
+    shell.apply_settings_action(0, SettingsAction::SetDraftForNak(true), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(count_rows(&shell), THEME_SLOTS);
+    assert_eq!(read_draft_row(shell.view(0), bg_slot).text, "#102030");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
+    click_view_element(&mut shell, &mut buffers, bg_field);
+    replace_focused_text(&mut shell, "#12");
+    shell.apply_settings_action(0, SettingsAction::StartDraft(dusk), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], dusk.palette.bg);
+    let dusk_bg = format!("#{:06X}", dusk.palette.bg >> 8);
+    assert_eq!(read_draft_row(shell.view(0), bg_slot).text, dusk_bg);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&LIGHT));
+    wait_for_arrivals(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.view(1).background_color(), Some(Palette::LIGHT.bg));
+    click_view_element(&mut shell, &mut buffers, bg_field);
+    replace_focused_text(&mut shell, "#101418");
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], 0x1014_18FF);
+    wait_for_arrivals(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(shell.view(1).background_color(), Some(Palette::GRAY.bg));
+    let hues = find_picker_part(&shell, COLOR_FIELD_HUE).unwrap();
+    shell.view_mut(0).show_keyboard_focus(hues);
+    assert_eq!(press_control_key(&mut shell, NamedKey::PageUp), Some(true));
+    buffers.draw(&mut shell);
+    let bar = read_picker_color(&shell);
+    assert!(bar != 0x1014_18FF && read_bar_and_page(&shell)[0] == bar);
+    assert_eq!(
+        read_draft_row(shell.view(0), bg_slot).text,
+        format!("#{:06X}", bar >> 8)
+    );
+
+    let app_pane = shell.calculate_view_rects()[1];
+    let app_center = [app_pane.min_x + app_pane.max_x, app_pane.min_y + app_pane.max_y].map(|sum| sum / 2);
+    click_at(&mut shell, &mut buffers, app_center[0], app_center[1]);
+    assert!(!shell.apply_escape());
+    // The router of the keys gives Esc to the window first and to the focused field after it
+    click_view_element(&mut shell, &mut buffers, bg_field);
+    assert!(!shell.apply_escape());
+    shell.apply_field_key(&Key::Named(NamedKey::Escape), false);
+    assert!(shell.apply_escape());
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell), window);
+    assert_eq!(read_pane(&shell).tabs, bar);
+
+    click_view_element(&mut shell, &mut buffers, bg_field);
+    replace_focused_text(&mut shell, "#12");
+    open_through_bar(&mut shell, "about:settings");
+    buffers.draw(&mut shell);
+    assert!(!dir.path.join("settings.cfg").exists());
+    click_view_element(&mut shell, &mut buffers, OPEN_THEME_EDITOR);
+    buffers.draw(&mut shell);
+    assert!(shell.tabs.len() == 2 && shell.view(0).is_themes_page());
+    let row = read_draft_row(shell.view(0), bg_slot);
+    assert_eq!(row.text, format!("#{:06X}", row.swatch >> 8));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::ToggleDraftOnWindow);
+    assert_eq!(read_bar_and_page(&shell)[0], bar);
+    open_through_bar(&mut shell, "about:settings");
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], window[0]);
+
+    open_through_bar(&mut shell, "about:themes");
+    buffers.draw(&mut shell);
+    click_view_element(&mut shell, &mut buffers, bg_field);
+    shell.select_tab(0);
+    shell.navigate(0, Navigation::Open(themes_page), 1280, 800);
+    buffers.draw(&mut shell);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::PickDraftColor(accent_slot));
+    shell.select_tab(1);
+    buffers.draw(&mut shell);
+    replace_focused_text(&mut shell, "#ABCDEF");
+    buffers.draw(&mut shell);
+    assert_ne!(read_draft_row(shell.view(0), accent_slot).swatch, 0xABCD_EFFF);
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::ToggleDraftOnWindow);
+    shell.apply_settings_action(0, SettingsAction::SetTheme(LIGHT.id), 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], LIGHT.bar);
+    assert_eq!(read_pane(&shell).tabs, bar);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::ToggleDraftOnWindow);
+    shell.apply_settings_action(0, SettingsAction::ResetToDefaults, 1280, 800);
+    buffers.draw(&mut shell);
+    assert_eq!(read_bar_and_page(&shell)[0], window[0]);
+    assert_eq!(read_pane(&shell).tabs, bar);
+
+    buffers.draw_at(&mut shell, 300, 800);
+    let solver = shell.view(0).solver();
+    let passes_parent = |index: &usize| {
+        let [own, parent] =
+            [*index, solver.elements()[*index].parent_index as usize].map(|box_index| solver.node_rect(box_index));
+        own.x < parent.x || own.x + own.w > parent.x + parent.w
+    };
+    assert_eq!((1..solver.elements().len()).filter(passes_parent).count(), 0);
+}
+
 // The Settings page in a Shell that reads its settings from `dir`, as a run of nak on that data folder
 fn open_settings(dir: &TempDir) -> Shell {
     let mut shell = Shell::new(View::from_page(HostPage::Settings));
@@ -329,4 +593,77 @@ fn read_bar_and_page(shell: &Shell) -> [u32; 2] {
         shell.shell_solver.elements()[bar].bg_color,
         shell.view(0).background_color().unwrap(),
     ]
+}
+
+#[rustfmt::skip]
+struct DraftRow {
+    border       : u32,
+    swatch       : u32,
+    field        : u64,
+    field_border : u32,
+    text         : String,
+}
+
+struct PaneColors {
+    root: u32,
+    tabs: u32,
+    link: u32,
+}
+
+fn read_draft_row(view: &View, slot: usize) -> DraftRow {
+    let solver = view.solver();
+    let elements = solver.elements();
+    let field = (elements.iter())
+        .position(|field| find_draft_field(field.id) == Some(slot))
+        .expect("the list has the row");
+    let swatch = find_view_element(view, item_id(DRAFT_SWATCH_ID_NAME, slot as u32));
+    DraftRow {
+        border: elements[elements[field].parent_index as usize].border_color,
+        swatch: elements[swatch].bg_color,
+        field: elements[field].id,
+        field_border: elements[field].border_color,
+        text: solver.element_text(field).to_owned(),
+    }
+}
+
+fn read_pane(shell: &Shell) -> PaneColors {
+    let view = shell.view(0);
+    let [root, tabs, link] =
+        [DRAFT_PANE, DRAFT_PANE_TABS, DRAFT_PANE_LINK].map(|id| view.solver().elements()[find_view_element(view, id)]);
+    PaneColors {
+        root: root.bg_color,
+        tabs: tabs.bg_color,
+        link: link.text_color,
+    }
+}
+
+fn find_picker_part(shell: &Shell, part: u32) -> Option<u64> {
+    let solver = shell.view(0).solver();
+    (0..solver.elements().len())
+        .find(|&index| solver.find_color_block(index).is_some_and(|block| block[1] == part))
+        .map(|index| solver.elements()[index].id)
+}
+
+fn read_picker_color(shell: &Shell) -> u32 {
+    let square = find_picker_part(shell, COLOR_FIELD_SQUARE).expect("the page has its picker");
+    read_picker_rgba(shell, square)
+}
+
+fn measure_picker_room(shell: &Shell) -> i32 {
+    let view = shell.view(0);
+    view.solver().node_rect(find_view_element(view, DRAFT_PICKER_ROOM)).h
+}
+
+fn click_draft_control(shell: &mut Shell, buffers: &mut FrameBuffers, action: SettingsAction) {
+    let control = find_settings_button(shell.view(0), &shell.settings, action);
+    click_view_element(shell, buffers, control.expect("the page has the control"));
+    buffers.draw(shell);
+}
+
+fn read_app_ring(shell: &Shell) -> Vec<u32> {
+    let button = find_view_element(shell.view(1), id("plus"));
+    let mut colors = Vec::new();
+    let rect = shell.calculate_view_rects()[1];
+    (shell.view(1).solver()).for_each_focus_ring(button, rect, &mut |ring| colors.push(ring.border_color));
+    colors
 }

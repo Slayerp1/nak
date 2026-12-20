@@ -23,7 +23,7 @@ use crate::settings::{
     CloseLastView, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction,
     SettingsState,
 };
-use crate::theme::{THEMES, Theme};
+use crate::theme::{GRAY_VARIATIONS, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, THEMES, Theme, parse_typed_color};
 use crate::update::{InstallActivity, UpdateCard, UpdateStatus, read_history};
 use crate::view::GuestAddress;
 use nak_abi::element::DISABLED_ID;
@@ -32,25 +32,34 @@ use nak_abi::route::split_route;
 use nak_abi::update::{ChangelogLine, ReleaseVersion, parse_changelog_line};
 use nak_abi::{encode_pubkey_hex, icon};
 use nak_ui::{
-    Ext, Paint, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id, item_id, item_index,
-    slider_step_from_permille,
+    Ext, HEX_COLOR_BYTES, Paint, Style, TOGGLE_WIDTH, Tone, Ui, Variant, VirtualList, VirtualRows, icon_text, id,
+    item_id, item_index, slider_step_from_permille,
 };
 
 pub const ABOUT_SCHEME: &str = "about:";
 pub const SEARCH_ENGINE_ROW: u64 = id(SEARCH_ENGINE_LABEL);
 pub const OPEN_KEYBOARD_SHORTCUTS: u64 = id("open_keyboard_shortcuts");
+pub const OPEN_THEME_EDITOR: u64 = id("open_theme_editor");
+pub const DRAFT_PANE: u64 = id(DRAFT_PANE_ID_NAME);
+pub const DRAFT_PICKER_ROOM: u64 = id("themes_picker_room");
+pub const DRAFT_PANE_TABS: u64 = item_id(DRAFT_PANE_ID_NAME, 4);
+pub const DRAFT_PANE_LINK: u64 = item_id(DRAFT_PANE_ID_NAME, 11);
+pub const DRAFT_SWATCH_ID_NAME: &str = "themes_swatch";
 const HOME_ADDRESS: &str = "about:home";
 const LICENSES_ADDRESS: &str = "about:licenses";
 const SETTINGS_ADDRESS: &str = "about:settings";
 const SHORTCUTS_ADDRESS: &str = "about:shortcuts";
+const THEMES_ADDRESS: &str = "about:themes";
 const UPDATES_ADDRESS: &str = "about:updates";
-const PAGES: [HostPage; 5] = [
+const PAGES: [HostPage; 6] = [
     HostPage::Home,
     HostPage::Licenses,
     HostPage::Settings,
     HostPage::Shortcuts,
+    HostPage::Themes,
     HostPage::Updates,
 ];
+const THEMES_TITLE: &str = "Themes";
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
 const CASCADIA_LICENSE: &str = include_str!("../fonts/CascadiaCode-LICENSE");
 const THIRD_PARTY_LICENSES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/THIRD_PARTY_LICENSES.zlib"));
@@ -202,6 +211,34 @@ const THEME_CARD_BORDER: u8 = 2;
 const THEME_SWATCH_SIZE: u16 = 16;
 const THEME_SWATCH_GAP: u16 = 4;
 const THEME_SWATCH_RADIUS: u16 = 4;
+const THEMES_PAGE_MAX_WIDTH: u16 = 1232;
+const DRAFT_ROW_ID_NAME: &str = "themes_row";
+const DRAFT_FIELD_ID_NAME: &str = "themes_color";
+const DRAFT_START_ID_NAME: &str = "themes_start";
+const DRAFT_PANE_ID_NAME: &str = "themes_pane";
+const DRAFT_FOR_NAK: u64 = id("themes_for_nak");
+const DRAFT_FOR_APP: u64 = id("themes_for_app");
+const DRAFT_ON_WINDOW: u64 = id("themes_on_window");
+const DRAFT_PICKER_ID_NAME: &str = "themes_picker";
+const DRAFT_PICKER_PARTS: u32 = 3;
+const DRAFT_COLUMN_WIDTH: u16 = 320;
+const DRAFT_COLUMN_MIN_WIDTH: u16 = 240;
+const DRAFT_ROW_GAP: u16 = 2;
+const DRAFT_ROW_PADDING: u16 = 4;
+const DRAFT_ROW_RADIUS: u16 = 8;
+const DRAFT_SWATCH_SIZE: u16 = 20;
+const DRAFT_FIELD_WIDTH: u16 = 112;
+const DRAFT_FIELD_CAPACITY: u32 = HEX_COLOR_BYTES as u32;
+// The square with its padding, the two strips and the two gaps of `Ui::host_color_surface`
+const DRAFT_PICKER_HEIGHT: u16 = 216 + 2 * (16 + 6);
+const DRAFT_TAB_WIDTH: u16 = 140;
+const DRAFT_PROGRESS_PERMILLE: u16 = 600;
+const DRAFT_PANE_TONES: [(Tone, &str); 4] = [
+    (Tone::Info, "Info"),
+    (Tone::Success, "Success"),
+    (Tone::Warning, "Warning"),
+    (Tone::Danger, "Danger"),
+];
 const CHECK_UPDATES_TOGGLE: u64 = id("updates_check_daily");
 const CHECK_FOR_UPDATES: u64 = id("updates_check_now");
 const INSTALL_UPDATE: u64 = id("updates_install");
@@ -351,6 +388,7 @@ pub enum HostPage {
     Licenses,
     Settings,
     Shortcuts,
+    Themes,
     Updates,
 }
 
@@ -375,6 +413,7 @@ impl HostPage {
             Self::Licenses => LICENSES_ADDRESS,
             Self::Settings => SETTINGS_ADDRESS,
             Self::Shortcuts => SHORTCUTS_ADDRESS,
+            Self::Themes => THEMES_ADDRESS,
             Self::Updates => UPDATES_ADDRESS,
         }
     }
@@ -385,16 +424,18 @@ impl HostPage {
             Self::Licenses => "Licenses",
             Self::Settings => "Settings",
             Self::Shortcuts => KEYBOARD_SHORTCUTS_TITLE,
+            Self::Themes => THEMES_TITLE,
             Self::Updates => "Updates",
         }
     }
 
-    pub fn build(self, ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
+    pub fn build<'p>(self, ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsState) {
         match self {
             Self::Home => build_home(ui, settings),
             Self::Licenses => build_licenses(ui),
             Self::Settings => build_settings(ui, settings),
             Self::Shortcuts => build_shortcuts(ui, settings),
+            Self::Themes => build_themes(ui, settings),
             Self::Updates => build_updates(ui, settings),
         }
     }
@@ -803,6 +844,9 @@ pub fn find_pin_failure_action(id: u64) -> Option<PinFailureAction> {
 }
 
 pub fn find_settings_action(id: u64, settings: &SettingsState) -> Option<SettingsAction> {
+    if let Some(action) = find_draft_action(id, settings) {
+        return Some(action);
+    }
     let action = match id {
         SMOOTH_SCROLL_TOGGLE => SettingsAction::ToggleSmoothScroll,
         DECREASE_WHEEL_LINES => SettingsAction::DecreaseWheelLines,
@@ -870,6 +914,18 @@ pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
         SettingsAction::SetTheme(id) => id == values.theme.unwrap_or_default().id,
         _ => false,
     }
+}
+
+pub fn find_opened_page(id: u64) -> Option<HostPage> {
+    match id {
+        OPEN_KEYBOARD_SHORTCUTS => Some(HostPage::Shortcuts),
+        OPEN_THEME_EDITOR => Some(HostPage::Themes),
+        _ => None,
+    }
+}
+
+pub fn find_draft_field(id: u64) -> Option<usize> {
+    item_index(id, DRAFT_FIELD_ID_NAME).map(|slot| slot as usize)
 }
 
 pub fn find_zoom_at_permille(id: u64, permille: u16) -> Option<SettingsAction> {
@@ -1515,7 +1571,7 @@ fn build_shortcuts(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
             ui.element(Style::new().h(SETTING_PADDING_Y));
         }
     };
-    write_page_column(ui, KEYBOARD_SHORTCUTS_TITLE, |ui| {
+    write_page_column(ui, KEYBOARD_SHORTCUTS_TITLE, PAGE_COLUMN_MAX_WIDTH, |ui| {
         write_card(ui, |ui| ui.aligned_rows(Style::new().expand_w(), write_groups));
     });
 }
@@ -1577,7 +1633,7 @@ fn read_third_party_licenses() -> &'static str {
 
 fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     let styles = SettingStyles::bake(ui);
-    write_page_column(ui, "Settings", |ui| {
+    write_page_column(ui, "Settings", PAGE_COLUMN_MAX_WIDTH, |ui| {
         if let Some(banner) = settings.banner() {
             ui.banner(Tone::Warning, banner, |_| {});
         }
@@ -1595,10 +1651,77 @@ fn build_settings(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     });
 }
 
+fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsState) {
+    let draft = settings.theme_draft.as_ref();
+    let theme: &'p Theme = draft.map_or(settings.theme(), |draft| &draft.theme);
+    let picked = draft.map_or(0, |draft| draft.picked);
+    let is_for_nak = draft.is_none_or(|draft| draft.is_for_nak);
+    let is_on_window = draft.is_some_and(|draft| draft.on_window.is_some());
+    let typed = draft.and_then(|draft| draft.typed.as_deref());
+    let colors = theme.list_colors();
+    let row_count = if is_for_nak { THEME_SLOTS } else { PALETTE_SLOTS };
+    write_page_column(ui, THEMES_TITLE, THEMES_PAGE_MAX_WIDTH, |ui| {
+        ui.container(Style::new().expand_w().gap(HEADING_GAP), |ui| {
+            ui.text(Style::new().font_size(LABEL_FONT_PX), "Start from");
+            ui.row(Style::new().wrap().expand_w().gap(CONTROL_GAP), |ui| {
+                for (card, start) in (0..).zip(list_draft_starts(settings)) {
+                    write_theme_card(ui, item_id(DRAFT_START_ID_NAME, card), start, false);
+                }
+            });
+        });
+        let modes = [
+            (DRAFT_FOR_NAK, "Theme for nak", true),
+            (DRAFT_FOR_APP, "Palette for an app", false),
+        ];
+        write_choices(
+            ui,
+            &modes.map(|(id, label, for_nak)| Choice {
+                id,
+                label,
+                is_selected: for_nak == is_for_nak,
+            }),
+        );
+        ui.row(Style::new().wrap().expand_w().gap(SETTING_COLUMN_GAP), |ui| {
+            let list = Style::new().expand_w().gap(DRAFT_ROW_GAP);
+            ui.container(list.min_w(DRAFT_COLUMN_MIN_WIDTH).max_w(DRAFT_COLUMN_WIDTH), |ui| {
+                for (slot, (key, rgba)) in colors.into_iter().take(row_count).enumerate() {
+                    if slot == PALETTE_SLOTS {
+                        ui.text(ui.style_text_muted().pad(DRAFT_ROW_PADDING), "Only nak");
+                    }
+                    write_draft_row(ui, slot, key, rgba, slot == picked, typed.filter(|_| slot == picked));
+                }
+            });
+            let (picked_key, picked_rgba) = colors.get(picked).copied().unwrap_or_default();
+            let picker = Style::new().expand_w().gap(CONTROL_GAP).sticky_y();
+            ui.container(picker.min_w(DRAFT_COLUMN_MIN_WIDTH).max_w(DRAFT_COLUMN_WIDTH), |ui| {
+                ui.text(Style::new().mono().expand_w().ellipsis(), picked_key);
+                // The room of the alpha strip stays for an opaque color, so the pane holds its place at every pick
+                let room = Style::new().expand_w().h(DRAFT_PICKER_HEIGHT).id(DRAFT_PICKER_ROOM);
+                ui.container(room, |ui| {
+                    // @INVARIANT A picker id per row, so the hue the Host keeps for a gray or a black belongs to its color.
+                    // The surface takes three ids in a row, and `item_id` gives the next index the next id
+                    let picker = item_id(DRAFT_PICKER_ID_NAME, picked as u32 * DRAFT_PICKER_PARTS);
+                    ui.host_color_surface(picker, picked_rgba, !OPAQUE_KEYS.contains(&picked_key));
+                });
+            });
+            let pane = Style::new().expand_w().gap(CONTROL_GAP).sticky_y();
+            ui.container(pane, |ui| {
+                let label = if is_on_window {
+                    "Back to my theme"
+                } else {
+                    "Show on the whole window"
+                };
+                ui.button(DRAFT_ON_WINDOW, label, Variant::Secondary);
+                write_theme_preview(ui, theme);
+            });
+        });
+    });
+}
+
 fn build_updates(ui: &mut Ui<&mut LayoutSolver>, settings: &SettingsState) {
     let styles = SettingStyles::bake(ui);
     let update = &settings.update;
-    write_page_column(ui, "Updates", |ui| {
+    write_page_column(ui, "Updates", PAGE_COLUMN_MAX_WIDTH, |ui| {
         write_update_status(ui, update);
         if let Some(changelog) = &update.changelog {
             write_release_notes(ui, changelog, ReleaseVersion::parse(APP_VERSION));
@@ -1764,14 +1887,19 @@ fn format_install_label(is_installing: bool) -> &'static str {
     if is_installing { "Installing..." } else { "Install" }
 }
 
-fn write_page_column(ui: &mut Ui<&mut LayoutSolver>, title: &str, content: impl FnOnce(&mut Ui<&mut LayoutSolver>)) {
+fn write_page_column<'p>(
+    ui: &mut Ui<'p, &mut LayoutSolver>,
+    title: &str,
+    max_w: u16,
+    content: impl FnOnce(&mut Ui<'p, &mut LayoutSolver>),
+) {
     let palette = ui.palette;
     let page = Style::new()
         .scroll_y()
         .center_cross()
         .pad_xy(PAGE_PADDING, PAGE_PADDING_Y)
         .bg(palette.surface);
-    let column = Style::new().expand_w().gap(SECTION_GAP).max_w(PAGE_COLUMN_MAX_WIDTH);
+    let column = Style::new().expand_w().gap(SECTION_GAP).max_w(max_w);
     ui.container(page, |ui| {
         ui.container(column, |ui| {
             ui.text(Style::new().font_size(TITLE_FONT_PX), title);
@@ -1785,22 +1913,32 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
     write_section(ui, "Appearance", |ui| {
         write_setting(ui, styles, "Theme", &["Apps keep their own colors"], |ui| {
             for (card, theme) in (0..).zip(THEMES.iter().chain(&settings.file_themes)) {
-                write_theme_card(ui, card, theme, values);
+                let is_picked = is_selected_setting(SettingsAction::SetTheme(theme.id), values);
+                write_theme_card(ui, item_id(THEME_CARD_ID_NAME, card), theme, is_picked);
             }
             let refusal_style = Style::new().wrap().expand_w().text_color(ui.palette.danger);
             for refusal in &settings.refused_themes {
                 ui.text(refusal_style, refusal.as_str());
             }
         });
+        write_separator(ui);
+        write_setting(
+            ui,
+            styles,
+            "Theme editor",
+            &["Colors of a theme or of a palette for an app"],
+            |ui| {
+                ui.button(OPEN_THEME_EDITOR, "Open", Variant::Secondary);
+            },
+        );
     });
 }
 
 // A card shows the page, the panel, the button, the link and the text of `theme`
-fn write_theme_card(ui: &mut Ui<&mut LayoutSolver>, card: u32, theme: &'static Theme, values: &Settings) {
+fn write_theme_card(ui: &mut Ui<&mut LayoutSolver>, id: u64, theme: &Theme, is_picked: bool) {
     let palette = ui.palette;
-    let is_picked = is_selected_setting(SettingsAction::SetTheme(theme.id), values);
     let border = if is_picked { palette.accent } else { palette.border };
-    let style = (ui.style_button(item_id(THEME_CARD_ID_NAME, card), Variant::Secondary))
+    let style = (ui.style_button(id, Variant::Secondary))
         .col()
         .w(THEME_CARD_WIDTH)
         .h(THEME_CARD_HEIGHT)
@@ -1821,6 +1959,162 @@ fn write_theme_card(ui: &mut Ui<&mut LayoutSolver>, card: u32, theme: &'static T
             }
         });
     });
+}
+
+fn list_draft_starts(settings: &SettingsState) -> impl Iterator<Item = &'static Theme> {
+    (THEMES.iter().copied().chain(&GRAY_VARIATIONS)).chain(settings.file_themes.iter().copied())
+}
+
+fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction> {
+    let draft = settings.theme_draft.as_ref();
+    let is_for_nak = draft.is_none_or(|draft| draft.is_for_nak);
+    if let Some(slot) = item_index(id, DRAFT_ROW_ID_NAME) {
+        let slot = slot as usize;
+        return (slot != draft.map_or(0, |draft| draft.picked)).then_some(SettingsAction::PickDraftColor(slot));
+    }
+    if let Some(card) = item_index(id, DRAFT_START_ID_NAME) {
+        return list_draft_starts(settings)
+            .nth(card as usize)
+            .map(SettingsAction::StartDraft);
+    }
+    match id {
+        DRAFT_FOR_NAK => (!is_for_nak).then_some(SettingsAction::SetDraftForNak(true)),
+        DRAFT_FOR_APP => is_for_nak.then_some(SettingsAction::SetDraftForNak(false)),
+        DRAFT_ON_WINDOW => Some(SettingsAction::ToggleDraftOnWindow),
+        _ => None,
+    }
+}
+
+fn write_draft_row(
+    ui: &mut Ui<&mut LayoutSolver>,
+    slot: usize,
+    key: &str,
+    rgba: u32,
+    is_picked: bool,
+    typed: Option<&str>,
+) {
+    let palette = ui.palette;
+    let border = if is_picked { palette.accent } else { 0 };
+    let row = Style::new()
+        .row()
+        .center_cross()
+        .expand_w()
+        .gap(CONTROL_GAP)
+        .pad(DRAFT_ROW_PADDING)
+        .radius(DRAFT_ROW_RADIUS)
+        .border(border, THEME_CARD_BORDER)
+        .id(item_id(DRAFT_ROW_ID_NAME, slot as u32))
+        .takes_pointer()
+        .selected(is_picked);
+    ui.container(row, |ui| {
+        ui.text(Style::new().mono().expand_w().ellipsis(), key);
+        let swatch = Style::new()
+            .w(DRAFT_SWATCH_SIZE)
+            .h(DRAFT_SWATCH_SIZE)
+            .radius(THEME_SWATCH_RADIUS)
+            .id(item_id(DRAFT_SWATCH_ID_NAME, slot as u32));
+        ui.element(swatch.bg(rgba).border(palette.border, 1));
+        let color = format_color(rgba);
+        let is_wrong = typed.is_some_and(|text| parse_typed_color(key, text).is_none());
+        let field = (ui.style_text_field(item_id(DRAFT_FIELD_ID_NAME, slot as u32)))
+            .w(DRAFT_FIELD_WIDTH)
+            .mono()
+            .border(if is_wrong { palette.danger } else { palette.border }, 1);
+        ui.host_text_field(
+            field.max_w(DRAFT_FIELD_WIDTH),
+            typed.unwrap_or(&color),
+            DRAFT_FIELD_CAPACITY,
+            "",
+        );
+    });
+}
+
+fn format_color(rgba: u32) -> String {
+    if rgba & 0xFF == 0xFF {
+        format!("#{:06X}", rgba >> 8)
+    } else {
+        format!("#{rgba:08X}")
+    }
+}
+
+// @INVARIANT The pane draws with the palette of the theme under edit and gives the page its palette back, so the rest
+// of the page keeps the theme of nak. Its ids have no action, so a click in it changes no state
+fn write_theme_preview<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, theme: &'p Theme) {
+    let page_palette = ui.palette;
+    let palette = &theme.palette;
+    ui.palette = palette;
+    let pane = Style::new()
+        .expand_w()
+        .gap(ROW_GAP)
+        .pad(COLUMN_GAP)
+        .radius(CARD_RADIUS)
+        .bg(palette.bg)
+        .border(page_palette.surface_hover, 1)
+        .id(DRAFT_PANE);
+    ui.container(pane, |ui| {
+        let bar = Style::new()
+            .row()
+            .expand_w()
+            .gap(KEY_LINE_GAP)
+            .pad(KEY_LINE_GAP)
+            .bg(theme.bar);
+        ui.container(bar.wrap().id(DRAFT_PANE_TABS), |ui| {
+            let [tab, close] = [0, 1].map(|part| item_id(DRAFT_PANE_ID_NAME, part));
+            ui.tab(tab, close, "Active tab", DRAFT_TAB_WIDTH, Some(theme.active_tab), None);
+            let [tab, close] = [2, 3].map(|part| item_id(DRAFT_PANE_ID_NAME, part));
+            ui.tab(tab, close, "Other tab", DRAFT_TAB_WIDTH, None, None);
+        });
+        ui.container(bar, |ui| {
+            let address = Style::new()
+                .expand_w()
+                .pad_xy(ROW_GAP, KEY_LINE_GAP)
+                .radius(DRAFT_ROW_RADIUS)
+                .bg(theme.address_field);
+            ui.text(address, "nak://example.org");
+        });
+        for (tone, label) in DRAFT_PANE_TONES {
+            ui.banner(tone, label, |_| {});
+        }
+        ui.text(
+            Style::new().font_size(HEADING_FONT_PX).text_color(palette.accent),
+            "Title",
+        );
+        ui.text(Style::new(), "Text of a page");
+        ui.text(ui.style_text_muted(), "Muted text");
+        ui.link(DRAFT_PANE_LINK, Style::new(), "Link");
+        ui.row(Style::new().wrap().center_cross().gap(CONTROL_GAP), |ui| {
+            ui.button(item_id(DRAFT_PANE_ID_NAME, 5), "Primary", Variant::Primary);
+            ui.button(item_id(DRAFT_PANE_ID_NAME, 6), "Secondary", Variant::Secondary);
+            ui.button(item_id(DRAFT_PANE_ID_NAME, 7), "Ghost", Variant::Ghost);
+        });
+        ui.row(Style::new().wrap().center_cross().gap(COLUMN_GAP), |ui| {
+            ui.toggle(item_id(DRAFT_PANE_ID_NAME, 8), "On", true);
+            ui.toggle(item_id(DRAFT_PANE_ID_NAME, 9), "Off", false);
+            ui.checkbox(item_id(DRAFT_PANE_ID_NAME, 10), "Checked", true);
+        });
+        ui.text(ui.style_text_field(0).max_w(DRAFT_COLUMN_WIDTH), "Text field");
+        ui.row(Style::new().wrap().center_cross().gap(CONTROL_GAP), |ui| {
+            for (tone, label) in DRAFT_PANE_TONES {
+                ui.badge(label, tone);
+            }
+        });
+        ui.progress_bar(DRAFT_PROGRESS_PERMILLE, Tone::Info);
+        ui.container(ui.style_panel().expand_w(), |ui| {
+            ui.text(Style::new(), "Card");
+            ui.separator();
+            ui.text(ui.style_text_muted(), "A line under a separator");
+        });
+        ui.row(Style::new().wrap().center_cross().gap(COLUMN_GAP), |ui| {
+            let selected = Style::new().pad_xy(KEY_LINE_GAP, KEY_DOT_GAP).bg(theme.selection);
+            ui.text(selected, "Selected text");
+            let ring = Style::new()
+                .pad(KEY_LINE_GAP)
+                .radius(CARD_RADIUS)
+                .border(theme.focus_ring, THEME_CARD_BORDER);
+            ui.container(ring, |ui| ui.text(Style::new(), "Focus ring"));
+        });
+    });
+    ui.palette = page_palette;
 }
 
 fn write_scroll_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {

@@ -37,7 +37,7 @@ use crate::net::{CallResult, Fetched, FetchedApp, LoadError, LoadTimings, Publis
 use crate::os::clipboard::take_copied_text;
 use crate::os::files::{FolderOwner, take_opened_urls};
 use crate::os::fonts::{FaceStyle, SystemFont};
-use crate::pages::pick_key_colors;
+use crate::pages::{OPEN_KEYBOARD_SHORTCUTS, pick_key_colors};
 use crate::pins::tests::{KEY_A, PINNED_SECS, build_memory_pins, build_test_image, open_store, record};
 use crate::pins::{KeyStatus, PINS_FILE_NAME, SameKey};
 use crate::pipeline::{build_guests, filter_primitives, find_sticky_bar, read_guest_elf};
@@ -13666,13 +13666,17 @@ fn replace_focused_text(shell: &mut Shell, text: &str) {
     });
 }
 
-fn click_part(shell: &mut Shell, id: u64, [across, down]: [i32; 2]) {
+fn click_part(shell: &mut Shell, id: u64, place: [i32; 2]) {
+    move_into_part(shell, id, place);
+    press_left(shell);
+    release_left(shell);
+}
+
+fn move_into_part(shell: &mut Shell, id: u64, [across, down]: [i32; 2]) {
     let field = find_slider_track(shell, id);
     let x = field.min_x + (field.max_x - field.min_x) * across / 1000;
     let y = field.min_y + (field.max_y - field.min_y) * down / 1000;
     shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
-    press_left(shell);
-    release_left(shell);
 }
 
 fn press_part(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64, place: [i32; 2]) {

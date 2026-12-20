@@ -42,7 +42,7 @@ use crate::os::clipboard::{read_clipboard, write_clipboard};
 use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
-    HostPage, OPEN_KEYBOARD_SHORTCUTS, PinFailureAction, SEARCH_ENGINE_ROW, find_pin_failure_action,
+    HostPage, PinFailureAction, SEARCH_ENGINE_ROW, find_draft_field, find_opened_page, find_pin_failure_action,
     find_settings_action, find_zoom_at_permille, is_search_url_field, is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
@@ -536,6 +536,7 @@ impl Shell {
     pub fn refresh_settings(&mut self) -> bool {
         let views = || self.tabs.iter().flat_map(|tab| &tab.views);
         let has_settings_page = views().any(View::is_settings_page);
+        let lists_themes = has_settings_page || views().any(View::is_themes_page);
         let shows_registration = has_settings_page || (self.has_presented && views().any(View::is_home_page));
         let has_followed_move = self.settings.follow_moved_data_dir();
         if has_followed_move {
@@ -543,7 +544,7 @@ impl Shell {
         }
         let has_read_file = self.settings.read_changed_file() || has_followed_move;
         let has_new_reports = has_settings_page && self.settings.scan_crash_reports();
-        let has_new_themes = has_settings_page && !has_read_file && self.settings.scan_theme_files();
+        let has_new_themes = lists_themes && !has_read_file && self.settings.scan_theme_files();
         let has_new_system_state = shows_registration && self.settings.refresh_system();
         let has_started_updates = self.start_updates();
         let has_new_update_state = self.updater.refresh(read_unix_secs());
@@ -887,6 +888,9 @@ impl Shell {
         }
         if self.settings.search_draft.is_some() {
             self.settle_search_draft();
+        }
+        if self.settings.theme_draft.is_some() {
+            self.end_stray_theme_draft();
         }
         self.refresh_utc_offset();
         self.frame_started = Instant::now();
@@ -2111,14 +2115,16 @@ impl Shell {
         let view = self.view(index);
         let view_scale = calculate_view_scale(view, self.display_scale_permille, default_zoom_pct);
         self.view_mut(index).set_scale(view_scale);
-        if self.view(index).is_settings_page() {
+        let view = self.view(index);
+        let lists_themes = view.is_settings_page() || view.is_themes_page();
+        if view.is_settings_page() {
             self.settings.scan_crash_reports();
             self.settings.refresh_system();
-            if self.settings.scan_theme_files() {
-                self.rebuild_from_settings();
-            }
-        } else if self.has_presented && self.view(index).is_home_page() {
+        } else if self.has_presented && view.is_home_page() {
             self.settings.refresh_system();
+        }
+        if lists_themes && self.settings.scan_theme_files() {
+            self.rebuild_from_settings();
         }
         self.body_rect = calculate_body_rect(window_w, window_h, self.bar_height(), self.scale_permille());
         let view_rect = self.calculate_view_rects()[index];
@@ -3740,8 +3746,8 @@ impl Shell {
                 self.apply_settings_action(index, action, window_w, window_h);
                 return;
             }
-            if clicked_id == OPEN_KEYBOARD_SHORTCUTS && self.view(index).is_host_page() {
-                self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h);
+            if let Some(page) = find_opened_page(clicked_id).filter(|_| self.view(index).is_host_page()) {
+                self.open_tab(Ok(View::from_page(page)), window_w, window_h);
                 return;
             }
             if self.view(index).find_pin_failure().is_some()
@@ -3828,9 +3834,8 @@ impl Shell {
     fn focus_pressed_field(&mut self, index: usize, id: u64) {
         self.focus_field(index, 0);
         self.solve_view_hit_test(index);
-        self.view_mut(index).focus_field(id);
         // The page that hides the placeholder of the pressed field solves before the caret is placed in it
-        if self.rebuild_host_page(index) {
+        if self.move_field_focus(index, id) {
             self.solve_view_hit_test(index);
         }
         if self.view(index).input.field_edit.is_some() {
@@ -3950,11 +3955,15 @@ impl Shell {
 
     fn end_drag(&mut self) -> bool {
         match &mut self.mode {
-            Mode::Dragging(_) => {
+            Mode::Dragging(drag) => {
+                let is_value_drag = matches!(drag, Drag::Value { .. });
                 self.mode = Mode::Idle;
                 // A drag on a zoom slider that ends without a release leaves the zoom as it was
                 if self.settings.dragged_zoom.take().is_some() {
                     self.build_pages();
+                }
+                if is_value_drag {
+                    self.settle_theme_draft();
                 }
                 true
             }
@@ -4039,7 +4048,11 @@ impl Shell {
             }
             _ => rgba & !0xFF | ((u32::from(across.min(MAX_PERMILLE)) * 255 + 500) / 1000),
         };
-        if changed != rgba {
+        // A page has no event queue, so the color of the picker of the Themes page goes into the theme under edit
+        if changed != rgba && self.view(view_index).is_themes_page() {
+            self.settings.set_draft_color(changed);
+            self.build_pages();
+        } else if changed != rgba {
             self.send_value(view_index, id, changed);
         }
         changed != rgba || color != shown
@@ -4050,7 +4063,9 @@ impl Shell {
         let picker = self.find_picker_color(view_index, element_id, block);
         let place = find_place(picker.shown, picker.rgba, picker.part);
         let place = [0, 1].map(|axis| place[axis].saturating_add_signed(steps[axis]).min(MAX_PERMILLE));
-        Some(self.set_color_place(view_index, picker, place))
+        let has_moved = self.set_color_place(view_index, picker, place);
+        self.settle_theme_draft();
+        Some(has_moved)
     }
 
     fn apply_dragged_zoom(&mut self) -> bool {
@@ -5401,6 +5416,13 @@ impl Shell {
         self.wheel_latch = None;
         // The shell keeps the trigger a press made quiet, as the tab under the pointer that switched the tabs
         self.shell_tooltips.silence();
+        // A Themes page of another tab can move the pick, so a color field of this tab does not keep the focus on a row
+        // that is no longer the picked one
+        for index in 0..self.tab().views.len() {
+            if self.view(index).is_themes_page() {
+                self.focus_field(index, 0);
+            }
+        }
         for view in &mut self.tab_mut().views {
             view.finish_glides();
             view.input.tooltips.clear();
@@ -5564,13 +5586,24 @@ impl Shell {
             return false;
         }
         self.flush_field_input(index);
-        self.view_mut(index).focus_field(id);
-        self.rebuild_host_page(index);
+        self.move_field_focus(index, id);
         if id != 0 {
             self.release_held_keys();
         }
         self.settle_search_draft();
         true
+    }
+
+    // @INVARIANT Every path that gives a field of a View the focus ends here, so the focus of a color field of the Themes
+    // page picks its row in every View that shows that page. Returns whether the View holds a page of the Host
+    fn move_field_focus(&mut self, index: usize, id: u64) -> bool {
+        let has_new_draft_row =
+            self.view(index).is_themes_page() && self.settings.focus_draft_field(find_draft_field(id));
+        self.view_mut(index).focus_field(id);
+        if has_new_draft_row {
+            self.build_pages();
+        }
+        has_new_draft_row || self.rebuild_host_page(index)
     }
 
     // A page of the Host is built again with the field that has the focus now, so the placeholder of an empty field shows
@@ -5627,12 +5660,18 @@ impl Shell {
         is_handled
     }
 
-    // The filter of a catalog takes every edit, and the field of the search app keeps its text as a draft until the field
-    // loses the focus or takes Enter
+    // The filter of a catalog takes every edit, the field of the search app keeps its text as a draft until the field
+    // loses the focus or takes Enter, and a color field of the Themes page gives every text to the theme under edit
     fn set_host_field(&mut self, index: usize, text: String) {
-        if self.view(index).is_settings_page() {
+        let view = self.view(index);
+        if view.is_settings_page() {
             self.settings.search_draft = Some(SearchDraft { text, refusal: None });
             self.build_pages();
+        } else if view.is_themes_page() {
+            self.settings.edit_draft_color(text);
+            if !self.follow_draft_theme() {
+                self.build_pages();
+            }
         } else {
             self.view_mut(index).set_catalog_filter(&text);
         }
@@ -5653,6 +5692,40 @@ impl Shell {
         if !(self.tabs.iter().flat_map(|tab| &tab.views)).any(View::is_settings_page) {
             self.settings.search_draft = None;
         }
+    }
+
+    // @INVARIANT The whole window shows the theme under edit, and a row shows a typed text, only while a View shows the
+    // Themes page, so a closed editor tab leaves neither behind
+    fn end_stray_theme_draft(&mut self) {
+        if (self.tabs.iter().flat_map(|tab| &tab.views)).any(View::is_themes_page) {
+            return;
+        }
+        if let Some(draft) = &mut self.settings.theme_draft {
+            draft.typed = None;
+        }
+        self.hide_theme_draft();
+    }
+
+    fn hide_theme_draft(&mut self) -> bool {
+        let was_on_window = self.settings.hide_draft();
+        if was_on_window {
+            self.rebuild_from_settings();
+        }
+        was_on_window
+    }
+
+    // The whole window takes the colors of the theme under edit when an edit ends, a drag at its release
+    fn settle_theme_draft(&mut self) {
+        self.settings.settle_draft();
+        self.follow_draft_theme();
+    }
+
+    fn follow_draft_theme(&mut self) -> bool {
+        let has_new_theme = !ptr::eq(self.settings.theme(), self.shell_solver.theme());
+        if has_new_theme {
+            self.rebuild_from_settings();
+        }
+        has_new_theme
     }
 
     fn apply_field_key(&mut self, key: &Key, is_shortcut: bool) -> bool {
@@ -5896,8 +5969,8 @@ impl Shell {
             self.apply_settings_action(index, action, window_w, window_h);
             return true;
         }
-        if id == OPEN_KEYBOARD_SHORTCUTS && view.is_host_page() {
-            self.open_tab(Ok(View::from_page(HostPage::Shortcuts)), window_w, window_h);
+        if let Some(page) = find_opened_page(id).filter(|_| view.is_host_page()) {
+            self.open_tab(Ok(View::from_page(page)), window_w, window_h);
             return true;
         }
         if view.is_settings_page() {
@@ -6256,7 +6329,11 @@ impl Shell {
 
     fn apply_escape(&mut self) -> bool {
         if self.open_popover.is_none() && self.address_edit().is_none() {
-            return self.dismiss_innermost_layer();
+            // A focused field takes Esc for its blur and an app takes it as a key, so only a page of nak with no field
+            // in edit gives Esc to the theme under edit
+            let view = self.active_view();
+            let hides_draft = view.is_host_page() && view.input.field_edit.is_none();
+            return self.dismiss_innermost_layer() || hides_draft && self.hide_theme_draft();
         }
         if matches!(self.open_popover, Some(ShellPopover::Context(_))) {
             return self.close_popover();

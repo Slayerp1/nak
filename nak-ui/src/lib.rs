@@ -997,6 +997,23 @@ impl<'p, S: ElementSink> Ui<'p, S> {
         }
     }
 
+    /// Host-only square, hue strip, and optional alpha strip of a color picker, without its swatch and hex field.
+    /// The parts use ids `id`, `id + 1`, and `id + 2`, and the page supplies the updated `rgba` on its next frame.
+    pub fn host_color_surface(&mut self, id: u64, rgba: u32, has_alpha: bool)
+    where
+        S: HostSink,
+    {
+        // @PERF The three calls are written out here too. With one function for both, the code of `color_picker` in an
+        // app changed
+        self.container(Style::new().expand_w().gap(COLOR_PART_GAP), |ui| {
+            ui.emit_color_part(id, rgba, COLOR_FIELD_SQUARE);
+            ui.emit_color_part(id, rgba, COLOR_FIELD_HUE);
+            if has_alpha {
+                ui.emit_color_part(id, rgba, COLOR_FIELD_ALPHA);
+            }
+        });
+    }
+
     /// Emits a container like `container` whose lengths, offset and paint are device pixels the Host took from a box it
     /// solved, which the Host draws as written at every scale. The elements `children` emits are logical pixels.
     pub fn device_px_container(&mut self, style: impl IntoStyle, children: impl FnOnce(&mut Self))

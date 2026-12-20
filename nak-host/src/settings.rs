@@ -20,7 +20,8 @@ use crate::os::install::{InstallChoices, InstallRequest, Installation, read_inst
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
 use crate::theme::{
-    MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, THEME_FILE_SUFFIX, THEMES, Theme, parse_theme_file,
+    MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, PALETTE_SLOTS, THEME_FILE_SUFFIX, THEMES, Theme,
+    keep_theme, parse_theme_file, parse_typed_color,
 };
 use crate::update::UpdateStatus;
 
@@ -162,6 +163,10 @@ pub enum SettingsAction {
     ToggleTabDots,
     /// The id of a theme of `THEMES` or of a theme file.
     SetTheme(&'static str),
+    PickDraftColor(usize),
+    StartDraft(&'static Theme),
+    SetDraftForNak(bool),
+    ToggleDraftOnWindow,
     Register,
     Unregister,
     Install,
@@ -189,6 +194,20 @@ pub enum SettingsAction {
 pub struct SearchDraft {
     pub text: String,
     pub refusal: Option<String>,
+}
+
+/// The theme under edit on the Themes page, a copy of the theme of nak made at the first edit.
+#[rustfmt::skip]
+pub struct ThemeDraft {
+    pub theme      : Theme,
+    /// The row the picker edits, an index of `Theme::list_colors`.
+    pub picked     : usize,
+    /// When `false`, the editor shows only the 17 app palette colors and derives the five colors of nak from them.
+    pub is_for_nak : bool,
+    /// The kept value the whole window shows, or `None` while the window shows the picked theme.
+    pub on_window  : Option<&'static Theme>,
+    /// The text as typed in the field of the picked row while that field has the focus, which may be no color.
+    pub typed      : Option<String>,
 }
 
 #[rustfmt::skip]
@@ -241,6 +260,7 @@ pub struct SettingsState {
     /// The zoom a drag on a zoom slider of the settings page shows until the release applies it.
     pub dragged_zoom    : Option<SettingsAction>,
     pub search_draft    : Option<SearchDraft>,
+    pub theme_draft     : Option<ThemeDraft>,
 
     pub data_dir        : Option<DataDir>,
     pub move_target     : Option<DataDir>,
@@ -272,6 +292,18 @@ pub struct SettingsState {
     invalid_values : Option<String>,
 }
 
+impl ThemeDraft {
+    // The palette of an app has no row for the five colors of nak, so they follow their slots and the pick leaves them
+    fn follow_mode(&mut self) {
+        if !self.is_for_nak {
+            self.theme.follow_palette();
+            if self.picked >= PALETTE_SLOTS {
+                self.picked = 0;
+            }
+        }
+    }
+}
+
 impl SettingsState {
     pub fn read(os_defaults: Settings, data_dir: Option<DataDir>) -> Self {
         let mut state = Self {
@@ -284,9 +316,10 @@ impl SettingsState {
         state
     }
 
-    /// The theme nak draws with, the picked one or Slate.
+    /// The theme nak draws with, the draft on the window, else the picked one, else Slate.
     pub fn theme(&self) -> &'static Theme {
-        self.values.theme.unwrap_or_default()
+        let draft = self.theme_draft.as_ref().and_then(|draft| draft.on_window);
+        draft.or(self.values.theme).unwrap_or_default()
     }
 
     pub fn apply_action(&mut self, action: SettingsAction) {
@@ -313,7 +346,40 @@ impl SettingsState {
                 self.write_key(CLOSE_LAST_VIEW_KEY, HOME_ON_EVERY_TAB);
             }
             SettingsAction::NeverShowHome => self.write_key(CLOSE_LAST_VIEW_KEY, CLOSE),
-            SettingsAction::SetTheme(id) => self.write_key(THEME_KEY, id),
+            SettingsAction::SetTheme(id) => {
+                self.hide_draft();
+                self.write_key(THEME_KEY, id);
+            }
+            SettingsAction::PickDraftColor(slot) => {
+                let draft = self.start_draft();
+                draft.picked = slot;
+                draft.typed = None;
+            }
+            SettingsAction::StartDraft(start) => {
+                let draft = self.start_draft();
+                draft.theme = Theme {
+                    id: "",
+                    name: "",
+                    ..*start
+                };
+                draft.typed = None;
+                draft.follow_mode();
+                self.settle_draft();
+            }
+            SettingsAction::SetDraftForNak(is_for_nak) => {
+                let draft = self.start_draft();
+                draft.is_for_nak = is_for_nak;
+                draft.typed = None;
+                draft.follow_mode();
+                self.settle_draft();
+            }
+            SettingsAction::ToggleDraftOnWindow => {
+                self.start_draft();
+                if let Some(draft) = &mut self.theme_draft {
+                    let keep = || keep_theme("", "", draft.theme, &mut self.kept_themes);
+                    draft.on_window = draft.on_window.is_none().then(keep);
+                }
+            }
             SettingsAction::AutoHideAddressBar => self.write_key(ADDRESS_BAR_KEY, AUTO_HIDE),
             SettingsAction::AlwaysShowAddressBar => self.write_key(ADDRESS_BAR_KEY, ALWAYS),
             SettingsAction::FetchSymbolsOnFault => self.write_key(SYMBOL_FETCH_KEY, ON_FAULT),
@@ -376,6 +442,7 @@ impl SettingsState {
             }
             SettingsAction::ResetToDefaults => {
                 self.search_draft = None;
+                self.hide_draft();
                 self.write_keys(&KNOWN_KEYS.map(|key| KeyChange { key, value: None }));
             }
             SettingsAction::ToggleCheckUpdates => {
@@ -442,6 +509,51 @@ impl SettingsState {
             }
             _ => {}
         }
+    }
+
+    /// Updates the picked color in the draft. The whole window takes the color when `settle_draft` runs.
+    pub fn set_draft_color(&mut self, rgba: u32) {
+        let draft = self.start_draft();
+        draft.typed = None;
+        draft.theme.set_color(draft.picked, rgba);
+        draft.follow_mode();
+    }
+
+    pub fn edit_draft_color(&mut self, text: String) {
+        let draft = self.start_draft();
+        let key = draft.theme.list_colors().get(draft.picked).map_or("", |&(key, _)| key);
+        if let Some(rgba) = parse_typed_color(key, &text) {
+            draft.theme.set_color(draft.picked, rgba);
+            draft.follow_mode();
+        }
+        draft.typed = Some(text);
+        self.settle_draft();
+    }
+
+    /// `slot` is the row of the field that took the focus, `None` for no field. Returns whether the Themes page changed.
+    pub fn focus_draft_field(&mut self, slot: Option<usize>) -> bool {
+        if slot.is_none() && self.theme_draft.is_none() {
+            return false;
+        }
+        let draft = self.start_draft();
+        let had_text = draft.typed.take().is_some();
+        let picked = slot.unwrap_or(draft.picked);
+        let has_new_pick = picked != draft.picked;
+        draft.picked = picked;
+        had_text || has_new_pick
+    }
+
+    /// Updates the kept theme shown on the whole window when the draft is on the window.
+    pub fn settle_draft(&mut self) {
+        if let Some(draft) = &mut self.theme_draft
+            && draft.on_window.is_some()
+        {
+            draft.on_window = Some(keep_theme("", "", draft.theme, &mut self.kept_themes));
+        }
+    }
+
+    pub fn hide_draft(&mut self) -> bool {
+        (self.theme_draft.as_mut()).is_some_and(|draft| draft.on_window.take().is_some())
     }
 
     /// An empty text removes the key.
@@ -623,6 +735,21 @@ impl SettingsState {
         self.seen_file = SeenFile::Present(stamp);
         self.set_text(text);
         Ok(())
+    }
+
+    fn start_draft(&mut self) -> &mut ThemeDraft {
+        let picked_theme = self.values.theme;
+        self.theme_draft.get_or_insert_with(|| ThemeDraft {
+            theme: Theme {
+                id: "",
+                name: "",
+                ..*picked_theme.unwrap_or_default()
+            },
+            picked: 0,
+            is_for_nak: true,
+            on_window: None,
+            typed: None,
+        })
     }
 
     fn write_key(&mut self, key: &str, value: &str) {

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::fmt;
+
 use nak_abi::nak_file::is_forbidden_metadata_char;
 use nak_ui::{Palette, SELECTION_ALPHA, with_alpha};
 
@@ -13,16 +15,24 @@ pub static SLATE: Theme = Theme::new("slate", "Slate", true, Palette::SLATE);
 pub static LIGHT: Theme = Theme::new("light", "Light", false, Palette::LIGHT);
 /// The themes a person picks from in Settings, in the order of their cards.
 pub static THEMES: [&Theme; 4] = [&SLATE, &MOCHA, &GRAY, &LIGHT];
+/// The gray palettes of `nak-ui` with alternate accent colors, offered in the editor after `THEMES`.
+pub static GRAY_VARIATIONS: [Theme; 3] = [
+    Theme::new("gray_steel", "Gray Steel", true, Palette::GRAY_STEEL),
+    Theme::new("gray_teal", "Gray Teal", true, Palette::GRAY_TEAL),
+    Theme::new("gray_amber", "Gray Amber", true, Palette::GRAY_AMBER),
+];
+// @INVARIANT A page of nak stays readable under a theme file, so these four are opaque and `text` stands out from `bg`.
+// A person who picked a theme whose Settings page cannot be read has no way back inside nak
+pub const OPAQUE_KEYS: [&str; 4] = ["bg", "card", "surface", "text"];
+pub const PALETTE_SLOTS: usize = 17;
+pub const THEME_SLOTS: usize = PALETTE_SLOTS + NAK_COLORS;
 static MOCHA: Theme = Theme::new("mocha", "Mocha", true, Palette::MOCHA);
 static GRAY: Theme = Theme::new("gray", "Gray", true, Palette::GRAY);
 const NAME_KEY: &str = "name";
 const MAX_NAME_BYTES: usize = 64;
-const PALETTE_SLOTS: usize = 17;
 const NAK_COLORS: usize = 5;
 const CHANNEL_MAX: u32 = 255;
-// @INVARIANT A page of nak stays readable under a theme file, so these four are opaque and `text` stands out from `bg`.
-// A person who picked a theme whose Settings page cannot be read has no way back inside nak
-const OPAQUE_KEYS: [&str; 4] = ["bg", "card", "surface", "text"];
+const OPAQUE_TEXT_LEN: usize = "#RRGGBB".len();
 const MIN_TEXT_CONTRAST: f32 = 3.0;
 
 /// The colors of nak, which a person picks in Settings. An app keeps the colors of its palette.
@@ -46,6 +56,23 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Each color with its key of a theme file, the 17 of the palette first.
+    pub fn list_colors(&self) -> [(&'static str, u32); THEME_SLOTS] {
+        theme_slots(&mut self.clone()).map(|(key, color)| (key, *color))
+    }
+
+    /// Writes the color at `slot` (an index into `list_colors`) and updates `is_dark` from `bg`.
+    pub fn set_color(&mut self, slot: usize, rgba: u32) {
+        if let Some((_, color)) = theme_slots(self).into_iter().nth(slot) {
+            *color = rgba;
+        }
+        self.is_dark = is_dark_fill(self.palette.bg);
+    }
+
+    pub fn follow_palette(&mut self) {
+        *self = Self::new(self.id, self.name, self.is_dark, self.palette);
+    }
+
     // The colors that only nak has start from the slots of the palette that the shell read before it had themes
     const fn new(id: &'static str, name: &'static str, is_dark: bool, palette: Palette) -> Self {
         Self {
@@ -59,6 +86,15 @@ impl Theme {
             focus_ring: palette.accent,
             palette,
         }
+    }
+}
+
+impl fmt::Debug for Theme {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (formatter.debug_struct("Theme"))
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
     }
 }
 
@@ -101,18 +137,23 @@ pub fn parse_theme_file(id: &str, text: &str, kept: &mut Vec<&'static Theme>) ->
     if calculate_contrast(theme.palette.text, theme.palette.bg) < MIN_TEXT_CONTRAST {
         return Err(format!("text contrast against bg is below {MIN_TEXT_CONTRAST} to 1"));
     }
-    let [red, green, blue, _] = theme.palette.bg.to_be_bytes().map(u32::from);
-    theme = Theme::new("", "", 2 * (red + green + blue) < 3 * CHANNEL_MAX, theme.palette);
+    theme = Theme::new("", "", is_dark_fill(theme.palette.bg), theme.palette);
     read_slots(&mut theme, false)?;
-    if let Some(&equal) = kept.iter().find(|equal| {
+    Ok(keep_theme(id, name, theme, kept))
+}
+
+/// Returns an equal entry already in `kept`, or leaks and stores `theme` so its address stays stable.
+pub fn keep_theme(id: &str, name: &str, theme: Theme, kept: &mut Vec<&'static Theme>) -> &'static Theme {
+    let is_equal = |equal: &&&'static Theme| {
         let named = Theme {
             id: equal.id,
             name: equal.name,
             ..theme
         };
         equal.id == id && equal.name == name && named == ***equal
-    }) {
-        return Ok(equal);
+    };
+    if let Some(&equal) = kept.iter().find(is_equal) {
+        return equal;
     }
     let theme: &'static Theme = Box::leak(Box::new(Theme {
         id: String::leak(id.to_owned()),
@@ -120,11 +161,17 @@ pub fn parse_theme_file(id: &str, text: &str, kept: &mut Vec<&'static Theme>) ->
         ..theme
     }));
     kept.push(theme);
-    Ok(theme)
+    theme
+}
+
+/// Parses `#RRGGBB` for keys in `OPAQUE_KEYS`, and `#RRGGBB` or `#RRGGBBAA` for all other keys.
+pub fn parse_typed_color(key: &str, text: &str) -> Option<u32> {
+    let takes_alpha = !OPAQUE_KEYS.contains(&key);
+    parse_color(text).filter(|_| takes_alpha || text.len() == OPAQUE_TEXT_LEN)
 }
 
 // Each color paired with its theme file key, palette slots first in field order
-fn theme_slots(theme: &mut Theme) -> [(&'static str, &mut u32); PALETTE_SLOTS + NAK_COLORS] {
+fn theme_slots(theme: &mut Theme) -> [(&'static str, &mut u32); THEME_SLOTS] {
     let Theme {
         id: _,
         name: _,
@@ -196,6 +243,11 @@ fn parse_color(value: &str) -> Option<u32> {
         8 => Some(rgba),
         _ => None,
     }
+}
+
+const fn is_dark_fill(bg: u32) -> bool {
+    let [red, green, blue, _] = bg.to_be_bytes();
+    2 * (red as u32 + green as u32 + blue as u32) < 3 * CHANNEL_MAX
 }
 
 #[cfg(test)]

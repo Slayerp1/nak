@@ -1,3 +1,35 @@
+## Unreleased
+
+### Added
+
+- Built-in Markdown viewer for `.md` and `.markdown` files with HTML tags, tables, sticky table headers, headings, links, inline pictures, and automatic refresh when files on disk change (`nak` also appears under Open with on Windows and Linux)
+- Folders of Markdown pages open in the viewer with a `SUMMARY.md` or generated sidebar menu (collapsing into a sticky drawer on narrow windows), and folder catalogs list both apps and documents
+- `nak-pack pack` turns Markdown pages and their linked assets into signed single-file sites, and `nakd` serves apps of a newer ABI so clients can tell when a newer `nak` is required
+- Paragraphs with inline links, bold, code, pictures, headings, page roles (`ui.heading`, `ui.table`, `ui.header_row`, `ui.aligned_rows`, `Style::role`, `Style::expanded`, `Style::selected`, `Style::keeps_scroll`), and physical horizontal alignment (`align_left`, `align_right`)
+- Form field labels and states: `ui.label_for`, disabled text fields with `DISABLED_ID`, read-only fields (`.read_only()`), and invalid field and select styling (`.invalid(...)`)
+- Right click and context menus for apps (`.takes_right_click()`, `ui.context_menu`, `frame.right_clicked_id()`, `frame.right_pressed_id()`, `frame.is_context_menu_open(id)`, `Shift+F10`, and `Menu`), plus built-in right-click menus for `nak` pages, the address bar, and tabs (`Ctrl+T` opens a tab beside the active one)
+- Themes for `nak` (`Slate`, `Mocha`, `Gray` and `Light`) under Appearance in Settings, custom `<data folder>/themes/<id>.theme` files, and `frame.uses_dark_mode()`, `frame.uses_high_contrast()`, and `frame.uses_reduced_motion()` on every frame
+- Host-owned color picker (`ui.color_picker(id, &mut color)` with optional `.alpha()`, `PickedColor`, and `ColorInput`) with a saturation-value square, hue strip, optional alpha strip, swatch, and hex field
+- `mines` example full-stack game with server-tracked best times and right-click flagging
+- `http://` links open in the system browser after showing the unencrypted scheme in the link preview
+- `Query::take_changed` for reacting to refreshed responses even when the payload length stays the same
+
+### Changed
+
+- `ABI_VERSION` bumped to 2 (v0.1.0 apps continue to run), and every render now runs under the same 160 M instruction limit (hot-frame throttling counts 3 consecutive frames above 31.5 M instructions within 1 second of each other)
+- `ui.slider(id, &mut permille)` and `ui.slider_steps(id, &mut index, &values)` are now owned by the Host, and `frame.find_changed_value(id)` with `EVENT_VALUE_CHANGED` replaces `frame.update_slider`, `frame.update_slider_steps` and the four `slider_*_from_*` helpers
+- `nak_ui::TextInputBuffer` adds two required methods, `as_str` and `set`, so external implementors must add them
+- App palettes are now named `Palette` with a separate `accent` and `accent_hover` color for links, `Tone::Info`, and focus rings, and apps default to `Palette::GRAY` (with `GRAY_STEEL`, `GRAY_TEAL`, `GRAY_AMBER`, `SLATE`, `MOCHA`, and `LIGHT`)
+- Shorter `nak-ui` and `nak-sdk` calls. `ui.span` is removed (text directly inside a paragraph flows), `link`, `link_to`, and `style_link` take styles consistently, `style_alt` is removed (image calls take `alt` last), `title_copy` and `read_input_text` are removed in favor of `TextSource`, `frame.committed_text`, and `frame.locale`, and `icon_text`, `option_id`, and `select_list_id` are no longer re-exported from `nak-sdk`
+- Pressing a modal backdrop emits `is_dismissed(backdrop)` like `Esc`, `PointerEvent::button` now carries the `POINTER_BUTTON_*` bitmask, and `PointerEvent::x()` and `y()` round down
+- A bare `name.md` or `name.markdown` typed in the address bar is refused with instructions to use `./name.md` or `nak://name.md`, and Reload preserves scroll offsets
+- Cut-text tooltips now render in the colors of the app
+
+### Fixed
+
+- Words that fit on a line stay on that line when a trailing space overflows, and trailing spaces are trimmed cleanly
+- Tabs render as four empty spaces and carriage returns have zero width, and Windows `\r\n` line endings behave as a single line break for layout, caret movement, selection, and copy
+
 ## v0.1.0 (2026-12-15)
 
 ### Added

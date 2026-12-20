@@ -5,8 +5,6 @@ use nak_ui::{Palette, SELECTION_ALPHA, with_alpha};
 
 use crate::settings::{find_value, split_lines};
 
-/// The value of `theme` in `settings.cfg` that follows the dark setting of the OS.
-pub const SYSTEM_ID: &str = "system";
 pub const THEME_FILE_SUFFIX: &str = ".theme";
 pub const MISNAMED_THEME_SUFFIX: &str = ".theme.txt";
 pub const MAX_THEME_FILE_BYTES: usize = 8192;
@@ -64,7 +62,8 @@ impl Theme {
     }
 }
 
-/// Slate, the theme of a solver before the Shell sets one and of the ring and the selection inside an app.
+/// Slate, the theme of nak until a person picks one, of a solver before the Shell sets one and of the ring and the
+/// selection inside an app.
 impl Default for &Theme {
     fn default() -> Self {
         &SLATE

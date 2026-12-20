@@ -54,7 +54,6 @@ use crate::scale::{
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
 use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection};
-use crate::theme::{LIGHT, SLATE};
 use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
 use crate::update::{TrustedKeys, UpdatePolicy, Updater, build_release_source, read_unix_secs};
@@ -483,14 +482,7 @@ impl Shell {
     /// Takes the environment of the user as the OS gives it, which the opening frame of every guest receives, and
     /// returns whether it changed what nak or a guest shows. A change goes to every guest with its next frame.
     pub fn update_environment(&mut self, environment: HostEnvironment) -> bool {
-        let is_dark = environment.env_flags & ENV_DARK != 0;
-        let system_theme = if is_dark { &SLATE } else { &LIGHT };
-        let has_new_system_theme = !ptr::eq(system_theme, self.settings.system_theme);
-        if has_new_system_theme {
-            self.settings.system_theme = system_theme;
-            self.build_pages_in_theme();
-        }
-        self.push_environment(environment) | has_new_system_theme
+        self.push_environment(environment)
     }
 
     /// Hides every View while the window is minimized or draws no frame, and shows the Views of the active tab again.
@@ -511,9 +503,7 @@ impl Shell {
     }
 
     pub fn set_settings(&mut self, settings: SettingsState) {
-        let system_theme = self.settings.system_theme;
         self.settings = settings;
-        self.settings.system_theme = system_theme;
         self.build_pages_in_theme();
         self.push_environment(self.environment.clone());
         self.follow_data_dir();

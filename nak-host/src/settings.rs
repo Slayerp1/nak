@@ -20,8 +20,7 @@ use crate::os::install::{InstallChoices, InstallRequest, Installation, read_inst
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
 use crate::theme::{
-    MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, SYSTEM_ID, THEME_FILE_SUFFIX, THEMES, Theme,
-    parse_theme_file,
+    MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, THEME_FILE_SUFFIX, THEMES, Theme, parse_theme_file,
 };
 use crate::update::UpdateStatus;
 
@@ -73,8 +72,8 @@ const ON_LOAD: &str = "on_load";
 const MAX_WHEEL_LINES: u32 = 10;
 const BYTES_PER_MIB: usize = 1 << 20;
 const DEFAULT_PICTURE_MEMORY_BYTES: usize = 512 << 20;
-/// `None` is `system`, the theme that follows the dark setting of the OS.
-const DEFAULT_THEME: Option<&Theme> = None;
+/// The value of `theme` an older nak wrote for the theme of the OS, read as the default theme.
+const FORMER_SYSTEM_THEME: &str = "system";
 /// The zooms an older nak wrote to settings.cfg that left `ZOOM_STEPS` on 2026-12-02, read as the nearest step.
 const FORMER_ZOOM_STEPS: [u16; 5] = [67, 75, 125, 250, 300];
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -105,7 +104,7 @@ pub struct Settings {
     /// The limit of the copies of the pictures by path of every View of a window, one of `PICTURE_MEMORY_STEPS`.
     pub picture_memory_bytes     : usize,
     pub checks_updates           : bool,
-    /// The picked theme, `None` for the one that follows the dark setting of the OS.
+    /// The picked theme, `None` for the default one.
     pub theme                    : Option<&'static Theme>,
 }
 
@@ -123,7 +122,7 @@ impl Default for Settings {
             search_url: None,
             picture_memory_bytes: DEFAULT_PICTURE_MEMORY_BYTES,
             checks_updates: true,
-            theme: DEFAULT_THEME,
+            theme: None,
         }
     }
 }
@@ -161,7 +160,7 @@ pub enum SettingsAction {
     SetUiZoom(u16),
     ToggleWheelZoom,
     ToggleTabDots,
-    /// The id of a theme of `THEMES`, or `SYSTEM_ID`.
+    /// The id of a theme of `THEMES` or of a theme file.
     SetTheme(&'static str),
     Register,
     Unregister,
@@ -258,8 +257,6 @@ pub struct SettingsState {
     pub uses_system     : bool,
     pub update          : UpdateStatus,
     pub crashes         : Option<CrashReports>,
-    /// The theme that `system` gives, which the Shell sets from the dark setting of the OS.
-    pub system_theme    : &'static Theme,
     /// The themes of the files in the themes folder at the last scan, in the order of their cards.
     pub file_themes     : Vec<&'static Theme>,
     pub refused_themes  : Vec<String>,
@@ -287,9 +284,9 @@ impl SettingsState {
         state
     }
 
-    /// The theme nak draws with, the picked one or the one of the OS.
+    /// The theme nak draws with, the picked one or Slate.
     pub fn theme(&self) -> &'static Theme {
-        self.values.theme.unwrap_or(self.system_theme)
+        self.values.theme.unwrap_or_default()
     }
 
     pub fn apply_action(&mut self, action: SettingsAction) {
@@ -531,7 +528,7 @@ impl SettingsState {
                 if id.is_empty() || !id.bytes().all(is_id_byte) {
                     return Err("file name accepts only letters, digits, - and _".to_owned());
                 }
-                if id == SYSTEM_ID || THEMES.iter().any(|theme| theme.id == id) {
+                if id == FORMER_SYSTEM_THEME || THEMES.iter().any(|theme| theme.id == id) {
                     return Err("id matches a built-in theme".to_owned());
                 }
                 if themes.iter().any(|theme| theme.id == id) {
@@ -950,7 +947,7 @@ fn apply_value(values: &mut Settings, key: &str, value: &str, file_themes: &[&'s
             values.search_url = Some(RemoteAddress::parse_search_engine(value).ok()?);
         }
         PICTURE_MEMORY_KEY => values.picture_memory_bytes = parse_picture_memory(value)?,
-        THEME_KEY if value == SYSTEM_ID => values.theme = None,
+        THEME_KEY if value == FORMER_SYSTEM_THEME => values.theme = None,
         THEME_KEY => values.theme = Some(*(THEMES.iter().chain(file_themes)).find(|theme| theme.id == value)?),
         CHECK_UPDATES_KEY => values.checks_updates = parse_choice(value, OFF, ON)?,
         _ => {}
@@ -1065,7 +1062,7 @@ pub(crate) mod tests {
         search_url: None,
         picture_memory_bytes: DEFAULT_PICTURE_MEMORY_BYTES,
         checks_updates: true,
-        theme: DEFAULT_THEME,
+        theme: None,
     };
 
     pub(crate) fn read_temp_settings(dir: &TempDir, os_defaults: Settings) -> SettingsState {
@@ -1396,6 +1393,10 @@ pub(crate) mod tests {
             state.banner().unwrap(),
             "Invalid value in settings.cfg, default used for close_last_view=sometimes, address_bar=maybe, symbol_fetch=never, theme=sepia"
         );
+
+        fs::write(&path, "theme=system\n").unwrap();
+        assert!(state.read_changed_file());
+        assert!(state.theme().id == "slate" && state.banner().is_none());
     }
 
     // Catches a move that leaves the nak-data folder beside the program, where the next start would find it first, a

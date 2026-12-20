@@ -23,7 +23,7 @@ use crate::settings::{
     CloseLastView, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, Settings, SettingsAction,
     SettingsState,
 };
-use crate::theme::{SYSTEM_ID, THEMES, Theme};
+use crate::theme::{THEMES, Theme};
 use crate::update::{InstallActivity, UpdateCard, UpdateStatus, read_history};
 use crate::view::GuestAddress;
 use nak_abi::element::DISABLED_ID;
@@ -194,7 +194,6 @@ const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
-// The card of `system` is item 0, and the card of each theme of `THEMES` follows in their order
 const THEME_CARD_ID_NAME: &str = "settings_theme";
 const THEME_CARD_WIDTH: u16 = 124;
 const THEME_CARD_HEIGHT: u16 = 72;
@@ -841,10 +840,9 @@ pub fn find_settings_action(id: u64, settings: &SettingsState) -> Option<Setting
         CHECK_FOR_UPDATES => SettingsAction::CheckForUpdates,
         INSTALL_UPDATE => SettingsAction::InstallUpdate,
         _ => match item_index(id, THEME_CARD_ID_NAME) {
-            Some(0) => SettingsAction::SetTheme(SYSTEM_ID),
             Some(card) => {
                 let mut themes = THEMES.iter().chain(&settings.file_themes);
-                SettingsAction::SetTheme(themes.nth(card as usize - 1)?.id)
+                SettingsAction::SetTheme(themes.nth(card as usize)?.id)
             }
             None => {
                 let step = PICTURE_MEMORY_CHOICES.iter().position(|&choice| choice == id)?;
@@ -869,7 +867,7 @@ pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
         SettingsAction::SetPictureMemory(bytes) => bytes == values.picture_memory_bytes,
         SettingsAction::SetDefaultZoom(zoom_pct) => zoom_pct == values.default_zoom_pct,
         SettingsAction::SetUiZoom(zoom_pct) => zoom_pct == values.ui_zoom_pct,
-        SettingsAction::SetTheme(id) => id == values.theme.map_or(SYSTEM_ID, |theme| theme.id),
+        SettingsAction::SetTheme(id) => id == values.theme.unwrap_or_default().id,
         _ => false,
     }
 }
@@ -1786,9 +1784,8 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
     let values = &settings.values;
     write_section(ui, "Appearance", |ui| {
         write_setting(ui, styles, "Theme", &["Apps keep their own colors"], |ui| {
-            write_theme_card(ui, 0, SYSTEM_ID, "System", settings.system_theme, values);
-            for (card, theme) in (1..).zip(THEMES.iter().chain(&settings.file_themes)) {
-                write_theme_card(ui, card, theme.id, theme.name, theme, values);
+            for (card, theme) in (0..).zip(THEMES.iter().chain(&settings.file_themes)) {
+                write_theme_card(ui, card, theme, values);
             }
             let refusal_style = Style::new().wrap().expand_w().text_color(ui.palette.danger);
             for refusal in &settings.refused_themes {
@@ -1798,18 +1795,10 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
     });
 }
 
-// A card shows the page, the panel, the button, the link and the text of `theme`, which for the card of `system` is
-// the theme the OS gives now
-fn write_theme_card(
-    ui: &mut Ui<&mut LayoutSolver>,
-    card: u32,
-    id: &'static str,
-    name: &str,
-    theme: &Theme,
-    values: &Settings,
-) {
+// A card shows the page, the panel, the button, the link and the text of `theme`
+fn write_theme_card(ui: &mut Ui<&mut LayoutSolver>, card: u32, theme: &'static Theme, values: &Settings) {
     let palette = ui.palette;
-    let is_picked = is_selected_setting(SettingsAction::SetTheme(id), values);
+    let is_picked = is_selected_setting(SettingsAction::SetTheme(theme.id), values);
     let border = if is_picked { palette.accent } else { palette.border };
     let style = (ui.style_button(item_id(THEME_CARD_ID_NAME, card), Variant::Secondary))
         .col()
@@ -1820,7 +1809,7 @@ fn write_theme_card(
         .border(border, THEME_CARD_BORDER)
         .selected(is_picked);
     ui.container(style, |ui| {
-        ui.text(Style::new().ellipsis(), name);
+        ui.text(Style::new().ellipsis(), theme.name);
         ui.row(Style::new().gap(THEME_SWATCH_GAP), |ui| {
             let shown = &theme.palette;
             for color in [shown.bg, shown.card, shown.primary, shown.accent, shown.text] {
@@ -2891,8 +2880,11 @@ mod tests {
             SettingsAction::ToggleTabDots,
             SettingsAction::FetchSymbolsOnLoad,
         ];
-        let themes = THEMES.map(|theme| SettingsAction::SetTheme(theme.id));
-        let expected: Vec<SettingsAction> = (themes.into_iter())
+        let picked = settings.theme().id;
+        let themes: Vec<SettingsAction> = (THEMES.iter().filter(|theme| theme.id != picked))
+            .map(|theme| SettingsAction::SetTheme(theme.id))
+            .collect();
+        let expected: Vec<SettingsAction> = (themes.iter().copied())
             .chain([SettingsAction::ToggleSmoothScroll])
             .chain(scroll_at_start)
             .chain([SettingsAction::ToggleWheelZoom])
@@ -2936,7 +2928,7 @@ mod tests {
             SettingsAction::OpenCrashReports,
             SettingsAction::OpenDataDir,
         ];
-        let expected: Vec<SettingsAction> = (themes.into_iter())
+        let expected: Vec<SettingsAction> = (themes.iter().copied())
             .chain([SettingsAction::ToggleSmoothScroll])
             .chain(scroll_at_page)
             .chain([SettingsAction::ToggleWheelZoom])

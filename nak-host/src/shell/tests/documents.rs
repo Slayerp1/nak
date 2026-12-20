@@ -5,6 +5,7 @@ use nak_abi::rotation::LOCAL_VIEWER_KEY;
 use nak_abi::wire::TRANSPORT_ERR_NO_NETWORK_ORIGIN;
 
 use super::*;
+use crate::theme::LIGHT;
 
 // Catches a document whose file is gone that leaves its text or a page without Reload, a Reload that does not read the file
 // again, a bar, a title or a key that shows the viewer, and a step Back to a file that is gone which stays on its page
@@ -330,10 +331,11 @@ fn a_bare_name_of_a_document_in_the_bar_gives_its_two_forms_and_keeps_the_text_t
     assert!(shell.tab().open_error.is_none() && shell.address_edit().is_none());
 }
 
-// Catches a viewer that draws every page in one palette, a dark setting that gives a light page, a high contrast setting
-// that brings the text closer to the page, an open page that keeps its palette at a change, and a page opened after it
+// Catches a viewer that draws every page in one palette, a dark theme of nak that gives a light page, a high contrast
+// setting that brings the text closer to the page, an open page that keeps its palette at a change, and a page opened
+// after it
 #[test]
-fn a_document_takes_the_dark_and_the_high_contrast_settings_at_its_opening_and_at_a_change() {
+fn a_document_takes_the_dark_of_the_theme_and_the_high_contrast_setting_at_its_opening_and_at_a_change() {
     let dir = TempDir::create("shell-document-palette");
     let path = dir.path.join("a.md");
     fs::write(&path, "page a").unwrap();
@@ -353,8 +355,15 @@ fn a_document_takes_the_dark_and_the_high_contrast_settings_at_its_opening_and_a
         })
     };
     let mut buffers = FrameBuffers::new();
-    let mut shells = [0, ENV_DARK, ENV_HIGH_CONTRAST, ENV_DARK | ENV_HIGH_CONTRAST].map(|env_flags| {
+    let mut shells = [
+        (true, 0),
+        (false, 0),
+        (true, ENV_HIGH_CONTRAST),
+        (false, ENV_HIGH_CONTRAST),
+    ]
+    .map(|(is_light, env_flags)| {
         let mut shell = Shell::open_local(|net| View::open_local(&path, ROOT_ROUTE, net)).unwrap();
+        shell.settings.values.theme = is_light.then_some(&LIGHT);
         shell.update_environment(with_flags(env_flags));
         shell.render_opening_frame(1280, 800);
         wait_for_text(&mut shell, &mut buffers, "page a");
@@ -367,7 +376,8 @@ fn a_document_takes_the_dark_and_the_high_contrast_settings_at_its_opening_and_a
     assert!(distance(dark_contrast) < distance(dark));
 
     let shell = &mut shells[0];
-    assert!(shell.update_environment(with_flags(ENV_DARK | ENV_HIGH_CONTRAST)));
+    shell.settings.values.theme = None;
+    assert!(shell.update_environment(with_flags(ENV_HIGH_CONTRAST)));
     buffers.draw(shell);
     wait_for_arrivals(shell);
     buffers.draw(shell);

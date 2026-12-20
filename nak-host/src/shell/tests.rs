@@ -6852,7 +6852,7 @@ fn a_hide_sends_one_hidden_frame_with_the_key_release_and_the_environment_flags_
     let context = hidden.read_guest_frame_context();
     assert_eq!(context.input_flags, FRAME_INPUT_HIDDEN);
     assert_eq!(context.scancodes_down, [0; 4]);
-    assert_eq!(context.env_flags, ENV_HIGH_CONTRAST);
+    assert_eq!(context.env_flags & ENV_HIGH_CONTRAST, ENV_HIGH_CONTRAST);
     let kinds: Vec<_> = (hidden.read_guest_events().iter())
         .map(|sent| sent.event.kind)
         .collect();

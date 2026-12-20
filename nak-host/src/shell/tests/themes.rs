@@ -114,10 +114,10 @@ fn the_lines_and_the_titles_of_nak_take_the_accent_of_a_theme_whose_buttons_have
     assert_eq!(shell.shell_solver.elements()[field].border_color, accent);
 }
 
-// Catches a dark OS that turns a picked light theme dark for nak or a document, a System card that keeps its old
-// swatches, and an app that takes the ring or the selection of nak after a page of nak in the same View
+// Catches a dark OS that turns a picked light theme dark for nak or a document, and an app that takes the ring or the
+// selection of nak after a page of nak in the same View
 #[test]
-fn a_picked_light_theme_on_a_dark_os_changes_only_the_system_card_and_leaves_the_ring_and_the_selection_of_an_app() {
+fn a_dark_os_leaves_a_picked_light_theme_for_nak_and_a_document_and_an_app_keeps_its_ring_and_selection() {
     let dir = TempDir::create("shell-theme-light");
     fs::write(dir.path.join("settings.cfg"), "theme=light\n").unwrap();
     let document = dir.path.join("a.md");
@@ -125,18 +125,11 @@ fn a_picked_light_theme_on_a_dark_os_changes_only_the_system_card_and_leaves_the
     let files = GuestFiles::write("theme_light", 1);
     fs::write(&files.paths[0], pack_guest("counter", &TEST_KEY)).unwrap();
     let mut shell = open_settings(&dir);
-    let with_flags = |env_flags| HostEnvironment {
-        env_flags,
+    let is_new = shell.update_environment(HostEnvironment {
+        env_flags: ENV_DARK,
         ..HostEnvironment::default()
-    };
-    let read_fills = |shell: &Shell| -> Vec<u32> {
-        let elements = shell.view(0).solver().elements();
-        elements.iter().map(|element| element.bg_color).collect()
-    };
-    shell.update_environment(with_flags(0));
-    let fills_on_light_os = read_fills(&shell);
-    assert!(shell.update_environment(with_flags(ENV_DARK)));
-    assert_ne!(read_fills(&shell), fills_on_light_os);
+    });
+    assert!(!is_new);
     let mut buffers = FrameBuffers::new();
     buffers.draw(&mut shell);
     assert_eq!(read_bar_and_page(&shell)[0], LIGHT.bar);
@@ -171,31 +164,6 @@ fn a_picked_light_theme_on_a_dark_os_changes_only_the_system_card_and_leaves_the
             .sum::<u32>()
     });
     assert!(page_light > text_light);
-}
-
-// Catches an OS that turns light while `system` is the theme and leaves the bar, the open page of nak or the frame of an
-// address that still loads in the dark theme
-#[test]
-fn nak_turns_light_with_the_os_under_system_with_a_page_of_nak_and_a_loading_address_open() {
-    let dir = TempDir::create("shell-theme-system");
-    let mut shell = open_settings(&dir);
-    shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    let remote = RemoteAddress::parse("nak://127.0.0.1:1/hello").unwrap();
-    let loading = View::open_remote(remote, &build_idle_client(), &mut build_memory_pins());
-    shell.load_into_view(1, Ok(loading), HistoryWrite::Push, 1280, 800);
-    let mut buffers = FrameBuffers::new();
-    buffers.draw(&mut shell);
-    let read_colors = |shell: &Shell| {
-        let [bar, page] = read_bar_and_page(shell);
-        [bar, page, shell.view(1).background_color().unwrap()]
-    };
-    let dark = read_colors(&shell);
-
-    assert!(shell.update_environment(HostEnvironment::default()));
-    buffers.draw(&mut shell);
-    let light = read_colors(&shell);
-    assert_eq!(light[0], LIGHT.bar);
-    assert!((0..3).all(|index| light[index] != dark[index]), "{dark:x?} {light:x?}");
 }
 
 // Catches a theme file put in the folder while nak runs with no card in a Settings page opened after it, a capital letter in
@@ -314,7 +282,7 @@ fn a_wrong_or_deleted_theme_file_leaves_the_default_theme_and_a_line_that_names_
     fs::remove_file(&edge_path).unwrap();
     shell.apply_shell_action(OPEN_SETTINGS, 1280, 800);
     buffers.draw(&mut shell);
-    let default_bar = shell.settings.system_theme.bar;
+    let default_bar = SLATE.bar;
     assert!(read_bar_and_page(&shell)[0] == default_bar && default_bar != edge.bar);
     assert!(
         shell

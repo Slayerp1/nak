@@ -324,11 +324,11 @@ const _: () = assert!(size_of::<Style>() == size_of::<UiElement>());
 // @PERF Builders and `ElementSink` writes carry `#[inline]` so `opt-level` 3 or `"s"` folds them
 // into the caller, while `"z"` keeps them as calls and multiplies frame instructions.
 #[rustfmt::skip]
-pub struct Ui<S> {
+pub struct Ui<'p, S> {
     /// The colors the components take. A frame starts with `Palette::GRAY` in dark mode (`ENV_DARK` of the frame) and
     /// with `Palette::LIGHT` in light mode. A guest that sets another `&'static Palette` changes the components written
     /// after it.
-    pub palette          : &'static Palette,
+    pub palette          : &'p Palette,
 
     sink                 : S,
     count                : u32,
@@ -349,7 +349,7 @@ pub struct Ui<S> {
     title                : WrittenText,
 
     component_paints     : [u32; COMPONENT_PAINTS],
-    painted_palette      : &'static Palette,
+    painted_palette      : &'p Palette,
     disabled_cursor_ext  : u32,
     tooltip_ext          : u32,
     path_record          : PathRecord,
@@ -359,7 +359,7 @@ pub struct Ui<S> {
     valid_ranges         : [ValidRange; 2],
 }
 
-impl<S: ElementSink> Ui<S> {
+impl<'p, S: ElementSink> Ui<'p, S> {
     /// Starts a frame that writes into `sink` and answers from the input of `frame`. `nak_sdk` calls it before
     /// `render`, so a guest never does.
     #[doc(hidden)]
@@ -920,7 +920,7 @@ impl<S: ElementSink> Ui<S> {
         id: u64,
         buffer: &mut impl TextInputBuffer,
         placeholder: &'a str,
-    ) -> TextInput<'a, S> {
+    ) -> TextInput<'a, 'p, S> {
         let style = self.style_text_field(id);
         self.text_input(style, buffer, placeholder)
     }
@@ -932,7 +932,7 @@ impl<S: ElementSink> Ui<S> {
         id: u64,
         buffer: &mut impl TextInputBuffer,
         placeholder: &'a str,
-    ) -> TextInput<'a, S> {
+    ) -> TextInput<'a, 'p, S> {
         let style = self.style_text_area(id);
         self.text_input(style, buffer, placeholder)
     }
@@ -952,7 +952,7 @@ impl<S: ElementSink> Ui<S> {
         style: impl IntoStyle,
         buffer: &mut impl TextInputBuffer,
         placeholder: &'a str,
-    ) -> TextInput<'a, S> {
+    ) -> TextInput<'a, 'p, S> {
         let mut style = style.into_style(self).text_input_leaf();
         style.element.text_color = self.pick_text_color(style.has_text_color(), style.element.text_color);
         self.apply_text_splice(style.element.id, buffer);
@@ -1171,7 +1171,13 @@ impl<S: ElementSink> Ui<S> {
     /// `frame.update_select` in `nak-sdk` opens and closes the dropdown and updates the selection at the top of
     /// `render()`. Label slices follow `text` lifetime rules (must outlive `render()`). A select with `DISABLED_ID`
     /// does not open. Returns a `Select` that emits it once it is dropped, so `.invalid(..)` follows on the same line.
-    pub fn select<'a>(&'a mut self, id: u64, labels: &'a [&'a str], selected: usize, is_open: bool) -> Select<'a, S> {
+    pub fn select<'a>(
+        &'a mut self,
+        id: u64,
+        labels: &'a [&'a str],
+        selected: usize,
+        is_open: bool,
+    ) -> Select<'a, 'p, S> {
         Select {
             ui: self,
             id,
@@ -1261,7 +1267,7 @@ impl<S: ElementSink> Ui<S> {
         id: u64,
         index: &'a mut usize,
         values: &'a [T],
-    ) -> SliderSteps<'a, S, T> {
+    ) -> SliderSteps<'a, 'p, S, T> {
         SliderSteps {
             ui: self,
             id,
@@ -1279,7 +1285,7 @@ impl<S: ElementSink> Ui<S> {
     /// drop writes it into `color` before drawing. The picker reserves four consecutive ids (`id` square, `id + 1` hue
     /// strip, `id + 2` alpha strip, `id + 3` hex field even without `.alpha()`), so space pickers apart and keep `id`
     /// below `DISABLED_ID - 3`.
-    pub fn color_picker<'a, C: ColorInput>(&'a mut self, id: u64, color: &'a mut C) -> ColorPicker<'a, S, C> {
+    pub fn color_picker<'a, C: ColorInput>(&'a mut self, id: u64, color: &'a mut C) -> ColorPicker<'a, 'p, S, C> {
         ColorPicker {
             ui: self,
             id,
@@ -1368,20 +1374,20 @@ impl<S: ElementSink> Ui<S> {
     /// capture once it is dropped, so `.no_grip()` and `.grip(icon)` follow on the same line. The handle lights in
     /// `palette.accent` while it is hovered and while it is pressed, a drag outside it included. Its icon is
     /// `icon::RESIZE_X`.
-    pub fn resize_edge_x(&mut self, id: u64) -> ResizeHandle<'_, S> {
+    pub fn resize_edge_x(&mut self, id: u64) -> ResizeHandle<'_, 'p, S> {
         ResizeHandle::new(self, id, ResizeSide::EdgeX)
     }
 
     /// Returns a `ResizeHandle` that emits a `14 px` tall horizontal strip with the `RowResize` cursor and pointer drag
     /// capture once it is dropped, lit as `resize_edge_x` is. Its icon is `icon::RESIZE_Y`.
-    pub fn resize_edge_y(&mut self, id: u64) -> ResizeHandle<'_, S> {
+    pub fn resize_edge_y(&mut self, id: u64) -> ResizeHandle<'_, 'p, S> {
         ResizeHandle::new(self, id, ResizeSide::EdgeY)
     }
 
     /// Returns a `ResizeHandle` that emits a `20x20` overlay on the bottom right corner of its parent with the
     /// `NwseResize` cursor and pointer drag capture once it is dropped, lit as `resize_edge_x` is. Its icon is
     /// `icon::RESIZE_CORNER`.
-    pub fn resize_corner(&mut self, id: u64) -> ResizeHandle<'_, S> {
+    pub fn resize_corner(&mut self, id: u64) -> ResizeHandle<'_, 'p, S> {
         ResizeHandle::new(self, id, ResizeSide::Corner)
     }
 
@@ -4236,8 +4242,8 @@ impl ViewportSize<'_> {
 /// Builder returned by `Ui::slider_steps`, emitted into the frame on drop. Drop writes the step nearest the Host's
 /// computed position into `index` before drawing so the slider shows it in the same frame.
 #[rustfmt::skip]
-pub struct SliderSteps<'a, S: ElementSink, T: Copy + Into<i32>> {
-    ui          : &'a mut Ui<S>,
+pub struct SliderSteps<'a, 'p, S: ElementSink, T: Copy + Into<i32>> {
+    ui          : &'a mut Ui<'p, S>,
     id          : u64,
     index       : &'a mut usize,
     values      : &'a [T],
@@ -4247,7 +4253,7 @@ pub struct SliderSteps<'a, S: ElementSink, T: Copy + Into<i32>> {
     shows_value : bool,
 }
 
-impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
+impl<'a, 'p, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, 'p, S, T> {
     /// Puts the steps at equal distances, for a list whose values would crowd one end of the track.
     pub fn evenly(mut self) -> Self {
         self.evenly = true;
@@ -4361,21 +4367,21 @@ impl<'a, S: ElementSink, T: Copy + Into<i32>> SliderSteps<'a, S, T> {
     }
 }
 
-impl<S: ElementSink, T: Copy + Into<i32>> Drop for SliderSteps<'_, S, T> {
+impl<S: ElementSink, T: Copy + Into<i32>> Drop for SliderSteps<'_, '_, S, T> {
     fn drop(&mut self) {
         self.write();
     }
 }
 
 /// Builder returned by `Ui::color_picker`, emitted into the frame on drop.
-pub struct ColorPicker<'a, S: ElementSink, C: ColorInput> {
-    ui: &'a mut Ui<S>,
+pub struct ColorPicker<'a, 'p, S: ElementSink, C: ColorInput> {
+    ui: &'a mut Ui<'p, S>,
     id: u64,
     color: &'a mut C,
     has_alpha: bool,
 }
 
-impl<S: ElementSink, C: ColorInput> ColorPicker<'_, S, C> {
+impl<S: ElementSink, C: ColorInput> ColorPicker<'_, '_, S, C> {
     /// Adds the alpha strip under the hue strip.
     pub fn alpha(mut self) -> Self {
         self.has_alpha = true;
@@ -4430,7 +4436,7 @@ impl<S: ElementSink, C: ColorInput> ColorPicker<'_, S, C> {
     }
 }
 
-impl<S: ElementSink, C: ColorInput> Drop for ColorPicker<'_, S, C> {
+impl<S: ElementSink, C: ColorInput> Drop for ColorPicker<'_, '_, S, C> {
     fn drop(&mut self) {
         self.write();
     }
@@ -4438,15 +4444,15 @@ impl<S: ElementSink, C: ColorInput> Drop for ColorPicker<'_, S, C> {
 
 /// A text input of `text_field`, `text_area` or `text_input`, written into the frame once it is dropped.
 #[rustfmt::skip]
-pub struct TextInput<'a, S: ElementSink> {
-    ui          : &'a mut Ui<S>,
+pub struct TextInput<'a, 'p, S: ElementSink> {
+    ui          : &'a mut Ui<'p, S>,
     style       : Style,
     is_empty    : bool,
     is_invalid  : bool,
     placeholder : &'a str,
 }
 
-impl<S: ElementSink> TextInput<'_, S> {
+impl<S: ElementSink> TextInput<'_, '_, S> {
     /// Marks the value as wrong with `A11Y_INVALID` when `is_invalid`, with the border in `palette.danger` unless the
     /// field is disabled.
     pub fn invalid(mut self, is_invalid: bool) -> Self {
@@ -4463,7 +4469,7 @@ impl<S: ElementSink> TextInput<'_, S> {
     }
 }
 
-impl<S: ElementSink> Drop for TextInput<'_, S> {
+impl<S: ElementSink> Drop for TextInput<'_, '_, S> {
     fn drop(&mut self) {
         let style = self.style.invalid_when(self.is_invalid, self.ui.palette.danger);
         self.ui.emit_field_box(style, self.is_empty, self.placeholder);
@@ -4472,8 +4478,8 @@ impl<S: ElementSink> Drop for TextInput<'_, S> {
 
 /// A select of `select`, written into the frame once it is dropped.
 #[rustfmt::skip]
-pub struct Select<'a, S: ElementSink> {
-    ui         : &'a mut Ui<S>,
+pub struct Select<'a, 'p, S: ElementSink> {
+    ui         : &'a mut Ui<'p, S>,
     id         : u64,
     labels     : &'a [&'a str],
     selected   : usize,
@@ -4481,7 +4487,7 @@ pub struct Select<'a, S: ElementSink> {
     is_invalid : bool,
 }
 
-impl<S: ElementSink> Select<'_, S> {
+impl<S: ElementSink> Select<'_, '_, S> {
     /// Marks the value as wrong with `A11Y_INVALID` when `is_invalid`, with the border in `palette.danger` unless the
     /// select is disabled.
     pub fn invalid(mut self, is_invalid: bool) -> Self {
@@ -4558,21 +4564,21 @@ impl<S: ElementSink> Select<'_, S> {
     }
 }
 
-impl<S: ElementSink> Drop for Select<'_, S> {
+impl<S: ElementSink> Drop for Select<'_, '_, S> {
     fn drop(&mut self) {
         self.write();
     }
 }
 
 /// A resize handle of `resize_edge_x`, `resize_edge_y` or `resize_corner`, written into the frame once it is dropped.
-pub struct ResizeHandle<'a, S: ElementSink> {
-    ui: &'a mut Ui<S>,
+pub struct ResizeHandle<'a, 'p, S: ElementSink> {
+    ui: &'a mut Ui<'p, S>,
     id: u64,
     side: ResizeSide,
     grip: Option<char>,
 }
 
-impl<'a, S: ElementSink> ResizeHandle<'a, S> {
+impl<'a, 'p, S: ElementSink> ResizeHandle<'a, 'p, S> {
     /// Leaves out the icon. A `2 px` line in the middle of an edge, or a small L inside the corner, lights in its place.
     pub fn no_grip(mut self) -> Self {
         self.grip = None;
@@ -4585,7 +4591,7 @@ impl<'a, S: ElementSink> ResizeHandle<'a, S> {
         self
     }
 
-    fn new(ui: &'a mut Ui<S>, id: u64, side: ResizeSide) -> Self {
+    fn new(ui: &'a mut Ui<'p, S>, id: u64, side: ResizeSide) -> Self {
         let grip = match side {
             ResizeSide::EdgeX => icon::RESIZE_X,
             ResizeSide::EdgeY => icon::RESIZE_Y,
@@ -4648,7 +4654,7 @@ impl<'a, S: ElementSink> ResizeHandle<'a, S> {
     }
 }
 
-impl<S: ElementSink> Drop for ResizeHandle<'_, S> {
+impl<S: ElementSink> Drop for ResizeHandle<'_, '_, S> {
     fn drop(&mut self) {
         self.write();
     }
@@ -6398,6 +6404,20 @@ mod tests {
         ui.button(id("button"), "Button", Variant::Primary);
         let [link, button, ..] = ui.sink.elements;
         assert_eq!([link.text_color, button.bg_color], [TWO_HUES.accent, TWO_HUES.primary]);
+    }
+
+    // Catches a frame that takes only a palette that lives as long as the program, which leaves a page of nak unable to
+    // lend the palette of a theme under edit
+    #[test]
+    fn a_frame_draws_with_a_palette_that_lives_on_the_stack() {
+        let draft = Palette {
+            primary: 1,
+            ..Palette::GRAY
+        };
+        let mut ui = Ui::new(TableSink::new(), &FrameContext::default());
+        ui.palette = &draft;
+        ui.button(id("button"), "Button", Variant::Primary);
+        assert_eq!(ui.sink.elements[0].bg_color, draft.primary);
     }
 
     // Catches a picture by path whose record does not find room, which Pass 0 would read as an encoded file made of the

@@ -26,6 +26,7 @@
 - Cut-text tooltips now render in the colors of the app
 - A frame of an app now starts with `Palette::GRAY` in dark mode and `Palette::LIGHT` in light mode, so an app without its own palette turns light under the `Light` theme of `nak`
 - `ui.toggle` draws its off track in a mid gray with the same knob as its on state, and `ui.checkbox` and `ui.radio` draw their off state as a `bg` box with a 1 px mid gray border
+- `nak_ui::Ui` takes a lifetime for its palette (`Ui<'p, S>`), and the builders `SliderSteps`, `ColorPicker`, `TextInput`, `Select`, and `ResizeHandle` carry it (`nak_sdk::Ui` and app code are unchanged)
 
 ### Fixed
 

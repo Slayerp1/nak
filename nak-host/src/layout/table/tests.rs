@@ -27,7 +27,7 @@ const LONG_ROW_CELLS: u32 = 200_000;
 const SHORT_ROWS: u32 = 60_000;
 const DEEP_TABLES: u32 = 60_000;
 
-type HostUi<'a> = Ui<&'a mut LayoutSolver>;
+type HostUi<'a> = Ui<'a, &'a mut LayoutSolver>;
 
 #[derive(Clone, Debug)]
 enum Content {

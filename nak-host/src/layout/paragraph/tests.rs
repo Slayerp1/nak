@@ -34,7 +34,7 @@ const CODE_BG: u32 = 0x3132_44FF;
 const TEXT_COLOR: u32 = 0xCDD6_F4FF;
 const BORDER_COLOR: u32 = 0x89B4_FAFF;
 
-type HostUi<'a> = Ui<&'a mut LayoutSolver>;
+type HostUi<'a> = Ui<'a, &'a mut LayoutSolver>;
 
 // Parts of a generated paragraph tree. Padding follows the order of `UiElement`, top, right, bottom and left.
 #[derive(Clone, Debug)]

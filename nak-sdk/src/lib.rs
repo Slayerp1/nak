@@ -146,12 +146,12 @@ static EVENTS_OFFSET: AtomicU32 = AtomicU32::new(0);
 static EVENTS_COUNT: AtomicU32 = AtomicU32::new(0);
 static EXT_INDEX: ExtIndex = ExtIndex::new();
 
-/// The UI builder passed to `render()` on each frame (`nak_ui::Ui<ArenaSink>`).
+/// The UI builder passed to `render()` on each frame (`nak_ui::Ui<'static, ArenaSink>`).
 /// Because the Host reads `text` slices after `render()` returns, pass temporary or stack strings
 /// through `text_copy`, `format_args!`, or a tuple `TextSource`.
 /// Passing the same mutable buffer in `App` or the heap to `text` twice in one frame shows its
 /// final contents in both elements.
-pub type Ui = nak_ui::Ui<ArenaSink>;
+pub type Ui = nak_ui::Ui<'static, ArenaSink>;
 
 /// The key `Ui::sink_mut` takes for an `ArenaSink`. Only `nak_sdk` can build one.
 #[doc(hidden)]

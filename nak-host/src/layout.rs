@@ -2421,7 +2421,7 @@ impl LayoutSolver {
         self.clear_solve();
     }
 
-    pub fn begin_host_frame(&mut self, hot_id: u64) -> Ui<&mut LayoutSolver> {
+    pub fn begin_host_frame<'p>(&mut self, hot_id: u64) -> Ui<'p, &mut LayoutSolver> {
         let hot_id = if hot_id == DISABLED_ID { 0 } else { hot_id };
         let mut hover_ids = [0; FRAME_HOVER_IDS];
         hover_ids[0] = hot_id;
@@ -2432,7 +2432,7 @@ impl LayoutSolver {
         self.begin_frame(&frame)
     }
 
-    pub fn begin_host_page_frame(&mut self, focused_id: u64) -> Ui<&mut LayoutSolver> {
+    pub fn begin_host_page_frame<'p>(&mut self, focused_id: u64) -> Ui<'p, &mut LayoutSolver> {
         let frame = FrameContext {
             focused_id,
             ..FrameContext::default()
@@ -3199,7 +3199,7 @@ impl LayoutSolver {
         self.solved_caret
     }
 
-    fn begin_frame(&mut self, frame: &FrameContext) -> Ui<&mut LayoutSolver> {
+    fn begin_frame<'p>(&mut self, frame: &FrameContext) -> Ui<'p, &mut LayoutSolver> {
         self.clear();
         let palette = &self.theme.palette;
         let mut ui = Ui::new(self, frame);

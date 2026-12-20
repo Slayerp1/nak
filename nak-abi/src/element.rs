@@ -423,8 +423,11 @@ pub const A11Y_EXPANDABLE: u16 = 1 << 12;
 /// it (`1 << 13`). The Host hands its `id` to the guest and opens its context menu. With an `id` of 0 the element keeps
 /// the right press from a declared ancestor. A text input without this bit stops the walk.
 pub const A11Y_TAKES_RIGHT_CLICK: u16 = 1 << 13;
+/// Keeps the whole text of a text input selected at the press that gives it the focus (`1 << 14`), as a focus by
+/// `Tab` does. That press places no caret and starts no drag, and the next press places the caret.
+pub const A11Y_SELECTS_ON_FOCUS: u16 = 1 << 14;
 /// The `A11Y_*` bits, and every other bit of `UiElement::a11y_flags` is 0.
-pub const A11Y_KNOWN_BITS: u16 = (1 << 14) - 1;
+pub const A11Y_KNOWN_BITS: u16 = (1 << 15) - 1;
 /// The most `u32` words an ext table at `FrameContext::ext_offset` holds, which is also the largest
 /// `UiElement::ext_index`.
 pub const MAX_EXT_WORDS: u32 = MAX_FRAME_ARENA_BYTES / 4;

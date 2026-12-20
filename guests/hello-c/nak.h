@@ -160,7 +160,8 @@
 #define NAK_A11Y_TAKES_POINTER           2048u
 #define NAK_A11Y_EXPANDABLE              4096u
 #define NAK_A11Y_TAKES_RIGHT_CLICK       8192u
-#define NAK_A11Y_KNOWN_BITS              16383u
+#define NAK_A11Y_SELECTS_ON_FOCUS        16384u
+#define NAK_A11Y_KNOWN_BITS              32767u
 #define NAK_MAX_EXT_WORDS                0x400000u
 #define NAK_EXT_HOVER_PAINT              1u
 #define NAK_EXT_ACTIVE_PAINT             2u

@@ -88,11 +88,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use nak_abi::element::{
     A11Y_BUSY, A11Y_EXPANDABLE, A11Y_EXPANDED, A11Y_INVALID, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_SELECTED,
-    A11Y_TAKES_POINTER, A11Y_TAKES_RIGHT_CLICK, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER,
-    ALIGN_END, ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT, ALIGN_SPACE_BETWEEN, ALIGN_START,
-    ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END, BORDER_BOTTOM, BORDER_LEFT,
-    BORDER_RIGHT, BORDER_TOP, COLOR_FIELD_ALPHA, COLOR_FIELD_HUE, COLOR_FIELD_SQUARE, CONTAINER_COL,
-    CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS,
+    A11Y_SELECTS_ON_FOCUS, A11Y_TAKES_POINTER, A11Y_TAKES_RIGHT_CLICK, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT,
+    ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_SIDE_CENTER, ALIGN_SIDE_LEFT, ALIGN_SIDE_MASK, ALIGN_SIDE_RIGHT,
+    ALIGN_SPACE_BETWEEN, ALIGN_START, ANCHOR_BLOCK_END, ANCHOR_CENTER_BLOCK, ANCHOR_CENTER_INLINE, ANCHOR_INLINE_END,
+    BORDER_BOTTOM, BORDER_LEFT, BORDER_RIGHT, BORDER_TOP, COLOR_FIELD_ALPHA, COLOR_FIELD_HUE, COLOR_FIELD_SQUARE,
+    CONTAINER_COL, CONTAINER_MODE_MASK, CONTAINER_PARAGRAPH, CONTAINER_ROW, CONTAINER_TABLE, CONTAINER_WRAP_COLUMNS,
     CONTAINER_WRAP_GREEDY, CONTAINER_WRAP_MASONRY, CONTAINER_WRAP_STACK, CQ_LERP_FLAGS_SHIFT, CQ_LERP_FONT_SIZE,
     CQ_LERP_GAP, CQ_LERP_HEIGHT, CQ_LERP_LENGTH_FLAGS, CQ_LERP_LINEAR, CQ_LERP_PADDING, CQ_LERP_RADIUS, CQ_LERP_SHADOW,
     CQ_LERP_WIDTH, CROSS_ALIGN_MASK, CROSS_ALIGN_SHIFT, CURSOR_AUTO, CURSOR_COL_RESIZE, CURSOR_CROSSHAIR,
@@ -3319,6 +3319,13 @@ impl<E: Copy> Style<E> {
         self
     }
 
+    /// Selects the whole text of a text input on the press that focuses it (`A11Y_SELECTS_ON_FOCUS`), so typing
+    /// replaces a short value such as a hex color. The next press places the caret.
+    pub const fn selects_on_focus(mut self) -> Self {
+        self.element.a11y_flags |= A11Y_SELECTS_ON_FOCUS;
+        self
+    }
+
     /// Tells assistive technology that the control shows and hides another part of the page (`A11Y_EXPANDABLE`), with
     /// `is_open` for whether that part is on the page now. `Ui::select` and `Ui::disclosure` set it.
     pub const fn expanded(mut self, is_open: bool) -> Self {
@@ -4445,7 +4452,7 @@ impl<S: ElementSink, C: ColorInput> ColorPicker<'_, '_, S, C> {
                     .bg(rgba)
                     .border(ui.palette.border, 1);
                 ui.element(swatch);
-                let field = ui.style_text_field(hex_id).w(COLOR_HEX_WIDTH).mono();
+                let field = ui.style_text_field(hex_id).w(COLOR_HEX_WIDTH).mono().selects_on_focus();
                 ui.text_input(field, color.hex_mut(), "")
                     .invalid(is_typing && typed.is_none());
             });
@@ -4913,7 +4920,7 @@ impl Palette {
 
     /// The gray palette with steel blue buttons and blue links.
     pub const GRAY_STEEL: Self = Self {
-        primary: 0x5E81_ACFF,
+        primary: 0x5879_9FFF,
         primary_hover: 0x81A1_C1FF,
         primary_active: 0x4C6A_91FF,
         on_primary: 0xFFFF_FFFF,

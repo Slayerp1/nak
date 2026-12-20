@@ -1,6 +1,7 @@
 //! The end-to-end tests of the updater, of a copy beside the installed one, of the banners of a server that needs a
-//! newer nak, of app mode, of a bundle and of the right click. Two debug builds of nak with the `e2e-test` feature, an install of the first
-//! with `--install`, windows of the installed copy and of the builds, a server on the loopback address with releases
+//! newer nak, of app mode, of a bundle, of the right click and of the undo chords of the theme editor. Two debug builds
+//! of nak with the `e2e-test` feature, an install of the first with `--install`, windows of the installed copy and of
+//! the builds, a server on the loopback address with releases
 //! that `nak-pack` signs, and a debug build of nakd with the `e2e-test` feature. The bundle tests also build nak and
 //! nak-pack with the release profile, whose optimizer the slot of a bundle has to pass.
 #![allow(
@@ -805,6 +806,111 @@ fn copy_in_the_menu_of_nak_puts_the_selected_text_of_the_page_on_the_clipboard_o
     assert!(run_powershell("Get-Clipboard", "").contains("Card clicks"));
 }
 
+// Catches Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z that the window of nak does not route to the theme editor, a chord in a hex
+// field that steps the page before the typed text or keeps the focus once the text has no step left, and a step that
+// leaves the row or the draft file with the color of another step
+#[cfg(windows)]
+#[test]
+#[ignore = "builds nak with the e2e-test feature and sends the mouse and the keys to its window, run by hand"]
+fn the_undo_and_redo_chords_step_the_typed_text_of_a_hex_field_and_then_the_colors_and_the_draft_file() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_SHIFT, VK_Y, VK_Z,
+    };
+
+    const TYPED_BG: &str = "#102030";
+    const TYPED_CARD: &str = "#203040";
+    const UNDO: &[u16] = &[VK_CONTROL, VK_Z];
+    const REDO: &[u16] = &[VK_CONTROL, VK_Y];
+    const REDO_WITH_SHIFT: &[u16] = &[VK_CONTROL, VK_SHIFT, VK_Z];
+
+    win_input::use_physical_pixels();
+    let root = Root::create("theme-chords");
+    let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+    let nak = find_nak(&root.path, made.as_deref(), V1);
+    let data = root.path.join("data");
+    fs::create_dir_all(&data).unwrap();
+    // A data folder with the answer of the first run opens on the page, with no question over it
+    fs::write(data.join("settings.cfg"), "first_run_answered=true\n").unwrap();
+    let draft_file = data.join("drafts").join("slate.theme");
+    let mut command = Command::new(&nak);
+    command
+        .arg("about:themes")
+        .env("NAK_DATA_DIR", &data)
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "theme_chords", command);
+    // The rows of `bg` and `card` are the first two of the color list
+    let [bg, card] = [0, 1].map(|slot| nak_sdk::item_id("themes_color", slot));
+    let line = window.wait_for_state(|line| find_box(line, "fields", card).is_some());
+    let [slate_bg, slate_card] = [bg, card].map(|id| find_value(&line, id).expect("the row has its color"));
+    assert!(![TYPED_BG, TYPED_CARD].contains(&slate_bg.as_str()) && slate_card != TYPED_CARD);
+    focus_window(window.child.id());
+
+    // Each step checks the colors of the two rows, the field in edit and the colors of the draft file, `None` for no file
+    let expect = |window: &mut Window, keys: &[u16], colors: [&str; 2], focus: u64, file: Option<[&str; 2]>| {
+        if !keys.is_empty() {
+            win_input::send_keys(keys);
+        }
+        let colors = colors.map(str::to_owned);
+        window.wait_for_state(|line| {
+            [bg, card].map(|id| find_value(line, id).unwrap_or_default()) == colors
+                && find_field(line, "focus") == format!("{focus:x}")
+        });
+        let text = fs::read_to_string(&draft_file).ok();
+        let read_color = |key: &str| {
+            let lines = text.as_deref().unwrap_or_default().lines();
+            { lines }.find_map(|line| line.strip_prefix(key)).map(str::to_owned)
+        };
+        let colors_of_file = text.as_ref().map(|_| ["bg=", "card="].map(read_color));
+        let wanted = file.map(|colors| colors.map(|color| Some(color.to_owned())));
+        assert_eq!(colors_of_file, wanted, "after {keys:?}");
+    };
+    let click_field = |window: &Window, line: &str, id: u64| {
+        let [x, y, end_x, end_y] = find_box(line, "fields", id).unwrap();
+        let [x, y] = find_screen_point(window, [(x + end_x) / 2, (y + end_y) / 2]);
+        win_input::press_at(x, y, &[MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+    };
+    let [slate_bg, slate_card] = [slate_bg.as_str(), slate_card.as_str()];
+    let with_bg = Some([TYPED_BG, slate_card]);
+    let with_both = Some([TYPED_BG, TYPED_CARD]);
+
+    // The press that gives a hex field the focus selects its text, so the typed color takes its place
+    click_field(&window, &line, bg);
+    expect(&mut window, &[], [slate_bg, slate_card], bg, None);
+    win_input::send_text(TYPED_BG);
+    expect(&mut window, &[], [TYPED_BG, slate_card], bg, with_bg);
+    click_field(&window, &line, card);
+    expect(&mut window, &[], [TYPED_BG, slate_card], card, with_bg);
+    win_input::send_text(TYPED_CARD);
+    expect(&mut window, &[], [TYPED_BG, TYPED_CARD], card, with_both);
+
+    // With the field in edit a chord steps its typed text first, and the color and the file follow the text
+    expect(&mut window, UNDO, [TYPED_BG, slate_card], card, with_bg);
+    expect(&mut window, REDO, [TYPED_BG, TYPED_CARD], card, with_both);
+    expect(&mut window, UNDO, [TYPED_BG, slate_card], card, with_bg);
+    expect(&mut window, REDO_WITH_SHIFT, [TYPED_BG, TYPED_CARD], card, with_both);
+    expect(&mut window, UNDO, [TYPED_BG, slate_card], card, with_bg);
+
+    // The text has no step left, so the next undo steps the page and the field gives up the focus
+    expect(&mut window, UNDO, [slate_bg, slate_card], 0, None);
+    expect(&mut window, REDO, [TYPED_BG, slate_card], 0, with_bg);
+    expect(&mut window, REDO_WITH_SHIFT, [TYPED_BG, TYPED_CARD], 0, with_both);
+    expect(&mut window, UNDO, [TYPED_BG, slate_card], 0, with_bg);
+    expect(&mut window, UNDO, [slate_bg, slate_card], 0, None);
+    expect(&mut window, REDO_WITH_SHIFT, [TYPED_BG, slate_card], 0, with_bg);
+    expect(&mut window, REDO, [TYPED_BG, TYPED_CARD], 0, with_both);
+
+    // The window closes at the end of its stdin, as nak closes when its harness goes
+    drop(window.child.stdin.take());
+    let closed = Instant::now();
+    while window.child.try_wait().unwrap().is_none() {
+        assert!(
+            closed.elapsed() < WAIT_LIMIT,
+            "the window stayed open past the end of its stdin"
+        );
+        thread::sleep(POLL_WAIT);
+    }
+}
+
 // Catches a game of Mines whose reveal, flag or win does not end in the window, and a name the best times do not show
 #[cfg(windows)]
 #[test]
@@ -1108,6 +1214,30 @@ impl Window {
             thread::sleep(POLL_WAIT);
         }
         None
+    }
+
+    // The last line of the menus and the fields is the page as it is now, while an earlier line can show a state the
+    // page has left
+    #[cfg(windows)]
+    fn wait_for_state(&mut self, is_wanted: impl Fn(&str) -> bool) -> String {
+        let started = Instant::now();
+        loop {
+            let log = self.read_log();
+            let last = log.lines().rev().find(|line| line.starts_with("menus="));
+            if let Some(line) = last.filter(|line| is_wanted(line)) {
+                eprintln!("{}: {line}", self.name);
+                return line.to_owned();
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                panic!("{} ended with {status}\n{log}", self.name);
+            }
+            assert!(
+                started.elapsed() < WAIT_LIMIT,
+                "{} did not reach the state\n{log}",
+                self.name
+            );
+            thread::sleep(POLL_WAIT);
+        }
     }
 
     fn assert_running(&mut self) {
@@ -1612,6 +1742,15 @@ fn find_box(line: &str, name: &str, id: u64) -> Option<[i32; 4]> {
             let sides: Vec<i32> = sides.split(',').map(|side| side.parse().unwrap()).collect();
             sides.try_into().unwrap()
         })
+    })
+}
+
+// The text of the text input `id` in a line of the menus and the fields
+#[cfg(windows)]
+fn find_value(line: &str, id: u64) -> Option<String> {
+    find_field(line, "values").split(';').find_map(|entry| {
+        let (hex, text) = entry.split_once('@')?;
+        (u64::from_str_radix(hex, 16).ok()? == id).then(|| text.to_owned())
     })
 }
 

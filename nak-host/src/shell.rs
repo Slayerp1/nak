@@ -52,7 +52,7 @@ use crate::scale::{
     to_logical_subpx,
 };
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
-use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState};
+use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState, StepSource};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection};
 use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
@@ -1132,6 +1132,7 @@ impl Shell {
         let mut menus = String::new();
         let mut targets = String::new();
         let mut fields = String::new();
+        let mut values = String::new();
         for index in 0..solver.count_solved_nodes().min(solver.elements().len()) {
             let element = &solver.elements()[index];
             let clip = solver.node_clip(index);
@@ -1145,9 +1146,17 @@ impl Shell {
             } else if element.a11y_flags & nak_abi::element::A11Y_TAKES_RIGHT_CLICK != 0 {
                 let [x, y, end_x, end_y] = [clip.min_x, clip.min_y, clip.max_x, clip.max_y];
                 targets.push_str(&format!("{:x}@{x},{y},{end_x},{end_y};", element.id));
-            } else if element.id != 0 && solver.find_text_input(element.id).is_some() {
+            } else if element.id != 0
+                && let Some(input) = solver.find_text_input(element.id)
+            {
                 let [x, y, end_x, end_y] = [clip.min_x, clip.min_y, clip.max_x, clip.max_y];
                 fields.push_str(&format!("{:x}@{x},{y},{end_x},{end_y};", element.id));
+                // The line holds short plain values such as a color. A masked text and a text with a separator of the
+                // line stay out of it
+                let text = solver.field_text(&input);
+                if !input.is_masked && !text.contains(['|', ';', '\n']) {
+                    values.push_str(&format!("{:x}@{text};", element.id));
+                }
             }
         }
         let shell = &self.shell_solver;
@@ -1159,8 +1168,9 @@ impl Shell {
                 items.push_str(&format!("{:x}@{x},{y},{end_x},{end_y};", shell.elements()[index].id));
             }
         }
+        let focus = (self.active_view().input.field_edit.as_ref()).map_or(0, |field| field.id);
         crate::e2e::write_menu_line(format!(
-            "menus={menus}|targets={targets}|fields={fields}|items={items}\n"
+            "menus={menus}|targets={targets}|fields={fields}|items={items}|values={values}|focus={focus:x}\n"
         ));
     }
 
@@ -1894,6 +1904,14 @@ impl Shell {
             return true;
         }
         let extends_selection = self.modifiers.shift_key();
+        let is_redo = match is_shortcut {
+            true if is_letter_key(event, "z", KeyCode::KeyZ) => Some(extends_selection),
+            true if !extends_selection && is_letter_key(event, "y", KeyCode::KeyY) => Some(true),
+            _ => None,
+        };
+        if is_redo.is_some_and(|is_redo| self.step_history(is_redo)) {
+            return true;
+        }
         let holds_keys = self.address_edit().is_some() || self.active_view().input.field_edit.is_some();
         if holds_keys {
             return self.edit_focused_text(|edit| Self::apply_text_key(edit, event, is_shortcut, extends_selection));
@@ -3806,6 +3824,13 @@ impl Shell {
             if focused_id != clicked_id {
                 self.focus_pressed_field(index, clicked_id);
             }
+            // A field with `A11Y_SELECTS_ON_FOCUS` took the focus with its whole text selected, and this press keeps it
+            let view = self.view(index);
+            let field = view.input.field_edit.as_ref().filter(|_| focused_id != clicked_id);
+            let input = field.and_then(|field| view.solver().find_text_input(field.id));
+            let keeps_selection = input.is_some_and(|input| {
+                view.solver().elements()[input.index].a11y_flags & nak_abi::element::A11Y_SELECTS_ON_FOCUS != 0
+            });
             let focus_id = self.find_press_focus(index, clicked_id);
             let view = self.view_mut(index);
             view.set_keyboard_focus(focus_id);
@@ -3829,7 +3854,7 @@ impl Shell {
                 });
                 return;
             }
-            if presses_link {
+            if presses_link || keeps_selection {
                 return;
             }
             let pressed_unit = (!self.modifiers.shift_key()).then_some(unit);
@@ -3976,7 +4001,7 @@ impl Shell {
                     self.build_pages();
                 }
                 if is_value_drag {
-                    self.settle_theme_draft();
+                    self.settle_theme_draft(StepSource::Single);
                 }
                 true
             }
@@ -4071,13 +4096,24 @@ impl Shell {
         changed != rgba || color != shown
     }
 
-    fn step_color(&mut self, view_index: usize, element_id: u64, block: [u32; 2], logical_key: &Key) -> Option<bool> {
+    fn step_color(
+        &mut self,
+        view_index: usize,
+        element_id: u64,
+        block: [u32; 2],
+        logical_key: &Key,
+        is_repeat: bool,
+    ) -> Option<bool> {
         let steps = find_color_step(block[1], logical_key)?;
         let picker = self.find_picker_color(view_index, element_id, block);
         let place = find_place(picker.shown, picker.rgba, picker.part);
         let place = [0, 1].map(|axis| place[axis].saturating_add_signed(steps[axis]).min(MAX_PERMILLE));
         let has_moved = self.set_color_place(view_index, picker, place);
-        self.settle_theme_draft();
+        // A held key is one step of the history of the Themes page, as a drag is
+        self.settle_theme_draft(match is_repeat {
+            true => StepSource::KeyRepeat(element_id),
+            false => StepSource::Key(element_id),
+        });
         Some(has_moved)
     }
 
@@ -5733,8 +5769,8 @@ impl Shell {
     }
 
     // The whole window takes the colors of the theme under edit when an edit ends, a drag at its release
-    fn settle_theme_draft(&mut self) {
-        let has_stored = self.settings.settle_draft();
+    fn settle_theme_draft(&mut self, source: StepSource) {
+        let has_stored = self.settings.settle_draft(source);
         if !self.follow_draft_theme() && has_stored {
             self.build_pages();
         }
@@ -6099,7 +6135,7 @@ impl Shell {
             return Some(self.send_value(index, focused_id, permille.into()));
         }
         if let Some(block) = solver.find_color_block(slider) {
-            return self.step_color(index, focused_id, block, logical_key);
+            return self.step_color(index, focused_id, block, logical_key, repeat);
         }
         // A slider an app moves by itself gets the key
         (solver.elements()[slider].role == ROLE_SLIDER)
@@ -6115,6 +6151,32 @@ impl Shell {
             && view.input.field_edit.is_none()
     }
 
+    // Ctrl+Z and Ctrl+Y step the text of the field that has the focus first. Once the text of a hex field of the Themes
+    // page has no step left, they step the theme under edit, and the field gives up the focus, so its row shows the
+    // color. A drag of the picker ends first, so the dragged color is a step
+    fn step_history(&mut self, is_redo: bool) -> bool {
+        if matches!(self.mode, Mode::Dragging(Drag::Value { .. })) {
+            self.end_drag();
+        }
+        if self.edit_focused_text(|edit| if is_redo { edit.redo() } else { edit.undo() }) {
+            return true;
+        }
+        let index = self.tab().active_view;
+        let view = self.view(index);
+        let field = view.input.field_edit.as_ref();
+        let takes_page_step = self.address_edit().is_none()
+            && view.is_themes_page()
+            && field.is_none_or(|field| find_draft_field(field.id).is_some());
+        if !takes_page_step || !self.settings.step_draft_history(is_redo) {
+            return false;
+        }
+        self.focus_field(index, 0);
+        if !self.follow_draft_theme() {
+            self.build_pages();
+        }
+        true
+    }
+
     fn move_field_caret(&mut self, index: usize, step: isize, x: Option<i32>) -> bool {
         let extends_selection = self.modifiers.shift_key();
         let (view, fonts) = self.view_with_fonts(index);
@@ -6124,12 +6186,6 @@ impl Shell {
     fn apply_text_key(edit: &mut TextEdit, event: &KeyEvent, is_shortcut: bool, extends_selection: bool) -> bool {
         if is_shortcut && is_letter_key(event, "x", KeyCode::KeyX) {
             return cut_selection(edit);
-        }
-        if is_shortcut && is_letter_key(event, "z", KeyCode::KeyZ) {
-            return if extends_selection { edit.redo() } else { edit.undo() };
-        }
-        if is_shortcut && !extends_selection && is_letter_key(event, "y", KeyCode::KeyY) {
-            return edit.redo();
         }
         if is_shortcut && is_letter_key(event, "v", KeyCode::KeyV) {
             return paste_clipboard(edit);

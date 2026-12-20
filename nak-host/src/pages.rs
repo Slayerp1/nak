@@ -25,7 +25,8 @@ use crate::settings::{
     SettingsAction, SettingsState, StoredDraft,
 };
 use crate::theme::{
-    COLOR_NOTES, GRAYS, MAX_NAME_BYTES, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, Theme, format_color, parse_typed_color,
+    COLOR_NOTES, GRAYS, LowContrast, MAX_NAME_BYTES, MIN_TEXT_CONTRAST, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, Theme,
+    format_color, parse_typed_color,
 };
 use crate::update::{InstallActivity, UpdateCard, UpdateStatus, read_history};
 use crate::view::GuestAddress;
@@ -1688,6 +1689,7 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
     let is_on_window = draft.is_some_and(|draft| draft.on_window.is_some());
     let typed = draft.and_then(|draft| draft.typed.as_deref());
     let colors = theme.list_colors();
+    let low_contrasts = theme.find_low_contrasts();
     let row_count = if is_for_nak { THEME_SLOTS } else { PALETTE_SLOTS };
     write_page_column(ui, THEMES_TITLE, THEMES_PAGE_MAX_WIDTH, |ui| {
         ui.container(Style::new().expand_w().gap(HEADING_GAP), |ui| {
@@ -1748,7 +1750,10 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
                     if slot == PALETTE_SLOTS {
                         ui.text(ui.style_text_muted().pad(DRAFT_ROW_PADDING), "Only nak");
                     }
-                    write_draft_row(ui, slot, key, rgba, slot == picked, typed.filter(|_| slot == picked));
+                    let low = low_contrasts.iter().flatten().filter(|low| low.slot == slot);
+                    let typed = typed.filter(|_| slot == picked);
+                    write_draft_row(ui, slot, key, rgba, slot == picked, typed, low.clone().next().is_some());
+                    low.for_each(|low| write_contrast_line(ui, low));
                 }
             });
             let (picked_key, picked_rgba) = colors.get(picked).copied().unwrap_or_default();
@@ -1979,6 +1984,10 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
             for refusal in &settings.refused_themes {
                 ui.text(refusal_style, refusal.as_str());
             }
+            let warning_style = Style::new().wrap().expand_w().text_color(ui.palette.warning);
+            for line in &settings.low_contrasts {
+                ui.text(warning_style, line.as_str());
+            }
         });
         write_separator(ui);
         write_setting(
@@ -2143,9 +2152,14 @@ fn write_draft_row(
     rgba: u32,
     is_picked: bool,
     typed: Option<&str>,
+    has_low_contrast: bool,
 ) {
     let palette = ui.palette;
-    let border = if is_picked { palette.accent } else { 0 };
+    let border = match (has_low_contrast, is_picked) {
+        (true, _) => palette.warning,
+        (false, true) => palette.accent,
+        (false, false) => 0,
+    };
     let row = Style::new()
         .row()
         .center_cross()
@@ -2171,6 +2185,7 @@ fn write_draft_row(
         let field = (ui.style_text_field(item_id(DRAFT_FIELD_ID_NAME, slot as u32)))
             .w(DRAFT_FIELD_WIDTH)
             .mono()
+            .selects_on_focus()
             .border(if is_wrong { palette.danger } else { palette.border }, 1);
         ui.host_text_field(
             field.max_w(DRAFT_FIELD_WIDTH),
@@ -2179,6 +2194,23 @@ fn write_draft_row(
             "",
         );
     });
+}
+
+// The line under the row of a color of the editor, for one color under it
+fn write_contrast_line(ui: &mut Ui<&mut LayoutSolver>, low: &LowContrast) {
+    let style = Style::new()
+        .wrap()
+        .expand_w()
+        .pad_xy(DRAFT_ROW_PADDING, 0)
+        .text_color(ui.palette.warning);
+    let LowContrast { on, ratio, least, .. } = *low;
+    match low.is_refused {
+        true => ui.text(
+            style,
+            format_args!("Contrast on {on} is {ratio:.2}:1. Save requires at least {MIN_TEXT_CONTRAST}:1"),
+        ),
+        false => ui.text(style, format_args!("Contrast on {on} is {ratio:.2}:1, below {least}:1")),
+    }
 }
 
 // @INVARIANT The pane draws with the palette of the theme under edit and gives the page its palette back, so the rest

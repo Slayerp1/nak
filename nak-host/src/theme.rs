@@ -4,7 +4,7 @@ use std::fmt::{self, Write};
 
 use nak_abi::event::ENV_DARK;
 use nak_abi::nak_file::is_forbidden_metadata_char;
-use nak_ui::{Palette, SELECTION_ALPHA, with_alpha};
+use nak_ui::{Palette, SELECTION_ALPHA, blend_opaque, with_alpha};
 
 use crate::settings::{find_value, split_lines};
 
@@ -12,6 +12,8 @@ pub const THEME_FILE_SUFFIX: &str = ".theme";
 pub const MISNAMED_THEME_SUFFIX: &str = ".theme.txt";
 pub const MAX_THEME_FILE_BYTES: usize = 8192;
 pub const MAX_THEME_FILES: usize = 64;
+/// The contrast of `text` on `bg` below which `parse_theme_file` refuses a theme.
+pub const MIN_TEXT_CONTRAST: f32 = 3.0;
 pub static SLATE: Theme = Theme::new("slate", "Slate", true, Palette::SLATE);
 pub static LIGHT: Theme = Theme::new("light", "Light", false, Palette::LIGHT);
 /// The themes a person picks from in Settings, in the order of their cards.
@@ -62,7 +64,35 @@ const NAK_COLORS: usize = 6;
 const DEFAULT_SCROLLBAR: u32 = 0xA6AD_C8FF;
 const CHANNEL_MAX: u32 = 255;
 const OPAQUE_TEXT_LEN: usize = "#RRGGBB".len();
-const MIN_TEXT_CONTRAST: f32 = 3.0;
+/// A color, the color it is drawn on and the least contrast WCAG 2 asks of the two, 4.5 for text and 3 for a mark of
+/// a state. The first two are keys of `Theme::list_colors`.
+#[rustfmt::skip]
+const CONTRAST_PAIRS: [(&str, &str, f32); 8] = [
+    ("text",       "bg",      4.5),
+    ("text",       "card",    4.5),
+    ("text",       "surface", 4.5),
+    ("on_primary", "primary", 4.5),
+    ("text_muted", "surface", 3.0),
+    ("danger",     "surface", 3.0),
+    ("warning",    "surface", 3.0),
+    ("success",    "surface", 3.0),
+];
+
+/// A color of a theme with less contrast on the color under it than `CONTRAST_PAIRS` asks.
+#[rustfmt::skip]
+#[derive(Clone, Copy)]
+pub struct LowContrast {
+    /// The row of the color, an index of `Theme::list_colors`.
+    pub slot       : usize,
+    pub key        : &'static str,
+    /// The key of the color under it.
+    pub on         : &'static str,
+    /// Cut to two decimals, so its text reads below `least`.
+    pub ratio      : f32,
+    pub least      : f32,
+    /// Whether `parse_theme_file` refuses a theme with this ratio, so Save does too.
+    pub is_refused : bool,
+}
 
 /// The colors of nak, which a person picks in Settings. An app keeps the colors of its palette.
 #[rustfmt::skip]
@@ -90,6 +120,27 @@ impl Theme {
     /// Each color with its key of a theme file, the 17 of the palette first.
     pub fn list_colors(&self) -> [(&'static str, u32); THEME_SLOTS] {
         theme_slots(&mut self.clone()).map(|(key, color)| (key, *color))
+    }
+
+    /// The pairs of `CONTRAST_PAIRS` this theme draws with less than their least contrast, `None` for the others.
+    pub fn find_low_contrasts(&self) -> [Option<LowContrast>; CONTRAST_PAIRS.len()] {
+        let colors = self.list_colors();
+        let find_slot = |key: &str| colors.iter().position(|&(listed, _)| listed == key);
+        CONTRAST_PAIRS.map(|(key, on, least)| {
+            let slot = find_slot(key)?;
+            // A color with alpha shows mixed with the color under it, and so does `primary` with the page under it
+            let draw = |color: u32, under: u32| blend_opaque(under, color, color as u8);
+            let under = draw(colors[find_slot(on)?].1, self.palette.bg);
+            let ratio = calculate_contrast(draw(colors[slot].1, under), under);
+            (ratio < least).then_some(LowContrast {
+                slot,
+                key,
+                on,
+                ratio: (ratio * 100.0).floor() / 100.0,
+                least,
+                is_refused: (key, on) == ("text", "bg") && ratio < MIN_TEXT_CONTRAST,
+            })
+        })
     }
 
     /// Writes the color at `slot` (an index into `list_colors`) and updates `is_dark` from `bg`.
@@ -457,5 +508,15 @@ pub(crate) mod tests {
         }
         let without_danger = palette_text.replace("danger=", "dnger=");
         assert_eq!(parse(&without_danger).err().as_deref(), Some("danger is missing"));
+    }
+
+    // Catches a theme of nak with a color under the least contrast of its pair, which the editor and Settings would mark
+    #[test]
+    fn every_theme_of_nak_draws_its_colors_with_the_least_contrast_of_their_pairs() {
+        for theme in THEMES.iter().copied().chain(&GRAYS) {
+            let low = theme.find_low_contrasts();
+            let low: Vec<_> = low.iter().flatten().map(|low| (low.key, low.on, low.ratio)).collect();
+            assert!(low.is_empty(), "{} {low:?}", theme.id);
+        }
     }
 }

@@ -25,7 +25,7 @@ const CHANGELOG_OUT_NAME: &str = "CHANGELOG.md.zlib";
 const THIRD_PARTY_PATH: &str = "../THIRD_PARTY_LICENSES";
 const THIRD_PARTY_OUT_NAME: &str = "THIRD_PARTY_LICENSES.zlib";
 const UPDATE_TARGET_VARIABLE: &str = "NAK_UPDATE_TARGET";
-const E2E_FEATURE_VARIABLE: &str = "CARGO_FEATURE_UPDATE_E2E_TEST";
+const E2E_FEATURE_VARIABLE: &str = "CARGO_FEATURE_E2E_TEST";
 const FONTS_DIR: &str = "fonts";
 const FONT_FILES: [&str; 6] = [
     "Inter-Regular.ttf",

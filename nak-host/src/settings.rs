@@ -2,6 +2,7 @@
 //! does not know, and every value is recalculated from the OS defaults plus the keys of the file.
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::mem;
@@ -21,9 +22,9 @@ use crate::os::install::{InstallChoices, InstallRequest, Installation, read_inst
 use crate::scale::{DEFAULT_ZOOM_PCT, ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::{ScrollPreferences, WheelStep};
 use crate::theme::{
-    GRAYS, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, PALETTE_SLOTS, THEME_FILE_SUFFIX, THEME_SLOTS,
-    THEMES, Theme, build_theme_id, find_theme_name, format_palette_const, format_theme_file, is_theme_name, keep_theme,
-    parse_theme_file, parse_typed_color,
+    GRAYS, MAX_NAME_BYTES, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, PALETTE_SLOTS,
+    THEME_FILE_SUFFIX, THEME_SLOTS, THEMES, Theme, build_theme_id, find_theme_name, format_palette_const,
+    format_theme_file, is_theme_name, keep_theme, parse_theme_file, parse_typed_color,
 };
 use crate::update::UpdateStatus;
 
@@ -82,6 +83,7 @@ const UNNAMED_THEME_ID: &str = "theme";
 const UNNAMED_THEME_IDS: u32 = 1000;
 const MAX_DRAFT_ENTRIES: usize = 2 * MAX_THEME_FILES;
 const DRAFT_NOT_SAVED: &str = "Draft not saved: ";
+const DRAFT_HISTORY_STEPS: usize = 60;
 /// The zooms an older nak wrote to settings.cfg that left `ZOOM_STEPS` on 2026-12-02, read as the nearest step.
 const FORMER_ZOOM_STEPS: [u16; 5] = [67, 75, 125, 250, 300];
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -281,6 +283,24 @@ impl StoredDraft {
     }
 }
 
+/// What made a step of the page history, which decides whether it is a step, goes on the step before it or changes a
+/// stored draft.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StepSource {
+    /// A card or a mode that shows a theme and leaves the stored drafts as they are.
+    Shown,
+    /// The release of a drag of the picker or a mode switch that gave other colors, one step each.
+    Single,
+    /// A letter typed in the hex field of this row. It goes on the step of the letter before it in the same focus.
+    Typed(usize),
+    /// A press of a key on the part of the picker with this id.
+    Key(u64),
+    /// A repeat of a held key on that part, which goes on the step of its press.
+    KeyRepeat(u64),
+    /// The x of the draft of the theme with this id, or a Save that takes its place. A step each time.
+    Removed(&'static str),
+}
+
 pub struct DraftMessage {
     pub text: String,
     pub is_refusal: bool,
@@ -358,6 +378,8 @@ pub struct SettingsState {
     /// The themes of the files in the themes folder at the last scan, in the order of their cards.
     pub file_themes     : Vec<&'static Theme>,
     pub refused_themes  : Vec<String>,
+    /// A line for each theme file of the last scan that draws a color with less than its least contrast.
+    pub low_contrasts   : Vec<String>,
 
     // @INVARIANT One address per distinct value of a theme file. The Shell sees no theme change after rescanning
     // unchanged files, and such a scan leaks no bytes
@@ -368,6 +390,7 @@ pub struct SettingsState {
     text           : String,
     error          : Option<String>,
     invalid_values : Option<String>,
+    draft_history  : Box<DraftHistory>,
 }
 
 impl SettingsState {
@@ -469,10 +492,12 @@ impl SettingsState {
             }
             SettingsAction::DeleteDraft(start_id) => {
                 let is_shown = self.draft_start_id() == start_id && self.shows_stored_draft();
-                self.drop_stored_draft(start_id);
+                let is_for_nak = self.start_draft().edited.is_for_nak;
                 if let Some(start) = self.find_theme(start_id).filter(|_| is_shown) {
-                    self.open_theme(start);
+                    self.start_draft().open(StoredDraft::from_theme(start, is_for_nak));
                 }
+                self.record_draft_step(StepSource::Removed(start_id));
+                self.update_window_theme();
             }
             SettingsAction::SetDraftForNak(is_for_nak) => {
                 let is_shown = self.shows_stored_draft();
@@ -481,10 +506,12 @@ impl SettingsState {
                 draft.typed = None;
                 draft.follow_mode();
                 // A theme shown as it is keeps its stored draft, unless the mode gave it other colors
-                if is_shown || self.is_draft_changed() {
-                    self.store_draft();
-                }
-                self.settle_draft();
+                let source = match is_shown || self.is_draft_changed() {
+                    true => StepSource::Single,
+                    false => StepSource::Shown,
+                };
+                self.record_draft_step(source);
+                self.update_window_theme();
             }
             SettingsAction::ToggleDraftOnWindow => {
                 self.start_draft();
@@ -660,19 +687,15 @@ impl SettingsState {
 
     pub fn edit_draft_color(&mut self, text: String) {
         let draft = self.start_draft();
-        let key = draft
-            .edited
-            .theme
-            .list_colors()
-            .get(draft.picked)
-            .map_or("", |&(key, _)| key);
+        let picked = draft.picked;
+        let key = (draft.edited.theme.list_colors().get(picked)).map_or("", |&(key, _)| key);
         if let Some(rgba) = parse_typed_color(key, &text) {
             draft.has_change = true;
-            draft.edited.theme.set_color(draft.picked, rgba);
+            draft.edited.theme.set_color(picked, rgba);
             draft.follow_mode();
         }
         draft.typed = Some(text);
-        self.settle_draft();
+        self.settle_draft(StepSource::Typed(picked));
     }
 
     /// `slot` is the row of the field that took the focus, `None` for no field. Returns whether the Themes page changed.
@@ -680,6 +703,7 @@ impl SettingsState {
         if slot.is_none() && self.theme_draft.is_none() {
             return false;
         }
+        self.draft_history.open_source = None;
         let draft = self.start_draft();
         let had_text = draft.typed.take().is_some();
         let picked = slot.unwrap_or(draft.picked);
@@ -688,26 +712,41 @@ impl SettingsState {
         had_text || has_new_pick
     }
 
-    /// Stores a changed theme under edit as a draft, and updates the kept theme shown on the whole window when the
-    /// draft is on the window. Returns whether a change was there to store, which the draft cards of the page show.
-    pub fn settle_draft(&mut self) -> bool {
+    /// Makes a changed theme under edit a step of the history, and updates the kept theme shown on the whole window when
+    /// the draft is on the window. Returns whether a change was there, which the draft cards of the page show.
+    pub fn settle_draft(&mut self, source: StepSource) -> bool {
         let has_change = (self.theme_draft.as_mut()).is_some_and(|draft| mem::take(&mut draft.has_change));
         if has_change {
-            self.store_draft();
+            self.record_draft_step(source);
         }
-        if let Some(draft) = &mut self.theme_draft
-            && draft.on_window.is_some()
-        {
-            draft.on_window = Some(keep_theme("", "", draft.edited.theme, &mut self.kept_themes));
-        }
+        self.update_window_theme();
         has_change
     }
 
+    /// A name is no step of the history. The step the editor shows takes it, and the stored draft the editor shows.
     pub fn edit_draft_name(&mut self, text: String) {
-        self.start_draft().edited.name = text;
+        let draft = self.start_draft();
+        draft.edited.name.clone_from(&text);
+        let edited = draft.edited.clone();
+        self.draft_history.rename(text.as_bytes());
         if self.shows_stored_draft() {
-            self.store_draft();
+            self.put_stored_draft(edited.start_id, Some(edited));
         }
+    }
+
+    /// Puts the theme under edit one step back or forward in the page history. Returns whether a step was there.
+    pub fn step_draft_history(&mut self, is_redo: bool) -> bool {
+        let Some(crossed) = self.draft_history.move_by_one(is_redo) else {
+            return false;
+        };
+        let shown = self.draft_history.find_step(self.draft_history.at);
+        let shown = shown.map(|step| step.edited.to_stored());
+        if let (Some(draft), Some(shown)) = (&mut self.theme_draft, shown) {
+            draft.open(shown);
+        }
+        self.put_step_draft(&crossed, is_redo);
+        self.update_window_theme();
+        true
     }
 
     /// The text Copy puts on the clipboard, the theme file of the draft or the Rust constant of its palette.
@@ -800,6 +839,7 @@ impl SettingsState {
         files.sort_by_cached_key(|&file| (file.name.to_ascii_lowercase(), &file.name));
         let mut themes: Vec<&'static Theme> = Vec::new();
         let mut refused = Vec::new();
+        let mut low_contrasts = Vec::new();
         for file in files {
             let mut read_theme = |stem: &str| {
                 let id = stem.to_ascii_lowercase();
@@ -833,7 +873,10 @@ impl SettingsState {
                 None => continue,
             };
             match read {
-                Ok(theme) => themes.extend(theme),
+                Ok(theme) => {
+                    low_contrasts.extend(theme.and_then(|theme| format_low_contrasts(&file.name, theme)));
+                    themes.extend(theme);
+                }
                 Err(reason) => {
                     let shown = file.name.replace(is_forbidden_metadata_char, "");
                     refused.push(format!("Skipped {shown} ({reason})"));
@@ -844,9 +887,11 @@ impl SettingsState {
             refused.push(format!("Skipped remaining files past the {MAX_THEME_FILES}-file limit"));
         }
         self.theme_listing = listing;
-        let has_changed = themes != self.file_themes || refused != self.refused_themes;
+        let has_changed =
+            themes != self.file_themes || refused != self.refused_themes || low_contrasts != self.low_contrasts;
         self.file_themes = themes;
         self.refused_themes = refused;
+        self.low_contrasts = low_contrasts;
         if has_changed {
             self.apply_text();
         }
@@ -952,9 +997,11 @@ impl SettingsState {
         let saved = find_theme(&self.file_themes, &id);
         if let (Some(saved), Some(draft)) = (saved, &mut self.theme_draft) {
             let left = mem::replace(&mut draft.edited.start_id, saved.id);
-            if is_shown {
-                self.drop_stored_draft(left);
-            }
+            self.record_draft_step(if is_shown {
+                StepSource::Removed(left)
+            } else {
+                StepSource::Shown
+            });
         }
         Ok(file_name)
     }
@@ -1016,7 +1063,57 @@ impl SettingsState {
 
     fn open_draft(&mut self, edited: StoredDraft) {
         self.start_draft().open(edited);
-        self.settle_draft();
+        self.record_draft_step(StepSource::Shown);
+        self.update_window_theme();
+    }
+
+    // The kept theme the whole window shows follows the theme under edit while the draft is on the window
+    fn update_window_theme(&mut self) {
+        if let Some(draft) = &mut self.theme_draft
+            && draft.on_window.is_some()
+        {
+            draft.on_window = Some(keep_theme("", "", draft.edited.theme, &mut self.kept_themes));
+        }
+    }
+
+    // @INVARIANT A change makes the theme under edit the stored draft of the theme it started from while its colors
+    // differ from that theme, and removes that draft once they are the same. A step that only shows a theme leaves its
+    // draft as it is. Each step keeps the stored draft it replaced, so an undo puts that one back
+    fn record_draft_step(&mut self, source: StepSource) {
+        let Some(draft) = &self.theme_draft else {
+            return;
+        };
+        let edited = &draft.edited;
+        let (start_id, stores_edited) = match source {
+            StepSource::Shown => (edited.start_id, false),
+            StepSource::Removed(start_id) => (start_id, false),
+            _ => (edited.start_id, self.is_draft_changed()),
+        };
+        let before = find_stored_draft(&self.stored_drafts, start_id);
+        let has_new_draft = source != StepSource::Shown && before != stores_edited.then_some(edited);
+        let step = DraftStep {
+            edited: StepDraft::from_stored(edited),
+            stored_id: has_new_draft.then_some(start_id),
+            stored_before: before.map(StepDraft::from_stored),
+            stores_edited,
+        };
+        if let Some(undone) = self.draft_history.undo_change(&step.edited, source) {
+            self.put_step_draft(&undone, false);
+        } else if self.draft_history.record(step, source) {
+            self.put_step_draft(&step, true);
+        }
+    }
+
+    // Puts the stored draft that `step` changed as it was before the step, or with `is_redo` as the step left it
+    fn put_step_draft(&mut self, step: &DraftStep, is_redo: bool) {
+        let Some(start_id) = step.stored_id else {
+            return;
+        };
+        let draft = match is_redo {
+            true => step.stores_edited.then_some(step.edited),
+            false => step.stored_before,
+        };
+        self.put_stored_draft(start_id, draft.map(StepDraft::to_stored));
     }
 
     // Whether the theme under edit has other colors than the theme it started from
@@ -1027,34 +1124,33 @@ impl SettingsState {
         (self.find_theme(draft.edited.start_id)).is_none_or(|start| draft.edited.differs_from(start))
     }
 
-    // @INVARIANT A changed theme under edit is the draft of the theme it started from while its colors differ from
-    // that theme, in `stored_drafts` and in the drafts folder alike. A change that gives the colors of that theme back
-    // removes the draft, and a press on the card of a theme leaves its draft as it is
-    fn store_draft(&mut self) {
-        let Some(draft) = &self.theme_draft else {
+    // Writes or removes the stored draft of one theme, in `stored_drafts` and in the drafts folder alike
+    fn put_stored_draft(&mut self, start_id: &'static str, draft: Option<StoredDraft>) {
+        let at = (self.stored_drafts.iter()).position(|stored| stored.start_id == start_id);
+        let file_name = format!("{start_id}{THEME_FILE_SUFFIX}");
+        let Some(draft) = draft else {
+            if let Some(at) = at {
+                self.stored_drafts.remove(at);
+            }
+            if let Some(data_dir) = self.data_dir.as_ref().filter(|_| at.is_some()) {
+                // A file that stays gives its draft back at the next start
+                let _ = fs::remove_file(data_dir.path.join(DRAFTS_DIR_NAME).join(file_name));
+            }
             return;
         };
-        let edited = &draft.edited;
-        if !self.is_draft_changed() {
-            let start_id = edited.start_id;
-            return self.drop_stored_draft(start_id);
-        }
-        let at = (self.stored_drafts.iter()).position(|stored| stored.start_id == edited.start_id);
-        if at.is_some_and(|at| self.stored_drafts[at] == *edited) {
+        if at.is_some_and(|at| self.stored_drafts[at] == draft) {
             return;
         }
-        let slots = if edited.is_for_nak { THEME_SLOTS } else { PALETTE_SLOTS };
-        let text = format_theme_file(&edited.name, &edited.theme, slots);
-        let file_name = format!("{}{THEME_FILE_SUFFIX}", edited.start_id);
-        let edited = edited.clone();
+        let slots = if draft.is_for_nak { THEME_SLOTS } else { PALETTE_SLOTS };
+        let text = format_theme_file(&draft.name, &draft.theme, slots);
         // A window with no data folder keeps its drafts until it closes, and the banner of Settings names the folder
         let written = match self.data_dir {
             Some(_) => self.write_data_file(DRAFTS_DIR_NAME, &file_name, text),
             None => Ok(()),
         };
         match at {
-            Some(at) => self.stored_drafts[at] = edited,
-            None => self.stored_drafts.push(edited),
+            Some(at) => self.stored_drafts[at] = draft,
+            None => self.stored_drafts.push(draft),
         }
         if let Some(draft) = &mut self.theme_draft {
             draft.message = match written {
@@ -1068,28 +1164,29 @@ impl SettingsState {
         }
     }
 
-    fn drop_stored_draft(&mut self, start_id: &str) {
-        let count = self.stored_drafts.len();
-        self.stored_drafts.retain(|stored| stored.start_id != start_id);
-        if let Some(data_dir) = (self.data_dir.as_ref()).filter(|_| self.stored_drafts.len() != count) {
-            let file_name = format!("{start_id}{THEME_FILE_SUFFIX}");
-            // A file that stays gives its draft back at the next start
-            let _ = fs::remove_file(data_dir.path.join(DRAFTS_DIR_NAME).join(file_name));
-        }
-    }
-
     fn start_draft(&mut self) -> &mut ThemeDraft {
         let picked_theme = self.picked_theme();
         let stored = find_stored_draft(&self.stored_drafts, picked_theme.id);
-        self.theme_draft.get_or_insert_with(|| ThemeDraft {
-            edited: stored
+        let history = &mut self.draft_history;
+        self.theme_draft.get_or_insert_with(|| {
+            let edited = stored
                 .cloned()
-                .unwrap_or_else(|| StoredDraft::from_theme(picked_theme, true)),
-            picked: 0,
-            on_window: None,
-            typed: None,
-            message: None,
-            has_change: false,
+                .unwrap_or_else(|| StoredDraft::from_theme(picked_theme, true));
+            let step = DraftStep {
+                edited: StepDraft::from_stored(&edited),
+                stored_id: None,
+                stored_before: None,
+                stores_edited: false,
+            };
+            history.record(step, StepSource::Shown);
+            ThemeDraft {
+                edited,
+                picked: 0,
+                on_window: None,
+                typed: None,
+                message: None,
+                has_change: false,
+            }
         })
     }
 
@@ -1304,6 +1401,171 @@ impl SettingsState {
     }
 }
 
+// A theme under edit as a step of the history keeps it, with the name in a fixed buffer, so a step holds no pointer
+// to memory of the heap
+#[rustfmt::skip]
+#[derive(Clone, Copy)]
+struct StepDraft {
+    start_id   : &'static str,
+    theme      : Theme,
+    is_for_nak : bool,
+    name       : [u8; MAX_NAME_BYTES],
+    name_len   : usize,
+}
+
+impl StepDraft {
+    fn from_stored(stored: &StoredDraft) -> Self {
+        let mut draft = Self {
+            start_id: stored.start_id,
+            theme: stored.theme,
+            is_for_nak: stored.is_for_nak,
+            name: [0; MAX_NAME_BYTES],
+            name_len: 0,
+        };
+        draft.rename(stored.name.as_bytes());
+        draft
+    }
+
+    fn to_stored(self) -> StoredDraft {
+        StoredDraft {
+            start_id: self.start_id,
+            name: String::from_utf8_lossy(&self.name[..self.name_len]).into_owned(),
+            theme: self.theme,
+            is_for_nak: self.is_for_nak,
+        }
+    }
+
+    // A name has `MAX_NAME_BYTES` at most, the capacity of its field and the limit of a theme file
+    fn rename(&mut self, name: &[u8]) {
+        self.name_len = name.len().min(MAX_NAME_BYTES);
+        self.name[..self.name_len].copy_from_slice(&name[..self.name_len]);
+    }
+
+    // Whether the editor shows the same theme for both, whatever their names
+    fn shows_same(&self, other: &Self) -> bool {
+        self.start_id == other.start_id && self.theme == other.theme && self.is_for_nak == other.is_for_nak
+    }
+}
+
+// A state of the theme under edit in the page history, with the change the step made to a stored draft
+#[derive(Clone, Copy)]
+struct DraftStep {
+    edited: StepDraft,
+    /// The theme whose stored draft the step changed, `None` for a step that left the stored drafts as they were.
+    stored_id: Option<&'static str>,
+    /// The stored draft of that theme from before the step, where `None` is no draft.
+    stored_before: Option<StepDraft>,
+    /// Whether the step stored the theme under edit. A step that did not removed the draft.
+    stores_edited: bool,
+}
+
+// The last `DRAFT_HISTORY_STEPS` states of the theme under edit of a window, in one array of 28 KB that a step
+// allocates no memory for. `SettingsState` holds it in a `Box`, since the debug build moves a `SettingsState` over the
+// stack several times at startup and overflowed it with the array inside
+struct DraftHistory {
+    /// The steps from the oldest on, and `None` after the last one.
+    steps: [Option<DraftStep>; DRAFT_HISTORY_STEPS],
+    /// The step the editor shows, where an undo leaves the later steps for a redo.
+    at: usize,
+    /// The source of the last step, while a change of the same source goes on it.
+    open_source: Option<StepSource>,
+}
+
+impl Default for DraftHistory {
+    fn default() -> Self {
+        Self {
+            steps: [None; DRAFT_HISTORY_STEPS],
+            at: 0,
+            open_source: None,
+        }
+    }
+}
+
+impl DraftHistory {
+    // A change that gives the theme of the step before the shown one is an undo of the shown step, so a color typed
+    // back leaves no step. Returns the step it undid, and the step the editor shows then takes the name of `edited`
+    fn undo_change(&mut self, edited: &StepDraft, source: StepSource) -> Option<DraftStep> {
+        let is_change = !matches!(source, StepSource::Shown | StepSource::Removed(_));
+        if !is_change || self.shows(0, edited) || !self.shows(1, edited) {
+            return None;
+        }
+        let undone = self.move_by_one(false)?;
+        self.rename(&edited.name[..edited.name_len]);
+        Some(undone)
+    }
+
+    // Adds `step` after the shown one, in place of the steps an undo left for a redo. A typed letter and a repeat of a
+    // key go on the step of the same source before them. A step that shows the theme the editor has already is no
+    // step, unless it removed a draft. Returns whether the history took the step
+    fn record(&mut self, step: DraftStep, source: StepSource) -> bool {
+        let open_source = self.open_source.take();
+        if !matches!(source, StepSource::Removed(_)) && self.shows(0, &step.edited) {
+            return false;
+        }
+        let goes_on = match (source, open_source) {
+            (StepSource::Typed(slot), Some(StepSource::Typed(open))) => slot == open,
+            (StepSource::KeyRepeat(part), Some(StepSource::Key(open))) => part == open,
+            _ => false,
+        };
+        let is_last = self.find_step(self.at + 1).is_none();
+        match self.steps[self.at].as_mut().filter(|_| goes_on && is_last) {
+            Some(last) => {
+                // The step keeps the stored draft from before its first letter
+                let stored_before = last.stored_id.map_or(step.stored_before, |_| last.stored_before);
+                *last = match step.stored_id {
+                    Some(_) => DraftStep { stored_before, ..step },
+                    None => DraftStep {
+                        edited: step.edited,
+                        ..*last
+                    },
+                };
+            }
+            None => {
+                let kept = (self.steps.iter())
+                    .position(Option::is_none)
+                    .map_or(self.at + 1, |len| len.min(self.at + 1));
+                self.steps[kept..].fill(None);
+                if kept == DRAFT_HISTORY_STEPS {
+                    self.steps.copy_within(1.., 0);
+                }
+                self.at = kept.min(DRAFT_HISTORY_STEPS - 1);
+                self.steps[self.at] = Some(step);
+            }
+        }
+        self.open_source = match source {
+            StepSource::Shown | StepSource::Removed(_) => None,
+            StepSource::KeyRepeat(part) => Some(StepSource::Key(part)),
+            source => Some(source),
+        };
+        true
+    }
+
+    // Moves one step back or forward and returns the step the move crossed, the one an undo leaves or a redo reaches
+    fn move_by_one(&mut self, is_redo: bool) -> Option<DraftStep> {
+        let to = if is_redo { self.at + 1 } else { self.at.checked_sub(1)? };
+        let crossed = *self.find_step(self.at.max(to))?;
+        self.at = to;
+        self.open_source = None;
+        Some(crossed)
+    }
+
+    // Whether the step `back` steps before the shown one shows the theme of `edited`
+    fn shows(&self, back: usize, edited: &StepDraft) -> bool {
+        let step = self.at.checked_sub(back).and_then(|at| self.find_step(at));
+        step.is_some_and(|step| step.edited.shows_same(edited))
+    }
+
+    fn rename(&mut self, name: &[u8]) {
+        if let Some(step) = &mut self.steps[self.at] {
+            step.edited.rename(name);
+        }
+    }
+
+    fn find_step(&self, at: usize) -> Option<&DraftStep> {
+        self.steps.get(at)?.as_ref()
+    }
+}
+
 // The ids `settings.cfg` reads as a theme of nak, the one an older nak wrote for the theme of the OS included
 fn is_builtin_id(id: &str) -> bool {
     id == FORMER_SYSTEM_THEME || find_theme(&[], id).is_some()
@@ -1432,6 +1694,16 @@ fn apply_value(values: &mut Settings, key: &str, value: &str, file_themes: &[&'s
 
 fn find_theme(file_themes: &[&'static Theme], id: &str) -> Option<&'static Theme> {
     list_themes(file_themes).find(|theme| theme.id == id)
+}
+
+// The line of Settings for the theme file `file_name`, when it draws a color with less than its least contrast
+fn format_low_contrasts(file_name: &str, theme: &Theme) -> Option<String> {
+    let mut pairs = String::new();
+    for low in theme.find_low_contrasts().into_iter().flatten() {
+        let comma = if pairs.is_empty() { "" } else { ", " };
+        let _ = write!(pairs, "{comma}{} on {} {:.2}:1", low.key, low.on, low.ratio);
+    }
+    (!pairs.is_empty()).then(|| format!("Low contrast in {file_name} ({pairs})"))
 }
 
 fn find_stored_draft<'a>(stored_drafts: &'a [StoredDraft], start_id: &str) -> Option<&'a StoredDraft> {

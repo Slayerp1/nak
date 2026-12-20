@@ -6,9 +6,9 @@ use crate::pages::{
     DRAFT_STARTS, DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR, SETTINGS_CARDS, ThemeCardIds,
 };
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
-use crate::theme::tests::DUSK_FILE;
 use crate::theme::{
-    COLOR_NOTES, GRAYS, LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, PALETTE_SLOTS, THEME_SLOTS, THEMES,
+    COLOR_NOTES, GRAYS, LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MIN_TEXT_CONTRAST, PALETTE_SLOTS, THEME_SLOTS,
+    THEMES, format_color, format_theme_file, tests::DUSK_FILE,
 };
 use nak_ui::{Palette, with_alpha};
 
@@ -347,9 +347,8 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
     };
     assert_eq!(count_rows(&shell), THEME_SLOTS);
     assert!(COLOR_NOTES.iter().all(|note| has_view_text(shell.view(0), note)));
-    let colors = dusk.list_colors();
     let [bg_slot, accent_slot, bar_slot, border_slot, text_slot] =
-        ["bg", "accent", "bar", "border", "text"].map(|key| colors.iter().position(|&(slot, _)| slot == key).unwrap());
+        ["bg", "accent", "bar", "border", "text"].map(find_slot);
 
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(dusk));
     assert!(read_pane(&shell).tabs == dusk.bar && dusk.bar != dusk.palette.bg);
@@ -590,16 +589,7 @@ fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_o
     buffers.draw(&mut shell);
     let saved_path = dir.path.join(THEMES_DIR_NAME).join("night-sky-2.theme");
     let danger = shell.settings.theme().palette.danger;
-    let colors = SLATE.list_colors();
-    let [bg_field, text_field] = ["bg", "text"].map(|key| {
-        let slot = colors.iter().position(|&(slot, _)| slot == key).unwrap();
-        read_draft_row(shell.view(0), slot).field
-    });
-    let type_into = |shell: &mut Shell, buffers: &mut FrameBuffers, field: u64, text: &str| {
-        click_view_element(shell, buffers, field);
-        replace_focused_text(shell, text);
-        buffers.draw(shell);
-    };
+    let [bg_field, text_field] = ["bg", "text"].map(|key| read_draft_row(shell.view(0), find_slot(key)).field);
     type_into(&mut shell, &mut buffers, bg_field, "#101820");
     type_into(&mut shell, &mut buffers, text_field, "#202830");
 
@@ -772,19 +762,8 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     let slate_file = drafts_dir.join("slate.theme");
     let light_file = drafts_dir.join("light.theme");
     let accent = SLATE.palette.accent;
-    let [bg_slot, text_slot] = ["bg", "text"].map(|key| {
-        let colors = SLATE.list_colors();
-        colors.iter().position(|&(slot, _)| slot == key).unwrap()
-    });
-    let type_into = |shell: &mut Shell, buffers: &mut FrameBuffers, field: u64, text: &str| {
-        click_view_element(shell, buffers, field);
-        replace_focused_text(shell, text);
-        buffers.draw(shell);
-    };
-    let type_bg = |shell: &mut Shell, buffers: &mut FrameBuffers, text: &str| {
-        let field = read_draft_row(shell.view(0), bg_slot).field;
-        type_into(shell, buffers, field, text);
-    };
+    let [bg_slot, text_slot] = ["bg", "text"].map(find_slot);
+    let type_bg = |shell: &mut Shell, buffers: &mut FrameBuffers, text: &str| type_color(shell, buffers, bg_slot, text);
     let read_color = |shell: &Shell, slot: usize| read_draft_row(shell.view(0), slot).text;
     let read_name = |shell: &Shell| {
         let page = shell.view(0);
@@ -922,6 +901,344 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     buffers.draw(&mut shell);
     assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
     assert_eq!(read_color(&shell, bg_slot), "#303030");
+}
+
+// Catches a typed color, a drag, a held key or a pressed card that is no step or several, an undo or a redo that
+// leaves the row, the ring, the draft card or the draft file of another step, a redo that outlives a new change, a
+// key that skips the text of the focused field or steps the page from the name field, a color typed letter by
+// letter that is several steps, a card press that loses the stored draft or its name on the way back, an undo that
+// does not put back the draft a change replaced or the x removed, a drag the key skips, and more than 60 steps
+#[test]
+fn ctrl_z_and_ctrl_y_step_the_theme_under_edit_change_by_change_after_the_text_of_a_focused_field() {
+    let dir = TempDir::create("shell-theme-history");
+    let mut shell = open_settings(&dir);
+    open_through_bar(&mut shell, "about:themes");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let slate_file = dir.path.join(DRAFTS_DIR_NAME).join("slate.theme");
+    let accent = SLATE.palette.accent;
+    let [bg_slot, text_slot, selection_slot] = ["bg", "text", "selection"].map(find_slot);
+    let read_color = |shell: &Shell, slot: usize| read_draft_row(shell.view(0), slot).text;
+    let step = |shell: &mut Shell, buffers: &mut FrameBuffers, is_redo: bool| {
+        let has_stepped = shell.step_history(is_redo);
+        buffers.draw(shell);
+        has_stepped
+    };
+    let start_drag = |shell: &mut Shell, buffers: &mut FrameBuffers, to: [i32; 2]| {
+        let square = find_picker_part(shell, COLOR_FIELD_SQUARE).unwrap();
+        bring_view_element_into_view(shell, buffers, square, [1280, 800]);
+        move_into_part(shell, square, [300, 300]);
+        buffers.draw(shell);
+        press_left(shell);
+        buffers.draw(shell);
+        move_into_part(shell, square, to);
+        buffers.draw(shell);
+    };
+    let has_draft = |shell: &Shell, start: &str| {
+        let file = fs::read_to_string(&slate_file).unwrap_or_default();
+        read_draft_card(shell, SLATE.id, accent).is_some() && file.starts_with(start)
+    };
+    let slate_bg = read_color(&shell, bg_slot);
+
+    type_color(&mut shell, &mut buffers, bg_slot, "#101820");
+    start_drag(&mut shell, &mut buffers, [700, 600]);
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    let dragged = read_color(&shell, bg_slot);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&LIGHT));
+    assert!(![slate_bg.as_str(), "#101820", dragged.as_str()].contains(&read_color(&shell, bg_slot).as_str()));
+
+    assert!(step(&mut shell, &mut buffers, false));
+    assert_eq!(read_color(&shell, bg_slot), dragged);
+    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(step(&mut shell, &mut buffers, false));
+    assert!(read_color(&shell, bg_slot) == "#101820" && has_draft(&shell, "name=My theme\nbg=#101820\n"));
+    assert!(step(&mut shell, &mut buffers, false));
+    assert_eq!(read_color(&shell, bg_slot), slate_bg);
+    assert!(read_draft_card(&shell, SLATE.id, accent).is_none() && !slate_file.exists());
+    assert!(read_theme_card(shell.view(0), &DRAFT_STARTS, &SLATE, accent).has_ring);
+    assert!(!step(&mut shell, &mut buffers, false));
+
+    assert!(step(&mut shell, &mut buffers, true));
+    assert!(read_color(&shell, bg_slot) == "#101820" && has_draft(&shell, "name=My theme\nbg=#101820\n"));
+    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(step(&mut shell, &mut buffers, true) && step(&mut shell, &mut buffers, true));
+    assert!(!step(&mut shell, &mut buffers, true));
+    assert!(read_theme_card(shell.view(0), &DRAFT_STARTS, &LIGHT, accent).has_ring);
+    assert!(step(&mut shell, &mut buffers, false));
+    type_color(&mut shell, &mut buffers, bg_slot, "#202830");
+    assert!(!step(&mut shell, &mut buffers, true));
+
+    // A color with alpha is a color at six digits and another at eight, typed here one letter at a time
+    let selection = read_color(&shell, selection_slot);
+    let field = read_draft_row(shell.view(0), selection_slot).field;
+    click_view_element(&mut shell, &mut buffers, field);
+    let typed = "#11223344";
+    for end in 1..=typed.len() {
+        shell.edit_focused_text(|edit| {
+            edit.insert(&typed[end - 1..end]);
+            true
+        });
+        buffers.draw(&mut shell);
+    }
+    assert_eq!(read_color(&shell, selection_slot), typed);
+    assert!(step(&mut shell, &mut buffers, false));
+    assert!(read_color(&shell, selection_slot) == selection && read_color(&shell, bg_slot) == "#202830");
+    assert!(shell.view(0).input.field_edit.is_some());
+    assert!(step(&mut shell, &mut buffers, false));
+    assert!(read_color(&shell, bg_slot) == dragged && shell.view(0).input.field_edit.is_none());
+
+    // The name field has no typed letter, and the keys leave the colors and the focus to it
+    click_view_element(&mut shell, &mut buffers, DRAFT_NAME);
+    assert!(!step(&mut shell, &mut buffers, false));
+    assert!(read_color(&shell, bg_slot) == dragged && shell.view(0).input.field_edit.is_some());
+
+    // The draft of Slate has a name. The cards of Slate and of Light and the steps over them leave it as it is
+    type_into(&mut shell, &mut buffers, DRAFT_NAME, "Paper");
+    shell.focus_field(0, 0);
+    buffers.draw(&mut shell);
+    let paper = format!("name=Paper\nbg={dragged}\n");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&SLATE));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&LIGHT));
+    assert!(has_draft(&shell, &paper));
+    assert!(step(&mut shell, &mut buffers, false));
+    assert!(read_color(&shell, bg_slot) == slate_bg && has_draft(&shell, &paper));
+    assert!(step(&mut shell, &mut buffers, false));
+    assert!(read_color(&shell, bg_slot) == dragged && has_draft(&shell, &paper));
+    let page = shell.view(0);
+    assert_eq!(page.solver().element_text(find_view_element(page, DRAFT_NAME)), "Paper");
+    assert!(read_draft_card(&shell, SLATE.id, accent).unwrap().has_ring);
+    assert!(step(&mut shell, &mut buffers, true));
+    assert!(read_color(&shell, bg_slot) == slate_bg && has_draft(&shell, &paper));
+
+    // A change on Slate itself takes the place of its draft, and the step back puts that draft back
+    type_color(&mut shell, &mut buffers, bg_slot, "#303840");
+    assert!(has_draft(&shell, "name=My theme\nbg=#303840\n"));
+    shell.focus_field(0, 0);
+    buffers.draw(&mut shell);
+    assert!(step(&mut shell, &mut buffers, false));
+    assert!(read_color(&shell, bg_slot) == slate_bg && has_draft(&shell, &paper));
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::OpenDraft(SLATE.id));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::DeleteDraft(SLATE.id));
+    assert!(read_color(&shell, bg_slot) == slate_bg && !has_draft(&shell, "") && !slate_file.exists());
+    assert!(step(&mut shell, &mut buffers, false));
+    assert!(read_color(&shell, bg_slot) == dragged && has_draft(&shell, &paper));
+    assert!(step(&mut shell, &mut buffers, true));
+    assert!(read_color(&shell, bg_slot) == slate_bg && !has_draft(&shell, "") && !slate_file.exists());
+
+    // The key arrives in the middle of a drag, which ends as a step, and the key steps back over it
+    start_drag(&mut shell, &mut buffers, [600, 500]);
+    let held = read_color(&shell, bg_slot);
+    assert!(held != slate_bg && step(&mut shell, &mut buffers, false));
+    assert!(read_color(&shell, bg_slot) == slate_bg && !matches!(shell.mode, Mode::Dragging(_)));
+    release_left(&mut shell);
+    assert!(step(&mut shell, &mut buffers, true));
+    assert_eq!(read_color(&shell, bg_slot), held);
+
+    // A held key on the hue strip is a press and its repeats, one step in all
+    let hues = find_picker_part(&shell, COLOR_FIELD_HUE).unwrap();
+    shell.view_mut(0).show_keyboard_focus(hues);
+    for is_repeat in [false, true, true, true] {
+        let key = Key::Named(NamedKey::PageUp);
+        let moved = shell.apply_focused_control_key(PhysicalKey::Code(KeyCode::Fn), &key, None, is_repeat, [1280, 800]);
+        assert_eq!(moved, Some(true));
+        buffers.draw(&mut shell);
+    }
+    assert!(read_color(&shell, bg_slot) != held && step(&mut shell, &mut buffers, false));
+    assert_eq!(read_color(&shell, bg_slot), held);
+
+    for tone in 0..70 {
+        let slot = if tone % 2 == 0 { bg_slot } else { text_slot };
+        type_color(&mut shell, &mut buffers, slot, &format!("#0000{tone:02}"));
+    }
+    shell.focus_field(0, 0);
+    buffers.draw(&mut shell);
+    let undone = (0..70).take_while(|_| step(&mut shell, &mut buffers, false)).count();
+    assert_eq!((undone, read_color(&shell, bg_slot).as_str()), (59, "#000010"));
+}
+
+// Catches a hex field of the list or of the picker of an app whose first press places a caret or starts a drag, one
+// whose second press keeps the whole text selected, and a field without the option that selects its text at a press
+#[test]
+fn the_press_that_gives_a_hex_field_the_focus_selects_its_text_and_the_next_press_places_the_caret() {
+    let dir = TempDir::create("shell-theme-select");
+    let mut shell = open_settings(&dir);
+    open_through_bar(&mut shell, "about:themes");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    // A press after the time of a double click is a press with one click
+    let mut time = Instant::now();
+    // Whether the press left the whole text of the field selected, and whether it started a drag
+    let mut press = |shell: &mut Shell, buffers: &mut FrameBuffers, id: u64| {
+        let [x, y] = bring_view_element_into_view(shell, buffers, id, [1280, 800]);
+        shell.apply_pointer_move(PhysicalPosition::new(f64::from(x), f64::from(y)));
+        buffers.draw(shell);
+        time += MULTI_CLICK_TIME;
+        shell.apply_mouse_button(MouseButton::Left, true, time, 1280, 800);
+        let is_dragging = matches!(shell.mode, Mode::Dragging(_));
+        shell.apply_mouse_button(MouseButton::Left, false, time, 1280, 800);
+        buffers.draw(shell);
+        let edit = &shell.view(0).input.field_edit.as_ref().unwrap().edit;
+        [edit.selected_text() == Some(edit.text()), is_dragging]
+    };
+
+    let field = read_draft_row(shell.view(0), 0).field;
+    assert_eq!(press(&mut shell, &mut buffers, field), [true, false]);
+    assert_eq!(press(&mut shell, &mut buffers, field), [false, true]);
+    assert_eq!(press(&mut shell, &mut buffers, DRAFT_NAME), [false, true]);
+    assert_eq!(press(&mut shell, &mut buffers, field), [true, false]);
+
+    let files = GuestFiles::write("color_select", 1);
+    let mut shell = open_showcase_color(&files, &mut buffers);
+    let hex_field = SHOWCASE_COLOR + COLOR_HEX_ID_OFFSET;
+    assert_eq!(press(&mut shell, &mut buffers, hex_field), [true, false]);
+    assert_eq!(press(&mut shell, &mut buffers, hex_field), [false, true]);
+}
+
+// Catches a color with low contrast that has no border or line in the editor, during a drag too, or keeps them once
+// it has the contrast, a line on the row of another color, a color with alpha read as opaque, the refusal of Save
+// with no line before Save, and a theme file with low contrast that Settings drops or shows with no line
+#[test]
+fn a_color_with_low_contrast_gets_a_warning_line_in_the_editor_and_its_theme_file_one_in_settings() {
+    let dir = TempDir::create("shell-theme-contrast");
+    let palette = SLATE.palette;
+    let [text_slot, muted_slot, danger_slot, surface_slot] = ["text", "text_muted", "danger", "surface"].map(find_slot);
+    let mut dim = SLATE;
+    dim.set_color(danger_slot, palette.surface);
+    write_theme_file(
+        &dir,
+        "Dim.theme",
+        format_theme_file("Dim", &dim, THEME_SLOTS).as_bytes(),
+    );
+    let mut shell = open_settings(&dir);
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+
+    let solver = shell.view(0).solver();
+    let texts = (0..solver.elements().len()).filter(|&index| solver.elements()[index].text_color == palette.warning);
+    let lines: Vec<&str> = { texts }.map(|index| solver.element_text(index)).collect();
+    let [line] = lines[..] else {
+        panic!("{lines:?}");
+    };
+    assert!(
+        ["Dim.theme", "danger", "surface", "1.00:1"]
+            .iter()
+            .all(|part| line.contains(part)),
+        "{line}"
+    );
+    assert!(shell.settings.find_theme("dim").is_some());
+
+    open_through_bar(&mut shell, "about:themes");
+    buffers.draw(&mut shell);
+    // The pairs of the theme under edit below their least contrast. Each has one line under the row of its color
+    // with the color under it, its ratio and its least, and the rows with a line are the rows with the border
+    let list_low_pairs = |shell: &Shell| {
+        let theme = shell.settings.find_edited_draft().map_or(SLATE, |edited| edited.theme);
+        let lows = theme.find_low_contrasts();
+        for slot in 0..THEME_SLOTS {
+            let lines = read_row_lines(shell.view(0), slot, palette.warning);
+            let row_lows: Vec<_> = lows.iter().flatten().filter(|low| low.slot == slot).collect();
+            assert_eq!(lines.len(), row_lows.len(), "{slot} {lines:?}");
+            for low in row_lows {
+                let least = if low.is_refused { MIN_TEXT_CONTRAST } else { low.least };
+                let parts = [
+                    format!("on {} ", low.on),
+                    format!(" {:.2}:1", low.ratio),
+                    format!(" {least}:1"),
+                ];
+                assert!(
+                    lines.iter().any(|line| parts.iter().all(|part| line.contains(part))),
+                    "{lines:?}"
+                );
+            }
+            let has_border = read_draft_row(shell.view(0), slot).border == palette.warning;
+            assert_eq!(has_border, !lines.is_empty(), "{slot}");
+        }
+        let pairs = lows.into_iter().flatten().map(|low| (low.key, low.on, low.is_refused));
+        pairs.collect::<Vec<_>>()
+    };
+    assert!(list_low_pairs(&shell).is_empty());
+
+    type_color(&mut shell, &mut buffers, danger_slot, &format_color(palette.surface));
+    assert_eq!(list_low_pairs(&shell), [("danger", "surface", false)]);
+    type_color(&mut shell, &mut buffers, danger_slot, &format_color(palette.danger));
+    assert!(list_low_pairs(&shell).is_empty());
+
+    // The color of the text reads on the surface while it is opaque, and at an eighth of its alpha it does not
+    type_color(
+        &mut shell,
+        &mut buffers,
+        muted_slot,
+        &format_color(with_alpha(palette.text, 0x20)),
+    );
+    assert_eq!(list_low_pairs(&shell), [("text_muted", "surface", false)]);
+    type_color(&mut shell, &mut buffers, muted_slot, &format_color(palette.text));
+    assert!(list_low_pairs(&shell).is_empty());
+
+    // The surface under the muted text changes, and the line goes to the row of the muted text
+    type_color(&mut shell, &mut buffers, muted_slot, &format_color(palette.text_muted));
+    type_color(
+        &mut shell,
+        &mut buffers,
+        surface_slot,
+        &format_color(palette.text_muted | 0xFF),
+    );
+    assert!(list_low_pairs(&shell).contains(&("text_muted", "surface", false)));
+    type_color(&mut shell, &mut buffers, surface_slot, &format_color(palette.surface));
+    assert!(list_low_pairs(&shell).is_empty());
+
+    // The bottom of the square is black, which the dark page refuses as its text
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::PickDraftColor(text_slot));
+    let square = find_picker_part(&shell, COLOR_FIELD_SQUARE).unwrap();
+    bring_view_element_into_view(&mut shell, &mut buffers, square, [1280, 800]);
+    move_into_part(&mut shell, square, [500, 500]);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    move_into_part(&mut shell, square, [500, 1000]);
+    buffers.draw(&mut shell);
+    assert!(list_low_pairs(&shell).contains(&("text", "bg", true)));
+    release_left(&mut shell);
+    buffers.draw(&mut shell);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+    assert_eq!(read_draft_message(&shell).1, palette.danger);
+    assert!(list_low_pairs(&shell).contains(&("text", "bg", true)));
+}
+
+// The row of the color `key` in the list of the editor, the same for every theme
+fn find_slot(key: &str) -> usize {
+    let colors = SLATE.list_colors();
+    colors.iter().position(|&(slot, _)| slot == key).unwrap()
+}
+
+// Types `text` over the whole text of the field `field` of the page
+fn type_into(shell: &mut Shell, buffers: &mut FrameBuffers, field: u64, text: &str) {
+    click_view_element(shell, buffers, field);
+    replace_focused_text(shell, text);
+    buffers.draw(shell);
+}
+
+fn type_color(shell: &mut Shell, buffers: &mut FrameBuffers, slot: usize, text: &str) {
+    let field = read_draft_row(shell.view(0), slot).field;
+    type_into(shell, buffers, field, text);
+}
+
+// The texts in `color` under the row `slot` of the list of the editor, up to the row after it
+fn read_row_lines(view: &View, slot: usize, color: u32) -> Vec<String> {
+    let solver = view.solver();
+    let elements = solver.elements();
+    let find_row = |slot: usize| {
+        let field = elements
+            .iter()
+            .position(|field| find_draft_field(field.id) == Some(slot))?;
+        Some(elements[field].parent_index as usize)
+    };
+    let row = find_row(slot).expect("the list has the row");
+    let lines = (row + 1..find_row(slot + 1).unwrap_or(elements.len())).filter(|&line| {
+        elements[line].parent_index == elements[row].parent_index && elements[line].text_color == color
+    });
+    lines.map(|line| solver.element_text(line).to_owned()).collect()
 }
 
 // The Settings page in a Shell that reads its settings from `dir`, as a run of nak on that data folder

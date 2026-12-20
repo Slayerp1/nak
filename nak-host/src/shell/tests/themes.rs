@@ -614,13 +614,18 @@ fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_o
     // Another window wrote this file after the last scan of this one
     let from_another_window = DUSK_FILE.replace("name=Dusk", "name=Νύχτα");
     write_theme_file(&dir, "theme.theme", from_another_window.as_bytes());
-    for (name, line) in [
-        ("Νύχτα", "theme.theme"),
-        ("Νύχτα", "theme.theme"),
-        ("Ήλιος", "theme-2.theme"),
+    for (name, line, asks) in [
+        ("Νύχτα", "theme.theme", true),
+        ("Νύχτα", "theme.theme", true),
+        ("Ήλιος", "theme-2.theme", false),
     ] {
         type_into(&mut shell, &mut buffers, DRAFT_NAME, name);
         click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+        let confirm = find_settings_button(shell.view(0), &shell.settings, SettingsAction::ConfirmReplace);
+        assert_eq!(confirm.is_some(), asks, "{name}");
+        if asks {
+            click_draft_control(&mut shell, &mut buffers, SettingsAction::ConfirmReplace);
+        }
         assert_eq!(
             read_draft_message(&shell).0,
             format!("Saved as {line} in the themes folder")
@@ -656,6 +661,7 @@ fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_o
         assert!(code.contains(&field), "{key}");
     }
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::ConfirmReplace);
     assert_eq!(
         fs::read_to_string(&saved_path).unwrap().lines().count(),
         1 + PALETTE_SLOTS
@@ -673,6 +679,105 @@ fn a_saved_draft_is_a_theme_file_that_the_picker_shows_and_copy_gives_its_text_o
     let mut next_run = open_settings(&dir);
     buffers.draw(&mut next_run);
     assert_eq!(read_bar_and_page(&next_run), [0x1018_20FF, saved.palette.surface]);
+}
+
+// Catches an Overwrite or a Save over a file that writes before the person confirms, a dialog that Esc, a press beside it
+// or Cancel leaves open or that writes on its way out, a press or Ctrl+Z that reaches the page behind the dialog, a
+// focus left outside the dialog or lost after it, a Replace that writes a second file beside a file whose name has
+// capitals or that Ctrl+Z cannot step back, and an Overwrite button on a theme with no change or in the palette mode
+#[test]
+fn overwrite_and_a_save_over_a_file_write_only_after_replace_in_their_dialog() {
+    let dir = TempDir::create("shell-theme-overwrite");
+    let ember = DUSK_FILE.replace("name=Dusk", "name=Ember");
+    write_theme_file(&dir, "Ember.theme", ember.as_bytes());
+    let mut shell = open_settings(&dir);
+    open_through_bar(&mut shell, "about:themes");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let ember_path = dir.path.join(THEMES_DIR_NAME).join("Ember.theme");
+    let find_button = |shell: &Shell, action| find_settings_button(shell.view(0), &shell.settings, action);
+    let read_file = || fs::read_to_string(&ember_path).unwrap();
+
+    let start = shell.settings.find_theme("ember").unwrap();
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(start));
+    assert!(find_button(&shell, SettingsAction::OverwriteDraft).is_none());
+    type_color(&mut shell, &mut buffers, find_slot("bg"), "#203040");
+    let overwrite = find_button(&shell, SettingsAction::OverwriteDraft).unwrap();
+    assert!(has_view_text(shell.view(0), "Overwrite Ember"));
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
+    assert!(find_button(&shell, SettingsAction::OverwriteDraft).is_none());
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(true));
+
+    let save = find_button(&shell, SettingsAction::SaveDraft).unwrap();
+    // The backdrop carries the action of Cancel too, and the button comes after it
+    let find_cancel = |shell: &Shell| {
+        let mut elements = shell.view(0).solver().elements().iter().rev();
+        let cancel = elements
+            .find(|element| find_settings_action(element.id, &shell.settings) == Some(SettingsAction::CancelReplace));
+        cancel.unwrap().id
+    };
+    let press_beside = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        let [x, y] = bring_view_element_into_view(shell, buffers, save, [1280, 800]);
+        assert_ne!(shell.view(0).solver().find_hot_id(x, y), save);
+        click_at(shell, buffers, x, y);
+    };
+    for close in ["Esc", "a press beside", "Cancel"] {
+        click_view_element(&mut shell, &mut buffers, overwrite);
+        buffers.draw(&mut shell);
+        assert!(has_view_text(
+            shell.view(0),
+            "Do you want to overwrite the theme \"Ember\"?"
+        ));
+        assert_eq!(shell.view(0).input.keyboard_focus, find_cancel(&shell));
+        assert!(!shell.step_history(false));
+        buffers.draw(&mut shell);
+        match close {
+            "Esc" => assert!(shell.apply_escape()),
+            "a press beside" => press_beside(&mut shell, &mut buffers),
+            _ => {
+                let cancel = find_cancel(&shell);
+                click_view_element(&mut shell, &mut buffers, cancel);
+            }
+        }
+        buffers.draw(&mut shell);
+        assert!(find_button(&shell, SettingsAction::ConfirmReplace).is_none());
+        assert_eq!(shell.view(0).input.keyboard_focus, save);
+        assert_eq!(read_file(), ember);
+        assert_eq!(read_draft_row(shell.view(0), find_slot("bg")).text, "#203040");
+        assert_eq!(read_draft_message(&shell).0, "");
+    }
+
+    click_view_element(&mut shell, &mut buffers, overwrite);
+    buffers.draw(&mut shell);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::ConfirmReplace);
+    assert_eq!(shell.view(0).input.keyboard_focus, save);
+    assert!(read_file().starts_with("name=Ember\nbg=#203040\n"));
+    let files: Vec<String> = (fs::read_dir(dir.path.join(THEMES_DIR_NAME)).unwrap())
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".theme"))
+        .collect();
+    assert_eq!(files, ["Ember.theme"]);
+    assert_eq!(
+        read_draft_message(&shell).0,
+        "Saved as Ember.theme in the themes folder"
+    );
+    assert!(read_draft_card(&shell, "ember").is_none());
+    assert!(find_button(&shell, SettingsAction::OverwriteDraft).is_none());
+    assert!(shell.step_history(false));
+    buffers.draw(&mut shell);
+    assert!(read_draft_card(&shell, "ember").is_some());
+    assert!(shell.step_history(true));
+    buffers.draw(&mut shell);
+    assert!(read_draft_card(&shell, "ember").is_none());
+
+    type_color(&mut shell, &mut buffers, find_slot("bg"), "#304050");
+    type_into(&mut shell, &mut buffers, DRAFT_NAME, "ember");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SaveDraft);
+    assert!(find_button(&shell, SettingsAction::ConfirmReplace).is_some());
+    assert!(read_file().starts_with("name=Ember\nbg=#203040\n"));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::ConfirmReplace);
+    assert!(read_file().starts_with("name=ember\nbg=#304050\n"));
 }
 
 // Catches a dot that picks or starts from another theme than its variation, a picked dot with no ring or with the fill of

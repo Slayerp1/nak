@@ -20,6 +20,7 @@
 - Contrast warnings in the theme editor and Settings for colors below WCAG 2 minimum contrast
 - `Style::selects_on_focus` (`A11Y_SELECTS_ON_FOCUS`) to select all text in a field on the press that focuses it, used by the hex field of `ui.color_picker`
 - `Ctrl+Z` and `Ctrl+Y` (`Ctrl+Shift+Z`) in the theme editor step back and forward through the last 60 color changes, mode switches, saves, and card presses
+- `Overwrite <name>` in the theme editor writes a draft over the theme file it started from, and a `Save` whose name matches an existing theme file asks first, in a dialog that `Esc` or a click outside cancels
 - Theme editor drafts saved to `<data folder>/drafts/` across restarts as `<name> · Draft *` cards until saved or deleted with `x`
 - Theme editor at `about:themes` (opened from Appearance in Settings) with a color list, a color picker, a live preview pane, the theme under edit shown on the whole window, `Save` to `<data folder>/themes/<id>.theme`, and `Copy` of the file text or a Rust `const` `Palette`
 

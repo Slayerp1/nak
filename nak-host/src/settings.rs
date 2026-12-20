@@ -181,6 +181,9 @@ pub enum SettingsAction {
     /// The id of the theme the draft started from.
     OpenDraft(&'static str),
     SaveDraft,
+    OverwriteDraft,
+    ConfirmReplace,
+    CancelReplace,
     /// The Shell puts `SettingsState::format_draft` on the clipboard.
     CopyDraft,
     Register,
@@ -225,6 +228,7 @@ pub struct ThemeDraft {
     pub message    : Option<DraftMessage>,
     /// Whether a color changed since the theme was last stored as a draft.
     pub has_change : bool,
+    pub replacing  : Option<SaveTarget>,
 }
 
 impl ThemeDraft {
@@ -311,6 +315,14 @@ pub enum DraftLit {
 pub struct DraftMessage {
     pub text: String,
     pub is_refusal: bool,
+}
+
+pub struct SaveTarget {
+    pub name: String,
+    pub id: String,
+    /// File name in the themes folder, preserving the case of an existing file.
+    pub file_name: String,
+    pub replaces_file: bool,
 }
 
 #[rustfmt::skip]
@@ -447,6 +459,17 @@ impl SettingsState {
         }
     }
 
+    // A palette writes 17 colors, so «Overwrite» stays with the mode for nak and keeps the colors of nak of the file
+    pub fn find_overwritten_theme(&self) -> Option<&'static Theme> {
+        let edited = self.find_edited_draft().filter(|edited| edited.is_for_nak)?;
+        let start = self.file_themes.iter().find(|theme| theme.id == edited.start_id)?;
+        edited.differs_from(start).then_some(*start)
+    }
+
+    pub fn is_replacing(&self) -> bool {
+        (self.theme_draft.as_ref()).is_some_and(|draft| draft.replacing.is_some())
+    }
+
     /// The themes with a card in Settings and in the editor, in the order of their cards.
     pub fn list_theme_cards(&self) -> impl Iterator<Item = &'static Theme> {
         list_theme_cards(&self.file_themes)
@@ -518,18 +541,22 @@ impl SettingsState {
                 self.record_draft_step(source);
             }
             SettingsAction::SaveDraft => {
-                let message = match self.save_draft() {
-                    Ok(file_name) => DraftMessage {
-                        text: format!("Saved as {file_name} in the themes folder"),
-                        is_refusal: false,
-                    },
-                    Err(reason) => DraftMessage {
-                        text: format!("Not saved: {reason}"),
-                        is_refusal: true,
-                    },
-                };
-                self.start_draft().message = Some(message);
+                let target = self.find_save_target();
+                self.save_or_ask(target);
             }
+            SettingsAction::OverwriteDraft => {
+                if let Some(start) = self.find_overwritten_theme() {
+                    let target = self.find_file_target(start.name.to_owned(), start.id.to_owned());
+                    self.save_or_ask(Ok(target));
+                }
+            }
+            SettingsAction::ConfirmReplace => {
+                if let Some(target) = self.start_draft().replacing.take() {
+                    let saved = self.save_draft(&target);
+                    self.show_save_result(saved);
+                }
+            }
+            SettingsAction::CancelReplace => self.start_draft().replacing = None,
             SettingsAction::CopyDraft => {
                 let draft = self.start_draft();
                 let copied = if draft.edited.is_for_nak {
@@ -731,6 +758,9 @@ impl SettingsState {
 
     /// Puts the theme under edit one step back or forward in the page history. Returns whether a step was there.
     pub fn step_draft_history(&mut self, is_redo: bool) -> bool {
+        if self.is_replacing() {
+            return false;
+        }
         let Some(crossed) = self.draft_history.move_by_one(is_redo) else {
             return false;
         };
@@ -964,22 +994,42 @@ impl SettingsState {
         Ok(())
     }
 
-    // @INVARIANT `parse_theme_file` reads the text before the write, so Save refuses what the scan of the folder would
-    // skip and every saved file passes the rules of the scan
-    fn save_draft(&mut self) -> Result<String, String> {
-        let is_shown = self.shows_stored_draft();
-        let edited = &self.start_draft().edited;
-        let slots = if edited.is_for_nak { THEME_SLOTS } else { PALETTE_SLOTS };
-        let name = edited.name.trim().to_owned();
+    fn save_or_ask(&mut self, target: Result<SaveTarget, String>) {
+        let checked = target.and_then(|target| self.format_saved_text(&target).map(|_| target));
+        match checked {
+            Ok(target) if target.replaces_file => self.start_draft().replacing = Some(target),
+            Ok(target) => {
+                let saved = self.save_draft(&target);
+                self.show_save_result(saved);
+            }
+            Err(reason) => self.show_save_result(Err(reason)),
+        }
+    }
+
+    fn show_save_result(&mut self, saved: Result<String, String>) {
+        let message = match saved {
+            Ok(file_name) => DraftMessage {
+                text: format!("Saved as {file_name} in the themes folder"),
+                is_refusal: false,
+            },
+            Err(reason) => DraftMessage {
+                text: format!("Not saved: {reason}"),
+                is_refusal: true,
+            },
+        };
+        self.start_draft().message = Some(message);
+    }
+
+    fn find_save_target(&mut self) -> Result<SaveTarget, String> {
+        let name = self.start_draft().edited.name.trim().to_owned();
         if name.is_empty() {
             return Err("the name is empty".to_owned());
         }
-        let text = format_theme_file(&name, &edited.theme, slots);
         let data_dir = self.data_dir.as_ref().ok_or("nak found no data folder")?;
         let dir = data_dir.path.join(THEMES_DIR_NAME);
         let mut id = build_theme_id(&name)?;
         // A name with no ASCII letter, digit, or `_` takes `theme`, `theme-2`, and on, using the first id whose file
-        // holds this name already or does not exist, so a second Save of the name writes over its file
+        // holds this name already or does not exist, so a second Save of the name asks to write over its file
         if id.is_empty() {
             let mut ids = (1..=UNNAMED_THEME_IDS).map(|number| match number {
                 1 => UNNAMED_THEME_ID.to_owned(),
@@ -1004,12 +1054,43 @@ impl SettingsState {
         if is_builtin_id(&id) {
             return Err(format!("{id} is the id of a built-in theme"));
         }
-        parse_theme_file(&id, &text, &mut self.kept_themes)?;
-        let file_name = format!("{id}{THEME_FILE_SUFFIX}");
-        self.write_data_file(THEMES_DIR_NAME, &file_name, text)?;
+        Ok(self.find_file_target(name, id))
+    }
+
+    fn find_file_target(&mut self, name: String, id: String) -> SaveTarget {
+        self.scan_theme_files();
+        // Of two files whose names differ only in case, the scan reads the first by name, so the Save writes that one
+        let held = (self.theme_listing.iter())
+            .filter(|file| {
+                let stem = file.name.strip_suffix(THEME_FILE_SUFFIX);
+                file.stamp.is_some() && stem.is_some_and(|stem| stem.eq_ignore_ascii_case(&id))
+            })
+            .min_by(|first, second| first.name.cmp(&second.name));
+        SaveTarget {
+            file_name: held.map_or_else(|| format!("{id}{THEME_FILE_SUFFIX}"), |file| file.name.clone()),
+            replaces_file: held.is_some(),
+            name,
+            id,
+        }
+    }
+
+    // @INVARIANT `parse_theme_file` reads the text before the write, so Save refuses what the scan of the folder would
+    // skip and every saved file passes the rules of the scan
+    fn format_saved_text(&mut self, target: &SaveTarget) -> Result<String, String> {
+        let edited = &self.start_draft().edited;
+        let slots = if edited.is_for_nak { THEME_SLOTS } else { PALETTE_SLOTS };
+        let text = format_theme_file(&target.name, &edited.theme, slots);
+        parse_theme_file(&target.id, &text, &mut self.kept_themes)?;
+        Ok(text)
+    }
+
+    fn save_draft(&mut self, target: &SaveTarget) -> Result<String, String> {
+        let is_shown = self.shows_stored_draft();
+        let text = self.format_saved_text(target)?;
+        self.write_data_file(THEMES_DIR_NAME, &target.file_name, text)?;
         self.scan_theme_files();
         // The saved theme is the one under edit now, so a stored draft the editor showed leaves
-        let saved = find_theme(&self.file_themes, &id);
+        let saved = find_theme(&self.file_themes, &target.id);
         if let (Some(saved), Some(draft)) = (saved, &mut self.theme_draft) {
             let left = mem::replace(&mut draft.edited.start_id, saved.id);
             self.record_draft_step(if is_shown {
@@ -1018,7 +1099,7 @@ impl SettingsState {
                 StepSource::Shown
             });
         }
-        Ok(file_name)
+        Ok(target.file_name.clone())
     }
 
     // Writes `text` as `file_name` into the folder `dir_name` of the data folder
@@ -1190,6 +1271,7 @@ impl SettingsState {
                 typed: None,
                 message: None,
                 has_change: false,
+                replacing: None,
             }
         })
     }

@@ -43,7 +43,8 @@ use crate::os::environment::read_utc_offset_minutes;
 use crate::os::files::open_external_url;
 use crate::pages::{
     DRAFT_NAME, HostPage, PinFailureAction, SEARCH_ENGINE_ROW, find_draft_field, find_draft_lit, find_opened_page,
-    find_pin_failure_action, find_settings_action, find_zoom_at_permille, is_search_url_field, is_selected_setting,
+    find_pin_failure_action, find_replace_focus, find_settings_action, find_zoom_at_permille, is_search_url_field,
+    is_selected_setting,
 };
 use crate::pins::{PinStore, PinStoreError, SameKey};
 use crate::renderer::{FrameSlot, ImageTable, RING_SLOT_PRIMITIVES};
@@ -5178,6 +5179,7 @@ impl Shell {
         if action == SettingsAction::CopyDraft {
             write_clipboard(&self.settings.format_draft());
         }
+        let was_replacing = self.settings.is_replacing();
         let has_update_change = match action {
             SettingsAction::CheckForUpdates => Some(self.updater.check_now(read_unix_secs())),
             SettingsAction::InstallUpdate => Some(self.updater.install_update()),
@@ -5208,6 +5210,10 @@ impl Shell {
         self.follow_data_dir();
         self.start_updates();
         self.show_update_status();
+        if self.settings.is_replacing() != was_replacing {
+            let focus_id = find_replace_focus(&self.settings);
+            self.view_mut(index).set_keyboard_focus(focus_id);
+        }
         if self.settings.held_data_dir.is_none()
             && let Some(remote) = self.held_address.take()
         {
@@ -5751,13 +5757,15 @@ impl Shell {
         }
     }
 
-    // @INVARIANT The whole window shows the theme under edit, and a row shows a typed text, only while a View shows the
-    // Themes page, so a closed editor tab leaves neither behind and an opened one puts the theme on the window
+    // @INVARIANT The whole window shows the theme under edit, and a row shows a typed text or the Replace dialog, only
+    // while a View shows the Themes page, so a closed editor tab leaves none behind and an opened one puts the theme on
+    // the window
     fn follow_themes_page(&mut self) {
         if !self.has_themes_page()
             && let Some(draft) = &mut self.settings.theme_draft
         {
             draft.typed = None;
+            draft.replacing = None;
         }
         self.follow_draft_theme();
     }
@@ -5899,7 +5907,8 @@ impl Shell {
     // close
     fn dismiss_layers_on_press(&mut self, index: usize, hot_index: Option<usize>) -> bool {
         let PressDismissals { layers, delivers } = self.view(index).solver().find_press_dismissals(hot_index);
-        // A page of the Host keeps its layers, since only a guest reads the dismissal
+        self.dismiss_page_layers(index, &layers);
+        // A page of the Host keeps its other layers, since only a guest reads the dismissal
         if !layers.is_empty() && self.view(index).accepts_guest_input() {
             self.leave_closed_layers(index, &layers);
             let ids = layers.iter().map(|layer| layer.id);
@@ -5911,7 +5920,12 @@ impl Shell {
     // Esc closes the innermost top layer of the active View and gives the focus to its anchor when the anchor takes it
     fn dismiss_innermost_layer(&mut self) -> bool {
         let index = self.tab().active_view;
-        // A page of the Host keeps its layers, since only a guest reads the dismissal
+        if self.view(index).is_host_page() {
+            self.solve_view_hit_test(index);
+            let layer = self.view(index).solver().find_innermost_layer();
+            return layer.is_some_and(|layer| self.dismiss_page_layers(index, &[layer]));
+        }
+        // A page of the Host keeps its other layers, since only a guest reads the dismissal
         if !self.view(index).accepts_guest_input() {
             return false;
         }
@@ -5936,6 +5950,21 @@ impl Shell {
                 view.mark_link_focus();
             }
         }
+        true
+    }
+
+    // A page of the Host has no event queue, so a closed layer runs the settings action of its id
+    fn dismiss_page_layers(&mut self, index: usize, layers: &[OpenLayer]) -> bool {
+        let action = layers
+            .iter()
+            .find_map(|layer| find_settings_action(layer.id, &self.settings));
+        let Some(action) = action.filter(|_| self.view(index).is_host_page()) else {
+            return false;
+        };
+        self.settings.apply_action(action);
+        self.rebuild_from_settings();
+        let focus_id = find_replace_focus(&self.settings);
+        self.view_mut(index).set_keyboard_focus(focus_id);
         true
     }
 

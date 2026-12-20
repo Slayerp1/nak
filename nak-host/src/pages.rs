@@ -22,7 +22,7 @@ use crate::scale::{ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{
     CloseLastView, DEFAULT_DRAFT_NAME, DraftLit, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL,
-    Settings, SettingsAction, SettingsState, StoredDraft,
+    SaveTarget, Settings, SettingsAction, SettingsState, StoredDraft,
 };
 use crate::theme::{
     COLOR_NOTES, GRAYS, LowContrast, MAX_NAME_BYTES, MIN_TEXT_CONTRAST, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, Theme,
@@ -243,6 +243,11 @@ const DRAFT_FOR_NAK: u64 = id("themes_for_nak");
 const DRAFT_FOR_APP: u64 = id("themes_for_app");
 const DRAFT_SAVE: u64 = id("themes_save");
 const DRAFT_COPY: u64 = id("themes_copy");
+const DRAFT_OVERWRITE: u64 = id("themes_overwrite");
+const DRAFT_REPLACE_BACKDROP: u64 = id("themes_replace_backdrop");
+const DRAFT_REPLACE: u64 = id("themes_replace");
+const DRAFT_REPLACE_CANCEL: u64 = id("themes_replace_cancel");
+const DRAFT_REPLACE_WIDTH: u16 = 420;
 const DRAFT_NAME_MIN_WIDTH: u16 = 160;
 const DRAFT_MESSAGE_HEIGHT: u16 = 20;
 const DRAFT_PICKER_ID_NAME: &str = "themes_picker";
@@ -927,6 +932,14 @@ pub fn find_pin_failure_action(id: u64) -> Option<PinFailureAction> {
         PIN_OPEN_WITHOUT_LINK_KEY => Some(PinFailureAction::OpenWithoutLinkKey),
         PIN_START_NEW_STORE => Some(PinFailureAction::StartNewStore),
         _ => None,
+    }
+}
+
+pub fn find_replace_focus(settings: &SettingsState) -> u64 {
+    if settings.is_replacing() {
+        DRAFT_REPLACE_CANCEL
+    } else {
+        DRAFT_SAVE
     }
 }
 
@@ -1759,7 +1772,8 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
         _ => &[],
     };
     let row_count = if is_for_nak { THEME_SLOTS } else { PALETTE_SLOTS };
-    write_page_column(ui, THEMES_TITLE, THEMES_PAGE_MAX_WIDTH, |ui| {
+    let overwritten = settings.find_overwritten_theme();
+    let content = |ui: &mut Ui<'p, &mut LayoutSolver>| {
         ui.container(Style::new().expand_w().gap(HEADING_GAP), |ui| {
             ui.text(Style::new().font_size(LABEL_FONT_PX), "Start from");
             ui.row(Style::new().wrap().expand_w().gap(CONTROL_GAP), |ui| {
@@ -1790,6 +1804,13 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
                 let field = ui.style_text_field(DRAFT_NAME).min_w(DRAFT_NAME_MIN_WIDTH);
                 ui.host_text_field(field.max_w(DRAFT_COLUMN_WIDTH), name, MAX_NAME_BYTES as u32, "Name");
                 ui.button(DRAFT_SAVE, "Save", Variant::Primary);
+                if let Some(start) = overwritten {
+                    ui.button(
+                        DRAFT_OVERWRITE,
+                        format_args!("Overwrite {}", start.name),
+                        Variant::Secondary,
+                    );
+                }
                 let copy = if is_for_nak { "Copy file text" } else { "Copy Rust code" };
                 ui.button(DRAFT_COPY, copy, Variant::Secondary);
             });
@@ -1851,6 +1872,25 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
                 };
                 write_theme_preview(ui, theme, lit_key);
             });
+        });
+    };
+    let replacing = draft.and_then(|draft| draft.replacing.as_ref());
+    write_page_with_layers(ui, THEMES_TITLE, THEMES_PAGE_MAX_WIDTH, content, |ui| {
+        if let Some(target) = replacing {
+            write_replace_dialog(ui, target, settings);
+        }
+    });
+}
+
+fn write_replace_dialog(ui: &mut Ui<&mut LayoutSolver>, target: &SaveTarget, settings: &SettingsState) {
+    let replaced = settings.find_theme(&target.id);
+    let name = replaced.map_or(target.file_name.as_str(), |theme| theme.name);
+    ui.modal(DRAFT_REPLACE_BACKDROP, DRAFT_REPLACE_WIDTH, |ui| {
+        let question = Style::new().wrap().font_size(LABEL_FONT_PX);
+        ui.text(question, format_args!("Do you want to overwrite the theme \"{name}\"?"));
+        ui.row(Style::new().gap(CONTROL_GAP), |ui| {
+            ui.button(DRAFT_REPLACE, "Overwrite", Variant::Primary);
+            ui.button(DRAFT_REPLACE_CANCEL, "Cancel", Variant::Secondary);
         });
     });
 }
@@ -2030,6 +2070,17 @@ fn write_page_column<'p>(
     max_w: u16,
     content: impl FnOnce(&mut Ui<'p, &mut LayoutSolver>),
 ) {
+    write_page_with_layers(ui, title, max_w, content, |_| {});
+}
+
+// `layers` writes the top layers of the page under the page box, so a modal backdrop covers the whole View
+fn write_page_with_layers<'p>(
+    ui: &mut Ui<'p, &mut LayoutSolver>,
+    title: &str,
+    max_w: u16,
+    content: impl FnOnce(&mut Ui<'p, &mut LayoutSolver>),
+    layers: impl FnOnce(&mut Ui<'p, &mut LayoutSolver>),
+) {
     let palette = ui.palette;
     let page = Style::new()
         .scroll_y()
@@ -2042,6 +2093,7 @@ fn write_page_column<'p>(
             ui.text(Style::new().font_size(TITLE_FONT_PX), title);
             content(ui);
         });
+        layers(ui);
     });
 }
 
@@ -2193,6 +2245,7 @@ fn find_clicked_theme(
 fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction> {
     let draft = settings.theme_draft.as_ref();
     let is_for_nak = (settings.find_edited_draft()).is_none_or(|edited| edited.is_for_nak);
+    let is_replacing = draft.is_some_and(|draft| draft.replacing.is_some());
     let find_stored_draft = |id_name: &str| settings.stored_drafts.get(item_index(id, id_name)? as usize);
     if let Some(stored) = find_stored_draft(DRAFT_DELETE_ID_NAME) {
         return Some(SettingsAction::DeleteDraft(stored.start_id));
@@ -2211,6 +2264,11 @@ fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction
         DRAFT_FOR_NAK => (!is_for_nak).then_some(SettingsAction::SetDraftForNak(true)),
         DRAFT_FOR_APP => is_for_nak.then_some(SettingsAction::SetDraftForNak(false)),
         DRAFT_SAVE => Some(SettingsAction::SaveDraft),
+        DRAFT_OVERWRITE => settings
+            .find_overwritten_theme()
+            .map(|_| SettingsAction::OverwriteDraft),
+        DRAFT_REPLACE => is_replacing.then_some(SettingsAction::ConfirmReplace),
+        DRAFT_REPLACE_BACKDROP | DRAFT_REPLACE_CANCEL => is_replacing.then_some(SettingsAction::CancelReplace),
         DRAFT_COPY => Some(SettingsAction::CopyDraft),
         _ => None,
     }

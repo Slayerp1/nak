@@ -211,13 +211,13 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
 
     float fill_alpha = 1.0 - smoothstep(-0.5, 0.5, dist);
 
-    // KIND 0 passes one test here, since KIND 1 and KIND 3 returned above
-    if (kind != 0u) {
-        // Pass 4 leaves out a field with a side of 0
-        if (kind == 4u) {
-            return draw_color_field(p, input.local_center / p.size + 0.5) * fill_alpha;
-        }
-        // KIND 2 draws an image over bg_color in an SDF box with its border and opacity
+    // KIND 4 and KIND 2 get separate tests, as one test of KIND 0 around both made the dashboard draw 1 % slower on the GPU.
+    // Pass 4 leaves out a field with a side of 0
+    if (kind == 4u) {
+        return draw_color_field(p, input.local_center / p.size + 0.5) * fill_alpha;
+    }
+    // KIND 2 draws an image over bg_color in an SDF box with its border and opacity
+    if (kind == 2u) {
         float4 image_pm = float4(0.0);
         if (fill_alpha > 0.0) {
             float4 texel = sample_image(p, input.local_center);

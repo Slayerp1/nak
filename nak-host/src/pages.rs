@@ -151,6 +151,8 @@ const HOME_CARD_TITLE_PX: [u16; 2] = [16, 22];
 const HOME_CARD_PAD: [u16; 2] = [14, 26];
 const HOME_CARD_GAP: [u16; 2] = [10, 18];
 const HOME_CARD_MIN_WIDTH: u16 = 220;
+// Wider than a third of the column, so the two games share a line of two columns
+const HOME_GAME_MIN_WIDTH: u16 = 300;
 const HOME_TEXT_MAX_WIDTH: u16 = 640;
 const HOME_TAG_PADDING_X: u16 = 6;
 const HOME_TAG_RADIUS: u16 = 4;
@@ -167,8 +169,10 @@ const CURATED_APPS: [CuratedApp; 3] = [
     CuratedApp { slug: "showcase", title: "Showcase", is_full_stack: false, description: "Controls, layout, canvas, text and scrolling, the widgets of nak-ui in one app." },
 ];
 const DOOM_SLUG: &str = "doom";
-const DOOM_DESCRIPTION: &str = "The 1993 shooter, running inside the sandbox of nak.";
+const DOOM_DESCRIPTION: &str = "The 1993 shooter, inside the nak sandbox.";
 const DOOM_SOURCE_URL: &str = "https://github.com/nak-labs/doomgeneric";
+const MINES_SLUG: &str = "mines";
+const MINES_DESCRIPTION: &str = "Clear the board against the clock and make a high score!";
 const DISCORD_URL: &str = "https://discord.gg/dwy5E5ar9N";
 #[rustfmt::skip]
 const COMMUNITY_LINKS: [(&str, &str, &str); 4] = [
@@ -1511,7 +1515,7 @@ fn write_home_header(ui: &mut Ui<&mut LayoutSolver>) {
     ui.text(welcome, HOME_WELCOME);
 }
 
-// The cards share one column width and a narrow pane wraps them, while DOOM has no `min_w` and takes a whole line
+// The cards share one column width and a narrow pane wraps them, three apps on the first line and two games on the next
 fn write_home_apps(ui: &mut Ui<&mut LayoutSolver>) {
     let palette = ui.palette;
     let card = Style::new()
@@ -1557,29 +1561,41 @@ fn write_home_apps(ui: &mut Ui<&mut LayoutSolver>) {
         .expand_w()
         .cq_gap(HOME_CARD_GAP[0], HOME_CARD_GAP[1])
         .cq_linear();
-    ui.container(grid, |ui| {
-        for app in &CURATED_APPS {
-            let style = card.min_w(HOME_CARD_MIN_WIDTH).expand_h();
-            let style = ui.with_link(id(app.slug), style, build_target(app.slug));
-            ui.container(style, |ui| {
-                write_head(ui, app.title, app.is_full_stack);
-                ui.text(description, app.description);
+    let lines = Style::new()
+        .expand_w()
+        .cq_gap(HOME_CARD_GAP[0], HOME_CARD_GAP[1])
+        .cq_linear();
+    ui.container(lines, |ui| {
+        ui.container(grid, |ui| {
+            for app in &CURATED_APPS {
+                let style = card.min_w(HOME_CARD_MIN_WIDTH).expand_h();
+                let style = ui.with_link(id(app.slug), style, build_target(app.slug));
+                ui.container(style, |ui| {
+                    write_head(ui, app.title, app.is_full_stack);
+                    ui.text(description, app.description);
+                });
+            }
+        });
+        ui.container(grid, |ui| {
+            let game = card.min_w(HOME_GAME_MIN_WIDTH).expand_h();
+            let doom = ui.with_link(id(DOOM_SLUG), game, build_target(DOOM_SLUG));
+            ui.container(doom, |ui| {
+                write_head(ui, "DOOM", false);
+                ui.text(description, DOOM_DESCRIPTION);
+                let license = Style::new().row().wrap().center_cross();
+                ui.container(license, |ui| {
+                    ui.text(Style::new(), "GPL-2.0 · ");
+                    ui.link_to(id("home.doom_source"), Style::new(), "Source code", DOOM_SOURCE_URL);
+                });
             });
-        }
-        let doom = ui.with_link(id(DOOM_SLUG), card, build_target(DOOM_SLUG));
-        ui.container(doom, |ui| {
-            write_head(ui, "DOOM", false);
-            ui.text(description, DOOM_DESCRIPTION);
-            let license = Style::new().row().wrap().center_cross();
-            ui.container(license, |ui| {
-                ui.text(Style::new(), "GPL-2.0 · ");
-                ui.link_to(id("home.doom_source"), Style::new(), "Source code", DOOM_SOURCE_URL);
-                ui.text(Style::new(), " · Shareware game data by id Software");
+            let mines = ui.with_link(id(MINES_SLUG), game, build_target(MINES_SLUG));
+            ui.container(mines, |ui| {
+                write_head(ui, "Mines", true);
+                ui.text(description, MINES_DESCRIPTION);
             });
         });
     });
 }
-
 fn write_home_community(ui: &mut Ui<&mut LayoutSolver>) {
     let palette = ui.palette;
     let pill = Style::new()
@@ -3793,6 +3809,39 @@ mod tests {
             marks: collect_rects(&slider_parts[1..slider_parts.len() - 1]),
             labels: collect_rects(&collect_children(scale)[1..]),
         }
+    }
+
+    // Catches a home page whose two games leave the line under the three apps, or differ in width or height
+    #[test]
+    fn the_home_page_puts_three_apps_on_a_line_and_the_two_games_under_them_at_one_size() {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        HostPage::Home.build(&mut ui, &SettingsState::default());
+        let viewport = ClipRect::from_viewport(0, 0, WIDE_PANE, PANE_HEIGHT);
+        let scrolls = crate::scroll::ScrollStates::default();
+        solver.solve(
+            viewport,
+            &scrolls,
+            -1,
+            -1,
+            0,
+            None,
+            None,
+            &mut HostFonts::new(),
+            &mut [],
+        );
+        let rect_of = |slug: &str| solver.node_rect(find_element(&solver, id(slug)));
+        let apps = CURATED_APPS.map(|app| rect_of(app.slug));
+        let [doom, mines] = [DOOM_SLUG, MINES_SLUG].map(rect_of);
+        assert!(
+            apps.iter().all(|app| app.y == apps[0].y && app.h == apps[0].h),
+            "{apps:?}"
+        );
+        assert!(
+            doom.y > apps[0].y + apps[0].h && doom.y == mines.y,
+            "{doom:?} {mines:?}"
+        );
+        assert_eq!([doom.w, doom.h], [mines.w, mines.h]);
     }
 
     fn solve_settings_page(settings: &SettingsState, pane_w: i32) -> LayoutSolver {

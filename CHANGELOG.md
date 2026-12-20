@@ -10,7 +10,7 @@
 - Right click and context menus for apps (`.takes_right_click()`, `ui.context_menu`, `frame.right_clicked_id()`, `frame.right_pressed_id()`, `frame.is_context_menu_open(id)`, `Shift+F10`, and `Menu`), plus built-in right-click menus for `nak` pages, the address bar, and tabs (`Ctrl+T` opens a tab beside the active one)
 - Themes for `nak` (`Slate`, `Mocha`, `Gray`, `Ember` and `Light`) under Appearance in Settings, custom `<data folder>/themes/<id>.theme` files, and `frame.uses_dark_mode()`, `frame.uses_high_contrast()`, and `frame.uses_reduced_motion()` on every frame
 - Host-owned color picker (`ui.color_picker(id, &mut color)` with optional `.alpha()`, `PickedColor`, and `ColorInput`) with a saturation-value square, hue strip, optional alpha strip, swatch, and hex field
-- `mines` example full-stack game with server-tracked best times and right-click flagging
+- `mines` example full-stack game with server-tracked best times and right-click flagging, with a card beside `DOOM` on the home page
 - `http://` links open in the system browser after showing the unencrypted scheme in the link preview
 - `Query::take_changed` for reacting to refreshed responses even when the payload length stays the same
 - `nak --screenshot` accepts `--with-bars` to include the tab bar and address bar, and `--theme <id>` to pick the theme

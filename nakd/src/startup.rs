@@ -5,13 +5,16 @@
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_CERT_BYTES, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS};
+use nak_abi::nak_file::NAK_FILE_SUFFIX;
 use nak_abi::rotation::{PublisherIdentity, has_chain_key};
 use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
+use nak_pack::site::ROOT_STEM;
 use nak_pack::{
     PublisherKeyFile, build_delegation_with_chain, derive_pubkey, format_pubkey_hex, generate_seed,
     parse_publisher_key_file,
@@ -21,8 +24,9 @@ use nak_transport::{DelegationCheckError, VerifiedDelegation, format_utc, verify
 use crate::catalog::{Catalog, read_single_file_stem};
 use crate::limits::{MIN_IP_MEMORY, calculate_memory_split};
 use crate::os::raise_open_file_limit;
+use crate::router::Router;
 use crate::static_files::StaticFiles;
-use crate::upstream::Upstreams;
+use crate::upstream::{Upstreams, find_skip_reason};
 
 pub(crate) const DEFAULT_MAX_MEMORY_MIB: usize = 512;
 pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 4096;
@@ -49,6 +53,8 @@ const MAX_DISK_WORKERS: usize = 16;
 const SPARE_FDS: usize = 64;
 const FDS_PER_IO_WORKER: usize = 4;
 const FDS_PER_BIND: usize = 2;
+// A reload opens the new catalog's one-file apps while the old catalog is still held.
+const FDS_PER_ONE_FILE: usize = 2;
 const MIN_LINKS: usize = 16;
 const MIN_OPEN_FILES: usize = 16;
 const MIN_UPSTREAM_SOCKETS: usize = 16;
@@ -228,6 +234,7 @@ impl BackendOptions {
 #[rustfmt::skip]
 pub struct Site {
     pub(crate) catalog      : Arc<Catalog>,
+    pub(crate) source       : Arc<CatalogSource>,
     pub(crate) static_files : Arc<StaticFiles>,
     pub(crate) cert_der     : Vec<u8>,
     pub(crate) server_seed  : [u8; KEY_BYTES],
@@ -236,11 +243,9 @@ pub struct Site {
     pub(crate) binds        : Vec<IpAddr>,
     pub(crate) port         : u16,
     pub(crate) limits       : ServerLimits,
-    pub(crate) single_file  : Option<PathBuf>,
     pub(crate) upstreams    : Arc<Upstreams>,
     is_dev    : bool,
     link_host : String,
-    publisher : PublisherIdentity,
     notices   : Vec<String>,
 }
 
@@ -353,38 +358,29 @@ impl Site {
             }
         };
         let not_after = delegation.not_after;
-        let catalog = if metadata.is_dir() {
-            Catalog::load_folder(target, &publisher, &mut notices)?
-        } else {
-            Catalog::load_file(target, &publisher, &mut notices)?
+        let source = CatalogSource {
+            target: std::path::absolute(target)
+                .map_err(|error| format!("cannot resolve {}: {error}", target.display()))?,
+            is_folder: metadata.is_dir(),
+            publisher,
+            upstreams: options.upstreams.clone(),
+            statics: options.statics.clone(),
         };
-        if catalog.apps().is_empty() {
-            notices.push(format!("warning: {} holds no app to serve", target.display()));
-        }
-        let single_file = (!metadata.is_dir()).then_some(target.as_path());
-        let upstreams = Upstreams::parse(&options.upstreams, &options.statics, &catalog, single_file, &notices)?;
+        let (catalog, upstreams) = source.load(&mut notices)?;
         if options.limits.max_upstream_sockets.is_some() && upstreams.count_addresses() == 0 {
             return Err("--max-upstream-sockets needs at least one --upstream".to_owned());
         }
         let hidden_folders = upstreams.collect_hidden_folders(&abs_files_folder);
         let static_folders = upstreams.collect_static_folders(&abs_files_folder);
-        let one_files = (catalog.apps().iter())
-            .filter_map(|app| Some((app.slug.as_str().into(), Arc::clone(app.assets.as_ref()?))))
-            .collect();
-        let folder_indexes = (catalog.apps().iter())
-            .filter(|app| app.assets.is_none())
-            .filter_map(|app| Some((app.slug.as_str().into(), Arc::clone(app.asset_index.as_ref()?))))
-            .collect();
         let static_files = Arc::new(StaticFiles::new(
             abs_files_folder,
             abs_secret_key,
             hidden_folders,
             static_folders,
-            one_files,
-            folder_indexes,
         ));
         Ok(Self {
             catalog: Arc::new(catalog),
+            source: Arc::new(source),
             static_files,
             cert_der,
             server_seed,
@@ -393,18 +389,18 @@ impl Site {
             binds: options.binds.clone(),
             port,
             limits: options.limits,
-            single_file: (!metadata.is_dir()).then(|| target.clone()),
             upstreams: Arc::new(upstreams),
             is_dev,
             link_host,
-            publisher,
             notices,
         })
     }
 
     /// The apps served from a one file, each of which holds its file open while the server runs.
     pub(crate) fn count_one_files(&self) -> usize {
-        (self.catalog.apps().iter()).filter(|app| app.assets.is_some()).count()
+        (self.catalog.apps().iter())
+            .filter(|app| app.files.is_one_file())
+            .count()
     }
 
     /// Startup warnings from validation and catalog loading (such as expiring delegations, skipped `.nak` files, or a
@@ -420,7 +416,7 @@ impl Site {
 
     /// Formats a `nak://` link with `?nak-key=<64-hex>` for every preloaded app on `port`.
     pub fn format_links(&self, port: u16) -> Vec<String> {
-        let key = format_pubkey_hex(&self.publisher.genesis);
+        let key = format_pubkey_hex(&self.source.publisher.genesis);
         self.catalog
             .apps()
             .iter()
@@ -439,8 +435,66 @@ impl fmt::Debug for Site {
             .field("link_host", &self.link_host)
             .field("not_after", &self.not_after)
             .field("limits", &self.limits)
-            .field("single_file", &self.single_file)
+            .field("single_file", &self.source.single_file())
             .finish_non_exhaustive()
+    }
+}
+
+#[rustfmt::skip]
+pub(crate) struct CatalogSource {
+    target    : PathBuf,
+    is_folder : bool,
+    publisher : PublisherIdentity,
+    upstreams : Vec<String>,
+    statics   : Vec<String>,
+}
+
+impl CatalogSource {
+    pub(crate) fn single_file(&self) -> Option<&Path> {
+        (!self.is_folder).then_some(&self.target)
+    }
+
+    pub(crate) fn reload(&self, served: &Catalog, router: &Router) -> Result<(Catalog, Vec<String>), String> {
+        let mut notices = Vec::new();
+        let (catalog, _) = self.load(&mut notices)?;
+        for app in served.apps() {
+            if catalog.find_app(app.slug.as_bytes()).is_none() {
+                self.check_removed(&app.slug, &notices)?;
+            }
+        }
+        router.validate(&catalog, self.single_file(), &notices)?;
+        notices.insert(0, format_reload(served, &catalog));
+        Ok((catalog, notices))
+    }
+
+    fn load(&self, notices: &mut Vec<String>) -> Result<(Catalog, Upstreams), String> {
+        let catalog = if self.is_folder {
+            Catalog::load_folder(&self.target, &self.publisher, notices)?
+        } else {
+            Catalog::load_file(&self.target, &self.publisher, notices)?
+        };
+        if catalog.apps().is_empty() {
+            notices.push(format!("warning: {} holds no app to serve", self.target.display()));
+        }
+        let upstreams = Upstreams::parse(&self.upstreams, &self.statics, &catalog, self.single_file(), notices)?;
+        Ok((catalog, upstreams))
+    }
+
+    /// Refuses a reload when a served app dropped out of the catalog while its file still exists in the folder (for
+    /// example, half-copied or a broken symlink), so an incomplete deploy does not take the app offline.
+    fn check_removed(&self, slug: &str, notices: &[String]) -> Result<(), String> {
+        let stem = if slug.is_empty() { ROOT_STEM } else { slug };
+        let file = format!("{stem}{NAK_FILE_SUFFIX}");
+        let reason = match fs::symlink_metadata(self.target.join(&file)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => error.to_string(),
+            Ok(_) => find_skip_reason(notices, &file)
+                .unwrap_or("it is a directory or a broken symlink")
+                .to_owned(),
+        };
+        Err(format!(
+            "{file} is currently served and its new version failed to load: {reason}"
+        ))
     }
 }
 
@@ -649,7 +703,7 @@ impl ServerSizing {
         let fixed_fds = SPARE_FDS
             .saturating_add(io_workers.saturating_mul(FDS_PER_IO_WORKER + FDS_PER_BIND * bind_count))
             .saturating_add(idle_fds)
-            .saturating_add(one_files);
+            .saturating_add(one_files.saturating_mul(FDS_PER_ONE_FILE));
         let wanted_sockets = if upstream_addresses > 0 {
             limits
                 .max_upstream_sockets
@@ -713,6 +767,25 @@ pub(crate) fn format_count(count: usize, noun: &str) -> String {
     } else {
         format!("{count} {noun}s")
     }
+}
+
+fn format_reload(served: &Catalog, loaded: &Catalog) -> String {
+    let (mut changed, mut added) = (0, 0);
+    for app in loaded.apps() {
+        match served.find_app(app.slug.as_bytes()) {
+            None => added += 1,
+            Some(old) if old.sha256 != app.sha256 => changed += 1,
+            Some(_) => {}
+        }
+    }
+    let removed = served.apps().len() + added - loaded.apps().len();
+    let mut line = format!("Reloaded {}", format_count(loaded.apps().len(), "app"));
+    for (count, change) in [(changed, "changed"), (added, "added"), (removed, "removed")] {
+        if count > 0 {
+            let _ = write!(line, ", {count} {change}");
+        }
+    }
+    line
 }
 
 pub(crate) fn first_expiry_warning_secs(not_after: u64) -> u64 {

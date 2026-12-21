@@ -3,7 +3,6 @@
 //! the assets of an app packed as one file from that file.
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 #[cfg(unix)]
@@ -15,12 +14,11 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
-use nak_pack::asset_index::VerifiedAssetIndex;
 use nak_pack::one_file::OneFileAssets;
 use nak_pack::site::{SiteFile, open_regular_file, resolve_site_file};
 
-use crate::catalog::is_indexed_route;
-use crate::core::{BodyOutcome, Completion, ExchangeId, RequestHead};
+use crate::catalog::AppFiles;
+use crate::core::{BodyOutcome, Completion, ExchangeId};
 use crate::limits::OpenFileGuard;
 use crate::upstream::{format_app_suffix, is_under_prefix};
 
@@ -68,10 +66,22 @@ impl StaticReader {
     }
 }
 
+pub(crate) struct StaticRequest {
+    pub(crate) slug: Box<str>,
+    pub(crate) route: Box<str>,
+    pub(crate) files: AppFiles,
+}
+
+impl StaticRequest {
+    pub(crate) fn heap_len(&self) -> usize {
+        self.slug.len() + self.route.len()
+    }
+}
+
 pub(crate) enum DiskRequest {
     Open {
         exchange_id: ExchangeId,
-        head: RequestHead,
+        request: StaticRequest,
         guard: OpenFileGuard,
     },
     ReadChunk {
@@ -85,11 +95,11 @@ impl DiskRequest {
         match self {
             Self::Open {
                 exchange_id,
-                head,
+                request,
                 guard,
             } => {
                 let shared = Arc::clone(guard.shared());
-                let outcome = match static_files.open_and_read_first(&head.slug, &head.route, guard) {
+                let outcome = match static_files.open_and_read_first(&request, guard) {
                     Ok(opened) => BodyOutcome::Head {
                         outcome: OUTCOME_OK,
                         content_type: CONTENT_BYTES,
@@ -100,10 +110,10 @@ impl DiskRequest {
                     },
                     Err(error) => {
                         if let StaticOpenError::Oversized { len, limit } = error {
-                            let path = head.route.split_once('?').map_or(&*head.route, |(path, _)| path);
+                            let path = request.route.split_once('?').map_or(&*request.route, |(path, _)| path);
                             let text = format!(
                                 "the static file {path}{} is {len} bytes, above {limit}",
-                                format_app_suffix(&head.slug)
+                                format_app_suffix(&request.slug)
                             );
                             shared.record_reply_failure(text, Instant::now());
                         }
@@ -141,10 +151,6 @@ pub(crate) struct StaticFiles {
     excluded_key      : PathBuf,
     hidden_folders    : Vec<HiddenFolder>,
     static_folders    : Vec<StaticFolder>,
-    /// The apps served from a one file by their slug, whose static answers come from the file and from no folder.
-    one_files         : HashMap<Box<str>, Arc<OneFileAssets>>,
-    /// The asset indexes of the apps served from the folder by their slug.
-    folder_indexes    : HashMap<Box<str>, Arc<VerifiedAssetIndex>>,
     startup_canon_key : Option<PathBuf>,
     #[cfg(unix)]
     startup_key_inode : Option<(u64, u64)>,
@@ -156,8 +162,6 @@ impl StaticFiles {
         excluded_key: PathBuf,
         hidden_folders: Vec<HiddenFolder>,
         static_folders: Vec<StaticFolder>,
-        one_files: HashMap<Box<str>, Arc<OneFileAssets>>,
-        folder_indexes: HashMap<Box<str>, Arc<VerifiedAssetIndex>>,
     ) -> Self {
         let startup_canon_key = fs::canonicalize(&excluded_key).ok();
         #[cfg(unix)]
@@ -168,8 +172,6 @@ impl StaticFiles {
             excluded_key,
             hidden_folders,
             static_folders,
-            one_files,
-            folder_indexes,
             startup_canon_key,
             #[cfg(unix)]
             startup_key_inode,
@@ -178,12 +180,12 @@ impl StaticFiles {
 
     pub(crate) fn open_and_read_first(
         &self,
-        slug: &str,
-        route: &str,
+        request: &StaticRequest,
         guard: OpenFileGuard,
     ) -> Result<OpenedStatic, StaticOpenError> {
-        let raw_path = route.split_once('?').map_or(route, |(path, _)| path);
-        if let Some(assets) = self.one_files.get(slug) {
+        let StaticRequest { slug, route, files } = request;
+        let raw_path = route.split_once('?').map_or(&**route, |(path, _)| path);
+        if let AppFiles::OneFile(assets) = files {
             return self.open_one_file_asset(assets, raw_path, guard);
         }
         let SiteFile {
@@ -193,7 +195,7 @@ impl StaticFiles {
         let static_folder = self
             .static_folders
             .iter()
-            .find(|folder| *folder.slug == *slug && is_under_prefix(&folder.prefix, raw_path));
+            .find(|folder| folder.slug == *slug && is_under_prefix(&folder.prefix, raw_path));
         if let Some(static_folder) = static_folder
             && !is_inside(&canon_file, &static_folder.folder, &canon_base)
         {
@@ -206,8 +208,7 @@ impl StaticFiles {
         }
         // A path under a `--static` prefix of the app or in its signed index opens in the folders that its own upstream
         // takes over, and the folders that the upstreams of other apps take over stay closed to it
-        let opens_own_folders = static_folder.is_some()
-            || (self.folder_indexes.get(slug)).is_some_and(|index| is_indexed_route(index, raw_path));
+        let opens_own_folders = static_folder.is_some() || files.is_indexed(raw_path);
         if self.is_hidden(&canon_file, &canon_base, slug, opens_own_folders) {
             return Err(StaticOpenError::NotFound);
         }
@@ -395,8 +396,6 @@ impl StaticFiles {
             excluded_key: self.excluded_key.clone(),
             hidden_folders: self.hidden_folders.clone(),
             static_folders: self.static_folders.clone(),
-            one_files: self.one_files.clone(),
-            folder_indexes: self.folder_indexes.clone(),
             startup_canon_key: self.startup_canon_key.clone(),
             #[cfg(unix)]
             startup_key_inode: self.startup_key_inode,

@@ -15,12 +15,13 @@ use nak_transport::MIN_SERVER_SEND_WINDOW;
 use super::memory::{fill_memory_of_another_ip, fill_share_of_address, read_wakes};
 use super::upstreams::{Client, Link, Seen};
 use super::*;
+use crate::catalog::AppFiles;
 use crate::limits::{
     AddressValidation, HANDSHAKE_TIMEOUT, HANDSHAKE_WINDOW, HEADER_TIMEOUT, REJECTION_SUMMARY_INTERVAL, RETRY_THRESHOLD,
 };
 use crate::router::Reply as RouteReply;
 use crate::startup::{SECS_PER_DAY, first_expiry_warning_secs};
-use crate::static_files::{STATIC_CHUNK_BYTES, StaticOpenError};
+use crate::static_files::{STATIC_CHUNK_BYTES, StaticOpenError, StaticRequest};
 use crate::stream::StreamWriter;
 use crate::test_support::{FixedClock, NOW, SERVER_KEY, build_limits_for_cap, build_test_sizing, mark_early};
 
@@ -1040,7 +1041,7 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
     let guard_ok = harness.core.shared().try_acquire_file(None).unwrap();
     let exact = harness
         .static_files
-        .open_and_read_first("", "/boundary.bin", guard_ok)
+        .open_and_read_first(&build_root_request("/boundary.bin"), guard_ok)
         .unwrap();
     assert_eq!(exact.total_len, TEST_STATIC_CAP);
     drop(exact);
@@ -1131,7 +1132,9 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
             }
         }
         let guard = harness.core.shared().try_acquire_file(None).unwrap();
-        let opened = harness.static_files.open_and_read_first("", route, guard);
+        let opened = harness
+            .static_files
+            .open_and_read_first(&build_root_request(route), guard);
         assert!(opened.is_err(), "{route:?}");
     }
     let lines = harness.core.shared().run_housekeeping(
@@ -1205,7 +1208,7 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
         assert_eq!(
             symlink_key_site
                 .static_files
-                .open_and_read_first("", "/seed.bin", unlinked_guard)
+                .open_and_read_first(&build_root_request("/seed.bin"), unlinked_guard)
                 .err(),
             Some(StaticOpenError::NotFound)
         );
@@ -1264,7 +1267,7 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
     assert!(
         prod_site
             .static_files
-            .open_and_read_first("", "/delegation.der", prod_guard)
+            .open_and_read_first(&build_root_request("/delegation.der"), prod_guard)
             .is_ok()
     );
 
@@ -1289,7 +1292,7 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
             assert_eq!(
                 prod_site
                     .static_files
-                    .open_and_read_first("", "/server_hard.bin", g)
+                    .open_and_read_first(&build_root_request("/server_hard.bin"), g)
                     .err(),
                 Some(StaticOpenError::NotFound)
             );
@@ -3484,6 +3487,14 @@ fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
                 false
             }
         }
+    }
+}
+
+fn build_root_request(route: &str) -> StaticRequest {
+    StaticRequest {
+        slug: "".into(),
+        route: route.into(),
+        files: AppFiles::Folder(None),
     }
 }
 

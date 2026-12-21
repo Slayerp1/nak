@@ -28,6 +28,8 @@ use crate::upstream::{ForwardedHead, encode_request};
 
 use super::*;
 
+mod reload;
+
 const ACCEPT_ERROR_CODE: i32 = 24;
 const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 const POLL_ROUNDS: usize = 10;
@@ -386,6 +388,7 @@ fn a_router_behind_a_real_nakd_upstream_answers_its_query_action_and_stream_with
             Ok(())
         });
     let backend = Server::start_backend(&BackendOptions::new("127.0.0.1:0"), router).unwrap();
+    assert!(backend.reload_catalog().is_err(), "a backend does not hold a catalog");
     let dir = TempDir::create("router-upstream");
     dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
     let keys = TempDir::create("router-upstream-keys");
@@ -1250,6 +1253,7 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
         router_pool,
         sockets,
         site.catalog.clone(),
+        channel().1,
         &configs,
         0,
         Arc::new(AtomicBool::new(false)),
@@ -1273,6 +1277,7 @@ fn start_backend_loop(router: Router, router_pool: Arc<WorkerPool<RouterJob>>) -
         router_pool,
         workers.pop().unwrap(),
         Arc::default(),
+        channel().1,
         &configs,
         0,
         Arc::new(AtomicBool::new(false)),

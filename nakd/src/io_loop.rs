@@ -8,6 +8,7 @@ use std::fmt;
 #[cfg(unix)]
 use std::fs;
 use std::io::{self, ErrorKind, IoSlice, Read, Write};
+use std::iter;
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -38,10 +39,12 @@ use crate::core::{
 use crate::limits::SharedLimits;
 use crate::os::{raise_open_file_limit, set_allocator_thresholds};
 use crate::router::{Router, RouterJob, install_panic_hook};
-use crate::startup::{BackendOptions, ServerSizing, Site};
+use crate::startup::{BackendOptions, CatalogSource, ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticFiles};
 use crate::sync::thread::{self, JoinHandle};
-use crate::sync::{AtomicBool, AtomicUsize, Condvar, Mutex, MutexGuard, PoolInstant, Waker, channel, ignore_poison};
+use crate::sync::{
+    AtomicBool, AtomicUsize, Condvar, Mutex, MutexGuard, PoolInstant, Receiver, Sender, Waker, channel, ignore_poison,
+};
 use crate::upstream::{PAST_BODY_TEXT, UpstreamAddress, parse_listen_address};
 
 const WAKER: Token = Token(0);
@@ -92,7 +95,8 @@ pub struct Server {
     shared      : Arc<SharedLimits>,
     disk_pool   : Arc<WorkerPool<DiskRequest>>,
     router_pool : Arc<WorkerPool<RouterJob>>,
-    threads     : Vec<JoinHandle<io::Result<()>>>,
+    reloader    : Option<Reloader>,
+    threads     : Mutex<Vec<JoinHandle<io::Result<()>>>>,
     notices     : Vec<String>,
 }
 
@@ -105,8 +109,10 @@ impl Server {
     /// workers and UDP, and on Windows an attempt after a failed one binds UDP first and TCP on the port UDP got.
     /// When `router` holds routes, this installs a process-wide `std::panic::set_hook` once so
     /// handler panics are recorded and silenced on stderr while other panics forward to the previous hook.
+    ///
+    /// `site` retains the catalog it loaded, so drop it after starting if the server will reload.
     pub fn start(site: &Site, router: Router) -> Result<Self, String> {
-        router.validate(&site.catalog, site.single_file.as_deref(), site.notices())?;
+        router.validate(&site.catalog, site.source.single_file(), site.notices())?;
         site.upstreams.validate_mounts(&router)?;
         set_allocator_thresholds();
         let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -139,6 +145,7 @@ impl Server {
             worker_sockets,
             port,
             catalog: site.catalog.clone(),
+            source: Some(site.source.clone()),
             disk_pool,
             notices: sizing.format_notices(),
         };
@@ -196,6 +203,7 @@ impl Server {
             worker_sockets,
             port,
             catalog: Arc::default(),
+            source: None,
             disk_pool,
             notices,
         };
@@ -213,10 +221,29 @@ impl Server {
         &self.notices
     }
 
+    /// Reloads the served folder or file and serves the new apps to subsequent requests without closing open
+    /// connections. In-flight replies and streams finish with the bytes they started with, and running clients keep
+    /// their current build until their next load.
+    ///
+    /// Returns the reload summary line followed by any skipped-file notices once every I/O thread has swapped. Fails
+    /// and keeps the current apps if the target cannot be read, if a served app is still present on disk and fails to
+    /// load, or if an app required by a `Router` mount or `--upstream` is missing. Static files outside app bundles
+    /// are read on each request without a reload, and the delegation, keys, and limits remain those from startup. A
+    /// backend created by `Server::start_backend` does not serve apps and always returns an error.
+    pub fn reload_catalog(&self) -> Result<Vec<String>, String> {
+        match &self.reloader {
+            Some(reloader) => reloader.reload(),
+            None => Err("a backend does not serve apps".to_owned()),
+        }
+    }
+
     /// Blocks until every I/O thread exits, shuts down the disk and router pools, and returns the first thread error.
-    pub fn wait(mut self) -> Result<(), String> {
+    /// Another thread holding the server in an `Arc` may call `reload_catalog` in the meantime.
+    pub fn wait(&self) -> Result<(), String> {
+        // Hold the lock until all threads exit so a second caller does not shut down the pools while the server runs.
+        let mut threads = ignore_poison(self.threads.lock());
         let mut first_error = None;
-        for thread in self.threads.drain(..) {
+        for thread in threads.drain(..) {
             if let Err(error) = read_join(thread.join()) {
                 first_error.get_or_insert(error);
             }
@@ -234,6 +261,7 @@ impl Server {
             worker_sockets,
             port,
             catalog,
+            source,
             disk_pool,
             notices,
         } = launch;
@@ -241,9 +269,11 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let mut wakers = Vec::with_capacity(worker_sockets.len());
         let mut loops = Vec::with_capacity(worker_sockets.len());
+        let mut updates = Vec::with_capacity(worker_sockets.len());
         for (index, sockets) in worker_sockets.into_iter().enumerate() {
             let poll = Poll::new().map_err(|error| error.to_string())?;
             let waker = Arc::new(Waker::new(poll.registry(), WAKER).map_err(|error| error.to_string())?);
+            let (update_tx, update_rx) = channel();
             let io_loop = IoLoop::new(
                 poll,
                 waker.clone(),
@@ -251,15 +281,23 @@ impl Server {
                 router_pool.clone(),
                 sockets,
                 catalog.clone(),
+                update_rx,
                 &configs,
                 index,
                 stop.clone(),
                 sizing.idle_upstream_sockets,
             )
             .map_err(|error| error.to_string())?;
+            updates.push((update_tx, waker.clone()));
             wakers.push(waker);
             loops.push(io_loop);
         }
+        let reloader = source.map(|source| Reloader {
+            source,
+            router: configs.router.clone(),
+            served: Mutex::new(catalog),
+            updates,
+        });
         configs.shared.register_wakers(wakers);
         let mut threads = Vec::with_capacity(loops.len());
         let total = loops.len();
@@ -296,7 +334,8 @@ impl Server {
             shared: configs.shared,
             disk_pool,
             router_pool,
-            threads,
+            reloader,
+            threads: Mutex::new(threads),
             notices,
         })
     }
@@ -306,7 +345,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.shared.wake_all_workers();
-        for thread in self.threads.drain(..) {
+        for thread in ignore_poison(self.threads.lock()).drain(..) {
             let _ = thread.join();
         }
         self.disk_pool.shut_down();
@@ -318,7 +357,6 @@ impl fmt::Debug for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Server")
             .field("port", &self.port)
-            .field("threads", &self.threads.len())
             .finish_non_exhaustive()
     }
 }
@@ -328,8 +366,48 @@ struct Launch {
     worker_sockets : Vec<Sockets>,
     port           : u16,
     catalog        : Arc<Catalog>,
+    source         : Option<Arc<CatalogSource>>,
     disk_pool      : Arc<WorkerPool<DiskRequest>>,
     notices        : Vec<String>,
+}
+
+struct CatalogUpdate {
+    catalog: Arc<Catalog>,
+    replaced: Sender<Arc<Catalog>>,
+}
+
+struct Reloader {
+    source: Arc<CatalogSource>,
+    router: Arc<Router>,
+    /// Held across the entire reload so every I/O thread applies concurrent reloads in the same order.
+    served: Mutex<Arc<Catalog>>,
+    updates: Vec<(Sender<CatalogUpdate>, Arc<Waker>)>,
+}
+
+impl Reloader {
+    fn reload(&self) -> Result<Vec<String>, String> {
+        let mut served = ignore_poison(self.served.lock());
+        let (catalog, lines) = self.source.reload(&served, &self.router)?;
+        *served = Arc::new(catalog);
+        let (replaced, replaced_rx) = channel();
+        let mut woken = 0;
+        for (update_tx, waker) in &self.updates {
+            let update = CatalogUpdate {
+                catalog: served.clone(),
+                replaced: replaced.clone(),
+            };
+            if update_tx.send(update).is_ok() && waker.wake().is_ok() {
+                woken += 1;
+            }
+        }
+        drop(replaced);
+        // Every worker returns the old catalog, so its images are freed here and do not hold up an I/O thread
+        let returned = iter::from_fn(|| replaced_rx.recv().ok()).take(woken).count();
+        if returned < self.updates.len() {
+            return Err("an I/O thread of the server has stopped".to_owned());
+        }
+        Ok(lines)
+    }
 }
 
 struct PoolJob<J> {
@@ -849,6 +927,7 @@ struct IoLoop {
     idle_upstreams      : IdlePool,
 
     core                : ServerCore,
+    catalog_updates     : Receiver<CatalogUpdate>,
 
     recv_buffer         : Vec<u8>,
     send_buffer         : Vec<u8>,
@@ -868,6 +947,7 @@ impl IoLoop {
         router_pool: Arc<WorkerPool<RouterJob>>,
         sockets: Sockets,
         catalog: Arc<Catalog>,
+        catalog_updates: Receiver<CatalogUpdate>,
         configs: &ServerConfigs,
         worker: usize,
         stop: Arc<AtomicBool>,
@@ -907,6 +987,7 @@ impl IoLoop {
             upstream_events: VecDeque::new(),
             idle_upstreams: IdlePool::new(idle_upstream_sockets),
             core,
+            catalog_updates,
             recv_buffer: vec![0; UDP_RECV_BUFFER_BYTES],
             send_buffer: Vec::new(),
             stream_buffer: vec![0; STREAM_READ_BUFFER_BYTES],
@@ -947,7 +1028,10 @@ impl IoLoop {
             let runs_read = is_read_event(event);
             let runs_write = is_write_event(event);
             match event.token() {
-                WAKER => self.core.resume_memory_paused(now),
+                WAKER => {
+                    self.take_catalog_updates();
+                    self.core.resume_memory_paused(now);
+                }
                 Token(index) if index < FIRST_LISTENER => {
                     self.serve_udp(index - FIRST_UDP, runs_read, runs_write);
                 }
@@ -1003,6 +1087,12 @@ impl IoLoop {
         // for a completion that does not come
         if has_router_job && self.core.has_router_jobs_out() && self.router_pool.is_dense() {
             self.spin_for_completions();
+        }
+    }
+
+    fn take_catalog_updates(&mut self) {
+        while let Ok(CatalogUpdate { catalog, replaced }) = self.catalog_updates.try_recv() {
+            let _ = replaced.send(self.core.replace_catalog(catalog));
         }
     }
 

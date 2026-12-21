@@ -50,7 +50,7 @@ cargo run --release -p nak-host -- "nak://127.0.0.1:9601/studio?nak-key=<pubkey>
 
 `--data <dir>` names the folder that keeps the studio across restarts. `--listen <addr>` takes a loopback address or `unix:/path`. `studio-server --help` lists every flag.
 
-`nakd` reads `studio.nak` when it starts. Restart it after you pack the app again.
+`nakd` loads `studio.nak` at startup. Press Enter in its terminal after repacking the app to reload it.
 
 ## Reset
 

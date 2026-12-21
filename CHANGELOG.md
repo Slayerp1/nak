@@ -3,6 +3,11 @@
 ### Added
 
 - **Restart** button on `about:updates` after an update, which starts the new version with the same options and closes the tabs of that window
+- **Live catalog reload in `nakd`** via Enter in its terminal, `SIGHUP` on Linux and macOS, or `Server::reload_catalog`, serving updated `.nak` files without dropping open connections
+
+### Changed
+
+- `Server::wait` takes `&self`, so a server in an `Arc` can reload from another thread
 
 ## v0.2.0 (2026-12-20)
 

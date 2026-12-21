@@ -221,7 +221,7 @@ while True:
 
 ## 6. Running and Deploying `nakd`
 
-`nakd` serves `.nak` apps and static files from a folder (`index.nak` is the root app and `<slug>.nak` is served at `/<slug>`). When no `index.nak` is present, `/` returns the app catalog and any unknown path returns `NotFound`. It preloads `.nak` files at startup, so restart it after repacking an app.
+`nakd` serves `.nak` apps and static files from a folder (`index.nak` is the root app and `<slug>.nak` is served at `/<slug>`). When no `index.nak` is present, `/` returns the app catalog and any unknown path returns `NotFound`. It loads `.nak` files at startup and again on a reload.
 
 ### Local Development
 
@@ -246,4 +246,22 @@ nakd --bind 0.0.0.0 --bind :: --port 443 \
   /srv/nak/site
 ```
 
-4. Share `nak://example.com` (or `nak://example.com?nak-key=<publisher-pubkey-hex>` for first-visit verification).
+4. Add `ExecReload=/bin/kill -HUP $MAINPID` to the systemd unit so `systemctl reload nakd` serves updated `.nak` files without a restart.
+5. Share `nak://example.com` (or `nak://example.com?nak-key=<publisher-pubkey-hex>` for first-visit verification).
+
+### Reloading Apps
+
+A reload serves updated `.nak` files without closing open connections. In-flight downloads and streams finish with the bytes they started with, and running apps keep their current build until their next load.
+
+| Where `nakd` runs | How to reload |
+| :--- | :--- |
+| In a terminal | Press Enter |
+| Without a terminal on Linux or macOS (systemd, a container without `-t`) | Send `SIGHUP` |
+| Embedded in a Rust server | Call `Server::reload_catalog` |
+
+* `nakd` prints the result, such as `Reloaded 6 apps, 1 changed`. `systemctl reload` returns before that line appears, so check it with `journalctl -u nakd`.
+* If a served app's new file fails to load, the whole reload is refused and `nakd` keeps serving the previous catalog. Deleting a file removes its app unless a `Router` mount or `--upstream` requires it.
+* Replace a served file with a rename (`rsync`, or `mv` from a temporary file beside it). Overwriting a one-file app in place corrupts assets that the old version may still be serving.
+* Copy a new `.nakidx` and `.sym` alongside their `.nak`. An app that signs an asset index refuses to load without a matching `.nakidx`.
+* Other files in the folder are read on each request and update without a reload. An app packed with `--assets` refuses a modified asset until reloaded, so reload right after copying.
+* A new delegation, key, or flag still requires a restart. Both the old and new catalogs sit in memory briefly during a reload.

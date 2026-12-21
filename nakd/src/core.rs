@@ -499,6 +499,10 @@ impl ServerCore {
         &self.jobs.shared
     }
 
+    pub(crate) fn replace_catalog(&mut self, catalog: Arc<Catalog>) -> Arc<Catalog> {
+        mem::replace(&mut self.backends.catalog, catalog)
+    }
+
     pub(crate) fn poll_job(&mut self) -> Option<Job> {
         self.jobs.pending.pop_front()
     }

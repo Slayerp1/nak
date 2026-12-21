@@ -66,7 +66,7 @@ nakd --key dev.key ./site
 nakd --key dev.key ./site.nak
 ```
 
-`--key` signs an in-memory delegation for local or LAN testing and prints the `nak://127.0.0.1:9000/...` link with `?nak-key=`. `nakd` skips an app whose signed `.nakidx` is missing or comes from another build. Indexed paths answer `QUERY` and `STREAM` directly from the app's files ahead of `--upstream` and `Router`. For unindexed static folders behind an unprefixed `--upstream`, pass `--static [slug:]/prefix`. Restart `nakd` after repacking an app, because it preloads `.nak` files at startup.
+`--key` signs an in-memory delegation for local or LAN testing and prints the `nak://127.0.0.1:9000/...` link with `?nak-key=`. `nakd` skips an app whose signed `.nakidx` is missing or comes from another build. Indexed paths answer `QUERY` and `STREAM` directly from the app's files ahead of `--upstream` and `Router`. For unindexed static folders behind an unprefixed `--upstream`, pass `--static [slug:]/prefix`. After repacking an app, press Enter in `nakd`'s terminal to serve the new file. On a server, see [Reloading Apps](../nakd/README.md#reloading-apps).
 
 See [`nakd/README.md`](../nakd/README.md) for server-side backends and production deployment.
 

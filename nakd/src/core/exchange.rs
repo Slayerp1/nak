@@ -33,7 +33,7 @@ use crate::limits::{
     RequestWindowSlot, SharedLimits,
 };
 use crate::router::{LeaseHandle, ReadyRouterRequest, RouteMatch};
-use crate::static_files::{DiskRequest, STATIC_CHUNK_BYTES, StaticReader};
+use crate::static_files::{DiskRequest, STATIC_CHUNK_BYTES, StaticReader, StaticRequest};
 use crate::stream::StreamFeed;
 use crate::upstream::{ForwardedHead, encode_request, parse_gateway_pairs};
 
@@ -114,7 +114,7 @@ pub(super) enum BodyFlow {
         ticket: LineTicket,
     },
     Upstream(UpstreamHandle),
-    PausedOpen(RequestHead, LineTicket),
+    PausedOpen(StaticRequest, LineTicket),
     InFlight(Option<VarInt>),
     Idle(StaticReader),
     PausedRead(StaticReader, LineTicket),
@@ -338,11 +338,11 @@ impl Exchange {
                 jobs.pending
                     .push_back(Job::Disk(DiskRequest::ReadChunk { exchange_id, reader }));
             }
-            (BodyFlow::PausedOpen(head, _), GatePass::File(guard)) => {
+            (BodyFlow::PausedOpen(request, _), GatePass::File(guard)) => {
                 self.body_flow = BodyFlow::InFlight(None);
                 jobs.pending.push_back(Job::Disk(DiskRequest::Open {
                     exchange_id,
-                    head,
+                    request,
                     guard,
                 }));
             }
@@ -493,8 +493,8 @@ impl Exchange {
                     self.response = Some(response);
                     None
                 }
-                Answer::Static(head) => {
-                    taken.start = Some(ReadyRequest::Static(head));
+                Answer::Static(request) => {
+                    taken.start = Some(ReadyRequest::Static(request));
                     None
                 }
                 // The image leaves at once while the backend answers the route behind it
@@ -713,7 +713,7 @@ impl Exchange {
     fn heap_bytes(&self) -> usize {
         let flow = match &self.body_flow {
             BodyFlow::InFlight(_) => STATIC_CHUNK_BYTES,
-            BodyFlow::PausedOpen(head, _) => head.heap_len(),
+            BodyFlow::PausedOpen(request, _) => request.heap_len(),
             _ => 0,
         };
         self.request.capacity() + self.heap_response_bytes() + flow
@@ -729,7 +729,7 @@ impl Exchange {
 
     fn waiting_bytes(&self) -> usize {
         match &self.body_flow {
-            BodyFlow::PausedOpen(head, _) => head.heap_len(),
+            BodyFlow::PausedOpen(request, _) => request.heap_len(),
             _ => 0,
         }
     }
@@ -883,7 +883,7 @@ pub(super) struct Taken {
 }
 
 pub(super) enum ReadyRequest {
-    Static(RequestHead),
+    Static(StaticRequest),
     Router(Box<ReadyRouterRequest>),
     Upstream(Box<ReadyUpstreamRequest>),
 }
@@ -1204,7 +1204,7 @@ impl Destination {
 
 enum Answer {
     Immediate(WireResponse),
-    Static(RequestHead),
+    Static(StaticRequest),
     Call(Destination),
     /// The Flight-1 head with the image, and the backend of the `QUERY` of its route.
     ImageAndRoute(WireResponse, Destination),
@@ -1482,14 +1482,17 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
         }
         Op::Call(call) => match find_destination(call, backends, peer_ip) {
             Some(destination) => Answer::Call(destination),
-            // A static open reads the slug and the route, so it does not hold the metadata. A `STREAM` of a file gets the
-            // bytes of its `QUERY`, read one chunk at a time as the client takes them
-            None if matches!(call.op, CallOp::Query | CallOp::Stream)
-                && catalog.find_app(call.slug.as_bytes()).is_some() =>
+            // A `STREAM` of a file gets the bytes of its `QUERY`, read one chunk at a time as the client takes them
+            None => match (catalog.find_app(call.slug.as_bytes()))
+                .filter(|_| matches!(call.op, CallOp::Query | CallOp::Stream))
             {
-                Answer::Static(build_request_head(call, &[], peer_ip))
-            }
-            None => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+                Some(app) => Answer::Static(StaticRequest {
+                    slug: call.slug.into(),
+                    route: call.path.into(),
+                    files: app.files.clone(),
+                }),
+                None => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            },
         },
         Op::InvalidMeta => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
     }
@@ -1555,24 +1558,24 @@ fn find_destination(call: &Call<'_>, backends: &Backends, peer_ip: IpAddr) -> Op
     if is_indexed_read(call, backends) {
         return None;
     }
-    Some(Destination::Router(build_request_head(call, call.meta, peer_ip), route))
+    Some(Destination::Router(build_request_head(call, peer_ip), route))
 }
 
 // Runs only for a call that a backend matched, so a read of a file of an app without a backend skips the lookup
 fn is_indexed_read(call: &Call<'_>, backends: &Backends) -> bool {
     matches!(call.op, CallOp::Query | CallOp::Stream)
-        && (backends.catalog.find_app(call.slug.as_bytes())).is_some_and(|app| app.is_indexed(call.path))
+        && (backends.catalog.find_app(call.slug.as_bytes())).is_some_and(|app| app.files.is_indexed(call.path))
 }
 
 fn is_asset_index_route(path: &str) -> bool {
     split_route(path).path == ASSET_INDEX_ROUTE
 }
 
-fn build_request_head(call: &Call<'_>, meta: &[u8], peer_ip: IpAddr) -> RequestHead {
+fn build_request_head(call: &Call<'_>, peer_ip: IpAddr) -> RequestHead {
     RequestHead {
         slug: call.slug.into(),
         route: call.path.into(),
-        meta: meta.into(),
+        meta: call.meta.into(),
         content_type: call.content_type,
         is_0rtt: call.is_0rtt,
         peer_ip,

@@ -30,23 +30,40 @@ pub(crate) struct App {
     pub(crate) sha256           : [u8; 32],
     pub(crate) symbols          : Option<Bytes>,
     pub(crate) prefetches_route : bool,
-    /// The asset index that the `TLV_TAG_ASSET_INDEX` record of the image signs, from the `.nakidx` beside a bare image
-    /// or from inside a one file.
-    pub(crate) asset_index      : Option<Arc<VerifiedAssetIndex>>,
-    /// The index and the assets of a one file, which the static answers of the app read.
-    pub(crate) assets           : Option<Arc<OneFileAssets>>,
+    pub(crate) files            : AppFiles,
 }
 
 impl App {
     /// The bytes of the asset index that a `QUERY` of `/.nakidx` answers, shared with the index the server reads.
     pub(crate) fn asset_index_bytes(&self) -> Option<Bytes> {
-        let index = self.asset_index.as_ref()?;
-        Some(Bytes::from_owner(IndexBytes(Arc::clone(index))))
+        self.files.index()?;
+        Some(Bytes::from_owner(IndexBytes(self.files.clone())))
+    }
+}
+
+/// Each request carries its own handle so one paused across a reload reads from the generation that classified it.
+#[derive(Clone)]
+pub(crate) enum AppFiles {
+    OneFile(Arc<OneFileAssets>),
+    Folder(Option<Arc<VerifiedAssetIndex>>),
+}
+
+impl AppFiles {
+    pub(crate) fn index(&self) -> Option<&VerifiedAssetIndex> {
+        match self {
+            Self::OneFile(assets) => Some(assets.verified_index()),
+            Self::Folder(index) => index.as_deref(),
+        }
     }
 
     /// Whether the asset index of the app lists the path of `route`, its `?query` cut, by binary search.
     pub(crate) fn is_indexed(&self, route: &str) -> bool {
-        (self.asset_index.as_ref()).is_some_and(|index| is_indexed_route(index, route))
+        let path = route.split_once('?').map_or(route, |(path, _)| path);
+        self.index().is_some_and(|index| index.index().find(path).is_some())
+    }
+
+    pub(crate) fn is_one_file(&self) -> bool {
+        matches!(self, Self::OneFile(_))
     }
 }
 
@@ -220,17 +237,11 @@ pub(crate) fn read_single_file_stem(path: &Path) -> Result<&str, String> {
     Ok(stem)
 }
 
-/// Whether `index` lists the path of `route`, its `?query` cut, by binary search over its verified entries.
-pub(crate) fn is_indexed_route(index: &VerifiedAssetIndex, route: &str) -> bool {
-    let path = route.split_once('?').map_or(route, |(path, _)| path);
-    index.index().find(path).is_some()
-}
-
-struct IndexBytes(Arc<VerifiedAssetIndex>);
+struct IndexBytes(AppFiles);
 
 impl AsRef<[u8]> for IndexBytes {
     fn as_ref(&self) -> &[u8] {
-        self.0.bytes()
+        self.0.index().map_or(&[], VerifiedAssetIndex::bytes)
     }
 }
 
@@ -270,14 +281,13 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let stem = file_name.strip_suffix(NAK_FILE_SUFFIX).unwrap_or(&file_name);
-    let assets = assets.map(Arc::new);
-    let asset_index = match (&assets, envelope.asset_index) {
+    let files = match (assets, envelope.asset_index) {
         // The index inside a one file is the one `read_nak_file` checked against the record of the image
-        (Some(assets), _) => Some(Arc::new(assets.verified_index().clone())),
+        (Some(assets), _) => AppFiles::OneFile(Arc::new(assets)),
         // @SECURITY An image that signs an asset index loads only with that index, since a client of the image fails its
         // View on an index that does not match, and the assets the index lists are checked against it
-        (None, Some(record)) => Some(Arc::new(read_asset_index_file(path, &record)?)),
-        (None, None) => None,
+        (None, Some(record)) => AppFiles::Folder(Some(Arc::new(read_asset_index_file(path, &record)?))),
+        (None, None) => AppFiles::Folder(None),
     };
     let sym_path = path.with_file_name(format!("{stem}{SYM_FILE_SUFFIX}"));
     let symbols = match sym_path.is_file() {
@@ -297,8 +307,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
             sha256,
             symbols,
             prefetches_route,
-            asset_index,
-            assets,
+            files,
         },
         file_name,
         header,

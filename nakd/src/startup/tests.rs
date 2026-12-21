@@ -693,7 +693,7 @@ fn the_open_file_of_each_one_file_app_counts_among_the_files_a_server_holds() {
     let limits = ServerLimits::default();
     let without = ServerSizing::calculate(&limits, 1, 2, 2, None, 0, 0, 0).unwrap();
     let with = ServerSizing::calculate(&limits, 1, 2, 2, None, 0, 0, site.count_one_files()).unwrap();
-    assert_eq!(with.wanted_fds, without.wanted_fds + 2);
+    assert_eq!(with.wanted_fds, without.wanted_fds + 2 * FDS_PER_ONE_FILE);
     let limit = Some(without.wanted_fds as u64);
     let fitted = ServerSizing::calculate(&limits, 1, 2, 2, limit, 0, 0, 2).unwrap();
     assert!(fitted.max_open_files < without.max_open_files || fitted.max_links < without.max_links);

@@ -17,10 +17,10 @@ use crate::limits::{
     UPSTREAM_TIMEOUT,
 };
 use crate::router::{ReadyRouterRequest, RouteBound};
-use crate::static_files::DiskRequest;
+use crate::static_files::{DiskRequest, StaticRequest};
 
 use super::exchange::{BodyFlow, ExchangeMap, ReadyRequest, ReadyUpstreamRequest};
-use super::{CallOp, ExchangeId, Job, JobQueues, RequestHead};
+use super::{CallOp, ExchangeId, Job, JobQueues};
 
 const GATE_COUNT: usize = 5;
 
@@ -214,8 +214,8 @@ impl PeerGates {
         now: Instant,
     ) -> bool {
         match start {
-            Some(ReadyRequest::Static(head)) => {
-                self.start_open(exchanges, guard, exchange_id, stream_id, head, jobs, now);
+            Some(ReadyRequest::Static(request)) => {
+                self.start_open(exchanges, guard, exchange_id, stream_id, request, jobs, now);
                 false
             }
             Some(ReadyRequest::Router(start)) => {
@@ -293,7 +293,7 @@ impl PeerGates {
         guard: &PeerGuard,
         exchange_id: ExchangeId,
         stream_id: S,
-        head: RequestHead,
+        request: StaticRequest,
         jobs: &mut JobQueues,
         now: Instant,
     ) {
@@ -308,11 +308,11 @@ impl PeerGates {
                 exchange.body_flow = BodyFlow::InFlight(None);
                 jobs.pending.push_back(Job::Disk(DiskRequest::Open {
                     exchange_id,
-                    head,
+                    request,
                     guard: file_guard,
                 }));
             }
-            Err(ticket) => exchange.body_flow = BodyFlow::PausedOpen(head, ticket),
+            Err(ticket) => exchange.body_flow = BodyFlow::PausedOpen(request, ticket),
         }
     }
 

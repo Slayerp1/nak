@@ -1,7 +1,23 @@
-//! Open file limit and allocator thresholds of the process, the only `unsafe` code of `nakd` and the one module that
-//! lifts `deny(unsafe_code)`. Linux raises the soft `RLIMIT_NOFILE` to the hard one before any socket opens, and other
-//! systems keep their limit. Linux with `glibc` gets two thresholds of its allocator, and other systems keep theirs.
+//! Open file limit, allocator thresholds, and signals of the process, the only `unsafe` code of `nakd` and the one module
+//! that lifts `deny(unsafe_code)`. Linux raises the soft `RLIMIT_NOFILE` to the hard one before any socket opens, and
+//! other systems keep their limit. Linux with `glibc` sets two allocator thresholds, and other systems keep theirs.
+//! Linux and macOS forward `SIGHUP` to a thread that reads it as bytes.
 #![allow(unsafe_code)]
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod signals;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod signals {
+    use std::io::{self, Read};
+
+    pub(crate) fn open_hangup_signal() -> io::Result<Option<Box<dyn Read + Send>>> {
+        Ok(None)
+    }
+
+    pub(crate) fn block_terminal_stop() {}
+}
+
+pub(crate) use signals::{block_terminal_stop, open_hangup_signal};
 
 /// An allocation of this size or more comes from `mmap` and returns to the system when it is freed. `glibc` raises its
 /// own threshold to the size of each freed `mmap` chunk, up to `32 MiB`, so the replies of `16 MiB` of an attack stayed

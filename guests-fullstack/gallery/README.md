@@ -50,7 +50,7 @@ cargo run --release -p nak-pack -- pack guests-fullstack/gallery/guest/target/ri
 cargo run --release -p nakd -- --key dev.key --port 9701 --upstream 127.0.0.1:9702 guests-fullstack/gallery/gallery.nak
 ```
 
-`nakd` reads `.nak` files when it starts. Restart it after you pack the app again.
+`nakd` loads `.nak` files at startup. Press Enter in its terminal after repacking the app to reload it.
 
 ## How it works
 

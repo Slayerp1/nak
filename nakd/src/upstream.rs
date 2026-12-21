@@ -103,7 +103,7 @@ impl Upstreams {
             };
             if catalog
                 .find_app(slug.as_bytes())
-                .is_some_and(|app| app.assets.is_some())
+                .is_some_and(|app| app.files.is_one_file())
             {
                 return Err(format!(
                     "--static '{text}' names a prefix of {}, a one file whose assets answer from the file ahead of its upstream, and the prefix would not add a file and would keep the other paths under it from the upstream",

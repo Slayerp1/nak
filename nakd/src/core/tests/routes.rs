@@ -465,7 +465,7 @@ fn the_startup_refuses_a_router_that_the_folder_or_its_shape_cannot_serve() {
     ];
     for (site, router, fragment) in rows {
         let error = router
-            .validate(&site.catalog, site.single_file.as_deref(), &[])
+            .validate(&site.catalog, site.source.single_file(), &[])
             .unwrap_err();
         assert!(error.contains(fragment), "{error}");
     }

@@ -211,6 +211,11 @@ impl LocalServer {
         RemoteAddress::parse(&self.format_link(route, Some(&self.publisher))).expect("a test link")
     }
 
+    pub(crate) fn reload(&self) {
+        let server = self.server.as_ref().expect("the server runs");
+        server.reload_catalog().expect("the new build loads");
+    }
+
     pub(crate) fn stop(&mut self) {
         self.server = None;
     }

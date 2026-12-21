@@ -428,6 +428,7 @@ pub struct View {
     history                 : History,
     pending_load            : Option<PendingLoad>,
     load_banner             : Option<LoadBanner>,
+    index_retry             : IndexRetry,
     /// True for app2 behind app1 in the pending load of a View, until its commit.
     is_staged               : bool,
     route_changes           : u32,
@@ -2597,6 +2598,7 @@ impl View {
         self.cancel_load_tickets(net);
         self.pending_load = None;
         self.load_banner = None;
+        self.index_retry = IndexRetry::Allowed;
         self.input.has_push_activation = false;
         if matches!(self.source, ViewSource::Address { .. }) {
             let opened = Self::open_typed_remote(request.remote, request.typed_host, net, pins);
@@ -2664,8 +2666,10 @@ impl View {
             keeps_same_app: false,
             typed_host: None,
         };
+        let index_retry = self.index_retry;
         let created = outcome.and_then(|fetched| {
-            Self::create_fetched(remote, fetched, pins, previous_pubkey, link.as_ref(), route_payload)
+            let link = link.as_ref();
+            Self::create_fetched(remote, fetched, pins, previous_pubkey, link, route_payload, index_retry)
         });
         match (created, link) {
             (Ok(view), Some(link)) if stages => {
@@ -2935,11 +2939,52 @@ impl View {
                     self.bind_path_pictures(now);
                 }
                 IndexArrival::Retry => {}
+                IndexArrival::Failed(failure)
+                    if failure.is_of_another_build()
+                        && self.index_retry == IndexRetry::Allowed
+                        && self.pending_load.is_none() =>
+                {
+                    self.index_retry = IndexRetry::Due;
+                }
                 IndexArrival::Failed(failure) => self.fail_load(LoadError::AssetIndex(failure)),
             }
             return true;
         }
         net.complete(ticket, result, &mut guest.requests, &mut self.console)
+    }
+
+    /// Reloads the address once when the server returned an asset index from another build, which can happen if the
+    /// server reloaded between sending the image and answering the index query. A staged app waiting behind a page
+    /// leaves that page on screen. Returns whether the View was replaced, matching `start_load`.
+    pub fn retry_stale_index(&mut self, net: &NetClient, pins: &mut PinStore) -> bool {
+        let staged_request = (self.pending_load.as_ref())
+            .filter(|pending| (pending.staged.as_ref()).is_some_and(|staged| staged.index_retry == IndexRetry::Due))
+            .map(|pending| pending.request.clone());
+        let is_replaced = if let Some(request) = staged_request {
+            self.start_load(request, net, pins)
+        } else if self.index_retry == IndexRetry::Due
+            && let Some(remote) = self.guest().and_then(Guest::remote).cloned()
+        {
+            // Leave the screen so the app does not sit holding every answer back, and so any route change inside it is
+            // not lost when the retry loads.
+            // `Step(0)` keeps the scroll of the entry, which would take the place of a section that waits for its text
+            let write = match remote.fragment() {
+                None => HistoryWrite::Step(0),
+                Some(_) => HistoryWrite::Replace,
+            };
+            let opened = Self::open_typed_remote(remote, None, net, pins);
+            self.replace(opened, write);
+            true
+        } else {
+            return false;
+        };
+        self.index_retry = IndexRetry::Spent;
+        is_replaced
+    }
+
+    /// Fails on the first asset index from another build, for callers that do not call `retry_stale_index`.
+    pub fn skip_index_retry(&mut self) {
+        self.index_retry = IndexRetry::Spent;
     }
 
     /// Applies an early prefix for a path picture and rebinds the solver if its size changed, returning whether the
@@ -3217,6 +3262,7 @@ impl View {
             history,
             pending_load: None,
             load_banner: None,
+            index_retry: IndexRetry::Allowed,
             is_staged: false,
             route_changes: 0,
             told_route_changes: 0,
@@ -3513,11 +3559,13 @@ impl View {
         previous_pubkey: Option<[u8; 32]>,
         link: Option<&LoadLink>,
         route_payload: Option<RoutePayload>,
+        index_retry: IndexRetry,
     ) -> Result<Self, LoadError> {
         let mut view = match fetched {
             Fetched::App(body) => Self::create_loaded(remote, body, pins, link, route_payload)?,
             Fetched::Catalog(catalog) => Self::create_catalog(remote, catalog, pins)?,
         };
+        view.index_retry = index_retry;
         view.set_fragment_scroll();
         if view.publisher_key().map(|key| key.genesis) != previous_pubkey {
             view.bar_reveal = BarReveal::Pending;
@@ -3614,6 +3662,7 @@ impl View {
             previous_pubkey,
             Some(&link),
             route_payload,
+            self.index_retry,
         );
         match created {
             Ok(view) if stages => {
@@ -4988,6 +5037,14 @@ impl PendingLoad {
             started_at: Instant::now(),
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IndexRetry {
+    Allowed,
+    /// A mismatched index arrived, and the Shell should start the retry load.
+    Due,
+    Spent,
 }
 
 /// In-flight app load ticket paired with the `NetClient` handle inherited by the loaded `Guest`.

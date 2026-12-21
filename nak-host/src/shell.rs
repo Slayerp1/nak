@@ -650,6 +650,12 @@ impl Shell {
                         view.complete_call(result.ticket, call);
                         has_call_answer |= !view.is_hidden() && !is_staged;
                         has_hidden_answer |= view.is_hidden();
+                        let is_replaced = view.retry_stale_index(&self.net, &mut self.pins);
+                        applied |= is_replaced;
+                        if is_replaced && tab_index == self.active {
+                            self.release_replaced_view(view_index);
+                            self.send_view_opening_frame(view_index, window_w, window_h);
+                        }
                         self.send_staged_frame(tab_index, view_index);
                         break;
                     }

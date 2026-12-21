@@ -159,6 +159,7 @@ fn write_scene(
     let page_rect = ClipRect::from_viewport(0, 0, size.width.into(), size.height.into());
     let mut pixels;
     let mut has_deferred_pictures = true;
+    scene.view_mut().skip_index_retry();
     let settle_until = Instant::now() + SETTLE_WAIT;
     let mut is_connected = true;
     loop {

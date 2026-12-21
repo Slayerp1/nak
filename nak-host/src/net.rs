@@ -23,8 +23,8 @@ use nak_abi::queue::CQE_OUTCOME_TRANSPORT_ERROR;
 use nak_abi::rotation::{PublisherIdentity, read_chain_key, validate_chain_signer};
 use nak_abi::wire::{
     NAK1_WIRE_VERSION, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_INTEGRITY,
-    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED, TRANSPORT_ERR_TIMEOUT,
-    wire_version_from_reset,
+    TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR, TRANSPORT_ERR_RESET_OR_TRUNCATED,
+    TRANSPORT_ERR_TIMEOUT, wire_version_from_reset,
 };
 use nak_pack::asset_index::AssetIndexError;
 #[cfg(test)]
@@ -321,6 +321,18 @@ pub enum AssetIndexFailure {
     Transport(u32),
     /// The query ended with a transient transport error `MAX_INDEX_ATTEMPTS` times in a row.
     Unreachable,
+}
+
+impl AssetIndexFailure {
+    /// Whether the server may be serving a different build of the app than the image (a mismatched index, a longer
+    /// index exceeding the queried length, or a missing index).
+    pub(crate) fn is_of_another_build(self) -> bool {
+        matches!(
+            self,
+            Self::Index(AssetIndexError::NotOfImage)
+                | Self::Transport(TRANSPORT_ERR_OVERSIZED | TRANSPORT_ERR_NOT_FOUND)
+        )
+    }
 }
 
 impl fmt::Display for AssetIndexFailure {

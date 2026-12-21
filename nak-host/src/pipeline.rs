@@ -3100,6 +3100,7 @@ fn a_served_guest_whose_asset_index_arrives_wrong_fails_with_the_reason_and_a_ne
     ];
     for (answer, reason) in wrong_answers {
         let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
+        view.skip_index_retry();
         let (ticket, _) = take_load(&mut view, &mut pins);
         let code = if answer.outcome == CQE_OUTCOME_OK {
             TRANSPORT_ERR_INTEGRITY

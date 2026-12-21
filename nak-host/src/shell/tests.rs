@@ -96,7 +96,7 @@ use nak_abi::key;
 use nak_abi::queue::{CQE_OUTCOME_TRANSPORT_ERROR, OP_QUERY, OP_SCROLL_INTO_VIEW, Sqe};
 use nak_abi::rotation::PublisherIdentity;
 use nak_abi::wire::{
-    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED,
+    TRANSPORT_ERR_BUSY, TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_PROTOCOL_ERROR,
     TRANSPORT_ERR_TIMEOUT,
 };
 use nak_pack::asset_index::encode_asset_index;
@@ -1315,7 +1315,7 @@ fn an_app_behind_the_page_whose_asset_index_fails_takes_the_screen_with_its_bann
         .try_recv()
         .expect("the query of the index leaves again")
         .ticket;
-    let kind = NetEventKind::Call(CallResult::fail(TRANSPORT_ERR_NOT_FOUND));
+    let kind = NetEventKind::Call(CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR));
     loads.answers.send(NetEvent { ticket, kind }).unwrap();
     shell.apply_loads(1280, 800);
     shell.receive_worker_replies();
@@ -1323,14 +1323,17 @@ fn an_app_behind_the_page_whose_asset_index_fails_takes_the_screen_with_its_bann
     assert!(view.staged().is_none() && view.is_stopped());
     let banner = view.build_banner().expect("the app stopped").text;
     assert!(
-        banner.ends_with("the server does not serve the asset index that the app signs"),
+        banner.ends_with("the asset index query ended with transport error 12"),
         "{banner}"
     );
     let rows = view.guest().expect("the app is on screen").requests().rows();
     let index_codes: Vec<u32> = (rows.iter().filter(|row| row.op == INDEX_ROW_OP))
         .map(|row| row.code)
         .collect();
-    assert_eq!(index_codes, [TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_NOT_FOUND]);
+    assert_eq!(
+        index_codes,
+        [TRANSPORT_ERR_CONNECT_FAILED, TRANSPORT_ERR_PROTOCOL_ERROR]
+    );
 }
 
 // Catches a second Back while a Back loads that starts the same load again, and Back and Forward buttons that count from
@@ -15447,6 +15450,7 @@ mod folders;
 mod pages;
 mod publisher_lifecycle;
 mod route_prefetch;
+mod server_reload;
 mod sites;
 mod tags;
 mod themes;

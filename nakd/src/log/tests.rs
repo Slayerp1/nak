@@ -27,6 +27,21 @@ fn lines_past_queue_capacity_are_dropped_and_counted_at_the_gap() {
     assert_eq!(rest, ["<4>[nakd] dropped 3 lines", "<6>[nakd] late"]);
 }
 
+// Catches request log floods exhausting the queue and dropping subsequent warnings
+#[test]
+fn request_lines_leave_reserved_queue_headroom_for_warnings() {
+    let (log, sink) = start_held_log();
+    log.push("first".to_owned());
+    sink.calls.recv().unwrap();
+    let queued = (MAX_QUEUED_BYTES - RESERVED_WARNING_BYTES) / LINE_BYTES;
+    for _ in 0..queued + 3 {
+        log.push_request("a".repeat(LINE_BYTES));
+    }
+    log.push("warning: late".to_owned());
+    let lines = sink.drain_lines(log);
+    assert_eq!(lines[queued + 1..], ["<4>[nakd] dropped 3 lines", "<4>[nakd] late"]);
+}
+
 // Catches shutdown hanging indefinitely when the stdout reader stalls
 #[test]
 fn closing_a_log_with_a_blocked_sink_returns_after_timeout() {

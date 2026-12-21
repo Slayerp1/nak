@@ -1040,6 +1040,7 @@ fn start_server_with_upstreams(dir: &TempDir, keys: &TempDir, router: Router, up
         limits: ServerLimits::default(),
         upstreams,
         statics: Vec::new(),
+        log_requests: false,
     };
     let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
     Server::start(&site, router).unwrap()
@@ -1237,6 +1238,7 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
         limits: ServerLimits::default(),
         upstreams,
         statics: Vec::new(),
+        log_requests: false,
     };
     let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
     let sizing = build_test_sizing(&site.limits);

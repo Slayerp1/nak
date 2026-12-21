@@ -39,6 +39,7 @@ use crate::core::{
 use crate::limits::SharedLimits;
 use crate::log::{Log, is_journal};
 use crate::os::{raise_open_file_limit, set_allocator_thresholds};
+use crate::request_log::RequestLog;
 use crate::router::{Router, RouterJob, install_panic_hook};
 use crate::startup::{BackendOptions, CatalogSource, ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticFiles};
@@ -151,6 +152,7 @@ impl Server {
             source: Some(site.source.clone()),
             disk_pool,
             notices: sizing.format_notices(),
+            log_requests: site.log_requests,
         };
         Self::launch(launch, configs, &sizing)
     }
@@ -209,6 +211,7 @@ impl Server {
             source: None,
             disk_pool,
             notices,
+            log_requests: false,
         };
         Self::launch(launch, configs, &sizing)
     }
@@ -288,7 +291,7 @@ impl Server {
         self.shared.format_status(apps, Instant::now())
     }
 
-    fn launch(launch: Launch, configs: ServerConfigs, sizing: &ServerSizing) -> Result<Self, String> {
+    fn launch(launch: Launch, mut configs: ServerConfigs, sizing: &ServerSizing) -> Result<Self, String> {
         let Launch {
             worker_sockets,
             port,
@@ -296,10 +299,12 @@ impl Server {
             source,
             disk_pool,
             notices,
+            log_requests,
         } = launch;
         let log = Log::start(io::stdout(), is_journal())
             .map_err(|error| format!("failed to spawn the log thread: {error}"))?;
         let log = Arc::new(log);
+        configs.request_log = log_requests.then(|| Arc::new(RequestLog::new(log.clone(), configs.shared.clone())));
         let router_pool = start_router_pool(sizing.router_workers)?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut wakers = Vec::with_capacity(worker_sockets.len());
@@ -402,6 +407,7 @@ struct Launch {
     source         : Option<Arc<CatalogSource>>,
     disk_pool      : Arc<WorkerPool<DiskRequest>>,
     notices        : Vec<String>,
+    log_requests   : bool,
 }
 
 struct CatalogUpdate {

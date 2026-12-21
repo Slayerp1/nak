@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{PipeReader, Read, pipe};
 use std::mem::offset_of;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -31,6 +31,7 @@ use nak_transport::{
 use super::exchange::{FLIGHT1_REQUEST_BYTES, REQUEST_BYTES};
 use super::*;
 use crate::limits::{CounterSnapshot, UpstreamSlot};
+use crate::log::Log;
 use crate::router::install_panic_hook;
 use crate::startup::{KeyFiles, ServeOptions, ServerLimits};
 use crate::static_files::{STATIC_CHUNK_BYTES, StaticFiles};
@@ -144,6 +145,7 @@ fn a_query_of_the_asset_index_answers_the_index_of_the_app_ahead_of_its_routes()
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
         statics: Vec::new(),
+        log_requests: false,
     };
     let router = Router::new().query("/*rest", |_| Ok(crate::router::Reply::text("a route")));
     let mut harness = Harness::from_options(dir, keys, &options, Vec::new(), router);
@@ -215,6 +217,7 @@ fn a_one_file_answers_its_index_and_its_assets_under_the_case_of_their_names_as_
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
         statics: Vec::new(),
+        log_requests: false,
     };
     let mut harness = Harness::from_options(dir, keys, &options, Vec::new(), Router::new());
     let not_found = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND));
@@ -1089,6 +1092,7 @@ fn static_files_serve_multi_chunk_empty_early_data_and_single_file_assets_while_
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
         statics: Vec::new(),
+        log_requests: false,
     };
     let mut bare = Harness::from_options(bare_dir, bare_keys, &bare_opts, vec![], Router::new());
     assert_eq!(
@@ -1120,6 +1124,7 @@ fn static_files_serve_multi_chunk_empty_early_data_and_single_file_assets_while_
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
         statics: Vec::new(),
+        log_requests: false,
     };
     let mut single = Harness::from_options(single_parent, single_keys, &single_opts, vec![], Router::new());
     assert_eq!(
@@ -1249,6 +1254,7 @@ impl Harness {
             limits,
             upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
             statics: statics.iter().map(|text| (*text).to_owned()).collect(),
+            log_requests: false,
         };
         Self::from_sized_options(dir, keys, &options, index, router, io_workers)
     }
@@ -1292,6 +1298,23 @@ impl Harness {
             ready_rx,
             _poll: poll,
         }
+    }
+
+    fn start_request_log(&mut self) -> PipeReader {
+        let (reader, writer) = pipe().unwrap();
+        let log = Arc::new(Log::start(writer, true).unwrap());
+        self.configs.request_log = Some(Arc::new(RequestLog::new(log, self.configs.shared.clone())));
+        self.core = ServerCore::new(self.catalog.clone(), &self.configs, 0, true);
+        reader
+    }
+
+    fn read_request_lines(self, mut log: PipeReader) -> Vec<String> {
+        drop(self);
+        let mut text = String::new();
+        log.read_to_string(&mut text).unwrap();
+        (text.lines())
+            .map(|line| line.split_once(" recv_ms=").unwrap().0.to_owned())
+            .collect()
     }
 
     fn drain_jobs(&mut self) -> bool {
@@ -1906,6 +1929,7 @@ mod measure;
 mod memory;
 mod parity;
 mod prefetch;
+mod request_log;
 mod routes;
 mod starvation;
 mod statics;

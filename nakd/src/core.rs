@@ -42,6 +42,7 @@ use crate::limits::{
     LineTicket, MemoryGuard, PeerGuard, QuicDecision, Refusal, RejectionReason, RouterJobSlot, SharedLimits,
     TicketPlace, UPSTREAM_TIMEOUT,
 };
+use crate::request_log::{RequestLog, SendEnd};
 use crate::router::{LeaseHandle, ReadyRouterRequest, Router, RouterJob};
 use crate::startup::{BackendLimits, ServerSizing, Site};
 use crate::static_files::{DiskRequest, StaticReader};
@@ -303,6 +304,8 @@ pub(crate) enum BodyOutcome {
         feed: StreamFeed,
     },
     Failed(u32),
+    /// Unreadable static file or directory, reported as `NotFound` to the client and `file_error` in the request log.
+    FileError,
     Aborted,
 }
 
@@ -310,7 +313,7 @@ impl BodyOutcome {
     pub(crate) fn chunk_len(&self) -> usize {
         match self {
             Self::Head { chunk, .. } | Self::Chunk { chunk, .. } => chunk.len(),
-            Self::Stream { .. } | Self::Failed(_) | Self::Aborted => 0,
+            Self::Stream { .. } | Self::Failed(_) | Self::FileError | Self::Aborted => 0,
         }
     }
 
@@ -329,11 +332,12 @@ impl BodyOutcome {
 #[rustfmt::skip]
 #[derive(Clone)]
 pub(crate) struct ServerConfigs {
-    pub(crate) endpoint  : Arc<EndpointConfig>,
-    pub(crate) public    : Option<PublicConfigs>,
-    pub(crate) router    : Arc<Router>,
-    pub(crate) upstreams : Arc<Upstreams>,
-    pub(crate) shared    : Arc<SharedLimits>,
+    pub(crate) endpoint    : Arc<EndpointConfig>,
+    pub(crate) public      : Option<PublicConfigs>,
+    pub(crate) router      : Arc<Router>,
+    pub(crate) upstreams   : Arc<Upstreams>,
+    pub(crate) shared      : Arc<SharedLimits>,
+    pub(crate) request_log : Option<Arc<RequestLog>>,
 }
 
 impl ServerConfigs {
@@ -378,6 +382,7 @@ impl ServerConfigs {
             router,
             upstreams: site.upstreams.clone(),
             shared,
+            request_log: None,
         })
     }
 
@@ -399,6 +404,7 @@ impl ServerConfigs {
             router: Arc::new(router),
             upstreams: Arc::default(),
             shared: SharedLimits::new(limits.server, &sizing, NO_EXPIRATION_SECS, startup_secs),
+            request_log: None,
         };
         Ok(BackendSetup { configs, sizing })
     }
@@ -458,6 +464,7 @@ impl ServerCore {
             public: configs.public.clone(),
             jobs: JobQueues {
                 shared: configs.shared.clone(),
+                request_log: configs.request_log.clone(),
                 worker,
                 pending: VecDeque::new(),
                 upstreams: UpstreamTable::default(),
@@ -1947,12 +1954,20 @@ impl ServerCore {
                 if peer.connection.is_closed() {
                     // @INVARIANT `quinn-proto 0.11.19` marks `is_closed()` true before `poll()` yields `ConnectionLost`
                     while let Some(event) = peer.connection.poll() {
-                        if let Event::ConnectionLost { reason } = event {
-                            if peer.guard.is_handshaking() {
-                                let ip = peer.guard.find_proven_ip();
-                                self.jobs.record_rejection(classify_quic_error(&reason), ip, now);
+                        match event {
+                            // A client can acknowledge or stop a reply and close the connection in one UDP batch
+                            Event::Stream(StreamEvent::Finished { id }) => peer.end_send(id, SendEnd::Finished),
+                            Event::Stream(StreamEvent::Stopped { id, error_code }) => {
+                                peer.end_send(id, SendEnd::Cancelled(error_code));
                             }
-                            peer.clear_state();
+                            Event::ConnectionLost { reason } => {
+                                if peer.guard.is_handshaking() {
+                                    let ip = peer.guard.find_proven_ip();
+                                    self.jobs.record_rejection(classify_quic_error(&reason), ip, now);
+                                }
+                                peer.clear_state();
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2236,7 +2251,7 @@ impl ServerCore {
             exchange.body_flow = BodyFlow::None;
         }
         match (reset, end) {
-            (Some(_), _) => exchange.end_send(),
+            (Some(_), _) => exchange.end_send(SendEnd::UpstreamLost),
             (None, UpstreamEnd::Error(code)) if !exchange.is_send_done => {
                 exchange.response = Some(WireResponse::gateway_error(code));
             }
@@ -2355,6 +2370,7 @@ enum PeerId {
 #[rustfmt::skip]
 struct JobQueues {
     shared           : Arc<SharedLimits>,
+    request_log      : Option<Arc<RequestLog>>,
     worker           : usize,
     pending          : VecDeque<Job>,
     upstreams        : UpstreamTable,
@@ -2720,9 +2736,7 @@ impl QuicPeer {
                 self.write_stream(handle, id, jobs, now, true);
             }
             Event::Stream(StreamEvent::Finished { id }) => {
-                if let Some(exchange) = self.exchanges.get_mut(&id) {
-                    exchange.end_send();
-                }
+                self.end_send(id, SendEnd::Finished);
                 remove_if_done(&mut self.exchanges, id);
             }
             Event::Stream(StreamEvent::Stopped { id, error_code }) => {
@@ -2736,7 +2750,7 @@ impl QuicPeer {
                         exchange.end_recv();
                     }
                     in_flight = exchange.in_flight_len();
-                    exchange.end_send();
+                    exchange.end_send(SendEnd::Cancelled(error_code));
                 }
                 (self.reset_in_flight).reset(&mut self.connection, id, error_code, in_flight);
                 // A `HEADERS` after the `STOP` in the same packet finds the socket slot of a stopped stream free
@@ -2746,6 +2760,12 @@ impl QuicPeer {
             _ => {}
         }
         Ok(())
+    }
+
+    fn end_send(&mut self, id: StreamId, end: SendEnd) {
+        if let Some(exchange) = self.exchanges.get_mut(&id) {
+            exchange.end_send(end);
+        }
     }
 
     fn read_stream(
@@ -2921,7 +2941,7 @@ impl QuicPeer {
                 let in_flight = exchange.in_flight_len();
                 (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
                 if !exchange.defer_reset_in_flight(code) {
-                    exchange.end_send();
+                    exchange.end_send(SendEnd::TooSlow);
                 }
             }
             if !exchange.is_recv_done {
@@ -2955,7 +2975,7 @@ impl QuicPeer {
             let in_flight = exchange.in_flight_len();
             (self.reset_in_flight).reset(&mut self.connection, id, code, in_flight);
             if !exchange.defer_reset_in_flight(code) {
-                exchange.end_send();
+                exchange.end_send(SendEnd::TooSlow);
             }
             if !exchange.is_recv_done {
                 let _ = self.connection.recv_stream(id).stop(VarInt::from_u32(ERR_BODY_IGNORED));
@@ -3029,6 +3049,9 @@ impl QuicPeer {
                         && let Some(response) = exchange.lead.as_mut().or(exchange.response.as_mut())
                     {
                         if !response.head.is_empty() {
+                            if let Some(record) = &mut exchange.record {
+                                record.record_head(&response.head, now);
+                            }
                             exchange.outgoing[0] =
                                 track_bytes(mem::take(&mut response.head), Some(&self.tracked_send), None);
                         }
@@ -3038,6 +3061,9 @@ impl QuicPeer {
                                 .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)));
                             let chunk = response.split_chunk(&self.tracked_send, Some(unacked));
                             jobs.count_sent_bytes(chunk.len());
+                            if let Some(record) = &mut exchange.record {
+                                record.record_sent_bytes(chunk.len());
+                            }
                             exchange.last_unacked_bytes += chunk.len();
                             exchange.handed_len += chunk.len();
                             exchange.outgoing[1] = chunk;
@@ -3054,11 +3080,11 @@ impl QuicPeer {
                                 Ok(()) => exchange.is_fin_queued = true,
                                 Err(FinishError::Stopped(code)) => {
                                     reset = Some((code, exchange.in_flight_len()));
-                                    exchange.end_send();
+                                    exchange.end_send(SendEnd::Cancelled(code));
                                     break;
                                 }
                                 Err(FinishError::ClosedStream) => {
-                                    exchange.end_send();
+                                    exchange.end_send(SendEnd::Lost);
                                     break;
                                 }
                             }
@@ -3080,11 +3106,11 @@ impl QuicPeer {
                         }
                         Err(WriteError::Stopped(code)) => {
                             reset = Some((code, exchange.in_flight_len()));
-                            exchange.end_send();
+                            exchange.end_send(SendEnd::Cancelled(code));
                             break;
                         }
                         Err(WriteError::ClosedStream) => {
-                            exchange.end_send();
+                            exchange.end_send(SendEnd::Lost);
                             break;
                         }
                     }
@@ -3601,7 +3627,7 @@ impl MuxPeer {
                         self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
                         exchange.end_recv();
                     }
-                    exchange.end_send();
+                    exchange.end_send(SendEnd::Cancelled(VarInt::from_u32(code)));
                 }
                 self.link.mux_mut().reset_send(stream_id, code);
                 jobs.upstreams.drain_dropped(now);
@@ -3701,7 +3727,7 @@ impl MuxPeer {
         mux.skip_credit_pause(stream_id);
         let window = exchange.raise_request_window(0);
         mux.handle_bytes_consumed(stream_id, exchange.received as u32, window, true, now);
-        let start = exchange.finish_upload();
+        let start = exchange.finish_upload(now);
         self.gates.dispatch_start(
             &mut self.exchanges,
             &self.guard,
@@ -3738,7 +3764,7 @@ impl MuxPeer {
                 exchange.answer_gate(TRANSPORT_ERR_BUSY);
             } else {
                 mux.reset_send(stream_id, ERR_BUSY);
-                exchange.end_send();
+                exchange.end_send(SendEnd::TooSlow);
             }
             if !exchange.is_recv_done {
                 mux.stop_recv(stream_id, ERR_BODY_IGNORED);
@@ -3758,7 +3784,7 @@ impl MuxPeer {
             let Some(exchange) = self.exchanges.get_mut(&stream_id) else {
                 continue;
             };
-            exchange.end_send();
+            exchange.end_send(SendEnd::TooSlow);
             if !exchange.is_recv_done {
                 self.link.mux_mut().stop_recv(stream_id, ERR_BODY_IGNORED);
                 exchange.end_recv();
@@ -3803,6 +3829,9 @@ impl MuxPeer {
                 };
                 if !response.head.is_empty() {
                     let head = mem::take(&mut response.head);
+                    if let Some(record) = &mut exchange.record {
+                        record.record_head(&head, now);
+                    }
                     exchange.handed_len += head.len();
                     mux.send_headers(stream_id, head.to_vec());
                     has_queued = true;
@@ -3812,6 +3841,9 @@ impl MuxPeer {
                     let send_fin = response.body.is_empty() && response.is_fin;
                     if !chunk.is_empty() || send_fin {
                         jobs.count_sent_bytes(chunk.len());
+                        if let Some(record) = &mut exchange.record {
+                            record.record_sent_bytes(chunk.len());
+                        }
                         exchange.handed_len += chunk.len();
                         mux.send_data(stream_id, chunk, send_fin);
                         has_queued = true;
@@ -3827,7 +3859,7 @@ impl MuxPeer {
                 }
             }
             if exchange.is_fin_queued && mux.queued_send_len(stream_id) == 0 {
-                exchange.end_send();
+                exchange.end_send(SendEnd::Finished);
             }
             if exchange.response.is_none()
                 && mux.queued_send_len(stream_id) == 0

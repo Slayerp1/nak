@@ -224,7 +224,8 @@ fn the_folder_of_a_prefix_stays_hidden_from_the_requests_of_another_app() {
 }
 
 // Catches made-up names below a closed folder that fill the list of failures, a closed file or folder that reads as a
-// missing one, and a warning for a directory or for a closed folder of an upstream
+// missing one in the log or as something else for the client, and a warning for a directory or for a closed folder of an
+// upstream
 #[cfg(target_os = "linux")]
 #[test]
 fn closed_folder_warns_once_for_all_names_and_a_closed_folder_of_an_upstream_stays_silent() {
@@ -254,16 +255,17 @@ fn closed_folder_warns_once_for_all_names_and_a_closed_folder_of_an_upstream_sta
         assert!(printed.contains("1 passed"), "{printed}");
         return;
     }
-    let rows: [(&[u8], &[u8]); 5] = [
-        (b"hello", b"/open"),
-        (b"", b"/hello/api/made-up"),
-        (b"hello", b"/locked/one"),
-        (b"hello", b"/locked/two/three"),
-        (b"hello", b"/locked.bin"),
+    let log = harness.start_request_log();
+    let rows: [(&[u8], &[u8], &str); 5] = [
+        (b"hello", b"/open", "app=hello result=not_found"),
+        (b"", b"/hello/api/made-up", "app=/ result=not_found"),
+        (b"hello", b"/locked/one", "app=hello result=file_error"),
+        (b"hello", b"/locked/two/three", "app=hello result=file_error"),
+        (b"hello", b"/locked.bin", "app=hello result=file_error"),
     ];
-    for (slug, path) in rows {
+    for (slug, path, _) in rows {
         assert_eq!(
-            harness.ask(Transport::Quic, &build_request(WIRE_OP_QUERY, slug, path, b"", 0)),
+            harness.ask(Transport::Tcp, &build_request(WIRE_OP_QUERY, slug, path, b"", 0)),
             Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
             "{}",
             String::from_utf8_lossy(path)
@@ -280,6 +282,9 @@ fn closed_folder_warns_once_for_all_names_and_a_closed_folder_of_an_upstream_sta
             "warning: static file /locked.bin of the app 'hello' failed 1 time, last: Permission denied (os error 13)",
         ]
     );
+    let lines =
+        rows.map(|(_, _, result)| format!("<6>[nakd] request ip=127.0.0.1 via=tcp early=no op=QUERY {result} bytes=0"));
+    assert_eq!(harness.read_request_lines(log), lines);
 }
 
 fn build_index(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -320,6 +325,7 @@ fn build_indexed_harness(gallery: &[u8], gallery_index: &[u8]) -> Harness {
         limits: ServerLimits::default(),
         upstreams: vec![format!("gallery={GALLERY_UPSTREAM}"), format!("notes={NOTES_UPSTREAM}")],
         statics: Vec::new(),
+        log_requests: false,
     };
     let router = Router::new()
         .query("/*rest", |_| Ok(RouteReply::text("a route")))

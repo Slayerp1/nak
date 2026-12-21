@@ -154,6 +154,7 @@ fn the_upstream_flag_repeats_and_keeps_its_texts_for_the_startup_checks() {
     };
     assert_eq!(options.upstreams, ["127.0.0.1:9001", "chat:/api=unix:/run/chat.sock"]);
     assert_eq!(options.statics, ["/assets", "gallery:/photos"]);
+    assert!(!options.log_requests);
     assert!(
         matches!(parse(&["dist", "--key", "k", "--upstream"]), Err(message) if message == "--upstream requires a value")
     );

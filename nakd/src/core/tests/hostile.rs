@@ -917,6 +917,7 @@ fn the_first_summary_prints_at_once_a_rollup_after_60s_and_the_first_one_after_a
         },
         upstreams: Vec::new(),
         statics: Vec::new(),
+        log_requests: false,
     };
     let site = Site::prepare(&options, NOW).unwrap();
     assert!(site.notices().is_empty());
@@ -1070,6 +1071,7 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
         statics: Vec::new(),
+        log_requests: false,
     };
     let keys_unused = TempDir::create("static-hardening-unused");
     let mut harness = Harness::from_options(dir, keys_unused, &options, index, Router::new());
@@ -1246,6 +1248,7 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
             limits: ServerLimits::default(),
             upstreams: Vec::new(),
             statics: Vec::new(),
+            log_requests: false,
         };
         let symlink_key_site = Site::prepare(&symlink_key_opts, NOW).unwrap();
         std::fs::remove_file(&key_symlink).unwrap();
@@ -1306,6 +1309,7 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
         statics: Vec::new(),
+        log_requests: false,
     };
     let prod_site = Site::prepare(&prod_opts, NOW).unwrap();
     let prod_guard = harness.core.shared().try_acquire_file(None).unwrap();

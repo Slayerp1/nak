@@ -81,6 +81,7 @@ fn an_image_signed_again_with_a_new_key_chain_over_the_same_payload_is_sent_whol
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
         statics: Vec::new(),
+        log_requests: false,
     };
     let mut harness = Harness::from_options(dir, keys, &options, index, Router::new());
     for transport in [Transport::Quic, Transport::Tcp] {

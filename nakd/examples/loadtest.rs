@@ -1665,6 +1665,7 @@ mod tests {
                 limits: ServerLimits::default(),
                 upstreams,
                 statics,
+                log_requests: false,
             };
             let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
             Served {

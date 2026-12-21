@@ -41,10 +41,11 @@ impl StaticOpenError {
         }
     }
 
-    fn transport_code(&self) -> u32 {
+    fn build_outcome(&self) -> BodyOutcome {
         match self {
-            Self::NotFound | Self::ClosedFolder { .. } | Self::Failed(_) => TRANSPORT_ERR_NOT_FOUND,
-            Self::Oversized { .. } => TRANSPORT_ERR_OVERSIZED,
+            Self::NotFound => BodyOutcome::Failed(TRANSPORT_ERR_NOT_FOUND),
+            Self::ClosedFolder { .. } | Self::Failed(_) => BodyOutcome::FileError,
+            Self::Oversized { .. } => BodyOutcome::Failed(TRANSPORT_ERR_OVERSIZED),
         }
     }
 
@@ -146,7 +147,7 @@ impl DiskRequest {
                     },
                     Err(error) => {
                         error.record(&request, &shared);
-                        BodyOutcome::Failed(error.transport_code())
+                        error.build_outcome()
                     }
                 };
                 Completion::Disk { exchange_id, outcome }

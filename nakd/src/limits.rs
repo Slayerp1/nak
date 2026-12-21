@@ -401,6 +401,7 @@ pub(crate) struct SharedLimits {
     reset_replies          : AtomicU64,
     reset_bodies           : AtomicU64,
     wire_version_refusals  : AtomicU64,
+    skipped_request_lines  : AtomicU64,
     gate_timeouts          : [AtomicU64; GATE_TIMEOUT_COUNT],
     queued                 : PerGate<AtomicU64>,
     bound_rises            : Mutex<Vec<BoundRise>>,
@@ -490,6 +491,7 @@ impl SharedLimits {
             reset_replies: AtomicU64::new(0),
             reset_bodies: AtomicU64::new(0),
             wire_version_refusals: AtomicU64::new(0),
+            skipped_request_lines: AtomicU64::new(0),
             gate_timeouts: Default::default(),
             queued: PerGate::from_fn(|_| AtomicU64::new(0)),
             bound_rises: Mutex::new(Vec::new()),
@@ -1083,6 +1085,11 @@ impl SharedLimits {
         self.arm_summary(now);
     }
 
+    pub(crate) fn record_skipped_request_line(&self, now: Instant) {
+        self.skipped_request_lines.fetch_add(1, Ordering::SeqCst);
+        self.arm_summary(now);
+    }
+
     pub(crate) fn record_pace_reset(&self, is_upload: bool, now: Instant) {
         let resets = if is_upload {
             &self.reset_bodies
@@ -1349,6 +1356,7 @@ impl SharedLimits {
         lines.extend(self.take_gate_timeout_summary(&window));
         lines.extend(self.take_queued_summary(&window));
         lines.extend(self.take_bound_rise_summary());
+        lines.extend(self.take_skipped_request_summary(&window));
         if !lines.is_empty() {
             state.last_summary_at = Some(now);
         }
@@ -1441,6 +1449,11 @@ impl SharedLimits {
     fn take_wire_version_summary(&self, window: &str) -> Option<String> {
         let count = self.wire_version_refusals.swap(0, Ordering::SeqCst);
         format_reason_line("refused", "request", window, &["wire_version"], &[count])
+    }
+
+    fn take_skipped_request_summary(&self, window: &str) -> Option<String> {
+        let count = self.skipped_request_lines.swap(0, Ordering::SeqCst);
+        (count > 0).then(|| format!("left out {}{window}", format_count(count as usize, "request line")))
     }
 
     fn take_pace_reset_summary(&self, window: &str) -> Option<String> {

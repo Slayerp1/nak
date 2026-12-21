@@ -84,6 +84,7 @@ impl TcpCore {
             limits: ServerLimits::default(),
             upstreams: Vec::new(),
             statics: Vec::new(),
+            log_requests: false,
         };
         let site = Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap();
         install_panic_hook();

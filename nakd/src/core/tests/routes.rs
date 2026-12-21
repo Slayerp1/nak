@@ -430,6 +430,7 @@ fn the_startup_refuses_a_router_that_the_folder_or_its_shape_cannot_serve() {
             limits: ServerLimits::default(),
             upstreams: Vec::new(),
             statics: Vec::new(),
+            log_requests: false,
         };
         Site::prepare(&options, SystemClock.unix_secs().unwrap()).unwrap()
     };

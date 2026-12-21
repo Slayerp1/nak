@@ -571,6 +571,7 @@ fn the_upstream_socket_flag_needs_an_upstream_and_a_count_of_at_least_16() {
             },
             upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
             statics: Vec::new(),
+            log_requests: false,
         };
         Site::prepare(&options, NOW).err()
     };
@@ -604,6 +605,7 @@ fn a_static_prefix_needs_an_unprefixed_upstream_of_its_app_and_refuses_an_overla
             limits: ServerLimits::default(),
             upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
             statics: statics.iter().map(|text| (*text).to_owned()).collect(),
+            log_requests: false,
         };
         Site::prepare(&options, NOW).err()
     };
@@ -665,6 +667,7 @@ fn a_static_prefix_of_an_app_served_from_a_one_file_stops_the_startup() {
             limits: ServerLimits::default(),
             upstreams: vec!["gallery=127.0.0.1:9001".to_owned(), "hello=127.0.0.1:9002".to_owned()],
             statics: statics.iter().map(|text| (*text).to_owned()).collect(),
+            log_requests: false,
         };
         Site::prepare(&options, NOW).err()
     };
@@ -815,6 +818,7 @@ fn prepare_target(target: PathBuf, binds: &[&str], keys: KeyFiles, now: u64) -> 
         limits: ServerLimits::default(),
         upstreams: Vec::new(),
         statics: Vec::new(),
+        log_requests: false,
     };
     Site::prepare(&options, now)
 }

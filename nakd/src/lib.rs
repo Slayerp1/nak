@@ -27,6 +27,7 @@ mod io_loop;
 mod limits;
 mod log;
 mod os;
+mod request_log;
 mod router;
 mod startup;
 mod static_files;

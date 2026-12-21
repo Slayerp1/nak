@@ -304,6 +304,7 @@ impl StageServer {
             limits: ServerLimits::default(),
             upstreams: Vec::new(),
             statics: Vec::new(),
+            log_requests: false,
         };
         let site = Site::prepare(&options, unix_secs).expect("nakd accepts the stage folder");
         let notices = site.notices().to_vec();

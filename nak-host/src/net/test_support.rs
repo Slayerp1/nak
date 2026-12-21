@@ -262,6 +262,7 @@ impl LocalServer {
             limits,
             upstreams,
             statics: Vec::new(),
+            log_requests: false,
         };
         let site = Site::prepare(&options, unix_secs).expect("nakd accepts the test folder");
         let server = Server::start(&site, router).expect("nakd binds a loopback port");

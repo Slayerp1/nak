@@ -27,6 +27,7 @@ const LOG_PREFIX: &str = "[nakd]";
 /// Prefix marking a warning notice. Every other line is logged as informational.
 const WARNING_PREFIX: &str = "warning: ";
 const MAX_QUEUED_BYTES: usize = 1 << 20;
+const RESERVED_WARNING_BYTES: usize = 64 << 10;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const JOURNAL_STREAM_ENV: &str = "JOURNAL_STREAM";
@@ -46,18 +47,11 @@ impl Log {
     }
 
     pub(crate) fn push(&self, text: String) {
-        let unix_secs = read_unix_secs();
-        let mut queue = self.shared.lock_queue();
-        if queue.bytes + text.len() <= MAX_QUEUED_BYTES {
-            queue.bytes += text.len();
-            queue.entries.push_back(Entry::Line { unix_secs, text });
-        } else if let Some(Entry::Dropped { count, .. }) = queue.entries.back_mut() {
-            *count += 1;
-        } else {
-            queue.entries.push_back(Entry::Dropped { unix_secs, count: 1 });
-        }
-        drop(queue);
-        self.shared.changed.notify_all();
+        self.push_within(text, MAX_QUEUED_BYTES);
+    }
+
+    pub(crate) fn push_request(&self, text: String) {
+        self.push_within(text, MAX_QUEUED_BYTES - RESERVED_WARNING_BYTES);
     }
 
     pub(crate) fn close(&self) {
@@ -72,6 +66,21 @@ impl Log {
                 .changed
                 .wait_timeout_while(queue, CLOSE_TIMEOUT, not_drained),
         );
+    }
+
+    fn push_within(&self, text: String, max_bytes: usize) {
+        let unix_secs = read_unix_secs();
+        let mut queue = self.shared.lock_queue();
+        if queue.bytes + text.len() <= max_bytes {
+            queue.bytes += text.len();
+            queue.entries.push_back(Entry::Line { unix_secs, text });
+        } else if let Some(Entry::Dropped { count, .. }) = queue.entries.back_mut() {
+            *count += 1;
+        } else {
+            queue.entries.push_back(Entry::Dropped { unix_secs, count: 1 });
+        }
+        drop(queue);
+        self.shared.changed.notify_all();
     }
 }
 

@@ -283,6 +283,7 @@ struct ParsedFlags {
     max_upstream_sockets   : Option<usize>,
     upstreams              : Vec<String>,
     statics                : Vec<String>,
+    log_requests           : bool,
     target                 : Option<PathBuf>,
 }
 
@@ -313,6 +314,10 @@ fn parse_options(args: Vec<OsString>) -> Result<Action<ServeOptions>, String> {
                         flags.binds.push(ip);
                     }
                 })
+            }
+            Some("--log-requests") => {
+                flags.log_requests = true;
+                Ok(())
             }
             Some(flag @ "--key") => parse_value(flag, &mut args, &mut flags.key, parse_path),
             Some(flag @ "--delegation") => parse_value(flag, &mut args, &mut flags.delegation, parse_path),
@@ -405,6 +410,7 @@ fn parse_options(args: Vec<OsString>) -> Result<Action<ServeOptions>, String> {
         limits,
         upstreams: flags.upstreams,
         statics: flags.statics,
+        log_requests: flags.log_requests,
     }))
 }
 
@@ -593,6 +599,11 @@ fn format_help(binary: &str, has_colors: bool) -> String {
     let _ = writeln!(
         help,
         "                                  An app served from a one-file .nak takes its assets from the file and refuses it"
+    );
+    let _ = writeln!(
+        help,
+        "      {}              Log one line per request with client address, path, result, bytes, and timings",
+        flag("--log-requests")
     );
     let _ = writeln!(
         help,

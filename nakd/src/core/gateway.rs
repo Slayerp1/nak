@@ -13,6 +13,7 @@ use bytes::Bytes;
 use nak_abi::wire::{MUX_INITIAL_REQ_STREAM_CREDIT, TRANSPORT_ERR_BUSY};
 
 use crate::limits::{MemoryGuard, PeerGuard, RejectionReason, SharedLimits};
+use crate::request_log::SendEnd;
 
 use super::exchange::{
     BodyFlow, Exchange, ExchangeMap, Origin, PaceJudge, Violation, answer_gate_timeouts, calculate_counted_bytes,
@@ -142,7 +143,7 @@ impl GatewayPeer {
         let Some(exchange) = self.exchanges.get_mut(&key) else {
             return;
         };
-        let start = exchange.finish_upload();
+        let start = exchange.finish_upload(now);
         if exchange.expected_len == Some(exchange.received) {
             exchange.end_recv();
         }
@@ -331,7 +332,7 @@ impl GatewayPeer {
             }
         }
         if exchange.is_fin_queued && self.output.is_empty() {
-            exchange.end_send();
+            exchange.end_send(SendEnd::Finished);
         }
         self.remove_request(key);
     }

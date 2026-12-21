@@ -26,12 +26,13 @@ use nak_abi::wire::{
 };
 use nak_pack::asset_index::ASSET_INDEX_ROUTE;
 
-use crate::catalog::Route;
+use crate::catalog::{Catalog, Route};
 use crate::limits::pace::{PaceMark, PaceVerdict, judge_pace};
 use crate::limits::{
     BODY_TIMEOUT, BusyReason, GatePass, HEADER_TIMEOUT, IpCounters, LineTicket, MemoryGuard, PeerGuard,
     RequestWindowSlot, SharedLimits,
 };
+use crate::request_log::{RequestLog, RequestRecord, SendEnd};
 use crate::router::{LeaseHandle, ReadyRouterRequest, RouteMatch};
 use crate::static_files::{DiskRequest, STATIC_CHUNK_BYTES, StaticReader, StaticRequest};
 use crate::stream::StreamFeed;
@@ -159,6 +160,7 @@ pub(super) struct Exchange {
     pub(super) pace_mark          : Option<PaceMark>,
     pub(super) is_fin_queued      : bool,
     pub(super) is_send_done       : bool,
+    pub(super) record             : Option<Box<RequestRecord>>,
 
     request        : Vec<u8>,
     /// The request bytes the transport granted the stream from byte 0, its initial window until an upload raises it.
@@ -187,6 +189,7 @@ impl Exchange {
             pace_mark: None,
             is_fin_queued: false,
             is_send_done: false,
+            record: None,
             request: Vec::new(),
             request_credit: MUX_INITIAL_REQ_STREAM_CREDIT as usize,
             request_window: Some(slot),
@@ -292,7 +295,7 @@ impl Exchange {
         }
     }
 
-    pub(super) fn finish_upload(&mut self) -> Option<ReadyRequest> {
+    pub(super) fn finish_upload(&mut self, now: Instant) -> Option<ReadyRequest> {
         if !self.is_uploading() || self.expected_len != Some(self.received) {
             return None;
         }
@@ -300,6 +303,9 @@ impl Exchange {
             return None;
         };
         self.pace_mark = None;
+        if let Some(record) = &mut self.record {
+            record.record_body(now);
+        }
         let Upload {
             destination,
             body,
@@ -390,6 +396,7 @@ impl Exchange {
             BodyFlow::Upstream(handle) if upstreams.defer_stop(handle.id, code, now) => {}
             _ => return false,
         }
+        self.finish_record(SendEnd::Cancelled(code));
         self.drop_unsent();
         true
     }
@@ -401,6 +408,7 @@ impl Exchange {
             return false;
         };
         *stopped = Some(code);
+        self.finish_record(SendEnd::TooSlow);
         self.drop_unsent();
         true
     }
@@ -411,11 +419,11 @@ impl Exchange {
         }
         if let BodyFlow::InFlight(Some(code)) | BodyFlow::InRouter(_, Some(code)) = self.body_flow {
             drop(outcome);
-            self.end_send();
+            self.end_send(SendEnd::Cancelled(code));
             return Err(code);
         }
         if !self.store_body_outcome(outcome) {
-            self.end_send();
+            self.end_send(SendEnd::FileError);
             return Err(VarInt::from_u32(ERR_CANCELLED));
         }
         Ok(true)
@@ -442,7 +450,7 @@ impl Exchange {
                 return Err(FeedError::Violation);
             }
             self.append_upload(bytes, now);
-            return Ok(self.finish_upload().map(|start| Taken {
+            return Ok(self.finish_upload(now).map(|start| Taken {
                 stops_body: false,
                 is_parked: false,
                 has_lead: false,
@@ -482,6 +490,8 @@ impl Exchange {
         }
         self.expected_len = Some(expected);
         jobs.count_request();
+        self.record = (jobs.request_log.as_ref())
+            .map(|log| build_request_record(log, &request, origin, peer_ip, self.is_early, &backends.catalog, now));
         let mut taken = Taken {
             stops_body: request.body_len > 0,
             is_parked: false,
@@ -534,12 +544,15 @@ impl Exchange {
                 }
             }
         }
+        if self.is_send_done {
+            self.finish_record(SendEnd::Cancelled(VarInt::from_u32(ERR_CANCELLED)));
+        }
         let head_buffer = mem::take(&mut self.request);
         #[expect(clippy::indexing_slicing, reason = "the parse found head_len bytes in head_buffer")]
         self.append_upload(&head_buffer[head_len..], now);
         #[expect(clippy::indexing_slicing, reason = "slice_len is at most bytes.len()")]
         self.append_upload(&bytes[slice_len..], now);
-        if let Some(start) = self.finish_upload() {
+        if let Some(start) = self.finish_upload(now) {
             taken.start = Some(start);
         }
         Ok(Some(taken))
@@ -566,7 +579,7 @@ impl Exchange {
         if self.expected_len.is_some() && !is_cancelled {
             return None;
         }
-        self.end_send();
+        self.end_send(SendEnd::Cancelled(VarInt::from_u32(ERR_CANCELLED)));
         Some(ERR_CANCELLED)
     }
 
@@ -588,7 +601,8 @@ impl Exchange {
         }
     }
 
-    pub(super) fn end_send(&mut self) {
+    pub(super) fn end_send(&mut self, end: SendEnd) {
+        self.finish_record(end);
         self.lead = None;
         self.response = None;
         self.outgoing = [Bytes::new(), Bytes::new()];
@@ -692,6 +706,12 @@ impl Exchange {
         }
     }
 
+    fn finish_record(&mut self, end: SendEnd) {
+        if let Some(mut record) = self.record.take() {
+            record.record_end(end);
+        }
+    }
+
     fn drop_unsent(&mut self) {
         self.lead = None;
         self.response = None;
@@ -783,8 +803,12 @@ impl Exchange {
                 true
             }
             BodyOutcome::Failed(code) => {
-                self.body_flow = BodyFlow::None;
-                self.response = Some(WireResponse::gateway_error(code));
+                self.answer_gate(code);
+                true
+            }
+            BodyOutcome::FileError => {
+                self.finish_record(SendEnd::FileError);
+                self.answer_gate(TRANSPORT_ERR_NOT_FOUND);
                 true
             }
             BodyOutcome::Aborted => false,
@@ -1234,7 +1258,7 @@ enum Op<'a> {
         slug: &'a [u8],
     },
     Call(Call<'a>),
-    InvalidMeta,
+    InvalidMeta(Call<'a>),
 }
 
 #[rustfmt::skip]
@@ -1342,7 +1366,7 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
                 is_0rtt: header.flags & REQ_FLAG_0RTT != 0,
             };
             if validate_meta_bytes(meta, MAX_SQE_META_PAIRS, true).is_err() {
-                Op::InvalidMeta
+                Op::InvalidMeta(call)
             } else {
                 Op::Call(call)
             }
@@ -1495,8 +1519,52 @@ fn answer(op: &Op<'_>, backends: &Backends, peer_ip: IpAddr) -> Answer {
                 None => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_NOT_FOUND)),
             },
         },
-        Op::InvalidMeta => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
+        Op::InvalidMeta(_) => Answer::Immediate(WireResponse::gateway_error(TRANSPORT_ERR_INVALID_ARG)),
     }
+}
+
+fn build_request_record(
+    log: &Arc<RequestLog>,
+    request: &ParsedRequest<'_>,
+    origin: Origin,
+    peer_ip: IpAddr,
+    is_early: bool,
+    catalog: &Catalog,
+    now: Instant,
+) -> Box<RequestRecord> {
+    let (name, slug, path) = match &request.op {
+        Op::OpenApp { path, .. } => {
+            let slug = match catalog.classify_path(path) {
+                Route::App(app) => Some(app.slug.as_bytes()),
+                Route::Catalog | Route::NotFound => None,
+            };
+            ("OPEN_APP", slug, *path)
+        }
+        Op::ListApps => ("LIST_APPS", None, "-"),
+        Op::FetchSym { slug } => ("FETCH_SYM", Some(*slug), "-"),
+        Op::Call(call) | Op::InvalidMeta(call) => (call.op.label(), Some(call.slug.as_bytes()), call.path),
+    };
+    let app = match slug {
+        None => "-".into(),
+        Some(b"") => "/".into(),
+        Some(slug) => String::from_utf8_lossy(slug),
+    };
+    let prefix = format!(
+        "request ip={} via={} early={} op={name} app={app}",
+        peer_ip.to_canonical(),
+        if matches!(origin, Origin::Quic(_)) {
+            "quic"
+        } else {
+            "tcp"
+        },
+        if is_early { "yes" } else { "no" },
+    );
+    // @SECURITY Strip query parameters before logging because they can carry capability tokens or secrets
+    let path = split_route(path).path;
+    let body_received_at = (request.body_len == 0).then_some(now);
+    let is_open_app = matches!(request.op, Op::OpenApp { .. });
+    let record = RequestRecord::new(log.clone(), prefix, path, is_open_app, now, body_received_at);
+    Box::new(record)
 }
 
 /// The backend of the `QUERY` that the first frame of the app of `slug` sends for its route, the path of the Flight-1

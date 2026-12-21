@@ -202,6 +202,7 @@ pub(super) fn build_shop_harness(router: Router, upstreams: &[&str], code_len: u
         limits: ServerLimits::default(),
         upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
         statics: Vec::new(),
+        log_requests: false,
     };
     let harness = Harness::from_options(dir, keys, &options, index, router);
     (harness, shop)

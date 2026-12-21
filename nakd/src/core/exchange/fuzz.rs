@@ -50,7 +50,7 @@ fn read_head<'a>(parsed: Result<Option<ParsedRequest<'a>>, FeedError>) -> Result
         Op::OpenApp { path, .. } => assert!(path.starts_with('/')),
         Op::FetchSym { slug } => assert!(is_valid_slug(slug)),
         Op::Call(call) => assert!(call.path.starts_with('/')),
-        Op::ListApps | Op::InvalidMeta => {}
+        Op::ListApps | Op::InvalidMeta(_) => {}
     }
     Ok(Some(Head {
         len: request.head_len,

@@ -301,3 +301,37 @@ A running `nakd` prints a single-line status snapshot on demand.
 * Static file requests warn when a file or folder lacks permission, fails to open or read, or shrinks while being served. Requests for missing files or directories stay silent.
 * The `rejected` summary names up to three proven client addresses responsible for at least one eighth of rejections (as in `top: 203.0.113.7 (48)`, with IPv6 grouped by `/56`). Unproven peers, `max_connections`, and `per_ip_memory` count without an address.
 * A background writer owns stdout so the server keeps serving when stdout is closed, full, or failing. Up to `1 MiB` of output is buffered for a slow reader, and the warning `dropped N lines` marks any gap.
+
+### Request Lines
+
+`--log-requests` (or `ServeOptions::log_requests`) prints one line per request. It is off by default, since client addresses and paths can be personal data. Limit how long the lines are kept, for example with `MaxRetentionSec=` in `journald.conf`.
+
+```text
+2026-12-21T13:44:02Z [nakd] request ip=203.0.113.7 via=quic early=no op=QUERY app=studio result=ok bytes=1840 recv_ms=0 first_ms=12 total_ms=80 path=/api/items
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `early` | `yes` for a request in 0-RTT, whose `ip` is not proven |
+| `app` | App slug, or `/` for the root app |
+| `bytes` | Reply body bytes handed to the connection |
+| `recv_ms` | Time until the request body arrived |
+| `first_ms` | Time from there to the first byte of the reply |
+| `total_ms` | Time until the client acknowledged the reply over QUIC, or until the connection took it over TCP |
+| `path` | Path without its query, cut after 256 bytes |
+
+A field without a value prints `-`.
+
+| Result | Meaning |
+| :--- | :--- |
+| `ok` | The whole reply left |
+| `app_error:<code>`, `retry_1rtt` | Answer of the handler or the upstream |
+| `not_found`, `busy`, `timeout`, ... | Name of the `TRANSPORT_ERR_*` code of the reply, or `error:<code>` for a code without a name |
+| `file_error` | `nakd` could not read the file, and a warning holds the reason |
+| `upstream_lost` | The upstream failed after its response head |
+| `too_slow` | `nakd` reset a reply that the client took too slowly |
+| `cancelled` | The client stopped the request |
+| `lost` | The connection closed first |
+
+* The server prints at most 200 request lines per second and keeps the last 50 for results other than `ok`. The summary counts the rest, as in `left out 812 request lines in last 60s`. One client can use up the lines of a second.
+* An `OPEN_APP` that carries the first reply of its route prints one line, with the bytes of both and the result of the route.

@@ -126,21 +126,24 @@ impl ServerLimits {
 #[derive(Debug)]
 pub struct ServeOptions {
     /// Served folder containing `.nak` apps and static assets, or a single `.nak` file served as the root app.
-    pub target    : PathBuf,
+    pub target       : PathBuf,
     /// Local IP addresses to bind on both UDP (QUIC) and TCP (TLS 1.3 mux). At least one address is required.
-    pub binds     : Vec<IpAddr>,
+    pub binds        : Vec<IpAddr>,
     /// Port to bind. Defaults to `9000` when every bind is loopback, or with `--key` a private LAN, ULA or Tailscale
     /// address, and to `443` otherwise, while `Some(0)` binds an OS-assigned ephemeral port.
-    pub port      : Option<u16>,
+    pub port         : Option<u16>,
     /// Key material for dev or production mode.
-    pub keys      : KeyFiles,
+    pub keys         : KeyFiles,
     /// Server and per-IP resource limits.
-    pub limits    : ServerLimits,
+    pub limits       : ServerLimits,
     /// Raw `--upstream` specs (`addr`, `/prefix=addr`, `slug=addr`, or `slug:/prefix=addr`) parsed by `Site::prepare`.
-    pub upstreams : Vec<String>,
+    pub upstreams    : Vec<String>,
     /// Raw static specs parsed by `Site::prepare`. Each names a prefix of an app whose upstream has no prefix, and
     /// `nakd` serves that prefix from the folder of the app.
-    pub statics   : Vec<String>,
+    pub statics      : Vec<String>,
+    /// Logs one line per parsed request (`--log-requests`), including the client address and the path without its
+    /// query string. Keep `false` unless needed because client addresses and paths can carry personal data.
+    pub log_requests : bool,
 }
 
 /// Key material selecting dev mode or production delegation mode in `Site::prepare`.
@@ -244,6 +247,7 @@ pub struct Site {
     pub(crate) port         : u16,
     pub(crate) limits       : ServerLimits,
     pub(crate) upstreams    : Arc<Upstreams>,
+    pub(crate) log_requests : bool,
     is_dev    : bool,
     link_host : String,
     notices   : Vec<String>,
@@ -390,6 +394,7 @@ impl Site {
             port,
             limits: options.limits,
             upstreams: Arc::new(upstreams),
+            log_requests: options.log_requests,
             is_dev,
             link_host,
             notices,

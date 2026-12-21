@@ -30,6 +30,7 @@ const PREVIOUS: ReleaseVersion = ReleaseVersion {
 const CHECK_FOR_UPDATES: u64 = id("updates_check_now");
 const CHECK_UPDATES_TOGGLE: u64 = id("updates_check_daily");
 const INSTALL_UPDATE: u64 = id("updates_install");
+const RESTART: u64 = id("updates_restart");
 const OPEN_RELEASE_PAGE: u64 = id("updates_open_release_page");
 const DAY_SECS: u64 = 24 * 60 * 60;
 #[cfg(windows)]
@@ -54,7 +55,8 @@ const RELEASE_PAGE_AND_CHECK: Controls = Controls {
 
 // Catches a page without the dot, the changelog or the Install of a verified newer release, a Menu button or Updates
 // item without the dot, an Updates item that opens another page, a swap that leaves the old exe, a state without the
-// installed version, and a second window that keeps offering the install after the first one swapped the exe
+// installed version, a Restart that closes the window or loses its button when the new nak does not start, and a second
+// window that keeps offering the install after the first one swapped the exe
 #[test]
 fn an_update_by_the_daily_key_lights_the_dot_installs_and_reaches_a_second_window_on_focus() {
     let running = read_running();
@@ -100,6 +102,14 @@ fn an_update_by_the_daily_key_lights_the_dot_installs_and_reaches_a_second_windo
     assert_eq!(count_update_dots(&mut first, &mut buffers), [0, 0]);
     let stored = place.read_state();
     assert_eq!(stored.installed.map(|installed| installed.version), Some(newer));
+
+    // The bytes of this test are no program, so the new nak does not start and the window stays with Restart
+    click_view_element(&mut first, &mut buffers, RESTART);
+    assert!(!first.exit_requested);
+    buffers.draw(&mut first);
+    let texts = read_page_texts(first.view(0));
+    assert!(texts.iter().any(|text| text.starts_with("cannot start ")), "{texts:?}");
+    assert!(has_view_element(first.view(0), RESTART));
 
     assert!(second.settings.update.has_dot());
     assert!(second.refresh_settings());
@@ -500,6 +510,7 @@ fn a_move_in_one_window_and_a_focus_of_another_leave_nak_data_removed() {
             running: Some(read_running()),
             installation: Installation::NotInstalled { exe: exe.clone() },
             checks_automatically: true,
+            restart_args: Vec::new(),
         });
         shell.render_opening_frame(1280, 800);
         shell.finish_first_present();
@@ -580,6 +591,7 @@ impl Place {
             running: Some(read_running()),
             installation,
             checks_automatically: automatic == Automatic::On,
+            restart_args: Vec::new(),
         });
         shell.render_opening_frame(1280, 800);
         shell

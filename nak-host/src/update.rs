@@ -2,6 +2,7 @@
 //! `update.state`, computes the card and warning dot state, and runs downloads and executable swaps on a worker thread.
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,6 +22,7 @@ use crate::os::install::{
     InstallRequest, Installation, SwapGate, has_install_leftovers, lock_exe, remove_install_leftovers,
     write_installed_version,
 };
+use crate::os::startup::start_nak;
 use fetch::{FetchError, MANIFEST_URL, Pacer, RELEASE_DOWNLOAD_URL, build_tls_config, inflate_changelog, open_hop};
 pub use state::{CheckFailure, FailureKind, InstalledRecord, UpdateState};
 use state::{STATE_FILE_NAME, cap_failure_text};
@@ -77,22 +79,26 @@ impl TrustedKeys {
 }
 
 /// Build and runtime eligibility policy controlling automatic update checks and in-app installation.
+#[rustfmt::skip]
 #[derive(Clone, Debug)]
 pub struct UpdatePolicy {
     /// Target triple from `NAK_UPDATE_TARGET` in official release builds. Builds without it check only on user request.
-    pub target: Option<&'static str>,
-    pub running: Option<ReleaseVersion>,
-    pub installation: Installation,
-    pub checks_automatically: bool,
+    pub target               : Option<&'static str>,
+    pub running              : Option<ReleaseVersion>,
+    pub installation         : Installation,
+    pub checks_automatically : bool,
+    /// The arguments Restart starts the installed version with.
+    pub restart_args         : Vec<OsString>,
 }
 
 impl UpdatePolicy {
-    pub fn of_this_build(installation: Installation, measures: bool) -> Self {
+    pub fn of_this_build(installation: Installation, measures: bool, restart_args: Vec<OsString>) -> Self {
         Self {
             target: UPDATE_TARGET,
             running: ReleaseVersion::parse(APP_VERSION),
             installation,
             checks_automatically: !measures,
+            restart_args,
         }
     }
 }
@@ -473,6 +479,20 @@ impl Updater {
         self.install_job = Some(InstallJob::Update);
         self.install = InstallActivity::Running;
         self.update_status()
+    }
+
+    /// Starts the installed version and returns whether it launched so this window can close. On failure, records the
+    /// error in the status.
+    pub fn start_installed(&mut self) -> bool {
+        let (Some(policy), UpdateCard::Installed { .. }) = (&self.policy, &self.status.card) else {
+            return false;
+        };
+        let Installation::ThisCopy { exe } = &policy.installation else {
+            return false;
+        };
+        self.write_error = start_nak(exe, &policy.restart_args).err().map(cap_failure_text);
+        self.update_status();
+        self.write_error.is_none()
     }
 
     pub fn install_copy(&mut self, request: InstallRequest) -> bool {

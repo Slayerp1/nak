@@ -292,7 +292,9 @@ fn open_address(
         shell.set_devtools_allowed(options.allows_devtools);
     } else {
         let window_dir = early_dir.unwrap_or_else(|| resolve_window_data_dir(options.data_dir.as_deref()));
-        set_window_settings(&mut shell, window_dir, is_app_mode, measures);
+        let mut restart_args = options.restart_args;
+        restart_args.push(HostPage::Updates.address().into());
+        set_window_settings(&mut shell, window_dir, is_app_mode, measures, restart_args);
     }
     shell.install_wake(event_loop.create_proxy());
     if options.frame_log.is_some() {
@@ -316,7 +318,13 @@ fn open_address(
     app.take_failure().map_or(written, Err)
 }
 
-fn set_window_settings(shell: &mut Shell, window_dir: WindowDataDir, is_app_mode: bool, measures: bool) {
+fn set_window_settings(
+    shell: &mut Shell,
+    window_dir: WindowDataDir,
+    is_app_mode: bool,
+    measures: bool,
+    restart_args: Vec<OsString>,
+) {
     let WindowDataDir { data_dir, held } = window_dir;
     let exe = env::current_exe().ok();
     let data_home = os::files::find_data_home().ok();
@@ -345,7 +353,7 @@ fn set_window_settings(shell: &mut Shell, window_dir: WindowDataDir, is_app_mode
     }
     shell.set_settings(settings);
     if !is_app_mode {
-        shell.set_update_policy(UpdatePolicy::of_this_build(installation, measures));
+        shell.set_update_policy(UpdatePolicy::of_this_build(installation, measures, restart_args));
     }
 }
 
@@ -511,6 +519,7 @@ struct Options {
     scale_permille   : Option<u16>,
     with_bars        : bool,
     theme_id         : Option<String>,
+    restart_args     : Vec<OsString>,
 }
 
 struct WindowDataDir {
@@ -675,6 +684,11 @@ fn parse_options(args: Vec<OsString>, is_bundle: bool) -> Result<Action, UsageEr
                 })
             } else {
                 given_flags.push(flag.id);
+                // A restarted nak with the same frame log would write over the log of this run
+                if flag.id != FlagId::FrameLog {
+                    options.restart_args.push(flag.name.into());
+                    options.restart_args.extend(value.clone());
+                }
                 apply_flag(flag, value, is_alone, &mut options).map(|chosen| action = action.take().or(chosen))
             }
         } else {
@@ -1061,6 +1075,14 @@ mod tests {
         let options = expect_options(&["--data-dir", "profile", "hello.nak"]);
         assert_eq!(options.data_dir, Some(PathBuf::from("profile")));
         assert_eq!(options.address, Some(OsString::from("hello.nak")));
+    }
+
+    // Catches a Restart that loses the data folder or takes an address equal to it for its value, and one that writes
+    // over the frame log of the closing run
+    #[test]
+    fn a_restart_keeps_the_options_without_the_address_and_the_frame_log() {
+        let options = expect_options(&["--data-dir", "app", "--frame-log", "frames.tsv", "--log-stderr", "app"]);
+        assert_eq!(options.restart_args, ["--data-dir", "app", "--log-stderr"]);
     }
 
     // Catches a frame log file or a resize run that the parser drops, a resize run that takes the address as its

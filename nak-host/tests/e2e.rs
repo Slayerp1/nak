@@ -155,7 +155,8 @@ static SERIAL: Mutex<()> = Mutex::new(());
 // Catches an update that does not reach a real install, a swap that fails while two windows run the exe, a second
 // window that keeps offering the install after the swap, a new start that runs the old version, a failure that
 // replaces the exe, a failed download that leaves Install on where a retry downloads the same bytes, a failure a retry
-// can pass that turns Install off, and a manifest of an unknown key that offers an install
+// can pass that turns Install off, a manifest of an unknown key that offers an install, and a Restart that leaves the old
+// window open, starts the old version or drops the options of the run
 #[test]
 #[ignore = "builds nak twice and opens windows, run by hand"]
 fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry_can_use() {
@@ -198,7 +199,36 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     });
     drop(third);
 
-    eprintln!("stage 2, downloads that differ from the signed target");
+    eprintln!("stage 2, Restart closes the window of {V1} and opens {V2} with the data folder of --data-dir");
+    let place = Place::install(&root, &builds, "restart", server.port);
+    let other_data = root.path.join("data-other");
+    let mut command = place.command(&place.exe);
+    command
+        .env("NAK_DATA_DIR", &other_data)
+        .env("NAK_E2E_AUTO_INSTALL", "1")
+        .env("NAK_E2E_AUTO_RESTART", "1")
+        .arg("--data-dir")
+        .arg(&place.data)
+        .arg("about:updates");
+    let mut window = open_window(&root, "restart", command);
+    let opens_new = |log: &str| {
+        let after_install = log.rsplit_once("card=installed 0.98.2|").map(|(_, after)| after);
+        after_install.is_some_and(|after| after.contains("card=current|dot=0"))
+    };
+    wait_until("Restart opens the new version", UPDATE_WAIT, || {
+        opens_new(&window.read_log())
+    });
+    wait_until("the window of the old version closes", WAIT_LIMIT, || {
+        window.child.try_wait().unwrap().is_some_and(|status| status.success())
+    });
+    assert!(!other_data.exists());
+    // The new nak holds the stdin of the old one, so it ends with this handle, and Windows then lets its exe go
+    drop(window);
+    wait_until("the new version ends", WAIT_LIMIT, || {
+        fs::remove_file(&place.exe).is_ok()
+    });
+
+    eprintln!("stage 3, downloads that differ from the signed target");
     let mut wrong = zlib.clone();
     let last = wrong.len() - 5;
     wrong[last] ^= 0xFF;
@@ -211,7 +241,7 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     let line = place.open_failed_window(&root, &builds, "size", "|install=failed ", RELEASE_PAGE_AND_CHECK);
     assert!(line.contains("size"), "{line}");
 
-    eprintln!("stage 3, failures that a retry can pass");
+    eprintln!("stage 4, failures that a retry can pass");
     server.set_release(manifest, zlib.clone());
     server.set_unavailable(&[BINARY_ASSET_PATH]);
     let place = Place::install(&root, &builds, "unavailable", server.port);
@@ -228,7 +258,7 @@ fn nak_updates_itself_from_v1_to_v2_and_each_failure_leaves_the_controls_a_retry
     place.open_failed_window(&root, &builds, "check", failed_check, CHECK_ONLY);
     server.set_unavailable(&[]);
 
-    eprintln!("stage 4, a manifest of a key this nak does not trust");
+    eprintln!("stage 5, a manifest of a key this nak does not trust");
     server.set_release(stranger_manifest, zlib);
     server.take_requests();
     let place = Place::install(&root, &builds, "stranger", server.port);
@@ -1102,6 +1132,7 @@ impl Place {
             .env(SYSTEM_ENTRIES_VARIABLE, &self.system_entries)
             .env_remove("NAK_E2E_AUTO_INSTALL")
             .env_remove("NAK_E2E_AUTO_REPLACE")
+            .env_remove("NAK_E2E_AUTO_RESTART")
             .env_remove("NAK_E2E_STATUS_LOG");
         command
     }
@@ -2038,7 +2069,7 @@ fn read_registration_keys() -> Vec<Vec<u8>> {
     keys.to_vec()
 }
 
-fn wait_until(what: &str, limit: Duration, is_reached: impl Fn() -> bool) {
+fn wait_until(what: &str, limit: Duration, mut is_reached: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_reached() {
         assert!(started.elapsed() < limit, "{what} did not happen");

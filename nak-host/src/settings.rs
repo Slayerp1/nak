@@ -206,6 +206,7 @@ pub enum SettingsAction {
     ToggleCheckUpdates,
     CheckForUpdates,
     InstallUpdate,
+    Restart,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -645,8 +646,8 @@ impl SettingsState {
                 let value = if self.values.checks_updates { OFF } else { ON };
                 self.write_key(CHECK_UPDATES_KEY, value);
             }
-            // The Shell sends these two to the updater thread
-            SettingsAction::CheckForUpdates | SettingsAction::InstallUpdate => {}
+            // The Shell hands these to the updater
+            SettingsAction::CheckForUpdates | SettingsAction::InstallUpdate | SettingsAction::Restart => {}
         }
     }
 

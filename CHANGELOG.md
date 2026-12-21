@@ -1,3 +1,9 @@
+## Unreleased
+
+### Added
+
+- **Restart** button on `about:updates` after an update, which starts the new version with the same options and closes the tabs of that window
+
 ## v0.2.0 (2026-12-20)
 
 ### Markdown Viewer

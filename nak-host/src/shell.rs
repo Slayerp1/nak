@@ -5183,6 +5183,11 @@ impl Shell {
         let has_update_change = match action {
             SettingsAction::CheckForUpdates => Some(self.updater.check_now(read_unix_secs())),
             SettingsAction::InstallUpdate => Some(self.updater.install_update()),
+            // A second press before the window closes does not start nak again
+            SettingsAction::Restart => {
+                self.exit_requested = self.exit_requested || self.updater.start_installed();
+                Some(!self.exit_requested)
+            }
             _ => None,
         };
         if let Some(has_changed) = has_update_change {
@@ -5276,7 +5281,10 @@ impl Shell {
         self.revealed_view = self.find_reveal_zone_view();
         self.input.pending_shell_change = true;
         #[cfg(feature = "e2e-test")]
-        self.press_replace_for_test();
+        {
+            self.press_replace_for_test();
+            self.press_restart_for_test();
+        }
     }
 
     // The end-to-end test reads the home page as it was built, so a banner or a button that the page leaves out fails it
@@ -5310,6 +5318,16 @@ impl Shell {
         {
             self.pending_install = Some(action);
             self.show_update_status();
+        }
+    }
+
+    #[cfg(feature = "e2e-test")]
+    fn press_restart_for_test(&mut self) {
+        let mut elements = (self.tabs.iter().flat_map(|tab| &tab.views)).flat_map(|view| view.solver().elements());
+        let has_button =
+            elements.any(|element| find_settings_action(element.id, &self.settings) == Some(SettingsAction::Restart));
+        if has_button && crate::update::e2e::takes_auto_restart() {
+            self.apply_settings_action(0, SettingsAction::Restart, 0, 0);
         }
     }
 

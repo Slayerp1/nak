@@ -23,10 +23,12 @@ pub const TEST_UPDATE_KEY: [u8; 32] = [
 const RELEASES_PORT_VARIABLE: &str = "NAK_E2E_RELEASES_PORT";
 const AUTO_INSTALL_VARIABLE: &str = "NAK_E2E_AUTO_INSTALL";
 const AUTO_REPLACE_VARIABLE: &str = "NAK_E2E_AUTO_REPLACE";
+const AUTO_RESTART_VARIABLE: &str = "NAK_E2E_AUTO_RESTART";
 const RELEASES_PATH: &str = "/nak-labs/nak/releases";
 
 static HAS_AUTO_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HAS_AUTO_REPLACED: AtomicBool = AtomicBool::new(false);
+static HAS_AUTO_RESTARTED: AtomicBool = AtomicBool::new(false);
 static LAST_COPY_LINE: Mutex<String> = Mutex::new(String::new());
 
 pub struct CopyLine<'a> {
@@ -87,6 +89,10 @@ pub fn takes_auto_install(status: &UpdateStatus) -> bool {
 
 pub fn takes_auto_replace() -> bool {
     env::var_os(AUTO_REPLACE_VARIABLE).is_some() && !HAS_AUTO_REPLACED.swap(true, Ordering::Relaxed)
+}
+
+pub fn takes_auto_restart() -> bool {
+    env::var_os(AUTO_RESTART_VARIABLE).is_some() && !HAS_AUTO_RESTARTED.swap(true, Ordering::Relaxed)
 }
 
 // Only the loopback address of the harness is reached, so a redirect elsewhere fails as a host without a public address

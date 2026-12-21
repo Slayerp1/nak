@@ -2,7 +2,11 @@
 //! Filters idle Vulkan drivers and implicit layers, raises the main thread, and times the startup stages from process birth.
 
 use std::env;
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub use os::{lower_thread_priority, open_log_stderr, print_to_parent_console, report_failure};
@@ -24,6 +28,7 @@ const LOADER_DRIVER_VARIABLES: [&str; 5] = [
 const DEFAULT_DIALOG_CAPTION: &str = "nak";
 
 static DIALOG_CAPTION: OnceLock<String> = OnceLock::new();
+static OWNS_DRIVER_FILTER: AtomicBool = AtomicBool::new(false);
 
 pub struct StartupTimer {
     origin: Instant,
@@ -100,6 +105,7 @@ pub(crate) unsafe fn prepare(is_display_filter_wanted: bool) -> bool {
     let is_driver_filter_allowed = LOADER_DRIVER_VARIABLES
         .iter()
         .all(|variable| env::var_os(variable).is_none());
+    OWNS_DRIVER_FILTER.store(is_driver_filter_allowed, Ordering::Relaxed);
     unsafe {
         let has_display_filter = is_driver_filter_allowed && os::disable_vulkan_drivers(is_display_filter_wanted);
         disable_implicit_vulkan_layers();
@@ -111,6 +117,20 @@ pub(crate) unsafe fn prepare(is_display_filter_wanted: bool) -> bool {
 
 pub(crate) unsafe fn remove_driver_filter() {
     unsafe { env::remove_var(DRIVER_FILTER_VARIABLE) };
+}
+
+/// Starts `exe` as an independent process, dropping any driver filter set by this process so the new run picks the
+/// current display GPU.
+pub(crate) fn start_nak(exe: &Path, args: &[OsString]) -> Result<(), String> {
+    let mut command = Command::new(exe);
+    command.args(args);
+    if OWNS_DRIVER_FILTER.load(Ordering::Relaxed) {
+        command.env_remove(DRIVER_FILTER_VARIABLE);
+    }
+    command
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("cannot start {}: {error}", exe.display()))
 }
 
 /// Names the failure dialogs of the process after the app of a bundle, set once when the start of the bundle is known.

@@ -323,7 +323,9 @@ const DRAFT_PANE_TONES: [(Tone, &str); 4] = [
 const CHECK_UPDATES_TOGGLE: u64 = id("updates_check_daily");
 const CHECK_FOR_UPDATES: u64 = id("updates_check_now");
 const INSTALL_UPDATE: u64 = id("updates_install");
+const RESTART: u64 = id("updates_restart");
 const OPEN_RELEASE_PAGE: u64 = id("updates_open_release_page");
+const INSTALLED_NOTE: &str = "Starts the next time you open nak. Restart launches it now and closes this window's tabs";
 const STATUS_ICON_PX: u16 = 32;
 const EMPTY_TOGGLES: Toggles = Toggles::new();
 #[cfg(windows)]
@@ -978,6 +980,7 @@ pub fn find_settings_action(id: u64, settings: &SettingsState) -> Option<Setting
         CHECK_UPDATES_TOGGLE => SettingsAction::ToggleCheckUpdates,
         CHECK_FOR_UPDATES => SettingsAction::CheckForUpdates,
         INSTALL_UPDATE => SettingsAction::InstallUpdate,
+        RESTART => SettingsAction::Restart,
         _ => match find_clicked_theme(id, &SETTINGS_CARDS, settings, settings.picked_theme().id) {
             Some(theme) => SettingsAction::SetTheme(theme.id),
             None => {
@@ -1945,7 +1948,7 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
         }
         UpdateCard::Installed { version } => (
             format!("nak {version} is installed"),
-            Some("Starts the next time you open nak"),
+            Some(INSTALLED_NOTE),
             palette.text,
         ),
         UpdateCard::UnknownSigner => (
@@ -1981,6 +1984,9 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
                 let label = format_install_label(update.install == InstallActivity::Running);
                 let id = disable_id_if(INSTALL_UPDATE, !update.can_start_install());
                 ui.button(id, label, Variant::Primary);
+            }
+            if matches!(update.card, UpdateCard::Installed { .. }) {
+                ui.button(RESTART, "Restart", Variant::Primary);
             }
             if let Some(release_page) = update.format_release_page() {
                 let style = ui.style_button(OPEN_RELEASE_PAGE, Variant::Secondary);
@@ -3423,10 +3429,7 @@ mod tests {
             assert_eq!(texts.contains(&up_to_date), is_up_to_date, "{update:?} {texts:?}");
         }
         for (card, card_note) in [
-            (
-                UpdateCard::Installed { version: newer },
-                Some("Starts the next time you open nak"),
-            ),
+            (UpdateCard::Installed { version: newer }, Some(INSTALLED_NOTE)),
             (UpdateCard::UnknownSigner, Some("Check the releases page on GitHub")),
             (
                 UpdateCard::Available {
@@ -3460,6 +3463,8 @@ mod tests {
                 assert_eq!(colors[at], note_color, "{card:?} {shown_note}");
                 assert!(texts.contains(&version_line), "{card:?} {texts:?}");
                 assert_eq!(ids.contains(&INSTALL_UPDATE), is_available, "{card:?}");
+                let is_installed = matches!(card, UpdateCard::Installed { .. });
+                assert_eq!(ids.contains(&RESTART), is_installed, "{card:?}");
                 assert_eq!(
                     ids.contains(&OPEN_RELEASE_PAGE),
                     card == UpdateCard::UnknownSigner,

@@ -216,6 +216,7 @@ fn build_policy(installation: Installation) -> UpdatePolicy {
         running: Some(RUNNING),
         installation,
         checks_automatically: true,
+        restart_args: Vec::new(),
     }
 }
 

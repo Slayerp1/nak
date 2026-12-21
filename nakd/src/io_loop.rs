@@ -87,7 +87,8 @@ const TCP_LABEL: &str = "TCP";
 const UDP_LABEL: &str = "UDP";
 
 /// Running `nakd` server owning the I/O, disk, and optional router worker threads. Dropping `Server` signals shutdown,
-/// wakes every I/O loop, joins all worker threads, and waits up to one second for queued log lines to flush.
+/// wakes every I/O loop, joins all worker threads, flushes any pending summary, and waits up to one second for
+/// queued log lines to reach stdout.
 #[rustfmt::skip]
 pub struct Server {
     port        : u16,
@@ -99,6 +100,7 @@ pub struct Server {
     threads     : Mutex<Vec<JoinHandle<io::Result<()>>>>,
     notices     : Vec<String>,
     log         : Arc<Log>,
+    log_closed  : Mutex<bool>,
 }
 
 impl Server {
@@ -238,11 +240,11 @@ impl Server {
         }
     }
 
-    /// Blocks until every I/O thread exits, shuts down the disk and router pools, waits up to one second for queued
-    /// log lines to reach stdout, and returns the first thread error.
+    /// Blocks until every I/O thread exits, shuts down the disk and router pools, flushes any pending summary, waits
+    /// up to one second for queued log lines to reach stdout, and returns the first thread error.
     /// Another thread holding the server in an `Arc` may call `reload_catalog` in the meantime.
     pub fn wait(&self) -> Result<(), String> {
-        // Hold the lock until all threads exit so a second caller does not shut down the pools while the server runs.
+        // Hold the lock until all threads exit so a second caller does not shut down the pools while the server runs
         let mut threads = ignore_poison(self.threads.lock());
         let mut first_error = None;
         for thread in threads.drain(..) {
@@ -252,7 +254,7 @@ impl Server {
         }
         self.disk_pool.shut_down();
         self.router_pool.shut_down();
-        self.log.close();
+        self.flush_summary_and_close_log();
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -261,6 +263,29 @@ impl Server {
 
     pub(crate) fn log(&self) -> &Log {
         &self.log
+    }
+
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.shared.wake_all_workers();
+    }
+
+    /// Returns whether this call closed the log. A later call waits until the lines of the first one are out.
+    pub(crate) fn flush_summary_and_close_log(&self) -> bool {
+        let mut log_closed = ignore_poison(self.log_closed.lock());
+        if mem::replace(&mut *log_closed, true) {
+            return false;
+        }
+        for line in self.shared.take_pending_summary(Instant::now()) {
+            self.log.push(line);
+        }
+        self.log.close();
+        true
+    }
+
+    pub(crate) fn format_status(&self) -> String {
+        let apps = (self.reloader.as_ref()).map_or(0, |reloader| ignore_poison(reloader.served.lock()).apps().len());
+        self.shared.format_status(apps, Instant::now())
     }
 
     fn launch(launch: Launch, configs: ServerConfigs, sizing: &ServerSizing) -> Result<Self, String> {
@@ -349,14 +374,14 @@ impl Server {
             threads: Mutex::new(threads),
             notices,
             log,
+            log_closed: Mutex::new(false),
         })
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.shared.wake_all_workers();
+        self.request_stop();
         let _ = self.wait();
     }
 }

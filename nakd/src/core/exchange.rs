@@ -481,6 +481,7 @@ impl Exchange {
             return Err(FeedError::Violation);
         }
         self.expected_len = Some(expected);
+        jobs.count_request();
         let mut taken = Taken {
             stops_body: request.body_len > 0,
             is_parked: false,

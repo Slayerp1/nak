@@ -3,14 +3,15 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::iter::Peekable;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use std::vec;
 
 use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
@@ -18,7 +19,7 @@ use nak_transport::{Clock, SystemClock};
 
 use crate::io_loop::Server;
 use crate::log::write_line;
-use crate::os::{block_terminal_stop, open_hangup_signal};
+use crate::os::{SignalReader, block_terminal_stop, catch_stop_signal, open_signals};
 use crate::router::Router;
 use crate::startup::{
     BASE_UPSTREAM_SOCKETS, BackendOptions, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP,
@@ -39,7 +40,12 @@ const DESCRIPTION: &str = "Serves signed .nak apps over nak://.";
 const BACKEND_DESCRIPTION: &str = "Serves the routes of a Router to the nakd --upstream in front of it.";
 const PUBLIC_NOTE: &str = "Every file inside the folder is public. Apps (.nak) load at startup and on reload.\n\
      Reload them with Enter in the terminal, or with SIGHUP on Linux and macOS when stdin is not a terminal.\n\
+     Print a status line with 's' and Enter in the terminal, or with SIGUSR1 where SIGHUP reloads the apps.\n\
      Logs go to stdout. Under systemd, filter warnings with 'journalctl -u nakd -p warning'.";
+const TERMINAL_PROMPT: &str = "Press Enter to reload the apps, or 's' and Enter for status";
+/// Maximum time a blocking router handler can delay `SIGTERM` shutdown, kept below the 10s grace period of
+/// `docker stop`.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const ERROR_LABEL: &str = "error:";
 const HEADING_STYLE: &str = "1";
@@ -63,8 +69,10 @@ const SERVE_BACKEND: Command<BackendOptions> = Command {
 /// first, whose file stem names the binary in the help and the version. An app that takes flags beyond those of
 /// `nakd` strips them from `args` before it calls `run`.
 ///
-/// When stdin is a terminal, pressing Enter runs `Server::reload_catalog`. Otherwise `SIGHUP` runs it on Linux and
-/// macOS through a process-wide signal handler. Reload output is written to stdout.
+/// When stdin is a terminal, pressing Enter runs `Server::reload_catalog` and `s` with Enter prints a status line.
+/// Otherwise Linux and macOS install signal handlers (`SIGHUP` to reload, `SIGUSR1` for status, and `SIGTERM` to
+/// stop). The first `SIGTERM` flushes any pending summary, stops the server, and returns `ExitCode::SUCCESS` so the
+/// caller can finish `main`, exiting with code 0 after 5 seconds if a router handler stays blocked.
 pub fn run(args: impl IntoIterator<Item = OsString>, router: Router) -> ExitCode {
     run_with_console(&SERVE, args, router)
 }
@@ -150,10 +158,10 @@ fn run_on<O>(
 
 fn run_server(options: &ServeOptions, router: Router) -> Result<(), String> {
     let has_terminal = io::stdin().is_terminal();
-    // Install the handler before slow startup work so an early signal reloads once the server is running.
-    let trigger: Option<Box<dyn Read + Send>> = match has_terminal {
-        true => Some(Box::new(io::stdin())),
-        false => open_hangup_signal().map_err(|error| format!("cannot handle SIGHUP: {error}"))?,
+    // Install signal handlers before slow startup work so an early signal is handled once the server is running
+    let signals = match has_terminal {
+        true => None,
+        false => open_signals().map_err(|error| format!("cannot handle SIGHUP and SIGUSR1: {error}"))?,
     };
     let now = SystemClock.unix_secs().ok_or("system clock is set before 1970")?;
     let site = Site::prepare(options, now)?;
@@ -162,6 +170,9 @@ fn run_server(options: &ServeOptions, router: Router) -> Result<(), String> {
     }
     let mode = if site.is_dev() { "dev" } else { "production" };
     let server = Arc::new(Server::start(&site, router)?);
+    if signals.is_some() {
+        catch_stop_signal().map_err(|error| format!("cannot handle SIGTERM: {error}"))?;
+    }
     push_lines(&server, server.notices().to_vec());
     let links = site.format_links(server.port());
     server.log().push(format!(
@@ -170,37 +181,62 @@ fn run_server(options: &ServeOptions, router: Router) -> Result<(), String> {
         server.port()
     ));
     push_lines(&server, links);
-    // Release the startup catalog held by `site` so a reload can free it once swapped out.
+    // Release the startup catalog held by `site` so a reload can free it once swapped out
     drop(site);
-    if let Some(trigger) = trigger {
+    if has_terminal || signals.is_some() {
         let server = server.clone();
         thread::Builder::new()
-            .name("nakd-reload".to_owned())
-            .spawn(move || run_reloads(trigger, &server))
-            .map_err(|error| format!("failed to spawn the reload thread: {error}"))?;
+            .name("nakd-control".to_owned())
+            .spawn(move || match signals {
+                Some(signals) => handle_signals(signals, &server),
+                None => handle_terminal(&server),
+            })
+            .map_err(|error| format!("failed to spawn the control thread: {error}"))?;
     }
     if has_terminal {
-        server.log().push("Press Enter to reload the apps".to_owned());
+        server.log().push(TERMINAL_PROMPT.to_owned());
     }
     server.wait()
 }
 
-/// Reloads once for each read from `trigger` that returns bytes (a terminal line or queued hangup signals), until
-/// the trigger closes or fails.
-fn run_reloads(mut trigger: impl Read, server: &Server) {
-    block_terminal_stop();
-    let mut bytes = [0; 256];
+/// Dispatches incoming signals until `SIGTERM` stops the server, exiting if a router handler blocks past `STOP_TIMEOUT`.
+fn handle_signals(mut signals: SignalReader, server: &Server) {
     loop {
-        match trigger.read(&mut bytes) {
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            // The signals do not end, so this is the terminal after EOF or a move to the background.
-            Ok(0) | Err(_) => return server.log().push("Enter no longer reloads apps".to_owned()),
-            Ok(_) => {}
+        let pending = signals.read();
+        if pending.stop {
+            server.request_stop();
+            thread::sleep(STOP_TIMEOUT);
+            if server.flush_summary_and_close_log() {
+                process::exit(0);
+            }
+            return;
         }
-        match server.reload_catalog() {
-            Ok(lines) => push_lines(server, lines),
-            Err(reason) => (server.log()).push(format!("warning: Reload refused, keeping served apps: {reason}")),
+        if pending.status {
+            server.log().push(server.format_status());
         }
+        if pending.reload {
+            reload_apps(server);
+        }
+    }
+}
+
+/// Dispatches terminal lines until stdin reaches EOF or moves to the background.
+fn handle_terminal(server: &Server) {
+    block_terminal_stop();
+    for line in io::stdin().lock().split(b'\n').map_while(Result::ok) {
+        match line.trim_ascii() {
+            b"" => reload_apps(server),
+            b"s" => server.log().push(server.format_status()),
+            _ => server.log().push(TERMINAL_PROMPT.to_owned()),
+        }
+    }
+    server.log().push("The terminal no longer takes commands".to_owned());
+}
+
+fn reload_apps(server: &Server) {
+    match server.reload_catalog() {
+        Ok(lines) => push_lines(server, lines),
+        Err(reason) => (server.log()).push(format!("warning: Reload refused, keeping served apps: {reason}")),
     }
 }
 

@@ -6,10 +6,13 @@
 - **Live catalog reload in `nakd`** via Enter in its terminal, `SIGHUP` on Linux and macOS, or `Server::reload_catalog`, serving updated `.nak` files without dropping open connections
 - **Timestamps and severities in `nakd` logs**, with UTC timestamps, systemd journal priority prefixes (`journalctl -u nakd -p warning`), and separate failure warnings per route, static file, and upstream
 - **Static file warnings in `nakd`** when a served file or folder lacks permission, fails to open or read, or shrinks while being served
+- **On-demand status line in `nakd`** via `s` and Enter in a terminal or `SIGUSR1` on Linux and macOS, reporting uptime, apps, connections, memory, worker/file/upstream slots, waiting gates, and total requests and bytes sent
+- **Top client addresses in `nakd` connection rejection summaries**, attributing proven peers (and IPv6 `/56` prefixes) responsible for at least one eighth of rejections
 
 ### Changed
 
 - `Server::wait` takes `&self`, so a server in an `Arc` can reload from another thread
+- `SIGTERM` shuts `nakd` down cleanly when running without a terminal, printing the pending summary, returning from `nakd::run`, and exiting with code 0
 - Skipped file notices in `Site::notices` and `Server::reload_catalog` start with `warning: `
 
 ### Fixed

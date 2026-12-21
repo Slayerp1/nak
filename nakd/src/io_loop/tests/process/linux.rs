@@ -1,14 +1,16 @@
 use std::fs::{self, File};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::ExitStatusExt;
 
 use super::*;
 use crate::test_support::{SYMBOL_TABLE, build_image_with_symbols, build_one_file};
 
-// Catches a `SIGHUP` that ends the server or does not reload it, a server that keeps the apps of its start after a reload,
-// and a refused reload that the operator does not read
+const SIGTERM: i32 = 15;
+
+// Catches `SIGHUP` failing to reload, retaining stale app files, hiding a refused reload, or `SIGUSR1` omitting status
 #[test]
-fn a_hangup_signal_reloads_a_nakd_that_runs_without_a_terminal() {
+fn sighup_reloads_headless_server_and_sigusr1_prints_status() {
     let site = Site::create();
     let build_photos = |photo: &[u8]| build_one_file(&PUBLISHER_KEY, "photos", &[("/a.bin", photo)]);
     let photos = site.dir.write("photos.nak", &build_photos(b"old"));
@@ -22,6 +24,13 @@ fn a_hangup_signal_reloads_a_nakd_that_runs_without_a_terminal() {
     nakd.read_line("Reloaded 2 apps, 2 changed");
     assert!(!nakd.holds_deleted_file(), "the one file of the start stays open");
     assert_eq!(client.ask(build_open(b"/hello", 0)), build_flight1("hello", &new_hello));
+    assert!(nakd.send_signal("-USR1"));
+    let status = nakd.read_line("] up ");
+    assert!(
+        status.contains(", 2 apps, 0 QUIC and 1 TCP connections of "),
+        "{status}"
+    );
+    assert!(status.contains(", 1 request, "), "{status}");
 
     site.dir.write("hello.nak", &site.hello[..site.hello.len() / 2]);
     assert!(nakd.send_signal("-HUP"));
@@ -29,15 +38,52 @@ fn a_hangup_signal_reloads_a_nakd_that_runs_without_a_terminal() {
     assert_eq!(client.ask(build_open(b"/hello", 0)), build_flight1("hello", &new_hello));
 }
 
-// Catches an Enter in the terminal that does not reload
+// Catches Enter failing to reload, `s` triggering a reload, or unknown commands failing to print the prompt
 #[test]
-fn enter_reloads_a_nakd_in_a_terminal() {
+fn terminal_enter_reloads_apps_and_s_prints_status() {
     let site = Site::create();
     let mut nakd = NakdProcess::spawn_in_terminal("exec", "", &site);
+    let _client = RealClient::connect(nakd.read_port());
     nakd.read_line("Press Enter to reload the apps");
     site.dir.write("added.nak", &build_image(&PUBLISHER_KEY, Some("added")));
-    nakd.child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+    nakd.child.stdin.as_mut().unwrap().write_all(b"s\nhelp\n\n").unwrap();
+    let status = nakd.read_line("] up ");
+    assert!(status.contains(", 1 app, 0 QUIC and 1 TCP connections of "), "{status}");
+    nakd.read_line("Press Enter to reload the apps");
     nakd.read_line("Reloaded 2 apps, 1 added");
+}
+
+// Catches `SIGTERM` dropping the final summary, killing the caller before `run` returns, or hanging on a stuck handler, and
+// a second `SIGTERM` that the caller cannot be ended with
+#[test]
+fn sigterm_flushes_pending_summary_returns_from_run_and_bounds_stuck_handlers() {
+    for is_stuck in [false, true] {
+        let site = Site::create();
+        let mut nakd = NakdProcess::spawn(build_command(), &site);
+        let port = nakd.read_port();
+        let mut client = RealClient::connect(port);
+        if is_stuck {
+            client.open(build_request(WIRE_OP_QUERY, b"hello", b"/stuck", b"", 0));
+            nakd.read_line("handler runs");
+        }
+        send_bad_connection(port);
+        nakd.read_line("rejected 1 connection (tls_or_alpn=1), top: 127.0.0.1 (1)");
+        send_bad_connection(port);
+        assert!(nakd.send_signal("-TERM"));
+        let refusal = nakd.read_line("rejected 1 connection");
+        assert!(refusal.ends_with(" (tls_or_alpn=1), top: 127.0.0.1 (1)\n"), "{refusal}");
+        if !is_stuck {
+            nakd.read_line("run returned success=true");
+            assert!(nakd.send_signal("-TERM"));
+        }
+        let status = nakd.child.wait().unwrap();
+        let expected = if is_stuck {
+            (Some(0), None)
+        } else {
+            (None, Some(SIGTERM))
+        };
+        assert_eq!((status.code(), status.signal()), expected);
+    }
 }
 
 // Catches a server in the background of its terminal that the read of that terminal stops
@@ -48,7 +94,7 @@ fn a_nakd_in_the_background_of_its_terminal_goes_on_serving() {
     let port = nakd.read_port();
     nakd.read_line("Press Enter to reload the apps");
     let bound = Instant::now() + WAIT_BOUND;
-    while nakd.has_reload_thread() {
+    while nakd.has_control_thread() {
         let status = fs::read_to_string(format!("/proc/{}/status", nakd.pid)).unwrap();
         assert!(!status.contains("State:\tT"), "the terminal stopped the server");
         assert!(Instant::now() < bound, "the read of the terminal does not end");
@@ -101,10 +147,10 @@ impl NakdProcess {
             .any(|target| target.to_string_lossy().ends_with(".nak (deleted)"))
     }
 
-    fn has_reload_thread(&self) -> bool {
+    fn has_control_thread(&self) -> bool {
         let threads = fs::read_dir(format!("/proc/{}/task", self.pid)).unwrap();
         threads
             .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("comm")).ok())
-            .any(|name| name.trim_end() == "nakd-reload")
+            .any(|name| name.trim_end() == "nakd-control")
     }
 }

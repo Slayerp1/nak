@@ -387,6 +387,25 @@ fn early_data_takes_a_read_and_an_early_action_closes_the_connection() {
     let stream = replayed.write(&action, true);
     harness.pump_quic(&mut replayed);
     assert_eq!(replayed.read(stream), Reply::Closed);
+    assert_eq!(
+        harness.core.shared().take_pending_summary(harness.now),
+        ["rejected 1 connection (protocol_error=1)"],
+        "a ticket does not prove the address of its connection"
+    );
+}
+
+#[test]
+fn app_open_counts_one_request_and_image_bytes_on_both_transports() {
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::new();
+        assert!(matches!(
+            harness.ask(transport, &build_open(b"/hello", 0)),
+            Reply::Bytes(_)
+        ));
+        let image = &harness.catalog.find_app(b"hello").unwrap().image;
+        let totals = harness.core.shared().read_served_totals();
+        assert_eq!(totals, (1, image.len() as u64), "{transport:?}");
+    }
 }
 
 #[test]

@@ -1,9 +1,10 @@
 use std::env;
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter, pipe};
-use std::process::{self, Child, Command, Stdio};
+use std::process::{self, Child, Command, ExitCode, Stdio};
 
 use super::reload::build_flight1;
 use super::*;
+use crate::router::{AppError, Reply};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -20,11 +21,7 @@ fn server_with_closed_stdout_keeps_serving_after_unwritable_log_line() {
     let port = nakd.read_port();
     nakd.stdout = None;
 
-    let mut stranger = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    stranger.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-    // Closing the rejected socket happens at the end of the turn that queues its rejection
-    let _ = stranger.read_to_end(&mut Vec::new());
-
+    send_bad_connection(port);
     let mut client = RealClient::connect(port);
     assert_eq!(
         client.ask(build_open(b"/hello", 0)),
@@ -42,14 +39,33 @@ fn nakd_process() {
         process::exit(1);
     });
     let [site, key] = [SITE_VARIABLE, KEY_VARIABLE].map(|name| env::var_os(name).unwrap());
+    let hello = Router::new().query("/stuck", |_| -> Result<Reply, AppError> {
+        println!("handler runs");
+        park_forever()
+    });
     let args = ["nakd".into(), site, "--port".into(), "0".into(), "--key".into(), key];
-    let _ = crate::run(args, Router::new());
+    let code = crate::run(args, Router::new().app("hello", hello));
+    println!("run returned success={}", code == ExitCode::SUCCESS);
+    park_forever()
+}
+
+fn park_forever() -> ! {
+    loop {
+        thread::park();
+    }
+}
+
+fn send_bad_connection(port: u16) {
+    let mut stranger = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stranger.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    // Closing the rejected socket happens at the end of the turn that queues its rejection
+    let _ = stranger.read_to_end(&mut Vec::new());
 }
 
 fn build_command() -> Command {
     let mut command = Command::new(env::current_exe().unwrap());
     command.args(PROCESS_ARGS.split(' ')).stdin(Stdio::null());
-    // The variable of a service whose stdout moved away from the journal
+    // Simulates an inherited `JOURNAL_STREAM` after stdout was redirected away from journald
     command.env("JOURNAL_STREAM", "0:0");
     command
 }

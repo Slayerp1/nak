@@ -7,12 +7,14 @@ pub(crate) mod clock;
 mod line;
 pub(crate) mod pace;
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::fmt;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::mem;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -41,6 +43,11 @@ pub(crate) const MIN_IP_MEMORY: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize + 
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
 const MAX_FAILURES_PER_KIND: usize = 8;
 const REJECTION_COUNT: usize = 8;
+/// Addresses that one I/O thread counts between two summaries.
+const MAX_REJECTED_IPS: usize = 1024;
+const MAX_NAMED_IPS: usize = 3;
+/// Minimum share (one eighth of total rejections) required to list an address, suppressing distributed floods.
+const NAMED_IP_DIVISOR: u64 = 8;
 const BUSY_COUNT: usize = 3;
 const GATE_TIMEOUT_COUNT: usize = 2;
 const IP_SHARDS: usize = 64;
@@ -68,6 +75,15 @@ impl IpKey {
                 let [a, b, c, d, e, f, g, ..] = v6.octets();
                 Self::V6Prefix(u64::from_be_bytes([a, b, c, d, e, f, g, 0]))
             }
+        }
+    }
+}
+
+impl fmt::Display for IpKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::V4(bits) => write!(f, "{}", Ipv4Addr::from(bits)),
+            Self::V6Prefix(bits) => write!(f, "{}/56", Ipv6Addr::from(u128::from(bits) << 64)),
         }
     }
 }
@@ -376,7 +392,8 @@ pub(crate) struct SharedLimits {
     wakers                 : OnceLock<Vec<Arc<Waker>>>,
 
     summary_armed          : AtomicBool,
-    rejections             : Box<[CacheAligned<[AtomicU64; REJECTION_COUNT]>]>,
+    rejections             : Box<[CacheAligned<Mutex<WorkerRejections>>]>,
+    served_totals          : Box<[CacheAligned<ServedTotals>]>,
     accept_pauses          : AtomicU64,
     last_accept_error      : AtomicI32,
     failures               : Mutex<Failures>,
@@ -464,9 +481,8 @@ impl SharedLimits {
                 .collect(),
             wakers: OnceLock::new(),
             summary_armed: AtomicBool::new(false),
-            rejections: (0..sizing.io_workers)
-                .map(|_| CacheAligned(std::array::from_fn(|_| AtomicU64::new(0))))
-                .collect(),
+            rejections: (0..sizing.io_workers).map(|_| CacheAligned::default()).collect(),
+            served_totals: (0..sizing.io_workers).map(|_| CacheAligned::default()).collect(),
             accept_pauses: AtomicU64::new(0),
             last_accept_error: AtomicI32::new(0),
             failures: Mutex::new(Failures::default()),
@@ -1188,13 +1204,33 @@ impl SharedLimits {
     }
 
     /// Counts one rejection on the cache line of `worker`, so workers rejecting a flood do not share a written line.
-    pub(crate) fn record_rejection(&self, worker: usize, reason: RejectionReason, now: Instant) {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "rejections holds one row per I/O thread and one counter per RejectionReason"
-        )]
-        self.rejections[worker].0[reason as usize].fetch_add(1, Ordering::SeqCst);
+    // @SECURITY Operators block addresses listed here, so `ip` must be proven by the peer and responsible for the
+    // refusal. `max_connections` rejects whichever peer arrives next, and 0-RTT streams from a forged source address
+    // can fill the memory share behind `per_ip_memory`, so both omit the address
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "rejections holds one row per I/O thread and one counter per RejectionReason"
+    )]
+    pub(crate) fn record_rejection(&self, worker: usize, reason: RejectionReason, ip: Option<IpKey>, now: Instant) {
+        let names_ip = !matches!(reason, RejectionReason::MaxConnections | RejectionReason::PerIpMemory);
+        {
+            let mut rejections = ignore_poison(self.rejections[worker].0.lock());
+            rejections.counts[reason as usize] += 1;
+            if let Some(ip) = ip.filter(|_| names_ip)
+                && (rejections.ips.len() < MAX_REJECTED_IPS || rejections.ips.contains_key(&ip))
+            {
+                *rejections.ips.entry(ip).or_default() += 1;
+            }
+        }
         self.arm_summary(now);
+    }
+
+    pub(crate) fn count_request(&self, worker: usize) {
+        (self.served_totals(worker).requests).fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_sent_bytes(&self, worker: usize, len: usize) {
+        (self.served_totals(worker).sent_bytes).fetch_add(len as u64, Ordering::Relaxed);
     }
 
     pub(crate) fn record_accept_pause(&self, error: &io::Error, now: Instant) {
@@ -1219,25 +1255,7 @@ impl SharedLimits {
         let should_sweep_ips = {
             let mut state = self.lock_housekeeping();
             if state.next_summary_at.is_some_and(|at| now >= at) {
-                state.next_summary_at = None;
-                self.summary_armed.store(false, Ordering::SeqCst);
-                let window = if state.is_immediate {
-                    String::new()
-                } else {
-                    format!(" in last {}s", REJECTION_SUMMARY_INTERVAL.as_secs())
-                };
-                lines.extend(self.take_rejection_summary(&window));
-                lines.extend(self.take_accept_pause_summary(&window));
-                lines.extend(mem::take(&mut *ignore_poison(self.failures.lock())).format_lines(&window));
-                lines.extend(self.take_busy_summary(&window));
-                lines.extend(self.take_wire_version_summary(&window));
-                lines.extend(self.take_pace_reset_summary(&window));
-                lines.extend(self.take_gate_timeout_summary(&window));
-                lines.extend(self.take_queued_summary(&window));
-                lines.extend(self.take_bound_rise_summary());
-                if !lines.is_empty() {
-                    state.last_summary_at = Some(now);
-                }
+                lines = self.take_summary(&mut state, now);
             }
             if unix_secs >= state.next_expiry_warning_secs {
                 lines.push(format_expiry_warning(self.not_after, unix_secs));
@@ -1257,6 +1275,89 @@ impl SharedLimits {
             }
         }
         lines
+    }
+
+    pub(crate) fn take_pending_summary(&self, now: Instant) -> Vec<String> {
+        self.take_summary(&mut self.lock_housekeeping(), now)
+    }
+
+    /// Formats a single line summarizing live server counters and waiting gates at `now`.
+    pub(crate) fn format_status(&self, apps: usize, now: Instant) -> String {
+        let order = Ordering::Relaxed;
+        // TCP accept increments `active_links` before `active_connections`
+        let links = self.active_links.load(order);
+        let quic = self.active_connections.load(order).saturating_sub(links);
+        let (requests, sent_bytes) = self.read_served_totals();
+        let mut line = format!(
+            "up {}, {}, {quic} QUIC and {links} TCP connections of {}, memory {} of {} MiB, {} of {} router jobs, \
+             {} of {} open files, {} of {} upstream sockets, {}, {} MiB sent",
+            format_uptime(now.saturating_duration_since(self.started).as_secs()),
+            format_count(apps, "app"),
+            self.limits.max_connections,
+            self.memory_used.load(order) >> 20,
+            self.rules.cap >> 20,
+            self.slots.router_jobs.load(order),
+            self.max_router_jobs,
+            self.slots.files.load(order),
+            self.max_open_files,
+            self.slots.upstream_sockets.load(order),
+            self.max_upstream_sockets,
+            format_count(requests as usize, "request"),
+            sent_bytes >> 20,
+        );
+        let mut separator = ", waiting: ";
+        for gate in Gate::ALL {
+            let parked: usize = (self.worker_waits.iter())
+                .map(|waits| waits.0.parked[gate].load(order))
+                .sum();
+            if parked > 0 {
+                let _ = write!(line, "{separator}{}={parked}", gate.label());
+                separator = ", ";
+            }
+        }
+        line
+    }
+
+    /// Sums total parsed requests and reply body bytes across all I/O threads since startup.
+    pub(crate) fn read_served_totals(&self) -> (u64, u64) {
+        self.served_totals
+            .iter()
+            .fold((0, 0), |(requests, sent_bytes), totals| {
+                (
+                    requests + totals.0.requests.load(Ordering::Relaxed),
+                    sent_bytes + totals.0.sent_bytes.load(Ordering::Relaxed),
+                )
+            })
+    }
+
+    fn take_summary(&self, state: &mut Housekeeping, now: Instant) -> Vec<String> {
+        state.next_summary_at = None;
+        self.summary_armed.store(false, Ordering::SeqCst);
+        let window = match state.last_summary_at {
+            Some(last) if !state.is_immediate => {
+                format!(" in last {}s", now.saturating_duration_since(last).as_secs().max(1))
+            }
+            _ => String::new(),
+        };
+        let mut lines = Vec::new();
+        lines.extend(self.take_rejection_summary(&window));
+        lines.extend(self.take_accept_pause_summary(&window));
+        lines.extend(mem::take(&mut *ignore_poison(self.failures.lock())).format_lines(&window));
+        lines.extend(self.take_busy_summary(&window));
+        lines.extend(self.take_wire_version_summary(&window));
+        lines.extend(self.take_pace_reset_summary(&window));
+        lines.extend(self.take_gate_timeout_summary(&window));
+        lines.extend(self.take_queued_summary(&window));
+        lines.extend(self.take_bound_rise_summary());
+        if !lines.is_empty() {
+            state.last_summary_at = Some(now);
+        }
+        lines
+    }
+
+    #[expect(clippy::indexing_slicing, reason = "served_totals holds one row per I/O thread")]
+    fn served_totals(&self, worker: usize) -> &ServedTotals {
+        &self.served_totals[worker].0
     }
 
     /// Arms the first summary at `now` and the first one after 60 s of silence, and a rollup 60 s after the last
@@ -1287,13 +1388,32 @@ impl SharedLimits {
 
     fn take_rejection_summary(&self, window: &str) -> Option<String> {
         let mut counts = [0u64; REJECTION_COUNT];
+        let mut ips: HashMap<IpKey, u64> = HashMap::new();
         for worker in &self.rejections {
-            for (slot, counter) in counts.iter_mut().zip(&worker.0) {
-                *slot += counter.swap(0, Ordering::SeqCst);
+            let WorkerRejections {
+                counts: worker_counts,
+                ips: worker_ips,
+            } = mem::take(&mut *ignore_poison(worker.0.lock()));
+            for (slot, count) in counts.iter_mut().zip(worker_counts) {
+                *slot += count;
+            }
+            for (ip, count) in worker_ips {
+                *ips.entry(ip).or_default() += count;
             }
         }
         let labels = RejectionReason::ALL.map(RejectionReason::label);
-        format_reason_line("rejected", "connection", window, &labels, &counts)
+        let mut line = format_reason_line("rejected", "connection", window, &labels, &counts)?;
+        let total: u64 = counts.iter().sum();
+        let mut named: Vec<_> = (ips.into_iter())
+            .filter(|(_, count)| count * NAMED_IP_DIVISOR >= total)
+            .collect();
+        named.sort_by_key(|&(ip, count)| (Reverse(count), ip));
+        let mut separator = ", top: ";
+        for (ip, count) in named.into_iter().take(MAX_NAMED_IPS) {
+            let _ = write!(line, "{separator}{ip} ({count})");
+            separator = ", ";
+        }
+        Some(line)
     }
 
     fn take_accept_pause_summary(&self, window: &str) -> Option<String> {
@@ -1934,6 +2054,14 @@ impl PeerGuard {
         self.ip_counters.as_ref()
     }
 
+    /// Returns the peer's address key once proven via TCP, an echoed `Retry`, or a completed QUIC handshake.
+    /// Early packets before handshake completion bind counters to an unproven source address and return `None`.
+    pub(crate) fn find_proven_ip(&self) -> Option<IpKey> {
+        (self.ip_counters.as_ref())
+            .filter(|_| self.is_ip_claimed)
+            .map(|ip| ip.key)
+    }
+
     pub(crate) fn should_pause_for_memory(&self) -> bool {
         self.shared.should_pause_for_memory(self.ip_counters.as_ref())
     }
@@ -2521,7 +2649,21 @@ struct Housekeeping {
     next_expiry_warning_secs : u64,
 }
 
+#[derive(Default)]
+struct WorkerRejections {
+    counts: [u64; REJECTION_COUNT],
+    ips: HashMap<IpKey, u64>,
+}
+
+/// Cumulative requests and reply body bytes served by one I/O thread.
+#[derive(Default)]
+struct ServedTotals {
+    requests: AtomicU64,
+    sent_bytes: AtomicU64,
+}
+
 /// Aligns a value to 128 bytes so another value does not share its cache lines, since x86 cores prefetch lines in pairs.
+#[derive(Default)]
 #[repr(align(128))]
 struct CacheAligned<T>(T);
 
@@ -2555,6 +2697,16 @@ fn try_add_within(counter: &AtomicUsize, len: usize, fits: impl Fn(usize) -> boo
             fits(current).then_some(current + len)
         })
         .is_ok()
+}
+
+/// Formats `secs` using up to two coarse units, such as `3d 4h` or `1m 2s`.
+fn format_uptime(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m {}s", secs / 60, secs % 60),
+        3600..SECS_PER_DAY => format!("{}h {}m", secs / 3600, secs / 60 % 60),
+        _ => format!("{}d {}h", secs / SECS_PER_DAY, secs / 3600 % 24),
+    }
 }
 
 fn format_bound(bytes: usize) -> String {

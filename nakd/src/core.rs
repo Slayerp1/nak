@@ -575,12 +575,14 @@ impl ServerCore {
                         }
                     }
                     QuicDecision::Refuse(reason) => {
-                        self.jobs.record_rejection(reason, now);
+                        // A banked token from an earlier connection can be replayed from a spoofed source address
+                        let ip = (validation == AddressValidation::Retry).then_some(ip_key);
+                        self.jobs.record_rejection(reason, ip, now);
                         let transmit = self.endpoint.refuse(incoming, &mut reply);
                         self.push_endpoint_reply(transmit, reply);
                     }
                     QuicDecision::Ignore(reason) => {
-                        self.jobs.record_rejection(reason, now);
+                        self.jobs.record_rejection(reason, None, now);
                         self.endpoint.ignore(incoming);
                     }
                 }
@@ -620,7 +622,8 @@ impl ServerCore {
         if now >= queued.handshake_deadline {
             drop(queued.guard);
             self.endpoint.ignore(queued.incoming);
-            self.jobs.record_rejection(RejectionReason::HandshakeTimeout, now);
+            // The server held the connection in its queue, so its address did not cause the timeout
+            self.jobs.record_rejection(RejectionReason::HandshakeTimeout, None, now);
         } else {
             self.accept_incoming(queued, now);
         }
@@ -707,7 +710,8 @@ impl ServerCore {
         let kind = match admitted {
             Ok(kind) => kind,
             Err(reason) => {
-                self.jobs.record_rejection(reason, now);
+                let ip = remote.map(|remote| IpKey::from_ip(remote.ip()));
+                self.jobs.record_rejection(reason, ip, now);
                 return None;
             }
         };
@@ -743,7 +747,7 @@ impl ServerCore {
                 }),
         };
         let Ok(read_room) = taken else {
-            self.jobs.record_rejection(RejectionReason::ProtocolError, now);
+            self.jobs.record_rejection(RejectionReason::ProtocolError, None, now);
             self.close_link(id);
             self.resume_memory_paused(now);
             return None;
@@ -1104,10 +1108,12 @@ impl ServerCore {
                             }
                             if peer.handshake_deadline.is_some_and(|due| now >= due) {
                                 peer.close_connection(now, ERR_PROTOCOL);
-                                self.jobs.record_rejection(RejectionReason::HandshakeTimeout, now);
+                                let ip = peer.guard.find_proven_ip();
+                                self.jobs.record_rejection(RejectionReason::HandshakeTimeout, ip, now);
                             } else if find_header_deadline(&peer.exchanges).is_some_and(|due| now >= due) {
                                 peer.close_connection(now, ERR_PROTOCOL);
-                                self.jobs.record_rejection(RejectionReason::HeaderTimeout, now);
+                                let ip = peer.guard.find_proven_ip();
+                                self.jobs.record_rejection(RejectionReason::HeaderTimeout, ip, now);
                             } else if find_body_deadline(&peer.exchanges).is_some_and(|due| now >= due) {
                                 peer.close_connection(now, ERR_PROTOCOL);
                             } else if find_send_deadline(&peer.exchanges).is_some_and(|due| now >= due) {
@@ -1164,10 +1170,11 @@ impl ServerCore {
                 self.sync_link_timer(id);
             }
             LinkTimeout::Close(reason) => {
-                self.close_link(id);
                 if let Some(reason) = reason {
-                    self.jobs.record_rejection(reason, now);
+                    let ip = (self.links.get(&id)).and_then(|link| link.guard().find_proven_ip());
+                    self.jobs.record_rejection(reason, ip, now);
                 }
+                self.close_link(id);
             }
         }
     }
@@ -1839,7 +1846,8 @@ impl ServerCore {
                     .is_err()
                 {
                     peer.close_connection(now, ERR_PROTOCOL);
-                    self.jobs.record_rejection(RejectionReason::ProtocolError, now);
+                    let ip = peer.guard.find_proven_ip();
+                    self.jobs.record_rejection(RejectionReason::ProtocolError, ip, now);
                 }
                 self.drive_quic(handle, now, floor);
             }
@@ -1888,8 +1896,9 @@ impl ServerCore {
                 self.enqueue_received(handle);
             }
             Err(error) => {
+                let ip = guard.find_proven_ip();
                 drop(guard);
-                self.jobs.record_rejection(classify_quic_error(&error.cause), now);
+                self.jobs.record_rejection(classify_quic_error(&error.cause), ip, now);
                 if let Some(transmit) = error.response {
                     self.push_endpoint_reply(transmit, reply);
                 }
@@ -1930,7 +1939,8 @@ impl ServerCore {
                         .is_err()
                     {
                         peer.close_connection(now, ERR_PROTOCOL);
-                        self.jobs.record_rejection(RejectionReason::ProtocolError, now);
+                        let ip = peer.guard.find_proven_ip();
+                        self.jobs.record_rejection(RejectionReason::ProtocolError, ip, now);
                         break;
                     }
                 }
@@ -1939,7 +1949,8 @@ impl ServerCore {
                     while let Some(event) = peer.connection.poll() {
                         if let Event::ConnectionLost { reason } = event {
                             if peer.guard.is_handshaking() {
-                                self.jobs.record_rejection(classify_quic_error(&reason), now);
+                                let ip = peer.guard.find_proven_ip();
+                                self.jobs.record_rejection(classify_quic_error(&reason), ip, now);
                             }
                             peer.clear_state();
                         }
@@ -2359,8 +2370,16 @@ struct JobQueues {
 }
 
 impl JobQueues {
-    fn record_rejection(&self, reason: RejectionReason, now: Instant) {
-        self.shared.record_rejection(self.worker, reason, now);
+    fn record_rejection(&self, reason: RejectionReason, ip: Option<IpKey>, now: Instant) {
+        self.shared.record_rejection(self.worker, reason, ip, now);
+    }
+
+    fn count_request(&self) {
+        self.shared.count_request(self.worker);
+    }
+
+    fn count_sent_bytes(&self, len: usize) {
+        self.shared.count_sent_bytes(self.worker, len);
     }
 
     /// Numbers a new ask of this thread in order of arrival.
@@ -2662,13 +2681,14 @@ impl QuicPeer {
                 self.handshake_deadline = None;
                 self.guard.finish_handshake();
                 if let Err(reason) = self.guard.admit_ip(self.gates.ip_key(), now) {
-                    jobs.record_rejection(reason, now);
+                    // The handshake proved the address that the guard could not claim
+                    jobs.record_rejection(reason, Some(self.gates.ip_key()), now);
                     self.close_connection(now, ERR_PROTOCOL);
                 }
             }
             Event::ConnectionLost { reason } => {
                 if self.guard.is_handshaking() {
-                    jobs.record_rejection(classify_quic_error(&reason), now);
+                    jobs.record_rejection(classify_quic_error(&reason), self.guard.find_proven_ip(), now);
                 }
                 self.clear_state();
             }
@@ -3017,6 +3037,7 @@ impl QuicPeer {
                                 .unacked_bytes
                                 .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)));
                             let chunk = response.split_chunk(&self.tracked_send, Some(unacked));
+                            jobs.count_sent_bytes(chunk.len());
                             exchange.last_unacked_bytes += chunk.len();
                             exchange.handed_len += chunk.len();
                             exchange.outgoing[1] = chunk;
@@ -3366,7 +3387,7 @@ impl MuxPeer {
                 .is_err()
             {
                 self.close();
-                jobs.record_rejection(RejectionReason::ProtocolError, now);
+                jobs.record_rejection(RejectionReason::ProtocolError, self.guard.find_proven_ip(), now);
                 has_violation = true;
                 break;
             }
@@ -3377,15 +3398,15 @@ impl MuxPeer {
                 // rustls already queued the fatal alert record, which flushes on the next poll without sending close_notify
                 Err(TlsMuxError::Tls(_)) => {
                     self.exchanges.clear();
-                    jobs.record_rejection(RejectionReason::TlsOrAlpn, now);
+                    jobs.record_rejection(RejectionReason::TlsOrAlpn, self.guard.find_proven_ip(), now);
                 }
                 Err(TlsMuxError::NoApplicationProtocol) => {
                     self.close();
-                    jobs.record_rejection(RejectionReason::TlsOrAlpn, now);
+                    jobs.record_rejection(RejectionReason::TlsOrAlpn, self.guard.find_proven_ip(), now);
                 }
                 Err(TlsMuxError::Mux(MuxError::Protocol(_))) => {
                     self.close();
-                    jobs.record_rejection(RejectionReason::ProtocolError, now);
+                    jobs.record_rejection(RejectionReason::ProtocolError, self.guard.find_proven_ip(), now);
                 }
                 Err(_) => self.close(),
             }
@@ -3790,6 +3811,7 @@ impl MuxPeer {
                     let chunk = response.split_chunk(&self.tracked_send, None);
                     let send_fin = response.body.is_empty() && response.is_fin;
                     if !chunk.is_empty() || send_fin {
+                        jobs.count_sent_bytes(chunk.len());
                         exchange.handed_len += chunk.len();
                         mux.send_data(stream_id, chunk, send_fin);
                         has_queued = true;

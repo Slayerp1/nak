@@ -1,23 +1,37 @@
 //! Open file limit, allocator thresholds, and signals of the process, the only `unsafe` code of `nakd` and the one module
 //! that lifts `deny(unsafe_code)`. Linux raises the soft `RLIMIT_NOFILE` to the hard one before any socket opens, and
 //! other systems keep their limit. Linux with `glibc` sets two allocator thresholds, and other systems keep theirs.
-//! Linux and macOS forward `SIGHUP` to a thread that reads it as bytes.
+//! Linux and macOS deliver `SIGHUP`, `SIGUSR1`, and `SIGTERM` to a dedicated control thread.
 #![allow(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod signals;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod signals {
-    use std::io::{self, Read};
+    use std::io;
 
-    pub(crate) fn open_hangup_signal() -> io::Result<Option<Box<dyn Read + Send>>> {
+    use super::Signals;
+
+    pub(crate) enum SignalReader {}
+
+    impl SignalReader {
+        pub(crate) fn read(&mut self) -> Signals {
+            match *self {}
+        }
+    }
+
+    pub(crate) fn open_signals() -> io::Result<Option<SignalReader>> {
         Ok(None)
+    }
+
+    pub(crate) fn catch_stop_signal() -> io::Result<()> {
+        Ok(())
     }
 
     pub(crate) fn block_terminal_stop() {}
 }
 
-pub(crate) use signals::{block_terminal_stop, open_hangup_signal};
+pub(crate) use signals::{SignalReader, block_terminal_stop, catch_stop_signal, open_signals};
 
 /// An allocation of this size or more comes from `mmap` and returns to the system when it is freed. `glibc` raises its
 /// own threshold to the size of each freed `mmap` chunk, up to `32 MiB`, so the replies of `16 MiB` of an attack stayed
@@ -28,6 +42,13 @@ const MMAP_THRESHOLD: libc::c_int = 4 * 1024 * 1024;
 /// one at `128 KiB`, where every free of a large chunk returns pages that the next allocation takes again.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const TRIM_THRESHOLD: libc::c_int = 8 * 1024 * 1024;
+
+/// Signals observed since the previous read.
+pub(crate) struct Signals {
+    pub(crate) reload: bool,
+    pub(crate) status: bool,
+    pub(crate) stop: bool,
+}
 
 /// Sets the two thresholds of the `glibc` allocator, so the memory of large replies returns to the system when they
 /// are freed. A process whose environment already sets the allocator keeps the settings of its operator.

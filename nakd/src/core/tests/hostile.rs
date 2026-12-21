@@ -432,8 +432,11 @@ fn quic_client_handshake_crypto_abort_records_tls_rejection_and_clears_half_open
         .core
         .shared()
         .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, NOW + 60);
-    assert_eq!(lines.len(), 1);
-    assert!(lines[0].contains("tls_or_alpn=1"), "{lines:?}");
+    assert_eq!(
+        lines,
+        ["rejected 1 connection (tls_or_alpn=1)"],
+        "an address without a finished handshake is not named"
+    );
 }
 
 #[test]
@@ -544,6 +547,9 @@ fn one_address_past_the_retry_threshold_stops_at_its_connection_cap_and_other_ad
         assert_ne!(replies[0].1[0] & 0xF0, 0xF0, "a Retry at {index}");
         held.push(client);
     }
+    let mut raced = harness.start_quic_at(cold_config.clone(), SocketAddr::new(source_ip, 55_200));
+    send_client_flight(&mut harness.core, &mut raced, harness.now);
+    let raced_retry = drain_server_flight(&mut harness.core, harness.now);
     for index in RETRY_THRESHOLD..RETRY_THRESHOLD + per_ip {
         let mut client = harness.start_quic_at(cold_config.clone(), SocketAddr::new(source_ip, 54_000 + index as u16));
         send_client_flight(&mut harness.core, &mut client, harness.now);
@@ -564,6 +570,19 @@ fn one_address_past_the_retry_threshold_stops_at_its_connection_cap_and_other_ad
         feed_client_packets(&mut past_cap, &replies, harness.now);
     }
     assert_eq!(harness.core.shared().half_open_quic(), RETRY_THRESHOLD + per_ip);
+    assert_eq!(
+        harness.core.shared().take_pending_summary(harness.now),
+        ["rejected 1 connection (per_ip_connections=1)"],
+        "a token of an earlier connection does not prove the address"
+    );
+    feed_client_packets(&mut raced, &raced_retry, harness.now);
+    send_client_flight(&mut harness.core, &mut raced, harness.now);
+    let _ = drain_server_flight(&mut harness.core, harness.now);
+    assert_eq!(
+        harness.core.shared().take_pending_summary(harness.now),
+        ["rejected 1 connection in last 1s (per_ip_connections=1), top: 198.51.100.200 (1)"],
+        "the echo of a Retry proves the address"
+    );
 
     let mut token_client = harness.start_quic_at(token_config, SocketAddr::new(token_ip, 55_000));
     send_client_flight(&mut harness.core, &mut token_client, harness.now);
@@ -693,6 +712,14 @@ fn per_ip_caps_count_validated_peers_only_with_canonical_v4_and_v6_slash56_bucke
     let ok_count = outcomes.iter().filter(|reply| matches!(reply, Reply::Bytes(_))).count();
     let closed_count = outcomes.iter().filter(|reply| matches!(reply, Reply::Closed)).count();
     assert_eq!((ok_count, closed_count), (2, 1));
+    let names = "198.51.100.77 (2), 198.51.100.99 (1), 2001:db8:1::/56 (1)";
+    assert_eq!(
+        harness.core.shared().take_pending_summary(harness.now),
+        [format!(
+            "rejected 5 connections (per_ip_connections=4, per_ip_handshakes=1), top: {names}"
+        )],
+        "an unvalidated Initial is not named"
+    );
 }
 
 #[test]
@@ -718,6 +745,11 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
     assert!(harness.core.quic[&quic_handle].connection.is_closed());
     assert!(!harness.core.links.contains_key(&half_tcp));
     assert_eq!(harness.core.poll_ready_link(), Some(half_tcp));
+    assert_eq!(
+        harness.core.shared().take_pending_summary(t0 + HANDSHAKE_TIMEOUT),
+        ["rejected 2 connections (handshake_timeout=2), top: 198.51.100.31 (1)"],
+        "the QUIC client did not prove its address"
+    );
 
     // 10s QUIC Slowloris stream header timeout (1 byte dripped every 4s does not extend header_deadline)
     let mut slow_harness = Harness::new();
@@ -744,6 +776,10 @@ fn handshake_5s_and_slowloris_10s_header_timeouts_close_stalled_quic_and_tcp_con
     slow_harness.now = start + HEADER_TIMEOUT;
     slow_harness.core.handle_timeout(slow_harness.now);
     assert!(slow_harness.core.quic[&slow_quic.handle].connection.is_closed());
+    assert_eq!(
+        slow_harness.core.shared().take_pending_summary(slow_harness.now),
+        ["rejected 1 connection (header_timeout=1), top: 198.51.100.32 (1)"]
+    );
 
     // 10s TCP Slowloris timeout on partial Exchange header, partial MuxFrameHeader, and raw TLS 0x17 record
     let mut slow_tcp_exchange = slow_harness.connect_tcp_at(ipv4_client(33, 56_011)).unwrap();
@@ -910,11 +946,12 @@ fn the_first_summary_prints_at_once_a_rollup_after_60s_and_the_first_one_after_a
     assert_eq!(core.shared().find_next_housekeeping_at(t0, NOW), Some(t0));
     assert_eq!(
         core.shared().run_housekeeping(t0, NOW),
-        ["rejected 2 connections (max_connections=1, protocol_error=1)"]
+        ["rejected 2 connections (max_connections=1, protocol_error=1), top: 127.0.0.1 (1)"]
     );
 
     let t1 = t0 + Duration::from_secs(10);
-    core.shared().record_rejection(0, RejectionReason::MaxConnections, t1);
+    core.shared()
+        .record_rejection(0, RejectionReason::MaxConnections, None, t1);
     let rollup_at = t0 + REJECTION_SUMMARY_INTERVAL;
     assert!(
         core.shared()
@@ -932,7 +969,8 @@ fn the_first_summary_prints_at_once_a_rollup_after_60s_and_the_first_one_after_a
     );
 
     let t2 = rollup_at + REJECTION_SUMMARY_INTERVAL + Duration::from_secs(5);
-    core.shared().record_rejection(0, RejectionReason::ProtocolError, t2);
+    core.shared()
+        .record_rejection(0, RejectionReason::ProtocolError, None, t2);
     assert_eq!(
         core.shared().run_housekeeping(t2, NOW + 125),
         ["rejected 1 connection (protocol_error=1)"]
@@ -2349,20 +2387,34 @@ fn a_new_ip_connects_at_a_full_memory_counter_and_an_ip_at_its_share_stays_out_o
     }
 }
 
+// Catches a victim named for a memory share that a stranger filled from its forged address
 #[test]
-fn one_summary_adds_up_the_rejections_of_every_worker() {
-    let limits = ServerLimits::default();
-    let shared = SharedLimits::new(limits, &build_test_sizing(&limits), NOW + 3600, NOW);
-    let t0 = Instant::now();
-    shared.record_rejection(0, RejectionReason::MaxConnections, t0);
-    shared.record_rejection(1, RejectionReason::MaxConnections, t0);
-    shared.record_rejection(1, RejectionReason::ProtocolError, t0);
+fn a_victim_refused_for_memory_that_forged_early_data_holds_is_not_named() {
+    let mut harness = Harness::with_limits(build_limits_for_cap(96 * 1024));
+    harness.dir.write("page.bin", &[7; 2 * STATIC_CHUNK_BYTES]);
+    let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
+    harness.connect_quic(config.clone());
 
-    let lines = shared.run_housekeeping(t0 + REJECTION_SUMMARY_INTERVAL, NOW + 60);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].contains("rejected 3 connections"), "{lines:?}");
-    assert!(lines[0].contains("max_connections=2"), "{lines:?}");
-    assert!(lines[0].contains("protocol_error=1"), "{lines:?}");
+    let victim = ipv4_client(90, 54_100);
+    let mut forged = harness.start_quic_at(config, victim);
+    assert!(forged.connection.has_0rtt());
+    for _ in 0..2 {
+        forged.write(
+            &mark_early(build_request(WIRE_OP_QUERY, b"", b"/page.bin", b"", 0)),
+            true,
+        );
+    }
+    send_client_flight(&mut harness.core, &mut forged, harness.now);
+    harness.drain_jobs();
+    let shared = harness.core.shared().clone();
+    let held = shared.collect_ip_counters(IpKey::from_ip(victim.ip())).ip_memory();
+    assert!(held >= shared.rules().ip_cap, "{held}");
+
+    assert!(harness.connect_tcp_at(victim).is_none());
+    assert_eq!(
+        shared.take_pending_summary(harness.now),
+        ["rejected 1 connection (per_ip_memory=1)"]
+    );
 }
 
 #[test]

@@ -1091,6 +1091,8 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
         "/secret.\u{212A}ey",
         "/debug.\u{017F}ym",
         "/seed.bin",
+        "/public.txt/x",
+        "/a*b.txt",
     ];
     let not_found = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND));
     let mut quic_client = harness.connect_quic_at(
@@ -1142,9 +1144,14 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
         SystemClock.unix_secs().unwrap(),
     );
     let over_len = TEST_STATIC_CAP + 1;
-    let failed =
-        format!("failed 4 replies, last: the static file /oversized.bin is {over_len} bytes, above {TEST_STATIC_CAP}");
-    assert!(lines.contains(&failed), "{lines:?}");
+    let failed: Vec<&String> = lines.iter().filter(|line| line.contains(" failed ")).collect();
+    // Missing files, directories, and rejected names in the table above do not emit a warning
+    assert_eq!(
+        failed,
+        [&format!(
+            "warning: static file /oversized.bin failed 4 times, last: size {over_len} bytes exceeds {TEST_STATIC_CAP}"
+        )]
+    );
 
     // Symlink escapes, symlink to dotfile or key, unlinked symlinked publisher key, and slug-root symlinks
     if try_symlink_file(
@@ -1205,12 +1212,12 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
         let symlink_key_site = Site::prepare(&symlink_key_opts, NOW).unwrap();
         std::fs::remove_file(&key_symlink).unwrap();
         let unlinked_guard = harness.core.shared().try_acquire_file(None).unwrap();
-        assert_eq!(
+        assert!(
             symlink_key_site
                 .static_files
                 .open_and_read_first(&build_root_request("/seed.bin"), unlinked_guard)
-                .err(),
-            Some(StaticOpenError::NotFound)
+                .err()
+                .is_some_and(|error| matches!(error, StaticOpenError::NotFound))
         );
     }
 
@@ -1289,12 +1296,12 @@ fn static_files_four_layer_path_and_key_hardening_rejects_traversal_devices_syml
         let server_hard = prod_dir.path().join("server_hard.bin");
         if std::fs::hard_link(&server_seed, &server_hard).is_ok() {
             let g = harness.core.shared().try_acquire_file(None).unwrap();
-            assert_eq!(
+            assert!(
                 prod_site
                     .static_files
                     .open_and_read_first(&build_root_request("/server_hard.bin"), g)
-                    .err(),
-                Some(StaticOpenError::NotFound)
+                    .err()
+                    .is_some_and(|error| matches!(error, StaticOpenError::NotFound))
             );
         }
 
@@ -1356,6 +1363,14 @@ fn concurrent_static_file_truncation_resets_stream_and_releases_file_slot() {
     }
     assert!(saw_reset);
     assert_eq!(harness.core.shared().open_files(), 0);
+    let lines = harness
+        .core
+        .shared()
+        .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, 0);
+    assert_eq!(
+        lines,
+        ["warning: static file /trunc.bin failed 1 time, last: file shrank while being served"]
+    );
     let ok_after = tcp
         .link
         .mux_mut()

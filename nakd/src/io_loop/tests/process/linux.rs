@@ -1,14 +1,9 @@
-use std::env;
-use std::fs;
-use std::io::{BufRead, BufReader};
-use std::process::{self, Child, ChildStdout, Command, Stdio};
+use std::fs::{self, File};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 
 use super::*;
-use crate::test_support::{SYMBOL_TABLE, build_image_with_symbols};
-
-const SITE_VARIABLE: &str = "NAKD_TEST_SITE";
-const KEY_VARIABLE: &str = "NAKD_TEST_KEY";
-const PROCESS_ARGS: &str = "--exact io_loop::tests::reload::process::nakd_process --ignored --nocapture";
+use crate::test_support::{SYMBOL_TABLE, build_image_with_symbols, build_one_file};
 
 // Catches a `SIGHUP` that ends the server or does not reload it, a server that keeps the apps of its start after a reload,
 // and a refused reload that the operator does not read
@@ -17,9 +12,7 @@ fn a_hangup_signal_reloads_a_nakd_that_runs_without_a_terminal() {
     let site = Site::create();
     let build_photos = |photo: &[u8]| build_one_file(&PUBLISHER_KEY, "photos", &[("/a.bin", photo)]);
     let photos = site.dir.write("photos.nak", &build_photos(b"old"));
-    let mut command = Command::new(env::current_exe().unwrap());
-    command.args(PROCESS_ARGS.split(' ')).stdin(Stdio::null());
-    let mut nakd = NakdProcess::spawn(command, &site);
+    let mut nakd = NakdProcess::spawn(build_command(), &site);
     let mut client = RealClient::connect(nakd.read_port());
 
     let new_hello = build_image_with_symbols(&PUBLISHER_KEY, Some("hello"), SYMBOL_TABLE);
@@ -32,7 +25,7 @@ fn a_hangup_signal_reloads_a_nakd_that_runs_without_a_terminal() {
 
     site.dir.write("hello.nak", &site.hello[..site.hello.len() / 2]);
     assert!(nakd.send_signal("-HUP"));
-    nakd.read_line("Reload refused, keeping served apps: hello.nak is currently served");
+    nakd.read_line("warning: Reload refused, keeping served apps: hello.nak is currently served");
     assert_eq!(client.ask(build_open(b"/hello", 0)), build_flight1("hello", &new_hello));
 }
 
@@ -68,57 +61,27 @@ fn a_nakd_in_the_background_of_its_terminal_goes_on_serving() {
     );
 }
 
+// Catches journal lines missing a systemd priority prefix or carrying a duplicate UTC timestamp
 #[test]
-#[ignore = "runs as the child process of the reload tests"]
-fn nakd_process() {
-    println!("process {}", process::id());
-    // Ends the output that a test waits on when the line it looks for does not come, and a process whose test was killed
-    thread::spawn(|| {
-        thread::sleep(WAIT_BOUND);
-        process::exit(1);
-    });
-    let [site, key] = [SITE_VARIABLE, KEY_VARIABLE].map(|name| env::var_os(name).unwrap());
-    let args = ["nakd".into(), site, "--port".into(), "0".into(), "--key".into(), key];
-    let _ = crate::run(args, Router::new());
-}
-
-struct Site {
-    dir: TempDir,
-    keys: TempDir,
-    hello: Vec<u8>,
-}
-
-impl Site {
-    fn create() -> Self {
-        let dir = TempDir::create("reload-process");
-        let hello = build_image(&PUBLISHER_KEY, Some("hello"));
-        dir.write("hello.nak", &hello);
-        let keys = TempDir::create("reload-process-keys");
-        Self { dir, keys, hello }
+fn journal_stdout_prefixes_lines_with_systemd_priority() {
+    let site = Site::create();
+    let (reader, writer) = pipe().unwrap();
+    let journal = File::from(OwnedFd::from(writer.try_clone().unwrap()))
+        .metadata()
+        .unwrap();
+    let mut command = build_command();
+    command.env("JOURNAL_STREAM", format!("{}:{}", journal.dev(), journal.ino()));
+    site.dir.write("broken.nak", b"half a file");
+    let mut nakd = NakdProcess::spawn_on((reader, writer), command, &site);
+    for text in ["<4>[nakd] Skipped broken.nak (", "<6>[nakd] Serving 1 app on port "] {
+        assert_eq!(nakd.read_split_line(text).0, "", "{text}");
     }
 }
 
-struct NakdProcess {
-    child: Child,
-    stdout: BufReader<ChildStdout>,
-    pid: String,
-}
-
 impl NakdProcess {
-    fn spawn(mut command: Command, site: &Site) -> Self {
-        let mut child = command
-            .env(SITE_VARIABLE, site.dir.path())
-            .env(KEY_VARIABLE, site.keys.write("publisher.key", &PUBLISHER_KEY))
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut nakd = Self {
-            stdout: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            pid: String::new(),
-        };
-        nakd.pid = nakd.read_word("process ");
-        nakd
+    pub(super) fn send_signal(&self, signal: &str) -> bool {
+        let line = format!("kill {signal} {}", self.pid);
+        (Command::new("sh").args(["-c", &line]).status()).is_ok_and(|status| status.success())
     }
 
     fn spawn_in_terminal(before: &str, after: &str, site: &Site) -> Self {
@@ -129,30 +92,6 @@ impl NakdProcess {
         let mut command = Command::new("script");
         command.args(["-qec", &line, "/dev/null"]).stdin(Stdio::piped());
         Self::spawn(command, site)
-    }
-
-    fn read_line(&mut self, text: &str) -> String {
-        loop {
-            let mut line = String::new();
-            let len = self.stdout.read_line(&mut line).unwrap();
-            assert!(len > 0, "the output ends before '{text}'");
-            if let Some((_, rest)) = line.split_once(text) {
-                return rest.to_owned();
-            }
-        }
-    }
-
-    fn read_word(&mut self, before: &str) -> String {
-        self.read_line(before).split_whitespace().next().unwrap().to_owned()
-    }
-
-    fn read_port(&mut self) -> u16 {
-        self.read_word("on port ").parse().unwrap()
-    }
-
-    fn send_signal(&self, signal: &str) -> bool {
-        let line = format!("kill {signal} {}", self.pid);
-        (Command::new("sh").args(["-c", &line]).status()).is_ok_and(|status| status.success())
     }
 
     fn holds_deleted_file(&self) -> bool {
@@ -167,15 +106,5 @@ impl NakdProcess {
         threads
             .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("comm")).ok())
             .any(|name| name.trim_end() == "nakd-reload")
-    }
-}
-
-impl Drop for NakdProcess {
-    fn drop(&mut self) {
-        if !self.pid.is_empty() {
-            self.send_signal("-KILL");
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }

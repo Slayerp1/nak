@@ -2,9 +2,10 @@
 //! local folder origins in the Host. Resolves routes to regular files inside each app's folder while excluding
 //! dotfiles, Windows device names, keys, and .nak, .sym, and .nakidx files.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, ErrorKind};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -89,24 +90,29 @@ pub fn find_app_slug(stem: &str) -> Result<&str, AppStemError> {
 /// root app). Returns `None` on traversal, links escaping either folder, dotfiles, device names, forbidden file
 /// names, or a segment that names an entry in another case, another normalization or by a short name.
 pub fn resolve_site_file(folder: &Path, slug: &str, raw_path: &str) -> Option<SiteFile> {
-    let relative = find_relative_path(raw_path)?;
+    try_resolve_site_file(folder, slug, raw_path).ok()
+}
+
+/// Resolves `raw_path` like [`resolve_site_file`] while preserving filesystem I/O errors so callers can distinguish
+/// permission failures from missing files. Paths rejected by policy return `ErrorKind::NotFound`.
+pub fn try_resolve_site_file(folder: &Path, slug: &str, raw_path: &str) -> io::Result<SiteFile> {
+    let relative = find_relative_path(raw_path).ok_or(ErrorKind::NotFound)?;
     // Layer 2 resolves 8.3 short names, case, trailing Win32 characters, and symlinks
-    let canon_folder = fs::canonicalize(folder).ok()?;
+    let canon_folder = fs::canonicalize(folder)?;
     let canon_app_root = match slug.is_empty() {
         true => canon_folder.clone(),
-        false => fs::canonicalize(folder.join(slug)).ok()?,
+        false => fs::canonicalize(folder.join(slug))?,
     };
     let canon_file = resolve_exact_names(&canon_folder, &canon_app_root, &relative)?;
     // @SECURITY Layer 3 checks containment against `canon_folder` first so `<dir>/<slug>` symlinks cannot escape
     // `<dir>` or target hidden dotdirs inside `<dir>`
-    if !is_inside_canonical(&canon_file, &canon_folder) || !is_inside_canonical(&canon_file, &canon_app_root) {
-        return None;
+    let is_inside =
+        is_inside_canonical(&canon_file, &canon_folder) && is_inside_canonical(&canon_file, &canon_app_root);
+    let file_name = canon_file.file_name().and_then(OsStr::to_str);
+    if !is_inside || file_name.is_none_or(is_forbidden_file_name) {
+        return Err(ErrorKind::NotFound.into());
     }
-    let file_name = canon_file.file_name()?.to_str()?;
-    if is_forbidden_file_name(file_name) {
-        return None;
-    }
-    Some(SiteFile {
+    Ok(SiteFile {
         canon_folder,
         canon_file,
     })
@@ -155,7 +161,7 @@ pub fn is_static_path(path: &str) -> bool {
 /// the device and inode on Unix) that it is a regular file, so a FIFO swapped into its path does not block the read.
 // @SECURITY Layer 4 verifies a regular file via `symlink_metadata` before a non-blocking open and checks the open file
 pub fn open_regular_file(canon_file: &Path) -> io::Result<(File, Metadata)> {
-    let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
+    let not_regular = || io::Error::new(ErrorKind::InvalidInput, "not a regular file");
     let pre_meta = fs::symlink_metadata(canon_file)?;
     if !pre_meta.file_type().is_file() {
         return Err(not_regular());
@@ -276,28 +282,28 @@ fn open_nonblocking_regular(path: &Path) -> io::Result<File> {
 // the path that reaches the guest then misses the check of the asset index that lists the file. A link is followed to
 // its canonical target, which stays inside `canon_folder` through safe segments, and the walk goes on from there. A
 // canonical path equal to the request names every entry as the disk does, so only another path pays for the walk
-fn resolve_exact_names(canon_folder: &Path, canon_app_root: &Path, relative: &Path) -> Option<PathBuf> {
-    let canon_file = fs::canonicalize(canon_app_root.join(relative)).ok()?;
+fn resolve_exact_names(canon_folder: &Path, canon_app_root: &Path, relative: &Path) -> io::Result<PathBuf> {
+    let canon_file = fs::canonicalize(canon_app_root.join(relative))?;
     if (canon_file.strip_prefix(canon_app_root)).is_ok_and(|rest| rest.components().eq(relative.components())) {
-        return Some(canon_file);
+        return Ok(canon_file);
     }
     let mut current = canon_app_root.to_path_buf();
     for component in relative.components() {
         let Component::Normal(name) = component else {
-            return None;
+            return Err(ErrorKind::NotFound.into());
         };
         let entry = current.join(name);
-        let is_link = fs::symlink_metadata(&entry).ok()?.file_type().is_symlink();
-        current = fs::canonicalize(&entry).ok()?;
+        let is_link = fs::symlink_metadata(&entry)?.file_type().is_symlink();
+        current = fs::canonicalize(&entry)?;
         let is_exact = match is_link {
             true => is_inside_canonical(&current, canon_folder),
             false => current.file_name() == Some(name),
         };
         if !is_exact {
-            return None;
+            return Err(ErrorKind::NotFound.into());
         }
     }
-    Some(current)
+    Ok(current)
 }
 
 #[cfg(test)]

@@ -880,19 +880,19 @@ fn a_parked_body_past_its_deadline_counts_as_request_body_in_the_line_of_timeout
             shared
                 .run_housekeeping(now + REJECTION_SUMMARY_INTERVAL, 0)
                 .into_iter()
-                .filter(|line| line.starts_with("returned Timeout"))
+                .filter(|line| line.starts_with("warning: returned Timeout"))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             read_timeouts(harness.now),
-            ["returned Timeout for 1 request (request_body)"],
+            ["warning: returned Timeout for 1 request (request_body)"],
             "{transport:?}"
         );
         let now = harness.now + 2 * REJECTION_SUMMARY_INTERVAL;
         shared.record_gate_timeouts(1, 1, now);
         assert_eq!(
             read_timeouts(now),
-            ["returned Timeout for 2 requests (upstream_socket_gate=1, request_body=1)"],
+            ["warning: returned Timeout for 2 requests (upstream_socket_gate=1, request_body=1)"],
             "{transport:?}"
         );
         drop(filler);

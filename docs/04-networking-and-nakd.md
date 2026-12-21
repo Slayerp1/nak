@@ -73,6 +73,7 @@ See [`nakd/README.md`](../nakd/README.md) for server-side backends and productio
 - [Embedded Rust server (`nakd::Router`)](../nakd/README.md#1-embedded-rust-server-nakdrouter)
 - [Reverse-proxy backends (`--upstream`, `--static`, and `nakd::run_backend`)](../nakd/README.md#2-upstream-backend-protocol---upstream-and---static)
 - [Running and deploying `nakd` on a VPS](../nakd/README.md#6-running-and-deploying-nakd) (including the Windows Firewall `--bind` note)
+- [Logs and warnings (`stdout` and `journalctl`)](../nakd/README.md#log-lines)
 
 ## Sharing `nak://` Links on the Web
 

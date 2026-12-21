@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::iter;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -15,6 +16,8 @@ use crate::router::{AppError, Reply as RouteReply};
 use crate::startup::{DEFAULT_MAX_MEMORY_MIB, ServerSizing};
 use crate::stream::StreamWriter;
 use crate::test_support::{NOW, build_limits_for_cap};
+
+const LARGE_PANIC_CHARS: usize = 600_000;
 
 #[test]
 fn an_early_stream_without_its_flag_closes_and_a_flagged_stream_after_the_handshake_is_served() {
@@ -78,6 +81,13 @@ fn a_router_query_in_0rtt_answers_at_once_and_a_retry_repeats_once_on_1rtt() {
     assert_eq!(
         harness.ask_quic(&mut early, &me),
         Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"me"))
+    );
+    assert_eq!(
+        harness
+            .core
+            .shared()
+            .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, 0),
+        ["warning: QUERY /stray failed 1 time, last: requested 1-RTT retry on a 1-RTT request"]
     );
 }
 
@@ -470,8 +480,8 @@ fn the_startup_refuses_a_router_that_the_folder_or_its_shape_cannot_serve() {
         assert!(error.contains(fragment), "{error}");
     }
     let skipped = [
-        "Skipped index.nak (an empty file)".to_owned(),
-        "Skipped gone.nak (an empty file)".to_owned(),
+        "warning: Skipped index.nak (an empty file)".to_owned(),
+        "warning: Skipped gone.nak (an empty file)".to_owned(),
     ];
     let rows = [
         (
@@ -533,9 +543,8 @@ fn a_reply_or_an_app_error_past_the_largest_body_answers_oversized_counts_in_the
         .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, unix_secs);
     assert_eq!(
         lines,
-        [format!(
-            "failed 2 replies, last: QUERY /big-error returned a reply above {MAX_SQE_RECV_BYTES} bytes"
-        )]
+        ["/big", "/big-error"]
+            .map(|path| format!("warning: QUERY {path} failed 1 time, last: reply exceeds {MAX_SQE_RECV_BYTES} bytes"))
     );
 }
 
@@ -1140,11 +1149,13 @@ fn a_stop_cancels_a_queued_job_and_frees_its_slot_at_once_and_waits_for_a_runnin
 }
 
 #[test]
-fn a_panicking_handler_answers_upstream_unavailable_and_counts_once_in_the_summary_with_its_route_and_location() {
+fn failed_routes_and_files_log_separate_warnings_and_count_entries_past_cap() {
     let router = Router::new()
-        .query("/boom", |_| -> Result<RouteReply, AppError> {
-            panic!("boom on purpose")
+        .query("/boom", |request| match request.query_param("big") {
+            Some(_) => Ok(RouteReply::bytes(vec![0u8; MAX_SQE_RECV_BYTES as usize + 1])),
+            None => panic!("boom on purpose"),
         })
+        .query("/long", |_| panic!("a{}", "φ".repeat(LARGE_PANIC_CHARS)))
         .query("/ok", |_| Ok(RouteReply::text("ok")));
     let mut harness = Harness::with_router(ServerLimits::default(), router);
     let ask = |harness: &mut Harness, path: &[u8]| {
@@ -1158,17 +1169,37 @@ fn a_panicking_handler_answers_upstream_unavailable_and_counts_once_in_the_summa
         ask(&mut harness, b"/ok"),
         Reply::Bytes(build_reply(OUTCOME_OK, CONTENT_UTF8, 0, b"ok"))
     );
+    let oversized = Reply::Bytes(build_gateway_error(TRANSPORT_ERR_OVERSIZED));
+    assert_eq!(ask(&mut harness, b"/boom?big=1"), oversized);
+    harness.static_files = Arc::new(harness.static_files.with_max_file_len(1));
+    let files: Vec<String> = (0..9).map(|index| format!("/{index}.bin")).collect();
+    for file in files.iter().chain(&files) {
+        harness.dir.write(&file[1..], b"ab");
+        assert_eq!(ask(&mut harness, file.as_bytes()), oversized);
+    }
+    assert_eq!(
+        ask(&mut harness, b"/long"),
+        Reply::Bytes(build_gateway_error(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE))
+    );
     let unix_secs = SystemClock.unix_secs().unwrap();
-    let lines = harness
+    let mut lines = harness
         .core
         .shared()
         .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, unix_secs);
-    assert_eq!(lines.len(), 1, "{lines:?}");
+    let long = lines.remove(lines.len() - 2);
+    let cut = format!("last: panicked, a{}... at ", "φ".repeat(511));
+    assert!(long.contains(&cut) && long.contains("routes.rs:"), "{long}");
     assert!(
-        lines[0].starts_with("failed 1 reply, last: QUERY /boom panicked, boom on purpose at "),
+        lines[0].starts_with("warning: QUERY /boom failed 1 time, last: panicked, boom on purpose at "),
         "{lines:?}"
     );
     assert!(lines[0].contains("routes.rs:"), "{lines:?}");
+    let route = format!("warning: QUERY /boom failed 1 time, last: reply exceeds {MAX_SQE_RECV_BYTES} bytes");
+    let files = (files.iter().take(7))
+        .map(|file| format!("warning: static file {file} failed 2 times, last: size 2 bytes exceeds 1"));
+    let others = "warning: 4 other failures".to_owned();
+    let expected: Vec<String> = iter::once(route).chain(files).chain([others]).collect();
+    assert_eq!(lines[1..], expected);
 }
 
 fn build_counted_post(calls: &Arc<AtomicUsize>) -> Router {

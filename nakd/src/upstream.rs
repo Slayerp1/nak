@@ -25,7 +25,7 @@ use crate::router::Router;
 use crate::static_files::{HiddenFolder, StaticFolder};
 
 pub(crate) const PAST_BODY_TEXT: &str = "a byte past the end of the response body";
-const SKIPPED_PREFIX: &str = "Skipped ";
+const SKIPPED_PREFIX: &str = "warning: Skipped ";
 const REQUEST_BYTES: usize = size_of::<RequestHeader>();
 const RESPONSE_BYTES: usize = size_of::<ResponseHeader>();
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -452,7 +452,11 @@ pub(crate) fn is_under_prefix(prefix: &str, route: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The reason a notice of the catalog gives for skipping `file`, when the catalog skipped it.
+pub(crate) fn format_skip_notice(file: &str, reason: impl fmt::Display) -> String {
+    format!("{SKIPPED_PREFIX}{file} ({reason})")
+}
+
+/// Extracts the skip reason for `file` from catalog notices, if `file` was skipped.
 pub(crate) fn find_skip_reason<'a>(notices: &'a [String], file: &str) -> Option<&'a str> {
     notices.iter().find_map(|notice| {
         let (name, reason) = notice.strip_prefix(SKIPPED_PREFIX)?.split_once(" (")?;

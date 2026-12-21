@@ -25,6 +25,7 @@ mod cli;
 mod core;
 mod io_loop;
 mod limits;
+mod log;
 mod os;
 mod router;
 mod startup;

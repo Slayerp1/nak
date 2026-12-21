@@ -22,6 +22,8 @@ use nak_pack::one_file::{NakFile, OneFileAssets, read_nak_file};
 use nak_pack::site::{SiteRoute, find_app_slug, find_site_route, is_windows_device_name};
 use nak_transport::{ManifestCheckError, verify_signed_manifest};
 
+use crate::upstream::format_skip_notice;
+
 #[rustfmt::skip]
 pub(crate) struct App {
     pub(crate) slug             : String,
@@ -109,13 +111,13 @@ impl Catalog {
             let slug = match find_app_slug(&stem) {
                 Ok(slug) => slug,
                 Err(error) => {
-                    notices.push(format!("Skipped {stem}{NAK_FILE_SUFFIX} ({error})"));
+                    notices.push(format_skip_notice(&format!("{stem}{NAK_FILE_SUFFIX}"), error));
                     continue;
                 }
             };
             match read_app(&path, slug, notices) {
                 Ok(app) => loaded.push(app),
-                Err(reason) => notices.push(format!("Skipped {stem}{NAK_FILE_SUFFIX} ({reason})")),
+                Err(reason) => notices.push(format_skip_notice(&format!("{stem}{NAK_FILE_SUFFIX}"), reason)),
             }
         }
         Self::build(loaded, publisher)
@@ -295,7 +297,7 @@ fn read_app(path: &Path, slug: &str, notices: &mut Vec<String>) -> Result<Loaded
         true => match read_symbol_table(&sym_path, envelope.sym_hash) {
             Ok(table) => Some(table.into()),
             Err(reason) => {
-                notices.push(format!("Skipped {stem}{SYM_FILE_SUFFIX} ({reason})"));
+                notices.push(format_skip_notice(&format!("{stem}{SYM_FILE_SUFFIX}"), reason));
                 None
             }
         },

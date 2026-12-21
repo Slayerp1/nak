@@ -17,11 +17,12 @@ use nak_abi::wire::{DEFAULT_DEV_PORT, DEFAULT_PORT};
 use nak_transport::{Clock, SystemClock};
 
 use crate::io_loop::Server;
+use crate::log::write_line;
 use crate::os::{block_terminal_stop, open_hangup_signal};
 use crate::router::Router;
 use crate::startup::{
     BASE_UPSTREAM_SOCKETS, BackendOptions, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP,
-    DEFAULT_MAX_HANDSHAKES_PER_IP, DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site,
+    DEFAULT_MAX_HANDSHAKES_PER_IP, DEFAULT_MAX_MEMORY_MIB, KeyFiles, ServeOptions, ServerLimits, Site, format_count,
 };
 
 const RELEASE_DATE: Option<&str> = match option_env!("NAK_RELEASE_DATE") {
@@ -37,9 +38,9 @@ const USAGE_EXIT_CODE: u8 = 2;
 const DESCRIPTION: &str = "Serves signed .nak apps over nak://.";
 const BACKEND_DESCRIPTION: &str = "Serves the routes of a Router to the nakd --upstream in front of it.";
 const PUBLIC_NOTE: &str = "Every file inside the folder is public. Apps (.nak) load at startup and on reload.\n\
-     Reload them with Enter in the terminal, or with SIGHUP on Linux and macOS when stdin is not a terminal.";
+     Reload them with Enter in the terminal, or with SIGHUP on Linux and macOS when stdin is not a terminal.\n\
+     Logs go to stdout. Under systemd, filter warnings with 'journalctl -u nakd -p warning'.";
 const DEFAULT_IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-const LOG_PREFIX: &str = "[nakd]";
 const ERROR_LABEL: &str = "error:";
 const HEADING_STYLE: &str = "1";
 const FLAG_STYLE: &str = "32";
@@ -83,7 +84,7 @@ struct Command<O> {
     parse: fn(Vec<OsString>) -> Result<Action<O>, String>,
     format_help: fn(&str, bool) -> String,
     format_usage: fn(&str, bool) -> String,
-    run: fn(&O, Router, &mut dyn Write) -> Result<(), String>,
+    run: fn(&O, Router) -> Result<(), String>,
 }
 
 struct Console<'a> {
@@ -137,7 +138,7 @@ fn run_on<O>(
             return ExitCode::from(USAGE_EXIT_CODE);
         }
     };
-    match (command.run)(&options, router, console.out) {
+    match (command.run)(&options, router) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             let label = paint(ERROR_LABEL, ERROR_STYLE, console.has_err_colors);
@@ -147,7 +148,7 @@ fn run_on<O>(
     }
 }
 
-fn run_server(options: &ServeOptions, router: Router, out: &mut dyn Write) -> Result<(), String> {
+fn run_server(options: &ServeOptions, router: Router) -> Result<(), String> {
     let has_terminal = io::stdin().is_terminal();
     // Install the handler before slow startup work so an early signal reloads once the server is running.
     let trigger: Option<Box<dyn Read + Send>> = match has_terminal {
@@ -157,24 +158,18 @@ fn run_server(options: &ServeOptions, router: Router, out: &mut dyn Write) -> Re
     let now = SystemClock.unix_secs().ok_or("system clock is set before 1970")?;
     let site = Site::prepare(options, now)?;
     for notice in site.notices() {
-        let _ = writeln!(out, "{LOG_PREFIX} {notice}");
+        write_line(notice);
     }
     let mode = if site.is_dev() { "dev" } else { "production" };
     let server = Arc::new(Server::start(&site, router)?);
-    for notice in server.notices() {
-        let _ = writeln!(out, "{LOG_PREFIX} {notice}");
-    }
+    push_lines(&server, server.notices().to_vec());
     let links = site.format_links(server.port());
-    let plural = if links.len() == 1 { "" } else { "s" };
-    let _ = writeln!(
-        out,
-        "{LOG_PREFIX} Serving {} app{plural} on port {} in {mode} mode",
-        links.len(),
+    server.log().push(format!(
+        "Serving {} on port {} in {mode} mode",
+        format_count(links.len(), "app"),
         server.port()
-    );
-    for link in &links {
-        let _ = writeln!(out, "{LOG_PREFIX} {link}");
-    }
+    ));
+    push_lines(&server, links);
     // Release the startup catalog held by `site` so a reload can free it once swapped out.
     drop(site);
     if let Some(trigger) = trigger {
@@ -185,7 +180,7 @@ fn run_server(options: &ServeOptions, router: Router, out: &mut dyn Write) -> Re
             .map_err(|error| format!("failed to spawn the reload thread: {error}"))?;
     }
     if has_terminal {
-        let _ = writeln!(out, "{LOG_PREFIX} Press Enter to reload the apps");
+        server.log().push("Press Enter to reload the apps".to_owned());
     }
     server.wait()
 }
@@ -199,27 +194,26 @@ fn run_reloads(mut trigger: impl Read, server: &Server) {
         match trigger.read(&mut bytes) {
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             // The signals do not end, so this is the terminal after EOF or a move to the background.
-            Ok(0) | Err(_) => return print_lines(&["Enter no longer reloads apps".to_owned()]),
+            Ok(0) | Err(_) => return server.log().push("Enter no longer reloads apps".to_owned()),
             Ok(_) => {}
         }
-        let reloaded = server.reload_catalog();
-        print_lines(&reloaded.unwrap_or_else(|reason| vec![format!("Reload refused, keeping served apps: {reason}")]));
+        match server.reload_catalog() {
+            Ok(lines) => push_lines(server, lines),
+            Err(reason) => (server.log()).push(format!("warning: Reload refused, keeping served apps: {reason}")),
+        }
     }
 }
 
-fn print_lines(lines: &[String]) {
-    let mut out = io::stdout().lock();
-    for line in lines {
-        let _ = writeln!(out, "{LOG_PREFIX} {line}");
-    }
-}
-
-fn run_routes(options: &BackendOptions, router: Router, out: &mut dyn Write) -> Result<(), String> {
+fn run_routes(options: &BackendOptions, router: Router) -> Result<(), String> {
     let server = Server::start_backend(options, router)?;
-    for notice in server.notices() {
-        let _ = writeln!(out, "{LOG_PREFIX} {notice}");
-    }
+    push_lines(&server, server.notices().to_vec());
     server.wait()
+}
+
+fn push_lines(server: &Server, lines: Vec<String>) {
+    for line in lines {
+        server.log().push(line);
+    }
 }
 
 fn parse_binary_name(argv0: Option<OsString>) -> String {

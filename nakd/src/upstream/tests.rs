@@ -173,7 +173,7 @@ fn an_upstream_needs_an_app_of_the_catalog_and_is_the_one_dynamic_backend_of_its
         let error = parse(&bare, texts).err().unwrap();
         assert!(error.contains(reason), "{texts:?} {error}");
     }
-    let notices = ["Skipped absent.nak (an empty file)".to_owned()];
+    let notices = ["warning: Skipped absent.nak (an empty file)".to_owned()];
     let texts = vec!["absent=127.0.0.1:9001".to_owned()];
     let error = Upstreams::parse(&texts, &[], &bare, None, &notices).err().unwrap();
     assert!(

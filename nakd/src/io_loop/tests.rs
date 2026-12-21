@@ -28,6 +28,7 @@ use crate::upstream::{ForwardedHead, encode_request};
 
 use super::*;
 
+mod process;
 mod reload;
 
 const ACCEPT_ERROR_CODE: i32 = 24;
@@ -63,7 +64,7 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
     assert!(
         lines
             .iter()
-            .any(|line| line.starts_with("TCP accept paused 1 time, ") && line.ends_with(&os_text)),
+            .any(|line| line.starts_with("warning: TCP accept paused 1 time, ") && line.ends_with(&os_text)),
         "{lines:?}"
     );
     assert_eq!(io_loop.find_next_deadline(started), Some(started + RETRY_PAUSE));
@@ -763,12 +764,12 @@ fn an_idle_socket_closes_at_the_eof_or_the_stray_byte_of_its_upstream_and_counts
         .shared
         .run_housekeeping(at, 0)
         .into_iter()
-        .filter(|line| line.starts_with("upstream "))
+        .filter(|line| line.starts_with("warning: upstream "))
         .collect();
     assert_eq!(
         summary,
         [format!(
-            "upstream {} failed 2 times, last: a byte past the end of the response body",
+            "warning: upstream {} failed 2 times, last: a byte past the end of the response body",
             bench.address
         )]
     );
@@ -1258,6 +1259,7 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
         0,
         Arc::new(AtomicBool::new(false)),
         sizing.idle_upstream_sockets,
+        Arc::new(Log::start(io::sink(), false).unwrap()),
     )
     .unwrap();
     (dir, keys, io_loop, addr)
@@ -1282,6 +1284,7 @@ fn start_backend_loop(router: Router, router_pool: Arc<WorkerPool<RouterJob>>) -
         0,
         Arc::new(AtomicBool::new(false)),
         0,
+        Arc::new(Log::start(io::sink(), false).unwrap()),
     )
     .unwrap();
     (io_loop, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))

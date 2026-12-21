@@ -265,3 +265,19 @@ A reload serves updated `.nak` files without closing open connections. In-flight
 * Copy a new `.nakidx` and `.sym` alongside their `.nak`. An app that signs an asset index refuses to load without a matching `.nakidx`.
 * Other files in the folder are read on each request and update without a reload. An app packed with `--assets` refuses a modified asset until reloaded, so reload right after copying.
 * A new delegation, key, or flag still requires a restart. Both the old and new catalogs sit in memory briefly during a reload.
+
+### Log Lines
+
+`nakd` and an embedded `Server` write runtime logs to stdout. Startup errors go to stderr.
+
+```text
+2026-12-21T13:37:03Z [nakd] Serving 2 apps on port 443 in production mode
+2026-12-21T13:41:19Z [nakd] warning: static file /report.pdf of the app 'notes' failed 1 time, last: Permission denied (os error 13)
+2026-12-21T13:42:19Z [nakd] warning: QUERY /items/:id of the app 'notes' failed 3 times in last 60s, last: panicked, index out of bounds at src/main.rs:41
+```
+
+* Each line starts with a UTC timestamp, or with a journal priority prefix under systemd so `journalctl -u nakd -p warning` filters warnings directly.
+* The first summary prints immediately, and subsequent events roll up into one summary per minute.
+* Each failing route, static file, folder without permission, and upstream gets its own warning line with a count and the latest error. A minute prints up to eight lines per kind of failure, and the rest is counted in one line such as `4 other failures in last 60s`.
+* Static file requests warn when a file or folder lacks permission, fails to open or read, or shrinks while being served. Requests for missing files or directories stay silent.
+* A background writer owns stdout so the server keeps serving when stdout is closed, full, or failing. Up to `1 MiB` of output is buffered for a slow reader, and the warning `dropped N lines` marks any gap.

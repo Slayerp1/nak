@@ -26,13 +26,14 @@ use nak_pack::site::ROOT_STEM;
 
 use crate::catalog::Catalog;
 use crate::core::{BodyOutcome, CallOp, Completion, CompletionSender, ExchangeId, RequestHead};
-use crate::limits::{MemoryGuard, RouterJobSlot};
+use crate::limits::{FailureKind, MemoryGuard, RouterJobSlot};
 use crate::static_files::STATIC_CHUNK_BYTES;
 use crate::stream::{StreamWriter, open_stream};
 use crate::upstream::{find_skip_reason, format_app_suffix};
 
 const MIN_ROUTER_WORKERS: usize = 2;
 const MAX_ROUTER_WORKERS: usize = 16;
+const MAX_PANIC_MESSAGE_BYTES: usize = 1024;
 const JOB_QUEUED: u8 = 0;
 const JOB_RUNNING: u8 = 1;
 const JOB_CANCELLED: u8 = 2;
@@ -520,30 +521,29 @@ impl StartedJob {
                 })
             }
         };
-        let route = || {
-            format!(
+        let record_failure = |kind, error| {
+            let route = format!(
                 "{} {}{}",
                 job.route_bound.op.label(),
                 job.route_bound.pattern,
                 format_app_suffix(&job.request.head.slug)
-            )
+            );
+            job.guard.shared().record_failure(kind, route, error, now);
         };
         let outcome = match ran {
             Ok(BodyOutcome::Failed(TRANSPORT_ERR_OVERSIZED)) => {
-                let text = format!("{} returned a reply above {MAX_SQE_RECV_BYTES} bytes", route());
-                job.guard.shared().record_reply_failure(text, now);
+                let error = format!("reply exceeds {MAX_SQE_RECV_BYTES} bytes");
+                record_failure(FailureKind::Oversized, error);
                 BodyOutcome::Failed(TRANSPORT_ERR_OVERSIZED)
             }
             Ok(BodyOutcome::Failed(TRANSPORT_ERR_PROTOCOL_ERROR)) => {
-                let text = format!("{} asked a request sent in 1-RTT to retry in 1-RTT", route());
-                job.guard.shared().record_reply_failure(text, now);
+                let error = "requested 1-RTT retry on a 1-RTT request".to_owned();
+                record_failure(FailureKind::Retry, error);
                 BodyOutcome::Failed(TRANSPORT_ERR_PROTOCOL_ERROR)
             }
             Ok(outcome) => outcome,
             Err(text) => {
-                job.guard
-                    .shared()
-                    .record_reply_failure(format!("{} panicked, {text}", route()), now);
+                record_failure(FailureKind::Panic, format!("panicked, {text}"));
                 BodyOutcome::Failed(TRANSPORT_ERR_UPSTREAM_UNAVAILABLE)
             }
         };
@@ -614,10 +614,13 @@ pub(crate) fn install_panic_hook() {
                 return;
             }
             let message = info.payload_as_str().unwrap_or("a panic without a text");
-            let text = match info.location() {
-                Some(location) => format!("{message} at {}:{}", location.file(), location.line()),
-                None => message.to_owned(),
-            };
+            let mut text = message[..message.floor_char_boundary(MAX_PANIC_MESSAGE_BYTES)].to_owned();
+            if text.len() < message.len() {
+                text.push_str("...");
+            }
+            if let Some(location) = info.location() {
+                let _ = write!(text, " at {}:{}", location.file(), location.line());
+            }
             HANDLER_PANIC.set(Some(text));
         }));
     });

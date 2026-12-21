@@ -383,7 +383,7 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
             assert_eq!(
                 summary
                     .iter()
-                    .any(|line| line.starts_with("upstream 127.0.0.1:9001 failed 1 time")),
+                    .any(|line| line.starts_with("warning: upstream 127.0.0.1:9001 failed 1 time")),
                 is_failure,
                 "{row} {summary:?}"
             );
@@ -403,10 +403,10 @@ fn an_upstream_that_fails_before_or_after_its_head_answers_a_gateway_error_or_re
         );
         let summary = harness.take_summary();
         assert!(
-            summary
-                .iter()
-                .any(|line| line.starts_with("upstream 127.0.0.1:9001 failed 1 time")
-                    && line.contains(&refused.to_string())),
+            summary.iter().any(
+                |line| line.starts_with("warning: upstream 127.0.0.1:9001 failed 1 time")
+                    && line.contains(&refused.to_string())
+            ),
             "{summary:?}"
         );
     }
@@ -759,7 +759,7 @@ fn the_unary_ops_keep_an_eighth_of_the_sockets_and_a_stream_at_its_share_answers
         let summary = harness.take_summary();
         assert_eq!(
             summary,
-            ["returned Busy for 1 request (stream_share=1)"],
+            ["warning: returned Busy for 1 request (stream_share=1)"],
             "{transport:?}"
         );
         drop(held);
@@ -800,7 +800,7 @@ fn a_stream_whose_share_fills_while_its_body_uploads_answers_busy_at_its_start()
         );
         assert_eq!(
             harness.take_summary(),
-            ["returned Busy for 1 request (stream_share=1)"],
+            ["warning: returned Busy for 1 request (stream_share=1)"],
             "{transport:?}"
         );
         drop(held);
@@ -834,7 +834,7 @@ fn a_stream_held_at_its_address_answers_busy_when_its_address_lets_it_go_beside_
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
         assert_eq!(
             harness.take_summary(),
-            ["returned Busy for 1 request (stream_share=1)"],
+            ["warning: returned Busy for 1 request (stream_share=1)"],
             "{transport:?}"
         );
         drop(held);
@@ -894,7 +894,7 @@ fn a_request_at_the_socket_gate_answers_timeout_at_sixty_seconds_and_a_reset_can
         assert_eq!(shared.waiting_request_bytes(), 0, "{transport:?}");
         assert_eq!(
             harness.take_summary(),
-            ["returned Timeout for 1 request (upstream_socket_gate)"],
+            ["warning: returned Timeout for 1 request (upstream_socket_gate)"],
             "{transport:?}"
         );
         drop(filler);
@@ -1328,7 +1328,7 @@ fn a_dial_past_five_seconds_answers_unavailable_and_a_silent_upstream_times_out_
         );
         let summary = harness.take_summary();
         assert!(
-            summary[0].starts_with("upstream 127.0.0.1:9001 failed 2 times")
+            summary[0].starts_with("warning: upstream 127.0.0.1:9001 failed 2 times")
                 && summary[0].ends_with("60s without progress"),
             "{transport:?} {summary:?}"
         );
@@ -1377,7 +1377,7 @@ fn a_dial_that_meets_a_full_backlog_dials_again_until_it_connects_or_its_five_se
     );
     assert_eq!(
         harness.take_summary(),
-        ["upstream 127.0.0.1:9001 failed 1 time, last: a dial without a connection in 5s"]
+        ["warning: upstream 127.0.0.1:9001 failed 1 time, last: a dial without a connection in 5s"]
     );
 }
 
@@ -1734,7 +1734,7 @@ fn a_query_on_a_stale_reused_socket_goes_once_more_over_a_fresh_dial_and_the_fai
         assert_eq!(harness.collect_ready(), [UpstreamReady::Close(retry)], "{transport:?}");
         assert_eq!(
             harness.take_summary(),
-            ["upstream 127.0.0.1:9001 failed 1 time, last: an EOF before the response head"],
+            ["warning: upstream 127.0.0.1:9001 failed 1 time, last: an EOF before the response head"],
             "{transport:?}"
         );
     }
@@ -2145,9 +2145,9 @@ fn the_summary_has_one_line_for_each_failing_address_and_one_for_the_busy_answer
     assert_eq!(
         harness.take_summary(),
         [
-            format!("upstream 127.0.0.1:9001 failed 2 times, last: {timed_out}"),
-            format!("upstream 127.0.0.1:9002 failed 1 time, last: {refused}"),
-            "returned Busy for 1 request (stream_share=1)".to_owned(),
+            format!("warning: upstream 127.0.0.1:9001 failed 2 times, last: {timed_out}"),
+            format!("warning: upstream 127.0.0.1:9002 failed 1 time, last: {refused}"),
+            "warning: returned Busy for 1 request (stream_share=1)".to_owned(),
         ]
     );
 }
@@ -2603,7 +2603,7 @@ impl Harness {
             .shared()
             .run_housekeeping(at, 0)
             .into_iter()
-            .filter(|line| line.starts_with("upstream ") || line.starts_with("returned "))
+            .filter(|line| line.starts_with("warning: upstream ") || line.starts_with("warning: returned "))
             .collect()
     }
 }

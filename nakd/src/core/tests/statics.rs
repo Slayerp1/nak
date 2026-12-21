@@ -1,8 +1,15 @@
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
+use std::process::Command;
+
 use nak_abi::wire::{FLIGHT1_HAS_ROUTE_PAYLOAD, WIRE_OP_STREAM};
 
 use super::prefetch::{build_head, send_flight1};
 use super::upstreams::{Client, Seen, link_folder, read_forwarded_header};
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::limits::REJECTION_SUMMARY_INTERVAL;
 use crate::router::Reply as RouteReply;
 use crate::test_support::build_prefetch_image_with_assets;
 
@@ -213,6 +220,65 @@ fn the_folder_of_a_prefix_stays_hidden_from_the_requests_of_another_app() {
     assert_eq!(
         harness.ask(Transport::Quic, &request),
         Reply::Bytes(build_unary_ok(PHOTO))
+    );
+}
+
+// Catches made-up names below a closed folder that fill the list of failures, a closed file or folder that reads as a
+// missing one, and a warning for a directory or for a closed folder of an upstream
+#[cfg(target_os = "linux")]
+#[test]
+fn closed_folder_warns_once_for_all_names_and_a_closed_folder_of_an_upstream_stays_silent() {
+    let mut harness = Harness::with_upstreams(ServerLimits::default(), &["hello:/api=127.0.0.1:9001"]);
+    let dir = harness.dir.path().join("hello");
+    for folder in ["api", "locked", "open"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    harness.dir.write("hello/locked.bin", b"locked");
+    let set_mode = |mode| {
+        for name in ["api", "locked", "locked.bin"] {
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    set_mode(0);
+    if std::fs::read_dir(dir.join("api")).is_ok() {
+        // The capabilities of root bypass the mode, so the test runs again without them
+        let test = "core::tests::statics::closed_folder_warns_once_for_all_names_and_a_closed_folder_of_an_upstream_stays_silent";
+        let mut command = Command::new("setpriv");
+        command.args(["--bounding-set=-all", "--inh-caps=-all"]);
+        let run = command
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&run.stdout);
+        assert!(printed.contains("1 passed"), "{printed}");
+        return;
+    }
+    let rows: [(&[u8], &[u8]); 5] = [
+        (b"hello", b"/open"),
+        (b"", b"/hello/api/made-up"),
+        (b"hello", b"/locked/one"),
+        (b"hello", b"/locked/two/three"),
+        (b"hello", b"/locked.bin"),
+    ];
+    for (slug, path) in rows {
+        assert_eq!(
+            harness.ask(Transport::Quic, &build_request(WIRE_OP_QUERY, slug, path, b"", 0)),
+            Reply::Bytes(build_gateway_error(TRANSPORT_ERR_NOT_FOUND)),
+            "{}",
+            String::from_utf8_lossy(path)
+        );
+    }
+    set_mode(0o700);
+    assert_eq!(
+        harness
+            .core
+            .shared()
+            .run_housekeeping(harness.now + REJECTION_SUMMARY_INTERVAL, 0),
+        [
+            "warning: static folder /locked of the app 'hello' failed 2 times, last: Permission denied (os error 13)",
+            "warning: static file /locked.bin of the app 'hello' failed 1 time, last: Permission denied (os error 13)",
+        ]
     );
 }
 

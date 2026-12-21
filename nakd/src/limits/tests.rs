@@ -18,7 +18,7 @@ fn a_record_that_lands_inside_a_summary_drain_does_not_delay_the_next_quiet_even
     shared.busy[BusyReason::StreamShare as usize].fetch_add(1, Ordering::SeqCst);
     assert_eq!(
         shared.run_housekeeping(t0, NOW),
-        ["returned Busy for 2 requests (body=1, stream_share=1)"]
+        ["warning: returned Busy for 2 requests (body=1, stream_share=1)"]
     );
     shared.arm_summary(t0);
 
@@ -30,7 +30,7 @@ fn a_record_that_lands_inside_a_summary_drain_does_not_delay_the_next_quiet_even
     assert_eq!(shared.find_next_housekeeping_at(late, NOW + 61), Some(late));
     assert_eq!(
         shared.run_housekeeping(late, NOW + 61),
-        ["returned Busy for 1 request (body=1)"]
+        ["warning: returned Busy for 1 request (body=1)"]
     );
 }
 

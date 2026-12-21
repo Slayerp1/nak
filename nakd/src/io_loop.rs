@@ -37,6 +37,7 @@ use crate::core::{
     ServerConfigs, ServerCore, UpstreamId, UpstreamReady, UpstreamState,
 };
 use crate::limits::SharedLimits;
+use crate::log::{Log, is_journal};
 use crate::os::{raise_open_file_limit, set_allocator_thresholds};
 use crate::router::{Router, RouterJob, install_panic_hook};
 use crate::startup::{BackendOptions, CatalogSource, ServerSizing, Site};
@@ -82,12 +83,11 @@ const MIN_SPIN_CPUS: usize = 4;
 // 64 connections the spins of a pool raised the p99 from 3.9 to 4.4 ms and cut the requests/s from 57,218 to 55,927, so
 // a pool whose jobs take longer than this spin stays sparse, which gave 3.8 ms and 57,118
 const COMPLETION_SPIN: Duration = Duration::from_micros(30);
-const LOG_PREFIX: &str = "[nakd]";
 const TCP_LABEL: &str = "TCP";
 const UDP_LABEL: &str = "UDP";
 
-/// Running `nakd` server owning the I/O, disk-read, and optional router worker threads. Dropping `Server` signals
-/// shutdown, wakes every I/O loop, and joins all worker threads.
+/// Running `nakd` server owning the I/O, disk, and optional router worker threads. Dropping `Server` signals shutdown,
+/// wakes every I/O loop, joins all worker threads, and waits up to one second for queued log lines to flush.
 #[rustfmt::skip]
 pub struct Server {
     port        : u16,
@@ -98,6 +98,7 @@ pub struct Server {
     reloader    : Option<Reloader>,
     threads     : Mutex<Vec<JoinHandle<io::Result<()>>>>,
     notices     : Vec<String>,
+    log         : Arc<Log>,
 }
 
 impl Server {
@@ -237,7 +238,8 @@ impl Server {
         }
     }
 
-    /// Blocks until every I/O thread exits, shuts down the disk and router pools, and returns the first thread error.
+    /// Blocks until every I/O thread exits, shuts down the disk and router pools, waits up to one second for queued
+    /// log lines to reach stdout, and returns the first thread error.
     /// Another thread holding the server in an `Arc` may call `reload_catalog` in the meantime.
     pub fn wait(&self) -> Result<(), String> {
         // Hold the lock until all threads exit so a second caller does not shut down the pools while the server runs.
@@ -250,10 +252,15 @@ impl Server {
         }
         self.disk_pool.shut_down();
         self.router_pool.shut_down();
+        self.log.close();
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn log(&self) -> &Log {
+        &self.log
     }
 
     fn launch(launch: Launch, configs: ServerConfigs, sizing: &ServerSizing) -> Result<Self, String> {
@@ -265,6 +272,9 @@ impl Server {
             disk_pool,
             notices,
         } = launch;
+        let log = Log::start(io::stdout(), is_journal())
+            .map_err(|error| format!("failed to spawn the log thread: {error}"))?;
+        let log = Arc::new(log);
         let router_pool = start_router_pool(sizing.router_workers)?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut wakers = Vec::with_capacity(worker_sockets.len());
@@ -286,6 +296,7 @@ impl Server {
                 index,
                 stop.clone(),
                 sizing.idle_upstream_sockets,
+                log.clone(),
             )
             .map_err(|error| error.to_string())?;
             updates.push((update_tx, waker.clone()));
@@ -337,6 +348,7 @@ impl Server {
             reloader,
             threads: Mutex::new(threads),
             notices,
+            log,
         })
     }
 }
@@ -345,11 +357,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.shared.wake_all_workers();
-        for thread in ignore_poison(self.threads.lock()).drain(..) {
-            let _ = thread.join();
-        }
-        self.disk_pool.shut_down();
-        self.router_pool.shut_down();
+        let _ = self.wait();
     }
 }
 
@@ -937,6 +945,7 @@ struct IoLoop {
     udp_paused_until    : Option<Instant>,
     is_primary          : bool,
     stop                : Arc<AtomicBool>,
+    log                 : Arc<Log>,
 }
 
 impl IoLoop {
@@ -952,6 +961,7 @@ impl IoLoop {
         worker: usize,
         stop: Arc<AtomicBool>,
         idle_upstream_sockets: usize,
+        log: Arc<Log>,
     ) -> io::Result<Self> {
         let (completion_tx, completion_rx) = channel();
         let is_waiting = Arc::new(AtomicBool::new(false));
@@ -995,6 +1005,7 @@ impl IoLoop {
             udp_paused_until: None,
             is_primary: worker == 0,
             stop,
+            log,
         })
     }
 
@@ -1070,7 +1081,7 @@ impl IoLoop {
             && let Some(unix_secs) = SystemClock.unix_secs()
         {
             for line in self.core.shared().run_housekeeping(now, unix_secs) {
-                println!("{LOG_PREFIX} {line}");
+                self.log.push(line);
             }
         }
         self.flush_links(now);

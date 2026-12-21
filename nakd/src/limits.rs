@@ -39,6 +39,7 @@ pub(crate) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REJECTION_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const MIN_IP_MEMORY: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize + STATIC_CHUNK_BYTES;
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
+const MAX_FAILURES_PER_KIND: usize = 8;
 const REJECTION_COUNT: usize = 8;
 const BUSY_COUNT: usize = 3;
 const GATE_TIMEOUT_COUNT: usize = 2;
@@ -128,6 +129,15 @@ impl BusyReason {
             Self::RequestWindow => "request_window",
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    Panic,
+    Oversized,
+    Retry,
+    File,
+    Upstream,
 }
 
 pub(crate) enum QuicDecision {
@@ -369,14 +379,13 @@ pub(crate) struct SharedLimits {
     rejections             : Box<[CacheAligned<[AtomicU64; REJECTION_COUNT]>]>,
     accept_pauses          : AtomicU64,
     last_accept_error      : AtomicI32,
-    reply_failures         : Mutex<ReplyFailures>,
+    failures               : Mutex<Failures>,
     busy                   : [AtomicU64; BUSY_COUNT],
     reset_replies          : AtomicU64,
     reset_bodies           : AtomicU64,
     wire_version_refusals  : AtomicU64,
     gate_timeouts          : [AtomicU64; GATE_TIMEOUT_COUNT],
     queued                 : PerGate<AtomicU64>,
-    upstream_failures      : Mutex<Vec<UpstreamFailures>>,
     bound_rises            : Mutex<Vec<BoundRise>>,
 
     ip_hasher              : RandomState,
@@ -460,14 +469,13 @@ impl SharedLimits {
                 .collect(),
             accept_pauses: AtomicU64::new(0),
             last_accept_error: AtomicI32::new(0),
-            reply_failures: Mutex::new(ReplyFailures::default()),
+            failures: Mutex::new(Failures::default()),
             busy: std::array::from_fn(|_| AtomicU64::new(0)),
             reset_replies: AtomicU64::new(0),
             reset_bodies: AtomicU64::new(0),
             wire_version_refusals: AtomicU64::new(0),
             gate_timeouts: Default::default(),
             queued: PerGate::from_fn(|_| AtomicU64::new(0)),
-            upstream_failures: Mutex::new(Vec::new()),
             bound_rises: Mutex::new(Vec::new()),
             ip_hasher: RandomState::new(),
             per_ip: std::array::from_fn(|_| CacheAligned(Mutex::new(HashMap::new()))),
@@ -1043,12 +1051,8 @@ impl SharedLimits {
         self.waits(worker).parked[gate].load(Ordering::SeqCst)
     }
 
-    pub(crate) fn record_reply_failure(&self, text: String, now: Instant) {
-        {
-            let mut failures = ignore_poison(self.reply_failures.lock());
-            failures.count += 1;
-            failures.last = Some(text);
-        }
+    pub(crate) fn record_failure(&self, kind: FailureKind, subject: String, error: String, now: Instant) {
+        ignore_poison(self.failures.lock()).record(kind, subject, error);
         self.arm_summary(now);
     }
 
@@ -1088,21 +1092,7 @@ impl SharedLimits {
     }
 
     pub(crate) fn record_upstream_failure(&self, address: String, error: String, now: Instant) {
-        {
-            let mut failures = ignore_poison(self.upstream_failures.lock());
-            match failures.iter_mut().find(|entry| entry.address == address) {
-                Some(entry) => {
-                    entry.count += 1;
-                    entry.last = error;
-                }
-                None => failures.push(UpstreamFailures {
-                    address,
-                    count: 1,
-                    last: error,
-                }),
-            }
-        }
-        self.arm_summary(now);
+        self.record_failure(FailureKind::Upstream, format!("upstream {address}"), error, now);
     }
 
     pub(crate) fn record_bound_rise(&self, slug: &str, op: &'static str, pattern: &str, bound: usize, now: Instant) {
@@ -1238,8 +1228,7 @@ impl SharedLimits {
                 };
                 lines.extend(self.take_rejection_summary(&window));
                 lines.extend(self.take_accept_pause_summary(&window));
-                lines.extend(self.take_reply_failure_summary(&window));
-                lines.extend(self.take_upstream_failure_summary(&window));
+                lines.extend(mem::take(&mut *ignore_poison(self.failures.lock())).format_lines(&window));
                 lines.extend(self.take_busy_summary(&window));
                 lines.extend(self.take_wire_version_summary(&window));
                 lines.extend(self.take_pace_reset_summary(&window));
@@ -1312,7 +1301,10 @@ impl SharedLimits {
         if pauses == 0 {
             return None;
         }
-        let mut line = format!("TCP accept paused {}{window}", format_count(pauses as usize, "time"));
+        let mut line = format!(
+            "warning: TCP accept paused {}{window}",
+            format_count(pauses as usize, "time")
+        );
         let code = self.last_accept_error.load(Ordering::SeqCst);
         if code != 0 {
             let _ = write!(line, ", last error: {}", io::Error::from_raw_os_error(code));
@@ -1320,39 +1312,10 @@ impl SharedLimits {
         Some(line)
     }
 
-    fn take_reply_failure_summary(&self, window: &str) -> Option<String> {
-        let ReplyFailures { count: failures, last } = mem::take(&mut *ignore_poison(self.reply_failures.lock()));
-        if failures == 0 {
-            return None;
-        }
-        let last = last.unwrap_or_default();
-        let replies = if failures == 1 {
-            "1 reply".to_owned()
-        } else {
-            format!("{failures} replies")
-        };
-        Some(format!("failed {replies}{window}, last: {last}"))
-    }
-
-    fn take_upstream_failure_summary(&self, window: &str) -> Vec<String> {
-        let failures = mem::take(&mut *ignore_poison(self.upstream_failures.lock()));
-        failures
-            .into_iter()
-            .map(|entry| {
-                format!(
-                    "upstream {} failed {}{window}, last: {}",
-                    entry.address,
-                    format_count(entry.count as usize, "time"),
-                    entry.last
-                )
-            })
-            .collect()
-    }
-
     fn take_busy_summary(&self, window: &str) -> Option<String> {
         let counts = self.busy.each_ref().map(|counter| counter.swap(0, Ordering::SeqCst));
         let labels = BusyReason::ALL.map(BusyReason::label);
-        format_reason_line("returned Busy for", "request", window, &labels, &counts)
+        format_reason_line("warning: returned Busy for", "request", window, &labels, &counts)
     }
 
     fn take_wire_version_summary(&self, window: &str) -> Option<String> {
@@ -1372,7 +1335,7 @@ impl SharedLimits {
             .each_ref()
             .map(|counter| counter.swap(0, Ordering::SeqCst));
         let reasons = ["upstream_socket_gate", "request_body"];
-        let prefix = "returned Timeout for";
+        let prefix = "warning: returned Timeout for";
         match counts {
             [0, 0] => None,
             [count, 0] | [0, count] => {
@@ -2377,16 +2340,51 @@ enum PeerKind {
     Link,
 }
 
-struct UpstreamFailures {
-    address: String,
-    count: u64,
-    last: String,
+#[derive(Default)]
+struct Failures {
+    entries: Vec<FailureEntry>,
+    overflow: usize,
 }
 
-#[derive(Default)]
-struct ReplyFailures {
-    count: u64,
-    last: Option<String>,
+impl Failures {
+    fn record(&mut self, kind: FailureKind, subject: String, error: String) {
+        let entry = (self.entries.iter_mut()).find(|entry| entry.kind == kind && entry.subject == subject);
+        if let Some(entry) = entry {
+            entry.count += 1;
+            entry.last_error = error;
+        } else if self.entries.iter().filter(|entry| entry.kind == kind).count() < MAX_FAILURES_PER_KIND {
+            self.entries.push(FailureEntry {
+                kind,
+                subject,
+                count: 1,
+                last_error: error,
+            });
+        } else {
+            self.overflow += 1;
+        }
+    }
+
+    fn format_lines(self, window: &str) -> Vec<String> {
+        let overflow =
+            (self.overflow > 0).then(|| format!("warning: {}{window}", format_count(self.overflow, "other failure")));
+        (self.entries.iter())
+            .map(|entry| {
+                let times = format_count(entry.count, "time");
+                format!(
+                    "warning: {} failed {times}{window}, last: {}",
+                    entry.subject, entry.last_error
+                )
+            })
+            .chain(overflow)
+            .collect()
+    }
+}
+
+struct FailureEntry {
+    kind: FailureKind,
+    subject: String,
+    count: usize,
+    last_error: String,
 }
 
 struct BoundRise {

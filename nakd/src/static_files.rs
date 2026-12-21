@@ -15,27 +15,53 @@ use bytes::Bytes;
 
 use nak_abi::wire::{CONTENT_BYTES, MAX_RESPONSE_BYTES, OUTCOME_OK, TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OVERSIZED};
 use nak_pack::one_file::OneFileAssets;
-use nak_pack::site::{SiteFile, open_regular_file, resolve_site_file};
+use nak_pack::site::{SiteFile, find_relative_path, is_inside_canonical, open_regular_file, try_resolve_site_file};
 
 use crate::catalog::AppFiles;
 use crate::core::{BodyOutcome, Completion, ExchangeId};
-use crate::limits::OpenFileGuard;
+use crate::limits::{FailureKind, OpenFileGuard, SharedLimits};
 use crate::upstream::{format_app_suffix, is_under_prefix};
 
 pub(crate) const STATIC_CHUNK_BYTES: usize = 64 * 1024;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum StaticOpenError {
     NotFound,
+    ClosedFolder { path: String, error: io::Error },
+    Failed(io::Error),
     Oversized { len: u64, limit: u32 },
 }
 
 impl StaticOpenError {
-    fn transport_code(self) -> u32 {
+    // Client requests can target missing paths or directories, so both map silently to `NotFound`
+    fn from_open(error: io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::NotFound | ErrorKind::InvalidInput => Self::NotFound,
+            _ => Self::Failed(error),
+        }
+    }
+
+    fn transport_code(&self) -> u32 {
         match self {
-            Self::NotFound => TRANSPORT_ERR_NOT_FOUND,
+            Self::NotFound | Self::ClosedFolder { .. } | Self::Failed(_) => TRANSPORT_ERR_NOT_FOUND,
             Self::Oversized { .. } => TRANSPORT_ERR_OVERSIZED,
         }
+    }
+
+    fn record(&self, request: &StaticRequest, shared: &SharedLimits) {
+        let (kind, subject, text) = match self {
+            Self::NotFound => return,
+            Self::ClosedFolder { path, error } => {
+                let subject = format!("static folder {path}{}", format_app_suffix(&request.slug));
+                (FailureKind::File, subject, format_file_error(error))
+            }
+            Self::Failed(error) => (FailureKind::File, request.format_subject(), format_file_error(error)),
+            Self::Oversized { len, limit } => {
+                let text = format!("size {len} bytes exceeds {limit}");
+                (FailureKind::Oversized, request.format_subject(), text)
+            }
+        };
+        shared.record_failure(kind, subject, text, Instant::now());
     }
 }
 
@@ -48,18 +74,20 @@ pub(crate) struct OpenedStatic {
 pub(crate) struct StaticReader {
     source: ChunkSource,
     remaining: usize,
-    _guard: OpenFileGuard,
+    subject: String,
+    guard: OpenFileGuard,
 }
 
 impl StaticReader {
     fn read_next_chunk(mut self) -> BodyOutcome {
-        let target = self.remaining.min(STATIC_CHUNK_BYTES);
-        let Ok(chunk) = self.source.read_chunk(target) else {
-            return BodyOutcome::Aborted;
+        let chunk = match self.source.read_chunk(self.remaining.min(STATIC_CHUNK_BYTES)) {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                let error = format_file_error(&error);
+                (self.guard.shared()).record_failure(FailureKind::File, self.subject, error, Instant::now());
+                return BodyOutcome::Aborted;
+            }
         };
-        if chunk.len() < target {
-            return BodyOutcome::Aborted;
-        }
         self.remaining -= chunk.len();
         let next = (self.remaining > 0).then_some(self);
         BodyOutcome::Chunk { chunk, next }
@@ -75,6 +103,14 @@ pub(crate) struct StaticRequest {
 impl StaticRequest {
     pub(crate) fn heap_len(&self) -> usize {
         self.slug.len() + self.route.len()
+    }
+
+    fn path(&self) -> &str {
+        self.route.split_once('?').map_or(&*self.route, |(path, _)| path)
+    }
+
+    fn format_subject(&self) -> String {
+        format!("static file {}{}", self.path(), format_app_suffix(&self.slug))
     }
 }
 
@@ -109,14 +145,7 @@ impl DiskRequest {
                         next: opened.reader,
                     },
                     Err(error) => {
-                        if let StaticOpenError::Oversized { len, limit } = error {
-                            let path = request.route.split_once('?').map_or(&*request.route, |(path, _)| path);
-                            let text = format!(
-                                "the static file {path}{} is {len} bytes, above {limit}",
-                                format_app_suffix(&request.slug)
-                            );
-                            shared.record_reply_failure(text, Instant::now());
-                        }
+                        error.record(&request, &shared);
                         BodyOutcome::Failed(error.transport_code())
                     }
                 };
@@ -183,19 +212,29 @@ impl StaticFiles {
         request: &StaticRequest,
         guard: OpenFileGuard,
     ) -> Result<OpenedStatic, StaticOpenError> {
-        let StaticRequest { slug, route, files } = request;
-        let raw_path = route.split_once('?').map_or(&**route, |(path, _)| path);
+        let StaticRequest { slug, files, .. } = request;
+        let raw_path = request.path();
         if let AppFiles::OneFile(assets) = files {
-            return self.open_one_file_asset(assets, raw_path, guard);
+            return self.open_one_file_asset(request, assets, guard);
         }
-        let SiteFile {
-            canon_folder: canon_base,
-            canon_file,
-        } = resolve_site_file(&self.files_folder, slug, raw_path).ok_or(StaticOpenError::NotFound)?;
         let static_folder = self
             .static_folders
             .iter()
             .find(|folder| folder.slug == *slug && is_under_prefix(&folder.prefix, raw_path));
+        // A path under a `--static` prefix of the app or in its signed index opens in the folders that its own upstream
+        // takes over, and the folders that the upstreams of other apps take over stay closed to it
+        let opens_own_folders = static_folder.is_some() || files.is_indexed(raw_path);
+        let SiteFile {
+            canon_folder: canon_base,
+            canon_file,
+        } = try_resolve_site_file(&self.files_folder, slug, raw_path).map_err(|error| match error.kind() {
+            ErrorKind::PermissionDenied => {
+                (self.find_closed_folder(slug, raw_path, opens_own_folders)).map_or(StaticOpenError::NotFound, |path| {
+                    StaticOpenError::ClosedFolder { path, error }
+                })
+            }
+            _ => StaticOpenError::NotFound,
+        })?;
         if let Some(static_folder) = static_folder
             && !is_inside(&canon_file, &static_folder.folder, &canon_base)
         {
@@ -206,14 +245,11 @@ impl StaticFiles {
         {
             return Err(StaticOpenError::NotFound);
         }
-        // A path under a `--static` prefix of the app or in its signed index opens in the folders that its own upstream
-        // takes over, and the folders that the upstreams of other apps take over stay closed to it
-        let opens_own_folders = static_folder.is_some() || files.is_indexed(raw_path);
         if self.is_hidden(&canon_file, &canon_base, slug, opens_own_folders) {
             return Err(StaticOpenError::NotFound);
         }
 
-        let (mut file, post_meta) = open_regular_file(&canon_file).map_err(|_| StaticOpenError::NotFound)?;
+        let (mut file, post_meta) = open_regular_file(&canon_file).map_err(StaticOpenError::from_open)?;
         #[cfg(unix)]
         {
             if self.is_excluded_inode((post_meta.dev(), post_meta.ino())) {
@@ -231,7 +267,7 @@ impl StaticFiles {
 
         let total_usize = total_len as usize;
         let first_target = total_usize.min(STATIC_CHUNK_BYTES);
-        let first_chunk = read_full_chunk(&mut file, first_target).map_err(|_| StaticOpenError::NotFound)?;
+        let first_chunk = read_full_chunk(&mut file, first_target).map_err(StaticOpenError::Failed)?;
         if first_chunk.len() < first_target {
             return Ok(OpenedStatic {
                 total_len: first_chunk.len() as u32,
@@ -243,7 +279,8 @@ impl StaticFiles {
         let reader = (remaining > 0).then_some(StaticReader {
             source: ChunkSource::File(file),
             remaining,
-            _guard: guard,
+            subject: request.format_subject(),
+            guard,
         });
         Ok(OpenedStatic {
             total_len: total_len as u32,
@@ -252,14 +289,30 @@ impl StaticFiles {
         })
     }
 
+    /// Finds the path in the app of the deepest folder of `raw_path` that still resolves, which is the one that refused
+    /// the rest of the path. Returns `None` for a folder outside the app and for one that an upstream takes over, whose
+    /// files are closed on purpose.
+    fn find_closed_folder(&self, slug: &str, raw_path: &str, opens_own_folders: bool) -> Option<String> {
+        let canon_base = fs::canonicalize(&self.files_folder).ok()?;
+        let canon_root = fs::canonicalize(self.files_folder.join(slug)).ok()?;
+        let requested = canon_root.join(find_relative_path(raw_path)?);
+        let folder = (requested.ancestors().skip(1)).find_map(|folder| fs::canonicalize(folder).ok())?;
+        let is_in_app = folder == canon_root || is_inside_canonical(&folder, &canon_root);
+        if !is_in_app || self.is_hidden(&folder, &canon_base, slug, opens_own_folders) {
+            return None;
+        }
+        let relative = folder.strip_prefix(&canon_root).ok()?;
+        Some(format!("/{}", relative.display()).replace('\\', "/"))
+    }
+
     // The client checks the bytes against the index the image signs, so the server reads them as they lie in the file
     fn open_one_file_asset(
         &self,
+        request: &StaticRequest,
         assets: &Arc<OneFileAssets>,
-        path: &str,
         guard: OpenFileGuard,
     ) -> Result<OpenedStatic, StaticOpenError> {
-        let asset = assets.find(path).ok_or(StaticOpenError::NotFound)?;
+        let asset = assets.find(request.path()).ok_or(StaticOpenError::NotFound)?;
         if asset.len > u64::from(self.max_file_len) {
             return Err(StaticOpenError::Oversized {
                 len: asset.len,
@@ -271,13 +324,13 @@ impl StaticFiles {
             offset: asset.offset,
         };
         let total_len = asset.len as usize;
-        let first_chunk =
-            (source.read_chunk(total_len.min(STATIC_CHUNK_BYTES))).map_err(|_| StaticOpenError::NotFound)?;
+        let first_chunk = (source.read_chunk(total_len.min(STATIC_CHUNK_BYTES))).map_err(StaticOpenError::Failed)?;
         let remaining = total_len - first_chunk.len();
         let reader = (remaining > 0).then_some(StaticReader {
             source,
             remaining,
-            _guard: guard,
+            subject: request.format_subject(),
+            guard,
         });
         Ok(OpenedStatic {
             total_len: total_len as u32,
@@ -336,15 +389,15 @@ enum ChunkSource {
 
 impl ChunkSource {
     fn read_chunk(&mut self, target: usize) -> io::Result<Bytes> {
+        let mut chunk = vec![0; target];
         match self {
-            Self::File(file) => read_full_chunk(file, target),
+            Self::File(file) => file.read_exact(&mut chunk)?,
             Self::OneFile { assets, offset } => {
-                let mut chunk = vec![0; target];
                 assets.read_exact_at(*offset, &mut chunk)?;
                 *offset += target as u64;
-                Ok(Bytes::from(chunk))
             }
         }
+        Ok(Bytes::from(chunk))
     }
 }
 
@@ -365,6 +418,13 @@ fn is_inside(canon_file: &Path, folder: &Path, canon_base: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_inside(canon_file: &Path, folder: &Path, _canon_base: &Path) -> bool {
     fs::canonicalize(folder).is_ok_and(|canon_folder| canon_file.starts_with(canon_folder))
+}
+
+fn format_file_error(error: &io::Error) -> String {
+    match error.kind() {
+        ErrorKind::UnexpectedEof => "file shrank while being served".to_owned(),
+        _ => error.to_string(),
+    }
 }
 
 fn read_full_chunk(file: &mut File, target: usize) -> io::Result<Bytes> {

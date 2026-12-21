@@ -204,7 +204,7 @@ fn a_reset_reply_and_a_reset_body_count_once_each_in_the_next_summary_on_both_tr
             "{transport:?}"
         );
         assert!(
-            !lines.iter().any(|line| line.starts_with("returned Busy")),
+            !lines.iter().any(|line| line.starts_with("warning: returned Busy")),
             "{transport:?} a reset body stays out of the line of Busy"
         );
     }

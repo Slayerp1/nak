@@ -750,7 +750,7 @@ fn a_reserved_body_finishes_beside_eight_bodies_at_a_full_memory_counter_where_t
         );
         assert_eq!(
             take_busy_lines(&harness),
-            ["returned Busy for 6 requests (body=6)"],
+            ["warning: returned Busy for 6 requests (body=6)"],
             "{transport:?}"
         );
     }
@@ -960,7 +960,7 @@ fn a_reset_and_a_stop_of_a_parked_body_free_its_head_and_its_place_among_the_two
         assert_eq!(count_parked_bodies(&harness), 2, "{transport:?}");
         assert_eq!(
             take_busy_lines(&harness),
-            ["returned Busy for 1 request (body=1)"],
+            ["warning: returned Busy for 1 request (body=1)"],
             "{transport:?}"
         );
         drop(filler);
@@ -1083,7 +1083,7 @@ pub(super) fn take_busy_lines(harness: &Harness) -> Vec<String> {
         .shared()
         .run_housekeeping(at, 0)
         .into_iter()
-        .filter(|line| line.starts_with("returned "))
+        .filter(|line| line.starts_with("warning: returned "))
         .collect()
 }
 

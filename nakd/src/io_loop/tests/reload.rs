@@ -8,9 +8,6 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::test_support::{OTHER_KEY, build_cached_open, build_large_image, build_one_file};
 
-#[cfg(target_os = "linux")]
-mod process;
-
 const DOWNLOAD_BYTES: usize = 8 << 20;
 const RESPONSE_HEAD_BYTES: usize = size_of::<ResponseHeader>();
 
@@ -50,7 +47,7 @@ fn a_reload_serves_the_new_apps_while_the_downloads_and_the_streams_of_the_old_g
     fs::remove_file(removed).unwrap();
     let lines = server.reload_catalog().unwrap();
     assert_eq!(lines[0], "Reloaded 3 apps, 1 changed, 1 added, 1 removed");
-    assert!(lines[1].starts_with("Skipped broken.nak ("), "{lines:?}");
+    assert!(lines[1].starts_with("warning: Skipped broken.nak ("), "{lines:?}");
 
     assert_eq!(writer.try_send_chunk(&b"after"[..]), Ok(()));
     drop(writer);
@@ -158,7 +155,7 @@ fn step_until(client: &mut RealQuicClient, is_met: impl Fn(&RealQuicClient) -> b
     }
 }
 
-fn build_flight1(slug: &str, image: &[u8]) -> Vec<u8> {
+pub(super) fn build_flight1(slug: &str, image: &[u8]) -> Vec<u8> {
     let head = Flight1ResponseHeader {
         status: FLIGHT1_NAK_FOLLOWS,
         flags: 0,

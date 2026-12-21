@@ -13,6 +13,7 @@ use crate::test_support::{
     PUBLISHER_KEY, SYMBOL_TABLE, TempDir, build_image, build_image_with_assets, build_image_with_symbols,
     build_large_image,
 };
+use crate::upstream::find_skip_reason;
 
 #[test]
 fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
@@ -63,11 +64,10 @@ fn the_catalog_of_a_folder_lists_the_root_app_first_and_the_slugs_in_order() {
     assert_eq!(entries[0].title, Some("Home"));
     let expected_notices = if cfg!(unix) { 4 } else { 3 };
     assert_eq!(notices.len(), expected_notices, "{notices:?}");
-    assert!(notices.iter().any(|notice| notice.starts_with("Skipped broken.nak")));
-    assert!(notices.iter().any(|notice| notice.starts_with("Skipped Upper.nak")));
-    assert!(notices.iter().any(|notice| notice.starts_with("Skipped viewer.nak")));
-    #[cfg(unix)]
-    assert!(notices.iter().any(|notice| notice.starts_with("Skipped aux.nak")));
+    let skipped = ["broken.nak", "Upper.nak", "viewer.nak", "aux.nak"];
+    for file in &skipped[..expected_notices] {
+        assert!(find_skip_reason(&notices, file).is_some(), "{file} {notices:?}");
+    }
 }
 
 #[test]
@@ -131,8 +131,8 @@ fn a_symbol_table_of_another_build_stays_out_of_the_catalog() {
     assert!(catalog.find_app(b"renamed").unwrap().symbols.is_none());
     assert!(catalog.find_app(b"bare").unwrap().symbols.is_none());
     for skipped in [
-        "Skipped renamed.sym (from another build)",
-        "Skipped bare.sym (its .nak does not hold a symbol hash)",
+        "warning: Skipped renamed.sym (from another build)",
+        "warning: Skipped bare.sym (its .nak does not hold a symbol hash)",
     ] {
         assert!(notices.iter().any(|notice| notice == skipped), "{notices:?}");
     }
@@ -172,8 +172,8 @@ fn an_app_whose_signed_asset_index_is_missing_or_of_another_build_does_not_load(
     assert!(catalog.find_app(b"missing").is_none());
     assert!(catalog.find_app(b"stale").is_none());
     for skipped in [
-        "Skipped missing.nak (its .nak signs an asset index and missing.nakidx is missing beside it)",
-        "Skipped stale.nak (stale.nakidx does not match its .nak, it comes from another build or is damaged)",
+        "warning: Skipped missing.nak (its .nak signs an asset index and missing.nakidx is missing beside it)",
+        "warning: Skipped stale.nak (stale.nakidx does not match its .nak, it comes from another build or is damaged)",
     ] {
         assert!(notices.iter().any(|notice| notice == skipped), "{notices:?}");
     }

@@ -4,7 +4,7 @@
 #![warn(clippy::indexing_slicing)]
 
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -22,6 +22,7 @@ use nak_abi::wire::{
     TRANSPORT_ERR_OVERSIZED, TRANSPORT_ERR_RESET_OR_TRUNCATED, WIRE_OP_QUERY, WIRE_OP_STREAM,
 };
 use nak_pack::asset_index::read_asset_index_file;
+use nak_pack::includes::{ExpandedPage, MAX_PAGE_BYTES, expand_includes};
 use nak_pack::one_file::{NakFile, NakFileError, OneFileAssets, read_nak_file};
 use nak_pack::pages::{FolderPage, MENU_FILE_NAME, build_menu, list_documents};
 use nak_pack::site::{
@@ -32,6 +33,7 @@ use crate::bundle::BundleApp;
 use crate::console::ConsoleLog;
 use crate::net::{CallRequest, CallResult, CatalogLink, LoadError, NetEvent, NetEventKind, WakeProxy, notify};
 use crate::sandbox::{NakVerifyError, verify_nak};
+use crate::view::is_document_path;
 use watch::FileWatch;
 
 mod watch;
@@ -392,10 +394,7 @@ fn run_local_loop(received: &Receiver<LocalCommand>, results: &Sender<NetEvent>,
                 request,
                 is_picture,
             } => match request.wire_op {
-                WIRE_OP_QUERY => {
-                    watch.add(&source, &request, is_picture);
-                    send(ticket, answer_query(&source, &request, is_picture));
-                }
+                WIRE_OP_QUERY => send(ticket, answer_query(&source, &request, is_picture, &mut watch)),
                 WIRE_OP_STREAM => {
                     let (head, stream) = open_stream(&source, &request, ticket);
                     streams.extend(stream);
@@ -433,9 +432,15 @@ fn run_local_loop(received: &Receiver<LocalCommand>, results: &Sender<NetEvent>,
     }
 }
 
-/// The answer of `nakd` to a `QUERY` of a static file, with the limits the network thread puts on the reply.
-fn answer_query(source: &LocalSource, request: &CallRequest, is_picture: bool) -> CallResult {
-    let (mut reader, total_len) = match open_asset(source, request) {
+/// Answers a `QUERY` for a static file using the network thread's reply limits. `watch` tracks the file before reading
+/// and any expanded page includes afterward.
+fn answer_query(source: &LocalSource, request: &CallRequest, is_picture: bool, watch: &mut FileWatch) -> CallResult {
+    watch.add(source, request, is_picture);
+    let OpenAsset {
+        mut reader,
+        total_len,
+        includes,
+    } = match open_asset(source, request, is_picture) {
         Ok(opened) => opened,
         Err(failure) => return failure,
     };
@@ -458,12 +463,15 @@ fn answer_query(source: &LocalSource, request: &CallRequest, is_picture: bool) -
         };
         return reader.finish_answer(answer);
     }
+    watch.follow_page(request, includes);
     reader.finish_answer(build_answer(total_len, body, 0))
 }
 
 /// The head of a stream of a static file with its first chunk, and the stream that goes on when the file holds more.
 fn open_stream(source: &LocalSource, request: &CallRequest, ticket: u64) -> (CallResult, Option<FileStream>) {
-    let (mut reader, total_len) = match open_asset(source, request) {
+    let OpenAsset {
+        mut reader, total_len, ..
+    } = match open_asset(source, request, false) {
         Ok(opened) => opened,
         Err(failure) => return (failure, None),
     };
@@ -501,34 +509,58 @@ fn build_stream_end(stream: FileStream) -> CallResult {
         .finish_answer(build_answer(stream.total_len, Vec::new(), 0))
 }
 
-/// The reader of the file of a folder or of the asset of a one file that the path of `request` names, and its length, or
-/// the answer of `nakd` when it does not serve one.
-fn open_asset(source: &LocalSource, request: &CallRequest) -> Result<(AssetReader, u32), CallResult> {
+struct OpenAsset {
+    reader: AssetReader,
+    total_len: u32,
+    /// Files read while expanding a book page, matching [`ExpandedPage::files`].
+    includes: Vec<(PathBuf, Option<Metadata>)>,
+}
+
+/// Opens a folder file or one-file asset for `request`, returning a gateway error when unavailable.
+fn open_asset(source: &LocalSource, request: &CallRequest, is_picture: bool) -> Result<OpenAsset, CallResult> {
     let not_found = || build_gateway_error(TRANSPORT_ERR_NOT_FOUND);
     let route = str::from_utf8(&request.path).map_err(|_| not_found())?;
-    let raw_path = strip_query(route);
     let open_file = || {
         let path = find_folder_file(source, &request.slug, route).ok_or_else(not_found)?;
         let (file, metadata) = open_regular_file(&path).map_err(|_| not_found())?;
-        let digest = request.takes_digest.then(Sha256::new);
-        Ok((AssetReader::File { file, digest }, metadata.len()))
+        Ok((path, file, metadata.len()))
     };
+    let read_file = |file| AssetReader::File {
+        file,
+        digest: request.takes_digest.then(Sha256::new),
+    };
+    let mut includes = Vec::new();
     let (reader, len) = match source {
-        LocalSource::Folder(_) => open_file()?,
+        LocalSource::Folder(_) => {
+            let (_, file, len) = open_file()?;
+            (read_file(file), len)
+        }
         LocalSource::Pages { folder, generates_menu } => match open_file() {
-            Err(_) if raw_path.strip_prefix('/') == Some(MENU_FILE_NAME) => {
+            Err(_) if is_menu_path(route) => {
                 let menu = if *generates_menu {
                     build_menu(folder)
                 } else {
                     String::new()
                 };
-                let len = menu.len() as u64;
-                (AssetReader::Menu(Cursor::new(menu.into_bytes())), len)
+                AssetReader::from_text(menu.into_bytes())
             }
-            opened => opened?,
+            Err(failure) => return Err(failure),
+            Ok((path, mut file, len)) if !is_picture && len <= MAX_PAGE_BYTES && is_document_path(&path) => {
+                let bytes =
+                    read_bytes(&mut file, len).ok_or_else(|| CallResult::fail(TRANSPORT_ERR_RESET_OR_TRUNCATED))?;
+                let expanded = (str::from_utf8(&bytes).ok()).and_then(|text| expand_includes(&path, text));
+                match expanded {
+                    Some(ExpandedPage { text, files, .. }) => {
+                        includes = files;
+                        AssetReader::from_text(text.into_bytes())
+                    }
+                    None => AssetReader::from_text(bytes),
+                }
+            }
+            Ok((_, file, len)) => (read_file(file), len),
         },
         LocalSource::OneFile(assets) => {
-            let asset = assets.find(raw_path).ok_or_else(not_found)?;
+            let asset = assets.find(strip_query(route)).ok_or_else(not_found)?;
             let reader = AssetReader::OneFile {
                 assets: Arc::clone(assets),
                 offset: asset.offset,
@@ -539,7 +571,11 @@ fn open_asset(source: &LocalSource, request: &CallRequest) -> Result<(AssetReade
         }
     };
     match u32::try_from(len) {
-        Ok(total_len) if total_len <= MAX_RESPONSE_BYTES => Ok((reader, total_len)),
+        Ok(total_len) if total_len <= MAX_RESPONSE_BYTES => Ok(OpenAsset {
+            reader,
+            total_len,
+            includes,
+        }),
         _ => Err(build_gateway_error(TRANSPORT_ERR_OVERSIZED)),
     }
 }
@@ -558,14 +594,18 @@ fn strip_query(route: &str) -> &str {
     route.split_once('?').map_or(route, |(path, _)| path)
 }
 
-// A folder file reads from disk and optionally hashes its bytes for digest checks, a generated menu reads from memory,
+fn is_menu_path(route: &str) -> bool {
+    strip_query(route).strip_prefix('/') == Some(MENU_FILE_NAME)
+}
+
+// A folder file reads from disk and optionally hashes its bytes for digest checks, a page or menu reads from memory,
 // and a one-file asset reads at its offset and verifies its SHA-256 against the index on the final read.
 enum AssetReader {
     File {
         file: File,
         digest: Option<Sha256>,
     },
-    Menu(Cursor<Vec<u8>>),
+    Text(Cursor<Vec<u8>>),
     OneFile {
         assets: Arc<OneFileAssets>,
         offset: u64,
@@ -575,10 +615,15 @@ enum AssetReader {
 }
 
 impl AssetReader {
+    fn from_text(text: Vec<u8>) -> (Self, u64) {
+        let len = text.len() as u64;
+        (Self::Text(Cursor::new(text)), len)
+    }
+
     fn read(&mut self, len: u64) -> Option<Vec<u8>> {
         let (bytes, hasher) = match self {
             Self::File { file, digest } => (read_bytes(file, len)?, digest.as_mut()),
-            Self::Menu(menu) => (read_bytes(menu, len)?, None),
+            Self::Text(text) => (read_bytes(text, len)?, None),
             Self::OneFile {
                 assets, offset, hasher, ..
             } => {
@@ -600,7 +645,7 @@ impl AssetReader {
     fn finish_answer(self, answer: CallResult) -> CallResult {
         let (digest, signed) = match self {
             Self::File { digest, .. } => (digest, None),
-            Self::Menu(_) => (None, None),
+            Self::Text(_) => (None, None),
             Self::OneFile { sha256, hasher, .. } => (Some(hasher), Some(sha256)),
         };
         let sha256: Option<[u8; 32]> = digest.map(|digest| digest.finalize().into());

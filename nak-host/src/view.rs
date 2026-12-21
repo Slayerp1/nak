@@ -69,6 +69,7 @@ use nak_abi::route::{
     RouteParts, split_route, strip_slug, write_app_route, write_encoded_file_path, write_percent_encoded,
 };
 use nak_pack::asset_index::{VerifiedAssetIndex, read_asset_index_file};
+use nak_pack::includes::find_book_src;
 use nak_pack::one_file::{NakFile, OneFileAssets};
 use nak_pack::pages::DOCUMENT_EXTENSIONS;
 use nak_pack::site::{
@@ -3397,7 +3398,7 @@ impl View {
     // serving the folder skips that file. The routing reads the names of the files, and the instance verifies the one
     // image it opens
     fn load_folder(folder: &Path, route: &str, net: &NetClient, console: &mut ConsoleLog) -> Result<Self, LoadError> {
-        let address = GuestAddress::Folder {
+        let build_address = |folder: &Path| GuestAddress::Folder {
             folder: folder.to_path_buf(),
             route: route.to_owned(),
         };
@@ -3409,7 +3410,9 @@ impl View {
             let slug = match find_site_route(path, has_app) {
                 SiteRoute::App(slug) => slug,
                 SiteRoute::Catalog | SiteRoute::NotFound if opens_in_viewer(folder) => {
-                    break Self::create_viewer(address, folder, true, net)?;
+                    let book_src = (path == ROOT_ROUTE).then(|| find_book_src(folder)).flatten();
+                    let folder = book_src.as_deref().unwrap_or(folder);
+                    break Self::create_viewer(build_address(folder), folder, true, net)?;
                 }
                 SiteRoute::Catalog => {
                     let FolderCatalog {
@@ -3442,7 +3445,7 @@ impl View {
                 });
             match created {
                 Ok((NakFile { image, assets }, created, index)) => {
-                    let mut view = Self::new(address, image, created, None, KeyStatus::Folder);
+                    let mut view = Self::new(build_address(folder), image, created, None, KeyStatus::Folder);
                     if let ViewSource::Guest(guest) = &mut view.source {
                         guest.route = guest.address.format_guest_route(slug);
                         guest.net = Some(build_local_net(net, assets.map(Arc::new), Some(folder), slug, index));

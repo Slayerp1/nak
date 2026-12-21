@@ -10,6 +10,7 @@ pub mod asset_index;
 pub mod bundle_slot;
 #[doc(hidden)]
 pub mod header_walk;
+pub mod includes;
 pub mod one_file;
 pub mod pages;
 pub mod site;

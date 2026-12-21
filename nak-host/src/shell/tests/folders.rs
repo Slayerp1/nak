@@ -385,6 +385,37 @@ fn saved_page_menu_and_picture_refresh_at_same_scroll() {
     );
 }
 
+// Catches edits or newly created include files failing to refresh the page or shifting its scroll position.
+#[test]
+fn saved_and_created_includes_refresh_their_page_at_same_scroll() {
+    let dir = TempDir::create("folder-includes");
+    let src = dir.path.join("src");
+    fs::create_dir(&src).unwrap();
+    let write_listing = |name: &str, text: &str| fs::write(dir.path.join(name), text).unwrap();
+    write_listing("book.toml", "");
+    write_listing("one.rs", "the old line\n");
+    let [one, two] = ["one", "two"].map(|name| format!("```\n{{{{#include ../{name}.rs}}}}\n```\n\n"));
+    fs::write(src.join("a.md"), format!("{one}{two}{}", FILLER.repeat(100))).unwrap();
+    fs::write(src.join("SUMMARY.md"), "- [A](a.md)\n").unwrap();
+    let mut shell = open_folder(&dir, ROOT_ROUTE);
+    let mut buffers = FrameBuffers::new();
+    wait_for_text(&mut shell, &mut buffers, "the old line");
+    assert!(collect_texts(&shell).contains(&"{{#include ../two.rs}}".to_owned()));
+    let folder = GuestAddress::Folder {
+        folder: src,
+        route: ROOT_ROUTE.to_owned(),
+    };
+    assert_eq!(shell.view(0).guest().map(Guest::address), Some(&folder));
+    shell.view_mut(0).scroll_root_to(60);
+    settle(&mut shell, &mut buffers, 1280);
+
+    write_listing("one.rs", "the newer and longer line\n");
+    wait_for_text(&mut shell, &mut buffers, "the newer and longer line");
+    write_listing("two.rs", "the created line\n");
+    wait_for_text(&mut shell, &mut buffers, "the created line");
+    assert_eq!(shell.view(0).read_root_scroll(), 60);
+}
+
 #[test]
 fn created_page_appears_after_missing_link_and_deleted_page_stays() {
     let dir = TempDir::create("folder-appears");

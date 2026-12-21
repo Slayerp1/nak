@@ -1,20 +1,18 @@
 //! Polls files read from an opened folder for changes on disk by checking their modified time and length.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, Metadata};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-use nak_pack::pages::MENU_FILE_NAME;
-
-use super::{LocalSource, find_folder_file, strip_query};
+use super::{LocalSource, find_folder_file, is_menu_path};
 use crate::net::CallRequest;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum consecutive differing checks before reporting a continuously changing file, such as a growing log.
 const MAX_SETTLE_CHECKS: u32 = 5;
-const MAX_INSTANCE_FILES: usize = 256;
+const MAX_INSTANCE_FILES: usize = 512;
 
 /// Modified time and byte length of a file, or `None` when missing.
 type Stamp = Option<(Option<SystemTime>, u64)>;
@@ -33,7 +31,7 @@ impl FileWatch {
     }
 
     /// Registers the file for `request` or refreshes its stamp. Called before reading so a save during the read is not
-    /// missed. When full, the oldest picture is evicted first so a large gallery does not evict its page.
+    /// missed.
     pub(super) fn add(&mut self, source: &LocalSource, request: &CallRequest, is_picture: bool) {
         let Ok(path) = str::from_utf8(&request.path) else {
             return;
@@ -42,11 +40,9 @@ impl FileWatch {
             return;
         }
         let files = &mut self.instances.entry(request.instance).or_default().files;
+        // Keep the picture flag when opening a picture directly so Back still watches it for the original page.
+        let is_picture = is_picture || files.iter().any(|file| file.is_picture && file.path == path);
         files.retain(|file| file.path != path);
-        if files.len() >= MAX_INSTANCE_FILES {
-            let oldest = files.iter().position(|file| file.is_picture).unwrap_or(0);
-            files.remove(oldest);
-        }
         let mut file = WatchedFile {
             source: source.clone(),
             slug: request.slug.clone(),
@@ -59,7 +55,34 @@ impl FileWatch {
         };
         file.stamp = file.read_stamp();
         file.last_seen = file.stamp;
-        files.push(file);
+        push_file(files, file);
+    }
+
+    /// Watches `includes` for the page read by `request` using their pre-open metadata and drops the previous page.
+    /// The menu and pictures stay watched.
+    pub(super) fn follow_page(&mut self, request: &CallRequest, includes: Vec<(PathBuf, Option<Metadata>)>) {
+        let Some(WatchedInstance { files, .. }) = self.instances.get_mut(&request.instance) else {
+            return;
+        };
+        let is_page = |file: &WatchedFile| file.path.as_bytes() == &*request.path;
+        let Some(page) = files.iter().find(|file| is_page(file)).cloned() else {
+            return;
+        };
+        if !matches!(page.source, LocalSource::Pages { .. }) || is_menu_path(&page.path) {
+            return;
+        }
+        files.retain(|file| file.is_picture || is_page(file) || is_menu_path(&file.path));
+        for (disk_path, metadata) in includes {
+            let stamp = metadata.as_ref().map(to_stamp);
+            let include = WatchedFile {
+                is_picture: false,
+                disk_path: Some(disk_path),
+                stamp,
+                last_seen: stamp,
+                ..page.clone()
+            };
+            push_file(files, include);
+        }
     }
 
     pub(super) fn remove(&mut self, instance: u64) {
@@ -98,7 +121,10 @@ impl FileWatch {
                 file.settle_checks = 0;
                 if file.stamp != seen {
                     file.stamp = seen;
-                    changed.entry(instance).or_default().push(file.path.clone());
+                    let paths = changed.entry(instance).or_default();
+                    if !paths.contains(&file.path) {
+                        paths.push(file.path.clone());
+                    }
                 }
             }
         }
@@ -114,7 +140,9 @@ struct WatchedInstance {
     files: Vec<WatchedFile>,
 }
 
+/// Included files carry the request path of the page that pulled them in.
 #[rustfmt::skip]
+#[derive(Clone)]
 struct WatchedFile {
     source        : LocalSource,
     slug          : String,
@@ -133,8 +161,7 @@ impl WatchedFile {
         if self.disk_path.is_none() {
             self.disk_path = self.find_file();
         }
-        let metadata = fs::metadata(self.disk_path.as_ref()?).ok()?;
-        Some((metadata.modified().ok(), metadata.len()))
+        fs::metadata(self.disk_path.as_ref()?).ok().as_ref().map(to_stamp)
     }
 
     fn find_file(&self) -> Option<PathBuf> {
@@ -142,10 +169,23 @@ impl WatchedFile {
             LocalSource::Pages {
                 folder,
                 generates_menu: true,
-            } if strip_query(&self.path).strip_prefix('/') == Some(MENU_FILE_NAME) => Some(folder.to_path_buf()),
+            } if is_menu_path(&self.path) => Some(folder.to_path_buf()),
             _ => None,
         })
     }
+}
+
+/// Appends `file` as the newest entry, evicting the oldest picture first so a large gallery does not drop its page.
+fn push_file(files: &mut Vec<WatchedFile>, file: WatchedFile) {
+    if files.len() >= MAX_INSTANCE_FILES {
+        let oldest = files.iter().position(|file| file.is_picture).unwrap_or(0);
+        files.remove(oldest);
+    }
+    files.push(file);
+}
+
+fn to_stamp(metadata: &Metadata) -> (Option<SystemTime>, u64) {
+    (metadata.modified().ok(), metadata.len())
 }
 
 #[cfg(test)]

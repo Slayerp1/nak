@@ -143,6 +143,38 @@ fn a_folder_opens_its_book_its_pages_or_its_apps() {
     assert!(list.contains("Hello") && list.contains("Notes"), "{list}");
 }
 
+// Catches a book folder failing to open its pages or leaving includes unexpanded from the book root, src, or a single
+// chapter.
+#[test]
+fn book_expands_includes_from_root_src_and_chapter() {
+    let folder = TestFolder::create("documents-book");
+    let listing = "/* ANCHOR: start */\nlet a = 1;\n/* ANCHOR_END: start */\nlet b = 2;\n";
+    for (name, toml, src) in [
+        ("book", "", "src"),
+        ("other", "[book]\nsrc = \"chapters\"\n", "chapters"),
+    ] {
+        let book = folder.path.join(name);
+        fs::create_dir_all(book.join(src)).unwrap();
+        fs::write(book.join("book.toml"), toml).unwrap();
+        fs::write(book.join("main.rs"), listing).unwrap();
+        fs::write(book.join("README.md"), "the root").unwrap();
+        fs::write(book.join(src).join("SUMMARY.md"), "- [One](one.md)\n").unwrap();
+        let page = "the page\n\n```rust\n{{#include ../main.rs:start}}\n```\n";
+        fs::write(book.join(src).join("one.md"), page).unwrap();
+    }
+    for address in ["book", "book/src", "book/src/one.md", "other"] {
+        let Some(page) = folder.draw(address) else {
+            return;
+        };
+        let text = page.unwrap().text;
+        assert!(
+            text.contains("the page") && text.contains("let a = 1;"),
+            "{address} {text}"
+        );
+        assert!(!text.contains("let b") && !text.contains("{{#"), "{address} {text}");
+    }
+}
+
 // Catches a file that does not show and gives no reason or another one, and one that does not show after it is put right
 #[test]
 fn a_file_that_does_not_show_names_its_reason_and_shows_once_it_is_put_right() {

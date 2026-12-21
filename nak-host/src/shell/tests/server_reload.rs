@@ -5,7 +5,7 @@ use nak_pack::asset_index::build_folder_index;
 
 use super::*;
 
-const APP_WAIT: Duration = Duration::from_secs(20);
+const APP_WAIT: Duration = LOAD_WAIT;
 const POLL_WAIT: Duration = Duration::from_millis(5);
 
 // Catches a failure page for a reload of the server that falls between the image of an app and its asset index, with a

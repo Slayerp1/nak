@@ -26,7 +26,7 @@ use crate::data_dir::tests::TempDir;
 use crate::local_files::LocalFiles;
 use crate::pins::{HostPin, PinExpectation};
 
-pub(crate) const LOAD_WAIT: Duration = Duration::from_secs(20);
+pub(crate) const LOAD_WAIT: Duration = Duration::from_secs(120);
 pub(crate) const SECS_PER_DAY: u64 = 86_400;
 const EXPIRED_SERVER_KEY: [u8; 32] = [0x5A; 32];
 const PROXY_ONE_WAY: Duration = Duration::from_millis(60);

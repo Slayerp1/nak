@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
-const PAGE_WAIT: Duration = Duration::from_secs(20);
+const PAGE_WAIT: Duration = LOAD_WAIT;
 const POLL_WAIT: Duration = Duration::from_millis(5);
 const ROUTE_RTT_US: u64 = 70_500;
 const LONG_RTT_US: u64 = 300_000;

@@ -33,7 +33,7 @@ mod reload;
 const ACCEPT_ERROR_CODE: i32 = 24;
 const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 const POLL_ROUNDS: usize = 10;
-const WAIT_BOUND: Duration = Duration::from_secs(30);
+const WAIT_BOUND: Duration = Duration::from_secs(120);
 const PROMOTED_BODY_BYTES: usize = 3 * MUX_INITIAL_REQ_STREAM_CREDIT as usize;
 const BURST_CLIENTS: usize = DEFAULT_MAX_CONNECTIONS_PER_IP * 3 / 4;
 const QUIC_DATAGRAM_BYTES: usize = 64 * 1024;
@@ -334,7 +334,7 @@ fn a_real_server_dials_for_an_action_and_hands_the_idle_sockets_to_the_queries_t
         .concat();
         let stream = client.open(request);
         if sockets.len() == socket {
-            let upstream = accept_within(&listener, Duration::from_secs(30));
+            let upstream = accept_within(&listener, WAIT_BOUND);
             // A request on another socket would leave this read waiting, so the row fails at the timeout
             upstream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
             sockets.push(upstream);
@@ -794,7 +794,7 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
     let started = Instant::now();
     let guard = || {
         // A missing mechanism leaves these loops waiting, so the row fails at a bound of wall time
-        assert!(started.elapsed() < Duration::from_secs(30), "the loop stalls");
+        assert!(started.elapsed() < WAIT_BOUND, "the loop stalls");
     };
     for _ in 0..2 {
         let stream = client

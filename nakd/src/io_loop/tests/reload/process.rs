@@ -151,7 +151,8 @@ impl NakdProcess {
     }
 
     fn send_signal(&self, signal: &str) -> bool {
-        (Command::new("kill").args([signal, &self.pid]).status()).is_ok_and(|status| status.success())
+        let line = format!("kill {signal} {}", self.pid);
+        (Command::new("sh").args(["-c", &line]).status()).is_ok_and(|status| status.success())
     }
 
     fn holds_deleted_file(&self) -> bool {

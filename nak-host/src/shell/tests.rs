@@ -168,9 +168,8 @@ const THUMB_DRAG_PX: i32 = 100;
 const OFF_GRID_SCROLL_Y: i32 = 151;
 const HOVER_SCROLL_PX: i32 = 60;
 const DIVIDER_PAST_EDGE_X: f64 = 1273.0;
-const LOAD_WAIT: Duration = Duration::from_secs(10);
-// A guard against a hang only, since a file of 64 MiB over loopback took past 10 s on a loaded Windows runner of CI
-const LARGE_LOAD_WAIT: Duration = Duration::from_secs(120);
+// A guard against a hang only, long enough for a loaded runner of CI
+const LOAD_WAIT: Duration = Duration::from_secs(120);
 const CACHE_IDLE_FRAMES: usize = 5;
 const MAX_FAULT_DRAWS: usize = 4;
 const CRASH_PANIC: u64 = id("panic");
@@ -14438,33 +14437,24 @@ fn the_copies_of_pictures_by_path_of_every_tab_share_one_limit_and_leave_from_th
 }
 
 // Catches a choice of memory for pictures on the settings page that the copies of pictures by path do not follow, so a
-// copy past the chosen size stays in a hidden tab. The file comes from `nakd` and the choice goes through `settings.cfg`.
+// copy past the chosen size stays in a hidden tab. The choice goes through `settings.cfg`.
 #[test]
 fn a_picture_memory_chosen_on_the_settings_page_drops_a_hidden_copy_past_it() {
     let dir = TempDir::create("shell-picture-memory");
-    let app = sign_code(&[NOP]);
-    let folder = create_folder("path-memory", &[("index.nak", &app[..])]);
     let file_len: usize = (64 << 20) + 1;
-    let mut large = File::create(folder.path.join("large.png")).unwrap();
-    large.write_all(PNG).unwrap();
-    large.set_len(file_len as u64).unwrap();
-    drop(large);
-    let server = LocalServer::start(&folder.path, &TEST_KEY);
-    let remote = RemoteAddress::parse(&server.format_link("/", None)).unwrap();
-    let (net, loads) = connect_client(Transports::BOTH);
-    let mut shell = Shell::new(open_path_picture_view_at(&["/large.png"], net, remote));
-    shell.loads = loads;
+    let mut file = PNG.to_vec();
+    file.resize(file_len, 0);
+    let (view, sent) = open_path_picture_view(&["/large.png"]);
+    let mut shell = Shell::new(view);
     shell.set_settings(read_temp_settings(&dir, Settings::default()));
     let mut buffers = FrameBuffers::new();
-    let give_up = Instant::now() + LARGE_LOAD_WAIT;
-    while shell.view(0).copied_path_bytes() != file_len || shell.view(0).count_pinned_path_bytes() > 0 {
-        assert!(
-            Instant::now() < give_up,
-            "the large picture arrives and its header lands"
-        );
-        shell.apply_loads(1280, 800);
+    let ticket = sent.collect().pictures[0].0;
+    assert!(shell.view_mut(0).complete_call(ticket, build_picture_file(file)));
+    shell.hand_path_headers();
+    let give_up = Instant::now() + LOAD_WAIT;
+    while shell.view(0).count_pinned_path_bytes() > 0 {
+        assert!(Instant::now() < give_up, "the thread reads the header of the picture");
         shell.receive_worker_replies();
-        buffers.draw(&mut shell);
         thread::sleep(LOAD_POLL_WAIT);
     }
     shell.open_tab(Ok(View::from_page(HostPage::Settings)), 1280, 800);

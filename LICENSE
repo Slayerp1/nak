@@ -2,7 +2,7 @@ NAK is under two licenses, with the full texts in licenses/.
 
 nak-host, which builds the nak program, is under the Mozilla Public License 2.0 (licenses/MPL-2.0).
 
-nak-abi, nak-ui, nak-sdk, nak-pack, nak-transport and nakd are under the MIT license or the Apache License 2.0, at your option (licenses/MIT and licenses/Apache-2.0).
+nak-abi, nak-ui, nak-markdown, nak-sdk, nak-pack, nak-transport and nakd are under the MIT license or the Apache License 2.0, at your option (licenses/MIT and licenses/Apache-2.0).
 
 The example apps in guests/ and guests-fullstack/ are under the MIT No Attribution license (licenses/MIT-0), so code copied from them needs no notice.
 

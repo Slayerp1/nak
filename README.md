@@ -76,13 +76,14 @@ See [Memory Layout](https://github.com/nak-labs/nak/blob/main/docs/01-first-app.
 | [`nak-pack`](https://github.com/nak-labs/nak/tree/main/nak-pack) | CLI tool for generating/rotating signing keys, signing server delegations, and building/packing `.nak` files. |
 | [`nak-sdk`](https://github.com/nak-labs/nak/tree/main/nak-sdk) | Rust `#![no_std]` SDK for `.nak` apps (`nak_main!`, state, Frame Arena & `.heap`, origin requests, routing). |
 | [`nak-ui`](https://github.com/nak-labs/nak/tree/main/nak-ui) | Immediate-mode UI builder and widgets shared by apps and the client shell. |
+| [`nak-markdown`](https://github.com/nak-labs/nak/tree/main/nak-markdown) | `#![no_std]` Markdown parser, HTML tokenizer, link resolver, and `nak-ui` renderer shared by `nak-pack`, the embedded viewer, and `nak-host`. |
 | [`nak-abi`](https://github.com/nak-labs/nak/tree/main/nak-abi) | Shared binary format, `nak/1` wire contract, and delegation types. |
 | [`guests`](https://github.com/nak-labs/nak/tree/main/guests) | Example `.nak` apps in Rust and C, plus `doom`. |
 | [`guests-fullstack`](https://github.com/nak-labs/nak/tree/main/guests-fullstack) | Full-stack networked apps with server backends ([`studio`](https://github.com/nak-labs/nak/tree/main/guests-fullstack/studio) and [`gallery`](https://github.com/nak-labs/nak/tree/main/guests-fullstack/gallery)). |
 
 ## License
 
-See [LICENSE](https://github.com/nak-labs/nak/blob/main/LICENSE): `nak-host` is under **MPL-2.0**, `nak-abi`, `nak-ui`, `nak-sdk`, `nak-pack`, `nak-transport`, and `nakd` are under **MIT OR Apache-2.0**, and example apps in `guests/` and `guests-fullstack/` are under **MIT-0** (with `doom.nak` under GPL-2.0 and embedded fonts under OFL-1.1).
+See [LICENSE](https://github.com/nak-labs/nak/blob/main/LICENSE): `nak-host` is under **MPL-2.0**, `nak-abi`, `nak-ui`, `nak-markdown`, `nak-sdk`, `nak-pack`, `nak-transport`, and `nakd` are under **MIT OR Apache-2.0**, and example apps in `guests/` and `guests-fullstack/` are under **MIT-0** (with `doom.nak` under GPL-2.0 and embedded fonts under OFL-1.1).
 
 ## Acknowledgements
 

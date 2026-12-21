@@ -39,13 +39,14 @@ impl Drop for TempFolder {
 
 #[test]
 fn a_site_refuses_what_it_cannot_hold_and_an_elf_the_flags_of_a_site() {
-    let files: [(&str, &[u8]); 8] = [
+    let files: [(&str, &[u8]); 9] = [
         ("a.md", b"page"),
         ("SUMMARY.md", b"- [A](a.md)"),
         ("app.elf", b"elf"),
         ("app/Cargo.toml", b""),
         ("app/README.md", b"page"),
         ("book/book.toml", b""),
+        ("away/book.toml", b"[book]\nsrc = \"..\""),
         ("key/a.md", b"[k](k.txt)"),
         ("key/k.txt", &SEED),
     ];
@@ -71,7 +72,14 @@ fn a_site_refuses_what_it_cannot_hold_and_an_elf_the_flags_of_a_site() {
         (pack("SUMMARY.md"), "pass the folder"),
         (pack("missing.md"), "missing.md does not exist"),
         (pack("app"), "nak-pack build"),
-        (pack("book"), "/src"),
+        (
+            pack("book"),
+            "whose src is not a directory inside it containing SUMMARY.md",
+        ),
+        (
+            pack("away"),
+            "whose src is not a directory inside it containing SUMMARY.md",
+        ),
         (pack("key"), "/k.txt holds the bytes of the publisher key"),
     ];
     for (pack, reason) in rows {
@@ -130,7 +138,8 @@ fn each_link_that_the_pack_does_not_follow_gives_its_line_and_its_reason() {
     assert!(report.contains("named site, 2 pages and 1 file"), "{report}");
 }
 
-// Covers title sanitization, `--name` app_id parity, backend `/` home omission, and stale `.sym`/`.nakidx` removal.
+// Covers title sanitization, a title from an included heading, `--name` app_id parity, backend `/` home omission, and
+// stale `.sym`/`.nakidx` removal.
 #[test]
 fn the_name_the_title_and_the_home_come_from_the_flags_the_stem_and_the_pages() {
     let heading = format!(
@@ -138,7 +147,7 @@ fn the_name_the_title_and_the_home_come_from_the_flags_the_stem_and_the_pages() 
         "é".repeat(100)
     );
     let deep = format!("plain/{}a.md", "d/".repeat(40));
-    let files: [(&str, &[u8]); 7] = [
+    let files: [(&str, &[u8]); 11] = [
         ("a.md", heading.as_bytes()),
         ("b.md", b"# a\xFF title"),
         ("app/b.md", b"# B"),
@@ -146,6 +155,10 @@ fn the_name_the_title_and_the_home_come_from_the_flags_the_stem_and_the_pages() 
         ("app/guide/index.md", b"# Guide"),
         ("plain/index.md", b"# Plain"),
         (&deep, b"# Deep"),
+        ("book/book.toml", b""),
+        ("book/title.md", b"# Included"),
+        ("book/src/SUMMARY.md", b"- [A](a.md)"),
+        ("book/src/a.md", b"{{#include ../title.md}}"),
     ];
     let folder = TempFolder::create("site-title", &files);
     for name in ["site.sym", "site.nakidx"] {
@@ -191,6 +204,7 @@ fn the_name_the_title_and_the_home_come_from_the_flags_the_stem_and_the_pages() 
         let packed = read(&folder.pack("app", "wiki.nak"));
         assert_eq!((&*packed.0, packed.3), (title, has_home), "{menu}");
     }
+    assert_eq!(read(&folder.pack("book", "book.nak")).0, "Included");
     let plain = folder.pack("plain", "wiki.nak");
     let packed = read(&plain);
     assert_eq!((&*packed.0, packed.3), ("Plain", true));

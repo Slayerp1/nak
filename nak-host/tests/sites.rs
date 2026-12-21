@@ -58,14 +58,39 @@ impl Drop for Nakd {
     }
 }
 
-// Verifies disk/network parity, Unicode/spaced asset paths, backend query rendering, and version upgrades.
+// Verifies disk/network parity, Unicode/spaced asset paths, backend query rendering, version upgrades, mdBook
+// include slicing, and warning line numbers.
 #[test]
 fn packed_pages_open_from_the_disk_and_from_a_server_beside_a_backend() {
     let folder = TestFolder::create("site");
-    let pages = folder.path.join("pages");
+    let book = folder.path.join("book");
+    let pages = book.join("src");
     fs::create_dir_all(pages.join("guide")).unwrap();
     let summary = "- [Home](guide/home.md)\n- [Greek](<Ελληνική σελίδα.md>)\n";
-    let home = "# Home\n\nthe home ![a picture](<../my picture.webp>)\n\n[nested](nested.md)\n";
+    let home = "\
+# Home
+
+the home ![a picture](<../my picture.webp>)
+
+```
+{{#include ../../main.rs:shown}}
+```
+
+{{#include ../../note.md}}
+
+{{#include ../../gone.rs}}
+
+[nested](nested.md) [gone](gone.md)
+";
+    let listing = "/* ANCHOR: shown */\nlet one = 1;\nlet two = 2;\n/* ANCHOR_END: shown */\nlet hidden = 3;\n";
+    for (name, text) in [
+        ("book.toml", ""),
+        ("SUMMARY.md", "- [Other](other.md)\n"),
+        ("main.rs", listing),
+        ("note.md", "a note\n[lost](lost.md)\n"),
+    ] {
+        fs::write(book.join(name), text).unwrap();
+    }
     for (name, text) in [
         ("SUMMARY.md", summary),
         ("guide/home.md", home),
@@ -95,13 +120,28 @@ fn packed_pages_open_from_the_disk_and_from_a_server_beside_a_backend() {
     let pack = |flags: &[&str]| {
         let output = Command::new(find_binary("nak-pack"))
             .current_dir(&folder.path)
-            .args(["pack", "pages", "--key", "publisher.key", "--out", "site.nak"])
+            .args(["pack", "book", "--key", "publisher.key", "--out", "site.nak"])
             .args(flags)
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
     };
-    pack(&["--app-version", "1", "--name", "site"]);
+    let report = pack(&["--app-version", "1", "--name", "site"]);
+    let warnings: Vec<&str> = (report.lines().filter(|line| line.starts_with("warning: ")))
+        .filter_map(|line| Some(line.split_once("guide/home.md")?.1))
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            ":11: `../../gone.rs` is missing or not allowed",
+            ":9: lost.md does not exist",
+            ":13: gone.md does not exist"
+        ]
+    );
+    let packed = fs::read(folder.path.join("site.nak")).unwrap();
+    let holds = |text: &str| packed.windows(text.len()).any(|bytes| bytes == text.as_bytes());
+    assert!(holds("let two = 2;") && !holds("let hidden"));
 
     let router = Router::new().query("/posts", |request: &Request| {
         let page = request.query_param("page").unwrap_or_default();
@@ -117,7 +157,10 @@ fn packed_pages_open_from_the_disk_and_from_a_server_beside_a_backend() {
     let disk = disk.unwrap();
     let served = draw(&format!("/?{}", nakd.key)).unwrap().unwrap();
     assert!(
-        disk.text.contains("the home") && !disk.text.contains("a picture"),
+        ["the home", "let one = 1;", "a note"]
+            .iter()
+            .all(|text| disk.text.contains(text))
+            && !disk.text.contains("a picture"),
         "{}",
         disk.text
     );

@@ -34,14 +34,15 @@ Exact method signatures, flags, and ABI structs live in the Rust API documentati
 `nak-pack pack` turns a folder of pages, or one Markdown file, into a signed `.nak` file that holds the viewer, the pages, and every file they link to.
 
 ```bash
-nak-pack pack my-book/src --key publisher.key --out my-book.nak
+nak-pack pack my-book --key publisher.key --out my-book.nak
 nak-pack pack README.md --key publisher.key --out my-project.nak --title "My Project"
 ```
 
 The file opens with a double click, and `nakd` serves it from its folder at `nak://<host>/my-book`.
 
-- **Pages:** a folder with `SUMMARY.md` packs the pages it lists, and any other folder packs all of its Markdown files. A single file packs itself and builds a menu from the pages its links reach. In all cases, every linked page and file inside the folder is included.
-- **Left out:** links above the folder, names that start with a dot, keys, and apps. The command prints a warning with the file and line number for each link it could not follow.
+- **Pages:** a folder with `SUMMARY.md` packs the pages it lists, and any other folder packs all of its Markdown files. An mdBook root packs its `src` directory. A single file packs itself and builds a menu from the pages its links reach. In all cases, every linked page and file inside the folder is included.
+- **Includes:** `{{#include}}` and `{{#rustdoc_include}}` directives are expanded into the packed pages. The included source files stay out of the site.
+- **Left out:** links above the folder, names that start with a dot, keys, and apps. The command prints a warning with the file and line number for each link it could not follow and each include it could not expand.
 - **Home:** the first page of the menu opens at `/`.
 - **Links:** a link to a folder opens its `index.md` or `README.md`, and a link without an extension opens the `.md` file of that name first.
 - **Identity:** the site name comes from `--name` or the `--out` file name without `.nak`. Keep it the same across updates, and give each site under one key a distinct name (clients treat two sites with the same key and name as versions of one site). The version defaults to the current Unix time in seconds, and `--app-version <n>` fixes it for reproducible builds.

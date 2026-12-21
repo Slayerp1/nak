@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::iter;
+use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +18,7 @@ use nak_markdown::html::{Name, Token, decode, read_tokens};
 use nak_markdown::links::{find_page_path, write_target};
 use nak_markdown::markdown::{OPTIONS, skip_front_matter};
 use nak_pack::asset_index::index_assets;
+use nak_pack::includes::{expand_includes, find_book_src};
 use nak_pack::pages::{
     MAX_PAGES, MENU_FILE_NAME, OMITTED_PAGES_ROW, build_menu, build_page_list, is_document_path, read_document_title,
 };
@@ -37,16 +39,15 @@ pub(crate) fn is_site(input: &Path) -> bool {
 }
 
 pub(crate) fn write_site(pack: &Pack) -> Result<String, String> {
-    let input = &pack.input;
     for (flag, is_given) in [("--assets", pack.assets.is_some()), ("--one-file", pack.is_one_file)] {
         if is_given {
-            let shown = input.display();
+            let shown = pack.input.display();
             return Err(format!(
                 "{shown}: a site already packs its assets into one file and does not take {flag}"
             ));
         }
     }
-    refuse_wrong_input(input)?;
+    let input = &find_site_input(&pack.input)?;
     check_out_path(&pack.out, true)?;
     let stem = pack.out.file_stem().and_then(OsStr::to_str);
     let name = (pack.name.as_deref())
@@ -67,7 +68,7 @@ pub(crate) fn write_site(pack: &Pack) -> Result<String, String> {
     refuse_key_bytes(&index, &pack.key, &input.display().to_string())?;
 
     let title = (pack.title.clone())
-        .or_else(|| clean_title(&read_document_title(site.home.as_ref()?)?))
+        .or_else(|| clean_title(&read_document_title(site.open_file(site.home.as_ref()?).ok()?)?))
         .or_else(|| clean_title(name));
     let options = PackOptions {
         title: title.as_deref(),
@@ -122,6 +123,8 @@ struct Site {
     pages    : Vec<(String, PathBuf)>,
     /// First page of the menu, which is at `/` only when its relative links resolve the same from there.
     home     : Option<PathBuf>,
+    /// Expanded text for each page whose includes changed, keyed by disk path.
+    expanded : BTreeMap<PathBuf, String>,
     /// Generated menu when the folder has no `SUMMARY.md`.
     menu     : Option<String>,
     warnings : Vec<String>,
@@ -146,6 +149,7 @@ impl Site {
             files: BTreeMap::new(),
             pages: Vec::new(),
             home: None,
+            expanded: BTreeMap::new(),
             menu: None,
             warnings: Vec::new(),
             is_full: false,
@@ -170,7 +174,7 @@ impl Site {
                 }
                 None => build_menu(&site.root),
             };
-            site.follow_links(MENU_ROUTE, &menu);
+            site.follow_links(MENU_ROUTE, &menu, &[]);
             site.walk_pages();
             menu
         };
@@ -199,10 +203,7 @@ impl Site {
 
     fn open(&self, route: &str) -> (&Path, io::Result<Box<dyn Read + '_>>) {
         match (&self.menu, self.files.get(route)) {
-            (_, Some(path)) => {
-                let file = open_regular_file(path);
-                (path, file.map(|(file, _)| -> Box<dyn Read> { Box::new(file) }))
-            }
+            (_, Some(path)) => (path, self.open_file(path)),
             (menu, None) => (
                 Path::new(MENU_FILE_NAME),
                 Ok(Box::new(menu.as_deref().unwrap_or_default().as_bytes())),
@@ -210,11 +211,26 @@ impl Site {
         }
     }
 
+    fn open_file(&self, path: &Path) -> io::Result<Box<dyn Read + '_>> {
+        match self.expanded.get(path) {
+            Some(text) => Ok(Box::new(text.as_bytes())),
+            None => Ok(Box::new(open_regular_file(path)?.0)),
+        }
+    }
+
     fn walk_pages(&mut self) {
         let mut at = 0;
         while let Some((route, file)) = self.pages.get(at).cloned() {
             let source = self.read_source(&route, &file);
-            self.follow_links(&route, &source);
+            if let Some(page) = expand_includes(&file, &source) {
+                let shown = self.show_path(&route);
+                let failures = page.failures.iter();
+                (self.warnings).extend(failures.map(|(line, reason)| format!("{shown}:{line}: {reason}")));
+                self.follow_links(&route, &page.text, &page.ranges);
+                self.expanded.insert(file, page.text);
+            } else {
+                self.follow_links(&route, &source, &[]);
+            }
             at += 1;
         }
     }
@@ -229,7 +245,7 @@ impl Site {
         source.strip_prefix('\u{FEFF}').map(str::to_owned).unwrap_or(source)
     }
 
-    fn follow_links(&mut self, page: &str, source: &str) {
+    fn follow_links(&mut self, page: &str, source: &str, includes: &[(RangeInclusive<usize>, usize)]) {
         for link in find_links(source) {
             let path = resolve_target(page, &link.target);
             let is_elsewhere = |path: &str| !path.starts_with('/') || path == HOME_ROUTE;
@@ -243,7 +259,8 @@ impl Site {
             }
             let shown = self.show_path(page);
             let reason = self.explain_miss(&link.target, path.as_deref());
-            self.warnings.push(format!("{shown}:{}: {reason}", link.line));
+            let line = find_source_line(link.line, includes);
+            self.warnings.push(format!("{shown}:{line}: {reason}"));
         }
     }
 
@@ -417,6 +434,14 @@ fn count_lines(text: &str, first_line: usize) -> impl FnMut(usize) -> usize {
     }
 }
 
+// Includes only add lines, so a line after a range keeps the same offset from its end as in the source file.
+fn find_source_line(line: usize, includes: &[(RangeInclusive<usize>, usize)]) -> usize {
+    match includes.iter().rfind(|(lines, _)| *lines.start() <= line) {
+        Some((lines, include_line)) => include_line + line.saturating_sub(*lines.end()),
+        None => line,
+    }
+}
+
 fn find_other_case(root: &Path, relative: &Path) -> Option<String> {
     let mut folder = root.to_owned();
     let mut held = Vec::new();
@@ -437,7 +462,7 @@ fn find_other_case(root: &Path, relative: &Path) -> Option<String> {
     (Path::new(&held) != relative).then_some(held)
 }
 
-fn refuse_wrong_input(input: &Path) -> Result<(), String> {
+fn find_site_input(input: &Path) -> Result<PathBuf, String> {
     let shown = input.display();
     if input.is_file() && input.file_name() == Some(OsStr::new(MENU_FILE_NAME)) {
         return Err(format!(
@@ -445,20 +470,20 @@ fn refuse_wrong_input(input: &Path) -> Result<(), String> {
         ));
     }
     let holds = |name: &str| input.join(name).is_file();
-    if holds(MENU_FILE_NAME) {
-        return Ok(());
-    }
     if holds("book.toml") {
-        return Err(format!(
-            "{shown} is an mdBook project with pages in src, run nak-pack pack {shown}/src"
-        ));
+        return find_book_src(input).ok_or_else(|| {
+            format!("{shown} is an mdBook project whose src is not a directory inside it containing SUMMARY.md")
+        });
+    }
+    if holds(MENU_FILE_NAME) {
+        return Ok(input.to_owned());
     }
     if holds("Cargo.toml") && !holds("index.md") {
         return Err(format!(
             "{shown} is a Cargo project, so run nak-pack build {shown} for its app or nak-pack pack {shown}/README.md for its pages"
         ));
     }
-    Ok(())
+    Ok(input.to_owned())
 }
 
 fn clean_title(text: &str) -> Option<String> {

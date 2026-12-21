@@ -3,7 +3,7 @@
 ### Added
 
 - **Restart** button on `about:updates` after an update, which starts the new version with the same options and closes the tabs of that window
-- **mdBook includes** in local pages, expanding `{{#include}}` and `{{#rustdoc_include}}` directives with live reload on save, and opening a book's `src` directory directly with `nak my-book`
+- **mdBook includes** in local pages and packed sites, expanding `{{#include}}` and `{{#rustdoc_include}}` directives (with live reload on save for local pages) and opening or packing a book's `src` directory directly with `nak my-book` and `nak-pack pack my-book`
 - **Live catalog reload in `nakd`** via Enter in its terminal, `SIGHUP` on Linux and macOS, or `Server::reload_catalog`, serving updated `.nak` files without dropping open connections
 - **Timestamps and severities in `nakd` logs**, with UTC timestamps, systemd journal priority prefixes (`journalctl -u nakd -p warning`), and separate failure warnings per route, static file, and upstream
 - **Static file warnings in `nakd`** when a served file or folder lacks permission, fails to open or read, or shrinks while being served

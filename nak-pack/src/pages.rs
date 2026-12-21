@@ -134,9 +134,9 @@ pub fn build_page_list(files: &[(String, PathBuf)]) -> String {
     writer.finish()
 }
 
-/// Reads the first heading of the Markdown file at `path` as plain text.
-pub fn read_document_title(path: &Path) -> Option<String> {
-    find_page_title(&read_page_head(path).0).map(|title| strip_marks(&title))
+/// Reads the first heading from a Markdown reader as plain text.
+pub fn read_document_title(page: impl Read) -> Option<String> {
+    find_page_title(&read_page_head(page)).map(|title| strip_marks(&title))
 }
 
 /// Returns whether `path` ends with an extension in [`DOCUMENT_EXTENSIONS`] (case-insensitive).
@@ -213,7 +213,9 @@ fn find_page_title(text: &str) -> Option<String> {
 }
 
 fn read_page(route: &str, path: &Path) -> FolderPage {
-    let (head, size) = read_page_head(path);
+    let opened = open_regular_file(path).ok();
+    let size = opened.as_ref().map_or(0, |(_, metadata)| metadata.len());
+    let head = opened.map(|(file, _)| read_page_head(file)).unwrap_or_default();
     let path = route.trim_start_matches('/').to_owned();
     let title = find_page_title(&head).unwrap_or_else(|| {
         let name = decode_file_name(&path);
@@ -222,19 +224,15 @@ fn read_page(route: &str, path: &Path) -> FolderPage {
     FolderPage { path, title, size }
 }
 
-fn read_page_head(path: &Path) -> (String, u64) {
+fn read_page_head(page: impl Read) -> String {
     let mut head = Vec::new();
-    let mut size = 0;
-    if let Ok((opened, metadata)) = open_regular_file(path) {
-        size = metadata.len();
-        let _ = opened.take(TITLE_SCAN_BYTES).read_to_end(&mut head);
-    }
+    let _ = page.take(TITLE_SCAN_BYTES).read_to_end(&mut head);
     let text = match str::from_utf8(&head) {
         Ok(text) => text,
         Err(error) if error.error_len().is_none() => head.utf8_chunks().next().map_or("", |chunk| chunk.valid()),
         Err(_) => "",
     };
-    (text.trim_start_matches('\u{FEFF}').to_owned(), size)
+    text.trim_start_matches('\u{FEFF}').to_owned()
 }
 
 fn build_order_key(route: &str) -> Vec<(usize, String)> {

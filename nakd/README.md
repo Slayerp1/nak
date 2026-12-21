@@ -213,7 +213,7 @@ def serve_conn(conn):
         except (ConnectionResetError, BrokenPipeError):
             pass
 
-srv = socket.create_server(("127.0.0.1", 9001), reuse_address=True)
+srv = socket.create_server(("127.0.0.1", 9001))
 while True:
     conn, _ = srv.accept()
     threading.Thread(target=serve_conn, args=(conn,), daemon=True).start()

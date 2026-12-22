@@ -129,8 +129,8 @@ use nak_abi::icon;
 use nak_abi::queue::{OP_SCROLL_INTO_VIEW, SQE_SCROLL_START, Sqe};
 use nak_abi::wire::MAX_ROUTE_BYTES;
 
-pub use color::{__oklch_to_rgba, HEX_COLOR_BYTES, hex, rgb, rgba};
-use color::{parse_hex_color, write_hex_color};
+pub use color::{__oklch_to_rgba, HEX_COLOR_BYTES, calculate_contrast, hex, rgb, rgba};
+use color::{calculate_luminance, parse_hex_color, write_hex_color};
 pub use nak_abi::id::{ID_PLAIN_MASK, child_id};
 
 /// The font size of `Ui::badge`, in pixels.
@@ -299,6 +299,9 @@ const COMPONENT_PAINTS: usize = 6;
 // The gray of a switch that is off, `text_muted` at this alpha over `bg`, at rest and under the pointer
 const SWITCH_OFF_ALPHA: u8 = 0xAD;
 const SWITCH_OFF_HOVER_ALPHA: u8 = 0xD6;
+// Minimum WCAG 2 contrast ratios for non-text marks and small text, in hundredths.
+const MARK_CONTRAST: u32 = 300;
+const TEXT_CONTRAST: u32 = 450;
 const PAINT_FIELDS: u32 = EXT_PAINT_BG
     | EXT_PAINT_BORDER_COLOR
     | EXT_PAINT_TEXT_COLOR
@@ -5016,6 +5019,51 @@ impl Palette {
             Tone::Danger => self.danger,
         }
     }
+
+    /// Mixes `percent` (clamped to 100) of `text` into `color`, returning an opaque color.
+    /// Stepping toward `text` separates a fill from `bg`, `card`, and `surface` on both dark and light palettes,
+    /// for example `palette.toward_text(palette.card, 10)` for a box inside a card.
+    pub fn toward_text(&self, color: u32, percent: u8) -> u32 {
+        blend_opaque(color, self.text, (percent.min(100) as u32 * 255 / 100) as u8)
+    }
+
+    /// Returns `color` unchanged if its contrast against `fill` is at least 3:1, or blends it toward `text` just far
+    /// enough to reach 3:1 (stopping at `text`). Use this for lines, dots, icons, and chart marks outside the palette,
+    /// and [`Palette::readable_text_on`] for small text. Alpha bytes are ignored for contrast, and blended results are opaque.
+    ///
+    /// ```
+    /// # use nak_ui::{Palette, hex};
+    /// const YELLOW: u32 = hex("#FACC15");
+    /// assert_eq!(Palette::MOCHA.readable_on(YELLOW, Palette::MOCHA.card), YELLOW);
+    /// assert_eq!(Palette::LIGHT.readable_on(YELLOW, Palette::LIGHT.card), hex("#A98E1C"));
+    /// ```
+    pub fn readable_on(&self, color: u32, fill: u32) -> u32 {
+        self.move_to_contrast(color, fill, MARK_CONTRAST)
+    }
+
+    /// Same as [`Palette::readable_on`], with a minimum contrast of 4.5:1 for small text.
+    pub fn readable_text_on(&self, color: u32, fill: u32) -> u32 {
+        self.move_to_contrast(color, fill, TEXT_CONTRAST)
+    }
+
+    // Independent channel rounding in `blend_opaque` can dip luminance right after crossing `least`, so binary search
+    // can miss the first valid strength. `limit` encodes the `calculate_contrast` threshold without a division per step.
+    fn move_to_contrast(&self, color: u32, fill: u32, least: u32) -> u32 {
+        if calculate_contrast(color, fill) >= least {
+            return color;
+        }
+        let fill = calculate_luminance(fill);
+        let is_text_lighter = calculate_luminance(self.text) > fill;
+        let limit = if is_text_lighter {
+            fill / 100 * least
+        } else {
+            (fill / least + 1) * 100
+        };
+        (1..=u8::MAX)
+            .map(|strength| blend_opaque(color, self.text, strength))
+            .find(|&mix| (calculate_luminance(mix) >= limit) == is_text_lighter)
+            .unwrap_or(self.text)
+    }
 }
 
 /// Alignment within each ancestor scroll container for [`Ui::scroll_into_view`] and [`VirtualRows::scroll_to_row`].
@@ -6449,6 +6497,42 @@ mod tests {
         ui.button(id("button"), "Button", Variant::Primary);
         let [link, button, ..] = ui.sink.elements;
         assert_eq!([link.text_color, button.bg_color], [TWO_HUES.accent, TWO_HUES.primary]);
+    }
+
+    // Catches colors left below target contrast, moved farther toward `text` than needed, altered when already readable,
+    // swapped mark/text thresholds, or `toward_text` endpoints that miss `color` or `text`.
+    #[test]
+    fn a_color_moves_toward_the_text_only_as_far_as_its_contrast_on_the_fill_needs() {
+        let colors = [
+            "#FACC15", "#8B5CF6", "#5B21B6", "#FF0000", "#0000FF", "#777777", "#000000", "#FFFFFF",
+        ]
+        .map(hex);
+        for palette in [
+            Palette::SLATE,
+            Palette::MOCHA,
+            Palette::GRAY,
+            Palette::EMBER,
+            Palette::LIGHT,
+        ] {
+            for color in colors {
+                assert_eq!(palette.toward_text(color, 0), color);
+                assert_eq!(palette.toward_text(color, 100), palette.text);
+                for fill in [palette.bg, palette.card, palette.surface] {
+                    let marks = (palette.readable_on(color, fill), 300);
+                    let texts = (palette.readable_text_on(color, fill), 450);
+                    for (readable, least) in [marks, texts] {
+                        let is_short = |mix: &u32| calculate_contrast(*mix, fill) < least;
+                        let mut mixes = (0..=u8::MAX).map(|strength| blend_opaque(color, palette.text, strength));
+                        let expected = if is_short(&color) {
+                            mixes.find(|mix| !is_short(mix))
+                        } else {
+                            Some(color)
+                        };
+                        assert_eq!(Some(readable), expected, "{color:08X} on {fill:08X}");
+                    }
+                }
+            }
+        }
     }
 
     // Catches a frame that takes only a palette that lives as long as the program, which leaves a page of nak unable to

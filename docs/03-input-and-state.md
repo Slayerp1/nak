@@ -136,6 +136,31 @@ fn render(frame: &Frame, ui: &mut Ui) {
 }
 ```
 
+### Colors Outside the Palette
+
+Three methods on `Palette` produce colors that stay legible on both dark and light palettes:
+
+- `toward_text(color, percent)` mixes `percent` (clamped to `100`) of `text` into `color`, returning an opaque color. Use it for subtle steps such as a nested box inside a card.
+- `readable_on(color, fill)` keeps `color` unchanged if its contrast against `fill` is at least 3:1, and otherwise blends it toward `text` just far enough to reach 3:1. Use it for lines, dots, icons, and chart series.
+- `readable_text_on(color, fill)` works the same way with a 4.5:1 minimum for small text.
+
+```rust
+use nak_sdk::{Style, Ui, hex};
+
+const YELLOW: u32 = hex("#FACC15");
+
+fn write_legend(ui: &mut Ui) {
+    let palette = ui.palette;
+    let row = palette.toward_text(palette.card, 10);
+    ui.container(Style::new().row().center_cross().gap(8).pad(8).bg(row), |ui| {
+        ui.element(Style::new().w(12).h(12).radius(6).bg(palette.readable_on(YELLOW, row)));
+        ui.text(Style::new().text_color(palette.readable_text_on(YELLOW, row)), "Requests");
+    });
+}
+```
+
+Contrast checks ignore alpha bytes, and blended results are opaque.
+
 ### High Contrast
 
 `frame.uses_high_contrast()` returns the OS high-contrast setting. Check it before `uses_dark_mode()` so a high-contrast choice wins over the ordinary dark or light palette:

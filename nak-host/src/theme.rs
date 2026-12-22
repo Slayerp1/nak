@@ -4,7 +4,7 @@ use std::fmt::{self, Write};
 
 use nak_abi::event::ENV_DARK;
 use nak_abi::nak_file::is_forbidden_metadata_char;
-use nak_ui::{Palette, SELECTION_ALPHA, blend_opaque, with_alpha};
+use nak_ui::{Palette, SELECTION_ALPHA, blend_opaque, calculate_contrast, with_alpha};
 
 use crate::settings::{find_value, split_lines};
 
@@ -139,12 +139,12 @@ impl Theme {
             // A color with alpha shows mixed with the color under it, and so does `primary` with the page under it
             let draw = |color: u32, under: u32| blend_opaque(under, color, color as u8);
             let under = draw(colors[find_slot(on)?].1, self.palette.bg);
-            let ratio = calculate_contrast(draw(colors[slot].1, under), under);
+            let ratio = calculate_contrast(draw(colors[slot].1, under), under) as f32 / 100.0;
             (ratio < least).then_some(LowContrast {
                 slot,
                 key,
                 on,
-                ratio: (ratio * 100.0).floor() / 100.0,
+                ratio,
                 least,
                 is_refused: (key, on) == ("text", "bg") && ratio < MIN_TEXT_CONTRAST,
             })
@@ -245,7 +245,7 @@ pub fn parse_theme_file(id: &str, text: &str, kept: &mut Vec<&'static Theme>) ->
     };
     let mut theme = Theme::new("", "", false, Palette::GRAY);
     read_slots(&mut theme, true)?;
-    if calculate_contrast(theme.palette.text, theme.palette.bg) < MIN_TEXT_CONTRAST {
+    if calculate_contrast(theme.palette.text, theme.palette.bg) as f32 / 100.0 < MIN_TEXT_CONTRAST {
         return Err(format!("text contrast against bg is below {MIN_TEXT_CONTRAST} to 1"));
     }
     theme = Theme::new("", "", is_dark_fill(theme.palette.bg), theme.palette);
@@ -384,22 +384,6 @@ fn theme_slots(theme: &mut Theme) -> [(&'static str, &mut u32); THEME_SLOTS] {
         ("scrollbar",      scrollbar),
     ];
     slots
-}
-
-// WCAG 2 contrast ratio between two opaque colors (1 to 21)
-fn calculate_contrast(first: u32, second: u32) -> f32 {
-    let [first, second] = [first, second].map(|color| {
-        let [red, green, blue, _] = color.to_be_bytes().map(|channel| {
-            let level = f32::from(channel) / 255.0;
-            if level <= 0.04045 {
-                level / 12.92
-            } else {
-                ((level + 0.055) / 1.055).powf(2.4)
-            }
-        });
-        red * 0.2126 + green * 0.7152 + blue * 0.0722 + 0.05
-    });
-    first.max(second) / first.min(second)
 }
 
 fn parse_color(value: &str) -> Option<u32> {
@@ -551,7 +535,7 @@ pub(crate) mod tests {
             let fill = blend_opaque(theme.palette.surface, element.bg_color, element.bg_color as u8);
             let label = blend_opaque(fill, element.text_color, element.text_color as u8);
             let ratio = calculate_contrast(label, fill);
-            assert!(ratio >= 2.0, "{} {ratio}", theme.id);
+            assert!(ratio >= 200, "{} {ratio}", theme.id);
         }
     }
 

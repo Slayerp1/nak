@@ -4,6 +4,8 @@ const SERIES_TERMS: u32 = 24;
 const ROOT_STEPS: u32 = 64;
 const ROOT_TOLERANCE: f64 = 1e-15;
 const SRGB_LINEAR_END: f64 = 0.003_130_8;
+// Linear sRGB value for each 8-bit channel, scaled so 255 maps to u16::MAX.
+static LINEAR_LIGHT: [u16; 256] = build_linear_light();
 /// The bytes of the longest text of a hex field of `Ui::color_picker`, `#RRGGBBAA`.
 pub const HEX_COLOR_BYTES: usize = 9;
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
@@ -45,6 +47,13 @@ pub const fn hex(text: &str) -> u32 {
         6 => value << 8 | 0xFF,
         _ => value,
     }
+}
+
+/// WCAG 2 contrast ratio between two colors in hundredths (100 to 2100), truncated. Alpha bytes are ignored.
+#[doc(hidden)]
+pub fn calculate_contrast(first: u32, second: u32) -> u32 {
+    let [first, second] = [first, second].map(calculate_luminance);
+    first.max(second) / (first.min(second) / 100)
 }
 
 pub(crate) fn parse_hex_color(text: &str, rgba: u32, has_alpha: bool) -> Option<u32> {
@@ -115,6 +124,36 @@ pub const fn __oklch_to_rgba(lightness: f64, chroma: f64, hue: f64, alpha: f64) 
     )
 }
 
+// WCAG 2 relative luminance plus 0.05, scaled so 1.0 equals 10,000 * u16::MAX.
+pub(crate) fn calculate_luminance(rgba: u32) -> u32 {
+    let [red, green, blue, _] = rgba.to_be_bytes().map(|channel| {
+        #[expect(clippy::indexing_slicing, reason = "LINEAR_LIGHT holds a value for each u8")]
+        let light = LINEAR_LIGHT[channel as usize];
+        light as u32
+    });
+    2126 * red + 7152 * green + 722 * blue + 500 * u16::MAX as u32
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the loop condition keeps channel below light.len()"
+)]
+const fn build_linear_light() -> [u16; 256] {
+    let mut light = [0; 256];
+    let mut channel = 0;
+    while channel < light.len() {
+        let level = channel as f64 / 255.0;
+        let linear = if level <= 0.04045 {
+            level / 12.92
+        } else {
+            calculate_power(calculate_root((level + 0.055) / 1.055, 5), 12)
+        };
+        light[channel] = (linear * u16::MAX as f64 + 0.5) as u16;
+        channel += 1;
+    }
+    light
+}
+
 #[expect(
     clippy::panic,
     reason = "inside a const a panic fails the build of the guest with this text, and hex documents its panic"
@@ -177,17 +216,22 @@ const fn calculate_cube(value: f64) -> f64 {
     value * value * value
 }
 
-// 1 / 2.4 is the fifth power of the twelfth root, which Newton steps reach from 1 for every channel past the linear part
+// 1 / 2.4 is the fifth power of the twelfth root
 const fn to_srgb_byte(linear: f64) -> u8 {
     let linear = clamp_unit(linear);
     if linear <= SRGB_LINEAR_END {
         return to_byte(12.92 * linear);
     }
+    to_byte(1.055 * calculate_power(calculate_root(linear, 12), 5) - 0.055)
+}
+
+// Newton's method from 1.0 converges to the nth root for every channel above the linear toe.
+const fn calculate_root(value: f64, degree: u32) -> f64 {
     let mut root = 1.0;
     let mut step = 0;
     while step < ROOT_STEPS {
-        let power = calculate_power(root, 11);
-        let next = (11.0 * root + linear / power) / 12.0;
+        let power = calculate_power(root, degree - 1);
+        let next = ((degree - 1) as f64 * root + value / power) / degree as f64;
         let change = if next > root { next - root } else { root - next };
         root = next;
         if change < ROOT_TOLERANCE {
@@ -195,7 +239,7 @@ const fn to_srgb_byte(linear: f64) -> u8 {
         }
         step += 1;
     }
-    to_byte(1.055 * calculate_power(root, 5) - 0.055)
+    root
 }
 
 const fn calculate_power(base: f64, exponent: u32) -> f64 {
@@ -224,6 +268,8 @@ const fn to_byte(unit: f64) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     // Catches a form of the CSS hex syntax read with its digits in the wrong channel or with a short digit left unwidened
@@ -233,6 +279,43 @@ mod tests {
         assert_eq!(hex("#1e1e2e80"), rgba(0x1E, 0x1E, 0x2E, 0x80));
         assert_eq!(hex("#F80"), rgb(0xFF, 0x88, 0x00));
         assert_eq!(hex("#f808"), rgba(0xFF, 0x88, 0x00, 0x88));
+    }
+
+    // Catches wrong channel weights, a broken sRGB transfer curve, or table rounding past 0.01 against WCAG 2 floats.
+    #[test]
+    fn the_contrast_of_two_colors_is_the_one_of_wcag_to_a_hundredth() {
+        let calculate_expected = |first: u32, second: u32| {
+            let [first, second] = [first, second].map(|color| {
+                let [red, green, blue, _] = color.to_be_bytes().map(|channel| {
+                    let level = f64::from(channel) / 255.0;
+                    if level <= 0.04045 {
+                        level / 12.92
+                    } else {
+                        ((level + 0.055) / 1.055).powf(2.4)
+                    }
+                });
+                red * 0.2126 + green * 0.7152 + blue * 0.0722 + 0.05
+            });
+            first.max(second) / first.min(second) * 100.0
+        };
+        let grays = (0..=255).map(|level| rgb(level, level, level));
+        let colors = [
+            hex("#F00"),
+            hex("#0F0"),
+            hex("#00F"),
+            hex("#FACC15"),
+            hex("#5B21B6"),
+            hex("#1E1E2E"),
+        ];
+        for first in grays.chain(colors) {
+            for second in colors.into_iter().chain([hex("#000"), hex("#777"), hex("#FFF")]) {
+                let [got, expected] = [
+                    calculate_contrast(first, second),
+                    calculate_expected(first, second) as u32,
+                ];
+                assert!(got.abs_diff(expected) <= 1, "{first:08X} {second:08X} {got} {expected}");
+            }
+        }
     }
 
     // Catches digits read into the wrong channel, six digits that drop the alpha of the picker, another text read as

@@ -63,7 +63,7 @@ Attach `Style::watch_size_and_visibility()` or `Style::watch_scroll()` to an ele
 
 ## Colors, Palettes, and Dark Mode
 
-The theme picked in `about:settings` colors `nak` (its tabs, bars, built-in pages, and DevTools), while apps keep the colors they emit. **Theme for apps** below it overrides that: choosing `Same as nak` or a theme card recolors every app to match that theme.
+The theme picked in `about:settings` colors `nak` (its tabs, bars, built-in pages, and DevTools), while apps keep the colors they emit. **Theme for apps** below it overrides that: choosing `Same as nak` or a card under `Another theme` recolors every app to match that theme.
 
 `nak` translates the colors of each finished frame, so apps need no code changes. An app that calls [`frame.user_palette()`](#using-the-app-theme-with-user_palette) paints with the theme's exact colors, and `nak` draws the frame as written. In a translated app, text preserves its original contrast up to 4.5:1. Strong fills such as a red button keep their hue, while pictures, `ui.pixels`, and captions over pictures remain unchanged. `frame.uses_dark_mode()` follows the app theme while enabled. Right-clicking an app offers **Keep the colors of this app**, and `about:settings` lists excluded apps.
 

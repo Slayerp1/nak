@@ -67,6 +67,7 @@ fn the_theme_for_apps_colors_an_open_app_with_its_ring_and_off_brings_its_colors
     let mut buffers = FrameBuffers::new();
     let mut shell = open_app_beside_settings(&dir, &files, "counter", "Counter", &mut buffers);
     let own_look = read_app_look(&shell);
+    open_app_theme_cards(&mut shell, &mut buffers);
     for (action, theme) in [(AppTheme::Picked(&LIGHT), &LIGHT), (AppTheme::SameAsNak, &SLATE)] {
         let before = read_app_look(&shell);
         click_draft_control(&mut shell, &mut buffers, SettingsAction::SetAppTheme(action));
@@ -94,7 +95,8 @@ fn an_app_that_takes_the_palette_shows_the_exact_colors_of_each_picked_theme_and
     let mut buffers = FrameBuffers::new();
     let mut shell = open_app_beside_settings(&dir, &files, "form", "Country", &mut buffers);
     let own_look = read_app_look(&shell);
-    let mut look = own_look.clone();
+    open_app_theme_cards(&mut shell, &mut buffers);
+    let mut look = read_app_look(&shell);
     for theme in [&MOCHA, &LIGHT] {
         click_draft_control(
             &mut shell,
@@ -127,12 +129,14 @@ fn an_app_with_an_exception_keeps_its_colors_in_the_next_run_until_the_button_in
     let own_look = read_app_look(&shell);
     assert!(open_app_menu(&mut shell, &mut buffers).is_none());
     shell.close_popover();
+    open_app_theme_cards(&mut shell, &mut buffers);
+    let slate_look = read_app_look(&shell);
     click_draft_control(
         &mut shell,
         &mut buffers,
         SettingsAction::SetAppTheme(AppTheme::Picked(&LIGHT)),
     );
-    let light_look = wait_for_new_look(&mut shell, &mut buffers, &own_look);
+    let light_look = wait_for_new_look(&mut shell, &mut buffers, &slate_look);
 
     let [x, y] = open_app_menu(&mut shell, &mut buffers).expect("the menu has the entry");
     click_at(&mut shell, &mut buffers, x, y);
@@ -150,6 +154,7 @@ fn an_app_with_an_exception_keeps_its_colors_in_the_next_run_until_the_button_in
 
     assert!(has_view_text(next_run.view(0), &next_run.view(1).format_app_name()));
     click_draft_control(&mut next_run, &mut buffers, SettingsAction::ResetToDefaults);
+    open_app_theme_cards(&mut next_run, &mut buffers);
     click_draft_control(
         &mut next_run,
         &mut buffers,
@@ -1804,6 +1809,15 @@ fn click_draft_control(shell: &mut Shell, buffers: &mut FrameBuffers, action: Se
     let control = find_settings_button(shell.view(0), &shell.settings, action);
     click_view_element(shell, buffers, control.expect("the page has the control"));
     buffers.draw(shell);
+}
+
+// Clicks «Another theme» and waits for the frames of the apps under the theme of nak, which the first pick takes
+fn open_app_theme_cards(shell: &mut Shell, buffers: &mut FrameBuffers) {
+    let first_pick = AppTheme::Picked(shell.settings.picked_theme());
+    click_draft_control(shell, buffers, SettingsAction::SetAppTheme(first_pick));
+    while wait_for_arrivals(shell) {
+        buffers.draw(shell);
+    }
 }
 
 fn read_app_ring(shell: &Shell) -> Vec<u32> {

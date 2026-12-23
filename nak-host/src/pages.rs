@@ -234,6 +234,7 @@ const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
 const APP_THEME_OFF: u64 = id("settings_app_theme_off");
 const APP_THEME_SAME_AS_NAK: u64 = id("settings_app_theme_same_as_nak");
+const APP_THEME_ANOTHER: u64 = id("settings_app_theme_another");
 const REMOVE_KEPT_APP_ID_NAME: &str = "settings_remove_kept_app";
 const THEME_CARD_WIDTH: u16 = 124;
 const THEME_CARD_HEIGHT: u16 = 72;
@@ -990,6 +991,10 @@ pub fn find_settings_action(id: u64, settings: &SettingsState) -> Option<Setting
         RESTART => SettingsAction::Restart,
         APP_THEME_OFF => SettingsAction::SetAppTheme(AppTheme::Off),
         APP_THEME_SAME_AS_NAK => SettingsAction::SetAppTheme(AppTheme::SameAsNak),
+        // The first pick is the theme of nak, so the apps change color only at a click on another card
+        APP_THEME_ANOTHER if !matches!(settings.values.app_theme, AppTheme::Picked(_)) => {
+            SettingsAction::SetAppTheme(AppTheme::Picked(settings.picked_theme()))
+        }
         _ => {
             let find_theme = |ids, picked_id| find_clicked_theme(id, ids, settings, picked_id);
             if let Some(theme) = find_theme(&SETTINGS_CARDS, settings.picked_theme().id) {
@@ -2136,44 +2141,54 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
 
 fn write_app_theme_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     let app_theme = settings.values.app_theme;
-    let notes: &[&str] = match app_theme {
-        AppTheme::Off => &["Each app uses its author's colors"],
-        _ => &[
-            "Apps use this theme's colors",
-            "Right-click an app to keep its colors",
-            "Apps can read this theme's colors",
-        ],
-    };
-    write_setting(ui, styles, "Theme for apps", notes, |ui| {
-        write_choices(
-            ui,
-            &[
-                Choice {
-                    id: APP_THEME_OFF,
-                    label: "Off",
-                    is_selected: app_theme == AppTheme::Off,
-                },
-                Choice {
-                    id: APP_THEME_SAME_AS_NAK,
-                    label: "Same as nak",
-                    is_selected: app_theme == AppTheme::SameAsNak,
-                },
-            ],
-        );
-        ui.row(Style::new().wrap().gap(CONTROL_GAP), |ui| {
-            write_theme_cards(ui, &APP_THEME_CARDS, settings, find_app_card_id(&settings.values), &[]);
-        });
-        if settings.kept_apps.is_empty() {
-            return;
-        }
-        ui.container(Style::new().col().expand_w().gap(CONTROL_GAP), |ui| {
-            ui.text(Style::new().wrap().expand_w(), "Apps keeping their colors");
-            for (at, app) in (0..).zip(&settings.kept_apps) {
-                ui.row(Style::new().expand_w().center_cross().gap(CONTROL_GAP), |ui| {
-                    ui.text(Style::new().expand_w().ellipsis(), app.name.as_str());
-                    ui.button(item_id(REMOVE_KEPT_APP_ID_NAME, at), "Remove", Variant::Secondary);
+    let is_picked = matches!(app_theme, AppTheme::Picked(_));
+    let label = "Theme for apps";
+    let notes = [
+        "Colors for apps, which can read them",
+        "Right-click an app to keep its colors",
+    ];
+    let column = Style::new().expand_w().gap(SETTING_COLUMN_GAP);
+    ui.container(styles.row.id(id(label)), |ui| {
+        ui.container(column, |ui| {
+            write_setting_line(ui, styles, label.into(), &notes, |ui| {
+                write_choices(
+                    ui,
+                    &[
+                        Choice {
+                            id: APP_THEME_OFF,
+                            label: "Off",
+                            is_selected: app_theme == AppTheme::Off,
+                        },
+                        Choice {
+                            id: APP_THEME_SAME_AS_NAK,
+                            label: "Same as nak",
+                            is_selected: app_theme == AppTheme::SameAsNak,
+                        },
+                        Choice {
+                            id: APP_THEME_ANOTHER,
+                            label: "Another theme",
+                            is_selected: is_picked,
+                        },
+                    ],
+                );
+            });
+            if is_picked {
+                ui.row(Style::new().wrap().gap(CONTROL_GAP), |ui| {
+                    write_theme_cards(ui, &APP_THEME_CARDS, settings, find_app_card_id(&settings.values), &[]);
                 });
             }
+            if settings.kept_apps.is_empty() {
+                return;
+            }
+            ui.container(Style::new().col().expand_w().gap(CONTROL_GAP), |ui| {
+                ui.text(Style::new().wrap().expand_w(), "Apps keeping their colors");
+                for (at, app) in (0..).zip(&settings.kept_apps) {
+                    ui.row(Style::new().expand_w().center_cross().gap(CONTROL_GAP), |ui| {
+                        ui.text(Style::new().expand_w().ellipsis(), app.name.as_str());
+                        ui.button(item_id(REMOVE_KEPT_APP_ID_NAME, at), "Remove", Variant::Secondary);
+                    });
+                }
+            });
         });
     });
 }
@@ -2943,20 +2958,30 @@ fn write_setting<'a>(
     notes: &[&str],
     controls: impl FnOnce(&mut Ui<&mut LayoutSolver>),
 ) {
-    let lines = Style::new()
+    let label = label.into();
+    // A wrap row stacks its lines from its top, so the row around it centers one line of text and controls in the least height
+    ui.container(styles.row.id(id(label.text)), |ui| {
+        write_setting_line(ui, styles, label, notes, controls);
+    });
+}
+
+fn write_setting_line(
+    ui: &mut Ui<&mut LayoutSolver>,
+    styles: SettingStyles,
+    label: SettingLabel<'_>,
+    notes: &[&str],
+    controls: impl FnOnce(&mut Ui<&mut LayoutSolver>),
+) {
+    let line = Style::new()
         .row()
         .wrap()
         .center_cross()
         .expand_w()
         .gap(SETTING_COLUMN_GAP);
-    let label = label.into();
-    // A wrap row stacks its lines from its top, so the row around it centers one line of text and controls in the least height
-    ui.container(styles.row.id(id(label.text)), |ui| {
-        ui.container(lines, |ui| {
-            write_setting_text(ui, styles, label, notes);
-            let controls_style = Style::new().row().wrap().center_cross().gap(CONTROL_GAP);
-            ui.container(controls_style, controls);
-        });
+    ui.container(line, |ui| {
+        write_setting_text(ui, styles, label, notes);
+        let controls_style = Style::new().row().wrap().center_cross().gap(CONTROL_GAP);
+        ui.container(controls_style, controls);
     });
 }
 
@@ -3149,7 +3174,7 @@ mod tests {
     use crate::layout::{ClipRect, NodeRect};
     use crate::settings::tests::read_temp_settings;
     use crate::settings::{CrashReports, Settings};
-    use crate::theme::LIGHT;
+    use crate::theme::{LIGHT, MOCHA};
     use crate::update::{InstallActivity, UpdateStatus};
     use nak_abi::element::{CURSOR_NOT_ALLOWED, DISABLED_ID, UiElement};
 
@@ -3694,13 +3719,16 @@ mod tests {
         let [themes, _] = collect_split(&settings);
         assert!(themes.contains(&SettingsAction::SetTheme(LIGHT.id)));
         assert!(!themes.contains(&SettingsAction::SetTheme(settings.theme().id)));
-        let app_themes = [AppTheme::Off, AppTheme::SameAsNak, AppTheme::Picked(&LIGHT)];
-        for app_theme in app_themes {
+        for app_theme in [AppTheme::Off, AppTheme::SameAsNak, AppTheme::Picked(&LIGHT)] {
             settings.values.app_theme = app_theme;
             let [themes, _] = collect_split(&settings);
-            for other in app_themes {
-                assert_eq!(themes.contains(&SettingsAction::SetAppTheme(other)), other != app_theme);
+            let offers = |other| themes.contains(&SettingsAction::SetAppTheme(other));
+            for other in [AppTheme::Off, AppTheme::SameAsNak] {
+                assert_eq!(offers(other), other != app_theme);
             }
+            assert!(offers(AppTheme::Picked(settings.picked_theme())));
+            assert_eq!(offers(AppTheme::Picked(&MOCHA)), app_theme == AppTheme::Picked(&LIGHT));
+            assert!(!offers(AppTheme::Picked(&LIGHT)));
         }
         settings.values.app_theme = AppTheme::Off;
         let expected: Vec<SettingsAction> = [SettingsAction::ToggleSmoothScroll]

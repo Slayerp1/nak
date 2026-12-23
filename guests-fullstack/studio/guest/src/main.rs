@@ -640,6 +640,9 @@ enum ComputedText<'a> {
 }
 
 fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
+    if let Some(palette) = frame.user_palette() {
+        ui.palette = palette;
+    }
     let now = frame.timestamp_us();
     if frame.is_first_frame() {
         init(app);

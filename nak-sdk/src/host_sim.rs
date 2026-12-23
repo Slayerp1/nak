@@ -16,6 +16,8 @@ pub fn set_guest_memory(base: usize) {
 pub fn reset_statics() {
     crate::HEAP_USED.store(0, Ordering::Relaxed);
     crate::FRAME_GEN.store(0, Ordering::Relaxed);
+    // @SAFETY A test of the Host holds its own lock over the statics of the SDK
+    unsafe { (&raw mut crate::USER_PALETTES).write(None) };
     crate::net::reset_statics();
     crate::log::reset_statics();
 }

@@ -25,6 +25,7 @@ To target NAK from another language, a port provides four pieces:
 | Element IDs | `const ADD: u64 = id("add");` | `uint64_t add = nak_id("add");` (same FNV hash) |
 | Read click | `if frame.clicked_id() == ADD { ... }` | `if (frame->clicked_id == add) { ... }` |
 | Environment flags | `frame.uses_dark_mode()`, `frame.uses_high_contrast()`, `frame.uses_reduced_motion()` | `frame->env_flags & NAK_ENV_DARK` (also `NAK_ENV_HIGH_CONTRAST`, `NAK_ENV_REDUCED_MOTION`) |
+| Theme for apps | `frame.user_palette()` | `NakUserPaletteInput` when `NAK_FRAME_INPUT_USER_PALETTE` is set (see [below](#theme-for-apps-in-c)) |
 | Container nesting | `ui.container(style, \|ui\| { ... });` | `nak_ui_open(&ui, elem); ... nak_ui_close(&ui);` |
 | Static text (zero-copy) | `ui.text(style, "Hello")` | `nak_ui_text_static(&ui, elem, "Hello");` |
 | Dynamic / stack text | `ui.text(style, ("Clicks: ", n))` | `nak_ui_text_n(&ui, elem, buf, len);` (copies into Frame Arena) |
@@ -62,6 +63,30 @@ void nak_render(NakFrameContext *frame) {
     nak_ui_end(&ui);
 }
 ```
+
+### Theme for Apps in C
+
+When `NAK_FRAME_INPUT_USER_PALETTE` is set, a `NakUserPaletteInput` sits at the end of the input region, or right before `NakRightClickInput` when `NAK_FRAME_INPUT_RIGHT_CLICK` is also set. Its last word is the color count, and the `0xRRGGBBAA` colors immediately precede it in `Palette` field order (`bg`, `card`, `surface`, `surface_hover`, `surface_active`, `border`, `text`, `text_muted`, `primary`, `primary_hover`, `primary_active`, `on_primary`, `accent`, `accent_hover`, `success`, `warning`, `danger`). A later Host can append more colors after these 17, so locate the first color using the count:
+
+```c
+static const uint32_t *find_user_palette(NakUi *ui) {
+    const NakFrameContext *frame = ui->frame;
+    if ((frame->input_flags & NAK_FRAME_INPUT_USER_PALETTE) == 0) {
+        return 0;
+    }
+    uint32_t end = frame->frame_arena_offset + frame->frame_arena_size;
+    if (frame->input_flags & NAK_FRAME_INPUT_RIGHT_CLICK) {
+        end -= sizeof(NakRightClickInput);
+    }
+    ui->output_flags |= NAK_FRAME_OUTPUT_USER_PALETTE;
+    const uint32_t *count = (const uint32_t *)(uintptr_t)(end - 4);
+    return count - *count;
+}
+```
+
+`NAK_FRAME_OUTPUT_USER_PALETTE` tells `nak` to draw the frame as written. Set it on `ui->output_flags`, because `nak_ui_end` overwrites `frame->output_flags`. Set it only when `NAK_FRAME_INPUT_USER_PALETTE` is set, since `nak` 0.2 refuses a frame that sets it otherwise.
+
+The returned pointer is valid only until `nak_render` returns. Copy the colors if you keep them across frames. `nak_ui_button` always paints with Mocha colors, so an app that sets this flag should draw its buttons as plain elements.
 
 Build and run `hello-c` with Zig (`make`), `clang` (`make TOOLCHAIN=clang`), or `riscv64-unknown-elf-gcc` (`make TOOLCHAIN=gcc`):
 

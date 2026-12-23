@@ -337,7 +337,7 @@ pub fn parse_typed_color(key: &str, text: &str) -> Option<u32> {
     parse_color(text).filter(|_| takes_alpha || text.len() == OPAQUE_TEXT_LEN)
 }
 
-// Each color paired with its theme file key, palette slots first in field order
+// @INVARIANT The first `PALETTE_SLOTS` entries match the order of `UserPaletteInput::colors`, which guests read as `Palette`.
 fn theme_slots(theme: &mut Theme) -> [(&'static str, &mut u32); THEME_SLOTS] {
     let Theme {
         id: _,

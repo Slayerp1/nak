@@ -275,6 +275,7 @@
 #define NAK_FRAME_INPUT_CLOSING          64u
 #define NAK_FRAME_INPUT_FILES_CHANGED    128u
 #define NAK_FRAME_INPUT_RIGHT_CLICK      256u
+#define NAK_FRAME_INPUT_USER_PALETTE     512u
 #define NAK_FRAME_OUTPUT_ARENA_OVERFLOW  1u
 #define NAK_FRAME_OUTPUT_REQUEST_REDRAW  2u
 #define NAK_FRAME_OUTPUT_REQUEST_CAPTURE 4u
@@ -282,7 +283,8 @@
 #define NAK_FRAME_OUTPUT_HOLD            16u
 #define NAK_MAX_HOLD_US                  0x3D090ull
 #define NAK_FRAME_OUTPUT_UNSAVED_WORK    32u
-#define NAK_FRAME_OUTPUT_ACTIVE_BITS     31u
+#define NAK_FRAME_OUTPUT_USER_PALETTE    64u
+#define NAK_FRAME_OUTPUT_ACTIVE_BITS     95u
 
 #define NAK_EVENT_KEY_DOWN           1u
 #define NAK_EVENT_KEY_UP             2u
@@ -609,6 +611,11 @@ typedef struct __attribute__((aligned(8))) NakRightClickInput {
     uint64_t context_menu_id;
 } NakRightClickInput;
 
+typedef struct NakUserPaletteInput {
+    uint32_t colors[17];
+    uint32_t count;
+} NakUserPaletteInput;
+
 typedef struct __attribute__((aligned(8))) NakWatchEntry {
     uint64_t id;
     uint64_t anchor_id;
@@ -832,6 +839,11 @@ NAK_CHECK(RightClickInput_align,            __alignof__(NakRightClickInput)     
 NAK_CHECK(RightClickInput_right_clicked_id, offsetof(NakRightClickInput, right_clicked_id) == 0);
 NAK_CHECK(RightClickInput_right_pressed_id, offsetof(NakRightClickInput, right_pressed_id) == 8);
 NAK_CHECK(RightClickInput_context_menu_id,  offsetof(NakRightClickInput, context_menu_id)  == 16);
+
+NAK_CHECK(UserPaletteInput_size,   sizeof(NakUserPaletteInput)           == 72);
+NAK_CHECK(UserPaletteInput_align,  __alignof__(NakUserPaletteInput)      == 4);
+NAK_CHECK(UserPaletteInput_colors, offsetof(NakUserPaletteInput, colors) == 0);
+NAK_CHECK(UserPaletteInput_count,  offsetof(NakUserPaletteInput, count)  == 68);
 
 NAK_CHECK(WatchEntry_size,             sizeof(NakWatchEntry)                     == 64);
 NAK_CHECK(WatchEntry_align,            __alignof__(NakWatchEntry)                == 8);

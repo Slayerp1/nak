@@ -28,6 +28,11 @@ struct App {
 }
 
 fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
+    // Use the app theme picked in Settings, if any.
+    if let Some(palette) = frame.user_palette() {
+        ui.palette = palette;
+    }
+
     // 1. Read frame input and update persistent state.
     if frame.clicked_id() == ADD {
         app.clicks += 1;

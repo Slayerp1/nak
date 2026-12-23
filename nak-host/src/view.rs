@@ -60,7 +60,7 @@ use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_HIDDEN, FRAME_INPUT_RIGHT_CLICK,
     FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
     FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
+    FRAME_OUTPUT_USER_PALETTE, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
 };
 use nak_abi::nak_file::{
     AssetIndexRecord, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char,
@@ -183,8 +183,6 @@ pub struct InputState {
     /// allowing the next `OP_NAVIGATE_ROUTE` to push a history entry. Cleared by Host navigations and loads.
     pub has_push_activation : bool,
     pub env_flags           : u16,
-    /// The theme the guest shows in, `None` while it keeps the colors of its author.
-    pub app_theme           : Option<&'static Theme>,
 
     /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
     pub hover_ids           : [u64; FRAME_HOVER_IDS],
@@ -1532,10 +1530,10 @@ impl View {
     /// `environment` changed since the previous call. Returns whether the environment or effective theme changed.
     // @INVARIANT Guests still wake when only their theme changed because translation needs a fresh author-colored frame.
     pub fn push_environment(&mut self, environment: &HostEnvironment, settings: &SettingsState, is_new: bool) -> bool {
-        let before = (self.input.env_flags, self.input.app_theme);
+        let before = (self.input.env_flags, self.input.queue.app_theme);
         let resolved = self.resolve_app_theme(environment, settings);
         let has_guest = self.guest().is_some();
-        let mut has_changed = has_guest && (is_new || before != (self.input.env_flags, self.input.app_theme));
+        let mut has_changed = has_guest && (is_new || before != (self.input.env_flags, self.input.queue.app_theme));
         if has_changed {
             self.input.queue.push_environment(&resolved);
         }
@@ -1770,7 +1768,7 @@ impl View {
             context.input_flags |= FRAME_INPUT_ROUTE_CHANGED;
         }
         let mut job = guest.lend_job(context, is_opening, false);
-        job.app_theme = self.input.app_theme;
+        job.app_theme = self.input.queue.app_theme;
         job.route_count = untold_route_change;
         job.has_push_activation = self.input.has_push_activation;
         job.is_immediate = mem::take(&mut self.has_immediate_input) || is_opening;
@@ -3842,10 +3840,11 @@ impl View {
     }
 
     fn resolve_app_theme(&mut self, environment: &HostEnvironment, settings: &SettingsState) -> HostEnvironment {
-        self.input.app_theme = self
+        self.input.queue.app_theme = self
             .calculate_app_color_id()
             .and_then(|app| settings.find_app_theme(&app));
-        self.input.env_flags = environment.env_flags | self.input.app_theme.unwrap_or(settings.theme()).env_flags();
+        self.input.env_flags =
+            environment.env_flags | self.input.queue.app_theme.unwrap_or(settings.theme()).env_flags();
         HostEnvironment {
             env_flags: self.input.env_flags,
             ..environment.clone()
@@ -4834,7 +4833,8 @@ impl RenderJob {
             // so a viewport read there would pass a range that leaves out the real one, and a scale read there would send
             // the conversion of every frame to the main thread
             let viewport = [self.context.viewport_width, self.context.viewport_height];
-            self.is_held = self.may_hold && arena.read_frame_context().output_flags & FRAME_OUTPUT_HOLD != 0;
+            let output_flags = arena.read_frame_context().output_flags;
+            self.is_held = self.may_hold && output_flags & FRAME_OUTPUT_HOLD != 0;
             if self.is_hidden || self.is_held {
                 self.pass0 = capture_header_output(&arena, viewport, &mut self.hidden_title, &mut self.sqes)
                     .map(|header| self.header = header);
@@ -4854,7 +4854,9 @@ impl RenderJob {
                 self.pass0 = (self.frame)
                     .capture_and_validate_pass0(&arena, viewport, &mut self.images, &mut self.sqes)
                     .map(|()| {
-                        if let Some(theme) = self.app_theme {
+                        if let Some(theme) = self.app_theme
+                            && output_flags & FRAME_OUTPUT_USER_PALETTE == 0
+                        {
                             self.frame.translate_colors(&theme.palette, &mut self.app_colors);
                         }
                         self.frame.convert_to_scale(scale_permille);

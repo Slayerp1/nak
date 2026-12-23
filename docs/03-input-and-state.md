@@ -65,7 +65,7 @@ Attach `Style::watch_size_and_visibility()` or `Style::watch_scroll()` to an ele
 
 The theme picked in `about:settings` colors `nak` (its tabs, bars, built-in pages, and DevTools), while apps keep the colors they emit. **Theme for apps** below it overrides that: choosing `Same as nak` or a theme card recolors every app to match that theme.
 
-`nak` translates the colors of each finished frame, so apps need no code changes. Text preserves its original contrast up to 4.5:1. Strong fills such as a red button keep their hue, while pictures, `ui.pixels`, and captions over pictures remain unchanged. `frame.uses_dark_mode()` follows the app theme while enabled. Right-clicking an app offers **Keep the colors of this app**, and `about:settings` lists excluded apps.
+`nak` translates the colors of each finished frame, so apps need no code changes. An app that calls [`frame.user_palette()`](#using-the-app-theme-with-user_palette) paints with the theme's exact colors, and `nak` draws the frame as written. In a translated app, text preserves its original contrast up to 4.5:1. Strong fills such as a red button keep their hue, while pictures, `ui.pixels`, and captions over pictures remain unchanged. `frame.uses_dark_mode()` follows the app theme while enabled. Right-clicking an app offers **Keep the colors of this app**, and `about:settings` lists excluded apps.
 
 `about:themes` (opened from Appearance in `about:settings`) previews custom colors live on a sample pane or across the whole window until `Esc`, and switches between editing a full `nak` theme and a 17-color app palette. `Save` writes the colors to `<data folder>/themes/<id>.theme`, which gets a card under Appearance, and `Copy` puts either the theme file text or, in palette mode, a Rust `const` `Palette` on the clipboard.
 
@@ -140,6 +140,23 @@ fn render(frame: &Frame, ui: &mut Ui) {
 }
 ```
 
+### Using the App Theme With `user_palette()`
+
+`frame.user_palette()` returns the 17 colors of the theme picked under **Theme for apps**. It returns `None` while **Theme for apps** is off, or when the user chooses to keep an app's colors:
+
+```rust
+fn render(frame: &Frame, ui: &mut Ui) {
+    if let Some(palette) = frame.user_palette() {
+        ui.palette = palette;
+    }
+    // Emit the rest of the page with ui.palette.
+}
+```
+
+- `nak` draws a frame that calls `user_palette()` as written and translates every other frame. Call it from the app's `render` function, because a library calling it disables translation for the entire app.
+- After calling `user_palette()`, fixed colors such as `#333333` can lose contrast on the chosen theme. Pass them through `readable_on` or `readable_text_on`, described below.
+- The colors behind a returned reference stay the same when the user picks a different theme, and the next frame returns a new reference. The first 16 distinct themes live in static storage and use no App Heap space, while each later one takes 72 bytes of the App Heap. When the heap is full, the call returns `None` and `nak` translates the frame.
+
 ### Colors Outside the Palette
 
 Three methods on `Palette` produce colors that stay legible on both dark and light palettes:
@@ -167,7 +184,7 @@ Contrast checks ignore alpha bytes, and blended results are opaque.
 
 ### High Contrast
 
-`frame.uses_high_contrast()` returns the OS high-contrast setting. Check it before `uses_dark_mode()` so a high-contrast choice wins over the ordinary dark or light palette:
+`frame.uses_high_contrast()` returns the OS high-contrast setting. Check it before `uses_dark_mode()` so a high-contrast choice wins over the ordinary dark or light palette. An app that supports `user_palette()` should call it under high contrast as well and discard the result, because `nak` translates any frame that omits the call:
 
 ```rust
 use nak_sdk::{Frame, Palette, hex};
@@ -184,11 +201,12 @@ const LIGHT_HC: Palette = Palette {
 };
 
 fn pick_palette(frame: &Frame) -> &'static Palette {
+    let user_palette = frame.user_palette();
     match (frame.uses_high_contrast(), frame.uses_dark_mode()) {
         (true, true) => &DARK_HC,
         (true, false) => &LIGHT_HC,
-        (false, true) => &Palette::SLATE,
-        (false, false) => &Palette::LIGHT,
+        (false, true) => user_palette.unwrap_or(&Palette::SLATE),
+        (false, false) => user_palette.unwrap_or(&Palette::LIGHT),
     }
 }
 ```

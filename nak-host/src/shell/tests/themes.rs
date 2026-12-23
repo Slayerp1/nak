@@ -9,8 +9,8 @@ use crate::pages::{
 use crate::settings::{AppTheme, DraftLit};
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
 use crate::theme::{
-    COLOR_NOTES, GRAYS, LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MIN_TEXT_CONTRAST, PALETTE_SLOTS, THEME_SLOTS,
-    THEMES, format_color, format_theme_file, tests::DUSK_FILE,
+    COLOR_NOTES, GRAYS, LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MIN_TEXT_CONTRAST, MOCHA, PALETTE_SLOTS,
+    THEME_SLOTS, THEMES, format_color, format_theme_file, tests::DUSK_FILE,
 };
 use nak_ui::{Palette, with_alpha};
 
@@ -22,7 +22,7 @@ fn a_click_on_a_theme_card_colors_nak_at_once_turns_the_app_beside_it_light_and_
     let dir = TempDir::create("shell-theme-click");
     let files = GuestFiles::write("theme_click", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_app_beside_settings(&dir, &files, &mut buffers);
+    let mut shell = open_app_beside_settings(&dir, &files, "counter", "Counter", &mut buffers);
     shell.settings.values.always_shows_address_bar = true;
     buffers.draw(&mut shell);
     let app_ring = read_app_ring(&shell);
@@ -65,7 +65,7 @@ fn the_theme_for_apps_colors_an_open_app_with_its_ring_and_off_brings_its_colors
     let dir = TempDir::create("shell-app-theme");
     let files = GuestFiles::write("app_theme", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_app_beside_settings(&dir, &files, &mut buffers);
+    let mut shell = open_app_beside_settings(&dir, &files, "counter", "Counter", &mut buffers);
     let own_look = read_app_look(&shell);
     for (action, theme) in [(AppTheme::Picked(&LIGHT), &LIGHT), (AppTheme::SameAsNak, &SLATE)] {
         let before = read_app_look(&shell);
@@ -85,6 +85,37 @@ fn the_theme_for_apps_colors_an_open_app_with_its_ring_and_off_brings_its_colors
     assert_eq!(wait_for_new_look(&mut shell, &mut buffers, &slate_look), own_look);
 }
 
+// Catches an app that opts into the palette still receiving translated or stale colors, or still receiving the palette
+// after opting out.
+#[test]
+fn an_app_that_takes_the_palette_shows_the_exact_colors_of_each_picked_theme_and_its_own_as_an_exception() {
+    let dir = TempDir::create("shell-app-palette");
+    let files = GuestFiles::write("app_palette", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_app_beside_settings(&dir, &files, "form", "Country", &mut buffers);
+    let own_look = read_app_look(&shell);
+    let mut look = own_look.clone();
+    for theme in [&MOCHA, &LIGHT] {
+        click_draft_control(
+            &mut shell,
+            &mut buffers,
+            SettingsAction::SetAppTheme(AppTheme::Picked(theme)),
+        );
+        look = wait_for_new_look(&mut shell, &mut buffers, &look);
+        let view = shell.view(1);
+        let button = view.solver().elements()[find_view_element(view, id("submit"))];
+        let palette = theme.palette;
+        assert_eq!(look[..2], [palette.bg, theme.focus_ring]);
+        assert_eq!(
+            [button.bg_color, button.text_color],
+            [palette.primary, palette.on_primary]
+        );
+    }
+    let [x, y] = open_app_menu(&mut shell, &mut buffers).expect("the menu has the entry");
+    click_at(&mut shell, &mut buffers, x, y);
+    assert_eq!(wait_for_new_look(&mut shell, &mut buffers, &look), own_look);
+}
+
 // Catches an entry of the page menu that is there while the choice is off, an exception that does not reach the open
 // app, that the next run forgets, that a reset to the defaults or another app loses, and a Remove button that leaves it
 #[test]
@@ -92,7 +123,7 @@ fn an_app_with_an_exception_keeps_its_colors_in_the_next_run_until_the_button_in
     let dir = TempDir::create("shell-app-theme-kept");
     let files = GuestFiles::write("app_theme_kept", 1);
     let mut buffers = FrameBuffers::new();
-    let mut shell = open_app_beside_settings(&dir, &files, &mut buffers);
+    let mut shell = open_app_beside_settings(&dir, &files, "counter", "Counter", &mut buffers);
     let own_look = read_app_look(&shell);
     assert!(open_app_menu(&mut shell, &mut buffers).is_none());
     shell.close_popover();
@@ -107,7 +138,7 @@ fn an_app_with_an_exception_keeps_its_colors_in_the_next_run_until_the_button_in
     click_at(&mut shell, &mut buffers, x, y);
     assert_eq!(wait_for_new_look(&mut shell, &mut buffers, &light_look), own_look);
 
-    let mut next_run = open_app_beside_settings(&dir, &files, &mut buffers);
+    let mut next_run = open_app_beside_settings(&dir, &files, "counter", "Counter", &mut buffers);
     assert_eq!(read_app_look(&next_run), own_look);
     let other_files = GuestFiles::write("app_theme_other", 1);
     fs::write(&other_files.paths[0], pack_guest("hello", &TEST_KEY)).unwrap();
@@ -1636,13 +1667,19 @@ fn open_settings(dir: &TempDir) -> Shell {
 }
 
 // Opens `about:settings` on `dir` with `files` loaded in the adjacent View and waited to its first frame.
-fn open_app_beside_settings(dir: &TempDir, files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
-    fs::write(&files.paths[0], pack_guest("counter", &TEST_KEY)).unwrap();
+fn open_app_beside_settings(
+    dir: &TempDir,
+    files: &GuestFiles,
+    guest: &str,
+    shown_text: &str,
+    buffers: &mut FrameBuffers,
+) -> Shell {
+    fs::write(&files.paths[0], pack_guest(guest, &TEST_KEY)).unwrap();
     let mut shell = open_settings(dir);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
     let app = View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client());
     shell.load_into_view(1, app, HistoryWrite::Push, 1280, 800);
-    wait_until(&mut shell, buffers, 1, "Counter", |text| text == "Counter");
+    wait_until(&mut shell, buffers, 1, shown_text, |text| text == shown_text);
     shell
 }
 
@@ -1770,7 +1807,10 @@ fn click_draft_control(shell: &mut Shell, buffers: &mut FrameBuffers, action: Se
 }
 
 fn read_app_ring(shell: &Shell) -> Vec<u32> {
-    let button = find_view_element(shell.view(1), id("plus"));
+    let mut elements = shell.view(1).solver().elements().iter();
+    let button = elements
+        .position(|element| [id("plus"), id("submit")].contains(&element.id))
+        .unwrap();
     let mut colors = Vec::new();
     let rect = shell.calculate_view_rects()[1];
     (shell.view(1).solver()).for_each_focus_ring(button, rect, &mut |ring| colors.push(ring.border_color));

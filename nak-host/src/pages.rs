@@ -2138,7 +2138,11 @@ fn write_app_theme_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles
     let app_theme = settings.values.app_theme;
     let notes: &[&str] = match app_theme {
         AppTheme::Off => &["Each app uses its author's colors"],
-        _ => &["Apps use this theme's colors", "Right-click an app to keep its colors"],
+        _ => &[
+            "Apps use this theme's colors",
+            "Right-click an app to keep its colors",
+            "Apps can read this theme's colors",
+        ],
     };
     write_setting(ui, styles, "Theme for apps", notes, |ui| {
         write_choices(

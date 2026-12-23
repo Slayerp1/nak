@@ -60,6 +60,9 @@ pub const FRAME_INPUT_FILES_CHANGED: u32 = 1 << 7;
 /// Set by the Host in `FrameContext::input_flags` when a `RightClickInput` ends the input region, in the frames where
 /// one of its ids is other than 0.
 pub const FRAME_INPUT_RIGHT_CLICK: u32 = 1 << 8;
+/// Set by the Host in `FrameContext::input_flags` when the input region holds a `UserPaletteInput`, in every frame of an
+/// app that uses **Theme for apps**.
+pub const FRAME_INPUT_USER_PALETTE: u32 = 1 << 9;
 
 /// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;
@@ -86,12 +89,17 @@ pub const FRAME_OUTPUT_HOLD: u32 = 1 << 4;
 pub const MAX_HOLD_US: u64 = 250_000;
 /// Reserved for a View that asks before it closes with work the user has not saved.
 pub const FRAME_OUTPUT_UNSAVED_WORK: u32 = 1 << 5;
+/// Set in `FrameContext::output_flags` when the guest painted this frame with `UserPaletteInput` colors, telling the
+/// Host to draw the frame as written. Guests must set it only when `FRAME_INPUT_USER_PALETTE` is set, because `nak` 0.2
+/// rejects frames that set it without the input flag.
+pub const FRAME_OUTPUT_USER_PALETTE: u32 = 1 << 6;
 /// The bits of `FrameContext::output_flags` this Host reads. Pass 0 refuses a frame that sets any other bit.
 pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
     | FRAME_OUTPUT_REQUEST_REDRAW
     | FRAME_OUTPUT_REQUEST_CAPTURE
     | FRAME_OUTPUT_HOVER_WAKE
-    | FRAME_OUTPUT_HOLD;
+    | FRAME_OUTPUT_HOLD
+    | FRAME_OUTPUT_USER_PALETTE;
 
 /// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four
 /// cache lines. The Host writes lines 0, 1 and 3 before `render()` and the guest writes line 2. Pass 0 refuses a frame
@@ -114,9 +122,9 @@ pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
 /// frame_arena_size - host_input_bytes`. It holds, each block 8-byte aligned, the `TextSplice` and its inserted bytes
 /// when `FRAME_INPUT_TEXT_EDITED` or `FRAME_INPUT_TEXT_SUBMITTED` is set (always at `input_base`), the `WatchEntry`
 /// array at `watch_offset`, the route of the View at `route_offset`, the `queue::Cqe` array at `cqe_offset`, the
-/// `InputEvent` array at `events_offset`, the texts the events point at, and the `RightClickInput` in its last 24 bytes
-/// when `FRAME_INPUT_RIGHT_CLICK` is set. Every `*_offset` of the input region is a guest address, 0 when its length or
-/// count is 0.
+/// `InputEvent` array at `events_offset`, the texts the events point at, the `UserPaletteInput` when
+/// `FRAME_INPUT_USER_PALETTE` is set, and the `RightClickInput` in its last 24 bytes when `FRAME_INPUT_RIGHT_CLICK` is set.
+/// Every `*_offset` of the input region is a guest address, 0 when its length or count is 0.
 // @PERF align(64) puts each line on one L1 cache line, so every line has one writer (the Host writes lines 0, 1 and 3,
 // the guest line 2), and align(256) would also realign the Host stack where run_render takes the struct by value
 // @INVARIANT Integer-only fields so rv32im guests never require hardware FPU instructions or soft-float routines
@@ -316,6 +324,21 @@ pub struct RightClickInput {
     pub context_menu_id: u64,
 }
 
+/// Palette for **Theme for apps**, written when `FRAME_INPUT_USER_PALETTE` is set, immediately before `RightClickInput`
+/// or at the end of the input region otherwise. A later Host may append colors after the first 17 and place padding at
+/// the front of the block, so read `count` from the last 4 bytes and locate the first color `4 * (count + 1)` bytes
+/// before the end of the block.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct UserPaletteInput {
+    /// `0xRRGGBBAA` colors in the order `bg`, `card`, `surface`, `surface_hover`, `surface_active`, `border`, `text`,
+    /// `text_muted`, `primary`, `primary_hover`, `primary_active`, `on_primary`, `accent`, `accent_hover`, `success`,
+    /// `warning`, `danger`.
+    pub colors: [u32; 17],
+    /// Number of color entries preceding this field.
+    pub count: u32,
+}
+
 /// The box inside the padding of an element with a `WATCH` after the last layout of the Host, in the logical pixels of
 /// the View where `PointerEvent::x_subpx / 16` lies, after the scrolls of every scroll container around the element. A
 /// container with `LAYOUT_SCROLL_Y` has the height of its content in `content_height` and its scroll in `scroll_y`, and
@@ -459,6 +482,9 @@ const _: () = {
     assert!(offset_of!(RightClickInput, right_clicked_id) == 0);
     assert!(offset_of!(RightClickInput, right_pressed_id) == 8);
     assert!(offset_of!(RightClickInput, context_menu_id) == 16);
+    assert!(size_of::<UserPaletteInput>() == 72 && align_of::<UserPaletteInput>() == 4);
+    assert!(offset_of!(UserPaletteInput, colors) == 0);
+    assert!(offset_of!(UserPaletteInput, count) == 68);
     assert!(size_of::<WatchEntry>() == 64 && align_of::<WatchEntry>() == 8);
     assert!(offset_of!(WatchEntry, id) == 0);
     assert!(offset_of!(WatchEntry, anchor_id) == 8);
@@ -476,5 +502,6 @@ const _: () = {
         (size_of::<TextSplice>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
             && (size_of::<InputEvent>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
             && (size_of::<RightClickInput>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
+            && (size_of::<UserPaletteInput>() as u32).is_multiple_of(HOST_INPUT_ALIGN)
     );
 };

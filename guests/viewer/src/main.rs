@@ -261,11 +261,13 @@ fn render(frame: &Frame, ui: &mut Ui, viewer: &mut Viewer) {
         viewer.menu_file.set_buffer_bytes(MENU_BUFFER_BYTES);
         viewer.file.set_buffer_bytes(MAX_FILE_BYTES);
     }
+    // Call under high contrast too, or `nak` translates the high-contrast colors.
+    let user_palette = frame.user_palette();
     ui.palette = match (frame.uses_high_contrast(), frame.uses_dark_mode()) {
         (true, true) => &DARK_HIGH_CONTRAST,
         (true, false) => &LIGHT_HIGH_CONTRAST,
-        (false, true) => &Palette::SLATE,
-        (false, false) => &Palette::LIGHT,
+        (false, true) => user_palette.unwrap_or(&Palette::SLATE),
+        (false, false) => user_palette.unwrap_or(&Palette::LIGHT),
     };
     viewer.menu_file.fetch(ui, MENU_PATH);
     let can_read_page = viewer.read_menu();

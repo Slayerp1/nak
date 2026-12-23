@@ -4842,7 +4842,9 @@ impl VirtualRows {
 /// ui.palette = &CUSTOM;
 /// # }
 /// ```
+// @INVARIANT The fields keep the order of `UserPaletteInput::colors`, which `nak-sdk` reads as a `Palette`
 #[rustfmt::skip]
+#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     /// The page behind everything.

@@ -17,7 +17,7 @@ use nak_abi::element::UiElement;
 use nak_abi::event::{
     DismissedEvent, EnvironmentEvent, InputEvent, KeyEvent, PointerEvent, TextCommittedEvent, ValueEvent, WheelEvent,
 };
-use nak_abi::frame::{FrameContext, RightClickInput, TextSplice, WatchEntry};
+use nak_abi::frame::{FrameContext, RightClickInput, TextSplice, UserPaletteInput, WatchEntry};
 use nak_abi::nak_file::NakManifestSection;
 use nak_abi::queue::{Cqe, Sqe};
 use nak_abi::{element, event, frame, icon, id, key, nak_file, queue};
@@ -223,9 +223,9 @@ fn build_constant_table() -> BTreeMap<String, Value> {
     constants!(table, frame, "": FRAME_CONTEXT_BYTES, FRAME_ELEMENTS_OFFSET, FRAME_HOVER_IDS,
         MAX_HOST_INPUT_DIVISOR, HOST_INPUT_ALIGN, DEFAULT_SCALE_PERMILLE, WATCH_FLAG_VISIBLE, FRAME_INPUT_HAS_CAPTURE,
         FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED, FRAME_INPUT_HIDDEN, FRAME_INPUT_SHOWN,
-        FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_CLOSING, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_RIGHT_CLICK, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW,
+        FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_CLOSING, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_RIGHT_CLICK, FRAME_INPUT_USER_PALETTE, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_REQUEST_REDRAW,
         FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_HOLD, MAX_HOLD_US,
-        FRAME_OUTPUT_UNSAVED_WORK, FRAME_OUTPUT_ACTIVE_BITS);
+        FRAME_OUTPUT_UNSAVED_WORK, FRAME_OUTPUT_USER_PALETTE, FRAME_OUTPUT_ACTIVE_BITS);
     constants!(table, event, "": EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_TEXT_COMMITTED, EVENT_POINTER,
         EVENT_WHEEL, EVENT_ENVIRONMENT, EVENT_GAMEPAD, EVENT_DROP, EVENT_DISMISSED, EVENT_VALUE_CHANGED, POINTER_KIND_MOUSE,
         POINTER_KIND_TOUCH, POINTER_KIND_PEN, POINTER_BUTTON_PRIMARY, POINTER_BUTTON_SECONDARY, POINTER_BUTTON_MIDDLE,
@@ -273,6 +273,7 @@ fn build_layout_table() -> BTreeMap<String, usize> {
         dir_level_side, a11y_flags);
     layout!(table, TextSplice: field_id, base_len, start, removed, inserted_len);
     layout!(table, RightClickInput: right_clicked_id, right_pressed_id, context_menu_id);
+    layout!(table, UserPaletteInput: colors, count);
     layout!(table, WatchEntry: id, anchor_id, x, y, width, height, content_width, content_height, scroll_x,
         scroll_y, anchor_offset, rendered_height, dev_inner_width, dev_inner_height, flags);
     layout!(table, InputEvent: kind, modifiers, payload);

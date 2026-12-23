@@ -81,6 +81,9 @@ impl Errors {
 }
 
 fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
+    if let Some(palette) = frame.user_palette() {
+        ui.palette = palette;
+    }
     // === Step 1. Read frame input and update app state ===
     let now = frame.timestamp_us();
     if app.sending_until != 0 && now >= app.sending_until {

@@ -161,6 +161,9 @@ impl<const N: usize> Write for Line<N> {
 }
 
 fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
+    if let Some(palette) = frame.user_palette() {
+        ui.palette = palette;
+    }
     let route = read_route(frame);
     let photo = route.photo.as_str();
     if frame.is_route_changed() {

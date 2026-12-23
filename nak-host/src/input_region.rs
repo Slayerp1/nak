@@ -1,11 +1,13 @@
 //! Per-View guest input queue and Frame Arena input-region writer. Packs pending text edits, watched boxes, the current
-//! route, request completions, queued input events, the right click and held scancodes at the top of the Frame Arena
-//! before `render()`.
+//! route, request completions, queued input events, the palette of the theme for apps, the right click and held scancodes
+//! at the top of the Frame Arena before `render()`.
 #![forbid(unsafe_code)]
 
+use std::array;
 use std::collections::VecDeque;
 use std::mem;
 
+use crate::theme::{PALETTE_SLOTS, Theme};
 use crate::view::GuestNet;
 use nak_abi::ABI_VERSION;
 use nak_abi::event::{
@@ -15,7 +17,8 @@ use nak_abi::event::{
     WheelEvent,
 };
 use nak_abi::frame::{
-    FRAME_INPUT_RIGHT_CLICK, FrameContext, HOST_INPUT_ALIGN, RightClickInput, TextSplice, WatchEntry,
+    FRAME_INPUT_RIGHT_CLICK, FRAME_INPUT_USER_PALETTE, FrameContext, HOST_INPUT_ALIGN, RightClickInput, TextSplice,
+    UserPaletteInput, WatchEntry,
 };
 use nak_abi::queue::Cqe;
 use nak_abi::wire::MAX_ROUTE_BYTES;
@@ -25,6 +28,7 @@ const CQE_BYTES: u32 = size_of::<Cqe>() as u32;
 const EVENT_BYTES: u32 = size_of::<InputEvent>() as u32;
 const RIGHT_CLICK_BYTES: u32 = size_of::<RightClickInput>() as u32;
 const SPLICE_BYTES: u32 = size_of::<TextSplice>() as u32;
+const USER_PALETTE_BYTES: u32 = size_of::<UserPaletteInput>() as u32;
 const WATCH_ENTRY_BYTES: u32 = size_of::<WatchEntry>() as u32;
 const MIN_EVENT_ROOM: u32 = 1024;
 const MAX_WRITEBACK_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
@@ -52,12 +56,15 @@ pub struct HostEnvironment {
     pub env_flags: u16,
 }
 
-/// The events of one View that wait for its next `render()`, oldest first, the scancodes it holds down and its right click.
+/// The events of one View that wait for its next `render()`, oldest first, and what every frame carries, the scancodes it
+/// holds down, its right click and its theme.
 #[derive(Default)]
 pub struct InputQueue {
     /// The ids of the right click, which every frame carries while one is other than 0. The first frame that carries
     /// `right_clicked_id` clears it.
     pub right_click: RightClickInput,
+    /// The theme the guest shows in, `None` while it keeps the colors of its author.
+    pub app_theme: Option<&'static Theme>,
     events: VecDeque<QueuedEvent>,
     scancodes_down: [u64; 4],
 }
@@ -245,11 +252,16 @@ impl InputQueue {
 }
 
 /// The most bytes a splice inserts in one frame with an input region of `budget` bytes, `watch_count` watch entries and a
-/// route of `route_len` bytes, so `MIN_EVENT_ROOM` bytes stay for the events and a `RightClickInput` fits.
+/// route of `route_len` bytes, so `MIN_EVENT_ROOM` bytes stay for the events and a `UserPaletteInput` and a
+/// `RightClickInput` fit.
 pub fn calculate_max_inserted(budget: u32, watch_count: usize, route_len: usize) -> usize {
     let route_bytes = (route_len as u32).next_multiple_of(HOST_INPUT_ALIGN);
-    let taken =
-        SPLICE_BYTES + WATCH_ENTRY_BYTES * watch_count as u32 + route_bytes + MIN_EVENT_ROOM + RIGHT_CLICK_BYTES;
+    let taken = SPLICE_BYTES
+        + WATCH_ENTRY_BYTES * watch_count as u32
+        + route_bytes
+        + MIN_EVENT_ROOM
+        + USER_PALETTE_BYTES
+        + RIGHT_CLICK_BYTES;
     let room = budget.saturating_sub(taken);
     (room & !(HOST_INPUT_ALIGN - 1)) as usize
 }
@@ -259,8 +271,9 @@ pub fn calculate_max_inserted(budget: u32, watch_count: usize, route_len: usize)
 /// their text payloads) as fit `budget`, plus the View's held scancodes. Drained completions with non-empty bodies move
 /// into `writes`, the first one whatever its size and the rest up to `MAX_WRITEBACK_BYTES_PER_FRAME`. Unsent completions
 /// and events stay queued in order for the next frame, and oversized committed text splits on a UTF-8 character boundary.
-/// The `RightClickInput` of `queue` ends the region while one of its ids is other than 0. Returns whether the region
-/// carries a key, a press or release of a pointer button or a right click.
+/// The palette of `InputQueue::app_theme` comes after them. The `RightClickInput` of `queue` ends the region while one of
+/// its ids is other than 0. Returns whether the region carries a key, a press or release of a pointer button or a right
+/// click.
 // @INVARIANT `splice`, `watches` and `route` fit `budget`, and every block starts 8-byte aligned, so the region ends at the
 // end of the Frame Arena. `calculate_max_inserted` leaves `MIN_EVENT_ROOM` after them, so 16 completions fit every frame
 pub fn write_input_region(
@@ -283,7 +296,8 @@ pub fn write_input_region(
     } else {
         RIGHT_CLICK_BYTES
     };
-    let budget = budget.saturating_sub(right_click_bytes);
+    let tail_bytes = queue.app_theme.map_or(0, |_| USER_PALETTE_BYTES) + right_click_bytes;
+    let budget = budget.saturating_sub(tail_bytes);
     let splice_bytes = splice.map_or(0, |input| calculate_splice_bytes(input.inserted.len()));
     let watch_bytes = WATCH_ENTRY_BYTES * watches.len() as u32;
     let route_bytes = (route.len() as u32).next_multiple_of(HOST_INPUT_ALIGN);
@@ -325,7 +339,7 @@ pub fn write_input_region(
         break;
     }
     let event_bytes = EVENT_BYTES * events.len() as u32;
-    let total = head_bytes + event_bytes + text_bytes.next_multiple_of(HOST_INPUT_ALIGN) + right_click_bytes;
+    let total = head_bytes + event_bytes + text_bytes.next_multiple_of(HOST_INPUT_ALIGN) + tail_bytes;
     let input_base = arena_end - total;
     if let Some(input) = splice {
         out.extend_from_slice(bytemuck::bytes_of(&input.splice));
@@ -366,7 +380,15 @@ pub fn write_input_region(
     for queued in &events {
         out.extend_from_slice(queued.text.as_bytes());
     }
-    out.resize((total - right_click_bytes) as usize, 0);
+    out.resize((total - tail_bytes) as usize, 0);
+    if let Some(theme) = queue.app_theme {
+        let colors = theme.list_colors();
+        out.extend_from_slice(bytemuck::bytes_of(&UserPaletteInput {
+            colors: array::from_fn(|slot| colors[slot].1),
+            count: PALETTE_SLOTS as u32,
+        }));
+        context.input_flags |= FRAME_INPUT_USER_PALETTE;
+    }
     if right_click_bytes != 0 {
         out.extend_from_slice(bytemuck::bytes_of(&right_click));
         context.input_flags |= FRAME_INPUT_RIGHT_CLICK;
@@ -447,6 +469,7 @@ fn build_environment_event(environment: &HostEnvironment) -> QueuedEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::MOCHA;
     use crate::view::tests::read_pod_array;
     use nak_abi::event::{POINTER_ACTION_DOWN, POINTER_BUTTON_PRIMARY};
     use nak_abi::frame::{MAX_HOST_INPUT_DIVISOR, calculate_max_watch_entries};
@@ -793,10 +816,10 @@ mod tests {
         assert!(!queue.has_waking_events());
     }
 
-    // Catches a splice that takes the room of the events or of the right click on the smallest arena with every watch and the
-    // longest route, which would hold back every event of a frame that pastes or the right click.
+    // Catches a splice stealing space from events, the palette, or right-click input on the smallest arena with max
+    // watches and route.
     #[test]
-    fn the_largest_splice_on_the_smallest_arena_leaves_room_for_an_event_and_the_right_click_at_the_end() {
+    fn the_largest_splice_on_the_smallest_arena_leaves_room_for_an_event_the_palette_and_the_right_click_at_the_end() {
         let budget = MIN_FRAME_ARENA_BYTES / MAX_HOST_INPUT_DIVISOR;
         let watch_count = calculate_max_watch_entries(MIN_FRAME_ARENA_BYTES) as usize;
         let watches = vec![WatchEntry::default(); watch_count];
@@ -818,6 +841,7 @@ mod tests {
         };
         let mut queue = InputQueue {
             right_click,
+            app_theme: Some(&MOCHA),
             ..InputQueue::default()
         };
         queue.push_text(&"t".repeat((MIN_EVENT_ROOM - EVENT_BYTES) as usize), 0);

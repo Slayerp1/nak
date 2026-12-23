@@ -5,7 +5,8 @@ use nak_abi::rotation::LOCAL_VIEWER_KEY;
 use nak_abi::wire::TRANSPORT_ERR_NO_NETWORK_ORIGIN;
 
 use super::*;
-use crate::theme::LIGHT;
+use crate::settings::AppTheme;
+use crate::theme::{LIGHT, MOCHA};
 
 // Catches a document whose file is gone that leaves its text or a page without Reload, a Reload that does not read the file
 // again, a bar, a title or a key that shows the viewer, and a step Back to a file that is gone which stays on its page
@@ -332,8 +333,8 @@ fn a_bare_name_of_a_document_in_the_bar_gives_its_two_forms_and_keeps_the_text_t
 }
 
 // Catches a viewer that draws every page in one palette, a dark theme of nak that gives a light page, a high contrast
-// setting that brings the text closer to the page, an open page that keeps its palette at a change, and a page opened
-// after it
+// setting that brings the text closer to the page, an open page that keeps its palette at a change, a page opened
+// after it, and a theme for apps that takes the place of the high contrast palette
 #[test]
 fn a_document_takes_the_dark_of_the_theme_and_the_high_contrast_setting_at_its_opening_and_at_a_change() {
     let dir = TempDir::create("shell-document-palette");
@@ -387,6 +388,13 @@ fn a_document_takes_the_dark_of_the_theme_and_the_high_contrast_setting_at_its_o
     fs::write(&later, "page a\n\npage b").unwrap();
     open_through_bar(shell, &later.to_string_lossy());
     wait_for_text(shell, &mut buffers, "page b");
+    assert_eq!(read_lightness(shell), dark_contrast);
+
+    shell.settings.values.app_theme = AppTheme::Picked(&MOCHA);
+    let themed = dir.path.join("c.md");
+    fs::write(&themed, "page a\n\npage c").unwrap();
+    open_through_bar(shell, &themed.to_string_lossy());
+    wait_for_text(shell, &mut buffers, "page c");
     assert_eq!(read_lightness(shell), dark_contrast);
 }
 

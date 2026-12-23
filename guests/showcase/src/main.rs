@@ -438,6 +438,9 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
     if frame.uses_dark_mode() {
         ui.palette = &Palette::GRAY_AMBER;
     }
+    if let Some(palette) = frame.user_palette() {
+        ui.palette = palette;
+    }
     // === Step 0. One-time first-frame setup ===
     if frame.is_first_frame() {
         init(app);

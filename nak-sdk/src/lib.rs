@@ -66,7 +66,7 @@
 #![warn(clippy::indexing_slicing)]
 
 use core::fmt;
-use core::mem::{self, offset_of};
+use core::mem::{self, MaybeUninit, offset_of};
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -74,8 +74,9 @@ use nak_abi::element::{
     MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement, count_ext_record_words,
 };
 use nak_abi::frame::{
-    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_RIGHT_CLICK, FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE,
-    FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, RightClickInput,
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_RIGHT_CLICK, FRAME_INPUT_USER_PALETTE, FRAME_OUTPUT_ARENA_OVERFLOW,
+    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_USER_PALETTE,
+    RightClickInput, UserPaletteInput,
 };
 use nak_abi::queue::Sqe;
 use nak_abi::route::{split_query_params, split_route};
@@ -128,6 +129,7 @@ const ELEMENT_BYTES: u32 = size_of::<UiElement>() as u32;
 const EXT_WORD_BYTES: u32 = size_of::<u32>() as u32;
 const SIGNED_DIGITS: usize = U32_DIGITS + 1;
 const FIRST_EXT_WORDS: u32 = MAX_EXT_RECORD_WORDS as u32;
+const FIRST_USER_PALETTES: usize = 16;
 const EXT_GROWTH: u32 = 4;
 const STYLE_TAIL_WORD: usize = offset_of!(UiElement, corner_radius) / 4;
 const A11Y_TAIL_WORD: usize = offset_of!(UiElement, role) / 4;
@@ -135,6 +137,8 @@ const _: () = assert!(
     offset_of!(UiElement, corner_radius) == 52
         && offset_of!(UiElement, border_width) == 54
         && offset_of!(UiElement, shadow_blur) == 55
+        && offset_of!(UserPaletteInput, count) == size_of::<Palette>()
+        && align_of::<UserPaletteInput>() == align_of::<Palette>()
 );
 
 static HEAP_OFFSET: AtomicU32 = AtomicU32::new(0);
@@ -145,6 +149,8 @@ static TEXT_SPLICE_OFFSET: AtomicU32 = AtomicU32::new(0);
 static EVENTS_OFFSET: AtomicU32 = AtomicU32::new(0);
 static EVENTS_COUNT: AtomicU32 = AtomicU32::new(0);
 static EXT_INDEX: ExtIndex = ExtIndex::new();
+static mut USER_PALETTES: Option<&'static KeptPalette> = None;
+static mut FIRST_PALETTE_PLACES: MaybeUninit<[KeptPalette; FIRST_USER_PALETTES]> = MaybeUninit::uninit();
 
 /// The UI builder passed to `render()` on each frame (`nak_ui::Ui<'static, ArenaSink>`).
 /// Because the Host reads `text` slices after `render()` returns, pass temporary or stack strings
@@ -734,10 +740,54 @@ impl Frame {
         FRAME_GEN.load(Ordering::Relaxed) == 1
     }
 
-    /// Whether dark mode is active, `ENV_DARK` of this frame. Follows the theme picked in `nak` settings.
+    /// Whether dark mode is active (`ENV_DARK`). Follows **Theme for apps** in `about:settings` while that theme
+    /// applies to this app, and the `nak` theme otherwise.
     #[inline]
     pub fn uses_dark_mode(&self) -> bool {
         self.0.env_flags & ENV_DARK != 0
+    }
+
+    /// Returns the palette picked under **Theme for apps** in `about:settings`, or `None` when that setting is off or
+    /// the user chose to keep this app's colors.
+    ///
+    /// ```
+    /// # use nak_sdk::{Frame, Ui};
+    /// fn render(frame: &Frame, ui: &mut Ui) {
+    ///     if let Some(palette) = frame.user_palette() {
+    ///         ui.palette = palette;
+    ///     }
+    ///     // Emit the page with ui.palette.
+    /// }
+    /// ```
+    ///
+    /// `nak` draws a frame that calls `user_palette()` as written and translates every other frame. Call it from the
+    /// app's `render` function, because a library calling it disables translation for the entire app.
+    ///
+    /// The colors behind a returned reference stay the same when the user picks a different theme, and the next call
+    /// returns a new reference. The first 16 distinct palettes live in static storage and use no Persistent App Heap
+    /// space. Each later one takes 72 bytes of the heap. When the heap is full, the call returns `None` and `nak`
+    /// translates the frame.
+    pub fn user_palette(&self) -> Option<&'static Palette> {
+        if self.0.input_flags & FRAME_INPUT_USER_PALETTE == 0 {
+            return None;
+        }
+        let right_click_bytes = if self.0.input_flags & FRAME_INPUT_RIGHT_CLICK == 0 {
+            0
+        } else {
+            size_of::<RightClickInput>() as u32
+        };
+        let end = self.0.frame_arena_offset + self.0.frame_arena_size - right_click_bytes;
+        // @SAFETY Only `run_frame` builds a `Frame`, for a Host-written frame with `FRAME_INPUT_USER_PALETTE` and a
+        // 4-byte-aligned block of at least 17 palette colors ending at `end`, with the count in its last word.
+        let palette = unsafe {
+            let count = locate(end - 4).cast::<u32>().read();
+            locate(end - 4 * (count + 1)).cast::<Palette>().read()
+        };
+        let palette = keep_palette(palette)?;
+        // @SAFETY A guest runs on one thread, and run_frame stored the FrameContext of this frame, which `render` does not
+        // borrow
+        unsafe { (*(&raw const log::FRAME_CONTEXT).read()).output_flags |= FRAME_OUTPUT_USER_PALETTE };
+        Some(palette)
     }
 
     /// Whether high contrast is requested, `ENV_HIGH_CONTRAST` of this frame.
@@ -1054,6 +1104,8 @@ pub unsafe fn run_frame(context: *mut FrameContext, render: impl FnOnce(&Frame, 
     };
     // @SAFETY A guest runs on one thread, and only the handles of `net` read the time and write the hook
     unsafe {
+        // The ABI gives this line to the guest, so a Host can hand it over with the bits of an earlier frame
+        (*context).output_flags = 0;
         (&raw mut log::FRAME_CONTEXT).write(context);
         (&raw mut net::FRAME_US).write(frame.0.timestamp_us);
         if let Some(start_frame) = (&raw const net::START_FRAME).read() {
@@ -1093,7 +1145,7 @@ pub unsafe fn run_frame(context: *mut FrameContext, render: impl FnOnce(&Frame, 
     let sink = ui.into_sink();
     // @SAFETY context is the FrameContext of this frame, and `render` borrowed a copy of it
     unsafe {
-        (*context).output_flags = output_flags;
+        (*context).output_flags |= output_flags;
         (*context).element_count = element_count;
         (*context).frame_bytes_used = usable_end - sink.high;
         (*context).redraw_at_us = redraw_at_us;
@@ -1367,6 +1419,42 @@ fn find_address(pointer: *const u8) -> u32 {
     (pointer.expose_provenance() - base) as u32
 }
 
+// Reuses an earlier entry for identical palettes. The first palettes stay off the heap so an app with an exact-sized
+// heap does not run out only because a user picked a theme.
+fn keep_palette(palette: Palette) -> Option<&'static Palette> {
+    // @SAFETY A guest runs on one thread, and only this function and test resets write these statics.
+    let newest = unsafe { (&raw const USER_PALETTES).read() };
+    let mut kept = newest;
+    let mut count = 0;
+    while let Some(entry) = kept {
+        if entry.palette == palette {
+            return Some(&entry.palette);
+        }
+        kept = entry.next;
+        count += 1;
+    }
+    let added = KeptPalette { palette, next: newest };
+    let entry = if count < FIRST_USER_PALETTES {
+        // @SAFETY The list holds `count` entries in slots `0..count`, so no reference aliases slot `count`.
+        unsafe {
+            let place = (&raw mut FIRST_PALETTE_PLACES).cast::<KeptPalette>().add(count);
+            place.write(added);
+            &*place
+        }
+    } else {
+        heap_alloc_slice(1, added)?.first()?
+    };
+    // @SAFETY As above
+    unsafe { (&raw mut USER_PALETTES).write(Some(entry)) };
+    Some(&entry.palette)
+}
+
+#[derive(Clone, Copy)]
+struct KeptPalette {
+    palette: Palette,
+    next: Option<&'static KeptPalette>,
+}
+
 const fn next_frame_gen(prev: u32) -> u32 {
     match prev.wrapping_add(1) {
         0 => 2,
@@ -1491,6 +1579,61 @@ mod tests {
         assert_eq!(next_frame_gen(2), 3);
         assert_eq!(next_frame_gen(u32::MAX - 1), u32::MAX);
         assert_eq!(next_frame_gen(u32::MAX), 2);
+    }
+
+    // Catches an output flag set without the input flag (rejected by `nak` 0.2), reading past `RightClickInput` or from
+    // the wrong end of a longer block, references mutating on theme change, early palettes consuming App Heap space, a
+    // full heap that still sets the flag, and a flag that stays from an earlier frame.
+    #[test]
+    fn a_kept_palette_holds_its_colors_after_a_change_of_theme_and_only_a_frame_with_a_palette_gets_the_output_flag() {
+        const ARENA_BYTES: u32 = 1024;
+        const HEAP_BYTES: u32 = size_of::<KeptPalette>() as u32;
+        let _statics = lock_statics();
+        let mut memory = std::vec![0u64; 256];
+        host_sim::reset_statics();
+        host_sim::set_guest_memory(memory.as_mut_ptr().expose_provenance());
+        let run = |input_flags: u32, theme: &Palette, added_colors: u32, end: u32| {
+            let count = size_of::<Palette>() as u32 / 4 + added_colors;
+            // @SAFETY The block lies inside the Frame Arena at the start of `memory`, which outlives the frames
+            unsafe {
+                locate(end - 4).cast::<u32>().write(count);
+                locate(end - 4 * (count + 1)).cast::<Palette>().write(*theme);
+            }
+            let mut context = FrameContext {
+                input_flags,
+                frame_arena_size: ARENA_BYTES,
+                heap_offset: ARENA_BYTES,
+                heap_size: HEAP_BYTES,
+                output_flags: u32::MAX,
+                ..FrameContext::default()
+            };
+            let mut palette = None;
+            // @SAFETY context is a live FrameContext, and its arena and heap lie in `memory`
+            unsafe { run_frame(&mut context, |frame, _| palette = frame.user_palette()) };
+            (palette, context.output_flags)
+        };
+        let right_click = size_of::<RightClickInput>() as u32;
+        let both = FRAME_INPUT_USER_PALETTE | FRAME_INPUT_RIGHT_CLICK;
+        let (mocha, output_flags) = run(both, &Palette::MOCHA, 1, ARENA_BYTES - right_click);
+        assert_eq!(output_flags, FRAME_OUTPUT_USER_PALETTE);
+        let (light, _) = run(FRAME_INPUT_USER_PALETTE, &Palette::LIGHT, 0, ARENA_BYTES);
+        assert!(mocha == Some(&Palette::MOCHA) && light == Some(&Palette::LIGHT));
+        let (mocha_again, _) = run(FRAME_INPUT_USER_PALETTE, &Palette::MOCHA, 0, ARENA_BYTES);
+        assert!(ptr::eq(mocha.unwrap(), mocha_again.unwrap()));
+        assert!(run(0, &Palette::MOCHA, 0, ARENA_BYTES) == (None, 0));
+        let keep = |bg| {
+            let palette = Palette { bg, ..Palette::MOCHA };
+            let (kept, output_flags) = run(FRAME_INPUT_USER_PALETTE, &palette, 0, ARENA_BYTES);
+            assert!(kept.is_none_or(|kept| *kept == palette));
+            (kept.is_some(), output_flags, HEAP_USED.load(Ordering::Relaxed))
+        };
+        for place in 3..=FIRST_USER_PALETTES as u32 {
+            assert_eq!(keep(place), (true, FRAME_OUTPUT_USER_PALETTE, 0));
+        }
+        assert_eq!(keep(17), (true, FRAME_OUTPUT_USER_PALETTE, HEAP_BYTES));
+        assert_eq!(keep(18), (false, 0, HEAP_BYTES));
+        host_sim::reset_statics();
+        host_sim::set_guest_memory(0);
     }
 
     // Catches an offset past the end of the Frame Arena that underflows the bound check and reads outside the input region.

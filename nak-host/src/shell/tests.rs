@@ -3198,7 +3198,7 @@ fn a_settings_button_writes_the_file_and_rebuilds_the_pages_of_every_tab() {
     buffers.draw(&mut shell);
     let scroll_by_page = find_settings_button(shell.view(0), &shell.settings, SettingsAction::ScrollByPage);
 
-    press_view_element(&mut shell, scroll_by_page.unwrap());
+    click_view_element(&mut shell, &mut buffers, scroll_by_page.unwrap());
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
     assert_eq!(written, "scrollbar_track=page\n");
     assert!(shell.settings.values.scroll.track_pages);
@@ -12832,7 +12832,7 @@ fn the_search_app_field_saves_its_text_when_it_loses_the_focus_and_keeps_a_refus
     type_search_url(&mut shell, &mut buffers, SEARCH_ENGINE);
     buffers.draw(&mut shell);
     let scroll_by_page = find_settings_button(shell.view(0), &shell.settings, SettingsAction::ScrollByPage);
-    press_view_element(&mut shell, scroll_by_page.unwrap());
+    click_view_element(&mut shell, &mut buffers, scroll_by_page.unwrap());
     assert!(shell.view(0).input.field_edit.is_none());
     let written = fs::read_to_string(dir.path.join("settings.cfg")).unwrap();
     assert!(written.contains("scrollbar_track=page"), "{written}");

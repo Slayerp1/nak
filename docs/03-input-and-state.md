@@ -63,11 +63,15 @@ Attach `Style::watch_size_and_visibility()` or `Style::watch_scroll()` to an ele
 
 ## Colors, Palettes, and Dark Mode
 
-The theme a person picks in `about:settings` colors only `nak` (its tabs, bars, built-in pages, and DevTools). An app keeps the colors it emits, so a person cannot accidentally turn a carefully tuned app unreadable. `about:themes` (opened from Appearance in `about:settings`) previews custom colors live on a sample pane or across the whole window until `Esc`, and switches between editing a full `nak` theme and a 17-color app palette. `Save` writes the colors to `<data folder>/themes/<id>.theme`, which gets a card under Appearance, and `Copy` puts either the theme file text or, in palette mode, a Rust `const` `Palette` on the clipboard.
+The theme picked in `about:settings` colors `nak` (its tabs, bars, built-in pages, and DevTools), while apps keep the colors they emit. **Theme for apps** below it overrides that: choosing `Same as nak` or a theme card recolors every app to match that theme.
+
+`nak` translates the colors of each finished frame, so apps need no code changes. Text preserves its original contrast up to 4.5:1. Strong fills such as a red button keep their hue, while pictures, `ui.pixels`, and captions over pictures remain unchanged. `frame.uses_dark_mode()` follows the app theme while enabled. Right-clicking an app offers **Keep the colors of this app**, and `about:settings` lists excluded apps.
+
+`about:themes` (opened from Appearance in `about:settings`) previews custom colors live on a sample pane or across the whole window until `Esc`, and switches between editing a full `nak` theme and a 17-color app palette. `Save` writes the colors to `<data folder>/themes/<id>.theme`, which gets a card under Appearance, and `Copy` puts either the theme file text or, in palette mode, a Rust `const` `Palette` on the clipboard.
 
 ### One Palette for the App
 
-Every frame starts with `ui.palette` set to `&Palette::GRAY` in dark mode (a dark gray palette with white buttons and blue links) and to `&Palette::LIGHT` in light mode. Dark mode is `frame.uses_dark_mode()`, which follows the theme picked in `nak` settings. Assign another `&'static Palette` at the top of `render()` to recolor every widget emitted after it.
+Every frame starts with `ui.palette` set to `&Palette::GRAY` in dark mode (a dark gray palette with white buttons and blue links) and to `&Palette::LIGHT` in light mode. Dark mode is `frame.uses_dark_mode()`, which follows the theme picked in `about:settings`, or **Theme for apps** when enabled. Assign another `&'static Palette` at the top of `render()` to recolor every widget emitted after it.
 
 Built-in constants on `Palette` are `GRAY`, `GRAY_STEEL`, `GRAY_TEAL`, `GRAY_AMBER`, `SLATE`, `MOCHA`, `EMBER`, and `LIGHT`. Struct update syntax builds a custom variation in a `const`:
 
@@ -110,7 +114,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
 
 ### Following the Person With `uses_dark_mode()`
 
-`frame.uses_dark_mode()` returns the dark preference reported by `nak` without looping over `EVENT_ENVIRONMENT`. That flag follows the theme picked in `about:settings`.
+`frame.uses_dark_mode()` returns the dark preference reported by `nak` without looping over `EVENT_ENVIRONMENT`. That flag follows the theme the app renders in: the `nak` theme by default, or **Theme for apps** when enabled in `about:settings`.
 
 An app with its own toggle can initialize from the preference on the first frame and let the toggle take over after that:
 

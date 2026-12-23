@@ -5038,31 +5038,12 @@ impl Palette {
     /// assert_eq!(Palette::LIGHT.readable_on(YELLOW, Palette::LIGHT.card), hex("#A98E1C"));
     /// ```
     pub fn readable_on(&self, color: u32, fill: u32) -> u32 {
-        self.move_to_contrast(color, fill, MARK_CONTRAST)
+        move_to_contrast(color, self.text, fill, MARK_CONTRAST)
     }
 
     /// Same as [`Palette::readable_on`], with a minimum contrast of 4.5:1 for small text.
     pub fn readable_text_on(&self, color: u32, fill: u32) -> u32 {
-        self.move_to_contrast(color, fill, TEXT_CONTRAST)
-    }
-
-    // Independent channel rounding in `blend_opaque` can dip luminance right after crossing `least`, so binary search
-    // can miss the first valid strength. `limit` encodes the `calculate_contrast` threshold without a division per step.
-    fn move_to_contrast(&self, color: u32, fill: u32, least: u32) -> u32 {
-        if calculate_contrast(color, fill) >= least {
-            return color;
-        }
-        let fill = calculate_luminance(fill);
-        let is_text_lighter = calculate_luminance(self.text) > fill;
-        let limit = if is_text_lighter {
-            fill / 100 * least
-        } else {
-            (fill / least + 1) * 100
-        };
-        (1..=u8::MAX)
-            .map(|strength| blend_opaque(color, self.text, strength))
-            .find(|&mix| (calculate_luminance(mix) >= limit) == is_text_lighter)
-            .unwrap_or(self.text)
+        move_to_contrast(color, self.text, fill, TEXT_CONTRAST)
     }
 }
 
@@ -5169,6 +5150,28 @@ pub const fn blend_opaque(base: u32, tint: u32, alpha: u8) -> u32 {
         shift += 8;
     }
     blended
+}
+
+/// Returns `color` unchanged if its contrast against `fill` is at least `least` hundredths, or blends it toward `end`
+/// with the smallest block-scanned strength that reaches it (falling back to `end` if none does).
+// Independent channel rounding in `blend_opaque` can dip luminance right after crossing `least`, so binary search can
+// miss a valid mix. Probe every 16th strength, then scan the first passing block. `limit` avoids dividing per step.
+#[doc(hidden)]
+pub fn move_to_contrast(color: u32, end: u32, fill: u32, least: u32) -> u32 {
+    if calculate_contrast(color, fill) >= least {
+        return color;
+    }
+    let fill = calculate_luminance(fill);
+    let is_end_lighter = calculate_luminance(end) > fill;
+    let limit = if is_end_lighter {
+        fill / 100 * least
+    } else {
+        (fill / least + 1) * 100
+    };
+    let reaches = |&strength: &u8| (calculate_luminance(blend_opaque(color, end, strength)) >= limit) == is_end_lighter;
+    let last = (15..=u8::MAX).step_by(16).find(reaches);
+    last.and_then(|last| (last - 15..=last).find(reaches))
+        .map_or(end, |strength| blend_opaque(color, end, strength))
 }
 
 /// `rgba` with straight alpha, such as a color of `Palette`, with each color channel multiplied by the alpha and

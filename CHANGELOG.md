@@ -3,6 +3,7 @@
 ### Added
 
 - **Restart** button on `about:updates` after an update, which starts the new version with the same options and closes the tabs of that window
+- **Theme for apps** in `about:settings` (off by default) to recolor apps with a chosen theme while keeping text readable and pictures unchanged, plus **Keep the colors of this app** in an app's right-click menu
 - **mdBook includes** in local pages and packed sites, expanding `{{#include}}` and `{{#rustdoc_include}}` directives (with live reload on save for local pages) and opening or packing a book's `src` directory directly with `nak my-book` and `nak-pack pack my-book`
 - **Color helpers on `Palette`** (`toward_text`, `readable_on`, and `readable_text_on`) to derive shades and adjust app colors for readability on both dark and light palettes
 - **Live catalog reload in `nakd`** via Enter in its terminal, `SIGHUP` on Linux and macOS, or `Server::reload_catalog`, serving updated `.nak` files without dropping open connections

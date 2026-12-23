@@ -28,6 +28,8 @@ use crate::scroll::{HORIZONTAL, SCROLL_BITS, ScrollStates, Scrollbar, TargetOutc
 use crate::theme::Theme;
 pub use anchor::Anchor;
 use anchor::find_subtree_end;
+pub use app_colors::AppColors;
+use app_colors::TranslatedPaint;
 use bytemuck::{Pod, Zeroable};
 #[cfg(test)]
 pub(crate) use deterministic_fonts::DeterministicAtlas;
@@ -87,6 +89,7 @@ pub use top_layer::{GroupStep, OpenLayer, PressDismissals, TooltipTrigger};
 use top_layer::{TopLayer, lies_in};
 
 mod anchor;
+mod app_colors;
 #[cfg(any(test, fuzzing))]
 mod deterministic_fonts;
 #[cfg(any(test, fuzzing))]
@@ -1308,6 +1311,8 @@ pub struct CapturedFrame {
     ext_index          : Box<ExtIndex>,
     logical_ext_words  : Vec<u32>,
     device_px_elements : Vec<u32>,
+    /// Translated hover and active paints sorted by element index, or empty when translation is off.
+    translated_paints  : Vec<TranslatedPaint>,
 
     watched            : Vec<u32>,
     scroll_containers  : Vec<ScrollContainer>,
@@ -1498,6 +1503,7 @@ impl CapturedFrame {
         self.logical_elements.clear();
         self.logical_ext_words.clear();
         self.device_px_elements.clear();
+        self.translated_paints.clear();
         self.rgba_scratch.clear();
         self.encoded_pictures.clear();
         self.encoded_leaves.clear();
@@ -6837,6 +6843,15 @@ impl LayoutSolver {
             let start = if has_hover { 1 + EXT_PAINT_BLOCK_WORDS } else { 1 };
             let fields = mask >> EXT_ACTIVE_FIELDS_SHIFT;
             paint_fields(element, fields, &record[start..], scale_permille, cq_lengths);
+        }
+        let paints = &self.frame.translated_paints;
+        if let Ok(at) = paints.binary_search_by_key(&(index as u32), |paint| paint.index) {
+            let colors = if is_pressed {
+                paints[at].active
+            } else {
+                paints[at].hover
+            };
+            [element.bg_color, element.border_color, element.text_color] = colors;
         }
     }
 

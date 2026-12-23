@@ -11,7 +11,7 @@ use crate::glyphs::HostFonts;
 use crate::gpu_primitive::{GpuPrimitive, PRIM_KIND_IMAGE};
 use crate::input_region::{InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::tests::{HostFrame, TestArena, build_host_frame, scroll_root};
-use crate::layout::{CapturedFrame, ClipRect, LayoutSolver, SqeList};
+use crate::layout::{AppColors, CapturedFrame, ClipRect, LayoutSolver, SqeList};
 use crate::net::RemoteAddress;
 use crate::net::test_support::build_idle_client;
 use crate::os::startup::StartupTimer;
@@ -26,6 +26,7 @@ use crate::sandbox::test_support::{
 use crate::sandbox::{MAX_FRAME_INSTRUCTIONS, NakInstance, verify_nak};
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL};
 use crate::text_edit::TextEdit;
+use crate::theme::MOCHA;
 use crate::view::tests::create_test_instance;
 use crate::view::{FrameTimings, GuestAddress, View};
 use nak_abi::element::{
@@ -1054,6 +1055,33 @@ fn measure_dashboard_pass0_and_conversion_to_1250() {
         }
         MEASURED_DASHBOARD_FRAMES * elements
     });
+}
+
+#[test]
+#[ignore]
+fn measure_dashboard_colors_in_the_theme_for_apps() {
+    let mut instance = load_guest("dashboard");
+    render_guest(&mut instance);
+    let arena = instance.view();
+    let mut frame = CapturedFrame::default();
+    let mut kept_table = AppColors::default();
+    for (name, is_warm) in [("cold", false), ("warm", true)] {
+        let name = format!("dashboard colors in a theme, {name} table");
+        let elements = instance.view().read_frame_context().element_count.into();
+        measure_timed_batch(&name, "element", elements, |runs| {
+            (0..runs)
+                .map(|_| {
+                    let mut new_table = AppColors::default();
+                    let colors = if is_warm { &mut kept_table } else { &mut new_table };
+                    let (images, submissions) = (&mut EncodedImages::default(), &mut SqeList::default());
+                    (frame.capture_and_validate_pass0(&arena, VIEWPORT, images, submissions)).unwrap();
+                    let started = Instant::now();
+                    frame.translate_colors(&MOCHA.palette, colors);
+                    started.elapsed()
+                })
+                .collect()
+        });
+    }
 }
 
 #[test]

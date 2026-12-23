@@ -43,7 +43,8 @@ const TAB_DOTS_KEY: &str = "tab_dots";
 const DEFAULT_SEARCH_URL_KEY: &str = "default_search_url";
 const PICTURE_MEMORY_KEY: &str = "picture_memory";
 const THEME_KEY: &str = "theme";
-const KNOWN_KEYS: [&str; 13] = [
+const APP_THEME_KEY: &str = "app_theme";
+const KNOWN_KEYS: [&str; 14] = [
     SMOOTH_SCROLL_KEY,
     WHEEL_LINES_KEY,
     SCROLLBAR_TRACK_KEY,
@@ -57,7 +58,11 @@ const KNOWN_KEYS: [&str; 13] = [
     DEFAULT_SEARCH_URL_KEY,
     PICTURE_MEMORY_KEY,
     THEME_KEY,
+    APP_THEME_KEY,
 ];
+/// Prefix of the key for an app that keeps its colors, followed by its id. The value is its name. Kept outside
+/// `KNOWN_KEYS`, so resetting to defaults preserves it.
+const KEEP_COLORS_KEY_START: &str = "keep_colors.";
 /// Outside `KNOWN_KEYS`, so a reset to the defaults does not bring the question of the first start back.
 const FIRST_RUN_KEY: &str = "first_run_answered";
 /// Outside `KNOWN_KEYS`, so a reset to the defaults does not turn the daily check of updates back on.
@@ -74,6 +79,7 @@ const AUTO_HIDE: &str = "auto_hide";
 const ALWAYS: &str = "always";
 const ON_FAULT: &str = "on_fault";
 const ON_LOAD: &str = "on_load";
+const SAME_AS_NAK: &str = "same_as_nak";
 const MAX_WHEEL_LINES: u32 = 10;
 const BYTES_PER_MIB: usize = 1 << 20;
 const DEFAULT_PICTURE_MEMORY_BYTES: usize = 512 << 20;
@@ -116,6 +122,7 @@ pub struct Settings {
     pub checks_updates           : bool,
     /// The picked theme, `None` for the default one.
     pub theme                    : Option<&'static Theme>,
+    pub app_theme                : AppTheme,
 }
 
 impl Default for Settings {
@@ -133,8 +140,24 @@ impl Default for Settings {
             picture_memory_bytes: DEFAULT_PICTURE_MEMORY_BYTES,
             checks_updates: true,
             theme: None,
+            app_theme: AppTheme::Off,
         }
     }
+}
+
+/// Theme used to recolor apps.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum AppTheme {
+    Off,
+    SameAsNak,
+    Picked(&'static Theme),
+}
+
+/// An app that keeps its author's colors under every `AppTheme`.
+pub struct KeptApp {
+    /// App identifier returned by `View::calculate_app_color_id`.
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -172,6 +195,9 @@ pub enum SettingsAction {
     ToggleTabDots,
     /// The id of a theme of nak or of a theme file.
     SetTheme(&'static str),
+    SetAppTheme(AppTheme),
+    /// Removes the app at this index in `SettingsState::kept_apps`.
+    RemoveKeptApp(usize),
     PickDraftColor(usize),
     StartDraft(&'static Theme),
     SetDraftForNak(bool),
@@ -372,6 +398,7 @@ pub struct HeldDataDir {
 #[derive(Default)]
 pub struct SettingsState {
     pub values          : Settings,
+    pub kept_apps       : Vec<KeptApp>,
     /// The zoom a drag on a zoom slider of the settings page shows until the release applies it.
     pub dragged_zoom    : Option<SettingsAction>,
     pub search_draft    : Option<SearchDraft>,
@@ -431,6 +458,31 @@ impl SettingsState {
     /// The theme nak draws with, the theme under edit while the window shows it, else the picked one, else Slate.
     pub fn theme(&self) -> &'static Theme {
         self.window_draft.or(self.values.theme).unwrap_or_default()
+    }
+
+    /// Returns the theme applied to `app`, or `None` when it keeps its author's colors. `app` is the id from
+    /// `View::calculate_app_color_id`.
+    pub fn find_app_theme(&self, app: &str) -> Option<&'static Theme> {
+        match self.values.app_theme {
+            _ if self.keeps_app_colors(app) => None,
+            AppTheme::Off => None,
+            AppTheme::SameAsNak => Some(self.theme()),
+            AppTheme::Picked(theme) => Some(theme),
+        }
+    }
+
+    pub fn keeps_app_colors(&self, app: &str) -> bool {
+        self.kept_apps.iter().any(|kept| kept.id == app)
+    }
+
+    /// Toggles whether `app` keeps its author's colors.
+    // A file name can contain a line break, which would split the settings.cfg entry
+    pub fn toggle_app_colors(&mut self, app: &str, name: &str) {
+        let name = name.replace(is_forbidden_metadata_char, "");
+        self.write_keys(&[KeyChange {
+            key: &format!("{KEEP_COLORS_KEY_START}{app}"),
+            value: (!self.keeps_app_colors(app)).then_some(&name),
+        }]);
     }
 
     /// The theme whose card has the ring in Settings.
@@ -517,6 +569,19 @@ impl SettingsState {
             }
             SettingsAction::NeverShowHome => self.write_key(CLOSE_LAST_VIEW_KEY, CLOSE),
             SettingsAction::SetTheme(id) => self.write_key(THEME_KEY, id),
+            SettingsAction::SetAppTheme(app_theme) => {
+                let value = match app_theme {
+                    AppTheme::Off => OFF,
+                    AppTheme::SameAsNak => SAME_AS_NAK,
+                    AppTheme::Picked(theme) => theme.id,
+                };
+                self.write_key(APP_THEME_KEY, value);
+            }
+            SettingsAction::RemoveKeptApp(at) => {
+                if let Some(id) = self.kept_apps.get(at).map(|kept| kept.id.clone()) {
+                    self.toggle_app_colors(&id, "");
+                }
+            }
             SettingsAction::PickDraftColor(slot) => {
                 let draft = self.start_draft();
                 draft.picked = slot;
@@ -1313,6 +1378,8 @@ impl SettingsState {
             Ok(stamp) => {
                 self.seen_file = SeenFile::Present(stamp);
                 self.error = None;
+                // The written text can name a theme file another window saved
+                self.scan_theme_files();
             }
             Err(error) => self.error = Some(error),
         }
@@ -1470,7 +1537,9 @@ impl SettingsState {
 
     fn apply_text(&mut self) {
         self.values = self.os_defaults.clone();
-        self.invalid_values = apply_known_keys(&mut self.values, &split_lines(&self.text), &self.file_themes);
+        let lines = split_lines(&self.text);
+        self.invalid_values = apply_known_keys(&mut self.values, &lines, &self.file_themes);
+        self.kept_apps = lines.into_iter().filter_map(parse_kept_app).collect();
     }
 
     fn find_crashes_dir(&self) -> Option<PathBuf> {
@@ -1659,9 +1728,9 @@ impl DraftHistory {
     }
 }
 
-// The ids `settings.cfg` reads as a theme of nak, the one an older nak wrote for the theme of the OS included
+// Words `settings.cfg` accepts as a built-in theme or app-theme option, including the legacy system-theme value
 fn is_builtin_id(id: &str) -> bool {
-    id == FORMER_SYSTEM_THEME || find_theme(&[], id).is_some()
+    [FORMER_SYSTEM_THEME, OFF, SAME_AS_NAK].contains(&id) || find_theme(&[], id).is_some()
 }
 
 pub fn write_first_run_answer(dir: &Path) -> Result<(), String> {
@@ -1779,10 +1848,26 @@ fn apply_value(values: &mut Settings, key: &str, value: &str, file_themes: &[&'s
         PICTURE_MEMORY_KEY => values.picture_memory_bytes = parse_picture_memory(value)?,
         THEME_KEY if value == FORMER_SYSTEM_THEME => values.theme = None,
         THEME_KEY => values.theme = Some(find_theme(file_themes, value)?),
+        APP_THEME_KEY => {
+            values.app_theme = match value {
+                OFF => AppTheme::Off,
+                SAME_AS_NAK => AppTheme::SameAsNak,
+                id => AppTheme::Picked(find_theme(file_themes, id)?),
+            };
+        }
         CHECK_UPDATES_KEY => values.checks_updates = parse_choice(value, OFF, ON)?,
         _ => {}
     }
     Some(())
+}
+
+fn parse_kept_app(line: &str) -> Option<KeptApp> {
+    let id = parse_key(line)?.strip_prefix(KEEP_COLORS_KEY_START)?.to_owned();
+    let (_, name) = line.split_once(KEY_END)?;
+    Some(KeptApp {
+        id,
+        name: name.trim().to_owned(),
+    })
 }
 
 fn find_theme(file_themes: &[&'static Theme], id: &str) -> Option<&'static Theme> {
@@ -1923,6 +2008,7 @@ pub(crate) mod tests {
     use crate::data_dir::tests::TempDir;
     use crate::data_dir::{build_home_data_dir, build_portable_dir, find_data_dir, find_move_target};
     use crate::os::files::FolderOwner;
+    use crate::theme::tests::DUSK_FILE;
 
     const OS_DEFAULTS: Settings = Settings {
         scroll: ScrollPreferences {
@@ -1941,6 +2027,7 @@ pub(crate) mod tests {
         picture_memory_bytes: DEFAULT_PICTURE_MEMORY_BYTES,
         checks_updates: true,
         theme: None,
+        app_theme: AppTheme::Off,
     };
 
     pub(crate) fn read_temp_settings(dir: &TempDir, os_defaults: Settings) -> SettingsState {
@@ -2260,16 +2347,17 @@ pub(crate) mod tests {
         );
         assert!(state.banner().is_none());
 
-        let text = "close_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\ntheme=sepia\n";
+        let text = "close_last_view=sometimes\naddress_bar=maybe\nsymbol_fetch=never\ntheme=sepia\napp_theme=sepia\n";
         fs::write(&path, text).unwrap();
         assert!(state.read_changed_file());
         assert_eq!(state.values.close_last_view, CloseLastView::HomeOnLastTab);
         assert!(!state.values.always_shows_address_bar);
         assert!(!state.values.fetches_symbols_on_load);
         assert!(state.values.theme.is_none());
+        assert_eq!(state.values.app_theme, AppTheme::Off);
         assert_eq!(
             state.banner().unwrap(),
-            "Invalid value in settings.cfg, default used for close_last_view=sometimes, address_bar=maybe, symbol_fetch=never, theme=sepia"
+            "Invalid value in settings.cfg, default used for close_last_view=sometimes, address_bar=maybe, symbol_fetch=never, theme=sepia, app_theme=sepia"
         );
 
         fs::write(&path, "theme=system\n").unwrap();
@@ -2331,6 +2419,23 @@ pub(crate) mod tests {
         assert!(portable.is_dir());
         assert_eq!(state.data_dir.as_ref().unwrap().path, portable);
         assert_eq!(find().path, portable);
+    }
+
+    // Catches a click that reads the pick of another window before the theme file it names, which leaves the default theme
+    // and a message on an invalid value
+    #[test]
+    fn a_setting_written_after_another_window_saved_and_picked_a_theme_finds_its_file() {
+        let dir = TempDir::create("settings-new-theme");
+        let mut state = read_temp_settings(&dir, OS_DEFAULTS);
+        let themes = dir.path.join(THEMES_DIR_NAME);
+        fs::create_dir(&themes).unwrap();
+        fs::write(themes.join("dusk.theme"), DUSK_FILE).unwrap();
+        fs::write(dir.path.join(SETTINGS_FILE_NAME), "theme=dusk\napp_theme=dusk\n").unwrap();
+
+        state.apply_action(SettingsAction::ScrollByPage);
+        assert!(state.banner().is_none());
+        assert_eq!(state.theme().id, "dusk");
+        assert_eq!(state.find_app_theme("app").map(|theme| theme.id), Some("dusk"));
     }
 
     // Catches a setting written in a window whose nak-data folder another window moved to the computer, which made the

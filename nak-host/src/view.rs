@@ -23,8 +23,9 @@ use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::{
-    CapturedFrame, CaretTarget, ClipRect, FocusedField, HeaderOutput, LayoutError, LayoutSolveResult, LayoutSolver,
-    ScrollContainer, SqeList, TargetSolve, TextSelection, TooltipTrigger, capture_header_output, capture_panic_lines,
+    AppColors, CapturedFrame, CaretTarget, ClipRect, FocusedField, HeaderOutput, LayoutError, LayoutSolveResult,
+    LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection, TooltipTrigger, capture_header_output,
+    capture_panic_lines,
 };
 use crate::link::{escape_target, resolve_route};
 use crate::local_files::{
@@ -47,6 +48,7 @@ use crate::scroll::{
 use crate::settings::SettingsState;
 use crate::symbols::{FaultLookup, FrameSymbol, find_fault_symbols, read_fault_symbols};
 use crate::text_edit::{TextEdit, TextUnit};
+use crate::theme::Theme;
 use crate::tooltip::TooltipState;
 use crate::typed_address::{TypedAddress, has_nak_suffix};
 use crate::update::read_unix_secs;
@@ -111,8 +113,9 @@ const MAX_COLOR_MEMORY: usize = 16;
 const MIN_HOLD_US: u64 = 100_000;
 const HOLD_MARGIN_US: u64 = 40_000;
 const WINDOW_APP_ID_PREFIX: &str = "nak.app.";
+const LOCAL_VIEWER_NAME: &str = "Markdown files";
 const BUNDLE_TASKBAR_TAG: &[u8] = b"bundle\0";
-const WINDOW_APP_ID_BYTES: usize = 16;
+const APP_HASH_BYTES: usize = 16;
 const REFUSED_DOCUMENT_NAME: &str = r"nak does not open a name that starts with a dot, contains ~, :, \ or a broken % escape, includes .key or .pem, is not UTF-8, or names a Windows device";
 const UNRESOLVED_DOCUMENT_PATH: &str =
     "its name on disk differs in case, or it is a link that nak does not follow from this folder";
@@ -180,6 +183,8 @@ pub struct InputState {
     /// allowing the next `OP_NAVIGATE_ROUTE` to push a history entry. Cleared by Host navigations and loads.
     pub has_push_activation : bool,
     pub env_flags           : u16,
+    /// The theme the guest shows in, `None` while it keeps the colors of its author.
+    pub app_theme           : Option<&'static Theme>,
 
     /// The hover the guest was last rendered with, `FrameContext::hover_ids` of that frame.
     pub hover_ids           : [u64; FRAME_HOVER_IDS],
@@ -379,12 +384,7 @@ impl AppLock {
             (_, _, GuestAddress::Remote(remote)) => remote.format_host_with_port().into_bytes(),
             _ => return None,
         };
-        let hash = Sha256::digest(identity);
-        let hex: String = hash[..WINDOW_APP_ID_BYTES]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Some(format!("{WINDOW_APP_ID_PREFIX}{hex}"))
+        Some(format!("{WINDOW_APP_ID_PREFIX}{}", format_app_hash(&identity)))
     }
 }
 
@@ -476,6 +476,8 @@ pub struct View {
     hidden_at               : Option<Instant>,
     /// Whether the last frame the guest received carried `FRAME_INPUT_HIDDEN`.
     guest_sees_hidden       : bool,
+    /// The theme of the last frame of the guest on screen.
+    drawn_app_theme         : Option<&'static Theme>,
     has_changed_files       : bool,
     last_hidden_run_at_us   : u64,
 
@@ -524,6 +526,7 @@ impl View {
                 instance: Box::new(instance),
                 spare_frame: CapturedFrame::default(),
                 images: EncodedImages::default(),
+                app_colors: AppColors::default(),
             },
             image,
             address,
@@ -1058,6 +1061,24 @@ impl View {
         }
     }
 
+    /// The id of the guest in the exceptions of the theme for apps. It outlives a new version, address or place on disk,
+    /// and every local Markdown file has the one of the viewer.
+    pub fn calculate_app_color_id(&self) -> Option<String> {
+        let ViewSource::Guest(guest) = &self.source else {
+            return None;
+        };
+        let identity = [guest.key.genesis.as_slice(), &guest.read_header().app_id].concat();
+        Some(format_app_hash(&identity))
+    }
+
+    /// The name of the guest in the list of those exceptions, which a title it sets while it runs does not change.
+    pub fn format_app_name(&self) -> Cow<'_, str> {
+        match self.shown_key() {
+            Some(_) => self.source.format_console_label(),
+            None => Cow::Borrowed(LOCAL_VIEWER_NAME),
+        }
+    }
+
     /// Publisher key shown in the window chrome, returning `None` for the embedded viewer (`LOCAL_VIEWER_KEY`).
     pub fn shown_key(&self) -> Option<&PublisherKey> {
         self.publisher_key().filter(|key| key.genesis != LOCAL_VIEWER_KEY)
@@ -1498,24 +1519,30 @@ impl View {
         (self.solver).find_scrollbar_at(pointer_x, pointer_y, &self.input.scrolls)
     }
 
-    /// Puts the environment of the user ahead of any event, for the opening frame of a new guest.
-    pub fn start_guest_input(&mut self, environment: &HostEnvironment) {
-        self.input.env_flags = environment.env_flags;
+    /// Queues the initial environment ahead of all events for a new guest. `environment` excludes `ENV_DARK`, which is
+    /// derived from `settings` for this guest.
+    pub fn start_guest_input(&mut self, environment: &HostEnvironment, settings: &SettingsState) {
+        let environment = self.resolve_app_theme(environment, settings);
         if self.guest().is_some() {
-            self.input.queue.push_environment_first(environment);
+            self.input.queue.push_environment_first(&environment);
         }
     }
 
-    /// Queues a change of the environment of the user for a guest, hidden or on screen, in the place of one that still
-    /// waits, so a throttled guest reads it once it runs again.
-    pub fn push_environment(&mut self, environment: &HostEnvironment) {
-        self.input.env_flags = environment.env_flags;
-        if self.guest().is_some() {
-            self.input.queue.push_environment(environment);
+    /// Queues an environment update for a guest (hidden or visible), replacing any pending one. `is_new` reports whether
+    /// `environment` changed since the previous call. Returns whether the environment or effective theme changed.
+    // @INVARIANT Guests still wake when only their theme changed because translation needs a fresh author-colored frame.
+    pub fn push_environment(&mut self, environment: &HostEnvironment, settings: &SettingsState, is_new: bool) -> bool {
+        let before = (self.input.env_flags, self.input.app_theme);
+        let resolved = self.resolve_app_theme(environment, settings);
+        let has_guest = self.guest().is_some();
+        let mut has_changed = has_guest && (is_new || before != (self.input.env_flags, self.input.app_theme));
+        if has_changed {
+            self.input.queue.push_environment(&resolved);
         }
         if let Some(staged) = self.staged_mut() {
-            staged.push_environment(environment);
+            has_changed |= staged.push_environment(environment, settings, is_new);
         }
+        has_changed
     }
 
     /// Gives the focus to the text input `id` of the last frame with all of its text selected, as Tab does, and takes it away
@@ -1743,6 +1770,7 @@ impl View {
             context.input_flags |= FRAME_INPUT_ROUTE_CHANGED;
         }
         let mut job = guest.lend_job(context, is_opening, false);
+        job.app_theme = self.input.app_theme;
         job.route_count = untold_route_change;
         job.has_push_activation = self.input.has_push_activation;
         job.is_immediate = mem::take(&mut self.has_immediate_input) || is_opening;
@@ -1815,6 +1843,7 @@ impl View {
             && !self.is_hidden
             && !self.is_staged
             && !leaves_valid_range
+            && job.app_theme == self.drawn_app_theme
             && job.context.input_flags & shows_now == 0
             && may_hold_now;
         self.sent_watches.clone_from(&self.watches);
@@ -2012,6 +2041,9 @@ impl View {
             } else {
                 self.solver.swap_frame(&mut job.frame);
             }
+            // Switch focus ring and selection theme in the same frame as the translated colors.
+            self.drawn_app_theme = job.app_theme;
+            self.solver.set_theme(job.app_theme.unwrap_or_default());
             self.bind_path_pictures(Instant::now());
             self.frame_serial += 1;
             // @INVARIANT A frame that fails Pass 0 reaches the solver cleared, so the View keeps the title of the last valid one
@@ -2704,7 +2736,7 @@ impl View {
         let is_opening = staged.needs_opening_frame();
         staged.set_scale(context.scale_permille);
         if is_opening {
-            staged.start_guest_input(environment);
+            staged.start_guest_input(environment, settings);
         }
         let timings = &mut FrameTimings::default();
         staged.dispatch_render(context, is_opening, settings, timings)
@@ -3297,6 +3329,7 @@ impl View {
             is_hidden: false,
             hidden_at: None,
             guest_sees_hidden: false,
+            drawn_app_theme: None,
             has_changed_files: false,
             last_hidden_run_at_us: 0,
             image_decodes: ImageDecodes::default(),
@@ -3808,6 +3841,17 @@ impl View {
         }
     }
 
+    fn resolve_app_theme(&mut self, environment: &HostEnvironment, settings: &SettingsState) -> HostEnvironment {
+        self.input.app_theme = self
+            .calculate_app_color_id()
+            .and_then(|app| settings.find_app_theme(&app));
+        self.input.env_flags = environment.env_flags | self.input.app_theme.unwrap_or(settings.theme()).env_flags();
+        HostEnvironment {
+            env_flags: self.input.env_flags,
+            ..environment.clone()
+        }
+    }
+
     // Returns whether the Host changed the route again while the job was out
     // A frame that panicked holds only the log lines `capture_panic_lines` kept, which reach the Console before its banner
     fn start_adopted_job(&mut self, job: &mut RenderJob) -> bool {
@@ -3842,6 +3886,7 @@ impl View {
             instance: job.instance,
             spare_frame: job.frame,
             images: job.images,
+            app_colors: job.app_colors,
         };
         self.input_bytes = job.input;
         self.return_written_bytes();
@@ -4658,6 +4703,7 @@ impl Guest {
             instance,
             spare_frame,
             images,
+            app_colors,
         } = mem::replace(&mut self.instance, in_flight)
         else {
             unreachable!("a View hands out one job at a time");
@@ -4675,6 +4721,8 @@ impl Guest {
             result: Ok(0),
             frame: spare_frame,
             images,
+            app_theme: None,
+            app_colors,
             pass0: Ok(()),
             sqes: SqeList::default(),
             header: HeaderOutput::default(),
@@ -4714,6 +4762,8 @@ pub struct RenderJob {
     result              : Result<u32, GuestFault>,
     frame               : CapturedFrame,
     images              : EncodedImages,
+    app_theme           : Option<&'static Theme>,
+    app_colors          : AppColors,
     pass0               : Result<(), LayoutError>,
     sqes                : SqeList,
     header              : HeaderOutput,
@@ -4803,7 +4853,12 @@ impl RenderJob {
                 self.images.start_frame(self.context.timestamp_us);
                 self.pass0 = (self.frame)
                     .capture_and_validate_pass0(&arena, viewport, &mut self.images, &mut self.sqes)
-                    .map(|()| self.frame.convert_to_scale(scale_permille));
+                    .map(|()| {
+                        if let Some(theme) = self.app_theme {
+                            self.frame.translate_colors(&theme.palette, &mut self.app_colors);
+                        }
+                        self.frame.convert_to_scale(scale_permille);
+                    });
             }
             self.pass0_us = calculate_elapsed_us(pass0_started);
         }
@@ -5160,6 +5215,7 @@ enum InstanceState {
         instance: Box<NakInstance>,
         spare_frame: CapturedFrame,
         images: EncodedImages,
+        app_colors: AppColors,
     },
     InFlight {
         ticket: u64,
@@ -5343,6 +5399,15 @@ fn format_call_chain(pc: u32, callers: impl Iterator<Item = u32>) -> String {
     callers.fold(format!("pc {}", format_address(pc)), |chain, caller| {
         format!("{chain} < {}", format_address(caller))
     })
+}
+
+// Truncated SHA-256 hex digest identifying an app for the taskbar and `settings.cfg`.
+fn format_app_hash(identity: &[u8]) -> String {
+    let hash = Sha256::digest(identity);
+    hash[..APP_HASH_BYTES]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn format_address(pc: u32) -> String {

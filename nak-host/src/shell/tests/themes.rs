@@ -6,7 +6,7 @@ use crate::pages::{
     DRAFT_PANE_OTHER_TAB, DRAFT_PANE_TABS, DRAFT_PICKER_ROOM, DRAFT_STARTS, DRAFT_SWATCH_ID_NAME, OPEN_THEME_EDITOR,
     SETTINGS_CARDS, ThemeCardIds, find_draft_lit,
 };
-use crate::settings::DraftLit;
+use crate::settings::{AppTheme, DraftLit};
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
 use crate::theme::{
     COLOR_NOTES, GRAYS, LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MIN_TEXT_CONTRAST, PALETTE_SLOTS, THEME_SLOTS,
@@ -21,14 +21,10 @@ use nak_ui::{Palette, with_alpha};
 fn a_click_on_a_theme_card_colors_nak_at_once_turns_the_app_beside_it_light_and_stays_for_the_next_run() {
     let dir = TempDir::create("shell-theme-click");
     let files = GuestFiles::write("theme_click", 1);
-    fs::write(&files.paths[0], pack_guest("counter", &TEST_KEY)).unwrap();
-    let mut shell = open_settings(&dir);
-    shell.settings.values.always_shows_address_bar = true;
-    shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    let app = View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client());
-    shell.load_into_view(1, app, HistoryWrite::Push, 1280, 800);
     let mut buffers = FrameBuffers::new();
-    wait_until(&mut shell, &mut buffers, 1, "Counter", |text| text == "Counter");
+    let mut shell = open_app_beside_settings(&dir, &files, &mut buffers);
+    shell.settings.values.always_shows_address_bar = true;
+    buffers.draw(&mut shell);
     let app_ring = read_app_ring(&shell);
     assert_eq!(shell.view(1).background_color(), Some(Palette::GRAY.bg));
     let [bar, page] = read_bar_and_page(&shell);
@@ -59,6 +55,81 @@ fn a_click_on_a_theme_card_colors_nak_at_once_turns_the_app_beside_it_light_and_
     let mut next_run = open_settings(&dir);
     buffers.draw(&mut next_run);
     assert_eq!(read_bar_and_page(&next_run), [light_bar, light_page]);
+}
+
+// Catches a pick that leaves an open app in the colors of its author, a frame with the colors of one theme and the ring
+// of another, the choice «Same as nak» that does not follow a new theme of nak, a dark flag that stays with the theme of
+// nak, and Off that leaves a color of the theme behind
+#[test]
+fn the_theme_for_apps_colors_an_open_app_with_its_ring_and_off_brings_its_colors_back() {
+    let dir = TempDir::create("shell-app-theme");
+    let files = GuestFiles::write("app_theme", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_app_beside_settings(&dir, &files, &mut buffers);
+    let own_look = read_app_look(&shell);
+    for (action, theme) in [(AppTheme::Picked(&LIGHT), &LIGHT), (AppTheme::SameAsNak, &SLATE)] {
+        let before = read_app_look(&shell);
+        click_draft_control(&mut shell, &mut buffers, SettingsAction::SetAppTheme(action));
+        let new_look = wait_for_new_look(&mut shell, &mut buffers, &before);
+        assert_eq!(new_look[..2], [theme.palette.bg, theme.focus_ring]);
+        assert_eq!(shell.view(1).input.env_flags, theme.env_flags());
+    }
+    let before = read_app_look(&shell);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetTheme(LIGHT.id));
+    let light_look = wait_for_new_look(&mut shell, &mut buffers, &before);
+    assert_eq!(light_look[..2], [LIGHT.palette.bg, LIGHT.focus_ring]);
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetTheme(SLATE.id));
+    let slate_look = wait_for_new_look(&mut shell, &mut buffers, &light_look);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetAppTheme(AppTheme::Off));
+    assert_eq!(wait_for_new_look(&mut shell, &mut buffers, &slate_look), own_look);
+}
+
+// Catches an entry of the page menu that is there while the choice is off, an exception that does not reach the open
+// app, that the next run forgets, that a reset to the defaults or another app loses, and a Remove button that leaves it
+#[test]
+fn an_app_with_an_exception_keeps_its_colors_in_the_next_run_until_the_button_in_settings_removes_it() {
+    let dir = TempDir::create("shell-app-theme-kept");
+    let files = GuestFiles::write("app_theme_kept", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_app_beside_settings(&dir, &files, &mut buffers);
+    let own_look = read_app_look(&shell);
+    assert!(open_app_menu(&mut shell, &mut buffers).is_none());
+    shell.close_popover();
+    click_draft_control(
+        &mut shell,
+        &mut buffers,
+        SettingsAction::SetAppTheme(AppTheme::Picked(&LIGHT)),
+    );
+    let light_look = wait_for_new_look(&mut shell, &mut buffers, &own_look);
+
+    let [x, y] = open_app_menu(&mut shell, &mut buffers).expect("the menu has the entry");
+    click_at(&mut shell, &mut buffers, x, y);
+    assert_eq!(wait_for_new_look(&mut shell, &mut buffers, &light_look), own_look);
+
+    let mut next_run = open_app_beside_settings(&dir, &files, &mut buffers);
+    assert_eq!(read_app_look(&next_run), own_look);
+    let other_files = GuestFiles::write("app_theme_other", 1);
+    fs::write(&other_files.paths[0], pack_guest("hello", &TEST_KEY)).unwrap();
+    next_run.apply_shell_action(NEW_VIEW, 1280, 800);
+    let other = View::open_file(&other_files.paths[0], ROOT_ROUTE, &build_idle_client());
+    next_run.load_into_view(2, other, HistoryWrite::Push, 1280, 800);
+    wait_until(&mut next_run, &mut buffers, 2, "hello", |text| text == "hello from nak");
+    assert_eq!(next_run.view(2).background_color(), Some(LIGHT.palette.bg));
+
+    assert!(has_view_text(next_run.view(0), &next_run.view(1).format_app_name()));
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::ResetToDefaults);
+    click_draft_control(
+        &mut next_run,
+        &mut buffers,
+        SettingsAction::SetAppTheme(AppTheme::Picked(&LIGHT)),
+    );
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::RemoveKeptApp(0));
+    assert_eq!(wait_for_new_look(&mut next_run, &mut buffers, &own_look), light_look);
+    assert_eq!(
+        fs::read_to_string(dir.path.join("settings.cfg")).unwrap(),
+        "app_theme=light\n"
+    );
 }
 
 // Catches a line or a title of nak that takes the color of the buttons, which Slate cannot show since its links and its
@@ -1562,6 +1633,59 @@ fn open_settings(dir: &TempDir) -> Shell {
     shell.set_settings(read_temp_settings(dir, Settings::default()));
     shell.render_opening_frame(1280, 800);
     shell
+}
+
+// Opens `about:settings` on `dir` with `files` loaded in the adjacent View and waited to its first frame.
+fn open_app_beside_settings(dir: &TempDir, files: &GuestFiles, buffers: &mut FrameBuffers) -> Shell {
+    fs::write(&files.paths[0], pack_guest("counter", &TEST_KEY)).unwrap();
+    let mut shell = open_settings(dir);
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    let app = View::open_file(&files.paths[0], ROOT_ROUTE, &build_idle_client());
+    shell.load_into_view(1, app, HistoryWrite::Push, 1280, 800);
+    wait_until(&mut shell, buffers, 1, "Counter", |text| text == "Counter");
+    shell
+}
+
+// Captures the app page fill, focus ring, and every element's three colors.
+fn read_app_look(shell: &Shell) -> Vec<u32> {
+    let view = shell.view(1);
+    let page = view.background_color().unwrap();
+    let elements = view.solver().elements().iter();
+    let colors = elements.flat_map(|element| [element.bg_color, element.border_color, element.text_color]);
+    [page].into_iter().chain(read_app_ring(shell)).chain(colors).collect()
+}
+
+// Draws until the app's look differs from `before`, returning the first changed frame.
+fn wait_for_new_look(shell: &mut Shell, buffers: &mut FrameBuffers, before: &[u32]) -> Vec<u32> {
+    let give_up = Instant::now() + LOAD_WAIT;
+    loop {
+        let look = read_app_look(shell);
+        if look != before {
+            return look;
+        }
+        assert!(Instant::now() < give_up, "the app keeps its look");
+        shell.receive_worker_replies();
+        buffers.draw(shell);
+        thread::yield_now();
+    }
+}
+
+// Opens the app's context menu and returns the center of the app-colors entry, if shown.
+fn open_app_menu(shell: &mut Shell, buffers: &mut FrameBuffers) -> Option<[i32; 2]> {
+    let pane = shell.calculate_view_rects()[1];
+    shell.apply_pointer_move(PhysicalPosition::new(
+        (pane.max_x - 40).into(),
+        (pane.max_y - 40).into(),
+    ));
+    buffers.draw(shell);
+    for is_pressed in [true, false] {
+        shell.apply_mouse_button(MouseButton::Right, is_pressed, Instant::now(), 1280, 800);
+    }
+    buffers.draw(shell);
+    buffers.draw(shell);
+    assert!(shell.open_popover.is_some());
+    let rect = find_shell_rect(shell, ITEM_APP_COLORS)?;
+    Some([rect.x + rect.w / 2, rect.y + rect.h / 2])
 }
 
 fn write_theme_file(dir: &TempDir, name: &str, bytes: &[u8]) {

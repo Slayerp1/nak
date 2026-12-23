@@ -303,7 +303,7 @@ fn a_change_of_the_environment_during_the_wait_reaches_app2() {
         utc_offset_minutes: 120,
         ..HostEnvironment::default()
     };
-    view.push_environment(&environment);
+    view.push_environment(&environment, &SettingsState::default(), true);
     let staged = view.staged().unwrap();
     assert!(staged.input.queue.has_waking_events());
 }

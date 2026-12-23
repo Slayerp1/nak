@@ -18,7 +18,7 @@ use crate::scroll::{HORIZONTAL, LANDED_AXIS, SavedScroll, ScrollOffset, ScrollTa
 use crate::settings::SettingsState;
 use crate::sim_world::SplitMix64;
 use crate::text_edit::TextEdit;
-use crate::theme::SLATE;
+use crate::theme::{LIGHT, MOCHA, SLATE};
 use crate::view::image_decodes::ImageDecodes;
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_MODAL, A11Y_TAKES_POINTER, A11Y_TOGGLED, CONTAINER_COL, CONTAINER_ROW, EXT_COLOR_FIELD,
@@ -30,7 +30,7 @@ use nak_abi::element::{
 };
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FRAME_OUTPUT_ACTIVE_BITS, calculate_max_watch_entries};
 use nak_abi::icon;
-use nak_abi::nak_file::{NakHeader, SectionLayout};
+use nak_abi::nak_file::{MAX_FRAME_ARENA_BYTES, NakHeader, SectionLayout};
 use nak_abi::queue::{
     MAX_LOG_BYTES, OP_ACTION, OP_CANCEL, OP_LOG_ERROR, OP_LOG_WARNING, OP_NAVIGATE_ROUTE, OP_QUERY,
     OP_SCROLL_INTO_VIEW, OP_STREAM_OPEN, OP_STREAM_READ, SQE_NO_0RTT, SQE_QUIC_ONLY, SQE_REPLACE_ROUTE,
@@ -38,12 +38,14 @@ use nak_abi::queue::{
 };
 use nak_abi::wire::{MAX_SQE_META_BYTES, MAX_SQE_RECV_BYTES, MAX_SQE_SEND_BYTES_PER_FRAME};
 use nak_ui::{
-    Ext, IntoStyle, MAX_EXT_INDEX_RECORDS, Paint, Palette, SELECTION_COLOR, Style, Variant, id, item_id, item_index,
+    Ext, IntoStyle, MAX_EXT_INDEX_RECORDS, Paint, Palette, SELECTION_COLOR, Style, Variant, blend_opaque,
+    calculate_contrast, id, item_id, item_index,
 };
 
 const CENTER_MAIN: u32 = ALIGN_CENTER << MAIN_ALIGN_SHIFT;
 const CENTER_CROSS: u32 = ALIGN_CENTER << CROSS_ALIGN_SHIFT;
 const MEASURED_FRAMES: u64 = 100;
+const DASHBOARD_ELEMENTS: usize = 106_273;
 const PAGE_ID: u64 = 9;
 const MEASURED_TEXT_LINE: &str = "the quick brown fox jumps over the lazy dog 0123456789";
 const HOST_BUTTON: u64 = id("go");
@@ -1092,6 +1094,33 @@ fn find_focus_ring(solver: &LayoutSolver, index: usize, view_rect: ClipRect) -> 
     let rings = collect_focus_rings(solver, index, view_rect);
     assert!(rings.len() <= 1, "element {index} has {} rings", rings.len());
     rings.first().copied()
+}
+
+// Captures a logical-pixel frame after Pass 0 and translates it into `palette`.
+fn translate_frame(
+    palette: &Palette,
+    colors: &mut AppColors,
+    write: impl FnOnce(&mut Ui<&mut LayoutSolver>),
+) -> LayoutSolver {
+    let mut solver = LayoutSolver::new();
+    build_host_frame(write).capture(&mut solver).unwrap();
+    solver.frame.translate_colors(palette, colors);
+    solver
+}
+
+// Returns `index` with hover or active paints applied at its center.
+fn paint_element(solver: &mut LayoutSolver, index: usize, is_pressed: bool) -> UiElement {
+    solve_painted(solver, [-1, -1], 0);
+    let center = calculate_center(solver, index);
+    solve_painted(solver, center, 0);
+    let mut element = solver.elements()[index];
+    solver.apply_paint(index, is_pressed, &mut element);
+    element
+}
+
+fn find_text(solver: &LayoutSolver, text: &str) -> usize {
+    let mut indices = 0..solver.elements().len();
+    indices.find(|&index| solver.element_text(index) == text).unwrap()
 }
 
 pub(crate) fn find_element(solver: &LayoutSolver, id: u64) -> usize {
@@ -7229,6 +7258,162 @@ fn every_length_of_a_frame_converts_down_and_a_set_size_keeps_at_least_one_devic
     }
 }
 
+// Catches lost text contrast, altered strong-fill labels, recolored captions over photos, menus misclassified as photo
+// overlays or as content of their anchor, shared records leaking one element's paint to another, lost alpha, and
+// controls merging into the page.
+#[test]
+fn an_app_in_the_theme_of_the_person_keeps_what_its_colors_said() {
+    let [page_bg, white, muted, red, ghost] = [0x1014_18FF, 0xF0F0_F0FF, 0x8B94_9EFF, 0xCF22_2EFF, 0xFFFF_FF18];
+    let palette = LIGHT.palette;
+    let mut solver = translate_frame(&palette, &mut AppColors::default(), |ui| {
+        let colored = |rgba: u32| Style::new().text_color(rgba);
+        let row = (Style::new().w(200).h(20).takes_pointer()).hover(Paint::new().text_color(white));
+        ui.container(Style::new().col().bg(page_bg), |ui| {
+            ui.text(colored(white), "A paragraph of the app");
+            ui.text(colored(muted), "A hint");
+            ui.container(Style::new().bg(red), |ui| {
+                ui.text(colored(white), "Delete");
+                ui.text(row.id(ROW).text_color(muted), "On the red fill");
+            });
+            ui.text(row.id(OTHER_ROW).text_color(muted), "On the page");
+            ui.container(Style::new().bg(red), |ui| {
+                ui.image_path(Style::new().w(40).h(40), "/photo.png", "");
+                ui.text(colored(white).overlay(), "Caption");
+                ui.container(Style::new().id(MENU_PANEL).top_layer(), |ui| {
+                    ui.text(colored(white), "Menu")
+                });
+            });
+            let button = Style::new().takes_pointer().w(40).h(20);
+            ui.element(button.id(CARD).bg(ghost));
+            ui.element(button.id(FIELD).bg(page_bg + 0x0101_0100));
+        });
+    });
+    let read_text = |text: &str| solver.elements()[find_text(&solver, text)].text_color;
+    for (text, rgba) in [("A paragraph of the app", white), ("A hint", muted), ("Menu", white)] {
+        let least = calculate_contrast(rgba, page_bg).min(450);
+        assert!(calculate_contrast(read_text(text), palette.bg) >= least, "{text}");
+        assert_ne!(read_text(text), rgba, "{text}");
+    }
+    assert_eq!([read_text("Delete"), read_text("Caption")], [white, white]);
+    let [faded, edge] = [CARD, FIELD].map(|id| solver.elements()[find_element(&solver, id)]);
+    assert!(faded.bg_color as u8 == ghost as u8 && faded.bg_color != ghost);
+    assert_eq!((edge.border_width, edge.border_color), (1, palette.border));
+
+    let body = read_text("A paragraph of the app");
+    let rows = [ROW, OTHER_ROW].map(|id| find_element(&solver, id));
+    let [first, second] = rows.map(|index| solver.elements()[index].ext_index);
+    assert_eq!(first, second);
+    assert_eq!(
+        rows.map(|index| paint_element(&mut solver, index, false).text_color),
+        [white, body]
+    );
+}
+
+// Catches a strong hover fill that keeps its color under a text that turned light, a gray one of a red button that turns
+// dark under a white label, a border that ends on the color of its card, a hover border that the added edge writes over, a
+// text that keeps its hovered color on the pressed fill of its parent, and the box of a photo that takes the color of the
+// page behind a white caption, also with a tooltip on the photo and with the photo in a container
+#[test]
+fn a_painted_fill_and_the_box_of_a_photo_keep_the_text_on_them_readable_in_the_theme_of_the_person() {
+    let [white, ink, yellow, red] = [0xFFFF_FFFF, 0x2020_20FF, 0xFFE9_70FF, 0xCF22_2EFF];
+    let [black, gray] = [0x0000_00FF, 0xE0E0_E0FF];
+    let mut solver = translate_frame(&MOCHA.palette, &mut AppColors::default(), |ui| {
+        let colored = |rgba: u32| Style::new().text_color(rgba);
+        let row = Style::new().w(200).h(20).takes_pointer();
+        ui.container(Style::new().col().bg(white), |ui| {
+            for (id, fill) in [(ROW, yellow), (OTHER_ROW, 0xFFE9_70C0)] {
+                ui.container(row.id(id).hover(Paint::new().bg(fill)), |ui| {
+                    ui.text(colored(ink), "A row")
+                });
+            }
+            ui.element(row.id(EMPTY_BOX).bg(0x3030_30FF).border(0x8080_80FF, 1));
+            let edged = row.id(FIELD).bg(0xFEFE_FEFF).hover(Paint::new().border(red, 2));
+            ui.element(edged.active(Paint::new().bg(yellow)));
+            ui.container(row.id(CARD).bg(red).hover(Paint::new().bg(gray)), |ui| {
+                ui.text(colored(white), "Delete")
+            });
+            let pressed = row.id(TAB_CLOSE).bg(gray).active(Paint::new().bg(0x3030_30FF));
+            ui.container(pressed, |ui| {
+                ui.text(colored(ink).hover(Paint::new().text_color(0xFF80_80FF)), "Pressed");
+            });
+            let photo = Style::new().w(40).h(40).bg(black);
+            ui.container(Style::new(), |ui| {
+                ui.image_path(photo.id(PICTURE), "/photo.png", "");
+                ui.tooltip("Taken in June");
+                let caption = colored(white).overlay().id(TAB).takes_pointer();
+                ui.text(caption.hover(Paint::new().bg(black)), "Caption");
+            });
+            ui.container(Style::new(), |ui| {
+                ui.container(Style::new().id(BACKDROP).bg(black), |ui| {
+                    ui.image_path(photo.id(MAP), "/photo.png", "");
+                });
+                ui.tooltip("Taken in July");
+                ui.text(colored(white).overlay(), "Caption");
+            });
+            ui.image_path(photo.id(BADGE), "/photo.png", "");
+        });
+    });
+    let find = |id: u64| find_element(&solver, id);
+    let rows = [ROW, OTHER_ROW].map(find);
+    let [button, field, pressed, bordered] = [CARD, FIELD, TAB_CLOSE, EMPTY_BOX].map(find);
+    let boxes = [PICTURE, BACKDROP, MAP, BADGE].map(|id| solver.elements()[find(id)].bg_color == black);
+    assert_eq!(boxes, [true, true, true, false]);
+
+    let caption = find(TAB);
+    assert_eq!(paint_element(&mut solver, caption, false).bg_color, black);
+    assert_eq!(paint_element(&mut solver, button, false).bg_color, gray);
+    for row in rows {
+        let hovered = paint_element(&mut solver, row, false).bg_color;
+        let hovered = blend_opaque(MOCHA.palette.bg, hovered, hovered as u8);
+        assert!(calculate_contrast(solver.elements()[row + 1].text_color, hovered) >= 450);
+    }
+    let bordered = solver.elements()[bordered];
+    assert!(calculate_contrast(bordered.border_color, bordered.bg_color) >= 300);
+    let borders = [false, true].map(|is_pressed| paint_element(&mut solver, field, is_pressed));
+    for painted in borders {
+        assert!(painted.border_width == 2 && painted.border_color != MOCHA.palette.border);
+    }
+    let [fill, text] = [pressed, pressed + 1].map(|index| paint_element(&mut solver, index, true));
+    assert!(calculate_contrast(text.text_color, fill.bg_color) >= 450);
+}
+
+// Catches a frame with only muted text that takes it for the text of the app, so the page turns brighter or darker while
+// the app loads, and one that stays with such a scale once the full text is there
+#[test]
+fn a_frame_with_only_muted_text_leaves_the_colors_of_the_app_where_they_were() {
+    let translate = |colors: &mut AppColors, texts: &[u32]| {
+        let solver = translate_frame(&MOCHA.palette, colors, |ui| {
+            ui.container(Style::new().col().bg(0x1014_18FF), |ui| {
+                for &rgba in texts {
+                    ui.text(Style::new().text_color(rgba), "A line of the app");
+                }
+            });
+        });
+        let elements = solver.elements()[1..].iter();
+        elements.map(|element| element.text_color).collect::<Vec<u32>>()
+    };
+    let [white, muted] = [0xF0F0_F0FF, 0x8B94_9EFF];
+    let mut kept = AppColors::default();
+    translate(&mut kept, &[muted]);
+    let full = translate(&mut kept, &[muted, white]);
+    assert_eq!(full, translate(&mut AppColors::default(), &[muted, white]));
+    assert_eq!(translate(&mut kept, &[muted]), full[..1]);
+}
+
+// Catches a red text with the lightness of its page that stands for the text of the app, so every fill ends on the page
+#[test]
+fn a_red_text_as_dark_as_its_page_leaves_the_fills_of_the_app_apart() {
+    let palette = MOCHA.palette;
+    let solver = translate_frame(&palette, &mut AppColors::default(), |ui| {
+        ui.container(Style::new().col().bg(0x3636_36FF), |ui| {
+            ui.text(Style::new().text_color(0xFF00_00FF), "A warning");
+            ui.element(Style::new().id(CARD).w(40).h(20).bg(0x6060_60FF));
+        });
+    });
+    let card = solver.elements()[find_element(&solver, CARD)];
+    assert!(calculate_contrast(card.bg_color, palette.bg) >= 130);
+}
+
 // Catches a box of the Host in device pixels whose size, offset, hover paint or bounds the conversion scales, and a record it
 // shares with a box in logical pixels that converts for both of them or for neither.
 #[test]
@@ -8072,6 +8257,69 @@ fn a_track_in_a_row_whose_used_width_passes_i32_max_leaves_the_row_in_deficit() 
     solve_at(&mut solver, 1000, 0);
     assert_eq!(solver.intrinsic[0].used_child_w, i32::MAX);
     assert!(solver.scratch[0].remaining_free_w < 0);
+}
+
+#[test]
+#[ignore]
+fn measure_theme_for_apps_with_distinct_colors_on_every_element() {
+    let largest = (MAX_FRAME_ARENA_BYTES - FRAME_ELEMENTS_OFFSET) as usize / size_of::<UiElement>();
+    let cases = [
+        (DASHBOARD_ELEMENTS, false, false),
+        (largest, false, false),
+        (largest, true, false),
+        (largest, false, true),
+    ];
+    for (count, has_paint, is_chain) in cases {
+        let mut solver = LayoutSolver::new();
+        let mut ui = solver.begin_host_frame(0);
+        let paint = Paint::new().bg(0x3040_50FF).text_color(0xA0C0_E0FF);
+        let style = if has_paint {
+            Style::new()
+                .takes_pointer()
+                .hover(paint)
+                .active(paint.border(0xE0C0_A0FF, 2))
+        } else {
+            Style::new().into()
+        };
+        ui.container(Style::new().bg(0x1014_18FF), |ui| {
+            for _ in 1..count {
+                ui.element(style);
+            }
+        });
+        let frame = &mut solver.frame;
+        let mut colors = SplitMix64::new(1);
+        for (parent, element) in (0..).zip(&mut frame.elements[1..]) {
+            if is_chain {
+                element.0.layout_flags |= PIXELS_LEAF;
+                element.0.parent_index = parent;
+            }
+            let [first, second] = [colors.next_u64(), colors.next_u64()];
+            // Yellows on dark fills, which walk furthest for their contrast on the light fills of the theme
+            element.0.bg_color = first as u32 & 0x2F2F_2F00 | 0xFF;
+            element.0.border_color = (first >> 32) as u32 & 0x0F3F_3F00 | 0xF0C0_00FF;
+            element.0.text_color = second as u32 & 0x0F3F_3F00 | 0xF0C0_00FF;
+            element.0.text_len = 1;
+        }
+        let written = frame.elements.clone();
+        let mut app_colors = AppColors::default();
+        let shape = match (has_paint, is_chain) {
+            (true, _) => " with a hover and a pressed paint",
+            (_, true) => " in a chain of pictures",
+            _ => "",
+        };
+        let name = format!("theme for apps, three distinct colors on each of {count} elements{shape}");
+        measure_timed_batch(&name, "element", count as u64, |runs| {
+            (0..runs)
+                .map(|_| {
+                    frame.elements.clone_from(&written);
+                    frame.translated_paints.clear();
+                    let started = Instant::now();
+                    frame.translate_colors(&LIGHT.palette, &mut app_colors);
+                    started.elapsed()
+                })
+                .collect()
+        });
+    }
 }
 
 #[test]

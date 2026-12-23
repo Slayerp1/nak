@@ -53,7 +53,7 @@ use crate::scale::{
     to_logical_subpx,
 };
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
-use crate::settings::{CloseLastView, SearchDraft, SettingsAction, SettingsState, StepSource};
+use crate::settings::{AppTheme, CloseLastView, SearchDraft, SettingsAction, SettingsState, StepSource};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection};
 use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
@@ -93,14 +93,15 @@ use ui::{
     ADDRESS_ID_NAME, BANNER_UPDATES_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip,
     BarTips, CONTEXT_MENU_PANEL, COPY_KEY, CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip,
     DEVTOOLS, DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS,
-    ITEM_BACK, ITEM_CLOSE_LEFT, ITEM_CLOSE_OTHERS, ITEM_CLOSE_RIGHT, ITEM_CLOSE_TAB, ITEM_COPY, ITEM_COPY_LINK,
-    ITEM_CUT, ITEM_FORWARD, ITEM_NEW_TAB, ITEM_OPEN_LINK_TAB, ITEM_OPEN_LINK_VIEW, ITEM_ORIGIN_KEY, ITEM_PASTE,
-    ITEM_PASTE_AND_GO, ITEM_REDO, ITEM_RELOAD, ITEM_RELOAD_TAB, ITEM_SELECT_ALL, ITEM_UNDO, KEY_ID_NAME, KEY_PANEL,
-    MENU, MENU_DEVTOOLS, MENU_LINE, MenuEntry, NEW_TAB, NEW_TAB_BESIDE, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS,
-    OPEN_SETTINGS, OPEN_SHORTCUTS, OPEN_UPDATES, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME,
-    SEARCH_ID_NAME, SPINNER_DOTS, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME,
-    write_active_border, write_address_preview, write_autoscroll_ring, write_capture_pill, write_cells,
-    write_context_menu, write_cut_tooltip, write_dividers, write_loading_pill, write_viewport_size, write_window_bar,
+    ITEM_APP_COLORS, ITEM_BACK, ITEM_CLOSE_LEFT, ITEM_CLOSE_OTHERS, ITEM_CLOSE_RIGHT, ITEM_CLOSE_TAB, ITEM_COPY,
+    ITEM_COPY_LINK, ITEM_CUT, ITEM_FORWARD, ITEM_NEW_TAB, ITEM_OPEN_LINK_TAB, ITEM_OPEN_LINK_VIEW, ITEM_ORIGIN_KEY,
+    ITEM_PASTE, ITEM_PASTE_AND_GO, ITEM_REDO, ITEM_RELOAD, ITEM_RELOAD_TAB, ITEM_SELECT_ALL, ITEM_UNDO, KEY_ID_NAME,
+    KEY_PANEL, MENU, MENU_DEVTOOLS, MENU_LINE, MenuEntry, NEW_TAB, NEW_TAB_BESIDE, NEW_VIEW, OPEN_LICENSES,
+    OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, OPEN_SHORTCUTS, OPEN_UPDATES, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME,
+    RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPINNER_DOTS, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME,
+    ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring, write_capture_pill,
+    write_cells, write_context_menu, write_cut_tooltip, write_dividers, write_loading_pill, write_viewport_size,
+    write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -2173,7 +2174,7 @@ impl Shell {
         let context = self.build_frame_context(index, view_rect, has_pointer, 0);
         if starts_guest {
             let environment = self.environment.clone();
-            self.view_mut(index).start_guest_input(&environment);
+            self.tabs[self.active].views[index].start_guest_input(&environment, &self.settings);
         }
         self.dispatch_view_job(index, context, true)
     }
@@ -4364,7 +4365,9 @@ impl Shell {
         ]);
         let selects_page = is_running && edit.is_none();
         let shows_key = is_running && view.shown_key().is_some();
-        if selects_page || shows_key {
+        let has_app_theme = self.settings.values.app_theme != AppTheme::Off;
+        let app = view.calculate_app_color_id().filter(|_| is_running && has_app_theme);
+        if selects_page || shows_key || app.is_some() {
             items.push(MENU_LINE);
         }
         if selects_page {
@@ -4372,6 +4375,14 @@ impl Shell {
         }
         if shows_key {
             items.push(MenuEntry::new(ITEM_ORIGIN_KEY, "Origin & key...", !self.is_app_mode));
+        }
+        if let Some(app) = app {
+            let label = if self.settings.keeps_app_colors(&app) {
+                "Use the theme for apps"
+            } else {
+                "Keep the colors of this app"
+            };
+            items.push(MenuEntry::new(ITEM_APP_COLORS, label, true));
         }
         items
     }
@@ -4465,6 +4476,13 @@ impl Shell {
             ITEM_FORWARD => self.navigate(index, Navigation::Forward, window_w, window_h),
             ITEM_RELOAD => self.reload_view(index, window_w, window_h),
             ITEM_ORIGIN_KEY => self.open_key_popover(index),
+            ITEM_APP_COLORS => {
+                if let Some(app) = view.calculate_app_color_id() {
+                    let name = view.format_app_name().into_owned();
+                    self.settings.toggle_app_colors(&app, &name);
+                    self.rebuild_from_settings();
+                }
+            }
             ITEM_COPY if field == 0 => {
                 if let Some(text) = self.collect_page_selection(index) {
                     write_clipboard(&text);
@@ -5351,17 +5369,16 @@ impl Shell {
         self.build_pages();
     }
 
-    // A guest gets the dark flag of the active theme, so the dark setting of the OS does not write over a picked theme
+    // Each guest derives ENV_DARK from its effective theme (app theme or nak theme) so OS dark mode does not override it.
     fn push_environment(&mut self, mut environment: HostEnvironment) -> bool {
-        environment.env_flags = environment.env_flags & !ENV_DARK | self.settings.theme().env_flags();
-        if environment == self.environment {
-            return false;
-        }
+        environment.env_flags &= !ENV_DARK;
+        let is_new = environment != self.environment;
         self.environment = environment;
+        let mut has_changed = is_new;
         for view in self.tabs.iter_mut().flat_map(|tab| &mut tab.views) {
-            view.push_environment(&self.environment);
+            has_changed |= view.push_environment(&self.environment, &self.settings, is_new);
         }
-        true
+        has_changed
     }
 
     fn build_pages(&mut self) {

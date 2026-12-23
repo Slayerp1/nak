@@ -140,11 +140,7 @@ fn write_scene(
             view.set_scale(scale_permille);
             // @INVARIANT A screenshot gets the environment of no user apart from the dark flag of its theme, so the same
             // arguments and the same data folder give the same picture on every machine
-            let environment = HostEnvironment {
-                env_flags: settings.theme().env_flags(),
-                ..HostEnvironment::default()
-            };
-            view.start_guest_input(&environment);
+            view.start_guest_input(&HostEnvironment::default(), settings);
             view.render_without_hold(context, true, settings, &mut timings);
         }
         Scene::Window(shell) => {

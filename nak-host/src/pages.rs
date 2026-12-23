@@ -21,8 +21,8 @@ use crate::pins::{HostPin, PinStoreError, PublisherKey, format_pinned_date, form
 use crate::scale::{ZOOM_STEPS, calculate_nearest_zoom_step};
 use crate::scroll::WheelStep;
 use crate::settings::{
-    CloseLastView, DraftLit, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, SaveTarget, Settings,
-    SettingsAction, SettingsState, StoredDraft,
+    AppTheme, CloseLastView, DraftLit, FirstRun, HeldDataDir, PICTURE_MEMORY_STEPS, SAVES_BESIDE_EXE_LABEL, SaveTarget,
+    Settings, SettingsAction, SettingsState, StoredDraft,
 };
 use crate::theme::{
     COLOR_NOTES, GRAYS, LowContrast, MAX_NAME_BYTES, MIN_TEXT_CONTRAST, OPAQUE_KEYS, PALETTE_SLOTS, THEME_SLOTS, Theme,
@@ -59,6 +59,10 @@ pub const DRAFT_SWATCH_ID_NAME: &str = "themes_swatch";
 pub const SETTINGS_CARDS: ThemeCardIds = ThemeCardIds {
     card: "settings_theme",
     dot: "settings_theme_dot",
+};
+pub const APP_THEME_CARDS: ThemeCardIds = ThemeCardIds {
+    card: "settings_app_theme",
+    dot: "settings_app_theme_dot",
 };
 pub const DRAFT_STARTS: ThemeCardIds = ThemeCardIds {
     card: "themes_start",
@@ -228,6 +232,9 @@ const OPEN_LATEST_CRASH_REPORT: u64 = id("settings_open_latest_crash_report");
 const OPEN_CRASH_REPORTS: u64 = id("settings_open_crash_reports");
 const OPEN_DATA_DIR: u64 = id("settings_open_data_dir");
 const RESET_TO_DEFAULTS: u64 = id("settings_reset_to_defaults");
+const APP_THEME_OFF: u64 = id("settings_app_theme_off");
+const APP_THEME_SAME_AS_NAK: u64 = id("settings_app_theme_same_as_nak");
+const REMOVE_KEPT_APP_ID_NAME: &str = "settings_remove_kept_app";
 const THEME_CARD_WIDTH: u16 = 124;
 const THEME_CARD_HEIGHT: u16 = 72;
 const DRAFT_DELETE_SIZE: u16 = 20;
@@ -981,13 +988,21 @@ pub fn find_settings_action(id: u64, settings: &SettingsState) -> Option<Setting
         CHECK_FOR_UPDATES => SettingsAction::CheckForUpdates,
         INSTALL_UPDATE => SettingsAction::InstallUpdate,
         RESTART => SettingsAction::Restart,
-        _ => match find_clicked_theme(id, &SETTINGS_CARDS, settings, settings.picked_theme().id) {
-            Some(theme) => SettingsAction::SetTheme(theme.id),
-            None => {
+        APP_THEME_OFF => SettingsAction::SetAppTheme(AppTheme::Off),
+        APP_THEME_SAME_AS_NAK => SettingsAction::SetAppTheme(AppTheme::SameAsNak),
+        _ => {
+            let find_theme = |ids, picked_id| find_clicked_theme(id, ids, settings, picked_id);
+            if let Some(theme) = find_theme(&SETTINGS_CARDS, settings.picked_theme().id) {
+                SettingsAction::SetTheme(theme.id)
+            } else if let Some(theme) = find_theme(&APP_THEME_CARDS, find_app_card_id(&settings.values)) {
+                SettingsAction::SetAppTheme(AppTheme::Picked(theme))
+            } else if let Some(at) = item_index(id, REMOVE_KEPT_APP_ID_NAME) {
+                SettingsAction::RemoveKeptApp(at as usize)
+            } else {
                 let step = PICTURE_MEMORY_CHOICES.iter().position(|&choice| choice == id)?;
                 SettingsAction::SetPictureMemory(PICTURE_MEMORY_STEPS[step])
             }
-        },
+        }
     };
     (!is_selected_setting(action, &settings.values)).then_some(action)
 }
@@ -1007,6 +1022,7 @@ pub fn is_selected_setting(action: SettingsAction, values: &Settings) -> bool {
         SettingsAction::SetDefaultZoom(zoom_pct) => zoom_pct == values.default_zoom_pct,
         SettingsAction::SetUiZoom(zoom_pct) => zoom_pct == values.ui_zoom_pct,
         SettingsAction::SetTheme(id) => id == values.theme.unwrap_or_default().id,
+        SettingsAction::SetAppTheme(app_theme) => app_theme == values.app_theme,
         _ => false,
     }
 }
@@ -2089,7 +2105,7 @@ fn write_page_with_layers<'p>(
 
 fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     write_section(ui, "Appearance", |ui| {
-        write_setting(ui, styles, "Theme", &["Apps keep their own colors"], |ui| {
+        write_setting(ui, styles, "Theme", &["Colors for nak and its built-in pages"], |ui| {
             // The cards get a row with no centering, so the taller Gray card keeps its top in line with the others
             ui.row(Style::new().wrap().gap(CONTROL_GAP), |ui| {
                 write_theme_cards(ui, &SETTINGS_CARDS, settings, settings.picked_theme().id, &[]);
@@ -2104,6 +2120,8 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
             }
         });
         write_separator(ui);
+        write_app_theme_setting(ui, styles, settings);
+        write_separator(ui);
         write_setting(
             ui,
             styles,
@@ -2114,6 +2132,54 @@ fn write_theme_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
             },
         );
     });
+}
+
+fn write_app_theme_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
+    let app_theme = settings.values.app_theme;
+    let notes: &[&str] = match app_theme {
+        AppTheme::Off => &["Each app uses its author's colors"],
+        _ => &["Apps use this theme's colors", "Right-click an app to keep its colors"],
+    };
+    write_setting(ui, styles, "Theme for apps", notes, |ui| {
+        write_choices(
+            ui,
+            &[
+                Choice {
+                    id: APP_THEME_OFF,
+                    label: "Off",
+                    is_selected: app_theme == AppTheme::Off,
+                },
+                Choice {
+                    id: APP_THEME_SAME_AS_NAK,
+                    label: "Same as nak",
+                    is_selected: app_theme == AppTheme::SameAsNak,
+                },
+            ],
+        );
+        ui.row(Style::new().wrap().gap(CONTROL_GAP), |ui| {
+            write_theme_cards(ui, &APP_THEME_CARDS, settings, find_app_card_id(&settings.values), &[]);
+        });
+        if settings.kept_apps.is_empty() {
+            return;
+        }
+        ui.container(Style::new().col().expand_w().gap(CONTROL_GAP), |ui| {
+            ui.text(Style::new().wrap().expand_w(), "Apps keeping their colors");
+            for (at, app) in (0..).zip(&settings.kept_apps) {
+                ui.row(Style::new().expand_w().center_cross().gap(CONTROL_GAP), |ui| {
+                    ui.text(Style::new().expand_w().ellipsis(), app.name.as_str());
+                    ui.button(item_id(REMOVE_KEPT_APP_ID_NAME, at), "Remove", Variant::Secondary);
+                });
+            }
+        });
+    });
+}
+
+// Selected theme card id for the app theme row, or empty when no card is selected.
+fn find_app_card_id(values: &Settings) -> &'static str {
+    match values.app_theme {
+        AppTheme::Picked(theme) => theme.id,
+        AppTheme::Off | AppTheme::SameAsNak => "",
+    }
 }
 
 // A card shows the page, the panel, the button, the link and the text of its theme, with the ring on the card of
@@ -3594,7 +3660,8 @@ mod tests {
             let mut ui = solver.begin_host_frame(0);
             HostPage::Settings.build(&mut ui, settings);
             let actions = (solver.elements().iter()).filter_map(|element| find_settings_action(element.id, settings));
-            let (themes, others) = actions.partition(|action| matches!(action, SettingsAction::SetTheme(_)));
+            let (themes, others) = actions
+                .partition(|action| matches!(action, SettingsAction::SetTheme(_) | SettingsAction::SetAppTheme(_)));
             [themes, others]
         };
         let collect_actions = |settings: &SettingsState| {
@@ -3623,6 +3690,15 @@ mod tests {
         let [themes, _] = collect_split(&settings);
         assert!(themes.contains(&SettingsAction::SetTheme(LIGHT.id)));
         assert!(!themes.contains(&SettingsAction::SetTheme(settings.theme().id)));
+        let app_themes = [AppTheme::Off, AppTheme::SameAsNak, AppTheme::Picked(&LIGHT)];
+        for app_theme in app_themes {
+            settings.values.app_theme = app_theme;
+            let [themes, _] = collect_split(&settings);
+            for other in app_themes {
+                assert_eq!(themes.contains(&SettingsAction::SetAppTheme(other)), other != app_theme);
+            }
+        }
+        settings.values.app_theme = AppTheme::Off;
         let expected: Vec<SettingsAction> = [SettingsAction::ToggleSmoothScroll]
             .into_iter()
             .chain(scroll_at_start)

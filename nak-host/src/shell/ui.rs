@@ -64,6 +64,7 @@ pub(super) const ITEM_BACK: u64 = id("item_back");
 pub(super) const ITEM_FORWARD: u64 = id("item_forward");
 pub(super) const ITEM_RELOAD: u64 = id("item_reload");
 pub(super) const ITEM_ORIGIN_KEY: u64 = id("item_origin_key");
+pub(super) const ITEM_APP_COLORS: u64 = id("item_app_colors");
 pub(super) const ITEM_NEW_TAB: u64 = id("item_new_tab");
 pub(super) const ITEM_RELOAD_TAB: u64 = id("item_reload_tab");
 pub(super) const ITEM_CLOSE_TAB: u64 = id("item_close_tab");

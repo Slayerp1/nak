@@ -56,7 +56,7 @@ pub const COLOR_NOTES: [&str; THEME_SLOTS] = [
     "Outline around the control with the keyboard focus in the pages of nak",
     "Thumb of a scrollbar in the pages of nak, drawn at half opacity at rest",
 ];
-static MOCHA: Theme = Theme::new("mocha", "Mocha", true, Palette::MOCHA);
+pub(crate) static MOCHA: Theme = Theme::new("mocha", "Mocha", true, Palette::MOCHA);
 static EMBER: Theme = Theme {
     bar: 0x2614_14FF,
     active_tab: 0x482C_2CFF,
@@ -102,7 +102,7 @@ pub struct LowContrast {
     pub is_refused : bool,
 }
 
-/// The colors of nak, which a person picks in Settings. An app keeps the colors of its palette.
+/// Colors for nak, and for apps when **Theme for apps** selects this theme.
 #[rustfmt::skip]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -209,8 +209,7 @@ impl fmt::Debug for Theme {
     }
 }
 
-/// Slate, the theme of nak until a person picks one, of a solver before the Shell sets one and of the ring and the
-/// selection inside an app.
+/// Slate, used by nak until a theme is chosen, by a fresh solver, and for host overlays inside apps using author colors.
 impl Default for &Theme {
     fn default() -> Self {
         &SLATE

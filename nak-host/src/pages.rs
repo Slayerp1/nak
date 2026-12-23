@@ -111,7 +111,7 @@ const STEPPER_RADIUS: u16 = 8;
 const STEP_BUTTON_RADIUS: u16 = 7;
 const STEP_BUTTON_WIDTH: u16 = 40;
 const STEP_BUTTON_HEIGHT: u16 = 38;
-const STEP_VALUE_WIDTH: u16 = 64;
+const STEP_VALUE_WIDTH: u16 = 76;
 const ZOOM_SLIDER_GAP: u16 = 12;
 const TITLE_FONT_PX: u16 = 28;
 const HEADING_FONT_PX: u16 = 20;
@@ -1130,6 +1130,7 @@ struct CuratedApp {
 struct Choice {
     id: u64,
     label: &'static str,
+    tooltip: Option<&'static str>,
     is_selected: bool,
 }
 
@@ -1815,6 +1816,7 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
             &modes.map(|(id, label, for_nak)| Choice {
                 id,
                 label,
+                tooltip: None,
                 is_selected: for_nak == is_for_nak,
             }),
         );
@@ -2144,7 +2146,7 @@ fn write_app_theme_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles
     let is_picked = matches!(app_theme, AppTheme::Picked(_));
     let label = "Theme for apps";
     let notes = [
-        "Colors for apps, which can read them",
+        "Shows apps in the colors of a theme",
         "Right-click an app to keep its colors",
     ];
     let column = Style::new().expand_w().gap(SETTING_COLUMN_GAP);
@@ -2157,16 +2159,19 @@ fn write_app_theme_setting(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles
                         Choice {
                             id: APP_THEME_OFF,
                             label: "Off",
+                            tooltip: Some("Each app uses its author's colors"),
                             is_selected: app_theme == AppTheme::Off,
                         },
                         Choice {
                             id: APP_THEME_SAME_AS_NAK,
                             label: "Same as nak",
+                            tooltip: Some("Apps follow the theme of nak"),
                             is_selected: app_theme == AppTheme::SameAsNak,
                         },
                         Choice {
                             id: APP_THEME_ANOTHER,
                             label: "Another theme",
+                            tooltip: Some("Apps use the theme you pick"),
                             is_selected: is_picked,
                         },
                     ],
@@ -2597,33 +2602,27 @@ fn write_scroll_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
             ui.toggle(SMOOTH_SCROLL_TOGGLE, "", scroll.is_smooth);
         });
         write_separator(ui);
-        let speed_note = match scroll.wheel_step {
-            WheelStep::Lines(_) => "Lines per wheel notch",
-            WheelStep::Page => "One page per wheel notch",
-        };
+        let speed_note = "How far a page moves with each step of the mouse wheel";
         write_setting(ui, styles, "Scroll speed", &[speed_note], |ui| {
             write_wheel_step(ui, scroll.wheel_step);
         });
         write_separator(ui);
         let page = scroll.track_pages;
-        let track_note = if page {
-            "Shift+click jumps to the spot"
-        } else {
-            "Shift+click moves one page"
-        };
-        let track_label = "Click on the scrollbar track";
-        write_setting(ui, styles, track_label, &[track_note], |ui| {
+        let track_notes = ["For clicks above or below the handle", "Shift+click does the opposite"];
+        write_setting(ui, styles, "Click on the scrollbar", &track_notes, |ui| {
             write_choices(
                 ui,
                 &[
                     Choice {
                         id: JUMP_TO_CLICKED_SPOT,
                         label: "Jump to the spot",
+                        tooltip: Some("The page goes straight to where you clicked"),
                         is_selected: !page,
                     },
                     Choice {
                         id: SCROLL_BY_PAGE,
                         label: "Move one page",
+                        tooltip: Some("The page moves one screen toward your click"),
                         is_selected: page,
                     },
                 ],
@@ -2665,29 +2664,28 @@ fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, set
     let values = &settings.values;
     write_section(ui, "Tabs and views", |ui| {
         let close = values.close_last_view;
-        let close_note = match close {
-            CloseLastView::HomeOnLastTab => "On the last tab Ctrl+W shows Home first, so nak stays open",
-            CloseLastView::HomeOnEveryTab => "Ctrl+W shows Home first, and a second Ctrl+W closes the tab",
-            CloseLastView::Close => "Ctrl+W closes the tab, and on the last tab it closes nak",
-        };
+        let close_notes = ["The first Ctrl+W shows Home", "The second closes the tab"];
         let close_label = "Show Home before Ctrl+W closes a tab";
-        write_setting(ui, styles, close_label, &[close_note], |ui| {
+        write_setting(ui, styles, close_label, &close_notes, |ui| {
             write_choices(
                 ui,
                 &[
                     Choice {
                         id: SHOW_HOME_ON_LAST_TAB,
                         label: "Last tab",
+                        tooltip: Some("Only on the last tab, so nak stays open"),
                         is_selected: close == CloseLastView::HomeOnLastTab,
                     },
                     Choice {
                         id: SHOW_HOME_ON_EVERY_TAB,
                         label: "Every tab",
+                        tooltip: Some("On every tab"),
                         is_selected: close == CloseLastView::HomeOnEveryTab,
                     },
                     Choice {
                         id: NEVER_SHOW_HOME,
                         label: "Never",
+                        tooltip: Some("Ctrl+W closes the tab at once, and the last tab closes nak"),
                         is_selected: close == CloseLastView::Close,
                     },
                 ],
@@ -2702,11 +2700,13 @@ fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, set
                     Choice {
                         id: AUTO_HIDE_ADDRESS_BAR,
                         label: "Auto-hide",
+                        tooltip: None,
                         is_selected: !always,
                     },
                     Choice {
                         id: ALWAYS_SHOW_ADDRESS_BAR,
                         label: "Always shown",
+                        tooltip: None,
                         is_selected: always,
                     },
                 ],
@@ -2737,12 +2737,8 @@ fn write_tab_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, set
 fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, settings: &SettingsState) {
     let on_load = settings.values.fetches_symbols_on_load;
     write_section(ui, "Guests", |ui| {
-        let symbols_note = if on_load {
-            "Symbols turn a crash address into a function name, even when the server is gone by then"
-        } else {
-            "Symbols turn a crash address into a function name"
-        };
-        let symbols_label = "Download debug symbols of nak:// guests";
+        let symbols_note = "Shows the name of the function where an app crashed";
+        let symbols_label = "Download debug symbols of apps";
         write_setting(ui, styles, symbols_label, &[symbols_note], |ui| {
             write_choices(
                 ui,
@@ -2750,11 +2746,13 @@ fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
                     Choice {
                         id: FETCH_SYMBOLS_ON_FAULT,
                         label: "After a crash",
+                        tooltip: Some("Downloads them only when an app crashes"),
                         is_selected: !on_load,
                     },
                     Choice {
                         id: FETCH_SYMBOLS_ON_LOAD,
                         label: "With every load",
+                        tooltip: Some("Downloads them each time an app opens"),
                         is_selected: on_load,
                     },
                 ],
@@ -2764,12 +2762,13 @@ fn write_guest_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, s
         let memory_label = "Memory for pictures";
         let memory_notes = [
             "Shared by all tabs",
-            "Older pictures are evicted past this window and downloaded again when requested",
+            "Above this limit, older pictures are removed and downloaded again when needed",
         ];
         write_setting(ui, styles, memory_label, &memory_notes, |ui| {
             let choices = array::from_fn::<_, { PICTURE_MEMORY_STEPS.len() }, _>(|step| Choice {
                 id: PICTURE_MEMORY_CHOICES[step],
                 label: PICTURE_MEMORY_LABELS[step],
+                tooltip: None,
                 is_selected: PICTURE_MEMORY_STEPS[step] == settings.values.picture_memory_bytes,
             });
             write_choices(ui, &choices);
@@ -3081,6 +3080,9 @@ fn write_choices(ui: &mut Ui<&mut LayoutSolver>, choices: &[Choice]) {
         for choice in choices {
             let style = ui.style_choice(choice.id, choice.is_selected);
             ui.text(style.expand_w(), choice.label);
+            if let Some(tooltip) = choice.tooltip {
+                ui.tooltip(tooltip);
+            }
         }
     });
 }
@@ -3119,8 +3121,9 @@ fn write_wheel_step(ui: &mut Ui<&mut LayoutSolver>, wheel_step: WheelStep) {
             .center_main()
             .center_cross();
         match wheel_step {
-            WheelStep::Lines(lines) => ui.text(value, lines),
-            WheelStep::Page => ui.text(value, "Page"),
+            WheelStep::Lines(1) => ui.text(value, "1 line"),
+            WheelStep::Lines(lines) => ui.text(value, (lines, " lines")),
+            WheelStep::Page => ui.text(value, "1 page"),
         };
         ui.element(divider);
         let can_increase = matches!(wheel_step, WheelStep::Lines(_));

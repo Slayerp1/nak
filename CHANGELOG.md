@@ -18,6 +18,7 @@
 
 - `Server::wait` takes `&self`, so a server in an `Arc` can reload from another thread
 - `SIGTERM` shuts `nakd` down cleanly when running without a terminal, printing the pending summary, returning from `nakd::run`, and exiting with code 0
+- Rows of `about:settings` keep one description each, and a tooltip on an option explains what it does
 - Skipped file notices in `Site::notices` and `Server::reload_catalog` start with `warning: `
 
 ### Fixed

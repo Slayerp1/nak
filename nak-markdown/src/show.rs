@@ -4,7 +4,7 @@ use core::iter;
 use core::ops::Range;
 
 use nak_abi::icon;
-use nak_ui::{ElementSink, Paint, Palette, Role, Style, Ui, Variant, item_id};
+use nak_ui::{ElementSink, Paint, Palette, Role, Style, Ui, Variant, item_id, with_alpha};
 
 use crate::page::{
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_MASK, ALIGN_RIGHT, BOLD, CODE, ITALIC, Kind, LIST_LOOSE, LIST_NUMBERED, Node, Page,
@@ -16,6 +16,8 @@ pub const BLOCK_GAP: u16 = 12;
 pub const TEXT_SIZE: u16 = 16;
 const CODE_SIZE: u16 = 14;
 const CODE_LINE_GAP: u16 = 4;
+/// Opacity of the fill behind inline code, 10 % of the text color.
+const CODE_FILL_ALPHA: u8 = 26;
 const ITEM_GAP: u16 = 8;
 const HEADING_SIZES: [u16; 6] = [32, 24, 20, 16, 14, 14];
 /// Horizontal offset of list item text after a bullet or single-digit number. Wider numbers push text further right.
@@ -460,7 +462,7 @@ impl<'a, 'p> PageElements<'a, 'p> {
                 .font_size(size)
                 .pad_xy(5, 2)
                 .radius(5)
-                .bg(self.palette.surface)
+                .bg(with_alpha(self.palette.text, CODE_FILL_ALPHA))
                 .role(Role::Code);
         }
         if marks & BOLD != 0 {
